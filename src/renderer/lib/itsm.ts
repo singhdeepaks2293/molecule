@@ -49,6 +49,20 @@ export function assignableUsers(users: UserSummary[], roles: Role[]): UserSummar
   );
 }
 
+/** Users who may be assigned a change: active, and holding
+ *  `itsm.change:write` through one of their roles (the engine
+ *  validates the same rule on assign — this only narrows the picker). */
+export function assignableChangeUsers(users: UserSummary[], roles: Role[]): UserSummary[] {
+  const writeRoles = new Set(
+    roles
+      .filter((r) => r.permissions.includes("itsm.change:write"))
+      .map((r) => r.name),
+  );
+  return users.filter(
+    (u) => u.status === "active" && u.roles.some((r) => writeRoles.has(r)),
+  );
+}
+
 /** Labelled synthetic rows for design preview only (list page). */
 export const PREVIEW_INCIDENTS = [
   PREVIEW_INCIDENT,
