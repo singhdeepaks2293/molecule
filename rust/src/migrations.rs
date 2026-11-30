@@ -352,6 +352,252 @@ CREATE INDEX IF NOT EXISTS idx_itsm_outbox_status ON itsm_outbox(status, created
 CREATE INDEX IF NOT EXISTS idx_itsm_outbox_entity ON itsm_outbox(entity_id, aggregate_sequence);
 "#;
 
+/// Migration v3: ITSM Step 3 — change management (Track A).
+///
+/// New tables only; no Phase C / Step 2 table is altered, so a v2
+/// database migrates forward with all incident data intact. Change
+/// records carry the same provenance columns as incidents (S-01).
+/// CI references are stored as opaque strings: there is no CMDB until
+/// Step 4, so the engine cannot resolve them to real CIs — that is a
+/// Step 4 dependency, recorded honestly, never faked (see
+/// docs/phase-c-contract.md Step 3 section). Approval policies are
+/// stored inline per change / per approval instance (JSON): there is
+/// no managed policy CRUD in Step 3. Never edit this string: its
+/// SHA-256 is recorded in `schema_migrations`, and a mismatch aborts
+/// startup.
+pub const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS itsm_changes (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    change_type TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    template_id TEXT,
+    template_version INTEGER,
+    requester_id TEXT NOT NULL,
+    lifecycle_state TEXT NOT NULL DEFAULT 'draft',
+    approval_state TEXT NOT NULL DEFAULT 'not-required',
+    execution_state TEXT NOT NULL DEFAULT 'not-executed',
+    verification_state TEXT NOT NULL DEFAULT 'not-verified',
+    rollback_state TEXT NOT NULL DEFAULT 'not-required',
+    risk_level TEXT,
+    risk_assessment TEXT,
+    impact_assessment TEXT,
+    implementation_plan TEXT,
+    verification_plan TEXT,
+    backout_plan TEXT,
+    backout_not_applicable INTEGER NOT NULL DEFAULT 0,
+    backout_not_applicable_reason TEXT,
+    configuration_item_ids_json TEXT NOT NULL DEFAULT '[]',
+    no_ci INTEGER NOT NULL DEFAULT 0,
+    no_ci_reason TEXT,
+    scheduled_start TEXT,
+    scheduled_end TEXT,
+    window_timezone TEXT,
+    unscheduled INTEGER NOT NULL DEFAULT 0,
+    executed_at TEXT,
+    executed_by TEXT,
+    verified_at TEXT,
+    verified_by TEXT,
+    approval_policy_json TEXT NOT NULL DEFAULT '{}',
+    approval_instance_id TEXT,
+    conflict_checked_at TEXT,
+    dry_run_result_json TEXT,
+    backup_ref TEXT,
+    policy_violation_json TEXT,
+    cancelled_reason TEXT,
+    closed_reason TEXT,
+    closure_notes TEXT,
+    failure_kind TEXT,
+    failure_note TEXT,
+    linked_incident_ids_json TEXT NOT NULL DEFAULT '[]',
+    linked_problem_ids_json TEXT NOT NULL DEFAULT '[]',
+    linked_request_ids_json TEXT NOT NULL DEFAULT '[]',
+    deviation_from_template TEXT,
+    source TEXT NOT NULL DEFAULT 'api',
+    external_id TEXT,
+    origin_system TEXT NOT NULL DEFAULT 'molecule',
+    origin_instance TEXT NOT NULL DEFAULT '',
+    ownership TEXT NOT NULL DEFAULT 'molecule',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_changes_state ON itsm_changes(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_itsm_changes_type ON itsm_changes(change_type);
+CREATE INDEX IF NOT EXISTS idx_itsm_changes_risk ON itsm_changes(risk_level);
+CREATE INDEX IF NOT EXISTS idx_itsm_changes_created ON itsm_changes(created_at);
+CREATE INDEX IF NOT EXISTS idx_itsm_changes_window ON itsm_changes(scheduled_start, scheduled_end);
+CREATE TABLE IF NOT EXISTS itsm_change_steps (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    position INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    ci_id TEXT,
+    action TEXT NOT NULL DEFAULT '',
+    expected_outcome TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending',
+    dry_run_supported INTEGER NOT NULL DEFAULT 1,
+    backup_supported INTEGER NOT NULL DEFAULT 1,
+    lockout_risk INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (change_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_steps_change ON itsm_change_steps(change_id, position);
+CREATE TABLE IF NOT EXISTS itsm_change_checks (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 1,
+    result TEXT NOT NULL DEFAULT 'pending',
+    evidence TEXT,
+    checked_by TEXT,
+    checked_at TEXT,
+    UNIQUE (change_id, kind, name)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_checks_change ON itsm_change_checks(change_id, kind);
+CREATE TABLE IF NOT EXISTS itsm_change_approvals (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    policy_type TEXT NOT NULL,
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'pending',
+    current_step INTEGER NOT NULL DEFAULT 0,
+    deciders_json TEXT NOT NULL DEFAULT '[]',
+    delegations_json TEXT NOT NULL DEFAULT '[]',
+    expires_at TEXT,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT,
+    revoked_by TEXT,
+    revoked_reason TEXT,
+    pre_approved_template INTEGER NOT NULL DEFAULT 0,
+    template_id TEXT,
+    template_version INTEGER,
+    revalidation_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_approvals_change ON itsm_change_approvals(change_id, requested_at);
+CREATE TABLE IF NOT EXISTS itsm_change_approval_decisions (
+    id TEXT PRIMARY KEY,
+    approval_id TEXT NOT NULL REFERENCES itsm_change_approvals(id),
+    step_index INTEGER NOT NULL DEFAULT 0,
+    decider TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    delegated_from TEXT,
+    decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_decisions_approval ON itsm_change_approval_decisions(approval_id, decided_at);
+CREATE TABLE IF NOT EXISTS itsm_change_templates (
+    id TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    verification_plan TEXT NOT NULL DEFAULT '',
+    backout_plan TEXT NOT NULL DEFAULT '',
+    risk_level TEXT NOT NULL DEFAULT 'medium',
+    allowed_ci_scope_json TEXT NOT NULL DEFAULT '[]',
+    allowed_windows_json TEXT NOT NULL DEFAULT '[]',
+    approval_policy_id TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deactivated_at TEXT,
+    deactivated_by TEXT,
+    PRIMARY KEY (id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_templates_name ON itsm_change_templates(name, version);
+CREATE TABLE IF NOT EXISTS itsm_change_execution_log (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    step_position INTEGER,
+    step_title TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    outcome TEXT NOT NULL,
+    failure_kind TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_exec_log ON itsm_change_execution_log(change_id, created_at);
+CREATE TABLE IF NOT EXISTS itsm_change_links (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    link_type TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (change_id, target_type, target_id, link_type)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_links_change ON itsm_change_links(change_id);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_links_target ON itsm_change_links(target_type, target_id);
+CREATE TABLE IF NOT EXISTS itsm_change_calendar (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    ci_scope_json TEXT NOT NULL DEFAULT '[]',
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    owner TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_calendar_window ON itsm_change_calendar(start_at, end_at);
+CREATE TABLE IF NOT EXISTS itsm_change_conflicts (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    other_type TEXT NOT NULL,
+    other_id TEXT NOT NULL,
+    other_number TEXT,
+    shared_ci_json TEXT NOT NULL DEFAULT '[]',
+    overlap_start TEXT NOT NULL,
+    overlap_end TEXT NOT NULL,
+    conflict_kind TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    resolver TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_conflicts_change ON itsm_change_conflicts(change_id, state);
+CREATE TABLE IF NOT EXISTS itsm_change_activities (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_activities_change ON itsm_change_activities(change_id, created_at);
+CREATE TABLE IF NOT EXISTS itsm_change_attachments (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL REFERENCES itsm_changes(id),
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    external_ref TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_change_attachments_change ON itsm_change_attachments(change_id);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -364,6 +610,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 2,
         description: "ITSM Step 2: native incident management (incidents, activities, watchers, links, attachments, custom fields, outbox)",
         sql: MIGRATION_V2_SQL,
+    },
+    Migration {
+        version: 3,
+        description: "ITSM Step 3: change management (changes, steps, checks, approvals, templates, execution log, links, calendar, conflicts, activities, attachments)",
+        sql: MIGRATION_V3_SQL,
     },
 ];
 
@@ -526,9 +777,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
-        assert_eq!(latest_version(), 2);
+        assert_eq!(applied, vec![1, 2, 3]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        assert_eq!(latest_version(), 3);
         for t in [
             "users",
             "roles",
@@ -554,6 +805,18 @@ mod tests {
             "itsm_custom_field_defs",
             "itsm_custom_field_values",
             "itsm_outbox",
+            "itsm_changes",
+            "itsm_change_steps",
+            "itsm_change_checks",
+            "itsm_change_approvals",
+            "itsm_change_approval_decisions",
+            "itsm_change_templates",
+            "itsm_change_execution_log",
+            "itsm_change_links",
+            "itsm_change_calendar",
+            "itsm_change_conflicts",
+            "itsm_change_activities",
+            "itsm_change_attachments",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -575,6 +838,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recorded_v2, checksum(&MIGRATIONS[1]));
+        // And for v3.
+        let recorded_v3: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v3, checksum(&MIGRATIONS[2]));
     }
 
     #[test]
@@ -603,8 +875,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2],
-            "v1 should be recorded as baseline-adopted and v2 applied on top"
+            vec![1, 2, 3],
+            "v1 should be recorded as baseline-adopted and v2/v3 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -643,6 +915,34 @@ mod tests {
     }
 
     #[test]
+    fn v2_db_upgrades_to_v3_with_incident_data_intact() {
+        // Simulate a Step 2 database: v1 + v2 applied, with a real
+        // incident row, then run the real migration list: only v3 is
+        // newly applied and the incident survives untouched.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(&mut conn, &[MIGRATIONS[0], MIGRATIONS[1]]).unwrap();
+        conn.execute(
+            "INSERT INTO itsm_incidents(id, number, title, description, category, impact, urgency, priority, reporter_id, created_by, created_at, updated_by, updated_at) VALUES ('inc-1', 'INC-000001', 'Core link down', '', 'network.link-down', 2, 2, 'P2', 'admin', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![3]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "Core link down");
+        assert!(table_exists(&conn, "itsm_changes").unwrap());
+        assert!(table_exists(&conn, "itsm_change_approvals").unwrap());
+        assert!(table_exists(&conn, "itsm_change_templates").unwrap());
+    }
+
+    #[test]
     fn rerun_is_noop_and_preserves_applied_at() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
@@ -663,7 +963,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
     }
 
     #[test]
@@ -671,32 +971,35 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 3,
+            version: 4,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
-        let list = [MIGRATIONS[0], MIGRATIONS[1], bad];
+        let list = [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], bad];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v3") && msg.contains("rolled back"),
+            msg.contains("migration v4") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v3, no partial objects, v1/v2 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+        // Clean abort: no record for v4, no partial objects, v1/v2/v3 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 3,
+            version: 4,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
-        let applied =
-            run_migrations_with(&mut conn, &[MIGRATIONS[0], MIGRATIONS[1], good]).unwrap();
-        assert_eq!(applied, vec![3]);
+        let applied = run_migrations_with(
+            &mut conn,
+            &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], good],
+        )
+        .unwrap();
+        assert_eq!(applied, vec![4]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -714,7 +1017,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
     }
 
     #[test]

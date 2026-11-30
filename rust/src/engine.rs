@@ -45,6 +45,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "itsm.incident:write",
     "itsm.custom-fields:manage",
     "itsm.record:delete",
+    "itsm.change:read",
+    "itsm.change:write",
+    "itsm.change:approve",
+    "itsm.change:execute",
+    "itsm.change:verify",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -63,8 +68,12 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "device:backup:read",
             "itsm.incident:read",
             "itsm.incident:write",
+            "itsm.change:read",
+            "itsm.change:write",
+            "itsm.change:execute",
+            "itsm.change:verify",
         ],
-        "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01).",
+        "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve).",
     ),
     (
         "Read-Only",
@@ -73,8 +82,9 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "audit:read",
             "device:backup:read",
             "itsm.incident:read",
+            "itsm.change:read",
         ],
-        "Read-only access to intents, audit, backups, and ITSM incidents (D-01).",
+        "Read-only access to intents, audit, backups, and ITSM incidents and changes (D-01).",
     ),
     (
         "Approver",
@@ -83,8 +93,10 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "aaa.intent:read",
             "audit:read",
             "device:backup:read",
+            "itsm.change:approve",
+            "itsm.change:read",
         ],
-        "Approves requested changes; cannot approve own requests. Holds no ITSM permission in Step 2 (D-01 grants Approver itsm.change:approve only, and changes are Step 3).",
+        "Approves requested changes; cannot approve own requests. Step 3: holds itsm.change:approve plus itsm.change:read as a necessary companion (D-01 literal would blind the approver; see permission-matrix Step 3 decision — needs user confirmation). change:approve (AAA) and itsm.change:approve are DISTINCT permissions (matrix OPEN-6 recommendation). Holds no itsm.incident:read in Step 3.",
     ),
 ];
 
