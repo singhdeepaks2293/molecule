@@ -523,7 +523,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.change.list" => crate::itsm::list_changes(engine, params),
         "itsm.change.get" => crate::itsm::get_change(engine, params),
         "itsm.change.create" => crate::itsm::create_change(engine, params),
-        "itsm.change.createFromIncident" => crate::itsm::create_change_from_incident(engine, params),
+        "itsm.change.createFromIncident" => {
+            crate::itsm::create_change_from_incident(engine, params)
+        }
         "itsm.change.update" => crate::itsm::update_change(engine, params),
         "itsm.change.transition" => crate::itsm::transition_change(engine, params),
         "itsm.change.requestApproval" => crate::itsm::request_approval(engine, params),
@@ -546,7 +548,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.change.addLink" => crate::itsm::add_change_link(engine, params),
         "itsm.change.removeLink" => crate::itsm::remove_change_link(engine, params),
         "itsm.change.addAttachment" => crate::itsm::add_change_attachment(engine, params),
-        "itsm.change.setCustomFieldValue" => crate::itsm::set_change_custom_field_value(engine, params),
+        "itsm.change.setCustomFieldValue" => {
+            crate::itsm::set_change_custom_field_value(engine, params)
+        }
         "itsm.change.listActivities" => crate::itsm::list_change_activities(engine, params),
         "itsm.change.listCalendar" => crate::itsm::list_change_calendar(engine, params),
         "itsm.change.addCalendarEntry" => crate::itsm::add_calendar_entry(engine, params),

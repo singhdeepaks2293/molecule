@@ -483,7 +483,7 @@ fn enqueue_event_for(
     });
     let now = now_str();
     conn.execute(
-        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, ?2, 1, ?3, 'molecule-engine', ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, ?3)",
+        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, ?2, 1, ?3, 'molecule-engine', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 0, ?3)",
         params![
             event_id,
             event_type,
@@ -3424,12 +3424,16 @@ pub fn list_custom_field_defs(engine: &Engine, params: &Value) -> Result<Value, 
     let _ctx = engine.require_any(
         params,
         "itsm.customField.listDefinitions",
-        &[PERM_CUSTOM_FIELDS_MANAGE, PERM_INCIDENT_READ],
+        &[
+            PERM_CUSTOM_FIELDS_MANAGE,
+            PERM_INCIDENT_READ,
+            PERM_CHANGE_READ,
+        ],
     )?;
     let record_type = p_opt_str(params, "recordType").unwrap_or("incident");
-    if record_type != "incident" {
+    if record_type != "incident" && record_type != "change" {
         return Err(ApiError::validation(
-            "Only recordType 'incident' exists in Step 2",
+            "Only recordType 'incident' and 'change' exist (problems/requests/CMDB are later steps)",
         ));
     }
     let include_deprecated = p_bool(params, "includeDeprecated", false);
@@ -3446,9 +3450,9 @@ pub fn create_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
         Some(PERM_CUSTOM_FIELDS_MANAGE),
     )?;
     let record_type = p_opt_str(params, "recordType").unwrap_or("incident");
-    if record_type != "incident" {
+    if record_type != "incident" && record_type != "change" {
         return Err(ApiError::validation(
-            "Only recordType 'incident' exists in Step 2 (changes/problems/requests/CMDB are later steps)",
+            "Only recordType 'incident' and 'change' exist in Step 3 (problems/requests/CMDB are later steps)",
         ));
     }
     let key = valid_custom_key(p_str(params, "key")?)?;
@@ -4118,8 +4122,13 @@ pub const MATERIAL_FIELDS: &[&str] = &[
     "changeType",
 ];
 /// Change link types.
-pub const CHANGE_LINK_TYPES: &[&str] =
-    &["relates-to", "fixed-by-change", "caused-by", "blocks", "depends-on"];
+pub const CHANGE_LINK_TYPES: &[&str] = &[
+    "relates-to",
+    "fixed-by-change",
+    "caused-by",
+    "blocks",
+    "depends-on",
+];
 /// Calendar entry kinds (Change Management §7).
 pub const CALENDAR_KINDS: &[&str] = &["maintenance", "blackout", "freeze"];
 
@@ -4614,7 +4623,11 @@ fn change_steps_of(conn: &Connection, change_id: &str) -> Result<Vec<Value>, Api
     Ok(out)
 }
 
-fn change_checks_of(conn: &Connection, change_id: &str, kind: Option<&str>) -> Result<Vec<Value>, ApiError> {
+fn change_checks_of(
+    conn: &Connection,
+    change_id: &str,
+    kind: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
     let (sql, param): (String, Vec<String>) = match kind {
         Some(k) => (
             "SELECT id, kind, name, required, result, evidence, checked_by, checked_at FROM itsm_change_checks WHERE change_id = ?1 AND kind = ?2 ORDER BY name ASC".to_string(),
@@ -4626,7 +4639,9 @@ fn change_checks_of(conn: &Connection, change_id: &str, kind: Option<&str>) -> R
         ),
     };
     let mut stmt = conn.prepare(&sql).map_err(ApiError::from)?;
-    let mut q = stmt.query(rusqlite::params_from_iter(param.iter())).map_err(ApiError::from)?;
+    let mut q = stmt
+        .query(rusqlite::params_from_iter(param.iter()))
+        .map_err(ApiError::from)?;
     let mut out = Vec::new();
     while let Some(r) = q.next().map_err(ApiError::from)? {
         out.push(json!({
@@ -4729,8 +4744,7 @@ fn change_custom_fields_of(conn: &Connection, record_id: &str) -> Result<Value, 
         let mut option_retired = false;
         if field_type == "enum" {
             if let Some(s) = value.as_str() {
-                let options: Vec<String> =
-                    serde_json::from_str(&options_json).unwrap_or_default();
+                let options: Vec<String> = serde_json::from_str(&options_json).unwrap_or_default();
                 if !options.contains(&s.to_string()) {
                     option_retired = true;
                 }
@@ -4750,10 +4764,7 @@ fn change_custom_fields_of(conn: &Connection, record_id: &str) -> Result<Value, 
 
 /// Current approval instance for a change (latest by request time),
 /// if any.
-fn load_approval(
-    conn: &Connection,
-    approval_id: &str,
-) -> Result<Option<Value>, ApiError> {
+fn load_approval(conn: &Connection, approval_id: &str) -> Result<Option<Value>, ApiError> {
     let row = conn
         .query_row(
             "SELECT id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason, pre_approved_template, template_id, template_version, revalidation_reason FROM itsm_change_approvals WHERE id = ?1",
@@ -4784,7 +4795,28 @@ fn load_approval(
         )
         .optional()
         .map_err(ApiError::from)?;
-    let Some((id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason, pre_approved, template_id, template_version, revalidation_reason)) = row else {
+    let Some((
+        id,
+        change_id,
+        policy_type,
+        policy_json,
+        state,
+        current_step,
+        deciders_json,
+        delegations_json,
+        expires_at,
+        requested_by,
+        requested_at,
+        decided_at,
+        decided_by,
+        revoked_by,
+        revoked_reason,
+        pre_approved,
+        template_id,
+        template_version,
+        revalidation_reason,
+    )) = row
+    else {
         return Ok(None);
     };
     let decisions = approval_decisions_of(conn, &id)?;
@@ -5085,7 +5117,8 @@ fn template_deviation(
     steps: &[Value],
     risk_level: Option<&str>,
 ) -> Option<String> {
-    let scope: Vec<String> = serde_json::from_str(&template.allowed_ci_scope_json).unwrap_or_default();
+    let scope: Vec<String> =
+        serde_json::from_str(&template.allowed_ci_scope_json).unwrap_or_default();
     if !scope.is_empty() {
         for ci in ci_ids {
             if !scope.contains(ci) {
@@ -5108,8 +5141,8 @@ fn template_deviation(
     let windows: Vec<Value> =
         serde_json::from_str(&template.allowed_windows_json).unwrap_or_default();
     if !windows.is_empty() {
-        match (scheduled_start, scheduled_end) {
-            (Some(s), Some(e)) => {
+        if let (Some(s), Some(e)) = (scheduled_start, scheduled_end) {
+            {
                 let (Ok(cs), Ok(ce)) = (parse_instant(s), parse_instant(e)) else {
                     return Some("scheduled window is not a valid instant".to_string());
                 };
@@ -5129,12 +5162,10 @@ fn template_deviation(
                 }
                 if !inside {
                     return Some(
-                        "scheduled window is outside the template's allowed windows"
-                            .to_string(),
+                        "scheduled window is outside the template's allowed windows".to_string(),
                     );
                 }
             }
-            _ => {}
         }
     }
     let template_steps = template.steps();
@@ -5175,10 +5206,9 @@ fn template_deviation(
 ///    "materialFields": [...] }`
 /// `quorum` is refused (SoD R7 deferred).
 fn parse_policy(params: &Value) -> Result<Value, ApiError> {
-    let policy = params
-        .get("policy")
-        .cloned()
-        .ok_or_else(|| ApiError::validation("Missing parameter: policy (approval policy object)"))?;
+    let policy = params.get("policy").cloned().ok_or_else(|| {
+        ApiError::validation("Missing parameter: policy (approval policy object)")
+    })?;
     let ptype = policy
         .get("type")
         .and_then(|v| v.as_str())
@@ -5201,7 +5231,9 @@ fn parse_policy(params: &Value) -> Result<Value, ApiError> {
             .get("steps")
             .and_then(|v| v.as_array())
             .ok_or_else(|| {
-                ApiError::validation("Sequential policy requires policy.steps (array of decider arrays)")
+                ApiError::validation(
+                    "Sequential policy requires policy.steps (array of decider arrays)",
+                )
             })?;
         if steps.is_empty() || steps.len() > 10 {
             return Err(ApiError::validation(
@@ -5314,7 +5346,9 @@ fn eligible_deciders(
         if d == requester {
             excluded.push(format!("{d} (requester — SoD R1)"));
         } else if !holders.contains(&d) {
-            excluded.push(format!("{d} (not an active user holding itsm.change:approve)"));
+            excluded.push(format!(
+                "{d} (not an active user holding itsm.change:approve)"
+            ));
         } else {
             eligible.push(d);
         }
@@ -5327,10 +5361,7 @@ fn eligible_deciders(
 /// rejected), and the expiry is audited + emitted. Called at the
 /// start of every approval-gated operation. Returns true when an
 /// expiry was applied.
-fn refresh_approval_expiry(
-    engine: &Engine,
-    row: &ChangeRow,
-) -> Result<bool, ApiError> {
+fn refresh_approval_expiry(engine: &Engine, row: &ChangeRow) -> Result<bool, ApiError> {
     let Some(instance_id) = &row.approval_instance_id else {
         return Ok(false);
     };
@@ -5468,11 +5499,7 @@ fn compute_conflicts(
             continue;
         }
         let o_cis: Vec<String> = parse_str_array_json(&o_cis_json);
-        let shared: Vec<String> = cis
-            .iter()
-            .filter(|c| o_cis.contains(c))
-            .cloned()
-            .collect();
+        let shared: Vec<String> = cis.iter().filter(|c| o_cis.contains(c)).cloned().collect();
         if shared.is_empty() {
             continue;
         }
@@ -5638,9 +5665,12 @@ fn open_conflicts_of(conn: &Connection, change_id: &str) -> Result<Vec<Value>, A
 // Creation (three paths, one model)
 // ---------------------------------------------------------------------------
 
+/// A validated scheduled window: (start, end, timezone).
+type ScheduledWindow = (Option<String>, Option<String>, Option<String>);
+
 /// Validate a scheduled window from params. Returns
 /// (start, end, timezone); both-or-neither; end must be after start.
-fn validate_window(params: &Value) -> Result<(Option<String>, Option<String>, Option<String>), ApiError> {
+fn validate_window(params: &Value) -> Result<ScheduledWindow, ApiError> {
     let start = p_opt_str(params, "scheduledStart").map(|s| s.to_string());
     let end = p_opt_str(params, "scheduledEnd").map(|s| s.to_string());
     match (&start, &end) {
@@ -5762,7 +5792,13 @@ fn create_change_inner(
             "id and number are engine-assigned and cannot be supplied by a caller",
         ));
     }
-    for key in ["lifecycleState", "approvalState", "executionState", "verificationState", "rollbackState"] {
+    for key in [
+        "lifecycleState",
+        "approvalState",
+        "executionState",
+        "verificationState",
+        "rollbackState",
+    ] {
         if params.get(key).is_some() {
             return Err(ApiError::validation(format!(
                 "{key} is engine-managed and cannot be set by a caller (approval, execution and verification are separate states)"
@@ -5776,7 +5812,9 @@ fn create_change_inner(
     };
     let mut change_type = p_str(params, "changeType")
         .map_err(|_| {
-            ApiError::validation("Missing or empty parameter: changeType (standard, normal, emergency)")
+            ApiError::validation(
+                "Missing or empty parameter: changeType (standard, normal, emergency)",
+            )
         })?
         .to_string();
     if !CHANGE_TYPES.contains(&change_type.as_str()) {
@@ -5800,14 +5838,24 @@ fn create_change_inner(
     let backout_plan = p_opt_str(params, "backoutPlan").map(|s| s.trim().to_string());
     let backout_na = p_bool(params, "backoutNotApplicable", false);
     let backout_na_reason = p_opt_str(params, "backoutNotApplicableReason").map(|s| s.to_string());
-    if backout_na && backout_na_reason.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if backout_na
+        && backout_na_reason
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
         return Err(ApiError::validation(
             "backoutNotApplicableReason is required when backoutNotApplicable is true",
         ));
     }
     let no_ci = p_bool(params, "noCi", false);
     let no_ci_reason = p_opt_str(params, "noCiReason").map(|s| s.to_string());
-    if no_ci && no_ci_reason.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if no_ci
+        && no_ci_reason
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
         return Err(ApiError::validation(
             "noCiReason is required when noCi is true",
         ));
@@ -5841,9 +5889,8 @@ fn create_change_inner(
         }
     }
     for inc_id in &linked_incidents {
-        load_incident(&engine.conn, inc_id, false).map_err(|_| {
-            ApiError::validation(format!("Linked incident not found: {inc_id}"))
-        })?;
+        load_incident(&engine.conn, inc_id, false)
+            .map_err(|_| ApiError::validation(format!("Linked incident not found: {inc_id}")))?;
     }
     let mut linked_problems = parse_str_array(params, "linkedProblemIds")?;
     if let Some(pid) = p_opt_str(params, "problemId") {
@@ -5938,7 +5985,11 @@ fn create_change_inner(
     let id = crypto::new_uuid();
     let now = now_str();
     let pre_approved = template_row.is_some() && deviation.is_none() && change_type == "standard";
-    let approval_state = if pre_approved { "approved" } else { "not-required" };
+    let approval_state = if pre_approved {
+        "approved"
+    } else {
+        "not-required"
+    };
     let change_id = id.clone();
     let change_number_holder: std::cell::Cell<String> = std::cell::Cell::new(String::new());
     let title_c = title.clone();
@@ -5964,26 +6015,12 @@ fn create_change_inner(
         let number = next_change_number(conn)?;
         change_number_holder.set(number.clone());
         let mut approval_instance_id: Option<String> = None;
+        // The approval instance id is minted first (the change row
+        // references it), but the approval row itself is inserted
+        // AFTER the change row: itsm_change_approvals.change_id is a
+        // foreign key, and inserting it first fails the FK check.
         if pre_approved {
-            // Pre-approved-template instance (Change Management §5.1):
-            // the audit trail shows WHY no human approved this
-            // instance — a standard change with no approval instance
-            // at all would be indistinguishable from a bypass.
-            let tpl = template_row.as_ref().unwrap();
-            let inst_id = crypto::new_uuid();
-            let policy = json!({
-                "type": "pre-approved-template",
-                "templateId": tpl.id,
-                "templateVersion": tpl.version,
-                "preApprovedBy": tpl.created_by,
-                "approvalPolicyId": tpl.approval_policy_id,
-            });
-            conn.execute(
-                "INSERT INTO itsm_change_approvals(id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, requested_by, requested_at, decided_at, decided_by, pre_approved_template, template_id, template_version) VALUES (?1, ?2, 'pre-approved-template', ?3, 'approved', 0, '[]', '[]', ?4, ?5, ?5, ?6, 1, ?7, ?8)",
-                params![inst_id, change_id, policy.to_string(), ctx_username, now, tpl.created_by, tpl.id, tpl.version],
-            )
-            .map_err(ApiError::from)?;
-            approval_instance_id = Some(inst_id);
+            approval_instance_id = Some(crypto::new_uuid());
         }
         instance_id_holder.set(approval_instance_id.clone());
         conn.execute(
@@ -6003,6 +6040,26 @@ fn create_change_inner(
             ],
         )
         .map_err(ApiError::from)?;
+        if pre_approved {
+            // Pre-approved-template instance (Change Management §5.1):
+            // the audit trail shows WHY no human approved this
+            // instance — a standard change with no approval instance
+            // at all would be indistinguishable from a bypass.
+            let tpl = template_row.as_ref().unwrap();
+            let inst_id = approval_instance_id.clone().unwrap();
+            let policy = json!({
+                "type": "pre-approved-template",
+                "templateId": tpl.id,
+                "templateVersion": tpl.version,
+                "preApprovedBy": tpl.created_by,
+                "approvalPolicyId": tpl.approval_policy_id,
+            });
+            conn.execute(
+                "INSERT INTO itsm_change_approvals(id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, requested_by, requested_at, decided_at, decided_by, pre_approved_template, template_id, template_version) VALUES (?1, ?2, 'pre-approved-template', ?3, 'approved', 0, '[]', '[]', ?4, ?5, ?5, ?6, 1, ?7, ?8)",
+                params![inst_id, change_id, policy.to_string(), ctx_username, now, tpl.created_by, tpl.id, tpl.version],
+            )
+            .map_err(ApiError::from)?;
+        }
         // Backout declared not-applicable: rollback is honestly
         // not-supported from the start (never promised later).
         if backout_na {
@@ -6019,7 +6076,14 @@ fn create_change_inner(
             } else {
                 "relates-to"
             };
-            insert_link_row(conn, &change_id, "incident", inc_id, link_type, &ctx_username)?;
+            insert_link_row(
+                conn,
+                &change_id,
+                "incident",
+                inc_id,
+                link_type,
+                &ctx_username,
+            )?;
         }
         for pr in &linked_problems_c {
             insert_link_row(conn, &change_id, "problem", pr, "relates-to", &ctx_username)?;
@@ -6187,19 +6251,43 @@ fn pending_approval_requirements(row: &ChangeRow) -> Result<(), ApiError> {
     if row.risk_level.is_none() {
         missing.push("riskLevel");
     }
-    if row.risk_assessment.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if row
+        .risk_assessment
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
         missing.push("riskAssessment");
     }
-    if row.impact_assessment.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if row
+        .impact_assessment
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
         missing.push("impactAssessment");
     }
-    if row.implementation_plan.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if row
+        .implementation_plan
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
         missing.push("implementationPlan");
     }
-    if row.verification_plan.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if row
+        .verification_plan
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
         missing.push("verificationPlan");
     }
-    if row.backout_plan.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+    if row
+        .backout_plan
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
         && !row.backout_not_applicable
     {
         missing.push("backoutPlan (or backoutNotApplicable with a reason)");
@@ -6236,10 +6324,24 @@ fn closure_requirements(row: &ChangeRow) -> Result<(), ApiError> {
 
 pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.update", Some(PERM_CHANGE_WRITE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
-    for key in ["lifecycleState", "approvalState", "executionState", "verificationState", "rollbackState", "origin", "templateId", "templateVersion", "number", "id", "requesterId"] {
+    for key in [
+        "lifecycleState",
+        "approvalState",
+        "executionState",
+        "verificationState",
+        "rollbackState",
+        "origin",
+        "templateId",
+        "templateVersion",
+        "requesterId",
+    ] {
         if params.get(key).is_some() {
             return Err(ApiError::validation(format!(
                 "{key} is engine-managed or immutable and cannot be set by update"
@@ -6250,13 +6352,15 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     if state.is_terminal() {
         return Err(ApiError::validation(format!(
             "Change {} is terminal ({}) and cannot be edited",
-            row.number,
-            row.lifecycle_state
+            row.number, row.lifecycle_state
         )));
     }
     if matches!(
         state,
-        ChangeState::InExecution | ChangeState::Executed | ChangeState::Verified | ChangeState::Failed
+        ChangeState::InExecution
+            | ChangeState::Executed
+            | ChangeState::Verified
+            | ChangeState::Failed
     ) {
         return Err(ApiError::validation(format!(
             "Change {} is {} and cannot be edited directly; use rework (executed → in-execution) or a new change",
@@ -6268,10 +6372,7 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         Some(t) => Some(valid_text(t, "title", 500)?),
         None => None,
     };
-    let new_description = match p_opt_str(params, "description") {
-        Some(d) => Some(d.trim().to_string()),
-        None => None,
-    };
+    let new_description = p_opt_str(params, "description").map(|d| d.trim().to_string());
     let new_risk = match p_opt_str(params, "riskLevel") {
         Some(r) => {
             if !RISK_LEVELS.contains(&r) {
@@ -6302,26 +6403,36 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let new_verif_plan = p_opt_str(params, "verificationPlan").map(|s| s.trim().to_string());
     let new_backout = p_opt_str(params, "backoutPlan").map(|s| s.trim().to_string());
     let new_backout_na = params.get("backoutNotApplicable").and_then(|v| v.as_bool());
-    let new_backout_na_reason = p_opt_str(params, "backoutNotApplicableReason").map(|s| s.to_string());
-    let (new_start, new_end, new_tz) = match (params.get("scheduledStart"), params.get("scheduledEnd")) {
-        (None, None) => (None, None, p_opt_str(params, "windowTimezone").map(|s| s.to_string())),
-        _ => {
-            let start = p_opt_str(params, "scheduledStart").map(|s| s.to_string());
-            let end = p_opt_str(params, "scheduledEnd").map(|s| s.to_string());
-            // A partial window edit reuses the stored other end.
-            let start = start.or_else(|| row.scheduled_start.clone());
-            let end = end.or_else(|| row.scheduled_end.clone());
-            let mut merged = params.clone();
-            if let Some(s) = &start {
-                merged["scheduledStart"] = json!(s);
+    let new_backout_na_reason =
+        p_opt_str(params, "backoutNotApplicableReason").map(|s| s.to_string());
+    let (new_start, new_end, new_tz) =
+        match (params.get("scheduledStart"), params.get("scheduledEnd")) {
+            (None, None) => (
+                None,
+                None,
+                p_opt_str(params, "windowTimezone").map(|s| s.to_string()),
+            ),
+            _ => {
+                let start = p_opt_str(params, "scheduledStart").map(|s| s.to_string());
+                let end = p_opt_str(params, "scheduledEnd").map(|s| s.to_string());
+                // A partial window edit reuses the stored other end.
+                let start = start.or_else(|| row.scheduled_start.clone());
+                let end = end.or_else(|| row.scheduled_end.clone());
+                let mut merged = params.clone();
+                if let Some(s) = &start {
+                    merged["scheduledStart"] = json!(s);
+                }
+                if let Some(e) = &end {
+                    merged["scheduledEnd"] = json!(e);
+                }
+                let (s, e, _) = validate_window(&merged)?;
+                (
+                    s,
+                    e,
+                    p_opt_str(params, "windowTimezone").map(|s| s.to_string()),
+                )
             }
-            if let Some(e) = &end {
-                merged["scheduledEnd"] = json!(e);
-            }
-            let (s, e, _) = validate_window(&merged)?;
-            (s, e, p_opt_str(params, "windowTimezone").map(|s| s.to_string()))
-        }
-    };
+        };
     let new_unscheduled = params.get("unscheduled").and_then(|v| v.as_bool());
     let new_steps = match params.get("steps") {
         Some(_) => {
@@ -6420,98 +6531,220 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     }
     let changed_fields: Vec<String> = {
         let mut f: Vec<String> = Vec::new();
-        if new_title.is_some() { f.push("title".to_string()); }
-        if new_description.is_some() { f.push("description".to_string()); }
-        if new_risk.is_some() { f.push("riskLevel".to_string()); }
-        if new_change_type.is_some() { f.push("changeType".to_string()); }
-        if new_ci_ids.is_some() { f.push("configurationItemIds".to_string()); }
-        if new_no_ci.is_some() { f.push("noCi".to_string()); }
-        if new_impl.is_some() { f.push("implementationPlan".to_string()); }
-        if new_risk_assessment.is_some() { f.push("riskAssessment".to_string()); }
-        if new_impact.is_some() { f.push("impactAssessment".to_string()); }
-        if new_verif_plan.is_some() { f.push("verificationPlan".to_string()); }
-        if new_backout.is_some() { f.push("backoutPlan".to_string()); }
-        if new_start.is_some() { f.push("scheduledStart".to_string()); }
-        if new_end.is_some() { f.push("scheduledEnd".to_string()); }
-        if new_steps.is_some() { f.push("steps".to_string()); }
-        if new_policy.is_some() { f.push("approvalPolicy".to_string()); }
+        if new_title.is_some() {
+            f.push("title".to_string());
+        }
+        if new_description.is_some() {
+            f.push("description".to_string());
+        }
+        if new_risk.is_some() {
+            f.push("riskLevel".to_string());
+        }
+        if new_change_type.is_some() {
+            f.push("changeType".to_string());
+        }
+        if new_ci_ids.is_some() {
+            f.push("configurationItemIds".to_string());
+        }
+        if new_no_ci.is_some() {
+            f.push("noCi".to_string());
+        }
+        if new_impl.is_some() {
+            f.push("implementationPlan".to_string());
+        }
+        if new_risk_assessment.is_some() {
+            f.push("riskAssessment".to_string());
+        }
+        if new_impact.is_some() {
+            f.push("impactAssessment".to_string());
+        }
+        if new_verif_plan.is_some() {
+            f.push("verificationPlan".to_string());
+        }
+        if new_backout.is_some() {
+            f.push("backoutPlan".to_string());
+        }
+        if new_start.is_some() {
+            f.push("scheduledStart".to_string());
+        }
+        if new_end.is_some() {
+            f.push("scheduledEnd".to_string());
+        }
+        if new_steps.is_some() {
+            f.push("steps".to_string());
+        }
+        if new_policy.is_some() {
+            f.push("approvalPolicy".to_string());
+        }
         f
     };
-    if changed_fields.is_empty() && new_tz.is_none() && new_no_ci_reason.is_none() && new_backout_na.is_none() && new_backout_na_reason.is_none() && new_unscheduled.is_none() {
-        return Err(ApiError::validation("update_change: no editable fields supplied"));
+    if changed_fields.is_empty()
+        && new_tz.is_none()
+        && new_no_ci_reason.is_none()
+        && new_backout_na.is_none()
+        && new_backout_na_reason.is_none()
+        && new_unscheduled.is_none()
+    {
+        return Err(ApiError::validation(
+            "update_change: no editable fields supplied",
+        ));
     }
     let row_id = row.id.clone();
     let row_number = row.number.clone();
-    let revalidation_needed =
-        !material_changed.is_empty() && matches!(state, ChangeState::Approved | ChangeState::Scheduled);
+    let revalidation_needed = !material_changed.is_empty()
+        && matches!(state, ChangeState::Approved | ChangeState::Scheduled);
     let material_list = material_changed.join(", ");
     let corr = correlation_from(params);
     let ctx_username = ctx.username.clone();
     in_tx(engine, |engine| {
         let conn = &engine.conn;
         if let Some(v) = &new_title {
-            conn.execute("UPDATE itsm_changes SET title = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET title = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_description {
-            conn.execute("UPDATE itsm_changes SET description = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET description = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_risk {
-            conn.execute("UPDATE itsm_changes SET risk_level = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET risk_level = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_change_type {
-            conn.execute("UPDATE itsm_changes SET change_type = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET change_type = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_ci_ids {
-            conn.execute("UPDATE itsm_changes SET configuration_item_ids_json = ?1 WHERE id = ?2", params![to_json_array(v), row_id]).map_err(ApiError::from)?;
-            conn.execute("DELETE FROM itsm_change_links WHERE change_id = ?1 AND target_type = 'ci'", params![row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET configuration_item_ids_json = ?1 WHERE id = ?2",
+                params![to_json_array(v), row_id],
+            )
+            .map_err(ApiError::from)?;
+            conn.execute(
+                "DELETE FROM itsm_change_links WHERE change_id = ?1 AND target_type = 'ci'",
+                params![row_id],
+            )
+            .map_err(ApiError::from)?;
             for ci in v {
                 insert_link_row(conn, &row_id, "ci", ci, "depends-on", &ctx_username)?;
             }
         }
         if let Some(v) = new_no_ci {
-            conn.execute("UPDATE itsm_changes SET no_ci = ?1 WHERE id = ?2", params![if v { 1 } else { 0 }, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET no_ci = ?1 WHERE id = ?2",
+                params![if v { 1 } else { 0 }, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_no_ci_reason {
-            conn.execute("UPDATE itsm_changes SET no_ci_reason = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET no_ci_reason = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_impl {
-            conn.execute("UPDATE itsm_changes SET implementation_plan = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET implementation_plan = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_risk_assessment {
-            conn.execute("UPDATE itsm_changes SET risk_assessment = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET risk_assessment = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_impact {
-            conn.execute("UPDATE itsm_changes SET impact_assessment = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET impact_assessment = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_verif_plan {
-            conn.execute("UPDATE itsm_changes SET verification_plan = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET verification_plan = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_backout {
-            conn.execute("UPDATE itsm_changes SET backout_plan = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET backout_plan = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = new_backout_na {
-            conn.execute("UPDATE itsm_changes SET backout_not_applicable = ?1 WHERE id = ?2", params![if v { 1 } else { 0 }, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET backout_not_applicable = ?1 WHERE id = ?2",
+                params![if v { 1 } else { 0 }, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_backout_na_reason {
-            conn.execute("UPDATE itsm_changes SET backout_not_applicable_reason = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET backout_not_applicable_reason = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_start {
-            conn.execute("UPDATE itsm_changes SET scheduled_start = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET scheduled_start = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_end {
-            conn.execute("UPDATE itsm_changes SET scheduled_end = ?1 WHERE id = ?2", params![v, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET scheduled_end = ?1 WHERE id = ?2",
+                params![v, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_tz {
-            conn.execute("UPDATE itsm_changes SET window_timezone = ?1 WHERE id = ?2", params![valid_timezone(v)?, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET window_timezone = ?1 WHERE id = ?2",
+                params![valid_timezone(v)?, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = new_unscheduled {
-            conn.execute("UPDATE itsm_changes SET unscheduled = ?1 WHERE id = ?2", params![if v { 1 } else { 0 }, row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET unscheduled = ?1 WHERE id = ?2",
+                params![if v { 1 } else { 0 }, row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(v) = &new_policy {
-            conn.execute("UPDATE itsm_changes SET approval_policy_json = ?1 WHERE id = ?2", params![v.to_string(), row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "UPDATE itsm_changes SET approval_policy_json = ?1 WHERE id = ?2",
+                params![v.to_string(), row_id],
+            )
+            .map_err(ApiError::from)?;
         }
         if let Some(s) = &new_steps {
-            conn.execute("DELETE FROM itsm_change_steps WHERE change_id = ?1", params![row_id]).map_err(ApiError::from)?;
+            conn.execute(
+                "DELETE FROM itsm_change_steps WHERE change_id = ?1",
+                params![row_id],
+            )
+            .map_err(ApiError::from)?;
             insert_steps(conn, &row_id, s)?;
         }
         if becomes_normal {
@@ -6646,7 +6879,13 @@ fn do_schedule(
     if !blocking.is_empty() && !override_ok {
         let names: Vec<String> = blocking
             .iter()
-            .map(|c| format!("{} ({})", c.kind, c.other_number.clone().unwrap_or_default()))
+            .map(|c| {
+                format!(
+                    "{} ({})",
+                    c.kind,
+                    c.other_number.clone().unwrap_or_default()
+                )
+            })
             .collect();
         return Err(ApiError::validation(format!(
             "Cannot schedule: unresolved conflicts: {}. Pass overrideConflicts=true with overrideReason to accept them explicitly (audited).",
@@ -6769,7 +7008,10 @@ fn do_close(
     params: &Value,
 ) -> Result<(), ApiError> {
     closure_requirements(row)?;
-    if !matches!(row.rollback_state.as_str(), "not-required" | "completed" | "not-supported") {
+    if !matches!(
+        row.rollback_state.as_str(),
+        "not-required" | "completed" | "not-supported"
+    ) {
         return Err(ApiError::validation(format!(
             "Cannot close: rollback state is '{}' — resolve the rollback (completed, or confirmed not needed) before closure",
             row.rollback_state
@@ -6820,7 +7062,11 @@ fn do_close(
 
 pub fn transition_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.transition", Some(PERM_CHANGE_WRITE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     let _ = refresh_approval_expiry(engine, &row)?;
@@ -6890,7 +7136,13 @@ pub fn transition_change(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 )?;
                 Ok(())
             })?;
-            let _ = engine.audit(&ctx.username, "itsm.change.rework", &row_id, "success", &reason);
+            let _ = engine.audit(
+                &ctx.username,
+                "itsm.change.rework",
+                &row_id,
+                "success",
+                &reason,
+            );
         }
         (ChangeState::Failed, ChangeState::Draft) => {
             // Re-plan: return to draft as a new planning round; the
@@ -6915,7 +7167,14 @@ pub fn transition_change(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 )
                 .map_err(ApiError::from)?;
                 bump_change_version(conn, &row, &ctx_username)?;
-                add_change_activity(conn, &row_id, "replan", &ctx_username, "Re-planned from failed", "internal")?;
+                add_change_activity(
+                    conn,
+                    &row_id,
+                    "replan",
+                    &ctx_username,
+                    "Re-planned from failed",
+                    "internal",
+                )?;
                 enqueue_change_event(
                     conn,
                     &engine.instance_id,
@@ -6927,7 +7186,13 @@ pub fn transition_change(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 )?;
                 Ok(())
             })?;
-            let _ = engine.audit(&ctx.username, "itsm.change.replan", &row_id, "success", &reason);
+            let _ = engine.audit(
+                &ctx.username,
+                "itsm.change.replan",
+                &row_id,
+                "success",
+                &reason,
+            );
         }
         (ChangeState::Verified, ChangeState::Closed) => {
             do_close(engine, &ctx, &row, params)?;
@@ -6956,7 +7221,11 @@ pub fn request_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         "itsm.change.requestApproval",
         Some(PERM_CHANGE_WRITE),
     )?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     let _ = refresh_approval_expiry(engine, &row)?;
@@ -7100,10 +7369,15 @@ pub fn request_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     change_json(engine, &row)
 }
 
-/// Is a decider slot decided? A slot counts as decided when the
-/// named decider decided, or when their recorded delegate decided.
-fn slot_decided(decisions: &[Value], slot_user: &str) -> Option<Value> {
+/// Is a decider slot decided in the given step? A slot counts as
+/// decided when the named decider decided, or when their recorded
+/// delegate decided. Scoped to the step: a decision from an earlier
+/// sequential step must not satisfy a later step.
+fn slot_decided(decisions: &[Value], slot_user: &str, step: i64) -> Option<Value> {
     for d in decisions {
+        if d["stepIndex"].as_i64() != Some(step) {
+            continue;
+        }
         if d["decider"].as_str() == Some(slot_user) {
             return Some(d.clone());
         }
@@ -7138,10 +7412,9 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         check_change_owned(&row)?;
         let _ = refresh_approval_expiry(engine, &row)?;
         let row = load_change(&engine.conn, &row.id, false)?;
-        let inst_id = row
-            .approval_instance_id
-            .clone()
-            .ok_or_else(|| ApiError::validation(format!("Change {} has no approval instance", row.number)))?;
+        let inst_id = row.approval_instance_id.clone().ok_or_else(|| {
+            ApiError::validation(format!("Change {} has no approval instance", row.number))
+        })?;
         let inst = load_approval(&engine.conn, &inst_id)?
             .ok_or_else(|| ApiError::validation("Approval instance not found"))?;
         (row, inst)
@@ -7170,10 +7443,14 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     // in the Step 3 list): records the delegation, decides nothing.
     if let Some(delegate_to) = p_opt_str(params, "delegateTo") {
         let delegator = ctx.username.clone();
-        if !step_deciders.contains(&delegator) && !delegations.iter().any(|d| d["to"].as_str() == Some(&delegator)) {
-            return Err(ApiError::denied(format!(
-                "Only a decider of the current step may delegate this approval (SoD R5)"
-            )));
+        if !step_deciders.contains(&delegator)
+            && !delegations
+                .iter()
+                .any(|d| d["to"].as_str() == Some(&delegator))
+        {
+            return Err(ApiError::denied(
+                "Only a decider of the current step may delegate this approval (SoD R5)",
+            ));
         }
         if delegate_to == row.requester_id {
             let _ = engine.audit(
@@ -7209,11 +7486,17 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         let row_id = row.id.clone();
         let ctx_username = ctx.username.clone();
         in_tx(engine, |engine| {
-            engine.conn.execute(
-                "UPDATE itsm_change_approvals SET delegations_json = ?1 WHERE id = ?2",
-                params![serde_json::to_string(&new_delegations).unwrap_or_else(|_| "[]".to_string()), inst_id],
-            )
-            .map_err(ApiError::from)?;
+            engine
+                .conn
+                .execute(
+                    "UPDATE itsm_change_approvals SET delegations_json = ?1 WHERE id = ?2",
+                    params![
+                        serde_json::to_string(&new_delegations)
+                            .unwrap_or_else(|_| "[]".to_string()),
+                        inst_id
+                    ],
+                )
+                .map_err(ApiError::from)?;
             add_change_activity(
                 &engine.conn,
                 &row_id,
@@ -7237,9 +7520,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     // --- Decision ------------------------------------------------------
     let decision = p_str(params, "decision")?.to_string();
     if decision != "approve" && decision != "reject" {
-        return Err(ApiError::validation(
-            "decision must be approve or reject",
-        ));
+        return Err(ApiError::validation("decision must be approve or reject"));
     }
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
     let decider = ctx.username.clone();
@@ -7258,9 +7539,12 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     }
     // Eligibility: current-step decider, or a recorded delegate of one.
     let is_step_decider = step_deciders.contains(&decider);
-    let is_delegate = delegations
-        .iter()
-        .any(|d| d["to"].as_str() == Some(decider.as_str()) && step_deciders.iter().any(|s| Some(s.as_str()) == d["from"].as_str()));
+    let is_delegate = delegations.iter().any(|d| {
+        d["to"].as_str() == Some(decider.as_str())
+            && step_deciders
+                .iter()
+                .any(|s| Some(s.as_str()) == d["from"].as_str())
+    });
     if !is_step_decider && !is_delegate {
         let _ = engine.audit(
             &decider,
@@ -7284,7 +7568,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             .and_then(|d| d["from"].as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| decider.clone())
     };
-    if slot_decided(&decisions, &slot_user).is_some() {
+    if slot_decided(&decisions, &slot_user, current_step).is_some() {
         return Err(ApiError::validation(format!(
             "Approval step already decided by {slot_user}"
         )));
@@ -7294,7 +7578,10 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let row_number = row.number.clone();
     let decided_at = now_str();
     let step_count = policy_step_count(&policy);
-    let ptype = policy.get("type").and_then(|v| v.as_str()).unwrap_or("single");
+    let ptype = policy
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("single");
     in_tx(engine, |engine| {
         let conn = &engine.conn;
         conn.execute(
@@ -7321,16 +7608,21 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "parallel" => {
                 if decision == "reject" {
                     Some("rejected")
-                } else if step_deciders
-                    .iter()
-                    .all(|s| slot_decided(&all_decisions, s).map(|d| d["decision"].as_str() == Some("approve")).unwrap_or(false))
-                {
+                } else if step_deciders.iter().all(|s| {
+                    slot_decided(&all_decisions, s, current_step)
+                        .map(|d| d["decision"].as_str() == Some("approve"))
+                        .unwrap_or(false)
+                }) {
                     Some("approved")
                 } else {
                     None
                 }
             }
-            _ => Some(if decision == "approve" { "approved" } else { "rejected" }),
+            _ => Some(if decision == "approve" {
+                "approved"
+            } else {
+                "rejected"
+            }),
         };
         match outcome {
             Some("approved") => {
@@ -7444,12 +7736,13 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         let change_id = inst["changeId"].as_str().unwrap_or("").to_string();
         (load_change(&engine.conn, &change_id, false)?, inst)
     } else {
-        let key = p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string();
+        let key = p_str(params, "id")
+            .or_else(|_| p_str(params, "number"))?
+            .to_string();
         let row = load_change(&engine.conn, &key, false)?;
-        let inst_id = row
-            .approval_instance_id
-            .clone()
-            .ok_or_else(|| ApiError::validation(format!("Change {} has no approval instance", row.number)))?;
+        let inst_id = row.approval_instance_id.clone().ok_or_else(|| {
+            ApiError::validation(format!("Change {} has no approval instance", row.number))
+        })?;
         let inst = load_approval(&engine.conn, &inst_id)?
             .ok_or_else(|| ApiError::validation("Approval instance not found"))?;
         (row, inst)
@@ -7461,7 +7754,12 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Approval instance is '{state}' and cannot be revoked",
         )));
     }
-    if row.state().is_terminal() || matches!(row.state(), ChangeState::InExecution | ChangeState::Executed | ChangeState::Verified) {
+    if row.state().is_terminal()
+        || matches!(
+            row.state(),
+            ChangeState::InExecution | ChangeState::Executed | ChangeState::Verified
+        )
+    {
         return Err(ApiError::validation(format!(
             "Change {} is {} — its approval can no longer be revoked (execution has begun or the change is terminal)",
             row.number, row.lifecycle_state
@@ -7486,7 +7784,11 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             params![ctx_username, reason, inst_id],
         )
         .map_err(ApiError::from)?;
-        let approval_state = if return_to == "draft" { "not-required" } else { "pending" };
+        let approval_state = if return_to == "draft" {
+            "not-required"
+        } else {
+            "pending"
+        };
         conn.execute(
             "UPDATE itsm_changes SET lifecycle_state = ?1, approval_state = ?2 WHERE id = ?3",
             params![return_to, approval_state, row_id],
@@ -7525,7 +7827,11 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
 
 pub fn schedule_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.schedule", Some(PERM_CHANGE_WRITE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     let _ = refresh_approval_expiry(engine, &row)?;
@@ -7569,9 +7875,17 @@ pub fn schedule_change(engine: &Engine, params: &Value) -> Result<Value, ApiErro
 }
 
 pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.change.checkConflicts", Some(PERM_CHANGE_READ))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
-    let (start, end) = match (p_opt_str(params, "scheduledStart"), p_opt_str(params, "scheduledEnd")) {
+    let ctx =
+        engine.require_session(params, "itsm.change.checkConflicts", Some(PERM_CHANGE_READ))?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
+    let (start, end) = match (
+        p_opt_str(params, "scheduledStart"),
+        p_opt_str(params, "scheduledEnd"),
+    ) {
         (Some(s), Some(e)) => {
             parse_instant(s)?;
             parse_instant(e)?;
@@ -7591,16 +7905,22 @@ pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let ctx_username = ctx.username.clone();
     let row_id = row.id.clone();
     in_tx(engine, |engine| {
-        engine.conn.execute(
-            "UPDATE itsm_changes SET conflict_checked_at = ?1 WHERE id = ?2",
-            params![now_str(), row_id],
-        )
-        .map_err(ApiError::from)?;
+        engine
+            .conn
+            .execute(
+                "UPDATE itsm_changes SET conflict_checked_at = ?1 WHERE id = ?2",
+                params![now_str(), row_id],
+            )
+            .map_err(ApiError::from)?;
         bump_change_version(&engine.conn, &row, &ctx_username)?;
         Ok(())
     })?;
     let blocked = conflicts.iter().any(|c| c.kind == "freeze-overlap")
-        || conflicts.iter().any(|c| c.kind == "ci-overlap" || c.kind == "maintenance-overlap" || c.kind == "approval-deadline");
+        || conflicts.iter().any(|c| {
+            c.kind == "ci-overlap"
+                || c.kind == "maintenance-overlap"
+                || c.kind == "approval-deadline"
+        });
     Ok(json!({
         "changeId": row.id,
         "number": row.number,
@@ -7695,7 +8015,10 @@ fn execution_gate(
     }
     if !matches!(
         state,
-        ChangeState::Scheduled | ChangeState::Approved | ChangeState::Draft | ChangeState::PendingApproval
+        ChangeState::Scheduled
+            | ChangeState::Approved
+            | ChangeState::Draft
+            | ChangeState::PendingApproval
     ) {
         return Err(ApiError::validation(format!(
             "Execution refused: change {} is {} (execution runs from scheduled/approved, or draft/pending-approval for an emergency retrospective)",
@@ -7739,7 +8062,13 @@ fn execution_gate(
         if !open_other.is_empty() {
             let names: Vec<String> = open_other
                 .iter()
-                .map(|c| format!("{} ({})", c.kind, c.other_number.clone().unwrap_or_default()))
+                .map(|c| {
+                    format!(
+                        "{} ({})",
+                        c.kind,
+                        c.other_number.clone().unwrap_or_default()
+                    )
+                })
                 .collect();
             return Err(ApiError::validation(format!(
                 "Execution refused: conflicts appeared after scheduling: {}",
@@ -7756,7 +8085,9 @@ fn execution_gate(
     // Dry-run passed where applicable: required when any step declares
     // dry-run support; a failed dry-run blocks execution.
     let steps = change_steps_of(&engine.conn, &row.id)?;
-    let dry_applies = steps.iter().any(|s| s["dryRunSupported"].as_bool().unwrap_or(true));
+    let dry_applies = steps
+        .iter()
+        .any(|s| s["dryRunSupported"].as_bool().unwrap_or(true));
     if dry_applies {
         match &row.dry_run_result_json {
             Some(j) => {
@@ -7778,8 +8109,16 @@ fn execution_gate(
         }
     }
     // Backup taken where applicable.
-    let backup_applies = steps.iter().any(|s| s["backupSupported"].as_bool().unwrap_or(true));
-    if backup_applies && row.backup_ref.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    let backup_applies = steps
+        .iter()
+        .any(|s| s["backupSupported"].as_bool().unwrap_or(true));
+    if backup_applies
+        && row
+            .backup_ref
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
         return Err(ApiError::validation(
             "Execution refused: no backup recorded (backup before apply is the default where it applies — use itsm.change.recordBackup first)",
         ));
@@ -7844,7 +8183,11 @@ fn execution_gate(
 }
 
 pub fn start_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.change.startPrecheck", Some(PERM_CHANGE_EXECUTE))?;
+    let ctx = engine.require_session(
+        params,
+        "itsm.change.startPrecheck",
+        Some(PERM_CHANGE_EXECUTE),
+    )?;
     let row = load_change_simple(engine, params)?;
     if !matches!(row.state(), ChangeState::Approved | ChangeState::Scheduled) {
         return Err(ApiError::validation(format!(
@@ -7858,7 +8201,9 @@ pub fn start_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiError
         .cloned()
         .unwrap_or_default();
     if checks.is_empty() || checks.len() > 100 {
-        return Err(ApiError::validation("startPrecheck requires 1-100 checks [{name, required?}]"));
+        return Err(ApiError::validation(
+            "startPrecheck requires 1-100 checks [{name, required?}]",
+        ));
     }
     let corr = correlation_from(params);
     let row_id = row.id.clone();
@@ -7896,7 +8241,13 @@ pub fn start_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiError
         )?;
         Ok(())
     })?;
-    let _ = engine.audit(&ctx.username, "itsm.change.precheck.start", &row_id, "success", "");
+    let _ = engine.audit(
+        &ctx.username,
+        "itsm.change.precheck.start",
+        &row_id,
+        "success",
+        "",
+    );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
 }
@@ -7918,9 +8269,13 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         .get("results")
         .and_then(|v| v.as_array())
         .cloned()
-        .ok_or_else(|| ApiError::validation("completePrecheck requires results [{name, result, evidence?}]"))?;
+        .ok_or_else(|| {
+            ApiError::validation("completePrecheck requires results [{name, result, evidence?}]")
+        })?;
     if results.is_empty() {
-        return Err(ApiError::validation("completePrecheck requires at least one result"));
+        return Err(ApiError::validation(
+            "completePrecheck requires at least one result",
+        ));
     }
     let corr = correlation_from(params);
     let row_id = row.id.clone();
@@ -7935,12 +8290,15 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ApiError::validation("each precheck result requires a name"))?;
-            let result = r
-                .get("result")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ApiError::validation("each precheck result requires result (passed|failed|not-applicable)"))?;
+            let result = r.get("result").and_then(|v| v.as_str()).ok_or_else(|| {
+                ApiError::validation(
+                    "each precheck result requires result (passed|failed|not-applicable)",
+                )
+            })?;
             if !["passed", "failed", "not-applicable"].contains(&result) {
-                return Err(ApiError::validation(format!("Unknown precheck result: {result}")));
+                return Err(ApiError::validation(format!(
+                    "Unknown precheck result: {result}"
+                )));
             }
             let evidence = r.get("evidence").and_then(|v| v.as_str()).unwrap_or("");
             let required: i64 = conn
@@ -7965,7 +8323,14 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         let passed = failed_required.is_empty();
         conn.execute(
             "UPDATE itsm_changes SET execution_state = ?1 WHERE id = ?2",
-            params![if passed { "precheck-passed" } else { "precheck-failed" }, row_id],
+            params![
+                if passed {
+                    "precheck-passed"
+                } else {
+                    "precheck-failed"
+                },
+                row_id
+            ],
         )
         .map_err(ApiError::from)?;
         bump_change_version(conn, &row, &ctx_username)?;
@@ -7985,14 +8350,22 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         "itsm.change.precheck.complete",
         &row_id,
         "success",
-        if failed_required.is_empty() { "pass" } else { "fail" },
+        if failed_required.is_empty() {
+            "pass"
+        } else {
+            "fail"
+        },
     );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
 }
 
 pub fn record_backup(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.change.recordBackup", Some(PERM_CHANGE_EXECUTE))?;
+    let ctx = engine.require_session(
+        params,
+        "itsm.change.recordBackup",
+        Some(PERM_CHANGE_EXECUTE),
+    )?;
     let row = load_change_simple(engine, params)?;
     if row.state().is_terminal() {
         return Err(ApiError::validation(format!(
@@ -8024,7 +8397,13 @@ pub fn record_backup(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         )?;
         Ok(())
     })?;
-    let _ = engine.audit(&ctx.username, "itsm.change.backup.record", &row_id, "success", "");
+    let _ = engine.audit(
+        &ctx.username,
+        "itsm.change.backup.record",
+        &row_id,
+        "success",
+        "",
+    );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
 }
@@ -8049,7 +8428,11 @@ pub fn dry_run_change(engine: &Engine, params: &Value) -> Result<Value, ApiError
         let passed = params
             .get("passed")
             .and_then(|v| v.as_bool())
-            .ok_or_else(|| ApiError::validation("dryRun requires passed (boolean) or notSupported=true with a reason"))?;
+            .ok_or_else(|| {
+                ApiError::validation(
+                    "dryRun requires passed (boolean) or notSupported=true with a reason",
+                )
+            })?;
         let diff = p_opt_str(params, "diff").unwrap_or("").to_string();
         json!({"passed": passed, "notSupported": false, "diff": diff, "runAt": now_str(), "runBy": ctx.username})
     };
@@ -8081,7 +8464,13 @@ pub fn dry_run_change(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "itsm.change.dryrun",
         &row_id,
         "success",
-        if not_supported { "not-supported" } else if result["passed"] == true { "passed" } else { "failed" },
+        if not_supported {
+            "not-supported"
+        } else if result["passed"] == true {
+            "passed"
+        } else {
+            "failed"
+        },
     );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
@@ -8089,7 +8478,11 @@ pub fn dry_run_change(engine: &Engine, params: &Value) -> Result<Value, ApiError
 
 pub fn execute_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.execute", Some(PERM_CHANGE_EXECUTE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     let _ = refresh_approval_expiry(engine, &row)?;
     let row = load_change(&engine.conn, &row.id, false)?;
@@ -8103,7 +8496,9 @@ pub fn execute_change(engine: &Engine, params: &Value) -> Result<Value, ApiError
         .map(|s| s.starts_with("POLICY-VIOLATION"))
         .unwrap_or(false);
     let retrospective_clean = retrospective.clone().map(|s| {
-        s.strip_prefix("POLICY-VIOLATION: ").unwrap_or(&s).to_string()
+        s.strip_prefix("POLICY-VIOLATION: ")
+            .unwrap_or(&s)
+            .to_string()
     });
     in_tx(engine, |engine| {
         let conn = &engine.conn;
@@ -8219,20 +8614,29 @@ pub fn record_execution(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         .get("steps")
         .and_then(|v| v.as_array())
         .cloned()
-        .ok_or_else(|| ApiError::validation("recordExecution requires steps [{position, outcome, detail?, failureKind?}]"))?;
+        .ok_or_else(|| {
+            ApiError::validation(
+                "recordExecution requires steps [{position, outcome, detail?, failureKind?}]",
+            )
+        })?;
     if steps.is_empty() {
-        return Err(ApiError::validation("recordExecution requires at least one step outcome"));
+        return Err(ApiError::validation(
+            "recordExecution requires at least one step outcome",
+        ));
     }
     let mut any_failed = false;
     let mut first_failure_kind: Option<String> = None;
     let mut first_failure_note: Option<String> = None;
     for s in &steps {
-        let outcome = s
-            .get("outcome")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ApiError::validation("each step outcome requires outcome (success|failed|skipped-with-reason)"))?;
+        let outcome = s.get("outcome").and_then(|v| v.as_str()).ok_or_else(|| {
+            ApiError::validation(
+                "each step outcome requires outcome (success|failed|skipped-with-reason)",
+            )
+        })?;
         if !["success", "failed", "skipped-with-reason"].contains(&outcome) {
-            return Err(ApiError::validation(format!("Unknown step outcome: {outcome}")));
+            return Err(ApiError::validation(format!(
+                "Unknown step outcome: {outcome}"
+            )));
         }
         if outcome == "failed" {
             any_failed = true;
@@ -8250,7 +8654,10 @@ pub fn record_execution(engine: &Engine, params: &Value) -> Result<Value, ApiErr
             if first_failure_kind.is_none() {
                 first_failure_kind = Some(kind.to_string());
                 first_failure_note = Some(
-                    s.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    s.get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 );
             }
         }
@@ -8344,21 +8751,23 @@ pub fn record_execution(engine: &Engine, params: &Value) -> Result<Value, ApiErr
 pub fn rollback_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.rollback", Some(PERM_CHANGE_EXECUTE))?;
     let row = load_change_simple(engine, params)?;
+    if row.rollback_state == "not-supported" {
+        return Err(ApiError::validation(
+            "Rollback is not supported for this change (rollbackState: not-supported) — the backout plan declared no rollback and the approval accepted that; no rollback is promised",
+        ));
+    }
     if !matches!(row.state(), ChangeState::Failed | ChangeState::Executed) {
         return Err(ApiError::validation(format!(
             "Rollback can only run from failed or executed; change {} is {}",
             row.number, row.lifecycle_state
         )));
     }
-    if row.rollback_state == "not-supported" {
-        return Err(ApiError::validation(
-            "Rollback is not supported for this change (rollbackState: not-supported) — the backout plan declared no rollback and the approval accepted that; no rollback is promised",
-        ));
-    }
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
     let outcome = p_str(params, "outcome")?.to_string();
     if outcome != "completed" && outcome != "failed" {
-        return Err(ApiError::validation("rollback outcome must be completed or failed"));
+        return Err(ApiError::validation(
+            "rollback outcome must be completed or failed",
+        ));
     }
     let corr = correlation_from(params);
     let row_id = row.id.clone();
@@ -8405,7 +8814,13 @@ pub fn rollback_change(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )?;
         Ok(())
     })?;
-    let _ = engine.audit(&ctx.username, "itsm.change.rollback", &row_id, "success", &reason);
+    let _ = engine.audit(
+        &ctx.username,
+        "itsm.change.rollback",
+        &row_id,
+        "success",
+        &reason,
+    );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
 }
@@ -8436,26 +8851,41 @@ pub fn verify_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         .get("checks")
         .and_then(|v| v.as_array())
         .cloned()
-        .ok_or_else(|| ApiError::validation("verify requires checks [{name, result, evidence?, reason?}]"))?;
+        .ok_or_else(|| {
+            ApiError::validation("verify requires checks [{name, result, evidence?, reason?}]")
+        })?;
     if checks.is_empty() {
-        return Err(ApiError::validation("verify requires at least one check result"));
+        return Err(ApiError::validation(
+            "verify requires at least one check result",
+        ));
     }
     let mut failed: Vec<String> = Vec::new();
     let mut recorded: Vec<Value> = Vec::new();
     for c in &checks {
-        let result = c
-            .get("result")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ApiError::validation("each verification check requires result (passed|failed|not-applicable)"))?;
+        let result = c.get("result").and_then(|v| v.as_str()).ok_or_else(|| {
+            ApiError::validation(
+                "each verification check requires result (passed|failed|not-applicable)",
+            )
+        })?;
         if !["passed", "failed", "not-applicable"].contains(&result) {
-            return Err(ApiError::validation(format!("Unknown verification result: {result}")));
+            return Err(ApiError::validation(format!(
+                "Unknown verification result: {result}"
+            )));
         }
         if result == "failed" {
             failed.push(
-                c.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                c.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
             );
         }
-        if result == "not-applicable" && c.get("reason").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
+        if result == "not-applicable"
+            && c.get("reason")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
             return Err(ApiError::validation(
                 "A check marked not-applicable requires a reason (a failed check cannot be marked not-applicable after the fact)",
             ));
@@ -8536,7 +8966,11 @@ pub fn verify_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
 
 pub fn close_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.close", Some(PERM_CHANGE_WRITE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     if row.state() != ChangeState::Verified {
@@ -8552,7 +8986,11 @@ pub fn close_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
 
 pub fn cancel_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.cancel", Some(PERM_CHANGE_WRITE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     if row.state().is_terminal() {
@@ -8570,10 +9008,18 @@ pub fn cancel_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
 // Comments / work notes / links / attachments / custom fields
 // ---------------------------------------------------------------------------
 
-pub fn add_change_comment(engine: &Engine, params: &Value, work_note: bool) -> Result<Value, ApiError> {
+pub fn add_change_comment(
+    engine: &Engine,
+    params: &Value,
+    work_note: bool,
+) -> Result<Value, ApiError> {
     let ctx = engine.require_session(
         params,
-        if work_note { "itsm.change.addWorkNote" } else { "itsm.change.addComment" },
+        if work_note {
+            "itsm.change.addWorkNote"
+        } else {
+            "itsm.change.addComment"
+        },
         Some(PERM_CHANGE_WRITE),
     )?;
     let row = load_change_simple(engine, params)?;
@@ -8589,11 +9035,7 @@ pub fn add_change_comment(engine: &Engine, params: &Value, work_note: bool) -> R
     } else {
         match p_opt_str(params, "visibility") {
             Some(v) if v == "internal" || v == "requester-visible" => v.to_string(),
-            Some(v) => {
-                return Err(ApiError::validation(format!(
-                    "Unknown visibility: {v}"
-                )))
-            }
+            Some(v) => return Err(ApiError::validation(format!("Unknown visibility: {v}"))),
             None => "internal".to_string(),
         }
     };
@@ -8641,11 +9083,8 @@ pub fn add_change_comment(engine: &Engine, params: &Value, work_note: bool) -> R
 }
 
 pub fn list_change_activities(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(
-        params,
-        "itsm.change.listActivities",
-        Some(PERM_CHANGE_READ),
-    )?;
+    let _ctx =
+        engine.require_session(params, "itsm.change.listActivities", Some(PERM_CHANGE_READ))?;
     let id_or_number = p_str(params, "id")
         .or_else(|_| p_str(params, "number"))?
         .to_string();
@@ -8702,19 +9141,15 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 ApiError::validation(format!("Linked incident not found: {target_id}"))
             })?;
         }
-        "problem" => {
-            if !valid_problem_ref(&target_id) {
-                return Err(ApiError::validation(format!(
-                    "Problem reference '{target_id}' is not valid (PRB-000001 or UUID); problems do not exist yet (Step 4), so the reference is stored, never resolved"
-                )));
-            }
+        "problem" if !valid_problem_ref(&target_id) => {
+            return Err(ApiError::validation(format!(
+                "Problem reference '{target_id}' is not valid (PRB-000001 or UUID); problems do not exist yet (Step 4), so the reference is stored, never resolved"
+            )));
         }
-        "request" => {
-            if !valid_request_ref(&target_id) {
-                return Err(ApiError::validation(format!(
-                    "Request reference '{target_id}' is not valid (REQ-000001 or UUID); requests do not exist yet (Step 4)"
-                )));
-            }
+        "request" if !valid_request_ref(&target_id) => {
+            return Err(ApiError::validation(format!(
+                "Request reference '{target_id}' is not valid (REQ-000001 or UUID); requests do not exist yet (Step 4)"
+            )));
         }
         _ => {} // CI: opaque reference; no CMDB until Step 4.
     }
@@ -8735,9 +9170,18 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         // Keep the denormalised id lists in sync for incident/problem/
         // request links.
         let (col, arr): (&str, Vec<String>) = match target_type.as_str() {
-            "incident" => ("linked_incident_ids_json", parse_str_array_json(&row.linked_incident_ids_json)),
-            "problem" => ("linked_problem_ids_json", parse_str_array_json(&row.linked_problem_ids_json)),
-            "request" => ("linked_request_ids_json", parse_str_array_json(&row.linked_request_ids_json)),
+            "incident" => (
+                "linked_incident_ids_json",
+                parse_str_array_json(&row.linked_incident_ids_json),
+            ),
+            "problem" => (
+                "linked_problem_ids_json",
+                parse_str_array_json(&row.linked_problem_ids_json),
+            ),
+            "request" => (
+                "linked_request_ids_json",
+                parse_str_array_json(&row.linked_request_ids_json),
+            ),
             _ => ("", Vec::new()),
         };
         if !col.is_empty() && !arr.contains(&target_id) {
@@ -8818,9 +9262,18 @@ pub fn remove_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiE
         )
         .map_err(ApiError::from)?;
         let (col, arr): (&str, Vec<String>) = match target_type.as_str() {
-            "incident" => ("linked_incident_ids_json", parse_str_array_json(&row.linked_incident_ids_json)),
-            "problem" => ("linked_problem_ids_json", parse_str_array_json(&row.linked_problem_ids_json)),
-            "request" => ("linked_request_ids_json", parse_str_array_json(&row.linked_request_ids_json)),
+            "incident" => (
+                "linked_incident_ids_json",
+                parse_str_array_json(&row.linked_incident_ids_json),
+            ),
+            "problem" => (
+                "linked_problem_ids_json",
+                parse_str_array_json(&row.linked_problem_ids_json),
+            ),
+            "request" => (
+                "linked_request_ids_json",
+                parse_str_array_json(&row.linked_request_ids_json),
+            ),
             _ => ("", Vec::new()),
         };
         if !col.is_empty() {
@@ -8843,24 +9296,33 @@ pub fn remove_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiE
         )?;
         Ok(())
     })?;
-    let _ = engine.audit(&ctx.username, "itsm.change.link.remove", &row_id, "success", "");
+    let _ = engine.audit(
+        &ctx.username,
+        "itsm.change.link.remove",
+        &row_id,
+        "success",
+        "",
+    );
     let row = load_change(&engine.conn, &row_id, false)?;
     change_json(engine, &row)
 }
 
 pub fn add_change_attachment(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.change.addAttachment", Some(PERM_CHANGE_WRITE))?;
+    let ctx =
+        engine.require_session(params, "itsm.change.addAttachment", Some(PERM_CHANGE_WRITE))?;
     let row = load_change_simple(engine, params)?;
     let file_name = valid_text(p_str(params, "fileName")?, "fileName", 255)?;
     let size_bytes = p_opt_i64(params, "sizeBytes").unwrap_or(0);
-    if size_bytes < 0 || size_bytes > MAX_ATTACHMENT_BYTES {
+    if !(0..=MAX_ATTACHMENT_BYTES).contains(&size_bytes) {
         return Err(ApiError::validation(format!(
             "sizeBytes must be between 0 and {MAX_ATTACHMENT_BYTES}"
         )));
     }
     let content_hash = p_opt_str(params, "contentHash").unwrap_or("").to_string();
     if !content_hash.is_empty() && !is_sha256_hex(&content_hash) {
-        return Err(ApiError::validation("contentHash must be a SHA-256 hex string"));
+        return Err(ApiError::validation(
+            "contentHash must be a SHA-256 hex string",
+        ));
     }
     // Metadata only (S-05): never file contents, never in outbox.
     let external_ref = valid_text(p_str(params, "externalRef")?, "externalRef", 2000)?;
@@ -8889,7 +9351,13 @@ pub fn add_change_attachment(engine: &Engine, params: &Value) -> Result<Value, A
         )?;
         Ok(())
     })?;
-    let _ = engine.audit(&ctx.username, "itsm.change.attachment.add", &row_id, "success", "");
+    let _ = engine.audit(
+        &ctx.username,
+        "itsm.change.attachment.add",
+        &row_id,
+        "success",
+        "",
+    );
     Ok(json!({
         "id": att_id, "changeId": row.id, "changeNumber": row.number,
         "fileName": file_name, "sizeBytes": size_bytes,
@@ -8951,7 +9419,11 @@ pub fn set_change_custom_field_value(engine: &Engine, params: &Value) -> Result<
 
 pub fn delete_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.delete", Some(PERM_RECORD_DELETE))?;
-    let row = load_change(&engine.conn, &p_str(params, "id").or_else(|_| p_str(params, "number"))?.to_string(), false)?;
+    let row = load_change(
+        &engine.conn,
+        p_str(params, "id").or_else(|_| p_str(params, "number"))?,
+        false,
+    )?;
     check_change_owned(&row)?;
     check_change_version(&row, params)?;
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
@@ -9044,11 +9516,8 @@ pub fn add_calendar_entry(engine: &Engine, params: &Value) -> Result<Value, ApiE
 }
 
 pub fn list_change_calendar(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(
-        params,
-        "itsm.change.listCalendar",
-        Some(PERM_CHANGE_READ),
-    )?;
+    let _ctx =
+        engine.require_session(params, "itsm.change.listCalendar", Some(PERM_CHANGE_READ))?;
     let now = chrono::Utc::now();
     let from = p_opt_str(params, "from")
         .map(|s| s.to_string())
@@ -9153,11 +9622,15 @@ pub fn create_change_template(engine: &Engine, params: &Value) -> Result<Value, 
             "A standard-change template requires at least one step",
         ));
     }
-    let verification_plan = p_opt_str(params, "verificationPlan").unwrap_or("").to_string();
+    let verification_plan = p_opt_str(params, "verificationPlan")
+        .unwrap_or("")
+        .to_string();
     let backout_plan = p_opt_str(params, "backoutPlan").unwrap_or("").to_string();
     let risk_level = p_opt_str(params, "riskLevel").unwrap_or("medium");
     if !RISK_LEVELS.contains(&risk_level) {
-        return Err(ApiError::validation(format!("Unknown riskLevel: {risk_level}")));
+        return Err(ApiError::validation(format!(
+            "Unknown riskLevel: {risk_level}"
+        )));
     }
     let allowed_ci_scope = parse_str_array(params, "allowedCiScope")?;
     let allowed_windows: Vec<Value> = params
@@ -9210,11 +9683,8 @@ pub fn create_change_template(engine: &Engine, params: &Value) -> Result<Value, 
 }
 
 pub fn list_change_templates(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(
-        params,
-        "itsm.change.listTemplates",
-        Some(PERM_CHANGE_READ),
-    )?;
+    let _ctx =
+        engine.require_session(params, "itsm.change.listTemplates", Some(PERM_CHANGE_READ))?;
     let include_inactive = p_bool(params, "includeInactive", false);
     let sql = if include_inactive {
         format!("SELECT {TEMPLATE_COLS} FROM itsm_change_templates t WHERE t.version = (SELECT MAX(version) FROM itsm_change_templates WHERE id = t.id) ORDER BY t.name ASC")
@@ -9233,11 +9703,7 @@ pub fn list_change_templates(engine: &Engine, params: &Value) -> Result<Value, A
 }
 
 pub fn get_change_template(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(
-        params,
-        "itsm.change.getTemplate",
-        Some(PERM_CHANGE_READ),
-    )?;
+    let _ctx = engine.require_session(params, "itsm.change.getTemplate", Some(PERM_CHANGE_READ))?;
     let id = p_str(params, "id")?.to_string();
     let version = p_opt_i64(params, "version");
     let tpl = load_template(&engine.conn, &id, version)?;
@@ -10537,5 +11003,202 @@ mod tests {
             json!({"sessionId": op, "lifecycleState": "bogus"}),
         );
         assert!(bad.is_err());
+    }
+
+    // ----- ITSM Step 3 (change management) unit tests -----
+
+    fn change_fixture_window() -> (String, String) {
+        let now = chrono::Utc::now();
+        let fmt =
+            |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        (
+            fmt(now - chrono::Duration::hours(1)),
+            fmt(now + chrono::Duration::hours(3)),
+        )
+    }
+
+    fn create_test_change(f: &Fixture, token: &str, risk: &str) -> Value {
+        let (start, end) = change_fixture_window();
+        f.call(
+            "itsm.change.create",
+            json!({
+                "sessionId": token,
+                "title": "Test change",
+                "description": "Test change body.",
+                "changeType": "normal",
+                "riskLevel": risk,
+                "riskAssessment": "Low blast radius.",
+                "impactAssessment": "Minimal.",
+                "implementationPlan": "Step one.",
+                "verificationPlan": "Check it.",
+                "backoutPlan": "Undo it.",
+                "configurationItemIds": ["ci-test-01"],
+                "scheduledStart": start,
+                "scheduledEnd": end,
+                "windowTimezone": "UTC",
+                "steps": [{"title": "Do it"}],
+            }),
+        )
+        .expect("create change in test")
+    }
+
+    #[test]
+    fn change_state_shape() {
+        assert_eq!(ChangeState::from_str("draft"), Some(ChangeState::Draft));
+        assert_eq!(
+            ChangeState::from_str("pending-approval"),
+            Some(ChangeState::PendingApproval)
+        );
+        assert_eq!(ChangeState::from_str("bogus"), None);
+        assert!(ChangeState::Closed.is_terminal());
+        assert!(ChangeState::Cancelled.is_terminal());
+        assert!(ChangeState::Rejected.is_terminal());
+        assert!(!ChangeState::Approved.is_terminal());
+        assert!(!ChangeState::Executed.is_terminal());
+        assert_eq!(risk_rank("low"), Some(1));
+        assert_eq!(risk_rank("critical"), Some(4));
+        assert_eq!(risk_rank("bogus"), None);
+        assert!(is_high_risk(Some("high")));
+        assert!(is_high_risk(Some("critical")));
+        assert!(!is_high_risk(Some("medium")));
+        assert!(!is_high_risk(None));
+    }
+
+    #[test]
+    fn change_approval_expiry_returns_change_to_draft_not_rejected() {
+        let f = Fixture::new();
+        let op = f.operator.clone();
+        let appr = f.approver.clone();
+        let ch = create_test_change(&f, &op, "low");
+        assert_eq!(ch["number"], "CHG-000001");
+        let ch = f
+            .call(
+                "itsm.change.requestApproval",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"],
+                    "policy": {"type": "single", "deciders": ["dan-approver"], "expiryMinutes": 1440}}),
+            )
+            .expect("request approval");
+        assert_eq!(ch["lifecycleState"], "pending-approval");
+        // Force the instance past its expiry (no wall-clock wait).
+        f.engine
+            .conn
+            .execute(
+                "UPDATE itsm_change_approvals SET expires_at = '2000-01-01T00:00:00Z' WHERE change_id = ?1",
+                sqlparams![ch["id"].as_str().unwrap()],
+            )
+            .unwrap();
+        // Any approval-gated operation triggers the lazy expiry.
+        let err = f
+            .call(
+                "itsm.change.decideApproval",
+                json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Too late."}),
+            )
+            .unwrap_err();
+        assert_eq!(err_code(&err), "\"VALIDATION_FAILED\"");
+        assert!(err.to_string().contains("expired"));
+        let ch = f
+            .call("itsm.change.get", json!({"sessionId": op, "id": ch["id"]}))
+            .expect("get change after expiry");
+        assert_eq!(ch["lifecycleState"], "draft");
+        assert_eq!(ch["approvalState"], "expired");
+        assert_eq!(ch["approval"]["state"], "expired");
+        // A fresh approval may be requested from draft.
+        let ch = f
+            .call(
+                "itsm.change.requestApproval",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"],
+                    "policy": {"type": "single", "deciders": ["dan-approver"], "expiryMinutes": 1440}}),
+            )
+            .expect("fresh approval after expiry");
+        assert_eq!(ch["lifecycleState"], "pending-approval");
+    }
+
+    #[test]
+    fn change_zero_eligible_executor_refused_for_high_risk() {
+        let f = Fixture::new();
+        let op = f.operator.clone();
+        let admin = f.admin.clone();
+        // Remove execute permission from the Operator role, so the
+        // only remaining execute holder is Admin.
+        f.engine
+            .conn
+            .execute(
+                "DELETE FROM role_permissions WHERE role = 'Network Engineer-Operator' AND permission = 'itsm.change:execute'",
+                [],
+            )
+            .unwrap();
+        let ch = create_test_change(&f, &op, "high");
+        let ch = f
+            .call(
+                "itsm.change.requestApproval",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"],
+                    "policy": {"type": "single", "deciders": ["alice-admin"], "expiryMinutes": 1440}}),
+            )
+            .expect("request approval");
+        let ch = f
+            .call(
+                "itsm.change.decideApproval",
+                json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Approved."}),
+            )
+            .expect("admin approves");
+        assert_eq!(ch["lifecycleState"], "approved");
+        let ch = f
+            .call(
+                "itsm.change.schedule",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"]}),
+            )
+            .expect("schedule");
+        // Dry-run + backup as admin (still holds execute).
+        f.call(
+            "itsm.change.dryRun",
+            json!({"sessionId": admin, "id": ch["id"], "passed": true}),
+        )
+        .expect("dry run");
+        f.call(
+            "itsm.change.recordBackup",
+            json!({"sessionId": admin, "id": ch["id"], "backupRef": "backup://x/1"}),
+        )
+        .expect("backup");
+        // Admin is the approver AND the only executor: the
+        // zero-eligible-executor check fires (VALIDATION_FAILED),
+        // not a silent reassignment.
+        let err = f
+            .call(
+                "itsm.change.execute",
+                json!({"sessionId": admin, "id": ch["id"]}),
+            )
+            .unwrap_err();
+        assert_eq!(err_code(&err), "\"VALIDATION_FAILED\"");
+        assert!(err.to_string().contains("No eligible executor distinct"));
+    }
+
+    #[test]
+    fn change_reject_is_terminal_and_reopen_is_refused() {
+        let f = Fixture::new();
+        let op = f.operator.clone();
+        let appr = f.approver.clone();
+        let ch = create_test_change(&f, &op, "low");
+        let ch = f
+            .call(
+                "itsm.change.requestApproval",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"],
+                    "policy": {"type": "single", "deciders": ["dan-approver"], "expiryMinutes": 1440}}),
+            )
+            .expect("request approval");
+        let ch = f
+            .call(
+                "itsm.change.decideApproval",
+                json!({"sessionId": appr, "id": ch["id"], "decision": "reject", "reason": "Too risky."}),
+            )
+            .expect("reject");
+        assert_eq!(ch["lifecycleState"], "rejected");
+        assert_eq!(ch["approvalState"], "rejected");
+        let err = f
+            .call(
+                "itsm.change.update",
+                json!({"sessionId": op, "id": ch["id"], "version": ch["version"], "description": "edit after reject"}),
+            )
+            .unwrap_err();
+        assert_eq!(err_code(&err), "\"VALIDATION_FAILED\"");
     }
 }
