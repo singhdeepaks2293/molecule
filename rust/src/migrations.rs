@@ -183,13 +183,189 @@ CREATE TABLE IF NOT EXISTS access_decisions (
 );
 "#;
 
+/// Migration v2: ITSM Step 2 — native incident management (Track C).
+///
+/// New tables only; no Phase C table is altered. Every ITSM record
+/// carries provenance columns from the start (`source`, `external_id`,
+/// `origin_system`, `origin_instance`, `ownership` per S-01) so Step 7
+/// needs no migration for ownership. Attachments are metadata only
+/// (S-05: remote reference, never file contents). The outbox table
+/// holds the versioned event envelope per the event architecture doc.
+/// Never edit this string: its SHA-256 is recorded in
+/// `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS itsm_incidents (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    subcategory TEXT,
+    service TEXT,
+    configuration_item_id TEXT,
+    impact INTEGER NOT NULL,
+    urgency INTEGER NOT NULL,
+    priority TEXT NOT NULL,
+    priority_override TEXT,
+    priority_override_by TEXT,
+    priority_override_reason TEXT,
+    reporter_id TEXT NOT NULL,
+    reported_for_id TEXT,
+    assignee_id TEXT,
+    assignment_group TEXT,
+    lifecycle_state TEXT NOT NULL DEFAULT 'new',
+    approval_state TEXT NOT NULL DEFAULT 'not-required',
+    execution_state TEXT NOT NULL DEFAULT 'not-applicable',
+    verification_state TEXT NOT NULL DEFAULT 'not-applicable',
+    sync_state_json TEXT NOT NULL DEFAULT '{}',
+    resolution_code TEXT,
+    resolution_notes TEXT,
+    duplicate_of_id TEXT REFERENCES itsm_incidents(id),
+    work_started_at TEXT,
+    first_response_at TEXT,
+    resolved_at TEXT,
+    closed_at TEXT,
+    cancelled_reason TEXT,
+    reopen_count INTEGER NOT NULL DEFAULT 0,
+    major_incident INTEGER NOT NULL DEFAULT 0,
+    major_incident_manager_id TEXT,
+    parent_incident_id TEXT REFERENCES itsm_incidents(id),
+    linked_problem_id TEXT,
+    sla_policy_id TEXT,
+    response_due_at TEXT,
+    resolution_due_at TEXT,
+    response_breached INTEGER NOT NULL DEFAULT 0,
+    resolution_breached INTEGER NOT NULL DEFAULT 0,
+    sla_paused INTEGER NOT NULL DEFAULT 0,
+    total_paused_minutes INTEGER NOT NULL DEFAULT 0,
+    pending_reason TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'api',
+    external_id TEXT,
+    origin_system TEXT NOT NULL DEFAULT 'molecule',
+    origin_instance TEXT NOT NULL DEFAULT '',
+    ownership TEXT NOT NULL DEFAULT 'molecule',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_incidents_state ON itsm_incidents(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_itsm_incidents_priority ON itsm_incidents(priority);
+CREATE INDEX IF NOT EXISTS idx_itsm_incidents_assignee ON itsm_incidents(assignee_id);
+CREATE INDEX IF NOT EXISTS idx_itsm_incidents_category ON itsm_incidents(category);
+CREATE INDEX IF NOT EXISTS idx_itsm_incidents_created ON itsm_incidents(created_at);
+CREATE TABLE IF NOT EXISTS itsm_incident_activities (
+    id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_activities_incident ON itsm_incident_activities(incident_id, created_at);
+CREATE TABLE IF NOT EXISTS itsm_incident_watchers (
+    incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    user_id TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (incident_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS itsm_incident_links (
+    id TEXT PRIMARY KEY,
+    from_incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    to_incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    link_type TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (from_incident_id, to_incident_id, link_type)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_links_from ON itsm_incident_links(from_incident_id);
+CREATE INDEX IF NOT EXISTS idx_itsm_links_to ON itsm_incident_links(to_incident_id);
+CREATE TABLE IF NOT EXISTS itsm_incident_attachments (
+    id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    external_ref TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_attachments_incident ON itsm_incident_attachments(incident_id);
+CREATE TABLE IF NOT EXISTS itsm_custom_field_defs (
+    id TEXT PRIMARY KEY,
+    record_type TEXT NOT NULL,
+    key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    field_type TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 0,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    min_value TEXT,
+    max_value TEXT,
+    max_length INTEGER,
+    status TEXT NOT NULL DEFAULT 'active',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (record_type, key)
+);
+CREATE TABLE IF NOT EXISTS itsm_custom_field_values (
+    id TEXT PRIMARY KEY,
+    record_type TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    definition_id TEXT NOT NULL REFERENCES itsm_custom_field_defs(id),
+    definition_version INTEGER NOT NULL,
+    value_json TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (record_type, record_id, definition_id)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_cf_values_record ON itsm_custom_field_values(record_type, record_id);
+CREATE TABLE IF NOT EXISTS itsm_outbox (
+    event_id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    event_version INTEGER NOT NULL DEFAULT 1,
+    occurred_at TEXT NOT NULL,
+    producer TEXT NOT NULL DEFAULT 'molecule-engine',
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    actor_json TEXT NOT NULL DEFAULT '{}',
+    correlation_id TEXT,
+    causation_id TEXT,
+    aggregate_sequence INTEGER NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    created_at TEXT NOT NULL,
+    dispatched_at TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_outbox_status ON itsm_outbox(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_itsm_outbox_entity ON itsm_outbox(entity_id, aggregate_sequence);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
-pub static MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    description: "Phase C AAA schema (users, roles, sessions, audit, secrets, approvals, policies, services, accounting)",
-    sql: MIGRATION_V1_SQL,
-}];
+pub static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        description: "Phase C AAA schema (users, roles, sessions, audit, secrets, approvals, policies, services, accounting)",
+        sql: MIGRATION_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        description: "ITSM Step 2: native incident management (incidents, activities, watchers, links, attachments, custom fields, outbox)",
+        sql: MIGRATION_V2_SQL,
+    },
+];
 
 /// Highest version in [`MIGRATIONS`]; 0 when the list is empty.
 pub fn latest_version() -> u32 {
@@ -350,9 +526,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
-        assert_eq!(latest_version(), 1);
+        assert_eq!(applied, vec![1, 2]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+        assert_eq!(latest_version(), 2);
         for t in [
             "users",
             "roles",
@@ -370,6 +546,14 @@ mod tests {
             "security_events",
             "access_decisions",
             "schema_migrations",
+            "itsm_incidents",
+            "itsm_incident_activities",
+            "itsm_incident_watchers",
+            "itsm_incident_links",
+            "itsm_incident_attachments",
+            "itsm_custom_field_defs",
+            "itsm_custom_field_values",
+            "itsm_outbox",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -382,6 +566,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recorded, checksum(&MIGRATIONS[0]));
+        // And for v2.
+        let recorded_v2: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v2, checksum(&MIGRATIONS[1]));
     }
 
     #[test]
@@ -410,8 +603,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1],
-            "v1 should be recorded as baseline-adopted"
+            vec![1, 2],
+            "v1 should be recorded as baseline-adopted and v2 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -430,6 +623,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(instance, "legacy-instance");
+        // v2 tables exist on the legacy database too.
+        assert!(table_exists(&conn, "itsm_incidents").unwrap());
+        assert!(table_exists(&conn, "itsm_outbox").unwrap());
         // v1 recorded with the right checksum even though its SQL never ran.
         let recorded: String = conn
             .query_row(
@@ -467,7 +663,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
     }
 
     #[test]
@@ -475,31 +671,32 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 2,
+            version: 3,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
-        let list = [MIGRATIONS[0], bad];
+        let list = [MIGRATIONS[0], MIGRATIONS[1], bad];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v2") && msg.contains("rolled back"),
+            msg.contains("migration v3") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v2, no partial objects, v1 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+        // Clean abort: no record for v3, no partial objects, v1/v2 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 2,
+            version: 3,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
-        let applied = run_migrations_with(&mut conn, &[MIGRATIONS[0], good]).unwrap();
-        assert_eq!(applied, vec![2]);
+        let applied =
+            run_migrations_with(&mut conn, &[MIGRATIONS[0], MIGRATIONS[1], good]).unwrap();
+        assert_eq!(applied, vec![3]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
     }
 
     #[test]
@@ -517,7 +714,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
     }
 
     #[test]

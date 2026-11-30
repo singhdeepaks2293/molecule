@@ -95,6 +95,142 @@ management screens wired to the engine over stdio JSON-RPC.
   still Electron + React + Vite + TypeScript only. (Rust crates are the
   engine agent's scope; see `docs/CRATE_REVIEW.md`.)
 
+## What ITSM Step 2 changed (Rust engine + UI)
+
+Step 2 adds native incident management to the Rust engine
+(`rust/src/itsm.rs`, schema migration v2), still under
+`apiVersion: "1"` — the method count grows from 64 to 96 — and the
+renderer UI for it (this section). The UI track builds screens
+against the contract in `docs/phase-c-contract.md` (Step 2 section)
+and the typed bridge in `src/shared/ipc.ts` /
+`src/preload/preload.ts`; renderer wrappers live in
+`src/renderer/lib/api.ts` and shared ITSM rules in
+`src/renderer/lib/itsm.ts`.
+
+- **Incidents:** full CRUD + state machine (`new → triaged →
+  in-progress → pending → in-progress → resolved → closed`,
+  `cancelled` from any non-terminal state, reopen from `resolved` and
+  from `closed` with `reopenCount`), assign/reassign, escalate
+  (raises priority, does not change lifecycle state), resolve/close/
+  reopen/cancel, major-incident declare/clear, duplicate/related
+  links + parent/child links, activity timeline (comments, private
+  work notes, state changes, assignments), watchers, tags,
+  categories. Numbers are `INC-000001` sequential, never reused.
+  Priority is engine-derived from impact × urgency; override only
+  with an audited reason. Approval, execution, and verification stay
+  separate states — execution/verification are `not-applicable` in
+  Step 2 and no method advances them.
+- **Permissions (D-01):** four new engine-enforced permissions —
+  `itsm.incident:read`, `itsm.incident:write`,
+  `itsm.custom-fields:manage` (Admin-only), `itsm.record:delete`
+  (Admin-only, soft-delete). Admin holds all 17 permissions;
+  Operator reads/writes incidents; Read-Only reads; Approver holds
+  no ITSM permission in Step 2 (D-01 grants it
+  `itsm.change:approve` only, and changes are Step 3). Every method
+  requires a valid session; denials are audited. A new `CONFLICT`
+  error code covers optimistic-concurrency version mismatches.
+- **Custom fields (D-06):** Admin-only definitions, types
+  `text`/`number`/`date`/`enum`/`boolean`, versioned definitions
+  (key/type immutable), deprecation preserves values, explicit
+  migration report via `itsm.customField.migrateValues` (never
+  rewrites, deletes, or coerces).
+- **Outbox:** every mutation writes its versioned event in the same
+  SQLite transaction as the domain row and the audit row (atomic —
+  tested). Events: `itsm.incident.created/updated/assigned/
+  priority_changed/status_changed/escalated/major_declared/
+  major_cleared/resolved/closed/reopened/cancelled/comment_added/
+  linked/deleted`. Local dispatcher (`itsm.outbox.dispatch`) marks
+  events delivered; no Kafka. No local consumers are registered in
+  Step 2 — dispatch is an honest sweep to an empty consumer set and
+  outbox rows are retained for replay. `health.list` gains an
+  `itsm-outbox` entry.
+- **Honest limits in Step 2:** no SLA evaluation (targets/due/breach
+  stored as data only; `slaPolicyId` must be null); no CMDB
+  (`configurationItemId` must be null); no problems/changes, so
+  `known-error` / `fixed-by-change` resolutions and
+  `awaiting-change` pending are refused with explanations, not
+  faked; attachments are remote references only, never file contents;
+  no secrets in events, logs, or audit.
+
+How to verify (in `rust/`):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release        # 27 unit + 14 integration tests
+cargo clippy --release --all-targets
+cargo fmt --check
+cargo build --release       # binary: target/release/molecule-engine
+```
+
+A legacy Phase C database (v1 schema, no migration history) upgrades
+in place at startup: v1 is adopted, v2 applied, existing data intact
+(verified against the real binary, not just unit tests).
+
+### ITSM Step 2 UI (renderer only)
+
+A new **ITSM** section appears in the sidebar (after Administration),
+with three screens; the AAA section is untouched. All screens reuse
+the Phase A/B patterns (DataTable, `useForm`/`useUnsavedChanges`,
+focus-trapped dialogs, toasts, design tokens, dark/light/system
+themes) and talk to the engine only through the preload bridge —
+the renderer never touches the database or the engine process.
+
+- **Incidents** (`/app/incidents`, `src/renderer/pages/Incidents.tsx`):
+  DataTable over `itsm.incident.list` — number, title, state,
+  priority, category, assignee, created/updated; sort, search,
+  pagination, selection, column visibility; filters for
+  state/priority/category/assignee; honest empty ("No incidents
+  yet"), loading, error with Try again, and permission-denied states
+  naming `itsm.incident:read`. **New incident** opens a validated
+  form (title, description, category, impact, urgency, optional
+  subcategory/service/assignee/group/reported-for/tags) with inline
+  errors, a validation summary, and an unsaved-changes guard.
+  Priority is derived by the engine from impact × urgency — the form
+  shows the derived priority live but never lets it be typed in.
+  Creating navigates to the new incident.
+- **Incident detail** (`/app/incidents/INC-000001`,
+  `src/renderer/pages/IncidentDetail.tsx`): full record (fields,
+  state, priority + override, impact/urgency, category,
+  assignee/group, SLA targets/due/breach as stored values only,
+  tags, major-incident flag, duplicate/related/parent-child links,
+  watchers, attachment references, custom-field values), activity
+  timeline (comments vs private work notes clearly distinguished,
+  plus state changes, assignments, system entries), and actions
+  wired to the real engine methods. Only the legal next states from
+  the current state are offered (triage requires an assignee/group;
+  pending requires a reason; resolve requires code + notes, with
+  `duplicate` needing a target; close/reopen/cancel require a
+  reason). `known-error` and `fixed-by-change` resolution codes and
+  the `awaiting-change` pending reason are shown disabled with the
+  reason — the engine refuses them because no problems/changes exist
+  yet. Execution/verification stay `not-applicable` and cannot be
+  advanced. Delete is Admin-only (`itsm.record:delete`), soft-delete
+  with a reason and type-to-confirm. Version conflicts (`CONFLICT`)
+  reload the record and ask the user to retry.
+- **Custom Fields** (`/app/custom-fields`,
+  `src/renderer/pages/CustomFields.tsx`): Admin-only management of
+  `itsm.customField.*` definitions (list/create/update/deprecate,
+  value check via `migrateValues`). Key/type are immutable;
+  deprecation preserves stored values and refuses new ones; the value
+  check reports (never rewrites, deletes, or coerces).
+- **Event Outbox** (`/app/outbox`, `src/renderer/pages/Outbox.tsx`):
+  pending/dispatched/failed/dead-letter counts, oldest pending event
+  with age, event list with status filter, and a dispatch action.
+  Honest about Step 2: no Kafka exists, no local consumers are
+  registered, dispatch is a sweep to an empty consumer set, and rows
+  are retained for replay.
+- **Per-role behaviour (engine-enforced, UI reflects it):** Admin can
+  do everything; Operator reads/writes incidents; Read-Only sees a
+  read-only UI and engine refusals on write attempts; Approver holds
+  no ITSM permission in Step 2 and sees an honest permission-denied
+  state naming `itsm.incident:read` (recorded open item — see below).
+- **Open items from the Step 2 UI:** Approver cannot read incidents
+  (D-01, needs a user decision); closed-incident reopen reopens the
+  same record (`closed → new`, `reopenCount++`) per the Step 2
+  commission, not the domain model's recommended new-linked-incident
+  behaviour; no dead-letter producer exists yet. Screenshots of the
+  new screens: `docs/screenshots/step2/`.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

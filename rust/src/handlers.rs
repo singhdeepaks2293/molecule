@@ -183,6 +183,38 @@ pub fn is_known_method(method: &str) -> bool {
             | "aaa.secrets.delete"
             | "settings.get"
             | "settings.set"
+            | "itsm.incident.list"
+            | "itsm.incident.get"
+            | "itsm.incident.create"
+            | "itsm.incident.update"
+            | "itsm.incident.transition"
+            | "itsm.incident.assign"
+            | "itsm.incident.escalate"
+            | "itsm.incident.resolve"
+            | "itsm.incident.close"
+            | "itsm.incident.reopen"
+            | "itsm.incident.cancel"
+            | "itsm.incident.declareMajor"
+            | "itsm.incident.clearMajor"
+            | "itsm.incident.addComment"
+            | "itsm.incident.addWorkNote"
+            | "itsm.incident.addWatcher"
+            | "itsm.incident.removeWatcher"
+            | "itsm.incident.addAttachment"
+            | "itsm.incident.listActivities"
+            | "itsm.incident.listAttachments"
+            | "itsm.incident.addLink"
+            | "itsm.incident.removeLink"
+            | "itsm.incident.setCustomFieldValue"
+            | "itsm.incident.delete"
+            | "itsm.customField.listDefinitions"
+            | "itsm.customField.createDefinition"
+            | "itsm.customField.updateDefinition"
+            | "itsm.customField.deprecateDefinition"
+            | "itsm.customField.migrateValues"
+            | "itsm.outbox.status"
+            | "itsm.outbox.list"
+            | "itsm.outbox.dispatch"
     )
 }
 
@@ -201,13 +233,36 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 "designPreview": false,
             }))
         }
-        "health.list" => Ok(json!([
-            {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
-            {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
-            {"service": "secret-store", "state": engine.secret_store.as_str(), "detail": engine.secret_store_detail, "lastCheckedAt": now_str()},
-            {"service": "tacacs-server", "state": "not-implemented", "detail": "TACACS+ protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
-            {"service": "radius-server", "state": "not-implemented", "detail": "RADIUS protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
-        ])),
+        "health.list" => {
+            // ITSM outbox health (Step 2): pending / dead-letter counts,
+            // computed live from the outbox table; no secrets involved.
+            let (pending, dead_letter): (i64, i64) = (
+                engine
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'pending'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0),
+                engine
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'dead_letter'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0),
+            );
+            Ok(json!([
+                {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
+                {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
+                {"service": "secret-store", "state": engine.secret_store.as_str(), "detail": engine.secret_store_detail, "lastCheckedAt": now_str()},
+                {"service": "tacacs-server", "state": "not-implemented", "detail": "TACACS+ protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
+                {"service": "radius-server", "state": "not-implemented", "detail": "RADIUS protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
+                {"service": "itsm-outbox", "state": "running", "detail": format!("ITSM local outbox: {pending} pending events, {dead_letter} dead-letter."), "lastCheckedAt": now_str()},
+            ]))
+        }
 
         // ----- auth -----
         "auth.setupFirstAdmin" => setup_first_admin(engine, params),
@@ -386,6 +441,46 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 json!({"key": key, "value": serde_json::from_str::<Value>(&value).unwrap_or(Value::Null)}),
             )
         }
+
+        // ----- ITSM Step 2: native incident management -----
+        // (rust/src/itsm.rs — domain types, state machine, custom-field
+        // engine, transactional outbox. apiVersion stays "1".)
+        "itsm.incident.list" => crate::itsm::list_incidents(engine, params),
+        "itsm.incident.get" => crate::itsm::get_incident(engine, params),
+        "itsm.incident.create" => crate::itsm::create_incident(engine, params),
+        "itsm.incident.update" => crate::itsm::update_incident(engine, params),
+        "itsm.incident.transition" => crate::itsm::transition_incident(engine, params),
+        "itsm.incident.assign" => crate::itsm::assign_incident(engine, params),
+        "itsm.incident.escalate" => crate::itsm::escalate_incident(engine, params),
+        "itsm.incident.resolve" => crate::itsm::resolve_incident(engine, params),
+        "itsm.incident.close" => crate::itsm::close_incident(engine, params),
+        "itsm.incident.reopen" => crate::itsm::reopen_incident(engine, params),
+        "itsm.incident.cancel" => crate::itsm::cancel_incident(engine, params),
+        "itsm.incident.declareMajor" => crate::itsm::declare_major_incident(engine, params),
+        "itsm.incident.clearMajor" => crate::itsm::clear_major_incident(engine, params),
+        "itsm.incident.addComment" => crate::itsm::add_comment(engine, params, false),
+        "itsm.incident.addWorkNote" => crate::itsm::add_comment(engine, params, true),
+        "itsm.incident.addWatcher" => crate::itsm::add_watcher(engine, params),
+        "itsm.incident.removeWatcher" => crate::itsm::remove_watcher(engine, params),
+        "itsm.incident.addAttachment" => crate::itsm::add_attachment(engine, params),
+        "itsm.incident.listActivities" => crate::itsm::list_activities(engine, params),
+        "itsm.incident.listAttachments" => crate::itsm::list_attachments(engine, params),
+        "itsm.incident.addLink" => crate::itsm::add_link(engine, params),
+        "itsm.incident.removeLink" => crate::itsm::remove_link(engine, params),
+        "itsm.incident.setCustomFieldValue" => crate::itsm::set_custom_field_value(engine, params),
+        "itsm.incident.delete" => crate::itsm::delete_incident(engine, params),
+        "itsm.customField.listDefinitions" => crate::itsm::list_custom_field_defs(engine, params),
+        "itsm.customField.createDefinition" => crate::itsm::create_custom_field_def(engine, params),
+        "itsm.customField.updateDefinition" => crate::itsm::update_custom_field_def(engine, params),
+        "itsm.customField.deprecateDefinition" => {
+            crate::itsm::deprecate_custom_field_def(engine, params)
+        }
+        "itsm.customField.migrateValues" => {
+            crate::itsm::migrate_custom_field_values(engine, params)
+        }
+        "itsm.outbox.status" => crate::itsm::outbox_status(engine, params),
+        "itsm.outbox.list" => crate::itsm::outbox_list(engine, params),
+        "itsm.outbox.dispatch" => crate::itsm::outbox_dispatch(engine, params),
 
         _ => Err(ApiError::new(
             ErrorCode::Unknown,

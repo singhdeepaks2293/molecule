@@ -111,6 +111,166 @@ Additive extensions (all take `{ sessionId, ... }` unless noted):
   `aaa.secrets.rotate`, `aaa.secrets.delete`
 - `settings.get`, `settings.set`
 
+## ITSM Step 2 — native incident management (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm.rs`, schema migration v2
+(`rust/src/migrations.rs`). Incidents only — changes, problems,
+requests, and CMDB are later steps and have no methods yet. No
+contract bump: all 32 methods below are additive under v1, and the
+error-code union gains one additive value, `CONFLICT` (optimistic-
+concurrency version mismatch).
+
+- **Permissions (D-01 minimal additive set):** `itsm.incident:read`,
+  `itsm.incident:write`, `itsm.custom-fields:manage`,
+  `itsm.record:delete`. Roles: Admin holds all 17 permissions;
+  Network Engineer-Operator holds `itsm.incident:read/write`;
+  Read-Only holds `itsm.incident:read`; Approver holds **no** ITSM
+  permission in Step 2 (D-01 grants Approver `itsm.change:approve`
+  only, and changes are Step 3 — so an Approver cannot read or write
+  incidents yet). Existing databases pick the new built-in grants up
+  automatically at startup (idempotent `INSERT OR IGNORE` seeding in
+  `Engine::open`). Custom roles may hold any of the four new
+  permissions (validated against the permission list).
+- **State machine (domain model §1.2):** `new → triaged →
+  in-progress → pending → in-progress → resolved → closed`;
+  `cancelled` from any non-terminal state; reopen from `resolved` (→
+  `in-progress`) and from `closed` (→ `new`, with `reopenCount`).
+  The closed-reopen follows the Step 2 commission, not the domain
+  model's recommendation (new incident linked to the old one); the
+  reopen is audited and SLA history is preserved in audit +
+  activities, never rewritten. Illegal transitions are refused with
+  `VALIDATION_FAILED` naming the current state and the legal next
+  states. Triage requires an assignee or assignment group; pending
+  requires a pending reason (`awaiting-change` is refused — no change
+  records exist in Step 2); resolving requires a resolution code +
+  notes (`duplicate` requires `duplicateOfId`; `known-error` and
+  `fixed-by-change` are refused — no problems/changes exist yet);
+  resolving straight from `new`/`triaged` allows only
+  `duplicate`/`not-an-incident`/`resolved-by-requester`; closing and
+  cancelling require a reason.
+- **Priority** is engine-derived from impact × urgency (§1.4 matrix),
+  never caller-supplied; override only via `priorityOverride` +
+  `priorityOverrideReason` (audited). Escalation
+  (`itsm.incident.escalate`) raises priority via an audited override
+  and optionally reassigns; it does **not** change lifecycle state
+  (domain model §5.1).
+- **Five states stay separate:** `approvalState` is always
+  `not-required`; `executionState` and `verificationState` are always
+  `not-applicable` in Step 2 — no method advances them, and
+  caller-supplied values for them are refused. Step 2 has no
+  execution.
+- **Numbering:** `INC-000001`, sequential per type from a settings
+  sequence, never reused.
+- **Optimistic concurrency:** every incident carries `version`
+  (starts at 1, +1 per mutation). Update/transition/assign/escalate/
+  resolve/close/reopen/cancel/major/delete calls must pass the
+  version read or receive `CONFLICT`.
+- **Provenance (S-01):** every record carries `source`, `externalId`,
+  `originSystem`, `originInstance`, `ownership`. All Step 2 records
+  are Molecule-owned; an external-owned mirror is read-only for every
+  role including Admin (refusal names the owner system + instance).
+- **Attachments (S-05):** metadata only — `fileName`, `sizeBytes`,
+  `contentHash` (SHA-256 hex), `externalRef` (https URL or opaque
+  external reference). Never file contents; never in outbox payloads.
+- **SLA (Step 4 owns evaluation):** `slaPolicyId` must be null in
+  Step 2 (no SLA policies exist; non-null is refused, not dangling);
+  `responseDueAt`/`resolutionDueAt`/breach flags/`slaPaused` are
+  stored as data only. `configurationItemId` must be null (no CMDB
+  until Step 4); `linkedProblemId` is always null (problems are
+  Step 4).
+- **Custom fields (D-06):** types `text`/`number`/`date`/`enum`/
+  `boolean` only; definitions are Admin-only (`itsm.custom-fields:
+  manage`), versioned, key/type immutable; deprecation preserves
+  values and refuses new ones; `itsm.customField.migrateValues`
+  re-validates stored values against the current definition and
+  reports (never rewrites, deletes, or coerces). Required fields are
+  enforced at create and on resolve/close transitions.
+- **Outbox:** every mutation inserts its event in the SAME SQLite
+  transaction (SAVEPOINT) as the domain row and the audit row — if
+  any part fails, all roll back. Envelope per the event architecture
+  doc §4 (`event_id`, `event_type`, `event_version: 1`,
+  `occurred_at`, `producer: molecule-engine`, `source: molecule`,
+  `workspace: default`, `entity`, `actor`, `correlation_id`,
+  `causation_id`, `aggregate_sequence` gapless from 1 per incident,
+  `payload`, `metadata.schema_id`). Events emitted:
+  `itsm.incident.created/updated/assigned/priority_changed/
+  status_changed/escalated/major_declared/major_cleared/resolved/
+  closed/reopened/cancelled/comment_added/linked/deleted`. Payloads
+  carry ids, states, codes, and reasons — never free-text bodies
+  (description / comment bodies / resolution notes are fetched via an
+  authorized `itsm.incident.get`) and never secrets. Local dispatcher
+  (`itsm.outbox.dispatch`) marks pending events dispatched
+  (`dispatched_at` + `attempts`); no Kafka (Step 5). Honesty note: no
+  local consumers are registered in Step 2, so dispatch marks events
+  dispatched to an empty consumer set; outbox rows are never deleted,
+  so future consumers can replay from `itsm.outbox.list`.
+  `health.list` gains an `itsm-outbox` entry (pending / dead-letter
+  counts). No dead-letter producer exists in Step 2 (nothing can fail
+  delivery with no consumers); the status exists for later steps.
+- **Audit:** every ITSM mutation writes the existing hash-chained
+  append-only audit (`itsm.incident.*`, `itsm.customfield.*`,
+  `itsm.outbox.dispatch` actions); no second audit framework.
+- **Soft delete (D-21):** `itsm.incident.delete` (Admin-only,
+  `itsm.record:delete`, reason required) sets `deletedAt`/`deletedBy`;
+  deleted incidents are excluded from lists/gets unless
+  `includeDeleted` is set. No hard delete.
+
+Methods (all take `{ sessionId, ... }`):
+
+- `itsm.incident.list` (`itsm.incident:read`; filters:
+  `lifecycleState`, `priority`, `category`, `assigneeId`,
+  `majorIncident`, `includeDeleted`, `limit`/`offset`) →
+  `{ incidents, total, limit, offset }`
+- `itsm.incident.get` (`itsm.incident:read`; `id` or `number`) →
+  `Incident` (includes `watchers`, `links`, `customFields`)
+- `itsm.incident.create` (`itsm.incident:write`) → `Incident`
+- `itsm.incident.update` (`itsm.incident:write`; `version` required)
+  → `Incident`
+- `itsm.incident.transition` (`itsm.incident:write`; `toState`,
+  `version` required) → `Incident`
+- `itsm.incident.assign` (`itsm.incident:write`) → `Incident`
+  (assignee must be an existing, active user holding
+  `itsm.incident:write`)
+- `itsm.incident.escalate` (`itsm.incident:write`; `reason`,
+  optional `toPriority` higher than current) → `Incident`
+- `itsm.incident.resolve` / `.close` / `.reopen` / `.cancel`
+  (`itsm.incident:write`; `version` required) → `Incident`
+- `itsm.incident.declareMajor` / `.clearMajor`
+  (`itsm.incident:write`; declare requires `managerId`) → `Incident`
+- `itsm.incident.addComment` (`itsm.incident:write`) →
+  `IncidentActivity` (visibility `internal` | `requester-visible`)
+- `itsm.incident.addWorkNote` (`itsm.incident:write`) →
+  `IncidentActivity` (visibility forced `internal`)
+- `itsm.incident.addWatcher` / `.removeWatcher`
+  (`itsm.incident:write`) → `Incident`
+- `itsm.incident.addAttachment` (`itsm.incident:write`) →
+  `IncidentAttachment` (metadata only)
+- `itsm.incident.listActivities` / `.listAttachments`
+  (`itsm.incident:read`)
+- `itsm.incident.addLink` / `.removeLink`
+  (`itsm.incident:write`; `duplicate-of` | `related-to`; self-links
+  and duplicate cycles refused)
+- `itsm.incident.setCustomFieldValue` (`itsm.incident:write`) →
+  `Incident`
+- `itsm.incident.delete` (`itsm.record:delete`; `reason` required)
+  → `{ id, number, deleted: true }`
+- `itsm.customField.listDefinitions` (`itsm.custom-fields:manage` or
+  `itsm.incident:read`)
+- `itsm.customField.createDefinition` /
+  `.updateDefinition` / `.deprecateDefinition` /
+  `.migrateValues` (`itsm.custom-fields:manage`)
+- `itsm.outbox.status` / `.list` (`itsm.incident:read`),
+  `itsm.outbox.dispatch` (`itsm.incident:write`)
+
+TypeScript types for all of the above live in `src/shared/ipc.ts`
+(`Incident`, `IncidentActivity`, `IncidentAttachment`,
+`CustomFieldDefinition`, `OutboxEvent`, …); the preload bridge
+(`src/preload/preload.ts`) exposes them as pass-throughs. Renderer
+wrappers in `src/renderer/lib/api.ts` were added by the Step 2 UI
+track, with ITSM pages under `src/renderer/pages/` (`Incidents.tsx`,
+`IncidentDetail.tsx`, `CustomFields.tsx`, `Outbox.tsx`) and shared
+rules in `src/renderer/lib/itsm.ts`.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

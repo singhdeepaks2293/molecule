@@ -210,3 +210,168 @@ records them in a runner-owned `schema_migrations` table
    refused.
 4. **`health.list` is callable without a session** (status info only, no
    sensitive data) so the shell can show service health pre-login.
+
+## ITSM Step 2 — native incident management (Track C, 2026-12-01)
+
+Engine-only step (no UI). Implementation in `rust/src/itsm.rs`
+(~5,200 lines incl. tests), schema migration v2 in
+`rust/src/migrations.rs` (8 new tables: `itsm_incidents`,
+`itsm_incident_activities`, `itsm_incident_watchers`,
+`itsm_incident_links`, `itsm_incident_attachments`,
+`itsm_custom_field_defs`, `itsm_custom_field_values`, `itsm_outbox`),
+32 new JSON-RPC methods (64 → 96 total), `apiVersion` stays "1".
+Contract: `docs/phase-c-contract.md` ("ITSM Step 2" section);
+TypeScript types in `src/shared/ipc.ts`, preload pass-throughs in
+`src/preload/preload.ts` (renderer wrappers in
+`src/renderer/lib/api.ts` are UI-track work, not done here).
+
+### What was built
+
+- Domain types + state machine per the native domain model §1:
+  `new → triaged → in-progress → pending → in-progress → resolved →
+  closed`, `cancelled` from any non-terminal state, reopen from
+  `resolved` (→ `in-progress`) and from `closed` (→ `new`, per the
+  Step 2 commission — differs from the domain model's recommendation
+  of spawning a new incident; audited, SLA history preserved in audit
+  + activities, never rewritten). Priority derived from the impact ×
+  urgency matrix; override only with an audited reason. Approval /
+  execution / verification are separate states; execution and
+  verification stay `not-applicable` and no Step 2 method advances
+  them. Escalation raises priority only, never lifecycle state.
+- SQLite persistence (migration v2, single file, FKs, indexes,
+  optimistic-concurrency `version` column, `INC-000001` numbering):
+  incidents (all field-dictionary fields; SLA data stored only, no
+  evaluation engine), activities, watchers, links, attachment
+  metadata (remote references only, S-05), custom-field definitions
+  + values, outbox. Provenance columns (S-01) on every record from
+  the start; external-owned mirrors are refused any write, naming
+  the owner system + instance.
+- AAA reuse: 4 new permissions (`itsm.incident:read/write`,
+  `itsm.custom-fields:manage`, `itsm.record:delete`); Admin 17,
+  Operator 6, Read-Only 4, Approver 4 with no ITSM permission in
+  Step 2 (D-01: `itsm.change:approve` only, Step 3). Existing DBs
+  pick up the new built-in grants automatically at startup.
+  `CONFLICT` error code added (additive) for version mismatches.
+- Audit reuse: every ITSM mutation writes the existing hash-chained
+  audit; no second audit framework.
+- Custom-field engine (D-06): text/number/date/enum/boolean,
+  Admin-only definitions, versioned (key/type immutable), deprecate
+  preserves values, explicit migration report (never rewrites).
+- Transactional outbox: domain row + outbox event + audit row in one
+  SAVEPOINT (handlers hold `&Engine`, so a `Transaction` guard is
+  unavailable — SAVEPOINT is the equivalent mechanism, and the
+  atomicity test forces a failure mid-transaction and asserts both
+  rows vanish). Versioned envelope per the event architecture doc
+  §4; 15 incident event types emitted; local dispatcher
+  (`itsm.outbox.dispatch`) marks events dispatched; no Kafka. No
+  local consumers are registered in Step 2 — dispatch is an honest
+  sweep to an empty consumer set; rows are retained for replay.
+  `health.list` gains an `itsm-outbox` entry.
+
+### Verification results (exact commands, all run in `~/workspace/molecule/rust`)
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release
+# running 27 tests (unit: crypto, migrations incl. v2, itsm — state
+#   machine, priority matrix, lifecycle walk, permissions per role,
+#   optimistic concurrency, outbox atomicity, custom-field engine,
+#   links/duplicates/parent-child, escalate/major, comments/watchers/
+#   attachments, external-owned mirror, soft delete, outbox dispatch,
+#   list filters)
+# test result: ok. 27 passed; 0 failed
+# running 14 tests (integration: tests/engine_tests.rs — unchanged,
+#   all Phase C flows still pass)
+# test result: ok. 14 passed; 0 failed
+
+cargo clippy --release --all-targets
+# Finished `release` profile — no warnings, no errors
+
+cargo fmt --check
+# clean (FMT_OK)
+
+cargo build --release
+# Finished `release` profile — binary target/release/molecule-engine
+# (9,373,384 bytes, ~8.9 MiB)
+```
+
+Stdio smoke test (`python3 /tmp/step2_smoke.py`, fresh temp data
+dir): `app.ping` ok; first-admin + login (Admin, 17 permissions);
+create `INC-000001` (P2, `executionState: not-applicable`);
+assign → triage → in-progress → resolve → close; illegal
+`closed → triaged` refused with `VALIDATION_FAILED`; reopen
+`closed → new` (`reopenCount: 1`); outbox 7 pending events with
+gapless `aggregate_sequence` 1–7; dispatch delivered 7, 0 remaining;
+`health.list` shows `itsm-outbox: running`; audit actions include
+all `itsm.incident.*`; `audit.verifyChain` valid (10 checked);
+custom-field create + set value round-trips; clean exit 0 on stdin
+EOF (0.40 s).
+
+Legacy-DB upgrade check (real binary): a database built with the
+Phase C v1 DDL only (user row + settings, no `schema_migrations`)
+starts cleanly, records migrations `[1, 2]` (`schema_version: 2`),
+gains all 8 `itsm_*` tables, and keeps the legacy user + settings
+rows intact.
+
+TypeScript: `npm run typecheck` clean; `npm run build` clean
+(renderer 358.53 kB; engine copied to `dist/engine/`).
+
+### Defects found and fixed during Step 2
+
+1. `refuse_derived_state_fields` rejected `id`/`number` on every
+   call, but those are the lookup keys for update/transition
+   methods — 3 tests failed (`CONFLICT` never reached, mirror test
+   got `VALIDATION_FAILED` instead of `PERMISSION_DENIED`).
+   Fixed: `id`/`number` are refused only at create (engine-assigned);
+   update paths keep refusing `approvalState`/`executionState`/
+   `verificationState`/`priority`/due dates.
+2. `create_custom_field_def` ran numeric min/max parsing before the
+   type dispatch, so date bounds (strings) were rejected. Fixed:
+   bounds are parsed per type (numbers for `number`, YYYY-MM-DD
+   strings for `date`, none for the rest).
+3. Transition assignee-clear (`assigneeId: null`) was silently
+   ignored. Fixed: `Some(null)` clears on transitions.
+4. A giant `json!` literal in `incident_json` exceeded the serde_json
+   macro recursion limit. Fixed by building the object incrementally
+   with a `Map`.
+5. The `health.list` edit broke `cargo fmt` indentation. Fixed with
+   `cargo fmt` (no logic change).
+
+### What could NOT be verified
+
+- Absolute session expiry (8 h) and lockout expiry (15 min)
+  wall-clock behaviour — unchanged from Phase D (same limitation).
+- Live-device / real-network behaviour: none exists in Step 2 by
+  design (no adapters, no CMDB, no SLA engine, no Kafka).
+- UI: no ITSM screens exist yet — the UI track builds them against
+  this contract; renderer wrappers in `src/renderer/lib/api.ts` are
+  still to be added by that track.
+- Outbox delivery to real consumers: none are registered in Step 2;
+  the dispatcher sweep + bookkeeping are verified, fan-out is not.
+
+### Open items / decisions needing the user (new in Step 2)
+
+1. **Approver cannot read incidents in Step 2** (D-01 literal:
+   Approver gets `itsm.change:approve` only). If approvers should
+   see incidents before Step 3, that needs a decision (the
+   permission-matrix note already flags the analogous
+   `itsm.change:read`-for-Approver question).
+2. **Closed-incident reopen is in place** (`closed → new`,
+   `reopenCount++`), per the Step 2 commission — not the domain
+   model's recommended "new incident linked to the old one". If the
+   user prefers the recommendation, it is a behaviour change to the
+   `reopen` method only.
+3. **No dead-letter producer in Step 2**: `dead_letter` is a real
+   status with a count in `itsm.outbox.status`, but nothing can move
+   an event there until consumers exist that can fail (Step 5+).
+4. **Built-in role grants seed automatically** on upgrade
+   (`INSERT OR IGNORE`, no audit row — auditing every startup would
+   grow the chain on every launch). The permission-matrix note left
+   this open; automatic seeding was chosen.
+5. **Event payloads exclude free-text bodies** (description, comment
+   bodies, resolution notes) — a deliberate tightening vs the event
+   catalogue's proposed payloads (which list them). Content is
+   fetched via an authorized `itsm.incident.get`.
+6. **Python SDK**: `python-sdk/` uses a generic `_call(method,
+   params)` client with no method enumeration, so no SDK change was
+   needed for the 32 new methods.

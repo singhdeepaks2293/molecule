@@ -43,10 +43,26 @@ import {
   type AuthPolicy,
   type CreateAaaPolicyRequest,
   type CreateClientRequest,
+  type CreateCustomFieldRequest,
   type CreateGroupRequest,
+  type CreateIncidentRequest,
   type CreateRoleRequest,
   type CreateSecretRequest,
   type CreateUserRequest,
+  type CustomFieldDefinition,
+  type CustomFieldMigrationReport,
+  type Incident,
+  type IncidentActivity,
+  type IncidentAttachment,
+  type IncidentLink,
+  type ListIncidentsRequest,
+  type ListIncidentsResponse,
+  type OutboxDispatchResult,
+  type OutboxEvent,
+  type OutboxStatus,
+  type TransitionIncidentRequest,
+  type UpdateCustomFieldRequest,
+  type UpdateIncidentRequest,
   type DecideApprovalRequest,
   type EngineStatusEvent,
   type FirstAdminRequest,
@@ -216,6 +232,39 @@ export interface RendererApi {
   deleteSecret(id: string): Promise<ApiResult<null>>;
   getSettings(): Promise<ApiResult<AppSettings>>;
   setSettings(settings: AppSettings): Promise<ApiResult<AppSettings>>;
+  // ----- ITSM Step 2: native incident management -----
+  listIncidents(filters?: Omit<ListIncidentsRequest, "sessionId">): Promise<ApiResult<ListIncidentsResponse>>;
+  getIncident(number: string): Promise<ApiResult<Incident>>;
+  createIncident(req: Omit<CreateIncidentRequest, "sessionId">): Promise<ApiResult<Incident>>;
+  updateIncident(req: Omit<UpdateIncidentRequest, "sessionId">): Promise<ApiResult<Incident>>;
+  transitionIncident(req: Omit<TransitionIncidentRequest, "sessionId">): Promise<ApiResult<Incident>>;
+  assignIncident(req: Omit<Parameters<MoleculeApi["assignIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  escalateIncident(req: Omit<Parameters<MoleculeApi["escalateIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  resolveIncident(req: Omit<Parameters<MoleculeApi["resolveIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  closeIncident(req: Omit<Parameters<MoleculeApi["closeIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  reopenIncident(req: Omit<Parameters<MoleculeApi["reopenIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  cancelIncident(req: Omit<Parameters<MoleculeApi["cancelIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  declareMajorIncident(req: Omit<Parameters<MoleculeApi["declareMajorIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  clearMajorIncident(req: Omit<Parameters<MoleculeApi["clearMajorIncident"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  addIncidentComment(req: Omit<Parameters<MoleculeApi["addIncidentComment"]>[0], "sessionId">): Promise<ApiResult<IncidentActivity>>;
+  addIncidentWorkNote(req: Omit<Parameters<MoleculeApi["addIncidentWorkNote"]>[0], "sessionId">): Promise<ApiResult<IncidentActivity>>;
+  addIncidentWatcher(req: Omit<Parameters<MoleculeApi["addIncidentWatcher"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  removeIncidentWatcher(req: Omit<Parameters<MoleculeApi["removeIncidentWatcher"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  addIncidentAttachment(req: Omit<Parameters<MoleculeApi["addIncidentAttachment"]>[0], "sessionId">): Promise<ApiResult<IncidentAttachment>>;
+  listIncidentActivities(number: string): Promise<ApiResult<IncidentActivity[]>>;
+  listIncidentAttachments(number: string): Promise<ApiResult<IncidentAttachment[]>>;
+  addIncidentLink(req: Omit<Parameters<MoleculeApi["addIncidentLink"]>[0], "sessionId">): Promise<ApiResult<IncidentLink>>;
+  removeIncidentLink(req: Omit<Parameters<MoleculeApi["removeIncidentLink"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  setIncidentCustomFieldValue(req: Omit<Parameters<MoleculeApi["setIncidentCustomFieldValue"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
+  deleteIncident(req: Omit<Parameters<MoleculeApi["deleteIncident"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  listCustomFieldDefinitions(includeDeprecated?: boolean): Promise<ApiResult<CustomFieldDefinition[]>>;
+  createCustomFieldDefinition(req: Omit<CreateCustomFieldRequest, "sessionId">): Promise<ApiResult<CustomFieldDefinition>>;
+  updateCustomFieldDefinition(req: Omit<UpdateCustomFieldRequest, "sessionId">): Promise<ApiResult<CustomFieldDefinition>>;
+  deprecateCustomFieldDefinition(id: string): Promise<ApiResult<CustomFieldDefinition>>;
+  migrateCustomFieldValues(id: string): Promise<ApiResult<CustomFieldMigrationReport>>;
+  getOutboxStatus(): Promise<ApiResult<OutboxStatus>>;
+  listOutboxEvents(status?: "pending" | "dispatched" | "failed" | "dead_letter"): Promise<ApiResult<OutboxEvent[]>>;
+  dispatchOutbox(limit?: number): Promise<ApiResult<OutboxDispatchResult>>;
   onEngineStatus?: (cb: (event: EngineStatusEvent) => void) => () => void;
 }
 
@@ -256,6 +305,83 @@ export const PREVIEW_SETTINGS: AppSettings = {
   instanceName: "Molecule (preview)",
   auditRetentionDays: 365,
   logLevel: "info",
+};
+
+/** Labelled synthetic incident for design preview only — never real
+ *  operational data. Pages show the "Design preview data" badge with it. */
+export const PREVIEW_INCIDENT: Incident = {
+  id: "preview-inc-1",
+  number: "INC-000001",
+  version: 3,
+  title: "Core switch unreachable at Site B (preview)",
+  description: "Preview incident: the core switch stopped responding to monitoring.",
+  category: "network.device-down",
+  subcategory: null,
+  service: null,
+  configurationItemId: null,
+  impact: 2,
+  urgency: 2,
+  priority: "P2",
+  effectivePriority: "P2",
+  priorityOverride: null,
+  priorityOverrideBy: null,
+  priorityOverrideReason: null,
+  reporterId: "preview-admin",
+  reportedForId: null,
+  assigneeId: "preview-neteng-1",
+  assignmentGroup: "Network Operations",
+  watchers: ["preview-admin"],
+  lifecycleState: "in-progress",
+  approvalState: "not-required",
+  executionState: "not-applicable",
+  verificationState: "not-applicable",
+  syncState: {},
+  resolutionCode: null,
+  resolutionNotes: null,
+  duplicateOfId: null,
+  workStartedAt: "2026-11-30T09:20:00Z",
+  firstResponseAt: "2026-11-30T09:15:00Z",
+  resolvedAt: null,
+  closedAt: null,
+  cancelledReason: null,
+  reopenCount: 0,
+  majorIncident: false,
+  majorIncidentManagerId: null,
+  parentIncidentId: null,
+  linkedProblemId: null,
+  linkedIncidentIds: [],
+  links: [],
+  slaPolicyId: null,
+  responseDueAt: null,
+  resolutionDueAt: null,
+  responseBreached: false,
+  resolutionBreached: false,
+  slaPaused: false,
+  totalPausedMinutes: 0,
+  pendingReason: null,
+  tags: ["preview"],
+  source: "ui",
+  externalId: null,
+  originSystem: "molecule",
+  originInstance: "preview",
+  ownership: "molecule",
+  createdBy: "preview-admin",
+  createdAt: "2026-11-30T09:14:00Z",
+  updatedBy: "preview-neteng-1",
+  updatedAt: "2026-11-30T09:20:00Z",
+  deletedAt: null,
+  deletedBy: null,
+  customFields: {},
+};
+
+export const PREVIEW_OUTBOX_STATUS: OutboxStatus = {
+  pending: 0,
+  dispatched: 0,
+  failed: 0,
+  deadLetter: 0,
+  total: 0,
+  oldestPending: null,
+  oldestPendingAgeSeconds: null,
 };
 
 function noSession<T>(previewValue: T): ApiResult<T> {
@@ -513,6 +639,143 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     setSettings: (settings) =>
       authed(PREVIEW_SETTINGS, (s) =>
         bridge!.setSettings({ sessionId: s, ...settings }),
+      ),
+    // ----- ITSM Step 2 -----
+    listIncidents: (filters) =>
+      authed<ListIncidentsResponse>(
+        { incidents: [], total: 0, limit: 100, offset: 0 },
+        (s) => bridge!.listIncidents({ sessionId: s, ...filters }),
+      ),
+    getIncident: (number) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.getIncident({ sessionId: s, number }),
+      ),
+    createIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.createIncident({ sessionId: s, ...req }),
+      ),
+    updateIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.updateIncident({ sessionId: s, ...req }),
+      ),
+    transitionIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.transitionIncident({ sessionId: s, ...req }),
+      ),
+    assignIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.assignIncident({ sessionId: s, ...req }),
+      ),
+    escalateIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.escalateIncident({ sessionId: s, ...req }),
+      ),
+    resolveIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.resolveIncident({ sessionId: s, ...req }),
+      ),
+    closeIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.closeIncident({ sessionId: s, ...req }),
+      ),
+    reopenIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.reopenIncident({ sessionId: s, ...req }),
+      ),
+    cancelIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.cancelIncident({ sessionId: s, ...req }),
+      ),
+    declareMajorIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.declareMajorIncident({ sessionId: s, ...req }),
+      ),
+    clearMajorIncident: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.clearMajorIncident({ sessionId: s, ...req }),
+      ),
+    addIncidentComment: (req) =>
+      authed<IncidentActivity>(
+        { id: "", incidentId: "", incidentNumber: "", kind: "comment", actor: currentSession?.username ?? "", body: req.body, visibility: req.visibility ?? "internal", createdAt: new Date().toISOString() },
+        (s) => bridge!.addIncidentComment({ sessionId: s, ...req }),
+      ),
+    addIncidentWorkNote: (req) =>
+      authed<IncidentActivity>(
+        { id: "", incidentId: "", incidentNumber: "", kind: "work-note", actor: currentSession?.username ?? "", body: req.body, visibility: "internal", createdAt: new Date().toISOString() },
+        (s) => bridge!.addIncidentWorkNote({ sessionId: s, ...req }),
+      ),
+    addIncidentWatcher: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.addIncidentWatcher({ sessionId: s, ...req }),
+      ),
+    removeIncidentWatcher: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.removeIncidentWatcher({ sessionId: s, ...req }),
+      ),
+    addIncidentAttachment: (req) =>
+      authed<IncidentAttachment>(
+        { id: "", incidentId: "", incidentNumber: "", fileName: req.fileName, sizeBytes: req.sizeBytes ?? 0, contentHash: req.contentHash ?? "", externalRef: req.externalRef, uploadedBy: currentSession?.username ?? "", uploadedAt: new Date().toISOString() },
+        (s) => bridge!.addIncidentAttachment({ sessionId: s, ...req }),
+      ),
+    listIncidentActivities: (number) =>
+      authed<IncidentActivity[]>([], (s) =>
+        bridge!.listIncidentActivities({ sessionId: s, number }),
+      ),
+    listIncidentAttachments: (number) =>
+      authed<IncidentAttachment[]>([], (s) =>
+        bridge!.listIncidentAttachments({ sessionId: s, number }),
+      ),
+    addIncidentLink: (req) =>
+      authed<IncidentLink>(
+        { id: "", toIncidentId: req.toIncidentId ?? "", toIncidentNumber: req.toIncidentNumber ?? null, linkType: req.linkType, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString() },
+        (s) => bridge!.addIncidentLink({ sessionId: s, ...req }),
+      ),
+    removeIncidentLink: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.removeIncidentLink({ sessionId: s, ...req }),
+      ),
+    setIncidentCustomFieldValue: (req) =>
+      authed(PREVIEW_INCIDENT, (s) =>
+        bridge!.setIncidentCustomFieldValue({ sessionId: s, ...req }),
+      ),
+    deleteIncident: (req) =>
+      authed({ id: "", number: req.number ?? "", deleted: true }, (s) =>
+        bridge!.deleteIncident({ sessionId: s, ...req }),
+      ),
+    listCustomFieldDefinitions: (includeDeprecated) =>
+      authed<CustomFieldDefinition[]>([], (s) =>
+        bridge!.listCustomFieldDefinitions({ sessionId: s, includeDeprecated }),
+      ),
+    createCustomFieldDefinition: (req) =>
+      authed<CustomFieldDefinition>(
+        { id: "", recordType: req.recordType ?? "incident", key: req.key, label: req.label, fieldType: req.fieldType, required: req.required ?? false, options: req.options ?? [], minValue: req.minValue != null ? String(req.minValue) : null, maxValue: req.maxValue != null ? String(req.maxValue) : null, maxLength: req.maxLength ?? null, status: "active", version: 1, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+        (s) => bridge!.createCustomFieldDefinition({ sessionId: s, ...req }),
+      ),
+    updateCustomFieldDefinition: (req) =>
+      authed<CustomFieldDefinition>(
+        { id: req.id, recordType: "incident", key: "", label: req.label ?? "", fieldType: "text", required: req.required ?? false, options: req.options ?? [], minValue: req.minValue != null ? String(req.minValue) : null, maxValue: req.maxValue != null ? String(req.maxValue) : null, maxLength: req.maxLength ?? null, status: "active", version: 1, createdBy: "", createdAt: "", updatedAt: new Date().toISOString() },
+        (s) => bridge!.updateCustomFieldDefinition({ sessionId: s, ...req }),
+      ),
+    deprecateCustomFieldDefinition: (id) =>
+      authed<CustomFieldDefinition>(
+        { id, recordType: "incident", key: "", label: "", fieldType: "text", required: false, options: [], minValue: null, maxValue: null, maxLength: null, status: "deprecated", version: 1, createdBy: "", createdAt: "", updatedAt: new Date().toISOString() },
+        (s) => bridge!.deprecateCustomFieldDefinition({ sessionId: s, id }),
+      ),
+    migrateCustomFieldValues: (id) =>
+      authed<CustomFieldMigrationReport>(
+        { definitionId: id, key: "", definitionVersion: 1, checked: 0, valid: 0, invalid: [], retiredOptions: [], note: "Design preview — no values checked." },
+        (s) => bridge!.migrateCustomFieldValues({ sessionId: s, id }),
+      ),
+    getOutboxStatus: () =>
+      authed(PREVIEW_OUTBOX_STATUS, (s) => bridge!.getOutboxStatus({ sessionId: s })),
+    listOutboxEvents: (status) =>
+      authed<OutboxEvent[]>([], (s) =>
+        bridge!.listOutboxEvents({ sessionId: s, status }),
+      ),
+    dispatchOutbox: (limit) =>
+      authed<OutboxDispatchResult>(
+        { dispatched: [], dispatchedCount: 0, remainingPending: 0, consumers: [], note: "Design preview — nothing dispatched." },
+        (s) => bridge!.dispatchOutbox({ sessionId: s, limit }),
       ),
     onEngineStatus: bridge?.onEngineStatus,
   };

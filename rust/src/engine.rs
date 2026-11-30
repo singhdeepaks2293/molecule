@@ -25,7 +25,8 @@ use crate::{
 pub const API_VERSION: &str = "1";
 pub const APP_VERSION: &str = "0.1.0";
 
-/// Granular permissions from the Phase C contract.
+/// Granular permissions from the Phase C contract, plus the ITSM
+/// Step 2 additive set (D-01 minimal additive permissions).
 pub const ALL_PERMISSIONS: &[&str] = &[
     "aaa.intent:read",
     "aaa.intent:write",
@@ -40,6 +41,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "session:revoke",
     "policy:admin",
     "service:admin",
+    "itsm.incident:read",
+    "itsm.incident:write",
+    "itsm.custom-fields:manage",
+    "itsm.record:delete",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -56,13 +61,20 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "aaa.intent:write",
             "aaa.apply:request",
             "device:backup:read",
+            "itsm.incident:read",
+            "itsm.incident:write",
         ],
-        "Builds and requests network changes; no user/role administration, no self-approval.",
+        "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01).",
     ),
     (
         "Read-Only",
-        &["aaa.intent:read", "audit:read", "device:backup:read"],
-        "Read-only access to intents, audit, and backups.",
+        &[
+            "aaa.intent:read",
+            "audit:read",
+            "device:backup:read",
+            "itsm.incident:read",
+        ],
+        "Read-only access to intents, audit, backups, and ITSM incidents (D-01).",
     ),
     (
         "Approver",
@@ -72,7 +84,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "audit:read",
             "device:backup:read",
         ],
-        "Approves requested changes; cannot approve own requests.",
+        "Approves requested changes; cannot approve own requests. Holds no ITSM permission in Step 2 (D-01 grants Approver itsm.change:approve only, and changes are Step 3).",
     ),
 ];
 

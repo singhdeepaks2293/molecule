@@ -64,12 +64,24 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/settings", label: "Settings", icon: "⚙" },
     ],
   },
+  {
+    title: "ITSM",
+    items: [
+      { path: "/app/incidents", label: "Incidents", icon: "⚑" },
+      { path: "/app/custom-fields", label: "Custom Fields", icon: "✎" },
+      { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
+    ],
+  },
 ];
 
 function titleForRoute(route: string): string {
   for (const section of NAV_SECTIONS) {
     const item = section.items.find((i) => i.path === route);
     if (item) return item.label;
+  }
+  // Incident detail: /app/incidents/INC-000001
+  if (route.startsWith("/app/incidents/")) {
+    return `Incident ${decodeURIComponent(route.slice("/app/incidents/".length))}`;
   }
   // Unknown shell route: the page shows the not-found state, so the
   // topbar must say so instead of the generic product name.
@@ -202,13 +214,18 @@ export function Shell({
               {collapsed || narrow ? null : (
                 <div className="nav-section-title">{section.title}</div>
               )}
-              {section.items.map((item) => (
+              {section.items.map((item) => {
+                const isActive =
+                  route === item.path ||
+                  (item.path === "/app/incidents" &&
+                    route.startsWith("/app/incidents/"));
+                return (
                 <button
                   key={item.path}
                   type="button"
                   className="nav-item"
-                  data-active={route === item.path}
-                  aria-current={route === item.path ? "page" : undefined}
+                  data-active={isActive}
+                  aria-current={isActive ? "page" : undefined}
                   title={collapsed || narrow ? item.label : undefined}
                   onClick={() => navigate(item.path)}
                 >
@@ -217,7 +234,8 @@ export function Shell({
                   </span>
                   {collapsed ? null : <span>{item.label}</span>}
                 </button>
-              ))}
+                );
+              })}
             </div>
           ))}
         </nav>

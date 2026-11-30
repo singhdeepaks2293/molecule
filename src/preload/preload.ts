@@ -20,17 +20,32 @@ import type {
   CreateRoleRequest,
   CreateSecretRequest,
   CreateUserRequest,
+  CreateIncidentRequest,
+  CreateCustomFieldRequest,
+  CustomFieldDefinition,
+  CustomFieldMigrationReport,
   DecideApprovalRequest,
   EngineStatusEvent,
   FirstAdminRequest,
   FirstAdminResponse,
   HealthEntry,
+  Incident,
+  IncidentActivity,
+  IncidentAttachment,
+  IncidentLink,
+  IncidentPriority,
+  IncidentResolutionCode,
+  ListIncidentsRequest,
+  ListIncidentsResponse,
   LoginRequest,
   LoginResponse,
   MfaChallengeRequest,
   MfaSetupResponse,
   MoleculeApi,
   MoleculeMethod,
+  OutboxDispatchResult,
+  OutboxEvent,
+  OutboxStatus,
   RadiusConfig,
   RegenerateRecoveryCodesRequest,
   RegenerateRecoveryCodesResponse,
@@ -45,13 +60,16 @@ import type {
   TacacsConfig,
   UpdateAaaPolicyRequest,
   UpdateClientRequest,
+  UpdateCustomFieldRequest,
   UpdateGroupRequest,
+  UpdateIncidentRequest,
   UpdateRoleRequest,
   UpdateUserRequest,
   UserSummary,
   VerifyMfaSetupRequest,
   VerifyMfaSetupResponse,
   RequestApprovalRequest,
+  TransitionIncidentRequest,
 } from "../shared/ipc";
 
 /**
@@ -198,6 +216,72 @@ const api: MoleculeApi = {
     invoke<AppSettings>("settings.get", { ...req }),
   setSettings: (req: AppSettings & { sessionId: string }) =>
     invoke<AppSettings>("settings.set", { ...req }),
+  // ----- ITSM Step 2: native incident management (pass-throughs only;
+  // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
+  listIncidents: (req: ListIncidentsRequest) =>
+    invoke<ListIncidentsResponse>("itsm.incident.list", { ...req }),
+  getIncident: (req: { sessionId: string; id?: string; number?: string; includeDeleted?: boolean }) =>
+    invoke<Incident>("itsm.incident.get", { ...req }),
+  createIncident: (req: CreateIncidentRequest) =>
+    invoke<Incident>("itsm.incident.create", { ...req }),
+  updateIncident: (req: UpdateIncidentRequest) =>
+    invoke<Incident>("itsm.incident.update", { ...req }),
+  transitionIncident: (req: TransitionIncidentRequest) =>
+    invoke<Incident>("itsm.incident.transition", { ...req }),
+  assignIncident: (req: { sessionId: string; id?: string; number?: string; version: number; assigneeId?: string | null; assignmentGroup?: string | null }) =>
+    invoke<Incident>("itsm.incident.assign", { ...req }),
+  escalateIncident: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string; toPriority?: IncidentPriority; assigneeId?: string | null; assignmentGroup?: string | null }) =>
+    invoke<Incident>("itsm.incident.escalate", { ...req }),
+  resolveIncident: (req: { sessionId: string; id?: string; number?: string; version: number; resolutionCode: IncidentResolutionCode; resolutionNotes?: string; duplicateOfId?: string; reason?: string }) =>
+    invoke<Incident>("itsm.incident.resolve", { ...req }),
+  closeIncident: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Incident>("itsm.incident.close", { ...req }),
+  reopenIncident: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Incident>("itsm.incident.reopen", { ...req }),
+  cancelIncident: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Incident>("itsm.incident.cancel", { ...req }),
+  declareMajorIncident: (req: { sessionId: string; id?: string; number?: string; version: number; managerId: string; reason: string }) =>
+    invoke<Incident>("itsm.incident.declareMajor", { ...req }),
+  clearMajorIncident: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Incident>("itsm.incident.clearMajor", { ...req }),
+  addIncidentComment: (req: { sessionId: string; id?: string; number?: string; body: string; visibility?: "internal" | "requester-visible" }) =>
+    invoke<IncidentActivity>("itsm.incident.addComment", { ...req }),
+  addIncidentWorkNote: (req: { sessionId: string; id?: string; number?: string; body: string }) =>
+    invoke<IncidentActivity>("itsm.incident.addWorkNote", { ...req }),
+  addIncidentWatcher: (req: { sessionId: string; id?: string; number?: string; userId: string }) =>
+    invoke<Incident>("itsm.incident.addWatcher", { ...req }),
+  removeIncidentWatcher: (req: { sessionId: string; id?: string; number?: string; userId: string }) =>
+    invoke<Incident>("itsm.incident.removeWatcher", { ...req }),
+  addIncidentAttachment: (req: { sessionId: string; id?: string; number?: string; fileName: string; sizeBytes?: number; contentHash?: string; externalRef: string }) =>
+    invoke<IncidentAttachment>("itsm.incident.addAttachment", { ...req }),
+  listIncidentActivities: (req: { sessionId: string; id?: string; number?: string; limit?: number; offset?: number }) =>
+    invoke<IncidentActivity[]>("itsm.incident.listActivities", { ...req }),
+  listIncidentAttachments: (req: { sessionId: string; id?: string; number?: string }) =>
+    invoke<IncidentAttachment[]>("itsm.incident.listAttachments", { ...req }),
+  addIncidentLink: (req: { sessionId: string; id?: string; number?: string; toIncidentId?: string; toIncidentNumber?: string; linkType: "duplicate-of" | "related-to" }) =>
+    invoke<IncidentLink>("itsm.incident.addLink", { ...req }),
+  removeIncidentLink: (req: { sessionId: string; id?: string; number?: string; linkId: string }) =>
+    invoke<Incident>("itsm.incident.removeLink", { ...req }),
+  setIncidentCustomFieldValue: (req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }) =>
+    invoke<Incident>("itsm.incident.setCustomFieldValue", { ...req }),
+  deleteIncident: (req: { sessionId: string; id?: string; number?: string; reason: string }) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.incident.delete", { ...req }),
+  listCustomFieldDefinitions: (req: { sessionId: string; recordType?: string; includeDeprecated?: boolean }) =>
+    invoke<CustomFieldDefinition[]>("itsm.customField.listDefinitions", { ...req }),
+  createCustomFieldDefinition: (req: CreateCustomFieldRequest) =>
+    invoke<CustomFieldDefinition>("itsm.customField.createDefinition", { ...req }),
+  updateCustomFieldDefinition: (req: UpdateCustomFieldRequest) =>
+    invoke<CustomFieldDefinition>("itsm.customField.updateDefinition", { ...req }),
+  deprecateCustomFieldDefinition: (req: { sessionId: string; id: string }) =>
+    invoke<CustomFieldDefinition>("itsm.customField.deprecateDefinition", { ...req }),
+  migrateCustomFieldValues: (req: { sessionId: string; id: string }) =>
+    invoke<CustomFieldMigrationReport>("itsm.customField.migrateValues", { ...req }),
+  getOutboxStatus: (req: { sessionId: string }) =>
+    invoke<OutboxStatus>("itsm.outbox.status", { ...req }),
+  listOutboxEvents: (req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; limit?: number }) =>
+    invoke<OutboxEvent[]>("itsm.outbox.list", { ...req }),
+  dispatchOutbox: (req: { sessionId: string; limit?: number }) =>
+    invoke<OutboxDispatchResult>("itsm.outbox.dispatch", { ...req }),
   onEngineStatus: (cb: (event: EngineStatusEvent) => void) => {
     const listener = (_event: unknown, payload: EngineStatusEvent) => cb(payload);
     ipcRenderer.on("molecule:engine-status", listener);

@@ -34,6 +34,8 @@ pub enum ErrorCode {
     PermissionDenied,
     #[serde(rename = "VALIDATION_FAILED")]
     ValidationFailed,
+    #[serde(rename = "CONFLICT")]
+    Conflict,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }

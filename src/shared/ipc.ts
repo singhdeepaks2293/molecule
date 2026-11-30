@@ -47,6 +47,7 @@ export type ErrorCode =
   | "NOT_CONFIGURED"
   | "PERMISSION_DENIED"
   | "VALIDATION_FAILED"
+  | "CONFLICT"
   | "UNKNOWN";
 
 export interface ApiError {
@@ -273,6 +274,10 @@ export const PERMISSIONS = [
   "session:revoke",
   "policy:admin",
   "service:admin",
+  "itsm.incident:read",
+  "itsm.incident:write",
+  "itsm.custom-fields:manage",
+  "itsm.record:delete",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -631,7 +636,39 @@ export type MoleculeMethod =
   | "aaa.secrets.rotate"
   | "aaa.secrets.delete"
   | "settings.get"
-  | "settings.set";
+  | "settings.set"
+  | "itsm.incident.list"
+  | "itsm.incident.get"
+  | "itsm.incident.create"
+  | "itsm.incident.update"
+  | "itsm.incident.transition"
+  | "itsm.incident.assign"
+  | "itsm.incident.escalate"
+  | "itsm.incident.resolve"
+  | "itsm.incident.close"
+  | "itsm.incident.reopen"
+  | "itsm.incident.cancel"
+  | "itsm.incident.declareMajor"
+  | "itsm.incident.clearMajor"
+  | "itsm.incident.addComment"
+  | "itsm.incident.addWorkNote"
+  | "itsm.incident.addWatcher"
+  | "itsm.incident.removeWatcher"
+  | "itsm.incident.addAttachment"
+  | "itsm.incident.listActivities"
+  | "itsm.incident.listAttachments"
+  | "itsm.incident.addLink"
+  | "itsm.incident.removeLink"
+  | "itsm.incident.setCustomFieldValue"
+  | "itsm.incident.delete"
+  | "itsm.customField.listDefinitions"
+  | "itsm.customField.createDefinition"
+  | "itsm.customField.updateDefinition"
+  | "itsm.customField.deprecateDefinition"
+  | "itsm.customField.migrateValues"
+  | "itsm.outbox.status"
+  | "itsm.outbox.list"
+  | "itsm.outbox.dispatch";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -704,10 +741,390 @@ export interface MoleculeApi {
   deleteSecret(req: { sessionId: string; id: string }): Promise<ApiResult<null>>;
   getSettings(req: { sessionId: string }): Promise<ApiResult<AppSettings>>;
   setSettings(req: AppSettings & { sessionId: string }): Promise<ApiResult<AppSettings>>;
+  // ----- ITSM Step 2: native incident management -----
+  listIncidents(req: ListIncidentsRequest): Promise<ApiResult<ListIncidentsResponse>>;
+  getIncident(req: { sessionId: string; id?: string; number?: string; includeDeleted?: boolean }): Promise<ApiResult<Incident>>;
+  createIncident(req: CreateIncidentRequest): Promise<ApiResult<Incident>>;
+  updateIncident(req: UpdateIncidentRequest): Promise<ApiResult<Incident>>;
+  transitionIncident(req: TransitionIncidentRequest): Promise<ApiResult<Incident>>;
+  assignIncident(req: { sessionId: string; id?: string; number?: string; version: number; assigneeId?: string | null; assignmentGroup?: string | null }): Promise<ApiResult<Incident>>;
+  escalateIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string; toPriority?: IncidentPriority; assigneeId?: string | null; assignmentGroup?: string | null }): Promise<ApiResult<Incident>>;
+  resolveIncident(req: { sessionId: string; id?: string; number?: string; version: number; resolutionCode: IncidentResolutionCode; resolutionNotes?: string; duplicateOfId?: string; reason?: string }): Promise<ApiResult<Incident>>;
+  closeIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
+  reopenIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
+  cancelIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
+  declareMajorIncident(req: { sessionId: string; id?: string; number?: string; version: number; managerId: string; reason: string }): Promise<ApiResult<Incident>>;
+  clearMajorIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
+  addIncidentComment(req: { sessionId: string; id?: string; number?: string; body: string; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<IncidentActivity>>;
+  addIncidentWorkNote(req: { sessionId: string; id?: string; number?: string; body: string }): Promise<ApiResult<IncidentActivity>>;
+  addIncidentWatcher(req: { sessionId: string; id?: string; number?: string; userId: string }): Promise<ApiResult<Incident>>;
+  removeIncidentWatcher(req: { sessionId: string; id?: string; number?: string; userId: string }): Promise<ApiResult<Incident>>;
+  addIncidentAttachment(req: { sessionId: string; id?: string; number?: string; fileName: string; sizeBytes?: number; contentHash?: string; externalRef: string }): Promise<ApiResult<IncidentAttachment>>;
+  listIncidentActivities(req: { sessionId: string; id?: string; number?: string; limit?: number; offset?: number }): Promise<ApiResult<IncidentActivity[]>>;
+  listIncidentAttachments(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<IncidentAttachment[]>>;
+  addIncidentLink(req: { sessionId: string; id?: string; number?: string; toIncidentId?: string; toIncidentNumber?: string; linkType: "duplicate-of" | "related-to" }): Promise<ApiResult<IncidentLink>>;
+  removeIncidentLink(req: { sessionId: string; id?: string; number?: string; linkId: string }): Promise<ApiResult<Incident>>;
+  setIncidentCustomFieldValue(req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }): Promise<ApiResult<Incident>>;
+  deleteIncident(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  listCustomFieldDefinitions(req: { sessionId: string; recordType?: string; includeDeprecated?: boolean }): Promise<ApiResult<CustomFieldDefinition[]>>;
+  createCustomFieldDefinition(req: CreateCustomFieldRequest): Promise<ApiResult<CustomFieldDefinition>>;
+  updateCustomFieldDefinition(req: UpdateCustomFieldRequest): Promise<ApiResult<CustomFieldDefinition>>;
+  deprecateCustomFieldDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<CustomFieldDefinition>>;
+  migrateCustomFieldValues(req: { sessionId: string; id: string }): Promise<ApiResult<CustomFieldMigrationReport>>;
+  getOutboxStatus(req: { sessionId: string }): Promise<ApiResult<OutboxStatus>>;
+  listOutboxEvents(req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; limit?: number }): Promise<ApiResult<OutboxEvent[]>>;
+  dispatchOutbox(req: { sessionId: string; limit?: number }): Promise<ApiResult<OutboxDispatchResult>>;
   /** Subscribe to engine lifecycle events pushed from main. Optional: absent in a plain browser. */
   onEngineStatus?: (
     cb: (event: EngineStatusEvent) => void,
   ) => () => void;
+}
+
+/**
+ * ITSM Step 2 — native incident management (rust/src/itsm.rs, migration
+ * v2). All methods are additive under apiVersion "1". Incidents only;
+ * changes / problems / requests / CMDB are later steps.
+ *
+ * State machine (domain model §1.2): new → triaged → in-progress →
+ * pending → in-progress → resolved → closed; cancelled from any
+ * non-terminal state; reopen from resolved (→ in-progress) and from
+ * closed (→ new, with reopenCount). Escalation raises priority, it does
+ * not change lifecycle state. approvalState is always "not-required",
+ * executionState and verificationState are always "not-applicable" in
+ * Step 2 — no method can advance them.
+ */
+export type IncidentLifecycleState =
+  | "new"
+  | "triaged"
+  | "in-progress"
+  | "pending"
+  | "resolved"
+  | "closed"
+  | "cancelled";
+
+export type IncidentPriority = "P1" | "P2" | "P3" | "P4" | "P5";
+
+export type IncidentCategory =
+  | "network.device-down"
+  | "network.link-down"
+  | "network.latency-loss"
+  | "network.vpn"
+  | "network.wireless"
+  | "network.dns-dhcp"
+  | "network.aaa-auth"
+  | "network.firewall"
+  | "network.routing-switching"
+  | "network.capacity"
+  | "service.application"
+  | "service.security-event"
+  | "other";
+
+export type IncidentResolutionCode =
+  | "fixed"
+  | "fixed-by-change"
+  | "workaround-applied"
+  | "duplicate"
+  | "not-an-incident"
+  | "resolved-by-requester"
+  | "vendor-fix"
+  | "no-fault-found"
+  | "known-error";
+
+export type IncidentPendingReason =
+  | "awaiting-requester"
+  | "awaiting-vendor"
+  | "awaiting-change"
+  | "awaiting-maintenance";
+
+export interface IncidentCustomFieldValue {
+  value: unknown;
+  /** Definition version the value was validated against. */
+  definitionVersion: number;
+  /** True when an enum value's option has since been retired; the
+   *  value is kept, never deleted or coerced. */
+  optionRetired: boolean;
+}
+
+export interface IncidentLink {
+  id: string;
+  toIncidentId: string;
+  toIncidentNumber?: string | null;
+  linkType: "duplicate-of" | "related-to";
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Incident {
+  id: string;
+  /** Human-readable number, e.g. INC-000001. Never reused. */
+  number: string;
+  /** Optimistic-concurrency version; starts at 1, +1 per mutation.
+   *  Update/transition calls must pass the version read or receive
+   *  CONFLICT. */
+  version: number;
+  title: string;
+  description: string;
+  category: IncidentCategory;
+  subcategory?: string | null;
+  service?: string | null;
+  /** Always null in Step 2 (no CMDB yet — Step 4). */
+  configurationItemId?: string | null;
+  impact: number;
+  urgency: number;
+  /** Engine-derived from impact × urgency. */
+  priority: IncidentPriority;
+  /** Effective priority: the override when set, else `priority`. */
+  effectivePriority: IncidentPriority;
+  priorityOverride?: IncidentPriority | null;
+  priorityOverrideBy?: string | null;
+  priorityOverrideReason?: string | null;
+  reporterId: string;
+  reportedForId?: string | null;
+  assigneeId?: string | null;
+  assignmentGroup?: string | null;
+  watchers: string[];
+  lifecycleState: IncidentLifecycleState;
+  approvalState: "not-required";
+  executionState: "not-applicable";
+  verificationState: "not-applicable";
+  syncState: Record<string, unknown>;
+  resolutionCode?: IncidentResolutionCode | null;
+  resolutionNotes?: string | null;
+  duplicateOfId?: string | null;
+  workStartedAt?: string | null;
+  firstResponseAt?: string | null;
+  resolvedAt?: string | null;
+  closedAt?: string | null;
+  cancelledReason?: string | null;
+  reopenCount: number;
+  majorIncident: boolean;
+  majorIncidentManagerId?: string | null;
+  parentIncidentId?: string | null;
+  /** Always null in Step 2 (problems are Step 4). */
+  linkedProblemId?: string | null;
+  linkedIncidentIds: string[];
+  links: IncidentLink[];
+  /** Always null in Step 2 (no SLA policies yet — Step 4). SLA
+   *  targets/due/breach fields below are stored as data only; there
+   *  is no SLA evaluation engine in Step 2. */
+  slaPolicyId?: string | null;
+  responseDueAt?: string | null;
+  resolutionDueAt?: string | null;
+  responseBreached: boolean;
+  resolutionBreached: boolean;
+  slaPaused: boolean;
+  totalPausedMinutes: number;
+  pendingReason?: IncidentPendingReason | null;
+  tags: string[];
+  source: "ui" | "api" | "sdk";
+  externalId?: string | null;
+  originSystem: string;
+  originInstance: string;
+  /** "molecule" for every Step 2 record; "external" mirrors are
+   *  read-only for every role (S-01). */
+  ownership: string;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  customFields: Record<string, IncidentCustomFieldValue>;
+}
+
+export interface CreateIncidentRequest {
+  sessionId: string;
+  title: string;
+  description?: string;
+  category: IncidentCategory;
+  impact: number;
+  urgency: number;
+  subcategory?: string;
+  service?: string;
+  reportedForId?: string;
+  assigneeId?: string;
+  assignmentGroup?: string;
+  tags?: string[];
+  source?: "ui" | "api" | "sdk";
+  /** Custom-field values, keyed by field key. */
+  customFields?: Record<string, unknown>;
+}
+
+export interface UpdateIncidentRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
+  version: number;
+  title?: string;
+  description?: string;
+  category?: IncidentCategory;
+  subcategory?: string | null;
+  service?: string | null;
+  impact?: number;
+  urgency?: number;
+  reportedForId?: string | null;
+  assigneeId?: string | null;
+  assignmentGroup?: string | null;
+  parentIncidentId?: string | null;
+  tags?: string[];
+  /** Set (requires priorityOverrideReason) or clear (null). */
+  priorityOverride?: IncidentPriority | null;
+  priorityOverrideReason?: string;
+}
+
+export interface TransitionIncidentRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
+  version: number;
+  toState: IncidentLifecycleState;
+  reason?: string;
+  resolutionCode?: IncidentResolutionCode;
+  resolutionNotes?: string;
+  duplicateOfId?: string;
+  pendingReason?: IncidentPendingReason;
+  assigneeId?: string | null;
+  assignmentGroup?: string | null;
+}
+
+export interface ListIncidentsRequest {
+  sessionId: string;
+  lifecycleState?: IncidentLifecycleState;
+  priority?: IncidentPriority;
+  category?: IncidentCategory;
+  assigneeId?: string;
+  majorIncident?: boolean;
+  includeDeleted?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListIncidentsResponse {
+  incidents: Incident[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface IncidentActivity {
+  id: string;
+  incidentId: string;
+  incidentNumber: string;
+  kind: "comment" | "work-note" | "state-change" | "assignment" | "system";
+  actor: string;
+  body: string;
+  visibility: "internal" | "requester-visible";
+  createdAt: string;
+}
+
+export interface IncidentAttachment {
+  id: string;
+  incidentId: string;
+  incidentNumber: string;
+  fileName: string;
+  sizeBytes: number;
+  contentHash: string;
+  /** Remote reference only (S-05); never file contents. */
+  externalRef: string;
+  uploadedBy: string;
+  uploadedAt: string;
+}
+
+export type CustomFieldType = "text" | "number" | "date" | "enum" | "boolean";
+
+export interface CustomFieldDefinition {
+  id: string;
+  recordType: string;
+  key: string;
+  label: string;
+  fieldType: CustomFieldType;
+  required: boolean;
+  options: string[];
+  minValue?: string | null;
+  maxValue?: string | null;
+  maxLength?: number | null;
+  status: "active" | "deprecated";
+  version: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateCustomFieldRequest {
+  sessionId: string;
+  recordType?: string;
+  key: string;
+  label: string;
+  fieldType: CustomFieldType;
+  required?: boolean;
+  options?: string[];
+  minValue?: number | string;
+  maxValue?: number | string;
+  maxLength?: number;
+}
+
+export interface UpdateCustomFieldRequest {
+  sessionId: string;
+  id: string;
+  label?: string;
+  required?: boolean;
+  options?: string[];
+  minValue?: number | string;
+  maxValue?: number | string;
+  maxLength?: number;
+}
+
+export interface CustomFieldMigrationReport {
+  definitionId: string;
+  key: string;
+  definitionVersion: number;
+  checked: number;
+  valid: number;
+  invalid: Array<{ recordId: string; value: unknown; definitionVersion: number; reason: string }>;
+  retiredOptions: Array<{ recordId: string; value: unknown; definitionVersion: number; reason: string }>;
+  note: string;
+}
+
+/** Versioned outbox event envelope (event architecture doc §4). */
+export interface OutboxEvent {
+  event_id: string;
+  event_type: string;
+  event_version: number;
+  occurred_at: string;
+  producer: string;
+  source: string;
+  workspace: string;
+  entity: { type: string; id: string; aggregate_id: string };
+  actor: { type: string; id: string; roles: string[] };
+  correlation_id?: string | null;
+  causation_id?: string | null;
+  aggregate_sequence: number;
+  payload: Record<string, unknown>;
+  metadata: { schema_id: string; instance_id: string; api_version: string };
+  status: "pending" | "dispatched" | "failed" | "dead_letter";
+  attempts: number;
+  dispatched_at?: string | null;
+}
+
+export interface OutboxStatus {
+  pending: number;
+  dispatched: number;
+  failed: number;
+  deadLetter: number;
+  total: number;
+  oldestPending?: { eventId: string; eventType: string; occurredAt: string } | null;
+  oldestPendingAgeSeconds?: number | null;
+}
+
+export interface OutboxDispatchResult {
+  dispatched: string[];
+  dispatchedCount: number;
+  remainingPending: number;
+  /** Local consumers registered in this phase (none in Step 2). */
+  consumers: string[];
+  note: string;
 }
 
 declare global {

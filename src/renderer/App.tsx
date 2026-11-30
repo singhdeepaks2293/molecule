@@ -38,6 +38,10 @@ import { SecretsPage } from "./pages/Secrets";
 import { HealthPage } from "./pages/Health";
 import { ApprovalsPage } from "./pages/Approvals";
 import { SettingsPage } from "./pages/Settings";
+import { IncidentsPage } from "./pages/Incidents";
+import { IncidentDetailPage } from "./pages/IncidentDetail";
+import { CustomFieldsPage } from "./pages/CustomFields";
+import { OutboxPage } from "./pages/Outbox";
 
 /** Authenticated session, held in memory only — never persisted to
  *  localStorage or any other insecure browser storage (spec §27).
@@ -87,6 +91,9 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/health": () => <HealthPage />,
   "/app/approvals": () => <ApprovalsPage />,
   "/app/settings": () => <SettingsPage />,
+  "/app/incidents": () => <IncidentsPage />,
+  "/app/custom-fields": () => <CustomFieldsPage />,
+  "/app/outbox": () => <OutboxPage />,
 };
 
 /** Honest state for an unknown shell route: never silently render
@@ -179,6 +186,10 @@ export function App() {
   };
 
   const isShellRoute = route.startsWith("/app/");
+  /** Incident detail is a dynamic route: /app/incidents/INC-000001. */
+  const incidentDetailNumber = route.startsWith("/app/incidents/")
+    ? decodeURIComponent(route.slice("/app/incidents/".length)) || null
+    : null;
   const canEnterShell = session !== null || isDesignPreview;
   const effectiveSession = session ?? (isDesignPreview ? PREVIEW_SESSION : null);
 
@@ -260,8 +271,14 @@ export function App() {
           onLogout={handleLogout}
         >
           {cloneElement(
-            SHELL_ROUTES[route] ? SHELL_ROUTES[route](effectiveSession) : <NotFoundPage />,
-            { key: reloadNonce },
+            incidentDetailNumber ? (
+              <IncidentDetailPage number={incidentDetailNumber} />
+            ) : SHELL_ROUTES[route] ? (
+              SHELL_ROUTES[route](effectiveSession)
+            ) : (
+              <NotFoundPage />
+            ),
+            { key: `${reloadNonce}:${route}` },
           )}
         </Shell>
       ) : (
