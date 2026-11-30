@@ -126,7 +126,7 @@ Permissions **reused from the existing 13** (no new permission):
 | `itsm.problem:write` | ● | ○ OPEN-2 | — | — |
 | `itsm.request:read` | ● | ● | — | ● |
 | `itsm.request:write` | ● | ○ OPEN-2 | — | — |
-| `itsm.change:read` | ● | ● | ● (implied — see note) | ● |
+| `itsm.change:read` | ● | ● | ● (Step 3 decision — see note) | ● |
 | `itsm.change:write` | ● DECIDED | ● DECIDED | — | — |
 | `itsm.change:approve` | ● | — DECIDED | ● DECIDED | — |
 | `itsm.change:execute` | ● | ● (see §3.3) | — | — |
@@ -152,14 +152,20 @@ Permissions **reused from the existing 13** (no new permission):
 Notes on the table:
 
 - **Approver + `itsm.change:read`:** an Approver cannot decide on
-  a change it cannot read. The read is listed as implied, not
+  a change it cannot read. The read was listed as implied, not
   decided — D-01 says "Approver: `itsm.change:approve` only",
   which read strictly would leave the Approver unable to open the
-  change. **OPEN:** confirm that `itsm.change:read` is granted to
-  Approver as a necessary companion, or define an alternative
-  (approval decisions rendered from a read-scoped view).
-  Recommendation: grant the read; "approve only" is about
-  *write* scope, not about blinding the approver.
+  change. **STEP 3 DECISION (implemented 2026-12-01, engine
+  `rust/src/engine.rs`):** Approver holds `itsm.change:read` as a
+  companion to `itsm.change:approve`, and nothing else new —
+  "approve only" is read as being about *write* scope, not about
+  blinding the approver. **Needs the user's confirmation**; if the
+  user rejects it, the grant is removed and approval decisions
+  must be rendered from a read-scoped view instead.
+- **Approver + `itsm.incident:read`:** NOT granted in Step 3.
+  An Approver who must decide a change created from an incident
+  cannot open the linked incident — recorded as OPEN-8 below,
+  not granted silently.
 - **Approver's existing `change:approve`:** see §5 OPEN-6 — the
   existing AAA permission and the new `itsm.change:approve` must
   be reconciled (alias, rename, or two distinct permissions).
@@ -176,9 +182,9 @@ Notes on the table:
 
 Every operation lists its required permission(s) and the role(s)
 that hold them under §2. "—" means no built-in role holds it
-(Admin only, or OPEN). Change rows are **Step 3 preview only** —
-change management is not built in Step 2; the rows are specified
-now so Step 3 has no permission gaps, and are marked PLANNED.
+(Admin only, or OPEN). Change rows are **implemented in Step 3**
+(2026-12-01, engine `rust/src/itsm.rs`, migration v3); the §3.2
+rows below are the as-built matrix.
 
 ### 3.1 Incidents (Step 2)
 
@@ -195,7 +201,7 @@ now so Step 3 has no permission gaps, and are marked PLANNED.
 | Soft-delete incident | `itsm.record:delete` | ● | — | — | — |
 | Export incident (JSON/CSV) | `itsm.incident:read` | ● | ● | — | ● |
 
-### 3.2 Changes (PLANNED — Step 3 preview only)
+### 3.2 Changes (Step 3 — implemented 2026-12-01)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
@@ -415,14 +421,25 @@ hardening, not answered by inventing a permission here.
   AAA change approvals. D-01 says Approver gets
   `itsm.change:approve` only. The governing docs never state
   whether the ITSM permission is a rename of, an alias for, or a
-  second permission alongside the AAA one. Recommendation: treat
-  them as distinct permissions (AAA approvals stay on
-  `change:approve`; ITSM approvals on `itsm.change:approve`),
+  second permission alongside the AAA one. **STEP 3 DECISION
+  (implemented 2026-12-01, per this note's recommendation):**
+  the two are DISTINCT permissions — AAA approvals stay on
+  `change:approve`; ITSM approvals on `itsm.change:approve`,
   because D-02 keeps the two approval lists separate and merging
-  the permissions would blur that separation. Needs confirmation;
-  if they are meant to be one permission, the Approver's existing
-  grant already covers ITSM approvals and D-01's wording is
-  redundant.
+  the permissions would blur that separation. The AAA approval
+  store is untouched by Step 3. **Needs the user's
+  confirmation**; if they are meant to be one permission, the
+  Approver's existing grant already covers ITSM approvals and
+  D-01's wording is redundant.
+- **OPEN-8 — Approver cannot read incidents (Step 3 open item).**
+  Approver holds no `itsm.incident:read` in Step 3 (carried from
+  Step 2). A change created from an incident links to it, but the
+  Approver deciding that change cannot open the incident record.
+  Options: (a) grant Approver `itsm.incident:read`; (b) keep
+  Approver blind to incidents and show only the change's own
+  pre-filled context; (c) a read-scoped incident view for
+  approvers. Needs a user decision before Step 4; not granted
+  silently in Step 3.
 - **OPEN-7 — Knowledge publish gate.** The Domain Model says
   "nothing auto-publishes" and a human reviews and publishes, but
   no permission is named for publishing. This note folds publish

@@ -271,6 +271,290 @@ track, with ITSM pages under `src/renderer/pages/` (`Incidents.tsx`,
 `IncidentDetail.tsx`, `CustomFields.tsx`, `Outbox.tsx`) and shared
 rules in `src/renderer/lib/itsm.ts`.
 
+## ITSM Step 3 — native change management (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm.rs` (Step 3 section),
+schema migration v3 (`rust/src/migrations.rs`). Changes only —
+problems, requests, and CMDB are Step 4 and have no methods yet.
+No contract bump: all 37 methods below are additive under v1; no
+new error codes (existing `CONFLICT`, `VALIDATION_FAILED`,
+`PERMISSION_DENIED`, `NOT_FOUND` cover Step 3). No new crates.
+
+- **Permissions (D-01 minimal additive set, extended):**
+  `itsm.change:read`, `itsm.change:write`, `itsm.change:approve`,
+  `itsm.change:execute`, `itsm.change:verify`. Roles: Admin holds
+  all 22 permissions; Network Engineer-Operator holds
+  `itsm.change:read/write/execute/verify` (NOT approve); Approver
+  holds `itsm.change:approve` AND `itsm.change:read` (companion
+  read — D-01 literal "approve only" would blind the approver;
+  implemented as a minimal change, recorded in the permission
+  matrix as a Step 3 decision, **needs the user's confirmation**);
+  Read-Only holds `itsm.change:read`. `change:approve` (existing
+  AAA) and `itsm.change:approve` are DISTINCT permissions (matrix
+  OPEN-6 recommendation, implemented; AAA approval store
+  untouched; needs user confirmation). Approver does NOT get
+  `itsm.incident:read` in Step 3 (matrix OPEN-8, open item).
+  Existing databases pick the new built-in grants up automatically
+  at startup (idempotent `INSERT OR IGNORE` seeding in
+  `Engine::open`). Custom roles may hold any of the five new
+  permissions (validated against the permission list).
+- **State machine (Change Management §4):** lifecycle `draft →
+  pending-approval → approved → scheduled → in-execution →
+  executed → verified → closed`; `rejected` (terminal, via the
+  approval service only); `cancelled` from any non-terminal state
+  (reason required); `failed` (execution failed, never
+  auto-closed/retried; `failed → draft` re-plan resets approval
+  to `not-required` and marks the old instance `superseded`);
+  `executed → in-execution` rework with reason. Approval,
+  execution, and verification are SEPARATE fields, each advanced
+  only by its own operation. Approval ≠ execution readiness;
+  `executed` means "steps ran", not "it worked".
+- **Numbering:** `CHG-000001`, sequential from a settings
+  sequence, never reused.
+- **Optimistic concurrency:** every change carries `version`
+  (starts at 1, +1 per mutation). Update/transition/
+  requestApproval/schedule/close/cancel/delete calls must pass the
+  version read or receive `CONFLICT`. The other mutating methods
+  (precheck, backup, dry-run, execute, recordExecution, rollback,
+  verify, comments, links, attachments, custom fields, revoke)
+  do not check `version`.
+- **Types:** Standard / Normal / Emergency. Standard REQUIRES an
+  existing active template + version; template fields (steps,
+  verification/backout plans) are copied in; a conforming
+  standard instance records a `pre-approved-template` approval
+  instance referencing template + version + template creator, so
+  no instance is indistinguishable from a bypass. Deviation (CI
+  outside `allowedCiScope`, window outside `allowedWindows`,
+  extra/different steps, risk above the template ceiling) voids
+  pre-approval and routes the instance as Normal (approval
+  instance revoked, `deviationFromTemplate` recorded). Emergency:
+  reduced required-field set at creation; missing fields must be
+  completed before closure; retrospective approval only where the
+  policy explicitly allows it (`allowsRetrospective: true`,
+  default false); executing first auto-creates a pending
+  retrospective approval instance (default expiry 24 h); a
+  retrospective rejection leaves the lifecycle `executed` with
+  `verificationState: verification-failed` (not terminal
+  `rejected`). Executing without any approval and without a
+  covering policy proceeds but records `policyViolation:
+  {kind: "executed-without-approval"}` and is audited — never
+  pretended approved.
+- **Approval service (shared, Domain Model §7):** policies are
+  supplied inline at request time — `{type: single|sequential|
+  parallel, deciders|steps, expiryMinutes (1–43200, default
+  1440), allowsRetrospective, materialFields}`. `quorum` is
+  refused with `VALIDATION_FAILED` + explanation (SoD R7
+  deferred). One instance per gating point; a pending instance
+  is returned, not duplicated. First request also emits
+  `assessment_completed`. Expiry is lazy (checked at the start
+  of approval-gated operations): an expired instance returns the
+  change to `draft` with a note, NOT rejected, and emits
+  `itsm.change.approval_expired`. Delegation is carried on
+  `decideApproval` as optional `delegateTo` (no dedicated method
+  in the Step 3 list): it records the delegation and decides
+  nothing; the delegate must be active, hold
+  `itsm.change:approve`, and not be the requester (R5).
+  Material fields (default: `configurationItemIds`,
+  `scheduledStart`, `scheduledEnd`, `implementationPlan`,
+  `riskLevel`, `changeType`): a material edit after approval
+  sets instance + change to `revalidation-required` and the
+  execution gate refuses until re-approval; a material edit
+  while `pending-approval` is refused (revoke first).
+  Non-material edits do not void approval.
+- **SoD (engine-enforced, denials audited with the rule named):**
+  R1 requester ≠ approver always; R2 approver ≠ executor for
+  high-risk changes only — high-risk is `riskLevel` high or
+  critical (recorded choice; the stricter R4 reading — approver
+  ≠ executor for ANY change — is deliberately not implemented
+  and needs a user decision, SoD note OPEN-1/OPEN-2); R3 executor
+  ≠ verifier always (if no eligible verifier exists,
+  verification stays `not-verified`, honestly
+  "executed-but-unverified", never auto-verified); R5 delegation
+  never defeats SoD (checked at delegation time, with a
+  decision-time backstop); R6 revocation/revalidation audited.
+  Zero-eligible-approver check at request time (empty eligible
+  set → `VALIDATION_FAILED`, record stays pre-approval) and
+  zero-eligible-executor check at execution time (no user holding
+  `itsm.change:execute` distinct from the approvers →
+  `VALIDATION_FAILED`, checked before the caller-approver
+  denial so it is reachable).
+- **Execution gate (evaluated at execution time, not approval
+  time):** approval still valid (not revoked/expired/
+  revalidation-required), window open (standard on-demand
+  `unscheduled` excepted), conflict re-check passed, dry-run
+  passed where applicable (required when any step declares
+  dry-run support; `notSupported` with reason is accepted),
+  backup taken where applicable, precheck not failed/in-progress,
+  executor holds `itsm.change:execute` + `aaa.apply:request`, SoD
+  R2 satisfied. Gate failure is a refusal; the change stays
+  approved/scheduled. Execution/verification are INTERFACES
+  only: `dryRun`, `execute`, `recordExecution` (only the
+  executor who started the execution may record), `rollback`,
+  `verify` record results from real reports only; where no
+  executor exists, state is honestly `not-executed` /
+  `not-supported`. Never simulate successful execution; never
+  promise rollback the target cannot support (`rollbackState`
+  `not-supported` where declared; rollback refused with
+  `VALIDATION_FAILED` when `not-supported`). Failure kinds are
+  separate codes: `connectivity`, `protocol-response`,
+  `authentication`, `authorization`, `command-acceptance`,
+  `resulting-state`; a failed step requires `failureKind`.
+- **Conflicts and calendar:** `itsm.change.checkConflicts`
+  detects overlapping windows on shared CIs, maintenance/
+  blackout/freeze overlap (scope empty = all CIs), and approval
+  deadlines expiring before the window start; it stores
+  `conflictCheckedAt` and bumps `version`. CI-dependency
+  conflicts cannot be computed without a CMDB — Step 4
+  dependency, never faked. Freeze/blackout overlap is a hard
+  refusal at scheduling and at the gate (emergency freeze
+  override is an unresolved decision). CI/maintenance/
+  approval-deadline conflicts block scheduling/execution unless
+  overridden with `overrideConflicts=true` + `overrideReason`
+  (audited). `itsm.change.listCalendar` (day/week/month range
+  via `from`/`to`, defaults now → +30 days) returns changes by
+  state, maintenance windows, blackout/freeze periods, and open
+  conflicts — data only. `itsm.change.addCalendarEntry` (additive
+  extra method, beyond the 33 contracted names) creates
+  maintenance/blackout/freeze entries.
+- **Creation paths:** `itsm.change.create` (origin `standalone`),
+  `itsm.change.createFromIncident` (validates the incident
+  exists, pre-fills title/description/link/CI context, origin
+  `incident`; the `fixed-by-change` link is provenance and cannot
+  be removed via `removeLink`), problem-driven via `problemId` /
+  `linkedProblemIds` (problems do NOT exist yet: the reference is
+  format-validated `PRB-000001` or UUID, stored, never resolved
+  to a real record — Step 4 dependency). Same honest-reference
+  rule for requests (`REQ-000001` or UUID). CI ids are opaque
+  strings — no CMDB until Step 4, so the engine cannot resolve
+  them to real CIs. Origin is immutable.
+- **Provenance (S-01):** every record carries `source`,
+  `externalId`, `originSystem`, `originInstance`, `ownership`.
+  All Step 3 records are Molecule-owned. `windowTimezone` is
+  shape-validated (IANA/UTC); no chrono-tz in the approved crate
+  set, so no DST math is performed.
+- **Attachments (S-05):** metadata only — `fileName`, `sizeBytes`
+  (≤25 MiB), `contentHash` (SHA-256 hex), `externalRef`. Never
+  file contents; never in outbox payloads.
+- **Custom fields (D-06):** definitions now accept recordType
+  `incident` or `change` (Step 3 change — other record types
+  still refused); values on changes reuse the Step 2 engine
+  (`entity_type: change`).
+- **Outbox:** every mutation inserts its event in the SAME SQLite
+  transaction (SAVEPOINT) as the domain row and the audit row —
+  if any part fails, all roll back. Events emitted:
+  `itsm.change.created/updated/assessment_completed/
+  approval_requested/approved/rejected/approval_revoked/
+  approval_expired/scheduled/precheck_started/
+  precheck_completed/execution_started/execution_completed/
+  execution_failed/rollback_started/rollback_completed/
+  verification_passed/verification_failed/closed/cancelled/
+  deleted`. `itsm.change.imported` is NOT emitted — no adapter
+  writes changes in Step 3. Payloads carry ids, states, and
+  codes only — no free text, no secrets.
+- **Audit:** every ITSM mutation writes the existing hash-chained
+  append-only audit (`itsm.change.*`, `itsm.customfield.*`);
+  no second audit framework.
+- **Soft delete (D-21):** `itsm.change.delete` (Admin-only,
+  `itsm.record:delete`, reason required) sets
+  `deletedAt`/`deletedBy`; deleted changes are excluded from
+  lists/gets unless `includeDeleted` is set. No hard delete.
+- **Honest limits in Step 3:** no CMDB (CI ids opaque, no
+  CI-dependency conflicts); no problems/requests (references
+  stored, never resolved); no live-device execution (execution
+  is an interface recording real reports only); no Kafka (Step
+  5); no Elasticsearch (Step 6); no Laya/ML (Steps 9–10); no
+  mTLS / region scoping (out of scope); `windowTimezone` has no
+  DST math. Unresolved decisions (open items, not guessed):
+  emergency freeze override; retrospective-approval deadline
+  default (24 h); ECAB expiry; Approver `itsm.change:read`
+  companion grant; high-risk definition (high/critical vs any
+  change); `change:approve` vs `itsm.change:approve` distinct.
+
+Methods (all take `{ sessionId, ... }`):
+
+- `itsm.change.list` (`itsm.change:read`; filters:
+  `lifecycleState`, `changeType`, `riskLevel`, `origin`,
+  `includeDeleted`, `limit`/`offset`) →
+  `{ changes, total, limit, offset }`
+- `itsm.change.get` (`itsm.change:read`; `id` or `number`) →
+  `Change` (includes `steps`, `checks`, `links`, `customFields`,
+  `approval` — the latest approval instance)
+- `itsm.change.create` (`itsm.change:write`) → `Change`
+- `itsm.change.createFromIncident` (`itsm.change:write`;
+  `incidentId` or `incidentNumber`) → `Change`
+- `itsm.change.update` (`itsm.change:write`; `version` required)
+  → `Change`
+- `itsm.change.transition` (`itsm.change:write`; `toState`,
+  `version` required) → `Change` (draft → pending-approval only
+  if a pending approval instance exists; approved → scheduled;
+  executed → in-execution rework; failed → draft re-plan;
+  verified → closed; * → cancelled; all other moves refused)
+- `itsm.change.requestApproval` (`itsm.change:write`; `version`
+  required; inline `policy`) → `Change`
+- `itsm.change.decideApproval` (`itsm.change:approve`;
+  `decision: approve|reject`, `reason` required, optional
+  `delegateTo`) → `Change`
+- `itsm.change.revokeApproval` (`itsm.change:approve`; `reason`
+  required; optional `returnTo: draft|pending-approval`) →
+  `Change`
+- `itsm.change.schedule` (`itsm.change:write`; `version`
+  required) → `Change`
+- `itsm.change.checkConflicts` (`itsm.change:read`) →
+  `{ conflicts, conflictCheckedAt }` (also bumps `version`)
+- `itsm.change.startPrecheck` / `.completePrecheck`
+  (`itsm.change:execute`) → `Change`
+- `itsm.change.recordBackup` (`itsm.change:execute`;
+  `backupRef`) → `Change`
+- `itsm.change.dryRun` (`itsm.change:execute`;
+  `passed: boolean`, optional `reason`) → `Change`
+- `itsm.change.execute` (`itsm.change:execute` +
+  `aaa.apply:request`) → `Change`
+- `itsm.change.recordExecution` (`itsm.change:execute`; per-step
+  outcomes with `outcome: success|failed|skipped-with-reason`,
+  failed steps require `failureKind`) → `Change`
+- `itsm.change.rollback` (`itsm.change:execute`; `reason`
+  required) → `Change`
+- `itsm.change.verify` (`itsm.change:verify`; checks with
+  `result: passed|failed|not-applicable`) → `Change`
+- `itsm.change.close` / `.cancel` (`itsm.change:write`;
+  `version` + `reason` required) → `Change`
+- `itsm.change.addComment` (`itsm.change:write`) →
+  `ChangeActivity` (visibility `internal` |
+  `requester-visible`)
+- `itsm.change.addWorkNote` (`itsm.change:write`) →
+  `ChangeActivity` (visibility forced `internal`)
+- `itsm.change.addLink` / `.removeLink`
+  (`itsm.change:write`; link types `relates-to` |
+  `fixed-by-change` | `caused-by` | `blocks` | `depends-on`;
+  targets incident (must exist), problem/request
+  (format-validated references), ci (opaque))
+- `itsm.change.addAttachment` (`itsm.change:write`) →
+  `ChangeAttachment` (metadata only)
+- `itsm.change.setCustomFieldValue` (`itsm.change:write`) →
+  `Change`
+- `itsm.change.listActivities` (`itsm.change:read`)
+- `itsm.change.listCalendar` (`itsm.change:read`; `from`/`to`)
+  → `{ changes, entries, conflicts }`
+- `itsm.change.addCalendarEntry` (`itsm.change:write`;
+  maintenance/blackout/freeze entry)
+- `itsm.change.createTemplate` / `.listTemplates` /
+  `.getTemplate` / `.deactivateTemplate`
+  (`itsm.change:write`) → `ChangeTemplate`
+- `itsm.change.delete` (`itsm.record:delete`; `version` +
+  `reason` required) → `{ id, number, deleted: true }`
+
+TypeScript types for all of the above live in `src/shared/ipc.ts`
+(`Change`, `ChangeTemplate`, `ChangeApproval`,
+`ChangeApprovalPolicy`, `ChangeStep`, `ChangeCheck`,
+`ChangeActivity`, `ChangeLink`, `ChangeAttachment`,
+`ChangeCalendarEntry`, …); the preload bridge
+(`src/preload/preload.ts`) exposes them as pass-throughs. Renderer
+wrappers in `src/renderer/lib/api.ts` were added by the Step 3 UI
+track, with ITSM pages under `src/renderer/pages/` (`Changes.tsx`,
+`ChangeDetail.tsx`, `ChangeTemplates.tsx`, `ChangeCalendar.tsx`,
+`PendingApprovals.tsx`) and shared rules in
+`src/renderer/lib/itsm.ts`.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

@@ -166,6 +166,116 @@ A legacy Phase C database (v1 schema, no migration history) upgrades
 in place at startup: v1 is adopted, v2 applied, existing data intact
 (verified against the real binary, not just unit tests).
 
+## What ITSM Step 3 changed (Rust engine + UI) — ENGINE PART (Track A)
+
+Step 3 adds native change management to the Rust engine
+(`rust/src/itsm.rs`, schema migration v3), still under
+`apiVersion: "1"` — the method count grows from 96 to 133 (37
+change methods) — and the renderer UI for it. The UI track builds
+screens against the contract in `docs/phase-c-contract.md`
+(Step 3 section) and the typed bridge in `src/shared/ipc.ts` /
+`src/preload/preload.ts`; renderer wrappers live in
+`src/renderer/lib/api.ts` and shared ITSM rules in
+`src/renderer/lib/itsm.ts`. (Track B/coordinator finalises the UI
+part of this section; what follows is the engine part only.)
+
+- **Changes:** full lifecycle (`draft → pending-approval →
+  approved → scheduled → in-execution → executed → verified →
+  closed`; `rejected` terminal via approval only; `cancelled`
+  from any non-terminal state with reason; `failed` never
+  auto-closed/retried; `failed → draft` re-plan and
+  `executed → in-execution` rework with reason), three creation
+  paths (standalone, from incident with pre-fill + link,
+  problem-driven with the reference stored, never resolved),
+  types Standard / Normal / Emergency, standard-change templates
+  with versions, ordered implementation steps, pre-change and
+  verification checks, dry-run / backup / execution / rollback /
+  verification as interfaces recording real reports only. Numbers
+  are `CHG-000001` sequential, never reused. Approval, execution,
+  and verification are separate fields, each advanced only by its
+  own operation; `executed` means "steps ran", not "it worked".
+- **Approval service:** inline policies (single / sequential /
+  parallel; `quorum` refused with explanation), request / decide /
+  revoke / expiry (expired → draft, not rejected), delegation on
+  `decideApproval`, material-field revalidation, pre-approved
+  standard templates recorded as a `pre-approved-template`
+  approval instance so no instance is indistinguishable from a
+  bypass. Emergency retrospective approval only where the policy
+  explicitly allows it; executing without approval and without a
+  covering policy is recorded as a policy violation, audited,
+  flagged — never pretended approved.
+- **SoD (engine-enforced, denials audited with the rule named):**
+  R1 requester ≠ approver always; R2 approver ≠ executor for
+  high-risk changes (high-risk = `riskLevel` high/critical —
+  recorded choice, needs user confirmation; the stricter "any
+  change" reading is deliberately not implemented); R3 executor ≠
+  verifier always (no eligible verifier → honestly
+  "executed-but-unverified", never auto-verified); R5 delegation
+  never defeats SoD; R6 revocation/revalidation audited.
+  Zero-eligible-approver and zero-eligible-executor checks return
+  `VALIDATION_FAILED`.
+- **Execution gate:** evaluated at execution time — approval still
+  valid, window open, conflict re-check passed, dry-run passed
+  where applicable, backup taken where applicable, precheck not
+  failed, SoD R2 satisfied. Failure kinds are separate codes
+  (`connectivity` / `protocol-response` / `authentication` /
+  `authorization` / `command-acceptance` / `resulting-state`).
+  Conflicts (overlapping windows on shared CIs, maintenance /
+  blackout / freeze overlap, approval deadlines) block scheduling
+  and execution unless overridden with a reason; freeze/blackout
+  overlap is a hard refusal. Calendar data via
+  `itsm.change.listCalendar`.
+- **Permissions (D-01, extended):** five new engine-enforced
+  permissions — `itsm.change:read`, `itsm.change:write`,
+  `itsm.change:approve`, `itsm.change:execute`,
+  `itsm.change:verify`. Admin holds all 22 permissions; Operator
+  reads/writes/executes/verifies (NOT approve); Approver holds
+  `itsm.change:approve` AND `itsm.change:read` (companion read —
+  minimal change, recorded in the permission matrix as a Step 3
+  decision, **needs the user's confirmation**); Read-Only reads.
+  `change:approve` (AAA) and `itsm.change:approve` are DISTINCT
+  permissions (matrix OPEN-6 recommendation, implemented; needs
+  user confirmation). Approver does NOT get
+  `itsm.incident:read` in Step 3 (matrix OPEN-8, open item).
+- **Outbox:** every mutation writes its versioned event in the same
+  SQLite transaction as the domain row and the audit row (atomic —
+  tested). Events: `itsm.change.created/updated/
+  assessment_completed/approval_requested/approved/rejected/
+  approval_revoked/approval_expired/scheduled/precheck_started/
+  precheck_completed/execution_started/execution_completed/
+  execution_failed/rollback_started/rollback_completed/
+  verification_passed/verification_failed/closed/cancelled/
+  deleted`. `itsm.change.imported` is NOT emitted — no adapter
+  writes changes in Step 3. Custom-field definitions now accept
+  recordType `incident` or `change`.
+- **Honest limits in Step 3:** no CMDB (CI ids are opaque strings;
+  no CI-dependency conflicts); no problems/requests (references
+  format-validated and stored, never resolved); no live-device
+  execution (execution/verification are interfaces recording real
+  reports only — never simulated success); rollback is honestly
+  `not-supported` where declared; no Kafka, no Elasticsearch, no
+  Laya/ML; `windowTimezone` is shape-validated only, no DST math.
+  Unresolved decisions (open items, not guessed): emergency
+  freeze override; retrospective-approval deadline default
+  (24 h); ECAB expiry; Approver `itsm.change:read` companion
+  grant; high-risk definition; `change:approve` vs
+  `itsm.change:approve` distinct.
+
+How to verify (in `rust/`):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release        # 32 unit + 14 engine + 20 change integration tests
+cargo clippy --release --all-targets
+cargo fmt --check
+cargo build --release       # binary: target/release/molecule-engine
+```
+
+A Step 2 database (v2 schema) upgrades in place at startup: v3
+applied, existing incident data intact (verified by the
+`v2_db_upgrades_to_v3_with_incident_data_intact` test and by the
+real binary).
+
 ### ITSM Step 2 UI (renderer only)
 
 A new **ITSM** section appears in the sidebar (after Administration),
