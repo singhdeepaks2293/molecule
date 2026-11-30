@@ -1,0 +1,18 @@
+# Build context exclusions for the Molecule MVP image.
+# Anchored patterns (leading /) match only at the repo root, so a nested
+# directory with the same name is never excluded by accident.
+/.git
+/node_modules
+/dist
+/rust/target
+/.molecule
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.key
+*.pem
+*.log
+__pycache__/
+*.pyc
+.DS_Store

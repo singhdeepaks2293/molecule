@@ -1,0 +1,21 @@
+# Molecule MVP — Docker Compose check
+#
+# One command proves the MVP builds and starts:
+#   docker compose up --build
+#
+# The service builds the image (Electron app + Rust AAA engine), then
+# runs scripts/docker-check.sh: an engine smoke test over stdio JSON-RPC
+# plus a headless Electron start under Xvfb. It exits 0 when both pass.
+# Fresh throwaway state on every run; nothing is persisted and no port
+# is published. The GUI itself is used natively (see DOCKER_CHECK.md),
+# not from this container.
+services:
+  molecule-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: molecule-mvp:2026-12-01
+    init: true
+    environment:
+      ELECTRON_DISABLE_SANDBOX: "1"
+    command: ["bash", "scripts/docker-check.sh"]

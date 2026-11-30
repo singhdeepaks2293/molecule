@@ -9,6 +9,8 @@
 > or RESOLVED–PROCESS status. Tally: Part A 20/20 (17 RESOLVED,
 > 3 RESOLVED–CONDITIONAL); Part B 22/22 (21 RESOLVED, 1 RESOLVED–PROCESS).
 > The conditions register and full tally are at the end of this document.
+> A further decision update (2026-12-01) — Kafka / Laya / Elasticsearch — is recorded in the section
+> of that name below; it amends S-10/S-11, closes D-09, confirms Laya, and confirms ES Model B.
 
 > \*\*CORRECTION — 2026-12-01: this document was corrected to cover
 > master-spec §22 verbatim.\*\* The previous version (D-01–D-22) did
@@ -37,6 +39,79 @@
 > **[NO BASIS]** = the sibling docs in `docs/itsm/` give no basis
 > for a recommendation on that point; the item says so explicitly
 > and names what evidence would supply one.
+
+## Decision update (2026-12-01) — Kafka / Laya / Elasticsearch
+
+**Source:** user decision update dated 2026-12-01, "Decision update — 2026-12-01 · user intent recorded:
+Kafka / Laya / Elasticsearch". All three picks are adopted/committed, with stated goals. This update amends
+the 2026-12-01 decision record; it changes no resolved status, and it records no implementation —
+architecture only.
+
+### Kafka — adopted + NEW platform mandate (amends S-10/S-11; closes D-09)
+
+- **User's stated goal:** "so in future I can trigger workflow based on ITSM, and every module must produce
+  events in this tool which can be used."
+- **Mandate:** event emission is **mandatory for every module** — AAA, network, ITSM, security, secrets, and
+  any future module. Every domain operation writes a versioned event to the SQLite outbox **in the same
+  transaction as the state change**.
+- **Universal event envelope:** event type + schema version, aggregate type/ID, actor, timestamp,
+  causation_id/correlation_id, redacted payload — never secrets, never Layer-3 snapshots, attachments by
+  reference only.
+- **Workflows trigger on events**, via the in-engine ECA rules engine (S-11). Kafka is the **transport**,
+  never the workflow engine and never storage of record. Now (ITSM phase): ITSM events trigger workflows
+  (assign, notify, create approval request, linked tasks). Future (shared phase): because every module
+  already emits, cross-module rules ("critical incident → freeze change queue → notify network on-call")
+  drop in with no re-instrumentation.
+- **Kafka's job:** carry the event stream to other instances and external consumers when a broker is
+  connected. Until then the outbox already gives the full usable event stream locally.
+- **Step 5 scope grows accordingly:** universal event envelope + schema registry/versioning + per-module
+  emission checklist (existing modules retrofitted) + Kafka producer in-engine behind a trait. Topic
+  families per module (`molecule.itsm.*.v1`, `molecule.network.events.v1`, `molecule.security.events.v1`, …),
+  keyed by aggregate ID, TLS + SASL/ACLs.
+- **Broker pick (self-hosted vs managed): deferred to first connect** — no blocker.
+
+### Laya — adopted (confirmed)
+
+- Bundled Option A (direct Rust/ONNX, Python-free runtime), one resident checkpoint, **similar-incident
+  suggestions first** — read-only, never auto-merge, evaluation-gated (Steps 9–10), local-only inference
+  (D-08).
+- Composition: new-incident events from the universal stream can trigger suggestion generation automatically
+  — suggestions only.
+- Checkpoint pick stays at the Step 9 evaluation note.
+
+### Elasticsearch — adopted, scope = platform-wide "search anything"
+
+- **User's stated goal:** "so I can search through anything like Google."
+- **S-19 confirmed and extended:** all §8 classes ON by default (incidents, changes, problems, requests,
+  CMDB/CIs, knowledge, users, devices/clients, audit metadata, secret metadata), and the scope is
+  **platform-wide** — every module's records become searchable through reviewed, versioned, allow-list field
+  mappings. New module or new field = mapping review before indexing; never drift.
+- **What "like Google" means here:** one search box across all record types, ranked cross-type results,
+  snippets, filters, typo-tolerant matching — with the index kept fresh by the **same event stream**
+  (event-driven indexing: record changed → event → reindex).
+- **Hard limits that survive "anything":** secret values, tokens, passwords, keys are **never indexed**,
+  under any setting; redaction fail-closed. Results are **permission-aware** — only what the user is allowed
+  to see; snippets rebuilt from the permitted record. Audit searchable on action/actor/record reference
+  only, never payloads. ES down → visible degrade to FTS5; never stale results presented as current (D-10).
+- **Deployment model — CONFIRMED 2026-12-01: Model B first** (one-command local: pinned official Docker
+  image, single node, loopback-only, dedicated volume, 4 GiB default budget, explicit enable, never
+  default-on). Model A (operator-managed external) remains supported as the alternative. The dossier allows
+  reversing the A-first order when users won't run ES themselves; the user's stated goal ("search that just
+  works") is the reason for B-first. **Bundling gate still applies before B ships: licence sign-off +
+  OpenSearch evaluation.**
+
+### How the three picks compose into one pipeline
+
+Every module → transactional outbox event → fans out to: **ECA workflows · ES indexer · Laya suggestions ·
+Kafka transport**. SQLite remains authoritative throughout; neither Kafka nor ES becomes a system of record.
+
+### Standing conditions (unchanged, with one extension)
+
+- All three active on one host → **16 GB RAM recommended**; 8 GB hosts run ES externally or at the 2 GiB
+  floor (provisional, S-18).
+- S-18 measurement gate now covers ES index growth from **platform-wide** indexing + Laya + Kafka client
+  before any figure is published.
+- All other items stand as recorded 2026-12-01.
 
 ## How to use this list
 
@@ -393,6 +468,7 @@
   (Event doc §11 items 2–3). (Overlaps former D-09, preserved in
   the appendix.) **Blocks:** Step 5.
 - **Decision (2026-12-01, user decision record):** No Kafka in a standard install. In distributed environments Kafka is an operator-managed broker Molecule connects to — never bundled, installed, or operated by Molecule. Kafka is transport only: never workflow engine, never storage of record; SQLite stays authoritative; broker outage → local operation continues, outbox accumulates. Producer lives in-engine behind a trait, feature-flagged so default builds are Kafka-free. Topics `molecule.itsm.*.v1`, `molecule.network.events.v1`, `molecule.security.events.v1`, keyed by aggregate ID, TLS + SASL/ACLs. Self-hosted vs managed is the operator's choice, not Molecule's — Molecule is agnostic and supports both via a broker connection profile.
+- **Decision update (2026-12-01):** Kafka adopted + new platform mandate amending this item: event emission is mandatory for every module (AAA, network, ITSM, security, secrets, any future module); every domain operation writes a versioned event to the SQLite outbox in the same transaction as the state change (universal envelope: event type + schema version, aggregate type/ID, actor, timestamp, causation_id/correlation_id, redacted payload — never secrets, never Layer-3 snapshots, attachments by reference only). Step 5 scope grows: universal envelope + schema registry/versioning + per-module emission checklist (existing modules retrofitted) + Kafka producer in-engine behind a trait. Broker pick (self-hosted vs managed) deferred to first connect. See "Decision update (2026-12-01) — Kafka / Laya / Elasticsearch".
 - **Deliverable:** Client-crate pick (rdkafka vs pure-Rust) at the Step 5 evaluation note, judged on cross-platform build cost and dependency weight.
 **Status:** RESOLVED (decided 2026-12-01).
 
@@ -435,6 +511,7 @@
   (event architecture) and Step 12 (shared workflows, if any).
 
 - **Decision (2026-12-01, user decision record):** ITSM phase ships: ECA rules scoped to ITSM aggregates (stored, versioned condition language per Event doc §7); THEN actions as separate engine domain operations, each emitting its own event with causation_id; approval-request creation only (approval ≠ execution); deterministic checks shipped as rules first. Later shared phase: cross-module rules, scheduled/time triggers, multi-step human-task orchestration, and anything executing device changes (always approval → execution → verification). Kafka is never the workflow engine in either phase.
+- **Decision update (2026-12-01):** Amended by the Kafka mandate: workflows trigger on **events** via the in-engine ECA rules engine; Kafka is transport only, never the workflow engine. Event emission is now mandatory for every module, so cross-module rules in the later shared phase need no re-instrumentation. See "Decision update (2026-12-01) — Kafka / Laya / Elasticsearch".
 - **Deliverable:** Workflow service-identity/authorization model and a numeric max chain depth (enforcement is decided; the number is set) in the Step 5 design note.
 **Status:** RESOLVED (decided 2026-12-01).
 
@@ -515,6 +592,7 @@
   (Laya dossier §14 D2). **Blocks:** Steps 9–10.
 
 - **Decision (2026-12-01, user decision record):** Optional bundled provider, Option A only (direct Rust via laya-onnx, classic checkpoints, in-process ONNX Runtime), disabled by default, one checkpoint at a time, dedicated thread + time-boxing, every failure treated as “Laya unavailable.” Option B (Python sidecar) = later opt-in phase only. Option C (laya-serve) = consume-existing only, treated as untrusted external service. Option D (PyO3) not pursued.
+- **Decision update (2026-12-01):** Laya adoption **confirmed** — bundled Option A, one resident checkpoint, similar-incident suggestions first (S-14), local-only inference (D-08). New-incident events from the universal stream may trigger suggestion generation (suggestions only). Checkpoint pick stays at the Step 9 evaluation note.
 - **Condition (reopen trigger):** Re-check laya-onnx crates.io status and the ORT pin at implementation time (dossier §14 D2).
 **Status:** RESOLVED (decided 2026-12-01).
 
@@ -551,6 +629,7 @@
   (Overlaps former D-11, preserved in the appendix.)
   **Blocks:** Steps 9–10.
 - **Decision (2026-12-01, user decision record):** Similar-incident / duplicate-and-related suggestions first — read-only recommendations with shared evidence, never auto-merge. Second: triage classification. Change-risk assessment last, gated on sufficient historical data, held-out evaluation meeting pre-agreed thresholds, and demonstrated calibration/abstention. Prototype runs on a controlled sample dataset after architecture approval; production wiring requires a second explicit approval informed by evaluation. Absorbs D-11.
+- **Decision update (2026-12-01):** First use case **confirmed** — similar-incident / duplicate-and-related suggestions, read-only, never auto-merge, evaluation-gated. New-incident events from the universal stream can trigger suggestion generation automatically (suggestions only).
 - **Deliverable:** Per-use-case thresholds (incl. false-positive rate) set in Step 9 — not guessed now.
 **Status:** RESOLVED (decided 2026-12-01).
 
@@ -654,6 +733,7 @@
   users cannot run ES themselves); licence review sign-off before
   any bundling. **Blocks:** Steps 6, 11.
 - **Decision (2026-12-01, user decision record):** Model A first (operator-managed external ES: URL + credential), Model B second (optional one-command local setup: pinned official Docker image, single node, loopback-only, dedicated volume, 4 GiB default budget, explicit enable, never default-on). FTS5 remains the default provider in all cases; ES outage → visible degrade to FTS5, never stale-as-current. Elastic Cloud not endorsed. OpenSearch evaluation and licence sign-off are prerequisites before any bundling commitment. Absorbs D-10 fallback rule.
+- **Decision update (2026-12-01):** **Deployment model CONFIRMED: Model B first** (one-command local: pinned official Docker image, single node, loopback-only, dedicated volume, 4 GiB default budget, explicit enable, never default-on); Model A remains supported as the alternative. The A-first order in the 2026-12-01 decision is reversed for this deployment because the user's stated goal is "search that just works" — the dossier allows reversing the order when users won't run ES themselves. **Bundling gate still applies before B ships: licence sign-off + OpenSearch evaluation.** Scope is platform-wide "search anything" (see S-19 update). ES Model B vs A is no longer pending — confirmed 2026-12-01.
 **Status:** RESOLVED (decided 2026-12-01).
 
 ### S-18 — What maximum resource budget should optional Elasticsearch and ML services use?
@@ -731,6 +811,7 @@
   implementation time with the module owners. **Blocks:** Step 6.
 
 - **Decision (2026-12-01, user decision record):** Default ON per class: incidents, changes, problems, requests, CMDB/CIs, knowledge (full text + filters); users (display name, username only); devices/clients (hostname, address, client name); audit (action/actor/record reference only, never payloads); secrets (metadata only: name, description, references). Allow-list-only per record type; new fields unsearchable until mapping reviewed and versioned. Never indexed: secret values, tokens, passwords, private keys, TOTP seeds, recovery codes, session tokens, credential material pasted anywhere — redaction is fail-closed (failure → document not indexed). Three-layer permission enforcement (index authz metadata, permission-aware queries, snippets from re-fetched permitted record).
+- **Decision update (2026-12-01):** S-19 **confirmed and extended to platform-wide scope** ("search anything"): all §8 classes ON by default, and every module's records become searchable through reviewed, versioned, allow-list field mappings; new module or new field = mapping review before indexing, never drift. One search box across all record types, ranked cross-type results, snippets, filters, typo-tolerant matching; index kept fresh by the event stream (event-driven indexing). Hard limits unchanged: secrets/tokens/passwords/keys never indexed, redaction fail-closed; results permission-aware; audit on action/actor/reference only; ES down → visible degrade to FTS5 (D-10).
 - **Deliverable:** Exact per-type field mappings with module owners at implementation.
 **Status:** RESOLVED (decided 2026-12-01).
 
@@ -977,6 +1058,7 @@ D-09, and D-11 still resolve here.
 - **Needed to decide:** user pick; Step 5 evaluation note.
 - **Blocks:** Step 5.
 - **Decision (2026-12-01, user decision record):** SQLite outbox is the default and the only behaviour in a standard install. Kafka is an optional, opt-in transport for multi-instance deployments only, never the default backbone. Deployment model per S-10.
+- **Decision update (2026-12-01):** **CLOSED by the Kafka mandate** — Kafka is adopted (see S-10 and "Decision update (2026-12-01) — Kafka / Laya / Elasticsearch"): event emission is mandatory for every module; Kafka remains transport only, never the default backbone. Status stays RESOLVED.
 **Status:** RESOLVED (decided 2026-12-01).
 - **Overlap note:** overlaps S-10 (Kafka deployment model for
   distributed environments). S-10 is the authoritative home for
@@ -997,6 +1079,7 @@ D-09, and D-11 still resolve here.
 - **Needed to decide:** user pick; Step 6 design note.
 - **Blocks:** Steps 6, 11.
 - **Decision (2026-12-01, user decision record):** Degrade to FTS5 with a visible “search degraded — Elasticsearch unavailable” notice; never serve stale ES results as current; both indexes maintained while ES is configured. Consistent with S-17.
+- **Decision update (2026-12-01):** Fallback rule **confirmed unchanged** and now applies to the platform-wide search scope: ES down → visible degrade to FTS5; never stale results presented as current. The index is kept fresh by the event stream (event-driven indexing).
 **Status:** RESOLVED (decided 2026-12-01).
 - **Overlap note:** adjacent to S-17 (ES deployment model) and
   S-19 (indexed data classes) but asks a distinct question —
@@ -1277,6 +1360,11 @@ now carries a **Decision (2026-12-01)** entry. No item in this document remains 
 | S-08 | Vendor EOL/lifecycle per platform; oldest tenant version tests; SMAX version pin | Implementation (Step 8) | Supported-version claims; SMAX build gate |
 | S-10 | Operator's broker choice (self-hosted vs managed); crate evaluation | Operator / Step 5 note | Connection profile; crate pick only |
 | S-13 / S-15 / S-16 | laya-onnx crates.io status; ort/ORT/opset pins re-verified | Implementation (Steps 9–10) | Pins only, not the delivery decision |
-| S-18 | Cold-start / RSS / index-size measurements | Steps 6, 9–11 | Published resource figures |
+| S-17 | ES Model B confirmed 2026-12-01 (one-command local, first); licence sign-off + OpenSearch evaluation before B ships | Implementation (Steps 6, 11) | Bundling commitment for Model B |
+| S-18 | Cold-start / RSS / index-size measurements, now covering ES index growth from platform-wide indexing + Laya + Kafka client | Steps 6, 9–11 | Published resource figures |
 | S-20 | Per-use-case data approvals; sample dataset contents; minimum sizes | User + Steps 9–10 | Prototype data only, not the policy |
 | D-22 | Packaging evaluation note | Step 13 | Tool pick before release |
+
+### Decision update (2026-12-01) — Kafka / Laya / Elasticsearch
+
+See the section of that name near the top of this document: Kafka adopted + mandatory event emission for every module (amends S-10/S-11, closes D-09); Laya confirmed (Option A, similar-incident suggestions first); Elasticsearch adopted with platform-wide "search anything" scope; ES deployment Model B CONFIRMED first, Model A still supported; bundling gate (licence sign-off + OpenSearch evaluation) still applies before B ships.
