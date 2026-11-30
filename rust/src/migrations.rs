@@ -1,0 +1,538 @@
+//! Versioned, forward-only SQLite schema migrations.
+//!
+//! The engine owns a single SQLite file (`molecule.db`). Its schema evolves
+//! only through migrations listed in [`MIGRATIONS`], applied in order at
+//! engine startup by [`run_migrations`], before the engine answers any
+//! request. Rules:
+//!
+//! * Forward-only: there is no downgrade path. A migration that must be
+//!   undone is undone by a new, later migration.
+//! * One transaction per migration: if a migration's SQL fails, its
+//!   transaction rolls back, nothing is recorded for that version, and
+//!   startup aborts with a clear error instead of a half-migrated DB.
+//!   Re-running after fixing the cause resumes from the failed version.
+//! * Idempotent re-runs: a version already recorded with a matching
+//!   checksum is skipped. A recorded version whose checksum no longer
+//!   matches the code is a startup error — applied migrations are never
+//!   silently edited; write a new migration instead.
+//! * `schema_migrations` is owned by the runner, not by any migration:
+//!   `version INTEGER PRIMARY KEY, description, checksum (SHA-256 of the
+//!   migration SQL), applied_at (RFC 3339 UTC)`.
+//!
+//! ## v1 baseline rule
+//!
+//! Phase C created the schema with plain `CREATE TABLE IF NOT EXISTS`
+//! and no version table. Migration v1 is that exact Phase C DDL, moved
+//! verbatim into [`MIGRATION_V1_SQL`]. When the runner opens a database
+//! that has no `schema_migrations` rows but already has the Phase C
+//! `users` table, it records v1 as applied **without re-running its
+//! SQL**, so pre-existing databases migrate forward with zero data loss.
+//! A fresh database runs v1 normally.
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::{crypto, engine::now_str, error::EngineError};
+
+/// One schema version: a number, a human-readable description, and the
+/// SQL to apply. Versions must be strictly increasing in [`MIGRATIONS`].
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: u32,
+    pub description: &'static str,
+    pub sql: &'static str,
+}
+
+/// Migration v1: the Phase C AAA schema, byte-for-byte the DDL the Phase C
+/// engine created with `CREATE TABLE IF NOT EXISTS`. Never edit this
+/// string: its SHA-256 is recorded in `schema_migrations`, and a mismatch
+/// aborts startup.
+pub const MIGRATION_V1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    mfa_secret_enc TEXT,
+    mfa_enabled INTEGER NOT NULL DEFAULT 0,
+    recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    last_login_at TEXT,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT
+);
+CREATE TABLE IF NOT EXISTS roles (
+    name TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS role_permissions (
+    role TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    PRIMARY KEY (role, permission)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_activity_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    auth_method TEXT NOT NULL DEFAULT 'password',
+    mfa_verified INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active',
+    pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL,
+    result TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS secrets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'generic',
+    reference TEXT NOT NULL DEFAULT '',
+    value_enc TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT NOT NULL DEFAULT '',
+    decided_by TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS aaa_policies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    rules_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS service_config (
+    service TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clients (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    secret_enc TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS server_groups (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    name TEXT NOT NULL,
+    members_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accounting (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    stopped_at TEXT,
+    result TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS security_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info',
+    actor TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_decisions (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL
+);
+"#;
+
+/// All migrations, in application order. Append new versions here; never
+/// reorder, renumber, or edit an applied entry.
+pub static MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    description: "Phase C AAA schema (users, roles, sessions, audit, secrets, approvals, policies, services, accounting)",
+    sql: MIGRATION_V1_SQL,
+}];
+
+/// Highest version in [`MIGRATIONS`]; 0 when the list is empty.
+pub fn latest_version() -> u32 {
+    MIGRATIONS.iter().map(|m| m.version).max().unwrap_or(0)
+}
+
+/// SHA-256 checksum of a migration's SQL, as recorded in `schema_migrations`.
+pub fn checksum(m: &Migration) -> String {
+    crypto::sha256_hex(m.sql)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, EngineError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn record_applied(conn: &Connection, m: &Migration) -> Result<(), EngineError> {
+    conn.execute(
+        "INSERT INTO schema_migrations(version, description, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+        params![m.version, m.description, checksum(m), now_str()],
+    )?;
+    Ok(())
+}
+
+/// Versions already applied, in ascending order.
+pub fn applied_versions(conn: &Connection) -> Result<Vec<u32>, EngineError> {
+    let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY version ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row? as u32);
+    }
+    Ok(out)
+}
+
+/// Apply [`MIGRATIONS`] to `conn`. Returns the versions newly applied by
+/// this run (empty when the database was already up to date). Any failure
+/// aborts with an error and leaves the database un-changed for the failed
+/// version, so the caller (engine startup) must refuse to start.
+pub fn run_migrations(conn: &mut Connection) -> Result<Vec<u32>, EngineError> {
+    run_migrations_with(conn, MIGRATIONS)
+}
+
+/// Same as [`run_migrations`] but over an explicit list, so tests can
+/// exercise failure and checksum paths without touching [`MIGRATIONS`].
+pub fn run_migrations_with(
+    conn: &mut Connection,
+    migrations: &[Migration],
+) -> Result<Vec<u32>, EngineError> {
+    // Versions must be strictly increasing; a programming error here is a
+    // startup failure, not something to paper over at runtime.
+    for w in migrations.windows(2) {
+        if w[0].version >= w[1].version {
+            return Err(EngineError::Migration(format!(
+                "migrations out of order: version {} is not before version {}",
+                w[0].version, w[1].version
+            )));
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            description TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+
+    let mut newly_applied: Vec<u32> = Vec::new();
+
+    // v1 baseline rule (see module docs): a database with Phase C tables
+    // but no migration history adopts v1 without re-running its SQL, so
+    // existing data survives the upgrade untouched.
+    let has_history = !applied_versions(conn)?.is_empty();
+    if !has_history && table_exists(conn, "users")? {
+        if let Some(v1) = migrations.iter().find(|m| m.version == 1) {
+            let tx = conn.transaction()?;
+            record_applied(&tx, v1)?;
+            tx.commit()?;
+            newly_applied.push(1);
+        }
+    }
+
+    for m in migrations {
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = ?1",
+                params![m.version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match recorded {
+            Some(old) if old == checksum(m) => continue, // already applied
+            Some(old) => {
+                return Err(EngineError::Migration(format!(
+                    "migration v{} checksum mismatch (recorded {old}, code has {}): \
+                     an applied migration was edited; write a new migration instead",
+                    m.version,
+                    checksum(m),
+                )));
+            }
+            None => {
+                let tx = conn.transaction().map_err(|e| {
+                    EngineError::Migration(format!(
+                        "migration v{} ({}): could not start transaction: {e}",
+                        m.version, m.description
+                    ))
+                })?;
+                if let Err(e) = tx.execute_batch(m.sql) {
+                    // Dropping `tx` rolls back: no partial schema, no record.
+                    return Err(EngineError::Migration(format!(
+                        "migration v{} ({}): failed, rolled back, startup aborted: {e}",
+                        m.version, m.description
+                    )));
+                }
+                if let Err(e) = record_applied(&tx, m) {
+                    return Err(EngineError::Migration(format!(
+                        "migration v{} ({}): failed to record, rolled back, startup aborted: {e}",
+                        m.version, m.description
+                    )));
+                }
+                tx.commit().map_err(|e| {
+                    EngineError::Migration(format!(
+                        "migration v{} ({}): failed to commit, startup aborted: {e}",
+                        m.version, m.description
+                    ))
+                })?;
+                newly_applied.push(m.version);
+            }
+        }
+    }
+
+    Ok(newly_applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "molecule-migration-test-{}-{}-{tag}",
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn fresh_db_migrates_to_latest() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![1]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+        assert_eq!(latest_version(), 1);
+        for t in [
+            "users",
+            "roles",
+            "role_permissions",
+            "sessions",
+            "settings",
+            "audit",
+            "secrets",
+            "approvals",
+            "aaa_policies",
+            "service_config",
+            "clients",
+            "server_groups",
+            "accounting",
+            "security_events",
+            "access_decisions",
+            "schema_migrations",
+        ] {
+            assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
+        }
+        // Recorded checksum matches the code's checksum for v1.
+        let recorded: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, checksum(&MIGRATIONS[0]));
+    }
+
+    #[test]
+    fn legacy_phase_c_db_adopts_v1_without_data_loss() {
+        // Simulate the old Phase C engine: plain CREATE TABLE IF NOT
+        // EXISTS, no schema_migrations table, then real user data.
+        let path = temp_db_path("legacy");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO users(username, display_name, password_hash, created_at) VALUES ('alice', 'Alice', 'argon2-hash', '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('instance_id', 'legacy-instance')",
+                [],
+            )
+            .unwrap();
+            assert!(!table_exists(&conn, "schema_migrations").unwrap());
+        }
+        // Reopen through the migration runner, as the new engine does.
+        let mut conn = Connection::open(&path).unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            applied,
+            vec![1],
+            "v1 should be recorded as baseline-adopted"
+        );
+        // Data intact.
+        let user: String = conn
+            .query_row(
+                "SELECT display_name FROM users WHERE username = 'alice'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(user, "Alice");
+        let instance: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'instance_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instance, "legacy-instance");
+        // v1 recorded with the right checksum even though its SQL never ran.
+        let recorded: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, checksum(&MIGRATIONS[0]));
+        // And a second run is a no-op (covered again below, but the legacy
+        // path must also settle).
+        assert!(run_migrations(&mut conn).unwrap().is_empty());
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rerun_is_noop_and_preserves_applied_at() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let first_applied_at: String = conn
+            .query_row(
+                "SELECT applied_at FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let second = run_migrations(&mut conn).unwrap();
+        assert!(second.is_empty(), "second run must apply nothing");
+        let still_applied_at: String = conn
+            .query_row(
+                "SELECT applied_at FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_applied_at, still_applied_at);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn failing_migration_aborts_cleanly_and_is_recoverable() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let bad = Migration {
+            version: 2,
+            description: "broken test migration",
+            sql: "CREATE TABLE broken ( ;",
+        };
+        let list = [MIGRATIONS[0], bad];
+        let err = run_migrations_with(&mut conn, &list).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("migration v2") && msg.contains("rolled back"),
+            "unexpected error: {msg}"
+        );
+        // Clean abort: no record for v2, no partial objects, v1 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+        assert!(!table_exists(&conn, "broken").unwrap());
+        assert!(table_exists(&conn, "users").unwrap());
+        // Fix the migration and re-run: it resumes from the failed version.
+        let good = Migration {
+            version: 2,
+            description: "fixed test migration",
+            sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
+        };
+        let applied = run_migrations_with(&mut conn, &[MIGRATIONS[0], good]).unwrap();
+        assert_eq!(applied, vec![2]);
+        assert!(table_exists(&conn, "t2").unwrap());
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn checksum_mismatch_aborts_startup() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        // Same version number, edited SQL: must refuse, not re-apply.
+        let edited = Migration {
+            version: 1,
+            description: "Phase C AAA schema (edited)",
+            sql: "CREATE TABLE users (username TEXT PRIMARY KEY);",
+        };
+        let err = run_migrations_with(&mut conn, &[edited]).unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn out_of_order_migrations_rejected() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v2 = Migration {
+            version: 2,
+            description: "v2",
+            sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
+        };
+        let err = run_migrations_with(&mut conn, &[v2, MIGRATIONS[0]]).unwrap_err();
+        assert!(
+            err.to_string().contains("out of order"),
+            "unexpected error: {err}"
+        );
+        assert!(!table_exists(&conn, "schema_migrations").unwrap());
+    }
+}

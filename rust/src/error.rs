@@ -91,16 +91,19 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("api error: {0:?}")]
     Api(#[from] ApiError),
+    #[error("schema migration failed: {0}")]
+    Migration(String),
 }
 
 impl From<EngineError> for ApiError {
     fn from(e: EngineError) -> Self {
         match e {
             EngineError::Api(api) => api,
-            EngineError::Db(_) | EngineError::Serde(_) | EngineError::Io(_) => {
-                ApiError::unknown("Internal engine error")
-            }
-            EngineError::Crypto(_) => ApiError::unknown("Internal engine error"),
+            EngineError::Db(_)
+            | EngineError::Serde(_)
+            | EngineError::Io(_)
+            | EngineError::Crypto(_)
+            | EngineError::Migration(_) => ApiError::unknown("Internal engine error"),
         }
     }
 }

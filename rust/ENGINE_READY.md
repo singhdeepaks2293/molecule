@@ -31,10 +31,11 @@ stdin EOF and on SIGTERM/SIGINT (exit code 0, verified).
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --release
-# running 5 tests  (unit: src/crypto.rs — AES-GCM roundtrip + tamper detection,
+# running 11 tests  (unit: src/crypto.rs — AES-GCM roundtrip + tamper detection,
 #   TOTP ±1-step window, recovery-code hash/lookup, Argon2id hash/verify,
-#   token-hash stability)
-# test result: ok. 5 passed; 0 failed; finished in 1.62s
+#   token-hash stability; src/migrations.rs — 6 migration tests, see
+#   "Schema migrations" section below)
+# test result: ok. 11 passed; 0 failed; finished in 0.72s
 # running 14 tests (integration: tests/engine_tests.rs — fresh engine process
 #   + fresh temp data dir per test, over real stdio NDJSON)
 # test result: ok. 14 passed; 0 failed; finished in 9.54s
@@ -152,6 +153,42 @@ On-disk permissions verified: data dir `0700`, `molecule.db` `0600`,
   in code and unit-covered by the expiry branches, but no test waits 30
   minutes; expiry was verified logically (expired sessions report
   `expired` in `sessions.list`, MFA pending sessions expire).
+
+## Schema migrations (Step 2, Track A — 2026-12-01)
+
+Implemented in `rust/src/migrations.rs`; no new crates. The engine applies
+migrations at startup (`Engine::open`, before any RPC is answered) and
+records them in a runner-owned `schema_migrations` table
+(`version INTEGER PRIMARY KEY, description, checksum, applied_at`).
+
+- **Version numbering:** strictly increasing integers, starting at v1.
+  `latest_version()` is the highest version in `MIGRATIONS`. There is no
+  downgrade path: an applied migration is never edited or reordered — a
+  fix is a new, later migration.
+- **How to add a new migration:** append a `Migration { version: N+1,
+  description, sql }` to `MIGRATIONS` in `src/migrations.rs`. The SQL runs
+  inside one transaction; on failure it rolls back, nothing is recorded
+  for that version, and startup aborts with a clear `migration vN …
+  failed, rolled back, startup aborted: <sqlite error>` message on
+  stderr (exit 1). Fix the cause and restart — the run resumes from the
+  failed version. Each migration's SHA-256 checksum is recorded; if the
+  code's checksum for an applied version ever differs, startup aborts
+  with a checksum-mismatch error instead of silently re-applying.
+- **v1 baseline rule:** Phase C created the schema with plain
+  `CREATE TABLE IF NOT EXISTS` and no version table. v1 is that exact
+  Phase C DDL, moved verbatim into `MIGRATION_V1_SQL`. A database with
+  no `schema_migrations` rows but an existing `users` table adopts v1
+  without re-running its SQL, so pre-existing databases migrate forward
+  with zero data loss. A fresh database runs v1 normally. Verified
+  end-to-end through the real binary on a legacy DB built with the old
+  DDL (user row + settings intact, `migrations_applied=[1]` on first
+  start, `[]` on the second).
+- **Tests:** 6 migration unit tests in `src/migrations.rs` (fresh DB to
+  latest; legacy Phase C DB adopts v1 with data intact; re-run is a
+  no-op and preserves `applied_at`; failing migration aborts cleanly and
+  the fixed version then applies; checksum mismatch aborts; out-of-order
+  list rejected). Full suite: 11 unit + 14 integration tests pass
+  (`cargo test --release`), clippy clean, `cargo fmt --check` clean.
 
 ## Decisions needing the user's approval
 

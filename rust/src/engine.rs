@@ -189,6 +189,11 @@ pub struct Engine {
     pub secret_store_detail: String,
     pub data_dir: PathBuf,
     pub instance_id: String,
+    /// Highest schema-migration version applied to this database.
+    pub schema_version: u32,
+    /// Versions newly applied by this startup's migration run (empty on a
+    /// no-op run, e.g. an already-current database).
+    pub migrations_applied: Vec<u32>,
     dummy_hash: String,
 }
 
@@ -206,142 +211,7 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS users (
-    username TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    mfa_secret_enc TEXT,
-    mfa_enabled INTEGER NOT NULL DEFAULT 0,
-    recovery_codes_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'active',
-    roles_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    last_login_at TEXT,
-    failed_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until TEXT
-);
-CREATE TABLE IF NOT EXISTS roles (
-    name TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    builtin INTEGER NOT NULL DEFAULT 0,
-    description TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS role_permissions (
-    role TEXT NOT NULL,
-    permission TEXT NOT NULL,
-    PRIMARY KEY (role, permission)
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    token_hash TEXT NOT NULL,
-    username TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    last_activity_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    auth_method TEXT NOT NULL DEFAULT 'password',
-    mfa_verified INTEGER NOT NULL DEFAULT 0,
-    state TEXT NOT NULL DEFAULT 'active',
-    pending INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
-CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS audit (
-    id TEXT PRIMARY KEY,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    resource TEXT NOT NULL DEFAULT '',
-    timestamp TEXT NOT NULL,
-    result TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    prev_hash TEXT NOT NULL,
-    hash TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS secrets (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL DEFAULT 'generic',
-    reference TEXT NOT NULL DEFAULT '',
-    value_enc TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS approvals (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    requested_by TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    reason TEXT NOT NULL DEFAULT '',
-    decided_by TEXT,
-    created_at TEXT NOT NULL,
-    decided_at TEXT
-);
-CREATE TABLE IF NOT EXISTS aaa_policies (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    description TEXT NOT NULL DEFAULT '',
-    rules_json TEXT NOT NULL DEFAULT '{}',
-    created_by TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS service_config (
-    service TEXT PRIMARY KEY,
-    config_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS clients (
-    id TEXT PRIMARY KEY,
-    service TEXT NOT NULL,
-    name TEXT NOT NULL,
-    address TEXT NOT NULL,
-    secret_enc TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS server_groups (
-    id TEXT PRIMARY KEY,
-    service TEXT NOT NULL,
-    name TEXT NOT NULL,
-    members_json TEXT NOT NULL DEFAULT '[]',
-    description TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS accounting (
-    id TEXT PRIMARY KEY,
-    service TEXT NOT NULL,
-    username TEXT NOT NULL DEFAULT '',
-    client TEXT NOT NULL DEFAULT '',
-    action TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    stopped_at TEXT,
-    result TEXT NOT NULL DEFAULT '',
-    details_json TEXT NOT NULL DEFAULT '{}'
-);
-CREATE TABLE IF NOT EXISTS security_events (
-    id TEXT PRIMARY KEY,
-    event_type TEXT NOT NULL,
-    severity TEXT NOT NULL DEFAULT 'info',
-    actor TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT '',
-    timestamp TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS access_decisions (
-    id TEXT PRIMARY KEY,
-    actor TEXT NOT NULL,
-    resource TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    timestamp TEXT NOT NULL
-);
-"#;
+// Schema DDL lives in migrations.rs (MIGRATION_V1_SQL, migration v1).
 
 impl Engine {
     pub fn open(data_dir: &Path) -> Result<Self, EngineError> {
@@ -353,9 +223,14 @@ impl Engine {
                 .map_err(EngineError::Io)?;
         }
         let db_path = data_dir.join("molecule.db");
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        conn.execute_batch(SCHEMA)?;
+        // Versioned schema migrations (rust/src/migrations.rs). A failed
+        // migration aborts startup via `?` — the engine never starts on a
+        // half-migrated database. Pre-migration Phase C databases adopt v1
+        // without re-running its DDL (see the v1 baseline rule there).
+        let migrations_applied = crate::migrations::run_migrations(&mut conn)?;
+        let schema_version = crate::migrations::latest_version();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -401,6 +276,8 @@ impl Engine {
             secret_store_detail,
             data_dir: data_dir.to_path_buf(),
             instance_id,
+            schema_version,
+            migrations_applied,
             dummy_hash,
         })
     }

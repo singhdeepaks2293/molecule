@@ -12,6 +12,7 @@ mod crypto;
 mod engine;
 mod error;
 mod handlers;
+mod migrations;
 
 use std::{
     io::{BufWriter, Read, Write},
@@ -116,6 +117,8 @@ fn main() {
     info!(
         data_dir = %dir.display(),
         secret_store = engine.secret_store.as_str(),
+        schema_version = engine.schema_version,
+        migrations_applied = ?engine.migrations_applied,
         "molecule-engine started"
     );
     if engine.secret_store == engine::SecretStoreState::DegradedFallback {
