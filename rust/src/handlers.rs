@@ -215,6 +215,41 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.outbox.status"
             | "itsm.outbox.list"
             | "itsm.outbox.dispatch"
+            | "itsm.change.list"
+            | "itsm.change.get"
+            | "itsm.change.create"
+            | "itsm.change.createFromIncident"
+            | "itsm.change.update"
+            | "itsm.change.transition"
+            | "itsm.change.requestApproval"
+            | "itsm.change.decideApproval"
+            | "itsm.change.revokeApproval"
+            | "itsm.change.schedule"
+            | "itsm.change.checkConflicts"
+            | "itsm.change.startPrecheck"
+            | "itsm.change.completePrecheck"
+            | "itsm.change.recordBackup"
+            | "itsm.change.dryRun"
+            | "itsm.change.execute"
+            | "itsm.change.recordExecution"
+            | "itsm.change.rollback"
+            | "itsm.change.verify"
+            | "itsm.change.close"
+            | "itsm.change.cancel"
+            | "itsm.change.addComment"
+            | "itsm.change.addWorkNote"
+            | "itsm.change.addLink"
+            | "itsm.change.removeLink"
+            | "itsm.change.addAttachment"
+            | "itsm.change.setCustomFieldValue"
+            | "itsm.change.listActivities"
+            | "itsm.change.listCalendar"
+            | "itsm.change.addCalendarEntry"
+            | "itsm.change.createTemplate"
+            | "itsm.change.listTemplates"
+            | "itsm.change.getTemplate"
+            | "itsm.change.deactivateTemplate"
+            | "itsm.change.delete"
     )
 }
 
@@ -481,6 +516,45 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.outbox.status" => crate::itsm::outbox_status(engine, params),
         "itsm.outbox.list" => crate::itsm::outbox_list(engine, params),
         "itsm.outbox.dispatch" => crate::itsm::outbox_dispatch(engine, params),
+
+        // ----- ITSM Step 3: change management -----
+        // (rust/src/itsm.rs — change domain, approval service, execution
+        // gate, conflict detection. apiVersion stays "1".)
+        "itsm.change.list" => crate::itsm::list_changes(engine, params),
+        "itsm.change.get" => crate::itsm::get_change(engine, params),
+        "itsm.change.create" => crate::itsm::create_change(engine, params),
+        "itsm.change.createFromIncident" => crate::itsm::create_change_from_incident(engine, params),
+        "itsm.change.update" => crate::itsm::update_change(engine, params),
+        "itsm.change.transition" => crate::itsm::transition_change(engine, params),
+        "itsm.change.requestApproval" => crate::itsm::request_approval(engine, params),
+        "itsm.change.decideApproval" => crate::itsm::decide_approval(engine, params),
+        "itsm.change.revokeApproval" => crate::itsm::revoke_approval(engine, params),
+        "itsm.change.schedule" => crate::itsm::schedule_change(engine, params),
+        "itsm.change.checkConflicts" => crate::itsm::check_conflicts(engine, params),
+        "itsm.change.startPrecheck" => crate::itsm::start_precheck(engine, params),
+        "itsm.change.completePrecheck" => crate::itsm::complete_precheck(engine, params),
+        "itsm.change.recordBackup" => crate::itsm::record_backup(engine, params),
+        "itsm.change.dryRun" => crate::itsm::dry_run_change(engine, params),
+        "itsm.change.execute" => crate::itsm::execute_change(engine, params),
+        "itsm.change.recordExecution" => crate::itsm::record_execution(engine, params),
+        "itsm.change.rollback" => crate::itsm::rollback_change(engine, params),
+        "itsm.change.verify" => crate::itsm::verify_change(engine, params),
+        "itsm.change.close" => crate::itsm::close_change(engine, params),
+        "itsm.change.cancel" => crate::itsm::cancel_change(engine, params),
+        "itsm.change.addComment" => crate::itsm::add_change_comment(engine, params, false),
+        "itsm.change.addWorkNote" => crate::itsm::add_change_comment(engine, params, true),
+        "itsm.change.addLink" => crate::itsm::add_change_link(engine, params),
+        "itsm.change.removeLink" => crate::itsm::remove_change_link(engine, params),
+        "itsm.change.addAttachment" => crate::itsm::add_change_attachment(engine, params),
+        "itsm.change.setCustomFieldValue" => crate::itsm::set_change_custom_field_value(engine, params),
+        "itsm.change.listActivities" => crate::itsm::list_change_activities(engine, params),
+        "itsm.change.listCalendar" => crate::itsm::list_change_calendar(engine, params),
+        "itsm.change.addCalendarEntry" => crate::itsm::add_calendar_entry(engine, params),
+        "itsm.change.createTemplate" => crate::itsm::create_change_template(engine, params),
+        "itsm.change.listTemplates" => crate::itsm::list_change_templates(engine, params),
+        "itsm.change.getTemplate" => crate::itsm::get_change_template(engine, params),
+        "itsm.change.deactivateTemplate" => crate::itsm::deactivate_change_template(engine, params),
+        "itsm.change.delete" => crate::itsm::delete_change(engine, params),
 
         _ => Err(ApiError::new(
             ErrorCode::Unknown,
