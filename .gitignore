@@ -10,3 +10,5 @@ rust/target/
 *.db-journal
 *.key
 *.pem
+__pycache__/
+*.pyc
