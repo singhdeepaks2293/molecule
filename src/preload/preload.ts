@@ -15,6 +15,9 @@ import type {
   AuthPolicy,
   ChangePasswordRequest,
   CreateAaaPolicyRequest,
+  CreateChangeFromIncidentRequest,
+  CreateChangeRequest,
+  CreateChangeTemplateRequest,
   CreateClientRequest,
   CreateGroupRequest,
   CreateRoleRequest,
@@ -22,9 +25,19 @@ import type {
   CreateUserRequest,
   CreateIncidentRequest,
   CreateCustomFieldRequest,
+  Change,
+  ChangeActivity,
+  ChangeAttachment,
+  ChangeCalendarEntry,
+  ChangeLink,
+  ChangeTemplate,
+  CheckChangeConflictsRequest,
+  CheckChangeConflictsResponse,
+  CompleteChangePrecheckRequest,
   CustomFieldDefinition,
   CustomFieldMigrationReport,
   DecideApprovalRequest,
+  DecideChangeApprovalRequest,
   EngineStatusEvent,
   FirstAdminRequest,
   FirstAdminResponse,
@@ -35,8 +48,19 @@ import type {
   IncidentLink,
   IncidentPriority,
   IncidentResolutionCode,
+  ListChangesRequest,
+  ListChangesResponse,
+  ListChangeCalendarRequest,
   ListIncidentsRequest,
   ListIncidentsResponse,
+  AddChangeLinkRequest,
+  RecordChangeExecutionRequest,
+  RequestChangeApprovalRequest,
+  RevokeChangeApprovalRequest,
+  ScheduleChangeRequest,
+  TransitionChangeRequest,
+  UpdateChangeRequest,
+  VerifyChangeRequest,
   LoginRequest,
   LoginResponse,
   MfaChallengeRequest,
@@ -282,6 +306,76 @@ const api: MoleculeApi = {
     invoke<OutboxEvent[]>("itsm.outbox.list", { ...req }),
   dispatchOutbox: (req: { sessionId: string; limit?: number }) =>
     invoke<OutboxDispatchResult>("itsm.outbox.dispatch", { ...req }),
+  // ----- ITSM Step 3: native change management (pass-throughs only;
+  // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
+  listChanges: (req: ListChangesRequest) =>
+    invoke<ListChangesResponse>("itsm.change.list", { ...req }),
+  getChange: (req: { sessionId: string; id?: string; number?: string; includeDeleted?: boolean }) =>
+    invoke<Change>("itsm.change.get", { ...req }),
+  createChange: (req: CreateChangeRequest) =>
+    invoke<Change>("itsm.change.create", { ...req }),
+  createChangeFromIncident: (req: CreateChangeFromIncidentRequest) =>
+    invoke<Change>("itsm.change.createFromIncident", { ...req }),
+  updateChange: (req: UpdateChangeRequest) =>
+    invoke<Change>("itsm.change.update", { ...req }),
+  transitionChange: (req: TransitionChangeRequest) =>
+    invoke<Change>("itsm.change.transition", { ...req }),
+  requestChangeApproval: (req: RequestChangeApprovalRequest) =>
+    invoke<Change>("itsm.change.requestApproval", { ...req }),
+  decideChangeApproval: (req: DecideChangeApprovalRequest) =>
+    invoke<Change>("itsm.change.decideApproval", { ...req }),
+  revokeChangeApproval: (req: RevokeChangeApprovalRequest) =>
+    invoke<Change>("itsm.change.revokeApproval", { ...req }),
+  scheduleChange: (req: ScheduleChangeRequest) =>
+    invoke<Change>("itsm.change.schedule", { ...req }),
+  checkChangeConflicts: (req: CheckChangeConflictsRequest) =>
+    invoke<CheckChangeConflictsResponse>("itsm.change.checkConflicts", { ...req }),
+  startChangePrecheck: (req: { sessionId: string; id?: string; number?: string; version: number }) =>
+    invoke<Change>("itsm.change.startPrecheck", { ...req }),
+  completeChangePrecheck: (req: CompleteChangePrecheckRequest) =>
+    invoke<Change>("itsm.change.completePrecheck", { ...req }),
+  recordChangeBackup: (req: { sessionId: string; id?: string; number?: string; version: number; backupRef: string }) =>
+    invoke<Change>("itsm.change.recordBackup", { ...req }),
+  dryRunChange: (req: { sessionId: string; id?: string; number?: string; version: number }) =>
+    invoke<Change>("itsm.change.dryRun", { ...req }),
+  executeChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason?: string }) =>
+    invoke<Change>("itsm.change.execute", { ...req }),
+  recordChangeExecution: (req: RecordChangeExecutionRequest) =>
+    invoke<Change>("itsm.change.recordExecution", { ...req }),
+  rollbackChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Change>("itsm.change.rollback", { ...req }),
+  verifyChange: (req: VerifyChangeRequest) =>
+    invoke<Change>("itsm.change.verify", { ...req }),
+  closeChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string; notes?: string }) =>
+    invoke<Change>("itsm.change.close", { ...req }),
+  cancelChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+    invoke<Change>("itsm.change.cancel", { ...req }),
+  addChangeComment: (req: { sessionId: string; id?: string; number?: string; body: string; visibility?: "internal" | "requester-visible" }) =>
+    invoke<ChangeActivity>("itsm.change.addComment", { ...req }),
+  addChangeWorkNote: (req: { sessionId: string; id?: string; number?: string; body: string }) =>
+    invoke<ChangeActivity>("itsm.change.addWorkNote", { ...req }),
+  addChangeLink: (req: AddChangeLinkRequest) =>
+    invoke<ChangeLink>("itsm.change.addLink", { ...req }),
+  removeChangeLink: (req: { sessionId: string; id?: string; number?: string; linkId: string }) =>
+    invoke<Change>("itsm.change.removeLink", { ...req }),
+  addChangeAttachment: (req: { sessionId: string; id?: string; number?: string; fileName: string; sizeBytes?: number; contentHash?: string; externalRef: string }) =>
+    invoke<ChangeAttachment>("itsm.change.addAttachment", { ...req }),
+  setChangeCustomFieldValue: (req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }) =>
+    invoke<Change>("itsm.change.setCustomFieldValue", { ...req }),
+  listChangeActivities: (req: { sessionId: string; id?: string; number?: string; limit?: number; offset?: number }) =>
+    invoke<ChangeActivity[]>("itsm.change.listActivities", { ...req }),
+  listChangeCalendar: (req: ListChangeCalendarRequest) =>
+    invoke<ChangeCalendarEntry[]>("itsm.change.listCalendar", { ...req }),
+  createChangeTemplate: (req: CreateChangeTemplateRequest) =>
+    invoke<ChangeTemplate>("itsm.change.createTemplate", { ...req }),
+  listChangeTemplates: (req: { sessionId: string; includeInactive?: boolean }) =>
+    invoke<ChangeTemplate[]>("itsm.change.listTemplates", { ...req }),
+  getChangeTemplate: (req: { sessionId: string; id?: string; version?: number }) =>
+    invoke<ChangeTemplate>("itsm.change.getTemplate", { ...req }),
+  deactivateChangeTemplate: (req: { sessionId: string; id: string; reason?: string }) =>
+    invoke<ChangeTemplate>("itsm.change.deactivateTemplate", { ...req }),
+  deleteChange: (req: { sessionId: string; id?: string; number?: string; reason: string }) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.change.delete", { ...req }),
   onEngineStatus: (cb: (event: EngineStatusEvent) => void) => {
     const listener = (_event: unknown, payload: EngineStatusEvent) => cb(payload);
     ipcRenderer.on("molecule:engine-status", listener);
