@@ -68,6 +68,10 @@ const NAV_SECTIONS: NavSection[] = [
     title: "ITSM",
     items: [
       { path: "/app/incidents", label: "Incidents", icon: "⚑" },
+      { path: "/app/changes", label: "Changes", icon: "⇄" },
+      { path: "/app/pending-approvals", label: "Pending Approvals", icon: "☑" },
+      { path: "/app/changes/calendar", label: "Change Calendar", icon: "◷" },
+      { path: "/app/change-templates", label: "Change Templates", icon: "▤" },
       { path: "/app/custom-fields", label: "Custom Fields", icon: "✎" },
       { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
     ],
@@ -82,6 +86,10 @@ function titleForRoute(route: string): string {
   // Incident detail: /app/incidents/INC-000001
   if (route.startsWith("/app/incidents/")) {
     return `Incident ${decodeURIComponent(route.slice("/app/incidents/".length))}`;
+  }
+  // Change detail: /app/changes/CHG-000001
+  if (route.startsWith("/app/changes/") && route !== "/app/changes/calendar") {
+    return `Change ${decodeURIComponent(route.slice("/app/changes/".length))}`;
   }
   // Unknown shell route: the page shows the not-found state, so the
   // topbar must say so instead of the generic product name.
@@ -218,7 +226,10 @@ export function Shell({
                 const isActive =
                   route === item.path ||
                   (item.path === "/app/incidents" &&
-                    route.startsWith("/app/incidents/"));
+                    route.startsWith("/app/incidents/")) ||
+                  (item.path === "/app/changes" &&
+                    route.startsWith("/app/changes/") &&
+                    route !== "/app/changes/calendar");
                 return (
                 <button
                   key={item.path}

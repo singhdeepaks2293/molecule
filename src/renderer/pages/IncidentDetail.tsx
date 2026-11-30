@@ -45,6 +45,7 @@ import type {
 import {
   ALLOWED_NEXT,
   INCIDENT_CATEGORIES,
+  PERM_CHANGE_WRITE,
   PERM_INCIDENT_READ,
   PERM_INCIDENT_WRITE,
   PERM_RECORD_DELETE,
@@ -58,6 +59,7 @@ import {
   pendingReasonLabel,
   resolutionCodeLabel,
   resolutionCodesForState,
+  setPendingChangePrefill,
   stateLabel,
 } from "../lib/itsm";
 
@@ -197,6 +199,8 @@ export function IncidentDetailPage({ number }: { number: string }) {
   const canRead = isDesignPreview || hasPermission(PERM_INCIDENT_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_INCIDENT_WRITE);
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
+  const canCreateChange =
+    isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
 
   const assignable = useMemo(
     () => assignableUsers(users, roles),
@@ -492,6 +496,30 @@ export function IncidentDetailPage({ number }: { number: string }) {
             onClick={() => setAction("edit")}
           >
             Edit details…
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!canCreateChange || busy}
+            title={
+              !canCreateChange
+                ? "Requires the itsm.change:write permission."
+                : "Open the change form pre-filled from this incident. The change still needs its own approval — the incident link is evidence, not approval."
+            }
+            onClick={() => {
+              setPendingChangePrefill({
+                origin: "incident",
+                incidentNumber: inc.number,
+                incidentId: inc.id,
+                title: `Fix: ${inc.title}`,
+                description: inc.description,
+                configurationItemIds: inc.configurationItemId
+                  ? [inc.configurationItemId]
+                  : [],
+              });
+              navigate("/app/changes");
+            }}
+          >
+            Create change…
           </Button>
           <Button
             variant="danger"

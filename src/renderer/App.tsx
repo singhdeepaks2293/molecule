@@ -40,6 +40,11 @@ import { ApprovalsPage } from "./pages/Approvals";
 import { SettingsPage } from "./pages/Settings";
 import { IncidentsPage } from "./pages/Incidents";
 import { IncidentDetailPage } from "./pages/IncidentDetail";
+import { ChangesPage } from "./pages/Changes";
+import { ChangeDetailPage } from "./pages/ChangeDetail";
+import { PendingApprovalsPage } from "./pages/PendingApprovals";
+import { ChangeCalendarPage } from "./pages/ChangeCalendar";
+import { ChangeTemplatesPage } from "./pages/ChangeTemplates";
 import { CustomFieldsPage } from "./pages/CustomFields";
 import { OutboxPage } from "./pages/Outbox";
 
@@ -92,6 +97,10 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/approvals": () => <ApprovalsPage />,
   "/app/settings": () => <SettingsPage />,
   "/app/incidents": () => <IncidentsPage />,
+  "/app/changes": () => <ChangesPage />,
+  "/app/pending-approvals": () => <PendingApprovalsPage />,
+  "/app/changes/calendar": () => <ChangeCalendarPage />,
+  "/app/change-templates": () => <ChangeTemplatesPage />,
   "/app/custom-fields": () => <CustomFieldsPage />,
   "/app/outbox": () => <OutboxPage />,
 };
@@ -190,6 +199,12 @@ export function App() {
   const incidentDetailNumber = route.startsWith("/app/incidents/")
     ? decodeURIComponent(route.slice("/app/incidents/".length)) || null
     : null;
+  /** Change detail is a dynamic route: /app/changes/CHG-000001.
+   *  /app/changes/calendar is a static route, not a change number. */
+  const changeDetailNumber =
+    route.startsWith("/app/changes/") && route !== "/app/changes/calendar"
+      ? decodeURIComponent(route.slice("/app/changes/".length)) || null
+      : null;
   const canEnterShell = session !== null || isDesignPreview;
   const effectiveSession = session ?? (isDesignPreview ? PREVIEW_SESSION : null);
 
@@ -273,6 +288,8 @@ export function App() {
           {cloneElement(
             incidentDetailNumber ? (
               <IncidentDetailPage number={incidentDetailNumber} />
+            ) : changeDetailNumber ? (
+              <ChangeDetailPage number={changeDetailNumber} />
             ) : SHELL_ROUTES[route] ? (
               SHELL_ROUTES[route](effectiveSession)
             ) : (
