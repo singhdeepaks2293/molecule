@@ -1,0 +1,488 @@
+# Molecule ITSM — Event Catalogue (Track E)
+
+> **Status: RESEARCH AND DOCUMENTATION ONLY — NOT IMPLEMENTED.**
+> No event in this catalogue is emitted by any code today. There is no
+> outbox, no dispatcher, and no Kafka producer in the repo. This catalogue
+> is the *proposed* complete set of domain events for a future approved
+> phase, so that emission sites, consumers, and adapters can be designed
+> against one list instead of inventing event names ad hoc.
+>
+> Labelling: **[VERIFIED]** checked against the current repo;
+> **[ASSUMPTION]** adopted premise; **[RECOMMENDATION]** proposal;
+> **[UNRESOLVED]** needs a decision. Illustrative JSON payloads are
+> labelled illustrative; field lists are proposed, not wire contracts.
+>
+> Companion: `MOLECULE_ITSM_EVENT_DRIVEN_ARCHITECTURE.md` (envelope,
+> guarantees, workflows), `MOLECULE_ITSM_SYNCHRONIZATION_ENGINE.md`
+> (what sync does with these events), `MOLECULE_ITSM_ADAPTER_FRAMEWORK.md`.
+
+## 1. How to read the catalogue
+
+- **Event name** — `<domain>.<aggregate>.<past-tense verb>`, e.g.
+  `itsm.incident.created`. The name is the contract; consumers subscribe
+  by name + version.
+- **Version** — every event starts at `v1` (`event_version: 1`). A new
+  major version is a new row, not an edit of the old one.
+- **Aggregate** — the entity the `aggregate_sequence` orders (§4 of the
+  Architecture doc). One aggregate = one incident / change / CI / etc.
+- **Payload (proposed)** — fields the event should carry. `NO SECRETS`
+  applies to every payload without exception (no tokens, passwords,
+  shared secrets, API keys, TOTP/recovery material).
+- **Producer** — who emits it. `engine` = the Rust engine in the domain
+  transaction. `adapter` = an integration adapter (inbound, source =
+  external platform). `workflow` = the workflow engine reacting to an
+  event. `sync` = the synchronization engine.
+- **Consumers (typical)** — illustrative, not exhaustive.
+- Events marked **(existing analogue)** already have a related concept in
+  the AAA engine (audit log, approvals, sessions) — the ITSM event is
+  still new; the analogue is listed so the future phase can reuse the
+  existing pattern rather than duplicate it.
+
+### Coverage note
+
+The commissioning task requires "every event named in the spec" (§10.3)
+for incidents, changes, problems, requests, CMDB, SLA/approvals, and
+integrations. **The full master-spec text was not present in the repo**,
+so this catalogue was built from the task summary + the domain structure
+(incidents, changes, problems, requests, CMDB, SLA, approvals,
+integrations, plus the existing AAA/security surface). **[ASSUMPTION]**
+Any event name in the master spec that is not in this catalogue is a gap
+to be reconciled at plan-approval time — the coordinator should diff
+this list against §10.3 before approving implementation. Where a
+plausible spec event could not be confirmed, it is included with a
+`(proposed)` marker rather than omitted.
+
+**[VERIFIED 2026-12-01]** The §10.3 event list supplied by the
+coordinator was diffed verbatim against this catalogue in a correction
+pass: every §10.3 event is now Present, Added in this correction, or
+traceable via an Alias of a previous-proposal name — see §15 "§10.3
+conformance". No §10.3 event is missing. (The full master-spec text is
+still not in the repo; the diff was against the coordinator-supplied
+§10.3 event list, not the spec document itself.)
+
+## 2. Naming and versioning rules [RECOMMENDATION]
+
+1. Past tense, specific verbs: `created`, `updated`, `assigned`,
+   `resolved`, `closed`, `reopened`, `approved`, `rejected`,
+   `executed`, `failed`, `verified`, `expired`, `breached`,
+   `synchronized`, `conflicted`. Never `changed` (too vague) or `event`
+   (meaningless).
+2. `updated` carries a `changes` map (field → `{old, new}`) for the
+   fields that changed; it is not a full snapshot.
+3. State-transition events (`assigned`, `approved`, …) carry
+   `from_state` / `to_state` for the axis they move (lifecycle,
+   approval, execution, verification, or sync — named explicitly, never
+   a bare `state`).
+4. Failure events always carry a typed `error` (`code`, `message`,
+   `retryable: bool`) — free-text-only failures are not subscribable.
+5. Deletion is `deleted` (tombstone: id + deleted_at + actor + reason);
+   payloads of deleted aggregates are not re-emitted.
+
+## 3. Incidents
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.incident.created` | incident | `title, description, priority, urgency, impact, category, subcategory, reporter{type,id}, assignee_group, ci_ids[], source, channel` | engine / adapter |
+| `itsm.incident.updated` | incident | `changes{field:{old,new}}, updated_by` | engine / adapter |
+| `itsm.incident.assigned` | incident | `assignee{type,id}, group, from_assignee, assigned_by` | engine / workflow |
+| `itsm.incident.priority_changed` | incident | `from_priority, to_priority, reason` | engine |
+| `itsm.incident.status_changed` | incident | `from_lifecycle, to_lifecycle` (lifecycle axis only) | engine |
+| `itsm.incident.comment_added` | incident | `comment_id, author{type,id}, body, visibility (internal/public)` | engine / adapter |
+| `itsm.incident.worklog_added` (proposed) | incident | `worklog_id, author, time_spent_minutes, note` | engine / adapter |
+| `itsm.incident.resolved` | incident | `resolution_code, resolution_note, resolved_by` | engine |
+| `itsm.incident.reopened` | incident | `reason, reopened_by` | engine / adapter |
+| `itsm.incident.closed` | incident | `closed_by, closure_code` | engine |
+| `itsm.incident.escalated` | incident | `from_level, to_level, reason, escalated_by` | engine / workflow |
+| `itsm.incident.major_declared` | incident | `declared_by, reason, severity, major_incident_id, declared_at` | engine / workflow |
+| `itsm.incident.linked` (proposed) | incident | `link_type (caused_by/relates_to/duplicate_of), target{type,id}` | engine |
+| `itsm.incident.sla_breached` | incident | see §8 — emitted by the SLA evaluator; `sla{type, target, breached_at}` | engine (SLA) |
+| `itsm.incident.sla_at_risk` (proposed) | incident | `sla{type, target, risk_threshold_percent}` | engine (SLA) |
+
+Typical consumers: workflow engine (triage/assignment), sync engine
+(external ITSM mirror), search indexer, notification service, SLA evaluator.
+
+## 4. Changes
+
+Changes are the highest-risk aggregate: approval, execution, and
+verification are separate axes and separate events. **Approval ≠
+execution ≠ verification** — no event implies another.
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.change.created` | change | `title, description, type (standard/normal/emergency), risk, category, requested_by, planned_start, planned_end, ci_ids[]` | engine / adapter |
+| `itsm.change.imported` | change | `source, external_id, imported_by, imported_at` | adapter |
+| `itsm.change.updated` | change | `changes{field:{old,new}}` | engine / adapter |
+| `itsm.change.submitted` (proposed) | change | `submitted_by` (lifecycle: draft → submitted) | engine |
+| `itsm.change.assessment_completed` | change | `assessment_id, risk, impact, assessed_by, completed_at` | engine |
+| `itsm.change.approval_requested` | change | `approval_id, approvers[], cab_required, requested_by` | engine / workflow |
+| `itsm.change.approved` | change | `approval_id, decided_by, reason, quorum_met` | engine |
+| `itsm.change.rejected` | change | `approval_id, decided_by, reason` | engine |
+| `itsm.change.approval_revoked` | change | `approval_id, revoked_by, reason` | engine |
+| `itsm.change.approval_expired` (proposed) | change | `approval_id, expired_at` | engine |
+| `itsm.change.scheduled` | change | `scheduled_start, scheduled_end, window_id` | engine |
+| `itsm.change.precheck_started` | change | `execution_id, precheck_id, started_at` | engine |
+| `itsm.change.precheck_completed` | change | `execution_id, precheck_id, result (pass/fail), checks[{name, result}]` | engine |
+| `itsm.change.execution_started` | change | `execution_id, executor{type,id}, started_at` | engine |
+| `itsm.change.executed` (previous proposal — canonical: `itsm.change.execution_completed`) | change | `execution_id, result (success/partial), summary, executed_by` | engine |
+| `itsm.change.execution_completed` | change | `execution_id, result (success/partial), summary, executed_by` | engine |
+| `itsm.change.execution_failed` | change | `execution_id, error{code,message,retryable}, failed_step` | engine |
+| `itsm.change.rolled_back` (previous proposal — §10.3 splits this into `rollback_started` / `rollback_completed`) | change | `execution_id, rollback_reason, rolled_back_by` | engine |
+| `itsm.change.rollback_started` | change | `execution_id, rollback_reason, started_by` | engine |
+| `itsm.change.rollback_completed` | change | `execution_id, rollback_reason, completed_by, result` | engine |
+| `itsm.change.verified` (previous proposal — canonical: `itsm.change.verification_passed`) | change | `verification_id, verified_by, checks[{name, result}]` | engine |
+| `itsm.change.verification_passed` | change | `verification_id, verified_by, checks[{name, result}]` | engine |
+| `itsm.change.verification_failed` (proposed) | change | `verification_id, failed_checks[]` | engine |
+| `itsm.change.closed` | change | `closed_by, closure_code` | engine |
+| `itsm.change.cancelled` | change | `cancelled_by, reason` | engine |
+
+**[VERIFIED]** The AAA engine already has an approvals concept
+(`aaa.approvals.*` methods, self-approval refused, reason required).
+ITSM change approvals must reuse that decision model (separation of
+duties, reason required, unknown ≠ approved) and extend it with CAB /
+quorum where the spec requires it — not invent a second approval system.
+Whether ITSM approvals are new `itsm.*` methods or reuse the AAA
+approval store is **[UNRESOLVED]**.
+
+## 5. Problems
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.problem.created` | problem | `title, description, category, reporter, linked_incident_ids[]` | engine / adapter |
+| `itsm.problem.updated` | problem | `changes{field:{old,new}}` | engine / adapter |
+| `itsm.problem.assigned` | problem | `assignee{type,id}, group` | engine |
+| `itsm.problem.root_cause_identified` | problem | `root_cause, analysis, identified_by` | engine |
+| `itsm.problem.known_error_created` (proposed) | problem | `known_error_id, workaround` | engine |
+| `itsm.problem.workaround_added` (proposed) | problem | `workaround, added_by` | engine |
+| `itsm.problem.resolved` | problem | `resolution, resolved_by` | engine |
+| `itsm.problem.closed` | problem | `closed_by` | engine |
+| `itsm.problem.reopened` (proposed) | problem | `reason, reopened_by` | engine |
+
+## 6. Requests (service requests / catalog)
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.request.created` | request | `catalog_item_id, title, requested_by, requested_for, priority, form_data_ref` | engine / adapter |
+| `itsm.request.updated` | request | `changes{field:{old,new}}` | engine / adapter |
+| `itsm.request.approval_requested` | request | `approval_id, approvers[]` | engine |
+| `itsm.request.approved` | request | `approval_id, decided_by, reason` | engine |
+| `itsm.request.rejected` | request | `approval_id, decided_by, reason` | engine |
+| `itsm.request.fulfilment_started` | request | `started_by, task_ids[]` | engine / workflow |
+| `itsm.request.fulfilled` | request | `fulfilled_by, fulfilment_note, task_ids[]` | engine / workflow |
+| `itsm.request.fulfilment_failed` (proposed) | request | `error{code,message,retryable}` | engine / workflow |
+| `itsm.request.closed` | request | `closed_by` | engine |
+| `itsm.request.cancelled` | request | `cancelled_by, reason` | engine |
+| `itsm.task.created` (proposed) | task | `title, parent{type,id}, assignee_group, due_at` | workflow / engine |
+| `itsm.task.completed` (proposed) | task | `completed_by, outcome` | engine |
+
+Note: `form_data_ref` is a reference, not inline form data — form
+payloads may contain secrets/credentials (e.g. access-request forms)
+and must never be embedded in events (§2.6 of the Architecture doc).
+
+## 7. CMDB / configuration items
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.cmdb.ci_created` (previous proposal — canonical: `itsm.cmdb.ci.created`) | CI | `ci_type, name, attributes{}, owner, status` | engine / adapter / discovery |
+| `itsm.cmdb.ci.created` | CI | `ci_type, name, attributes{}, owner, status` | engine / adapter / discovery |
+| `itsm.cmdb.ci_updated` (previous proposal — canonical: `itsm.cmdb.ci.updated`) | CI | `changes{field:{old,new}}` | engine / adapter |
+| `itsm.cmdb.ci.updated` | CI | `changes{field:{old,new}}` | engine / adapter |
+| `itsm.cmdb.ci.retired` | CI | `retired_by, reason, retired_at` | engine |
+| `itsm.cmdb.ci_deleted` | CI | `deleted_at, reason` (tombstone) | engine |
+| `itsm.cmdb.ci_status_changed` | CI | `from_status, to_status` | engine |
+| `itsm.cmdb.relationship_created` (previous proposal — canonical: `itsm.cmdb.relationship.created`) | relationship | `from_ci, to_ci, relationship_type` | engine |
+| `itsm.cmdb.relationship.created` | relationship | `from_ci, to_ci, relationship_type` | engine |
+| `itsm.cmdb.relationship.updated` | relationship | `changes{field:{old,new}}` | engine |
+| `itsm.cmdb.relationship_deleted` (previous proposal — canonical: `itsm.cmdb.relationship.deleted`) | relationship | `from_ci, to_ci, relationship_type` | engine |
+| `itsm.cmdb.relationship.deleted` | relationship | `from_ci, to_ci, relationship_type` | engine |
+| `itsm.cmdb.ci_discovered` (proposed) | CI | `discovery_source, attributes{}` | discovery/adapter |
+| `itsm.cmdb.reconciliation_completed` (proposed) | — | `checked, created, updated, conflicts[], duration_ms` | sync |
+| `itsm.cmdb.ci_conflict_detected` | CI | see §9 — `field, local_value, external_value, ownership` | sync |
+
+CMDB events are high-volume by nature (discovery). **[RECOMMENDATION]**
+Discovery import should batch (one `ci_discovered` per CI is acceptable;
+one event per attribute is not) and the sync engine should coalesce
+rapid successive updates to the same CI within a short window before
+emitting — exact window **[UNRESOLVED]**.
+
+Note: `itsm.cmdb.ci.retired` (§10.3) and `itsm.cmdb.ci_deleted` are
+*not* aliases of each other. Retirement is a lifecycle transition — the
+CI record is retained with status retired. Deletion is a tombstone
+(§2 rule 5): the record is removed and only id + `deleted_at` + actor +
+reason are emitted. Both events exist because a retired CI may later be
+deleted, and a deleted CI was never necessarily retired.
+
+## 8. SLA, approvals, and knowledge
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.sla.defined` (proposed) | sla_policy | `policy_id, target{type, duration}, applies_to` | engine |
+| `itsm.sla.warning` | incident/change/request | `sla{type, target, warning_threshold_percent}, entity{type,id}` | engine (SLA) |
+| `itsm.sla.breached` | incident/change/request | `sla{type, target, breached_at}, entity{type,id}` | engine (SLA) |
+| `itsm.sla.at_risk` (previous proposal — canonical: `itsm.sla.warning`) | incident/change/request | `sla{type, target, percent_elapsed}` | engine (SLA) |
+| `itsm.sla.met` (proposed) | incident/change/request | `sla{type, target, completed_at}` | engine (SLA) |
+| `itsm.approval.requested` | approval | `approval_id, entity{type,id}, approvers[], requested_by, reason` | engine |
+| `itsm.approval.approved` | approval | `approval_id, decided_by, reason` | engine |
+| `itsm.approval.rejected` | approval | `approval_id, decided_by, reason` | engine |
+| `itsm.approval.expired` (proposed) | approval | `approval_id, expired_at` | engine |
+| `itsm.approval.revoked` | approval | `approval_id, revoked_by, reason` | engine |
+| `itsm.knowledge.created` (proposed) | article | `title, category, author` | engine |
+| `itsm.knowledge.updated` (proposed) | article | `changes{field:{old,new}}` | engine |
+| `itsm.knowledge.published` (proposed) | article | `published_by, version` | engine |
+
+SLA breach events are *derived* (computed by an SLA evaluator consuming
+lifecycle events), not written by the user-facing mutation — so a
+breach cannot be faked by editing a record, and a late-arriving
+resolution still yields a correct breach/met verdict by comparing
+timestamps, not wall-clock at evaluation time. **[UNRESOLVED]** whether
+the SLA evaluator is in-engine or a local consumer; recommendation:
+local consumer over the event stream, so its logic is testable without
+touching domain handlers.
+
+## 9. Integrations, synchronization, and adapters
+
+| Event | Aggregate | Payload (proposed) | Producer |
+|---|---|---|---|
+| `itsm.integration.connected` | integration_instance | `instance_id, vendor, product, deployment` | engine / adapter |
+| `itsm.integration.disconnected` | integration_instance | `instance_id, reason` | engine / adapter |
+| `itsm.integration.capabilities_discovered` | integration_instance | `instance_id, capabilities[], discovered_at` | adapter / engine |
+| `itsm.integration.health_changed` | integration_instance | `from_health, to_health, detail` | adapter / engine |
+| `itsm.integration.capability_changed` (proposed) | integration_instance | `capability, from_state, to_state` | adapter |
+| `itsm.sync.started` (previous proposal — canonical: `itsm.integration.sync_started`) | sync_run | `sync_run_id, instance_id, direction, scope` | sync |
+| `itsm.integration.sync_started` | sync_run | `sync_run_id, instance_id, direction, scope` | sync |
+| `itsm.sync.record_synchronized` | record | `entity{type,id}, external_id, direction, fields[]` | sync |
+| `itsm.sync.record_created` (proposed) | record | `entity{type,id}, external_id, direction` | sync |
+| `itsm.sync.completed` (previous proposal — canonical: `itsm.integration.sync_completed`) | sync_run | `sync_run_id, created, updated, skipped, failed, duration_ms` | sync |
+| `itsm.integration.sync_completed` | sync_run | `sync_run_id, created, updated, skipped, failed, duration_ms` | sync |
+| `itsm.sync.failed` (previous proposal — canonical: `itsm.integration.sync_failed`) | sync_run | `sync_run_id, error{code,message,retryable}` | sync |
+| `itsm.integration.sync_failed` | sync_run | `sync_run_id, error{code,message,retryable}` | sync |
+| `itsm.sync.conflict_detected` (previous proposal — canonical: `itsm.integration.sync_conflict`) | record | `entity{type,id}, field, local_value, external_value, ownership, proposed_resolution` | sync |
+| `itsm.integration.sync_conflict` | record | `entity{type,id}, field, local_value, external_value, ownership, proposed_resolution` | sync |
+| `itsm.sync.conflict_resolved` | record | `entity{type,id}, resolution (external_wins/molecule_wins/merge/manual), resolved_by` | sync |
+| `itsm.sync.quarantined` (proposed) | record | `entity{type,id}, reason, quarantined_by` | sync |
+| `itsm.import.started` / `.completed` / `.failed` (previous proposal — canonical: `itsm.integration.import_started` / `.import_completed` / `.import_failed`) | import_run | `import_run_id, source, counts{fully,partially,needs_review,blocked,rejected}` | sync |
+| `itsm.integration.import_started` | import_run | `import_run_id, instance_id, source, scope` | sync / adapter |
+| `itsm.integration.import_completed` | import_run | `import_run_id, instance_id, counts{fully,partially,needs_review,blocked,rejected}` | sync / adapter |
+| `itsm.integration.import_failed` | import_run | `import_run_id, instance_id, error{code,message,retryable}` | sync / adapter |
+| `itsm.webhook.received` (proposed) | integration_instance | `instance_id, webhook_id, event_type, verified (bool)` | adapter |
+| `itsm.webhook.rejected` (proposed) | integration_instance | `instance_id, reason (bad_signature/unknown_source/replay)` | adapter |
+
+Inbound external events are *normalized* into this catalogue (see
+Normalization doc) — adapters never inject foreign event names into the
+core stream. The `source` field on the envelope records the origin
+platform; the `event_type` stays Molecule-canonical.
+
+## 10. AAA / security / network events (existing surface, proposed ITSM-era names)
+
+These are not ITSM records, but the event architecture must carry them:
+workflows, sync, and audit consumers need them, and the existing audit
+log already records them in another form. **[RECOMMENDATION]** Do not
+rename existing audit actions; emit these as events *in addition* to
+audit rows where listed, reusing the audit action vocabulary.
+
+| Event | Notes |
+|---|---|
+| `molecule.security.login_succeeded` / `login_failed` / `account_locked` | From existing `auth.login` audit records; failed logins already counted per account [VERIFIED]. |
+| `molecule.security.session_revoked` | Revocation is a fact consumers (sync, UI feed) need promptly. |
+| `molecule.security.approval_requested` / `.approved` / `.rejected` | AAA approvals [VERIFIED analogue: `aaa.approvals.*`]. |
+| `molecule.security.policy_changed` | Auth/AAA policy mutations (`policies.setAuth`, `aaa.policies.*`). |
+| `molecule.security.secret_rotated` | Metadata only: secret id/name/rotated_at. Never the value. |
+| `molecule.network.device_backup_completed` / `.failed` (proposed) | AWX-mediated device work is out of scope for this phase per the Molecule AAA brief (no vendor adapters yet); these events are reserved names for when device execution lands, not a promise of it. |
+| `molecule.network.aaa_client_changed` (proposed) | Client registry mutations (add/update/disable/rotate-metadata). |
+
+## 11. Kafka topics [RECOMMENDATION]
+
+| Topic | Events | Key | Retention / compaction |
+|---|---|---|---|
+| `molecule.itsm.incidents.v1` | §3 | `incident id` | 30 days (recommendation; see below) |
+| `molecule.itsm.changes.v1` | §4 | `change id` | 30 days |
+| `molecule.itsm.problems.v1` | §5 | `problem id` | 30 days |
+| `molecule.itsm.requests.v1` | §6 | `request/task id` | 30 days |
+| `molecule.itsm.cmdb.v1` | §7 | `CI id` | **Compacted** (latest state per CI) + 30-day floor — CMDB replay needs current state, not full history |
+| `molecule.itsm.sla.v1` | §8 SLA | `entity id` | 30 days |
+| `molecule.itsm.approvals.v1` | §8 approvals | `approval id` | 90 days (approval records are audit-adjacent) |
+| `molecule.itsm.integrations.v1` | §9 | `instance id` | 30 days |
+| `molecule.itsm.sync.v1` | §9 sync | `sync_run id` / record id | 30 days |
+| `molecule.network.events.v1` | §10 network | `device/CI id` | 30 days |
+| `molecule.security.events.v1` | §10 security | `actor id` / aggregate | **90 days** (security retention; never compacted away — deletion only by retention policy) |
+
+Rules:
+
+- **One topic per family, not one topic per event type.** Per-type topics
+  fragment ordering and multiply ACLs; per-family topics keep the topic
+  count manageable while `event_type` filtering happens at the consumer.
+- **Key = aggregate ID.** Guarantees per-aggregate order within a
+  partition. Never key by `event_id` (destroys ordering) or leave the
+  key null (random partition assignment).
+- **Retention: [UNRESOLVED] numbers.** 30/90 days above are
+  recommendations, chosen to align with the proposed outbox/DLQ/audit
+  retention (§5.6 of the Architecture doc). The user must confirm,
+  because retention is also a compliance decision. Replay beyond
+  retention is honestly unavailable (§5.5).
+- **Compaction:** only `molecule.itsm.cmdb.v1` is proposed compacted
+  (latest CI state is the useful replay artifact). All other topics are
+  delete-retention (history matters: an approval history must not be
+  compacted into "latest approval only").
+- **Encryption:** TLS in transit (required); at-rest encryption is a
+  broker/deployment property — the design requires the deployment to
+  enable it where the host supports it, and to document when it cannot
+  (honest `degraded` health, in the Phase C spirit). Payloads contain
+  no secrets regardless of broker encryption (§2.6).
+- **ACLs:** producers (engine dispatcher) write-only on `molecule.*`;
+  each consumer group reads only its topics; no consumer writes to
+  event topics (replies go through the API, not through events —
+  prevents event-loop injection). ACLs are per deployment and must be
+  part of the deployment checklist, not code.
+- **Schema compatibility:** backward-compatible evolution only
+  (additive optional fields). `schema_id` in the envelope identifies
+  the schema; a registry is recommended when Kafka is deployed, with a
+  local schema store as fallback — **[UNRESOLVED]** (Architecture doc
+  §11.3). Breaking changes mint a new topic version (`*.v2`) and run
+  both in parallel during migration; consumers cut over explicitly.
+- **Local-only deployments have no topics at all.** Topic existence is
+  not a precondition for local operation; the dispatcher simply has no
+  Kafka sink configured.
+
+## 12. What this catalogue deliberately excludes
+
+- No event for reading data (`*.read` / `*.viewed`): reads are not domain
+  facts and would flood the stream. Audit logging of sensitive reads is
+  a separate (audit-policy) concern.
+- No event carrying a full record snapshot by default; snapshots belong
+  to sync/import payloads by reference.
+- No event carrying credentials, tokens, or secret values — ever.
+- No `itsm.*.deleted` for aggregates that must be retained for audit
+  (approvals, audit-derived facts): those are closed/expired, not deleted.
+
+## 13. Unresolved decisions (consolidated)
+
+1. ~~Diff this catalogue against master-spec §10.3 verbatim; add/rename
+   anything the spec names that is missing here.~~ **[VERIFIED
+   2026-12-01]** Done: §10.3 diffed verbatim against the
+   coordinator-supplied list; every §10.3 event is Present, Added, or
+   Aliased — see §15. Re-check if the full master-spec text ever lands
+   in the repo.
+2. `(proposed)` events: confirm, rename, or drop each one at plan approval.
+3. ITSM approvals: reuse the AAA approval store or a new store.
+4. Kafka retention numbers (30/90 days proposed) and compaction scope.
+5. Schema registry vs. local schema store.
+6. CMDB coalescing window for discovery bursts.
+7. SLA evaluator placement (in-engine vs. local consumer).
+8. Tombstoning/redaction of event payloads on record deletion.
+
+## 14. Sources
+
+- **[VERIFIED]** `README.md`, `docs/phase-c-contract.md`,
+  `src/shared/ipc.ts` (approvals, audit, TACACS/RADIUS scope), `rust/`
+  layout — read 2026-12-01.
+- Master spec §§8–10 as summarized in the commissioning task (full spec
+  text not in repo — see §1 coverage note).
+
+## 15. §10.3 conformance [VERIFIED 2026-12-01]
+
+Every event named in master spec §10.3, checked against this catalogue
+after the 2026-12-01 correction pass. Status meanings: **Present** —
+the §10.3 name was already in the catalogue unchanged; **Added in this
+correction** — the §10.3 name was missing and has been added (§§3–9);
+**Alias of `<name>`** — the §10.3 name is now the canonical row and the
+named previous proposal is retained in the same table for traceability.
+No §10.3 event is missing. (65 events total.)
+
+### Incidents (9/9)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.incident.created` | Present |
+| `itsm.incident.updated` | Present |
+| `itsm.incident.assigned` | Present |
+| `itsm.incident.priority_changed` | Present |
+| `itsm.incident.escalated` | Present |
+| `itsm.incident.major_declared` | Added in this correction (§3) |
+| `itsm.incident.resolved` | Present |
+| `itsm.incident.closed` | Present |
+| `itsm.incident.reopened` | Present |
+
+### Changes (20/20)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.change.created` | Present |
+| `itsm.change.imported` | Added in this correction (§4) |
+| `itsm.change.updated` | Present |
+| `itsm.change.assessment_completed` | Added in this correction (§4) |
+| `itsm.change.approval_requested` | Present |
+| `itsm.change.approved` | Present |
+| `itsm.change.rejected` | Present |
+| `itsm.change.approval_revoked` | Added in this correction (§4) |
+| `itsm.change.scheduled` | Present |
+| `itsm.change.precheck_started` | Added in this correction (§4) |
+| `itsm.change.precheck_completed` | Added in this correction (§4) |
+| `itsm.change.execution_started` | Present |
+| `itsm.change.execution_completed` | Alias of `itsm.change.executed` (§4) |
+| `itsm.change.execution_failed` | Present |
+| `itsm.change.rollback_started` | Added in this correction (§4) — previous proposal `itsm.change.rolled_back` covered start + completion in one event; retained as previous proposal |
+| `itsm.change.rollback_completed` | Added in this correction (§4) — see `rollback_started` |
+| `itsm.change.verification_passed` | Alias of `itsm.change.verified` (§4) |
+| `itsm.change.verification_failed` | Present |
+| `itsm.change.closed` | Present |
+| `itsm.change.cancelled` | Present |
+
+### Problems (6/6)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.problem.created` | Present |
+| `itsm.problem.root_cause_identified` | Present |
+| `itsm.problem.workaround_added` | Present |
+| `itsm.problem.known_error_created` | Present |
+| `itsm.problem.resolved` | Present |
+| `itsm.problem.closed` | Present |
+
+### Requests (7/7)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.request.created` | Present |
+| `itsm.request.approval_requested` | Present |
+| `itsm.request.approved` | Present |
+| `itsm.request.rejected` | Present |
+| `itsm.request.fulfilment_started` | Added in this correction (§6) |
+| `itsm.request.fulfilled` | Present |
+| `itsm.request.cancelled` | Present |
+
+### CMDB (6/6)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.cmdb.ci.created` | Alias of `itsm.cmdb.ci_created` (§7) |
+| `itsm.cmdb.ci.updated` | Alias of `itsm.cmdb.ci_updated` (§7) |
+| `itsm.cmdb.ci.retired` | Added in this correction (§7) — distinct from tombstone `itsm.cmdb.ci_deleted`, which is retained as a separate event |
+| `itsm.cmdb.relationship.created` | Alias of `itsm.cmdb.relationship_created` (§7) |
+| `itsm.cmdb.relationship.updated` | Added in this correction (§7) |
+| `itsm.cmdb.relationship.deleted` | Alias of `itsm.cmdb.relationship_deleted` (§7) |
+
+### SLA and approvals (7/7)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.sla.warning` | Alias of `itsm.sla.at_risk` (§8) |
+| `itsm.sla.breached` | Present |
+| `itsm.approval.requested` | Present |
+| `itsm.approval.approved` | Present |
+| `itsm.approval.rejected` | Present |
+| `itsm.approval.expired` | Present |
+| `itsm.approval.revoked` | Added in this correction (§8) |
+
+### Integrations (10/10)
+
+| §10.3 event | Status |
+|---|---|
+| `itsm.integration.connected` | Present |
+| `itsm.integration.disconnected` | Present |
+| `itsm.integration.capabilities_discovered` | Added in this correction (§9) |
+| `itsm.integration.import_started` | Alias of `itsm.import.started` (§9) |
+| `itsm.integration.import_completed` | Alias of `itsm.import.completed` (§9) |
+| `itsm.integration.import_failed` | Alias of `itsm.import.failed` (§9) |
+| `itsm.integration.sync_started` | Alias of `itsm.sync.started` (§9) |
+| `itsm.integration.sync_completed` | Alias of `itsm.sync.completed` (§9) |
+| `itsm.integration.sync_conflict` | Alias of `itsm.sync.conflict_detected` (§9) |
+| `itsm.integration.sync_failed` | Alias of `itsm.sync.failed` (§9) |

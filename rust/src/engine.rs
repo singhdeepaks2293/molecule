@@ -1,0 +1,917 @@
+//! Engine state: SQLite storage, data-encryption key, auth policy,
+//! sessions, RBAC, audit hash chain, and secret encryption.
+//!
+//! Storage: a single SQLite file `molecule.db` in `MOLECULE_DATA_DIR`
+//! (default `~/.local/share/molecule`), WAL mode, prepared statements only,
+//! file `0600`, directory `0700`.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Duration, Utc};
+use rand::RngExt;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::{
+    crypto,
+    error::{ApiError, EngineError, ErrorCode},
+};
+
+pub const API_VERSION: &str = "1";
+pub const APP_VERSION: &str = "0.1.0";
+
+/// Granular permissions from the Phase C contract.
+pub const ALL_PERMISSIONS: &[&str] = &[
+    "aaa.intent:read",
+    "aaa.intent:write",
+    "aaa.apply:request",
+    "change:approve",
+    "device:backup:read",
+    "audit:read",
+    "user:admin",
+    "role:admin",
+    "secret:reference:read",
+    "secret:reference:manage",
+    "session:revoke",
+    "policy:admin",
+    "service:admin",
+];
+
+/// Built-in roles: (name, permissions, description).
+pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
+    (
+        "Admin",
+        ALL_PERMISSIONS,
+        "Full administration of Molecule AAA.",
+    ),
+    (
+        "Network Engineer-Operator",
+        &[
+            "aaa.intent:read",
+            "aaa.intent:write",
+            "aaa.apply:request",
+            "device:backup:read",
+        ],
+        "Builds and requests network changes; no user/role administration, no self-approval.",
+    ),
+    (
+        "Read-Only",
+        &["aaa.intent:read", "audit:read", "device:backup:read"],
+        "Read-only access to intents, audit, and backups.",
+    ),
+    (
+        "Approver",
+        &[
+            "change:approve",
+            "aaa.intent:read",
+            "audit:read",
+            "device:backup:read",
+        ],
+        "Approves requested changes; cannot approve own requests.",
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretStoreState {
+    /// Key held in the OS credential store.
+    Running,
+    /// Key held in a 0600 key file because no OS credential store exists.
+    DegradedFallback,
+}
+
+impl SecretStoreState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SecretStoreState::Running => "running",
+            SecretStoreState::DegradedFallback => "degraded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPolicy {
+    #[serde(default = "default_min_password_length")]
+    pub min_password_length: usize,
+    #[serde(default = "default_lockout_threshold")]
+    pub lockout_threshold: u32,
+    #[serde(default = "default_lockout_minutes")]
+    pub lockout_minutes: i64,
+    #[serde(default = "default_session_idle_minutes")]
+    pub session_idle_minutes: i64,
+    #[serde(default = "default_session_absolute_hours")]
+    pub session_absolute_hours: i64,
+    #[serde(default = "default_mfa_required_roles")]
+    pub mfa_required_roles: Vec<String>,
+    #[serde(default = "default_recovery_codes_count")]
+    pub recovery_codes_count: usize,
+}
+
+fn default_min_password_length() -> usize {
+    12
+}
+fn default_lockout_threshold() -> u32 {
+    5
+}
+fn default_lockout_minutes() -> i64 {
+    15
+}
+fn default_session_idle_minutes() -> i64 {
+    30
+}
+fn default_session_absolute_hours() -> i64 {
+    8
+}
+fn default_mfa_required_roles() -> Vec<String> {
+    vec!["Admin".to_string(), "Approver".to_string()]
+}
+fn default_recovery_codes_count() -> usize {
+    10
+}
+
+impl Default for AuthPolicy {
+    fn default() -> Self {
+        Self {
+            min_password_length: default_min_password_length(),
+            lockout_threshold: default_lockout_threshold(),
+            lockout_minutes: default_lockout_minutes(),
+            session_idle_minutes: default_session_idle_minutes(),
+            session_absolute_hours: default_session_absolute_hours(),
+            mfa_required_roles: default_mfa_required_roles(),
+            recovery_codes_count: default_recovery_codes_count(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // Row fields are part of the stored user record; not all are read by handlers.
+pub struct UserRow {
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub mfa_secret_enc: Option<String>,
+    pub mfa_enabled: bool,
+    pub recovery_code_hashes: Vec<String>,
+    pub status: String,
+    pub roles: Vec<String>,
+    pub created_at: String,
+    pub last_login_at: Option<String>,
+    pub failed_attempts: u32,
+    pub locked_until: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // roles / mfa_verified are part of the session context contract.
+pub struct SessionCtx {
+    pub id: String,
+    pub username: String,
+    pub roles: Vec<String>,
+    pub permissions: Vec<String>,
+    pub mfa_verified: bool,
+}
+
+impl SessionCtx {
+    pub fn has(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|p| p == permission)
+    }
+}
+
+#[allow(dead_code)] // data_dir is retained for diagnostics / future use.
+pub struct Engine {
+    pub conn: Connection,
+    pub dek: Zeroizing<[u8; 32]>,
+    pub secret_store: SecretStoreState,
+    pub secret_store_detail: String,
+    pub data_dir: PathBuf,
+    pub instance_id: String,
+    dummy_hash: String,
+}
+
+pub fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+pub fn now_str() -> String {
+    now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    mfa_secret_enc TEXT,
+    mfa_enabled INTEGER NOT NULL DEFAULT 0,
+    recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    last_login_at TEXT,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT
+);
+CREATE TABLE IF NOT EXISTS roles (
+    name TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS role_permissions (
+    role TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    PRIMARY KEY (role, permission)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_activity_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    auth_method TEXT NOT NULL DEFAULT 'password',
+    mfa_verified INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active',
+    pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL,
+    result TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS secrets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'generic',
+    reference TEXT NOT NULL DEFAULT '',
+    value_enc TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT NOT NULL DEFAULT '',
+    decided_by TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS aaa_policies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    rules_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS service_config (
+    service TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clients (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    secret_enc TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS server_groups (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    name TEXT NOT NULL,
+    members_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accounting (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    stopped_at TEXT,
+    result TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS security_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info',
+    actor TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_decisions (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL
+);
+"#;
+
+impl Engine {
+    pub fn open(data_dir: &Path) -> Result<Self, EngineError> {
+        std::fs::create_dir_all(data_dir).map_err(EngineError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(EngineError::Io)?;
+        }
+        let db_path = data_dir.join("molecule.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(SCHEMA)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(EngineError::Io)?;
+        }
+
+        // Seed built-in roles (idempotent).
+        for (name, perms, desc) in BUILTIN_ROLES {
+            conn.execute(
+                "INSERT OR IGNORE INTO roles(name, display_name, builtin, description) VALUES (?1, ?2, 1, ?3)",
+                params![name, name, desc],
+            )?;
+            for perm in *perms {
+                conn.execute(
+                    "INSERT OR IGNORE INTO role_permissions(role, permission) VALUES (?1, ?2)",
+                    params![name, perm],
+                )?;
+            }
+        }
+
+        // Instance id, persisted once.
+        let instance_id = match Self::get_setting(&conn, "instance_id")? {
+            Some(v) => v,
+            None => {
+                let id = crypto::new_uuid();
+                Self::set_setting(&conn, "instance_id", &id)?;
+                id
+            }
+        };
+
+        // Data-encryption key: OS credential store first, key-file fallback.
+        let (dek, secret_store, secret_store_detail) = Self::load_dek(data_dir)?;
+
+        // Dummy Argon2 hash so unknown-user logins cost the same as a
+        // wrong-password login (no account-enumeration timing leak).
+        let dummy_hash = crypto::hash_password("molecule-dummy-unknown-user-password")?;
+
+        Ok(Self {
+            conn,
+            dek,
+            secret_store,
+            secret_store_detail,
+            data_dir: data_dir.to_path_buf(),
+            instance_id,
+            dummy_hash,
+        })
+    }
+
+    fn load_dek(
+        data_dir: &Path,
+    ) -> Result<(Zeroizing<[u8; 32]>, SecretStoreState, String), EngineError> {
+        let key_file = data_dir.join("dek.key");
+        // 1. Try the OS credential store.
+        if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
+            if let Ok(stored) = entry.get_password() {
+                if let Ok(bytes) = data_encoding::HEXLOWER.decode(stored.trim().as_bytes()) {
+                    if bytes.len() == 32 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        return Ok((
+                            Zeroizing::new(key),
+                            SecretStoreState::Running,
+                            "Data-encryption key held in the OS credential store.".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        // 2. Existing key file (created by an earlier fallback run).
+        if key_file.exists() {
+            if let Ok(hex) = std::fs::read_to_string(&key_file) {
+                if let Ok(bytes) = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()) {
+                    if bytes.len() == 32 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        return Ok((
+                            Zeroizing::new(key),
+                            SecretStoreState::DegradedFallback,
+                            "OS credential store unavailable; data-encryption key held in a 0600 key file under the data directory.".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        // 3. Fresh key: try to store it in the OS credential store first.
+        let fresh: [u8; 32] = rand::rng().random();
+        let hex = data_encoding::HEXLOWER.encode(&fresh);
+        if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
+            if entry.set_password(&hex).is_ok() {
+                // Verify it round-trips before trusting it.
+                if entry
+                    .get_password()
+                    .map(|v| v.trim() == hex)
+                    .unwrap_or(false)
+                {
+                    return Ok((
+                        Zeroizing::new(fresh),
+                        SecretStoreState::Running,
+                        "Data-encryption key held in the OS credential store.".to_string(),
+                    ));
+                }
+            }
+        }
+        // 4. Fallback: key file, 0600.
+        std::fs::write(&key_file, &hex).map_err(EngineError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))
+                .map_err(EngineError::Io)?;
+        }
+        Ok((
+            Zeroizing::new(fresh),
+            SecretStoreState::DegradedFallback,
+            "OS credential store unavailable (no libsecret/dbus secret service on this host); data-encryption key held in a 0600 key file under the data directory.".to_string(),
+        ))
+    }
+
+    // ----- settings -----
+
+    pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, EngineError> {
+        let v: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), EngineError> {
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_auth_policy(&self) -> Result<AuthPolicy, EngineError> {
+        match Self::get_setting(&self.conn, "auth_policy")? {
+            Some(v) => Ok(serde_json::from_str(&v).unwrap_or_default()),
+            None => Ok(AuthPolicy::default()),
+        }
+    }
+
+    pub fn set_auth_policy(&self, policy: &AuthPolicy) -> Result<(), EngineError> {
+        Self::set_setting(&self.conn, "auth_policy", &serde_json::to_string(policy)?)
+    }
+
+    // ----- audit (append-only, SHA-256 hash chain) -----
+
+    pub fn audit(
+        &self,
+        actor: &str,
+        action: &str,
+        resource: &str,
+        result: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let prev_hash: String = self
+            .conn
+            .query_row(
+                "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "GENESIS".to_string());
+        let timestamp = now_str();
+        let canonical =
+            format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
+        let hash = crypto::sha256_hex(&canonical);
+        self.conn.execute(
+            "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![crypto::new_uuid(), actor, action, resource, timestamp, result, reason, prev_hash, hash],
+        )?;
+        Ok(())
+    }
+
+    /// Recompute the whole chain. Returns (valid, rows_checked, first_bad_id).
+    pub fn verify_audit_chain(&self) -> Result<(bool, i64, Option<String>), EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, action, resource, timestamp, result, reason, prev_hash, hash FROM audit ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut prev = "GENESIS".to_string();
+        let mut checked: i64 = 0;
+        for row in rows {
+            let (id, actor, action, resource, timestamp, result, reason, prev_hash, hash) = row?;
+            if prev_hash != prev {
+                return Ok((false, checked, Some(id)));
+            }
+            let canonical =
+                format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
+            if crypto::sha256_hex(&canonical) != hash {
+                return Ok((false, checked, Some(id)));
+            }
+            prev = hash;
+            checked += 1;
+        }
+        Ok((true, checked, None))
+    }
+
+    // ----- users -----
+
+    pub fn user_count(&self) -> Result<i64, EngineError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn get_user(&self, username: &str) -> Result<Option<UserRow>, EngineError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until FROM users WHERE username = ?1",
+                params![username],
+                |r| {
+                    let codes_json: String = r.get(5)?;
+                    let roles_json: String = r.get(7)?;
+                    Ok(UserRow {
+                        username: r.get(0)?,
+                        display_name: r.get(1)?,
+                        password_hash: r.get(2)?,
+                        mfa_secret_enc: r.get(3)?,
+                        mfa_enabled: r.get::<_, i64>(4)? != 0,
+                        recovery_code_hashes: serde_json::from_str(&codes_json)
+                            .unwrap_or_default(),
+                        status: r.get(6)?,
+                        roles: serde_json::from_str(&roles_json).unwrap_or_default(),
+                        created_at: r.get(8)?,
+                        last_login_at: r.get(9)?,
+                        failed_attempts: r.get::<_, i64>(10)? as u32,
+                        locked_until: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn roles_exist(&self, roles: &[String]) -> Result<bool, EngineError> {
+        for role in roles {
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM roles WHERE name = ?1",
+                params![role],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn permissions_for_roles(&self, roles: &[String]) -> Result<Vec<String>, EngineError> {
+        let mut out: Vec<String> = Vec::new();
+        for role in roles {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT permission FROM role_permissions WHERE role = ?1")?;
+            let perms = stmt.query_map(params![role], |r| r.get::<_, String>(0))?;
+            for p in perms {
+                let p = p?;
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    // ----- sessions -----
+
+    pub fn create_session(
+        &self,
+        username: &str,
+        auth_method: &str,
+        mfa_verified: bool,
+        pending: bool,
+        policy: &AuthPolicy,
+    ) -> Result<(String, String), EngineError> {
+        // Returns (session_id, token).
+        let id = crypto::new_uuid();
+        let token = crypto::new_token();
+        let created = now();
+        let expires = created + Duration::hours(policy.session_absolute_hours);
+        self.conn.execute(
+            "INSERT INTO sessions(id, token_hash, username, created_at, last_activity_at, expires_at, auth_method, mfa_verified, state, pending) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)",
+            params![
+                id,
+                crypto::token_hash(&token),
+                username,
+                created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                auth_method,
+                if mfa_verified { 1 } else { 0 },
+                if pending { 1 } else { 0 },
+            ],
+        )?;
+        Ok((id, token))
+    }
+
+    pub fn revoke_session_by_id(&self, id: &str) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE sessions SET state = 'revoked' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_sessions_for_user(
+        &self,
+        username: &str,
+        except_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        match except_id {
+            Some(except) => {
+                self.conn.execute(
+                    "UPDATE sessions SET state = 'revoked' WHERE username = ?1 AND id != ?2",
+                    params![username, except],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE sessions SET state = 'revoked' WHERE username = ?1",
+                    params![username],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a bearer token and return the session context. Refreshes
+    /// last-activity. `required` is enforced here so every handler gets the
+    /// same check; denials are recorded as access decisions + audit.
+    pub fn require_session(
+        &self,
+        params: &Value,
+        method: &str,
+        required: Option<&str>,
+    ) -> Result<SessionCtx, ApiError> {
+        let token = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if token.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::SessionExpired,
+                "No session supplied",
+            ));
+        }
+        let policy = self.get_auth_policy().map_err(ApiError::from)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, username, created_at, last_activity_at, expires_at, auth_method, mfa_verified, state, pending FROM sessions WHERE token_hash = ?1",
+                params![crypto::token_hash(token)],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        let (
+            id,
+            username,
+            _created,
+            last_activity,
+            expires_at,
+            _method,
+            mfa_verified,
+            state,
+            pending,
+        ) = match row {
+            Some(r) => r,
+            None => {
+                return Err(ApiError::new(
+                    ErrorCode::SessionExpired,
+                    "Session expired or revoked",
+                ))
+            }
+        };
+        if state != "active" || pending != 0 {
+            return Err(ApiError::new(
+                ErrorCode::SessionExpired,
+                "Session expired or revoked",
+            ));
+        }
+        let now_dt = now();
+        if let Some(exp) = parse_time(&expires_at) {
+            if now_dt > exp {
+                let _ = self.revoke_session_by_id(&id);
+                return Err(ApiError::new(ErrorCode::SessionExpired, "Session expired"));
+            }
+        }
+        if let Some(last) = parse_time(&last_activity) {
+            if now_dt - last > Duration::minutes(policy.session_idle_minutes) {
+                let _ = self.revoke_session_by_id(&id);
+                return Err(ApiError::new(
+                    ErrorCode::SessionExpired,
+                    "Session expired due to inactivity",
+                ));
+            }
+        }
+        // Refresh activity.
+        let _ = self.conn.execute(
+            "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+            params![now_str(), id],
+        );
+        let user = self
+            .get_user(&username)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "Session expired"))?;
+        if user.status != "active" {
+            return Err(ApiError::new(
+                ErrorCode::AccountDisabled,
+                "Account is not active",
+            ));
+        }
+        let permissions = self
+            .permissions_for_roles(&user.roles)
+            .map_err(ApiError::from)?;
+        let ctx = SessionCtx {
+            id,
+            username: username.clone(),
+            roles: user.roles,
+            permissions,
+            mfa_verified: mfa_verified != 0,
+        };
+        if let Some(perm) = required {
+            if !ctx.has(perm) {
+                self.record_denial(&username, method, &format!("missing permission {perm}"));
+                return Err(ApiError::denied(format!("Missing permission: {perm}")));
+            }
+        }
+        Ok(ctx)
+    }
+
+    /// `any_of`: the caller needs at least one of the listed permissions.
+    pub fn require_any(
+        &self,
+        params: &Value,
+        method: &str,
+        perms: &[&str],
+    ) -> Result<SessionCtx, ApiError> {
+        let ctx = self.require_session(params, method, None)?;
+        if perms.iter().any(|p| ctx.has(p)) {
+            Ok(ctx)
+        } else {
+            self.record_denial(
+                &ctx.username,
+                method,
+                &format!("missing one of {}", perms.join(", ")),
+            );
+            Err(ApiError::denied(format!(
+                "Missing permission: one of {}",
+                perms.join(", ")
+            )))
+        }
+    }
+
+    fn record_denial(&self, actor: &str, resource: &str, reason: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO access_decisions(id, actor, resource, decision, reason, timestamp) VALUES (?1, ?2, ?3, 'denied', ?4, ?5)",
+            params![crypto::new_uuid(), actor, resource, reason, now_str()],
+        );
+        let _ = self.audit(actor, resource, resource, "denied", reason);
+    }
+
+    // ----- secrets (AES-256-GCM) -----
+
+    pub fn encrypt_value(&self, plaintext: &[u8]) -> Result<String, EngineError> {
+        crypto::encrypt(&self.dek, plaintext)
+    }
+
+    pub fn decrypt_value(&self, blob: &str) -> Result<Zeroizing<Vec<u8>>, EngineError> {
+        crypto::decrypt(&self.dek, blob)
+    }
+
+    pub fn dummy_hash(&self) -> &str {
+        &self.dummy_hash
+    }
+
+    pub fn user_summaries(&self) -> Result<Vec<Value>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT username, display_name, roles_json, status, mfa_enabled, last_login_at, created_at FROM users ORDER BY username ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (username, display_name, roles_json, status, mfa_enabled, last_login, created) =
+                row?;
+            let roles: Vec<String> = serde_json::from_str(&roles_json).unwrap_or_default();
+            out.push(json!({
+                "username": username,
+                "displayName": display_name,
+                "roles": roles,
+                "status": status,
+                "mfaEnabled": mfa_enabled != 0,
+                "lastLoginAt": last_login,
+                "createdAt": created,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub fn all_permissions_map(&self) -> Result<HashMap<String, Vec<String>>, EngineError> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT role, permission FROM role_permissions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (role, perm) = row?;
+            map.entry(role).or_default().push(perm);
+        }
+        for v in map.values_mut() {
+            v.sort();
+        }
+        Ok(map)
+    }
+}

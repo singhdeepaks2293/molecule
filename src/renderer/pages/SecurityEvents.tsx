@@ -1,0 +1,324 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Badge,
+  Card,
+  FilterBar,
+  FilterSelect,
+  PageHeader,
+} from "../components/primitives";
+import {
+  ErrorState,
+  LoadingState,
+  Skeleton,
+} from "../components/feedback";
+import { DataTable, type Column } from "../components/Table";
+import { getApi, isDesignPreview } from "../lib/api";
+import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../shared/ipc";
+
+/** Engine events map onto the display shape. The engine classifies
+ *  severity as info/warning/critical; `eventType` is the category and
+ *  `detail` is the human-readable summary. */
+function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
+  return {
+    id: e.id,
+    severity: e.severity === "critical" ? "critical" : e.severity === "warning" ? "medium" : "informational",
+    title: e.detail,
+    source: e.actor ? `${e.eventType} · ${e.actor}` : e.eventType,
+    timestamp: e.timestamp,
+    status: "Open",
+  };
+}
+
+type Severity = "informational" | "low" | "medium" | "high" | "critical";
+
+interface SecurityEvent {
+  id: string;
+  severity: Severity;
+  title: string;
+  source: string;
+  timestamp: string;
+  status: string;
+}
+
+const SEVERITY_RANK: Record<Severity, number> = {
+  informational: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+const SEVERITY_MARK: Record<Severity, string> = {
+  informational: "○",
+  low: "●",
+  medium: "◆",
+  high: "▲",
+  critical: "▲",
+};
+
+const SEVERITY_TONE: Record<
+  Severity,
+  "muted" | "info" | "warning" | "danger"
+> = {
+  informational: "muted",
+  low: "info",
+  medium: "info",
+  high: "warning",
+  critical: "danger",
+};
+
+const PREVIEW_EVENTS: SecurityEvent[] = [
+  {
+    id: "sec-pv-0001",
+    severity: "critical",
+    title: "Repeated failed logins locked an account",
+    source: "preview-admin (auth)",
+    timestamp: "2026-11-30T09:20:00Z",
+    status: "Open",
+  },
+  {
+    id: "sec-pv-0002",
+    severity: "high",
+    title: "MFA failure followed by recovery-code use",
+    source: "preview-neteng-2 (auth)",
+    timestamp: "2026-11-30T07:35:00Z",
+    status: "Open",
+  },
+  {
+    id: "sec-pv-0003",
+    severity: "medium",
+    title: "Denied TACACS+ authorization on preview-router-01",
+    source: "TACACS+ service",
+    timestamp: "2026-11-29T16:40:00Z",
+    status: "Open",
+  },
+  {
+    id: "sec-pv-0004",
+    severity: "medium",
+    title: "Policy violation: read-only user attempted a user create",
+    source: "preview-readonly-1 (authz)",
+    timestamp: "2026-11-28T09:00:00Z",
+    status: "Acknowledged",
+  },
+  {
+    id: "sec-pv-0005",
+    severity: "low",
+    title: "RADIUS service reported a malformed packet",
+    source: "RADIUS service",
+    timestamp: "2026-11-28T08:12:00Z",
+    status: "Acknowledged",
+  },
+  {
+    id: "sec-pv-0006",
+    severity: "informational",
+    title: "Secret rotation completed",
+    source: "preview-tacacs-shared (secrets)",
+    timestamp: "2026-11-27T10:15:00Z",
+    status: "Resolved",
+  },
+];
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+export function SecurityEventsPage() {
+  const [previewRows] = useState<SecurityEvent[]>(
+    isDesignPreview ? PREVIEW_EVENTS : [],
+  );
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [backendAvailable, setBackendAvailable] = useState(true);
+  const [severityFilter, setSeverityFilter] = useState("");
+
+  const [realRows, setRealRows] = useState<SecurityEvent[]>([]);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const api = getApi();
+    const [statusRes, eventsRes] = await Promise.all([
+      api.getStatus(),
+      api.listSecurityEvents(),
+    ]);
+    if (!statusRes.ok) {
+      setError(statusRes.error);
+    } else {
+      setBackendAvailable(statusRes.data.backendAvailable);
+      if (!eventsRes.ok) setError(eventsRes.error);
+      else setRealRows(eventsRes.data.map(engineEventToRow));
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const sourceRows = isDesignPreview ? previewRows : realRows;
+  const rows = useMemo(() => {
+    return severityFilter === ""
+      ? sourceRows
+      : sourceRows.filter((r) => r.severity === severityFilter);
+  }, [sourceRows, severityFilter]);
+
+  const columns: Column<SecurityEvent>[] = [
+    {
+      key: "severity",
+      header: "Severity",
+      sortable: true,
+      sortValue: (r) => SEVERITY_RANK[r.severity],
+      render: (r) => (
+        <Badge tone={SEVERITY_TONE[r.severity]}>
+          {SEVERITY_MARK[r.severity]} {r.severity}
+        </Badge>
+      ),
+    },
+    { key: "title", header: "Event", render: (r) => r.title },
+    { key: "source", header: "Source", render: (r) => r.source },
+    {
+      key: "timestamp",
+      header: "Timestamp",
+      sortable: true,
+      sortValue: (r) => r.timestamp,
+      render: (r) => formatDate(r.timestamp),
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (r) => (
+        <Badge
+          tone={
+            r.status === "Open"
+              ? "danger"
+              : r.status === "Acknowledged"
+                ? "warning"
+                : "ok"
+          }
+        >
+          {r.status}
+        </Badge>
+      ),
+    },
+  ];
+
+  return (
+    <div>
+      <PageHeader
+        title="Security events"
+        description="Authentication failures, lockouts, policy violations, and other security-relevant events."
+      />
+      {isDesignPreview ? (
+        <p className="form-note" role="note">
+          <Badge tone="info">Design preview data — not real operational data</Badge>
+        </p>
+      ) : null}
+      <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
+        Severity reflects the actual classification of each event by the
+        backend, shown as text and a symbol — never colour alone. No events
+        have been classified yet.
+      </p>
+      <div className="card-grid" style={{ marginBottom: 20 }}>
+        <Card title="Event sources">
+          <ul className="timeline">
+            <li>Authentication failures and account lockouts</li>
+            <li>MFA failures and recovery-code use</li>
+            <li>Policy violations and denied access decisions</li>
+            <li>TACACS+ and RADIUS service errors</li>
+            <li>Secret access and rotation events</li>
+          </ul>
+        </Card>
+        <Card title="What happens to events">
+          <p style={{ marginTop: 0, lineHeight: 1.6 }}>
+            Security events are classified by severity, stored by the backend,
+            and written to the audit log. Critical events require review;
+            nothing here auto-resolves an event or hides it from the record.
+            Acknowledging events is not available in this phase — the engine
+            has no method for it, so events are read-only here.
+          </p>
+        </Card>
+      </div>
+      {loading ? (
+        <>
+          <LoadingState label="Loading security events…" />
+          <Skeleton lines={4} label="Loading security events" />
+        </>
+      ) : error ? (
+        <ErrorState
+          title={
+            error.code === "PERMISSION_DENIED"
+              ? "You don't have permission to view security events"
+              : error.code === "AUTH_SERVICE_UNAVAILABLE" ||
+                  error.code === "NOT_CONFIGURED"
+                ? "Security events are unavailable"
+                : "Could not load security events"
+          }
+          description={
+            error.code === "PERMISSION_DENIED"
+              ? "Your account is not allowed to list security events. Ask an administrator for access."
+              : error.code === "AUTH_SERVICE_UNAVAILABLE" ||
+                  error.code === "NOT_CONFIGURED"
+                ? "Security events could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
+                : "Security events could not be loaded."
+          }
+          details={error.message}
+          onRetry={() => void load()}
+        />
+      ) : (
+        <>
+          {!isDesignPreview && !backendAvailable ? (
+            <p className="form-note" role="note">
+              The Rust AAA engine is unavailable, so no security events
+              exist yet. Install and configure the engine to classify and
+              store events; you can check service status on the Health page.
+            </p>
+          ) : null}
+          <FilterBar
+            hasActiveFilters={severityFilter !== ""}
+            onClearAll={() => setSeverityFilter("")}
+          >
+            <FilterSelect
+              id="severity-filter"
+              label="Severity"
+              value={severityFilter}
+              onChange={setSeverityFilter}
+              options={[
+                "informational",
+                "low",
+                "medium",
+                "high",
+                "critical",
+              ]}
+            />
+          </FilterBar>
+          <DataTable<SecurityEvent>
+            columns={columns}
+            rows={rows}
+            rowKey={(r) => r.id}
+            searchPlaceholder="Search security events"
+            searchText={(r) => `${r.title} ${r.source} ${r.severity} ${r.status}`}
+            emptyTitle="No security events recorded"
+            emptyDescription="No security events have been recorded. Events are classified and stored by the Rust AAA engine."
+            filters={[
+              {
+                key: "status",
+                label: "Status",
+                options: ["Open", "Acknowledged", "Resolved"],
+                getValue: (r) => r.status,
+              },
+              {
+                key: "source",
+                label: "Source",
+                options: [...new Set(rows.map((r) => r.source))].sort(),
+                getValue: (r) => r.source,
+              },
+            ]}
+            selectable={false}
+            loading={false}
+          />
+        </>
+      )}
+    </div>
+  );
+}

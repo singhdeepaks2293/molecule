@@ -1,0 +1,184 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--font-ui);
+  font-size: var(--font-size-base);
+  color: var(--text);
+  background: var(--workspace-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: var(--font-size-base);
+  color: var(--text);
+}
+
+/* Native selects must follow the theme — otherwise dark mode renders
+   light text on the browser-default white control. */
+select {
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-md);
+  padding: 6px 8px;
+}
+
+/* Visible keyboard focus everywhere (spec §23). */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  background: var(--accent);
+  color: var(--accent-text);
+  padding: var(--space-2) var(--space-4);
+  border-radius: 0 0 var(--radius-md) 0;
+}
+.skip-link:focus {
+  left: 0;
+}
+
+/* ==================================================================
+   Phase B — responsive desktop layouts + narrow sidebar mode
+   (spec §29 items 1, 5, 7). Layout-level rules only; component
+   styles live in components.css and are not overridden here except
+   for wrapping/overflow guards.
+   ================================================================== */
+
+/* --- Narrow mode (<=1100px): icons-only sidebar ------------------
+   Driven by data-narrow on .shell (Shell.tsx, matchMedia). This is a
+   transient layout mode: it never touches the persisted collapsed
+   preference, so widening the window restores the user's own setting.
+   Labels stay in the DOM (screen readers, tooltips) and are hidden
+   visually, mirroring the persisted collapsed state. */
+.shell[data-narrow="true"] {
+  grid-template-columns: 64px 1fr;
+}
+.shell[data-narrow="true"] .sidebar-brand-name,
+.shell[data-narrow="true"] .nav-section-title,
+.shell[data-narrow="true"] .sidebar-footer {
+  display: none;
+}
+.shell[data-narrow="true"] .sidebar-brand {
+  justify-content: center;
+  padding: var(--space-4) 0;
+}
+.shell[data-narrow="true"] .nav-section {
+  padding: var(--space-4) var(--space-2) var(--space-2);
+}
+.shell[data-narrow="true"] .nav-item {
+  justify-content: center;
+  padding: 8px 0;
+}
+.shell[data-narrow="true"] .nav-item > span:not(.nav-item-icon) {
+  display: none;
+}
+
+/* --- Workspace overflow guards -----------------------------------
+   The workspace must never scroll horizontally at 1024px and up;
+   wide content scrolls inside its own container instead. */
+.workspace-inner {
+  min-width: 0;
+}
+.table-wrap {
+  max-width: 100%;
+}
+/* Card/table headers wrap instead of overlapping or clipping at
+   narrow widths; the table itself scrolls inside .table-scroll. */
+.page-header,
+.card-header,
+.table-toolbar,
+.pagination {
+  flex-wrap: wrap;
+}
+
+/* --- Topbar: never clip, compact at narrow widths --------------- */
+.topbar {
+  min-width: 0;
+}
+.topbar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.topbar-user {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+@media (max-width: 1100px) {
+  .topbar {
+    padding: 0 var(--space-3);
+    gap: var(--space-2);
+  }
+  /* The select itself stays (it is the theme control); its label and
+     the account role text drop out so the topbar fits at 1024px. */
+  .topbar label[for="theme-select"] {
+    display: none;
+  }
+  .topbar-user-role {
+    display: none;
+  }
+  .workspace {
+    padding: var(--space-4);
+  }
+}
+
+/* --- Small-screen stacking for definition lists ----------------- */
+@media (max-width: 640px) {
+  .kv-list {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}

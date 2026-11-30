@@ -1,0 +1,338 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import type { Session } from "../App";
+import { Badge, Button } from "../components/primitives";
+import { Dialog, EmptyState } from "../components/feedback";
+import { LogoMark } from "../components/Logo";
+import { getApi } from "../lib/api";
+import { navigate } from "../lib/router";
+import type { Theme } from "../lib/theme";
+
+const COLLAPSED_KEY = "molecule-nav-collapsed";
+
+interface NavItem {
+  path: string;
+  label: string;
+  icon: string;
+}
+
+interface NavSection {
+  title: string;
+  items: NavItem[];
+}
+
+/** Sidebar navigation (spec §5, UI-04). Icons are single text glyphs,
+ *  never emoji. */
+const NAV_SECTIONS: NavSection[] = [
+  {
+    title: "Identity & Access",
+    items: [
+      { path: "/app/overview", label: "Overview", icon: "▦" },
+      { path: "/app/users", label: "Users", icon: "◉" },
+      { path: "/app/roles", label: "Roles & Permissions", icon: "◆" },
+      { path: "/app/auth-policies", label: "Authentication Policies", icon: "▲" },
+      { path: "/app/sessions", label: "Sessions", icon: "◐" },
+      { path: "/app/mfa", label: "MFA Management", icon: "✦" },
+    ],
+  },
+  {
+    title: "Device AAA",
+    items: [
+      { path: "/app/tacacs", label: "TACACS+ Server", icon: "⬡" },
+      { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "⚙" },
+      { path: "/app/radius", label: "RADIUS Server", icon: "⬢" },
+      { path: "/app/radius-config", label: "RADIUS Configuration", icon: "⚙" },
+      { path: "/app/server-groups", label: "Server Groups", icon: "▣" },
+      { path: "/app/aaa-policies", label: "AAA Policies", icon: "✎" },
+      { path: "/app/clients", label: "Network Device Clients", icon: "◉" },
+    ],
+  },
+  {
+    title: "Accounting & Security",
+    items: [
+      { path: "/app/accounting", label: "Accounting", icon: "■" },
+      { path: "/app/audit", label: "Audit Logs", icon: "☰" },
+      { path: "/app/security-events", label: "Security Events", icon: "▲" },
+      { path: "/app/access-decisions", label: "Access Decisions", icon: "◆" },
+    ],
+  },
+  {
+    title: "Administration",
+    items: [
+      { path: "/app/secrets", label: "Secret References", icon: "✦" },
+      { path: "/app/health", label: "Service Health", icon: "●" },
+      { path: "/app/approvals", label: "Approvals", icon: "✓" },
+      { path: "/app/settings", label: "Settings", icon: "⚙" },
+    ],
+  },
+];
+
+function titleForRoute(route: string): string {
+  for (const section of NAV_SECTIONS) {
+    const item = section.items.find((i) => i.path === route);
+    if (item) return item.label;
+  }
+  // Unknown shell route: the page shows the not-found state, so the
+  // topbar must say so instead of the generic product name.
+  if (route.startsWith("/app/")) return "Page not found";
+  return "Molecule";
+}
+
+/** Width at/below which the sidebar collapses to icons automatically.
+ *  This is a transient layout mode only — it never overwrites the
+ *  user's persisted collapsed preference (Phase B §29.1). */
+const NARROW_QUERY = "(max-width: 1100px)";
+
+function readCollapsed(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export interface ShellProps {
+  route: string;
+  session: Session;
+  theme: Theme;
+  onThemeChange: (t: Theme) => void;
+  onLogout: () => void;
+  children: ReactNode;
+}
+
+export function Shell({
+  route,
+  session,
+  theme,
+  onThemeChange,
+  onLogout,
+  children,
+}: ShellProps) {
+  const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
+  const navRef = useRef<HTMLElement | null>(null);
+  /** B-D1: true once the engine reports this user has enrolled MFA.
+   *  The banner stays until then (login is deliberately not blocked
+   *  — flag, don't block — per the Phase C decision). */
+  const [mfaEnrolled, setMfaEnrolled] = useState(false);
+
+  // B-D1: re-check enrolment whenever the route changes, so enrolling
+  // MFA clears the banner without requiring a fresh sign-in. A failed
+  // lookup keeps the banner (fail safe, never hide it on an error).
+  useEffect(() => {
+    if (!session.mfaSetupRequired || mfaEnrolled) return;
+    let cancelled = false;
+    void getApi()
+      .listUsers()
+      .then((res) => {
+        if (cancelled || !res.ok) return;
+        const me = res.data.find((u) => u.username === session.username);
+        if (me?.mfaEnabled) setMfaEnrolled(true);
+      })
+      .catch(() => {
+        // Keep the banner on any lookup failure.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route, session.mfaSetupRequired, session.username, mfaEnrolled]);
+
+  // Narrow layout mode: icons-only sidebar at <=1100px. Tracked
+  // separately from `collapsed` so the stored preference survives a
+  // resize — widening the window restores the user's own setting.
+  const [narrow, setNarrow] = useState<boolean>(() =>
+    window.matchMedia(NARROW_QUERY).matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW_QUERY);
+    const onChange = () => setNarrow(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Arrow-key navigation between sidebar items (Phase B §29.1).
+  // Tab order is unchanged (DOM order); arrows are an addition.
+  const onNavKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (
+      e.key !== "ArrowDown" &&
+      e.key !== "ArrowUp" &&
+      e.key !== "Home" &&
+      e.key !== "End"
+    ) {
+      return;
+    }
+    const items = Array.from(
+      navRef.current?.querySelectorAll<HTMLButtonElement>(".nav-item") ?? [],
+    );
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (index === -1 || items.length === 0) return;
+    e.preventDefault();
+    let next = index;
+    if (e.key === "ArrowDown") next = (index + 1) % items.length;
+    if (e.key === "ArrowUp") next = (index - 1 + items.length) % items.length;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = items.length - 1;
+    items[next]?.focus();
+  };
+
+  const toggleCollapsed = () => {
+    setCollapsed((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem(COLLAPSED_KEY, String(next));
+      } catch {
+        // Collapsed state is a preference only; ignore storage failures.
+      }
+      return next;
+    });
+  };
+
+  const role = session.roles.length > 0 ? session.roles[0] : "No role assigned";
+
+  return (
+    <div className="shell" data-collapsed={collapsed} data-narrow={narrow}>
+      <aside className="sidebar" aria-label="Primary navigation">
+        <div className="sidebar-brand">
+          <LogoMark size={32} />
+          {collapsed ? null : <span className="sidebar-brand-name">Molecule</span>}
+        </div>
+        <nav ref={navRef} onKeyDown={onNavKeyDown} aria-label="Sections">
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.title} className="nav-section">
+              {collapsed || narrow ? null : (
+                <div className="nav-section-title">{section.title}</div>
+              )}
+              {section.items.map((item) => (
+                <button
+                  key={item.path}
+                  type="button"
+                  className="nav-item"
+                  data-active={route === item.path}
+                  aria-current={route === item.path ? "page" : undefined}
+                  title={collapsed || narrow ? item.label : undefined}
+                  onClick={() => navigate(item.path)}
+                >
+                  <span className="nav-item-icon" aria-hidden="true">
+                    {item.icon}
+                  </span>
+                  {collapsed ? null : <span>{item.label}</span>}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+        <div className="sidebar-footer">
+          {collapsed ? null : <span>Local-first · No cloud required</span>}
+        </div>
+      </aside>
+
+      <div className="shell-main">
+        <header className="topbar">
+          <Button
+            variant="ghost"
+            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
+            aria-expanded={!collapsed}
+            onClick={toggleCollapsed}
+          >
+            ☰
+          </Button>
+          <span className="topbar-title">{titleForRoute(route)}</span>
+          <span className="topbar-spacer" />
+          <label htmlFor="theme-select">Theme</label>
+          <select
+            id="theme-select"
+            value={theme}
+            onChange={(e) => onThemeChange(e.target.value as Theme)}
+          >
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+            <option value="system">System</option>
+          </select>
+          <Button
+            variant="ghost"
+            aria-label="Notifications"
+            onClick={() => setShowNotifications(true)}
+          >
+            Notifications
+          </Button>
+          <button
+            type="button"
+            className="topbar-user"
+            aria-label={`Account: ${session.displayName}, ${role}`}
+            onClick={() => setShowAccount(true)}
+          >
+            <span>{session.displayName}</span>
+            {session.preview ? null : <span className="topbar-user-role">({role})</span>}
+            {session.preview ? <Badge tone="info">Preview</Badge> : null}
+          </button>
+        </header>
+
+        <main id="main-content" className="workspace">
+          {session.mfaSetupRequired && !mfaEnrolled ? (
+            <div
+              className="preview-banner"
+              role="alert"
+              id="mfa-setup-banner"
+              style={{ marginBottom: 16 }}
+            >
+              Multi-factor authentication is required for your role, but
+              you have not set it up yet.{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => navigate("/app/mfa")}
+                style={{ color: "inherit", textDecoration: "underline" }}
+              >
+                Set up MFA now
+              </button>
+            </div>
+          ) : null}
+          <div className="workspace-inner">{children}</div>
+        </main>
+      </div>
+
+      {showNotifications ? (
+        <Dialog
+          title="Notifications"
+          onClose={() => setShowNotifications(false)}
+          actions={
+            <Button onClick={() => setShowNotifications(false)}>Close</Button>
+          }
+        >
+          <EmptyState
+            title="No new notifications"
+            description="There are no new notifications. Notifications will appear here when the local backend records events."
+          />
+        </Dialog>
+      ) : null}
+
+      {showAccount ? (
+        <Dialog
+          title="Account"
+          onClose={() => setShowAccount(false)}
+          actions={
+            <>
+              <Button variant="danger" onClick={onLogout}>
+                Sign out
+              </Button>
+              <Button onClick={() => setShowAccount(false)}>Close</Button>
+            </>
+          }
+        >
+          <dl className="kv-list">
+            <dt>Display name</dt>
+            <dd>{session.displayName}</dd>
+            <dt>Username</dt>
+            <dd>{session.username}</dd>
+            <dt>Roles</dt>
+            <dd>
+              {session.roles.length > 0 ? session.roles.join(", ") : "None"}
+            </dd>
+            <dt>Preview mode</dt>
+            <dd>{session.preview ? "Yes — design preview, not authentication" : "No"}</dd>
+          </dl>
+        </Dialog>
+      ) : null}
+    </div>
+  );
+}

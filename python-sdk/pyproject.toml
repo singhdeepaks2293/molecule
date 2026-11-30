@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "molecule-sdk"
+version = "0.1.0"
+description = "Python SDK for Molecule (Phase C skeleton): JSON-RPC over stdio client for the molecule-engine sidecar."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Molecule" }]
+keywords = ["molecule", "aaa", "json-rpc", "network-orchestrator"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+
+# Deliberately zero runtime dependencies: stdlib only (subprocess, json,
+# dataclasses, logging). See README.md "Dependencies" for the justification.
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+[tool.setuptools.packages.find]
+include = ["molecule_sdk*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

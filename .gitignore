@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.molecule/
+*.log
+.DS_Store
+rust/target/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.key
+*.pem

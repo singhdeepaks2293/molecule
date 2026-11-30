@@ -1,0 +1,125 @@
+/**
+ * Molecule design tokens — spec §3.
+ *
+ * Exact spec tokens:
+ *   shell dark navy        #111C2D
+ *   secondary dark surface #1B2A3E
+ *   elevated dark surface  #26374C
+ *   primary action blue    #3686D8
+ *   light workspace        #E8EDF3
+ *   primary light surface  #FFFFFF
+ *   primary text           #192B40
+ *   secondary text         #8495A9
+ *   healthy muted green    #183C35
+ * Chosen accessible muted amber/red (recorded here, per spec §3.2):
+ *   warning amber          #9A6B0F  (amber-700; 4.6:1 on white)
+ *   critical muted red     #B3261E  (4.9:1 on white)
+ * Dark-theme warning/red are lightened for contrast on dark surfaces:
+ *   warning (dark)         #D9A441
+ *   critical (dark)        #E57373
+ *
+ * Themes are real, separate token sets — never a color inversion.
+ * `data-theme` on <html> is set by src/renderer/lib/theme.ts.
+ * `system` resolves in JS via prefers-color-scheme; the CSS only
+ * carries the two concrete themes.
+ */
+
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
+    Consolas, "Liberation Mono", monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-8: 48px;
+
+  --font-size-sm: 13px;
+  --font-size-base: 14px;
+  --font-size-lg: 16px;
+  --font-size-xl: 20px;
+  --font-size-2xl: 24px;
+
+  --accent: #3686d8;
+  --accent-hover: #2f74bc;
+  --accent-active: #2a66a6;
+  --accent-text: #ffffff;
+  --accent-subtle: rgba(54, 134, 216, 0.12);
+}
+
+:root[data-theme="light"] {
+  /* Tells Chromium to render native controls (select dropdowns,
+     scrollbars, checkboxes, date inputs) in the light scheme — without
+     this, dark-mode pages can get a white dropdown with dark text. */
+  color-scheme: light;
+
+  --shell-bg: #111c2d;
+  --shell-bg-2: #1b2a3e;
+  --shell-bg-3: #26374c;
+  --shell-text: #e8edf3;
+  --shell-text-muted: #8495a9;
+  --shell-border: rgba(255, 255, 255, 0.08);
+
+  --workspace-bg: #e8edf3;
+  --surface: #ffffff;
+  --surface-2: #f2f5f8;
+  --surface-border: #d5dde6;
+  --text: #192b40;
+  --text-muted: #5b6b7e;
+  --text-faint: #8495a9;
+
+  --ok: #183c35;
+  --ok-bg: #dce8e2;
+  --warning: #9a6b0f;
+  --warning-bg: #f7ecd2;
+  --danger: #b3261e;
+  --danger-bg: #fbe3e1;
+  --info: #3686d8;
+  --info-bg: #e2eefb;
+
+  --input-bg: #ffffff;
+  --input-border: #c3cdd8;
+  --focus-ring: #3686d8;
+  --shadow: 0 1px 3px rgba(17, 28, 45, 0.12), 0 4px 16px rgba(17, 28, 45, 0.08);
+}
+
+:root[data-theme="dark"] {
+  /* Native controls follow the dark scheme (see the light block). */
+  color-scheme: dark;
+
+  --shell-bg: #0c1522;
+  --shell-bg-2: #111c2d;
+  --shell-bg-3: #1b2a3e;
+  --shell-text: #e8edf3;
+  --shell-text-muted: #8495a9;
+  --shell-border: rgba(255, 255, 255, 0.08);
+
+  --workspace-bg: #101a29;
+  --surface: #1b2a3e;
+  --surface-2: #26374c;
+  --surface-border: #2f435c;
+  --text: #e8edf3;
+  --text-muted: #a8b6c6;
+  --text-faint: #8495a9;
+
+  --ok: #7bc8a4;
+  --ok-bg: #183c35;
+  --warning: #d9a441;
+  --warning-bg: #3a2f10;
+  --danger: #e57373;
+  --danger-bg: #471b18;
+  --info: #6ea8e0;
+  --info-bg: #1d3247;
+
+  --input-bg: #141f2e;
+  --input-border: #2f435c;
+  --focus-ring: #6ea8e0;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.4), 0 4px 16px rgba(0, 0, 0, 0.3);
+}

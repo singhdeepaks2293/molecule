@@ -1,0 +1,284 @@
+import { cloneElement, useEffect, useRef, useState } from "react";
+import {
+  clearSession,
+  getApi,
+  isDesignPreview,
+  setSession as setApiSession,
+  setSessionExpiredHandler,
+  type CurrentSession,
+} from "./lib/api";
+import { navigate, navigateForce, onNavBlocked, useHashRoute } from "./lib/router";
+import { applyTheme, getStoredTheme, watchSystemTheme, type Theme } from "./lib/theme";
+import { ToastProvider } from "./lib/toast";
+import { Button } from "./components/primitives";
+import { ConfirmDialog, EmptyState } from "./components/feedback";
+import { LoginPage } from "./pages/Login";
+import { MfaPage } from "./pages/Mfa";
+import { FirstAdminPage } from "./pages/FirstAdmin";
+import { RecoveryPage } from "./pages/Recovery";
+import { Shell } from "./pages/Shell";
+import { OverviewPage } from "./pages/Overview";
+import { UsersPage } from "./pages/Users";
+import { RolesPage } from "./pages/Roles";
+import { AuthPoliciesPage } from "./pages/AuthPolicies";
+import { SessionsPage } from "./pages/Sessions";
+import { MfaManagementPage } from "./pages/MfaManagement";
+import { TacacsDashboardPage } from "./pages/TacacsDashboard";
+import { TacacsConfigPage } from "./pages/TacacsConfig";
+import { RadiusDashboardPage } from "./pages/RadiusDashboard";
+import { RadiusConfigPage } from "./pages/RadiusConfig";
+import { ServerGroupsPage } from "./pages/ServerGroups";
+import { AaaPoliciesPage } from "./pages/AaaPolicies";
+import { DeviceClientsPage } from "./pages/DeviceClients";
+import { AccountingPage } from "./pages/Accounting";
+import { AuditLogsPage } from "./pages/AuditLogs";
+import { SecurityEventsPage } from "./pages/SecurityEvents";
+import { AccessDecisionsPage } from "./pages/AccessDecisions";
+import { SecretsPage } from "./pages/Secrets";
+import { HealthPage } from "./pages/Health";
+import { ApprovalsPage } from "./pages/Approvals";
+import { SettingsPage } from "./pages/Settings";
+
+/** Authenticated session, held in memory only — never persisted to
+ *  localStorage or any other insecure browser storage (spec §27).
+ *  `sessionId` is the opaque engine session token; `permissions` are the
+ *  granular permissions the engine granted this session and drive what
+ *  the UI enables (presentation only — the engine enforces them). */
+export interface Session {
+  sessionId: string;
+  username: string;
+  displayName: string;
+  roles: string[];
+  permissions: string[];
+  preview: boolean;
+  /** B-D1: the engine reports this at login when the session's roles
+   *  require MFA but the user has not enrolled yet. */
+  mfaSetupRequired?: boolean;
+}
+
+const PREVIEW_SESSION: Session = {
+  sessionId: "",
+  username: "design-preview",
+  displayName: "Design preview",
+  roles: ["preview"],
+  permissions: [],
+  preview: true,
+};
+
+const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
+  "/app/overview": () => <OverviewPage />,
+  "/app/users": () => <UsersPage />,
+  "/app/roles": () => <RolesPage />,
+  "/app/auth-policies": () => <AuthPoliciesPage />,
+  "/app/sessions": () => <SessionsPage />,
+  "/app/mfa": () => <MfaManagementPage />,
+  "/app/tacacs": () => <TacacsDashboardPage />,
+  "/app/tacacs-config": () => <TacacsConfigPage />,
+  "/app/radius": () => <RadiusDashboardPage />,
+  "/app/radius-config": () => <RadiusConfigPage />,
+  "/app/server-groups": () => <ServerGroupsPage />,
+  "/app/aaa-policies": () => <AaaPoliciesPage />,
+  "/app/clients": () => <DeviceClientsPage />,
+  "/app/accounting": () => <AccountingPage />,
+  "/app/audit": () => <AuditLogsPage />,
+  "/app/security-events": () => <SecurityEventsPage />,
+  "/app/access-decisions": () => <AccessDecisionsPage />,
+  "/app/secrets": () => <SecretsPage />,
+  "/app/health": () => <HealthPage />,
+  "/app/approvals": () => <ApprovalsPage />,
+  "/app/settings": () => <SettingsPage />,
+};
+
+/** Honest state for an unknown shell route: never silently render
+ *  Overview for a path that does not exist (Phase B §29.1). */
+function NotFoundPage() {
+  return (
+    <EmptyState
+      title="Page not found"
+      description="This page doesn't exist in Molecule. It may have been moved, or the address may be wrong. No data was loaded for it."
+      action={
+        <Button onClick={() => navigate("/app/overview")}>
+          Go to Overview
+        </Button>
+      }
+    />
+  );
+}
+
+export function App() {
+  const route = useHashRoute();
+  const [session, setSession] = useState<Session | null>(null);
+  const [theme, setTheme] = useState<Theme>(() => getStoredTheme());
+  const [engineDown, setEngineDown] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  /** B-D2: message shown on the login screen after a session-expiry
+   *  sign-out (the "Your session has expired…" string). */
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  /** A-D2: a sidebar navigation held by a dirty-form guard, waiting
+   *  for the user to confirm discarding their changes. */
+  const [pendingNav, setPendingNav] = useState<string | null>(null);
+  /** C-D-C2: bumped whenever engine availability flips, so the
+   *  current page remounts and reloads instead of showing stale
+   *  data (down snapshot after recovery, live values after death). */
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const prevEngineAvailable = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    applyTheme(theme);
+    return watchSystemTheme(() => applyTheme(getStoredTheme()));
+  }, [theme]);
+
+  // A revoked/expired session signs the user out from anywhere in the
+  // app: the engine is the authority, the UI just reacts honestly.
+  // B-D2: an expiry-driven sign-out says so on the login screen
+  // instead of landing on a bare form.
+  useEffect(() => {
+    setSessionExpiredHandler(() => {
+      clearSession();
+      setSession(null);
+      setLoginNotice("Your session has expired. Please sign in again.");
+      navigate("/login");
+    });
+    return () => setSessionExpiredHandler(null);
+  }, []);
+
+  // A-D2: a dirty page form holds sidebar navigation; show the
+  // discard dialog here (App level, above every page).
+  useEffect(() => {
+    onNavBlocked((path) => setPendingNav(path));
+    return () => onNavBlocked(null);
+  }, []);
+
+  // Engine lifecycle events pushed from the main process.
+  useEffect(() => {
+    if (isDesignPreview) return;
+    const api = getApi();
+    if (!api.onEngineStatus) return;
+    const unsubscribe = api.onEngineStatus((event) => {
+      setEngineDown(event.available ? null : event.detail);
+      // C-D-C2: on an availability flip, remount the current page so
+      // it reloads (recovery) or shows the down state (death) instead
+      // of keeping stale values.
+      if (
+        prevEngineAvailable.current !== null &&
+        prevEngineAvailable.current !== event.available
+      ) {
+        setReloadNonce((n) => n + 1);
+      }
+      prevEngineAvailable.current = event.available;
+    });
+    return unsubscribe;
+  }, []);
+
+  const restartEngine = async () => {
+    setRestarting(true);
+    const res = await getApi().restartEngine();
+    setRestarting(false);
+    if (res.ok) setEngineDown(null);
+    else setEngineDown(res.error.message);
+  };
+
+  const isShellRoute = route.startsWith("/app/");
+  const canEnterShell = session !== null || isDesignPreview;
+  const effectiveSession = session ?? (isDesignPreview ? PREVIEW_SESSION : null);
+
+  useEffect(() => {
+    if (isShellRoute && !canEnterShell) navigate("/login");
+    if (route === "/" || route === "") navigate("/login");
+  }, [route, isShellRoute, canEnterShell]);
+
+  const handleLogin = (s: Session) => {
+    if (!s.preview && s.sessionId) {
+      const current: CurrentSession = {
+        sessionId: s.sessionId,
+        username: s.username,
+        displayName: s.displayName,
+        roles: s.roles,
+        permissions: s.permissions,
+      };
+      setApiSession(current);
+    }
+    setLoginNotice(null);
+    setSession(s);
+    navigate("/app/overview");
+  };
+
+  const handleLogout = () => {
+    void getApi()
+      .logout()
+      .finally(() => {
+        clearSession();
+        setSession(null);
+        navigate("/login");
+      });
+  };
+
+  const changeTheme = (t: Theme) => {
+    setTheme(t);
+    applyTheme(t);
+  };
+
+  return (
+    <ToastProvider>
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      {isDesignPreview ? (
+        <div className="preview-banner" role="note">
+          Design preview — no backend, not authentication. No real users,
+          sessions, or services are shown.
+        </div>
+      ) : null}
+      {engineDown && !isDesignPreview ? (
+        <div className="preview-banner" role="alert" style={{ background: "var(--color-danger, #7a1f1a)" }}>
+          The AAA engine is unavailable: {engineDown}{" "}
+          <button
+            type="button"
+            className="link-button"
+            disabled={restarting}
+            onClick={() => void restartEngine()}
+            style={{ color: "inherit", textDecoration: "underline" }}
+          >
+            {restarting ? "Restarting…" : "Restart engine"}
+          </button>
+        </div>
+      ) : null}
+      {route === "/login" ? (
+        <LoginPage onLogin={handleLogin} theme={theme} onThemeChange={changeTheme} notice={loginNotice} />
+      ) : route === "/mfa" ? (
+        <MfaPage onLogin={handleLogin} />
+      ) : route === "/first-admin" ? (
+        <FirstAdminPage onDone={() => navigate("/login")} />
+      ) : route === "/recovery" ? (
+        <RecoveryPage onDone={() => navigate("/login")} />
+      ) : isShellRoute && effectiveSession ? (
+        <Shell
+          route={route}
+          session={effectiveSession}
+          theme={theme}
+          onThemeChange={changeTheme}
+          onLogout={handleLogout}
+        >
+          {cloneElement(
+            SHELL_ROUTES[route] ? SHELL_ROUTES[route](effectiveSession) : <NotFoundPage />,
+            { key: reloadNonce },
+          )}
+        </Shell>
+      ) : (
+        <LoginPage onLogin={handleLogin} theme={theme} onThemeChange={changeTheme} notice={loginNotice} />
+      )}
+      <ConfirmDialog
+        open={pendingNav !== null}
+        title="Discard changes?"
+        description="You have unsaved changes on this page. Leaving will discard them."
+        confirmLabel="Discard changes"
+        onConfirm={() => {
+          const path = pendingNav;
+          setPendingNav(null);
+          if (path) navigateForce(path);
+        }}
+        onCancel={() => setPendingNav(null)}
+      />
+    </ToastProvider>
+  );
+}

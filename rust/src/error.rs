@@ -1,0 +1,118 @@
+//! Error types for the Molecule AAA engine.
+//!
+//! Errors surfaced to the renderer are user-safe: they never contain secrets,
+//! tokens, passwords, TOTP codes, recovery codes, or stack traces.
+
+use serde::Serialize;
+use thiserror::Error;
+
+/// Error codes mirror `ErrorCode` in `src/shared/ipc.ts` (v1 contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[allow(dead_code)] // All variants mirror the v1 ErrorCode union in src/shared/ipc.ts.
+pub enum ErrorCode {
+    #[serde(rename = "AUTH_SERVICE_UNAVAILABLE")]
+    AuthServiceUnavailable,
+    #[serde(rename = "INVALID_CREDENTIALS")]
+    InvalidCredentials,
+    #[serde(rename = "ACCOUNT_LOCKED")]
+    AccountLocked,
+    #[serde(rename = "ACCOUNT_DISABLED")]
+    AccountDisabled,
+    #[serde(rename = "MFA_REQUIRED")]
+    MfaRequired,
+    #[serde(rename = "MFA_INVALID")]
+    MfaInvalid,
+    #[serde(rename = "SESSION_EXPIRED")]
+    SessionExpired,
+    #[serde(rename = "PASSWORD_CHANGE_REQUIRED")]
+    PasswordChangeRequired,
+    #[serde(rename = "FIRST_ADMIN_REQUIRED")]
+    FirstAdminRequired,
+    #[serde(rename = "NOT_CONFIGURED")]
+    NotConfigured,
+    #[serde(rename = "PERMISSION_DENIED")]
+    PermissionDenied,
+    #[serde(rename = "VALIDATION_FAILED")]
+    ValidationFailed,
+    #[serde(rename = "UNKNOWN")]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ValidationFailed, message)
+    }
+
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unknown, message)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            serde_json::to_string(&self.code).unwrap_or_default(),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// Internal engine errors; converted to [`ApiError`] at the RPC boundary.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("database error")]
+    Db(#[from] rusqlite::Error),
+    #[error("crypto error")]
+    Crypto(String),
+    #[error("serialization error")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error")]
+    Io(#[from] std::io::Error),
+    #[error("api error: {0:?}")]
+    Api(#[from] ApiError),
+}
+
+impl From<EngineError> for ApiError {
+    fn from(e: EngineError) -> Self {
+        match e {
+            EngineError::Api(api) => api,
+            EngineError::Db(_) | EngineError::Serde(_) | EngineError::Io(_) => {
+                ApiError::unknown("Internal engine error")
+            }
+            EngineError::Crypto(_) => ApiError::unknown("Internal engine error"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(_: rusqlite::Error) -> Self {
+        ApiError::unknown("Internal engine error")
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(_: serde_json::Error) -> Self {
+        ApiError::unknown("Internal engine error")
+    }
+}

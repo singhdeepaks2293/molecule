@@ -1,0 +1,33 @@
+{
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "description": "Molecule \u2014 lightweight, local-first, Electron-based network orchestrator. Phase C: Electron integration with the real Rust AAA engine (first-admin, login + MFA, all 24 AAA screens wired to the engine).",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^37.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "dist/main/main.js",
+  "name": "molecule",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.node.json && tsc --noEmit -p tsconfig.json && vite build && node scripts/copy-engine.mjs",
+    "dev": "node scripts/dev.mjs",
+    "dev:electron": "VITE_DEV_SERVER_URL=http://localhost:5173 electron .",
+    "dev:renderer": "vite --port 5173 --strictPort",
+    "preview": "vite preview --port 4173",
+    "start": "electron .",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "copy-engine": "node scripts/copy-engine.mjs"
+  },
+  "version": "0.2.0"
+}

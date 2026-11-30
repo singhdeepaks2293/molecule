@@ -1,0 +1,638 @@
+# Molecule
+
+Molecule is a lightweight, local-first, Electron-based network orchestrator.
+This repository is the Phase C build: **Electron integration with the real
+Rust AAA engine** — first-admin setup, login + MFA, and all 24 AAA
+management screens wired to the engine over stdio JSON-RPC.
+
+> **Status: Phase C (Electron integration, C2 + C3-UI-side).** The Rust AAA
+> engine (`rust/`, built by the engine agent — see
+> `rust/ENGINE_READY.md`) is spawned as a sidecar by the Electron main
+> process and is the authority for auth, authz, policy, and accounting.
+> The UI shows real users, sessions, audit records, and service health.
+> Nothing here fakes a login, a session, a user, an audit event, or a
+> TACACS+/RADIUS service. Where the engine reports a capability as
+> not-implemented (TACACS+/RADIUS protocol servers), the UI shows it
+> disabled with an explanation — never as running, never simulated.
+
+## What Phase C changed (over Phase B)
+
+- **Real bridge (`src/main/bridge.ts`)** — the stub is replaced by a
+  JSON-RPC 2.0 client over the engine's stdio (NDJSON, one
+  request/response per line, `apiVersion: "1"` envelope). Electron
+  spawns `molecule-engine` on app ready (`MOLECULE_DATA_DIR` =
+  `app.getPath('userData')`, overridable by env), health-checks it via
+  `app.ping` with a 5 s startup budget, stops it cleanly on quit
+  (stdin EOF, then SIGTERM), and on unexpected exit retries once, then
+  reports honest `AUTH_SERVICE_UNAVAILABLE` with a "Restart engine"
+  offer in the UI. Requests time out after 15 s; pending calls are
+  matched by id; non-JSON stdout lines are ignored; JSON-RPC errors
+  map to `ApiResult` failures. Binary resolution:
+  `MOLECULE_ENGINE_PATH` env override → `dist/engine/molecule-engine`
+  (production, copied there by `scripts/copy-engine.mjs` during
+  `npm run build`) → `rust/target/release/molecule-engine` (dev).
+- **IPC contracts (`src/shared/ipc.ts`, additive)** — all v1 method
+  names/shapes intact; added the full contract method list (~70
+  methods) and types for users CRUD, roles, sessions revoke, audit
+  filters + chain verification, auth policies, AAA policies, approvals,
+  TACACS+/RADIUS config/clients/groups/accounting, accounting, access
+  decisions, security events, secrets metadata, and settings. The
+  preload (`src/preload/preload.ts`) and renderer API
+  (`src/renderer/lib/api.ts`) expose every method. Sessions are held in
+  memory only (never localStorage); the session id is injected
+  automatically; any `SESSION_EXPIRED` answer signs the user out.
+- **MFA handoff fixed (Phase A/B gap closed)** — login returns
+  `pendingSessionId` when MFA is required; `MfaPage` uses it (the old
+  `sessionId ""` hack is gone). `auth.mfaChallenge` takes the pending
+  id; TOTP and single-use recovery codes both work as MFA methods.
+- **First-admin routing fixed (found by the Phase C E2E)** — on a fresh
+  instance the app previously landed on the sign-in form with no way to
+  reach setup (the engine returns plain `INVALID_CREDENTIALS` for
+  unknown users, so the login-error path to setup never fired). The
+  Login page now checks `app.getStatus` on mount and routes to
+  `/first-admin` when `firstAdminRequired` is true. The bridge also
+  now surfaces the engine's stable instance id instead of a per-launch
+  local fallback.
+- **Every management page wired to real methods** — Users (create with
+  required password / update / suspend / reactivate / revoke-sessions;
+  no delete — the contract has no `users.delete`), Roles (matrix from
+  engine data, custom-role create/update/duplicate/delete, built-ins
+  protected), Sessions (revoke, revoke-all; revoking your own session
+  logs you out), Audit Logs (server-side filters + hash-chain
+  verification + CSV export), Auth Policies (real policy load/save),
+  AAA Policy Editor, Approvals (request/approve/reject with required
+  reason; self-approval refused by the engine and disabled in the UI),
+  TACACS+/RADIUS config + clients + groups + accounting, Accounting,
+  Access Decisions, Security Events (read-only — no acknowledge method
+  exists), Secrets metadata (values never displayed after save; rotate
+  is engine-generated and shown exactly once), Settings, Health (real
+  engine state), Overview (real values, resilient per-section loading —
+  a section the current role cannot read shows Unavailable instead of
+  failing the whole page).
+- **Wire-shape translations** — the engine's actual wire shapes differ
+  from the contract in a few places; the bridge translates so the
+  renderer contract stays clean (verified against the real engine, see
+  Verification below):
+  - `policies.getAuth` returns **camelCase** (not the snake_case the
+    contract draft assumed); `policies.setAuth` reads camelCase. The
+    bridge tolerates both on read.
+  - `settings.get` returns a key/value **map** (not an object);
+    `settings.set` is **single-key** — the bridge translates
+    whole-object get/set into per-key calls and refuses the
+    `auth_policy` / `instance_id` keys, as the engine does.
+  - `sessions.revoke` takes param **`id`** (session id or token hash).
+  - `audit.verifyChain` returns `firstBadId` (not `brokenAt`).
+  - `aaa.tacacs.addClient` / `aaa.radius.addClient` take **`secret`**
+    (not `sharedSecret`) and return it exactly once at creation;
+    `rotateClientSecret` generates the secret itself and returns it
+    exactly once.
+  - Bare `{changed|revoked|deleted|disabled|rotated: true}` engine
+    payloads are normalised to `ok(null)` for the affected methods.
+  - `auth.me` is **not implemented** in the engine (JSON-RPC
+    `-32601`); permission refresh is best-effort — role changes revoke
+    sessions, which surfaces as `SESSION_EXPIRED` → sign-out.
+- **No new runtime dependencies** in Phase C. The Electron side is
+  still Electron + React + Vite + TypeScript only. (Rust crates are the
+  engine agent's scope; see `docs/CRATE_REVIEW.md`.)
+
+## What is implemented vs explicitly not-implemented
+
+Implemented (real, against the Rust engine): first-admin setup with
+MFA + recovery codes shown once; login (wrong/right, lockout after 5
+failures); TOTP MFA + recovery-code MFA; users/roles/sessions CRUD and
+revocation; auth policy; AAA policies; approvals with separation of
+duties; TACACS+/RADIUS configuration, client registry (secrets
+encrypted, returned once, never in lists), server groups, accounting
+records; audit log with hash-chain verification; access decisions;
+security events; secrets metadata; settings; health; engine lifecycle
+(start/health-check/stop/restart-on-crash with honest UI state).
+
+Explicitly NOT implemented (shown disabled with an explanation, never
+simulated): the **TACACS+ and RADIUS protocol servers** — health
+reports both as `not-implemented`; the config pages store configuration
+and the client registry only, and say so. The secret store reports
+`degraded` on hosts without an OS keyring/secret service (the DEK
+then lives in a `0600` key file) — that is the engine's honest
+fallback, not a failure. Also not implemented in this phase (engine
+has no methods for them): user deletion, per-user MFA enroll/reset,
+security-event acknowledgement, password recovery via recovery code
+(recovery codes work as an MFA method at sign-in, but cannot reset a
+password), per-user email / per-user MFA policy fields, and
+`auth.me` session refresh.
+
+## What Phase B changed (over Phase A)
+
+- **Navigation** — all 24 routes reachable with active highlighting and
+  working back/forward; unknown routes show an honest "Page not found"
+  with a safe action back to Overview; sidebar collapse persisted, with
+  a transient narrow mode at ≤1100px that never overwrites the preference;
+  arrow-key navigation in the sidebar; `color-scheme` set per theme so
+  native controls render correctly in both themes.
+- **Reusable components** (`src/renderer/components/`, API reference in
+  `src/renderer/components/README.md`) — themed `Select`/`Textarea`,
+  `SearchField`, `FilterBar`/`FilterSelect`, focus-trapped `Dialog`,
+  `ConfirmDialog` (incl. type-to-confirm), `ValidationSummary`,
+  `Pagination`, toast actions/dismiss, keyboard-navigable `Tabs`,
+  loading `Button` state. `DataTable` now supports filters, column
+  visibility, row selection with contextual actions, a loading state,
+  and a "No matching results" state with a clear action — without
+  breaking its Phase A props.
+- **Forms and validation presentation** (`src/renderer/lib/forms.ts`) —
+  `useForm` (validate-on-blur/submit/live re-validation), validators,
+  `useUnsavedChanges` (dirty tracking + discard confirm + `beforeunload`
+  prompt). Every form (login, MFA, recovery, first-admin, user/role
+  create-edit, policy forms, TACACS+/RADIUS config, client/group forms,
+  secret forms, settings) uses it: inline errors, required indicators,
+  field explanations, validation summaries that focus the failing field,
+  ConfirmDialog for destructive actions. Validation is presentation only;
+  the Rust engine remains the enforcer (Phase C).
+- **Tables, filtering, search** — every data table has working
+  client-side sorting, filtering, search, pagination, column visibility
+  where useful, and row selection where safe. In the default build the
+  tables show honest empty states (the stub bridge returns empty lists);
+  in design-preview mode each table shows small labelled synthetic rows
+  ("Design preview data — not real operational data") so the interactions
+  are demonstrably working.
+- **Loading and error states** — every page wires loading (skeleton),
+  empty, error (bridge message verbatim + Try again), unavailable
+  (backend not installed, with a safe recovery action), and
+  permission-denied states to bridge results.
+- **Responsive layouts** — verified at 1024/1280/1440/1920px: no
+  horizontal overflow of the workspace at any size; tables scroll inside
+  their cards with sticky headers; long forms are grouped into
+  tabs/sections.
+
+## What Phase A contains
+
+- **Design system** (`src/renderer/styles/tokens.css`) — the spec §3 tokens
+  exactly as specified: dark navy `#111C2D` shell, `#1B2A3E` secondary,
+  `#26374C` elevated, primary action `#3686D8`, light workspace `#E8EDF3`,
+  white `#FFFFFF`, primary text `#192B40`, secondary text `#8495A9`,
+  healthy muted green `#183C35`. Accessible muted amber `#9A6B0F` and muted
+  red `#B3261E` were chosen for warning/critical (lightened to `#D9A441` /
+  `#E57373` in the dark theme). Dark, light, and system themes — real,
+  separate token sets, not colour inversion.
+- **Login (UI-01)** — two-section layout (branding + topology graphic /
+  sign-in form), all 14 login states as real UI states.
+- **MFA verification (UI-02)** — separate screen, TOTP + recovery code.
+- **First-run administrator setup (UI-03)** — password strength, optional
+  MFA, recovery codes shown once.
+- **Secure recovery flow** — request → code → reset, with an honest
+  "not configured" state while there is no backend.
+- **Main shell (UI-04)** — collapsible sidebar with the spec's AAA
+  navigation, top bar, theme selector, notifications, user/session menu.
+- **AAA overview (UI-05)** — summary cards, auth activity, service health,
+  security alerts, recent audit activity. Values come from the bridge; with
+  no backend they show "Unavailable", never invented numbers.
+- **Management screens (UI-06–UI-24)** — Users, Roles & Permissions,
+  Authentication Policies, Sessions, MFA Management, TACACS+ and RADIUS
+  dashboards/configuration, Server Groups, AAA Policies, Network Device
+  Clients, Accounting, Audit Logs, Security Events, Access Decisions,
+  Secret References, Service Health, Approvals, Settings. All are designed
+  screens wired to the same bridge, showing honest empty/unavailable
+  states. No fake users, sessions, or audit events.
+
+## Architecture (spec §2)
+
+| Component | Responsibility |
+|---|---|
+| Electron main process (`src/main/`) | App lifecycle, engine sidecar management, IPC handlers |
+| React + TypeScript renderer (`src/renderer/`) | User interface only |
+| Preload bridge (`src/preload/preload.ts`) | Only explicitly exposed operations (`window.molecule`) |
+| Rust AAA engine (`rust/`) | Authority for auth, authz, policy, accounting (see `rust/ENGINE_READY.md`) |
+| SQLite / OS credential store | Owned by the engine: single `molecule.db` (WAL, `0600`, dir `0700`); DEK via OS keyring or an honestly-reported `0600` key-file fallback |
+| Python SDK | **Not built yet** |
+
+Typed, versioned IPC contracts live in `src/shared/ipc.ts` (JSON-RPC-shaped,
+`apiVersion: "1"`). The renderer never touches a database or secrets
+directly, and contains no auth/authz logic: every privileged call goes
+through the bridge to the engine, which enforces all 13 permissions.
+The login response carries `permissions[]`, which drives what the UI
+enables/disables — presentation only, never the authorization mechanism.
+
+## Run
+
+Requires Node ≥ 20 and the built engine (`rust/target/release/molecule-engine`,
+built with `cargo build --release` in `rust/`).
+
+```bash
+npm install
+npm run dev        # Vite renderer + Electron (dev; engine from rust/target/release/)
+npm run build      # typecheck + production build into dist/ + copy engine to dist/engine/
+npm start          # run the production build (spawns the sidecar engine)
+npm run typecheck  # tsc for renderer + main/preload
+```
+
+Engine data directory: `MOLECULE_DATA_DIR` env var, else
+`app.getPath('userData')` (e.g. `~/.config/molecule` on Linux). The
+engine binary path can be overridden with `MOLECULE_ENGINE_PATH`.
+On first launch with an empty data directory the app routes to
+first-admin setup — there is no default administrator and no public
+self-registration.
+
+## Design preview mode (visual review only)
+
+Preview is a **build-time** flag for the renderer and a runtime flag
+for the main process — both must be set, so build and run with it:
+
+```bash
+VITE_DESIGN_PREVIEW=1 npm run build
+VITE_DESIGN_PREVIEW=1 npm start
+```
+
+In preview mode the engine is **not spawned**; the bridge answers the
+honest stub (`AUTH_SERVICE_UNAVAILABLE` for auth, empty lists, service
+health `not-configured`), the login page offers an "Enter design
+preview" button and a state switcher for all 14 login states, and
+every screen carries a visible banner: **"Design preview — no backend,
+not authentication."** Preview mode creates no users, sessions, or
+services and shows no fake operational data — management screens show
+labelled preview rows solely so table interactions can be demonstrated.
+
+**The default build (no flag) never shows authenticated content without
+a backend**: shell routes redirect to the login page, and a fresh
+instance routes to first-admin setup.
+
+## What is NOT built yet
+
+- TACACS+/RADIUS protocol servers (config + client registry only, by
+  design for this phase — see above)
+- Vendor device adapters (explicitly out of scope for this phase)
+- Python SDK (PyO3 / JSON-RPC over IPC)
+- Packaging/installer (electron-builder or similar — not yet chosen)
+
+## Dependencies
+
+Deliberately minimal, all bundled, all with permissive licences:
+
+| Dependency | Licence | Why |
+|---|---|---|
+| Electron `^37` | MIT | The application shell (spec-mandated) |
+| React + React DOM `^18.3` | MIT | Renderer UI (spec-mandated) |
+| Vite `^6` + `@vitejs/plugin-react` | MIT | Renderer build/dev server |
+| TypeScript `^5.7` (+ `@types/*`) | Apache-2.0 | Type safety across main/preload/renderer |
+
+No Postgres, Redis, Keycloak, Vault Server, Temporal, Docker, UI
+framework, router, or state library. Routing is a small hash router in
+`src/renderer/lib/router.ts`; tables, dialogs, toasts, and forms are
+hand-built components in `src/renderer/components/`. No new runtime
+dependencies were added in Phase C (Electron side). Rust crates are
+listed in `docs/CRATE_REVIEW.md`.
+
+## Verification (Phase D, in this sandbox)
+
+Phase D verified the Phase C app against the real Rust engine in four
+parallel tracks (navigation/forms/themes; auth/sessions/RBAC; service
+status/error states/keyboard; leak audit + audit chain + baselines),
+then a fix pass for the defects found. All tracks used fresh throwaway
+data dirs and headless Electron under Xvfb (CDP-driven); evidence
+screenshots are in `docs/screenshots/phase-d/` (`a-*`, `b-*`, `c-*`,
+`d-*` from the tracks, `fix-*` from the fix pass). Full track reports
+were kept in the coordinator's working notes; the summary below is the
+record in this repo.
+
+Per-item results (spec §29 Phase D):
+
+1. **Navigation — PASS.** All 21 shell routes + login/MFA/first-admin/
+   recovery reachable via sidebar and direct hash, correct active nav
+   and titles, back/forward work, unknown route shows an honest "Page
+   not found", sidebar collapse persists across reload + relogin, zero
+   full-page reloads (`Page.frameNavigated`/`loadEventFired` = 0).
+2. **Forms — PASS (4 defects found, all fixed).** Every form tested
+   empty/invalid/valid against the real engine; inline errors and
+   validation summaries confirmed; destructive confirmations (incl.
+   type-to-confirm for server groups) and unsaved-change warnings work.
+3. **Authentication states — 12 PASS, 2 NOT IMPLEMENTED.** All 14
+   states were attempted for real: initial, empty-field, invalid
+   credentials, account locked (5 failures → `ACCOUNT_LOCKED`),
+   account disabled, auth service unavailable (engine killed twice),
+   MFA required/verification/invalid code, recovery-code verification
+   (first use ok, second use refused), session expired (idle expiry
+   verified for real with a 1-min policy), first-admin setup. NOT
+   IMPLEMENTED: password-change-required (no engine path returns it)
+   and the secure recovery flow (no engine endpoint; `/recovery`
+   honestly says "not configured"). Recovery codes work as an MFA
+   method at sign-in.
+4. **Role and permission restrictions — PASS.** Permission sets from
+   real logins match the spec exactly (Admin 13, Operator 4,
+   Read-Only 3, Approver 4). Restricted actions were attempted via the
+   UI **and** via direct stdio JSON-RPC with each role's session —
+   the engine refuses (`PERMISSION_DENIED`), not just hidden buttons.
+   Self-approval refused by the engine and disabled in the UI;
+   role-change revokes the user's old session (`SESSION_EXPIRED`).
+5. **Session management — PASS (absolute expiry not verified).**
+   Login/logout round-trip, real sessions list, revoke-one and
+   revoke-all verified; MFA handoff returns a non-empty
+   `pendingSessionId`, never `""`. Idle expiry verified for real
+   (1-min policy, 70 s idle → `SESSION_EXPIRED`). Absolute (8 h)
+   expiry and lockout expiry (15 min) could not be wall-clock tested
+   in-session and are recorded as not verified, not claimed.
+6. **Service status — PASS.** Health shows engine/database running,
+   secret-store degraded (never running; 0600 key-file detail shown),
+   TACACS+/RADIUS honestly Not implemented. Engine kill ×2 → honest
+   down banner on every route; "Restart engine" recovers the sidecar.
+7. **Error and empty states — PASS.** Loading (code-verified only —
+   IPC completes within ~1 frame headlessly, so the skeleton was never
+   captured on screen), empty, error (with Try again), unavailable,
+   and permission-denied states (naming the exact missing permission)
+   on every page. Zero backend internals in UI text (no `jsonrpc`,
+   `-32601`, stack traces, `AUTH_SERVICE_UNAVAILABLE`).
+8. **Keyboard accessibility — PASS (headless only).** Tab order
+   verified via CDP on login, a multi-field form, and a table; every
+   focused element has a visible 2px outline (0 stops without one);
+   Esc closes dialogs; Enter submits; sidebar arrow keys move focus
+   without navigating; focus trap holds; ARIA audit clean (0/45
+   buttons without a name, 0/9 inputs without a label). No
+   real-display keyboard walkthrough or screen reader was available —
+   stated plainly, not claimed.
+9. **Both themes — PASS.** Dark/light/system on all screens;
+   system follows emulated `prefers-color-scheme` both ways; zero
+   horizontal overflow on all 21 routes at 1024/1280/1440/1920px.
+10. **No sensitive data leaks — PASS.** Static greps: no `console.*`
+    in `src/`, localStorage holds only `molecule-theme` and
+    `molecule-nav-collapsed`, session held in memory only. Runtime
+    (32/32 checks): no password/secret/token/recovery-code in any
+    engine response, stderr, toast, error, DOM, or storage; TOTP
+    secret + recovery codes appear in exactly one response
+    (`setupFirstAdmin`, once-only by design). Audit records contain
+    no secrets; denials are recorded. Audit hash chain verifies
+    (`valid: true`); after a live SQLite tamper of one audit row,
+    `verifyChain` reports `valid: false` with the correct
+    `firstBadId`. Baseline regression: `cargo test --release` 5 unit
+    + 14 integration pass, clippy clean, `cargo fmt --check` clean,
+    `npm run typecheck` clean, Python SDK 23 tests pass; the approved
+    crate list is unchanged (all 17 pinned versions match).
+
+Defects found in Phase D and fixed (fix pass re-verified each one;
+`npm run typecheck`, `npm run build` (renderer 358.53 kB), `cargo
+test --release`, clippy, fmt all clean after fixes):
+
+- **A-D1 (severe)** — sole admin could self-suspend and brick the
+  instance. Engine now refuses suspend/disable that would leave zero
+  active Admins (`VALIDATION_FAILED`); UI disables Suspend for the
+  last active admin. Verified via UI and direct JSON-RPC.
+- **A-D2** — no unsaved-change warning on sidebar navigation away
+  from a dirty page form. Nav guard wired into sidebar navigation.
+- **A-D3** — AuthPolicies/TACACS forms dirty on load; discarding
+  reverted real values to proposed defaults. Forms now re-baseline
+  after seeding engine values; Reset restores seeded values.
+- **A-D4** — client address validator accepted `999.999.999.999`
+  and duplicate client names were allowed. IPv4 validation + duplicate
+  rejection now enforced in UI and engine.
+- **B-D-01** — MFA-required roles could work with no MFA enrolled
+  (the `mfaSetupRequired` flag was never read). Shell now shows a
+  prominent MFA-enrollment prompt until enrolled (login is still not
+  hard-blocked, per the Phase C decision).
+- **B-D-02** — expired sessions returned to a bare login form. The
+  "Your session has expired" notice is now shown.
+- **B-D-03** — engine returned `sessionId: ""` on MFA-required login.
+  The field is now omitted entirely (per contract).
+- **C-D-C1** — "not installed" wording used when the engine was down
+  or running. Copy now distinguishes unavailable/stopped from not
+  installed.
+- **C-D-C2** — stale data after engine state changes. Pages now
+  reload on engine recovery and show the down state on death.
+- **C-D-C3** — Overview rendered a permission denial as "No backend
+  connected". Denied sections now say "Unavailable — missing
+  permission".
+- **OBS-1** — bridge never drained engine stderr (latent pipe stall).
+  Stderr is now drained to `<userData>/logs/engine.log`.
+- **OBS-2** — `audit.verifyChain` appended a row per call. It no
+  longer writes an audit row (`checked` is stable across calls).
+
+Could NOT be verified in Phase D: absolute session expiry, lockout
+expiry (wall-clock); loading-skeleton appearance (code only);
+real-display keyboard walkthrough / screen reader; engine-wedge
+trigger (observed once in Track A, never reproduced — see open
+items); no live-device or real-host testing.
+
+Open items after Phase D (decisions for the user): A-D5 engine wedge
+(single observation, trigger unknown); password-change-required state
+and password-recovery flow (no engine endpoint — features needing
+design decisions); A-D1 adjacent hazard — removing the Admin *role*
+from the last admin via `users.update` is not guarded (only status
+changes are); `auth.me` still not implemented; no `users.delete`;
+no per-user MFA enroll/reset; no security-event acknowledge; policy/
+config "proposed defaults" vs blank fields; packaging tool still
+unchosen; PyO3 deferred (stdio JSON-RPC Python client instead).
+
+## Verification (Phase C, in this sandbox)
+
+Engine readiness gate: `rust/ENGINE_READY.md` exists (engine agent:
+`cargo test --release` 5 unit + 14 integration tests pass, clippy
+warning-free, `cargo fmt --check` clean, binary answers `app.ping`).
+
+- `npm run typecheck` — clean (renderer + main/preload), exit 0.
+- `npm run build` — clean; renderer bundle 355.78 kB (96.93 kB gzip),
+  CSS 20.42 kB; copy-engine step copied the real Rust binary to
+  `dist/engine/molecule-engine`.
+- **Direct engine smoke test** (Node script over stdio NDJSON against a
+  throwaway data dir, `/tmp/molecule-engine-smoke.cjs`, driving the
+  exact params the bridge sends): **65/67 checks passed**. The 2
+  "failures" were wrong assertions in the script itself, not engine
+  bugs — `policies.getAuth` returns camelCase (the script asserted
+  snake_case), and `policies.setAuth` with camelCase *did* work
+  (`minPasswordLength: 14` in the response). Covered: ping/status,
+  `auth.me` → `-32601`, first-admin (10 recovery codes + TOTP),
+  wrong/unknown-user → same generic `INVALID_CREDENTIALS`, login →
+  `pendingSessionId` + MFA challenge (wrong TOTP refused, real TOTP
+  accepted, recovery code accepted once), `users.create` requiring
+  `password`, auth-policy get/set, settings map + per-key set (+
+  `auth_policy` refused), health states (`engine`/`database`
+  `running`, `secret-store` `degraded`, both protocol servers
+  `not-implemented`), audit list + `verifyChain` (`firstBadId: null`),
+  roles (displayName, builtin-permission change refused, custom
+  create/delete), sessions revoke by `id` + revoked session →
+  `SESSION_EXPIRED`, TACACS/RADIUS config defaults + set, client
+  add (secret returned once) / list (no secret) / rotate (new secret),
+  server groups, AAA policies, approvals round-trip (self-approval
+  refused `PERMISSION_DENIED`; operator requests, admin approves;
+  audit shows the decision), MFA setup/verify/regenerate (password
+  required), change-password revoking other sessions only, secrets
+  metadata-only create/list/rotate/delete, accounting/decisions/events
+  lists, user suspend/reactivate/revoke-sessions, logout revokes,
+  lockout after 5 failures (`ACCOUNT_LOCKED`).
+- **Headless Electron E2E against the REAL engine** (built app under
+  `xvfb-run`, CDP-driven, fresh data dir `/tmp/molecule-e2e-electron`,
+  `/tmp/molecule-electron-e2e.cjs`): **26/26 checks passed**.
+  First-admin screen auto-shown on a fresh instance; admin created,
+  10 recovery codes + TOTP secret shown once; setup completes to the
+  login screen; wrong password shows the incorrect-credentials error;
+  MFA screen appears; wrong TOTP refused; real TOTP signs in to
+  Overview (real user count 1); engine process killed (`kill -9`) →
+  honest engine-down banner → "Restart engine" recovers the sidecar;
+  Users page lists admin; operator created through the UI dialog;
+  Health shows TACACS+/RADIUS "Not implemented", secret-store
+  "Degraded", engine "Running"; approval requested through the UI;
+  self-approve button disabled for the own request; Audit shows real
+  `auth.login` records; "Verify chain" reports valid; Sessions lists
+  the active session; TACACS config shows real port 49; sign-out
+  returns to login; a recovery code works as the MFA method at
+  sign-in. Screenshots in `docs/screenshots/` (`01-first-admin.png`
+  … `14-logged-out.png`).
+- **Design-preview smoke** (`/tmp/molecule-preview-smoke.cjs`,
+  preview build under `xvfb-run`): banner shown, login renders, **no
+  engine process spawned**. Note: the renderer's preview flag is
+  build-time, so the preview build must be built with
+  `VITE_DESIGN_PREVIEW=1`; the real `dist/` was rebuilt afterwards
+  and the full E2E re-run against it (26/26).
+- Greps: no `console.log` in `src/`; no `console.*` at all in `src/`;
+  no hardcoded credentials/secrets in `src/`.
+
+**Bugs found and fixed during Phase C verification:** (1) fresh
+instances landed on the sign-in form with no path to first-admin
+setup — Login now routes on `firstAdminRequired` (see above); (2) the
+bridge returned a per-launch local instance id even when the engine
+answered — it now surfaces the engine's stable instance id. Three
+E2E-driver issues were harness-only (wrong expected error strings,
+dialog-button matching, sign-out behind the Account dialog) — the app
+behaviour was correct in each case.
+
+**Could not be verified in this sandbox:** the OS-keyring path for
+the secret store (no libsecret/dbus secret service here, so the engine
+reports `degraded` with the `0600` key-file fallback — the `keyring`
+path will be used automatically on a host with a secret service, e.g.
+GNOME Keyring / KWallet, but was not exercised); no packaged
+installer was produced; the app was exercised headlessly only (no
+interactive click-through on a real display); session expiry by
+wall-clock (30 min idle / 8 h absolute) is enforced in the engine and
+unit-covered there, but no test waits 30 minutes; no live-device
+testing and no TACACS+/RADIUS protocol interop (out of scope by
+design).
+
+## Verification (Phase B, in this sandbox)
+
+- `npm run typecheck` — clean (renderer + main/preload), exit 0.
+- `npm run build` — clean; renderer bundle 323 kB (88 kB gzip), CSS 20 kB.
+- Headless Electron run under Xvfb (`ELECTRON_DISABLE_SANDBOX=1`, as
+  root) against a preview build (`VITE_DESIGN_PREVIEW=1`, built to
+  `/tmp`, real `dist/` untouched): 16 interaction checks, all passing —
+  Users table preview rows (6), search narrowing to exactly 1 row,
+  sort ascending/descending, row selection toolbar, New-user dialog
+  opening, empty-submit validation (3 errors), Esc closing the dialog,
+  login empty-submit validation (3 errors), login with values reporting
+  the service unavailable honestly, theme select switching to dark,
+  sidebar collapse persisting across reload, audit preview rows (7),
+  no horizontal overflow at 1024px (1009/1024) or 1920px (1905/1920).
+  Screenshots inspected: Users, Overview (dark, 1920), login validation,
+  Roles, Audit, Settings. Representative shots are in
+  `docs/screenshots/` (`users-light-1280.png`, `overview-dark-1920.png`,
+  `login-validation-1280.png`, `roles-light-1440.png`,
+  `audit-light-1280.png`).
+- Greps: no `console.log` in `src/`; no hardcoded secrets/credentials;
+  no raw `<select className="field-input">` one-offs left in pages (the
+  only raw `<select>` is the shell's theme picker, verified readable in
+  both themes via `color-scheme`).
+- Two interaction checks initially failed in the verification harness
+  itself (wrong search term, wrong table cell) and passed on re-check
+  with the correct inputs — the app behaviour was correct both times.
+
+**Could not be verified in this sandbox:** no Rust toolchain
+(`rustc`/`cargo` absent), so no Rust engine work was attempted; no
+packaged installer was produced; the app was exercised headlessly only
+(no interactive click-through or physical keyboard walkthrough on a
+real display — focus styles and semantic labels are in place, tab order
+not live-tested); the error/permission-denied branches are wired to the
+typed `ApiError` contract but cannot trigger against the stub bridge
+(list calls return `ok([])`), so they are defensive code paths
+untested at runtime; sticky table headers with real rows could not be
+exercised (preview tables have 6–8 rows, no scrolling content).
+
+**Known Phase B observations (not defects):** at 1280px the Users
+table's Actions column sits at the right edge of its horizontal scroll
+area (reachable by scrolling, as designed); Roles Delete buttons look
+red in screenshots but are disabled with the title "Built-in roles
+cannot be deleted." (verified live); policy/config forms are pre-filled
+with sensible defaults labelled as proposed/not-active, since there is
+no backend to load real values from.
+
+## Verification (Phase A, in this sandbox)
+
+- `npm run typecheck` — clean (renderer + main/preload).
+- `npm run build` — clean; renderer bundle 239 kB (68 kB gzip).
+- Ran the production build headlessly under Xvfb
+  (`ELECTRON_DISABLE_SANDBOX=1`, as root) and captured screenshots of
+  13 routes in light and dark themes plus 2 login states; representative
+  shots are in `docs/screenshots/`. Verified visually: login (both
+  themes), account-locked and auth-unavailable login states, MFA,
+  first-admin, overview (both themes), users, roles, health.
+- Default-build check: with no preview flag, `/app/overview` redirects
+  to login, and no preview banner, preview button, or state switcher
+  appears.
+- Greps: no Ansible files remain; no Postgres/Redis/Keycloak/Vault/
+  Temporal/Docker in `package.json`; no hardcoded credentials, demo
+  users, or fake data; no secrets or `console.log` in source;
+  `localStorage` holds only the theme preference and sidebar-collapsed
+  state — sessions/tokens are held in memory only.
+
+**Could not be verified in this sandbox:** no Rust toolchain
+(`rustc`/`cargo` absent), so no Rust engine work was attempted; no
+packaged installer was produced; the app was exercised headlessly only
+(no interactive click-through on a real display). The two UI defects
+found during screenshot review (footer link overlap from a reused
+`field-toggle` class, native `<select>` unreadable in dark theme) were
+fixed and re-verified by screenshot.
+
+## Known Phase A gaps (for Phase C) — resolved in Phase C
+
+- ~~`MfaPage` has no pending-session handoff~~ — **fixed**: login
+  returns `pendingSessionId`; `MfaPage` uses it; no empty session id.
+- ~~`OverviewPage` fetches `listUsers`/`listSessions` in addition to
+  `getStatus`/`listHealth`/`listAudit`~~ — **resolved**: Overview loads
+  per-section and tolerates sections the current role cannot read
+  (shows Unavailable instead of failing the page).
+
+## Known Phase B open items (decisions for the user / Phase C)
+
+- **MFA pending-session handoff gap — fixed in Phase C** (see above).
+- **Roles delete — done for custom roles in Phase C**: built-in roles
+  cannot be deleted (button disabled); custom roles can be deleted
+  (engine refuses deletion of roles assigned to users).
+- **Policy/config "proposed defaults" — still open**: AuthPolicies,
+  TacacsConfig, RadiusConfig, and Settings forms are pre-filled with
+  sensible defaults labelled as proposed/not-active. Blank fields
+  instead is a one-line change per tab if preferred.
+- **`DataTable` result count:** implemented as the toolbar count always
+  reflecting filtered rows, plus an `onResultCountChange` callback —
+  deliberately no `resultCount` prop that could display a number
+  different from the actual filtered rows.
+- **`ConfirmDialog` defaults:** `danger` defaults to `true`; it renders
+  only when `open` is true. Nested dialogs are not supported (two
+  capture-phase Esc handlers would close both).
+- **No bridge methods exist yet** for clients, server groups,
+  TACACS+/RADIUS metrics, or MFA details — **resolved in Phase C**:
+  all of these are wired to real engine methods.
+- **No new runtime dependencies** were added in Phase B. Dependency
+  table is unchanged from Phase A.
+
+## Known Phase C open items (decisions for the user)
+
+- **No `users.delete` in the contract** — should user deletion exist?
+  (Users page Delete action was removed; suspend/disable +
+  revoke-sessions are the available lifecycle actions.)
+- **No per-user MFA enroll/reset and no security-event acknowledge
+  methods** — accept as Phase C gaps? (MFA per-user actions removed;
+  SecurityEvents is read-only.)
+- **No password-recovery endpoint in the engine** — the Recovery page
+  stays as an honest "not configured" state in real mode (recovery
+  codes work as an MFA method at sign-in, but cannot reset a
+  password).
+- **`auth.me` not implemented in the engine** — accept best-effort
+  permission refresh (cached permissions; role changes revoke
+  sessions, which triggers `SESSION_EXPIRED` → sign-out)?
+- **Policy/config "proposed defaults" vs blank fields** preference
+  still open (from Phase B).
+- **Packaging tool** still unchosen (electron-builder or similar).
+- **Client secret rotation is engine-generated** — the UI no longer
+  accepts a typed secret for rotation; the secret is returned exactly
+  once and shown once.
+- **Engine ignores per-user email and per-user MFA policy** (removed
+  from the Users form); MFA requirement is by role via the auth
+  policy.
+- **`settings.set` is single-key in the engine** — resolved in the
+  bridge by translating whole-object get/set into per-key calls (no
+  user decision needed, recorded here).
+- **MFA-required roles are flagged, not hard-blocked at login**
+  (`mfaSetupRequired: true` in the login response) — see
+  `rust/ENGINE_READY.md`; a hard block would lock out any
+  Admin/Approver created without MFA.
