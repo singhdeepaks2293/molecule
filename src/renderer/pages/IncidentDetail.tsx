@@ -1885,7 +1885,7 @@ function AddLinkDialog({
   );
 }
 
-function CustomFieldRow({
+export function CustomFieldRow({
   definition,
   currentValue,
   optionRetired,

@@ -1595,11 +1595,29 @@ export interface CreateChangeFromIncidentRequest {
   sessionId: string;
   incidentId?: string;
   incidentNumber?: string;
-  /** Overrides for the pre-filled values taken from the incident. */
+  /** Overrides for the pre-filled values taken from the incident.
+   *  Any field not supplied here is pre-filled from the incident
+   *  (title, description, affected CIs, urgency/impact context) or
+   *  left at the engine default; the change still needs its own
+   *  approval for its type. */
   title?: string;
   description?: string;
   changeType?: ChangeType;
   riskLevel?: ChangeRiskLevel;
+  riskAssessment?: string;
+  impactAssessment?: string;
+  implementationPlan?: string;
+  verificationPlan?: string;
+  backoutPlan?: string;
+  backoutNotApplicable?: boolean;
+  backoutNotApplicableReason?: string;
+  configurationItemIds?: string[];
+  noCi?: boolean;
+  noCiReason?: string;
+  scheduledStart?: string;
+  scheduledEnd?: string;
+  windowTimezone?: string;
+  approvalPolicyId?: string;
   assigneeId?: string;
   assignmentGroup?: string;
 }
