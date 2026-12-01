@@ -34,6 +34,7 @@ import type {
   ApiError,
   CustomFieldDefinition,
   Incident,
+  IntelDecision,
   IncidentActivity,
   IncidentAttachment,
   IncidentLifecycleState,
@@ -42,6 +43,7 @@ import type {
   Role,
   UserSummary,
 } from "../../shared/ipc";
+import { decisionStateLabel } from "../lib/step9";
 import {
   ALLOWED_NEXT,
   INCIDENT_CATEGORIES,
@@ -190,6 +192,7 @@ function ReasonDialog({
 export function IncidentDetailPage({ number }: { number: string }) {
   const { notify } = useToast();
   const [incident, setIncident] = useState<Incident | null>(null);
+  const [intelDecisions, setIntelDecisions] = useState<IntelDecision[]>([]);
   const [activities, setActivities] = useState<IncidentActivity[]>([]);
   const [attachments, setAttachments] = useState<IncidentAttachment[]>([]);
   const [definitions, setDefinitions] = useState<CustomFieldDefinition[]>([]);
@@ -225,13 +228,15 @@ export function IncidentDetailPage({ number }: { number: string }) {
       return;
     }
     setIncident(res.data);
-    const [actRes, attRes, defRes, usersRes, rolesRes] = await Promise.all([
+    const [actRes, attRes, defRes, usersRes, rolesRes, intelRes] = await Promise.all([
       api.listIncidentActivities(number),
       api.listIncidentAttachments(number),
       api.listCustomFieldDefinitions(true),
       api.listUsers(),
       api.listRoles(),
+      api.listIntelDecisions({ sourceRecordId: res.data.id, limit: 50 }),
     ]);
+    if (intelRes.ok) setIntelDecisions(intelRes.data);
     if (actRes.ok) setActivities(actRes.data);
     if (attRes.ok) setAttachments(attRes.data);
     if (defRes.ok) setDefinitions(defRes.data);
@@ -887,6 +892,54 @@ export function IncidentDetailPage({ number }: { number: string }) {
               onClick={() => setAction("add-link")}
             >
               Add link…
+            </Button>
+          </p>
+        </Card>
+
+        <Card title="Intelligence — suggestions for this incident">
+          <p className="form-note" style={{ marginTop: 0 }}>
+            Recommendations for this record only (UI/UX spec §4
+            contextual panel). Suggestions are read-only: review and
+            record feedback on the Decision Intelligence page — nothing
+            here applies a classification or merges a duplicate on its
+            own. A stale record version forces a recompute or abstain
+            notice on the next request.
+          </p>
+          {intelDecisions.length === 0 ? (
+            <p className="form-note">
+              No suggestions for this incident yet. New incidents get a
+              duplicate suggestion automatically when a similar incident
+              exists, and a triage classification when the rules match;
+              anything else can be requested from Decision Intelligence.
+            </p>
+          ) : (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {intelDecisions.map((d) => (
+                <li key={d.decisionId}>
+                  <strong>{d.useCase}</strong> —{" "}
+                  <Badge tone={d.state === "proposed" ? "info" : "muted"}>
+                    {decisionStateLabel(d.state)}
+                  </Badge>{" "}
+                  {d.useCase === "incident.duplicate_detection"
+                    ? Array.isArray(d.result.candidates) && d.result.candidates.length > 0
+                      ? `${d.result.candidates.length} similar incident${d.result.candidates.length === 1 ? "" : "s"} — top match ${String((d.result.candidates[0] as { recordNumber?: string }).recordNumber ?? "")}`
+                      : "No similar incidents found"
+                    : d.useCase === "incident.classification" && typeof d.result.choice === "string"
+                      ? `Suggested category: ${d.result.choice}`
+                      : d.state === "abstained"
+                        ? "Abstained — no suggestion made"
+                        : "Proposed"}
+                  {d.humanDecision ? ` · reviewed: ${d.humanDecision}` : ""}{" "}
+                  <span className="form-note">
+                    {d.providerId ?? "rules"} {d.modelId ? `${d.modelId} v${d.modelVersion ?? ""}` : ""} · {d.requestedAt}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p style={{ marginTop: 12 }}>
+            <Button variant="ghost" onClick={() => navigate("/app/intelligence")}>
+              Open Decision Intelligence
             </Button>
           </p>
         </Card>

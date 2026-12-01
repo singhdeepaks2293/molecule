@@ -41,17 +41,28 @@ import {
   prototypeRunStatusLabel,
   prototypeRunSummary,
 } from "../lib/step10";
+import {
+  calibrationStatusLabel,
+  comparisonSummary,
+  gateConditionLabel,
+  gateVerdictLabel,
+} from "../lib/step12";
 import type {
   ApiError,
+  IntelCalibration,
+  IntelComparison,
   IntelDataset,
   IntelDecision,
   IntelEvaluation,
   IntelFeatures,
+  IntelFeedbackSummary,
+  IntelGateVerdict,
   IntelModel,
   IntelPrototypeCheckpoint,
   IntelPrototypeRun,
   IntelPrototypeStatus,
   IntelStatus,
+  IntelUseCaseThresholds,
 } from "../../shared/ipc";
 
 /**
@@ -85,6 +96,18 @@ import type {
  *   are registered, never the artifact. A `rules` run reports real
  *   metrics plus calibration / abstention analysis against the
  *   Step 9 baseline. Nothing here is production inference.
+ * - Advanced intelligence (ITSM Step 12, Admin-only): feedback
+ *   summary (accepted / edited / rejected per use case and model,
+ *   with re-evaluation recommendations that change nothing),
+ *   per-use-case thresholds (stored on the use-case row, changed
+ *   only here, audited), model comparison (rules baseline vs every
+ *   configured provider on the same held-out dataset; blocked
+ *   providers show no metrics), calibration fitting (temperature
+ *   scaling on calibration-split data; classification is
+ *   not-applicable, fitted values are never applied to live
+ *   decisions), and the change-risk gate verdict (S-14 — refused
+ *   until all three conditions are met; recording a verdict never
+ *   un-gates the use case).
  *
  * No number on this page is invented: every value comes from
  * `intel.status` / `intel.decision.list` / `intel.model.list` /
@@ -212,6 +235,27 @@ export function DecisionIntelligencePage() {
   const [evalDatasetId, setEvalDatasetId] = useState("");
   const [evalBusy, setEvalBusy] = useState(false);
 
+  // ----- ITSM Step 12: advanced intelligence (Admin-only) -----
+  const [feedbackSummary, setFeedbackSummary] = useState<IntelFeedbackSummary | null>(null);
+  const [comparisons, setComparisons] = useState<IntelComparison[]>([]);
+  const [calibrations, setCalibrations] = useState<IntelCalibration[]>([]);
+  const [gateVerdicts, setGateVerdicts] = useState<IntelGateVerdict[]>([]);
+  const [thresholdsByUseCase, setThresholdsByUseCase] = useState<Record<string, IntelUseCaseThresholds>>({});
+  const [selectedComparison, setSelectedComparison] = useState<IntelComparison | null>(null);
+  const [selectedCalibration, setSelectedCalibration] = useState<IntelCalibration | null>(null);
+  const [cmpUseCase, setCmpUseCase] = useState("incident.classification");
+  const [cmpDatasetId, setCmpDatasetId] = useState("");
+  const [cmpBusy, setCmpBusy] = useState(false);
+  const [calUseCase, setCalUseCase] = useState("incident.duplicate_detection");
+  const [calDatasetId, setCalDatasetId] = useState("");
+  const [calProvider, setCalProvider] = useState("rules");
+  const [calBusy, setCalBusy] = useState(false);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [thrUseCase, setThrUseCase] = useState("incident.duplicate_detection");
+  const [thrKey, setThrKey] = useState("minSimilarity");
+  const [thrValue, setThrValue] = useState("0.35");
+  const [thrBusy, setThrBusy] = useState(false);
+
   const canAdmin = isDesignPreview || hasPermission(PERM_INTEL_ADMIN);
 
   const load = useCallback(async () => {
@@ -243,17 +287,35 @@ export function DecisionIntelligencePage() {
       setAdminError(`Could not load the review queue: ${queueRes.error.message}`);
     }
     if (canAdmin) {
-      const [modelsRes, datasetsRes, evalsRes, protoRunsRes] = await Promise.all([
+      const [modelsRes, datasetsRes, evalsRes, protoRunsRes, fbRes, cmpRes, calRes, gateRes] = await Promise.all([
         api.listIntelModels(),
         api.listIntelDatasets(),
         api.listIntelEvaluations(),
         api.listIntelPrototypeRuns(),
+        api.getIntelFeedbackSummary(),
+        api.listIntelComparisons(),
+        api.listIntelCalibrations(),
+        api.listIntelChangeRiskGateVerdicts(),
       ]);
       if (modelsRes.ok) setModels(modelsRes.data);
       if (datasetsRes.ok) setDatasets(datasetsRes.data);
       if (evalsRes.ok) setEvaluations(evalsRes.data);
       if (protoRunsRes.ok) setProtoRuns(protoRunsRes.data);
-      const failed = [modelsRes, datasetsRes, evalsRes, protoRunsRes].find((r) => !r.ok);
+      if (fbRes.ok) setFeedbackSummary(fbRes.data);
+      if (cmpRes.ok) setComparisons(cmpRes.data);
+      if (calRes.ok) setCalibrations(calRes.data);
+      if (gateRes.ok) setGateVerdicts(gateRes.data);
+      const failed = [modelsRes, datasetsRes, evalsRes, protoRunsRes, fbRes, cmpRes, calRes, gateRes].find((r) => !r.ok);
+      const thrRes = await Promise.all(
+        ["incident.duplicate_detection", "incident.classification", "change.risk"].map((u) =>
+          api.getIntelUseCaseThresholds(u),
+        ),
+      );
+      const thrMap: Record<string, IntelUseCaseThresholds> = {};
+      for (const r of thrRes) {
+        if (r.ok) thrMap[r.data.useCase] = r.data;
+      }
+      setThresholdsByUseCase(thrMap);
       if (failed && !failed.ok) {
         setAdminError(
           `Could not load admin sections: ${failed.error.message}`,
@@ -512,6 +574,87 @@ export function DecisionIntelligencePage() {
       "success",
       `Evaluation ${res.data.evaluationId} ${evaluationPassedLabel(res.data.passed).toLowerCase()}: precision ${metricLabel(asNumber(asRecord(res.data.metrics).precision))}, recall ${metricLabel(asNumber(asRecord(res.data.metrics).recall))}, F1 ${metricLabel(asNumber(asRecord(res.data.metrics).f1))}.`,
     );
+    void load();
+  };
+
+  // ----- ITSM Step 12 handlers -----
+  const runComparison = async () => {
+    if (!cmpDatasetId.trim()) {
+      notify("error", "Pick a held-out dataset to compare against.");
+      return;
+    }
+    setCmpBusy(true);
+    const res = await getApi().runIntelComparison({
+      useCase: cmpUseCase,
+      datasetId: cmpDatasetId.trim(),
+    });
+    setCmpBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify("success", `Comparison ${res.data.comparisonId} completed: ${comparisonSummary(res.data)}.`);
+    void load();
+  };
+
+  const fitCalibration = async () => {
+    if (!calDatasetId.trim()) {
+      notify("error", "Pick a calibration-split dataset to fit against.");
+      return;
+    }
+    setCalBusy(true);
+    const res = await getApi().fitIntelCalibration({
+      useCase: calUseCase,
+      datasetId: calDatasetId.trim(),
+      providerId: calProvider,
+    });
+    setCalBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    const c = res.data;
+    notify(
+      "success",
+      c.status === "fitted"
+        ? `Calibration ${c.calibrationId} fitted: temperature ${c.temperature}, ECE ${c.eceBefore} → ${c.eceAfter}. Fitted values are recorded only — never applied to live decisions.`
+        : `Calibration ${c.calibrationId} recorded as ${calibrationStatusLabel(c.status)}.`,
+    );
+    void load();
+  };
+
+  const runGate = async () => {
+    setGateBusy(true);
+    const res = await getApi().runIntelChangeRiskGate();
+    setGateBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify(
+      "success",
+      `Change-risk gate ${res.data.verdictId}: ${gateVerdictLabel(res.data.verdict)}. Recording the verdict does not un-gate the use case.`,
+    );
+    void load();
+  };
+
+  const setThreshold = async () => {
+    const value = Number(thrValue);
+    if (thrValue.trim() === "" || Number.isNaN(value)) {
+      notify("error", "Enter a numeric threshold value.");
+      return;
+    }
+    setThrBusy(true);
+    const res = await getApi().setIntelUseCaseThresholds({
+      useCase: thrUseCase,
+      thresholds: { [thrKey]: value },
+    });
+    setThrBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify("success", `Threshold ${thrKey} for ${thrUseCase} set to ${value} (audited).`);
     void load();
   };
 
@@ -964,6 +1107,136 @@ export function DecisionIntelligencePage() {
     },
   ];
 
+  // ----- ITSM Step 12 columns -----
+  const feedbackColumns: Column<IntelFeedbackSummary["perUseCase"][number]>[] = [
+    {
+      key: "useCase",
+      header: "Use case",
+      render: (r) => <strong>{r.useCase}</strong>,
+    },
+    {
+      key: "decisions",
+      header: "Decisions",
+      render: (r) => String(r.decisions),
+    },
+    {
+      key: "feedback",
+      header: "Feedback",
+      render: (r) => `${r.feedback} (${r.accepted} accepted · ${r.edited} edited · ${r.rejected} rejected)`,
+    },
+    {
+      key: "acceptanceRate",
+      header: "Acceptance",
+      render: (r) => (r.acceptanceRate === null ? "—" : `${(r.acceptanceRate * 100).toFixed(1)}%`),
+    },
+    {
+      key: "awaitingReview",
+      header: "Awaiting review",
+      render: (r) => String(r.awaitingReview),
+    },
+    {
+      key: "newFeedbackSinceLastEvaluation",
+      header: "New since last evaluation",
+      render: (r) => String(r.newFeedbackSinceLastEvaluation),
+    },
+  ];
+
+  const comparisonColumns: Column<IntelComparison>[] = [
+    {
+      key: "comparisonId",
+      header: "Comparison",
+      sortable: true,
+      sortValue: (r) => r.comparisonId,
+      render: (r) => (
+        <>
+          <strong>{r.comparisonId}</strong>
+          <div className="form-note" style={{ margin: 0 }}>
+            {r.useCase} · {r.datasetId}
+          </div>
+        </>
+      ),
+    },
+    {
+      key: "summary",
+      header: "Baseline vs providers",
+      render: (r) => comparisonSummary(r),
+    },
+    {
+      key: "evaluatedAt",
+      header: "Evaluated",
+      render: (r) => (
+        <>
+          {r.evaluatedBy}
+          <div className="form-note" style={{ margin: 0 }}>{r.evaluatedAt}</div>
+        </>
+      ),
+    },
+    {
+      key: "details",
+      header: "",
+      render: (r) => (
+        <Button variant="ghost" onClick={() => setSelectedComparison(selectedComparison?.comparisonId === r.comparisonId ? null : r)}>
+          {selectedComparison?.comparisonId === r.comparisonId ? "Hide details" : "Details"}
+        </Button>
+      ),
+    },
+  ];
+
+  const calibrationColumns: Column<IntelCalibration>[] = [
+    {
+      key: "calibrationId",
+      header: "Calibration",
+      sortable: true,
+      sortValue: (r) => r.calibrationId,
+      render: (r) => (
+        <>
+          <strong>{r.calibrationId}</strong>
+          <div className="form-note" style={{ margin: 0 }}>
+            {r.useCase} · {r.providerId} · {r.datasetId}
+          </div>
+        </>
+      ),
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (r) => (
+        <Badge tone={r.status === "fitted" ? "ok" : "muted"}>{calibrationStatusLabel(r.status)}</Badge>
+      ),
+    },
+    {
+      key: "temperature",
+      header: "Temperature",
+      render: (r) => (r.temperature === null ? "—" : String(r.temperature)),
+    },
+    {
+      key: "ece",
+      header: "ECE before → after",
+      render: (r) => (r.eceBefore === null || r.eceAfter === null ? "—" : `${r.eceBefore} → ${r.eceAfter}`),
+    },
+    {
+      key: "rows",
+      header: "Rows",
+      render: (r) => `${r.rowsEvaluated} evaluated · ${r.rowsSkipped} skipped`,
+    },
+    {
+      key: "details",
+      header: "",
+      render: (r) => (
+        <Button variant="ghost" onClick={() => setSelectedCalibration(selectedCalibration?.calibrationId === r.calibrationId ? null : r)}>
+          {selectedCalibration?.calibrationId === r.calibrationId ? "Hide bins" : "Bins"}
+        </Button>
+      ),
+    },
+  ];
+
+  const THRESHOLD_KEYS: Record<string, string[]> = {
+    "incident.duplicate_detection": ["minSimilarity", "maxCandidates", "minPrecision", "minRecall", "minF1", "maxFalsePositiveRate", "maxAbstentionRate"],
+    "incident.classification": ["minKeywordHits", "minPrecision", "minRecall", "minF1", "maxFalsePositiveRate", "maxAbstentionRate"],
+    "change.risk": ["minHistoryPerClass", "minPrecision", "minRecall", "minF1", "maxFalsePositiveRate", "maxAbstentionRate"],
+  };
+  const latestGateVerdict = gateVerdicts.length > 0 ? gateVerdicts[0] : null;
+
   const selectedCandidates = selected ? asArray(selected.result.candidates) : [];
   const selectedAlternatives = selected ? asArray(selected.result.alternatives) : [];
   const selectedAbstention = selected ? asRecord(selected.result.abstention) : {};
@@ -973,7 +1246,7 @@ export function DecisionIntelligencePage() {
     <div>
       <PageHeader
         title="Decision Intelligence"
-        description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype (Step 10, evaluation-only) is reported below; nothing here is production-ready inference."
+        description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype (Step 10, evaluation-only) is reported below; Step 12 adds feedback-driven improvement, model comparison, calibration fitting and the change-risk gate verdict (Admin-only). Nothing here is production-ready inference."
         actions={
           <Button disabled={loading} onClick={() => void load()}>
             Refresh
@@ -1338,7 +1611,7 @@ export function DecisionIntelligencePage() {
               {queue.length === 0 ? (
                 <EmptyState
                   title="Nothing awaiting review"
-                  description="No proposed decisions are waiting. New incidents get a duplicate suggestion automatically when a similar incident exists; anything else can be requested below."
+                  description="No proposed decisions are waiting. New incidents get a duplicate suggestion automatically when a similar incident exists, and a triage classification when the rules match; anything else can be requested below."
                 />
               ) : (
                 <DataTable
@@ -1711,13 +1984,350 @@ export function DecisionIntelligencePage() {
                   </div>
                 </Card>
               </div>
+
+              <div style={{ marginTop: 20 }}>
+                <Card title="Advanced intelligence (Step 12)">
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    Feedback-driven improvement, per-use-case thresholds,
+                    model comparison, calibration fitting, and the
+                    change-risk gate verdict. Nothing here auto-applies:
+                    feedback never changes a live provider, a fitted
+                    calibration is never applied to live decisions, and a
+                    gate verdict never un-gates change risk.
+                  </p>
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Feedback-driven improvement</h3>
+                  {feedbackSummary === null ? (
+                    <EmptyState
+                      title="No feedback summary"
+                      description="The feedback summary could not be loaded."
+                    />
+                  ) : (
+                    <>
+                      <DataTable
+                        columns={feedbackColumns}
+                        rows={feedbackSummary.perUseCase}
+                        rowKey={(r) => r.useCase}
+                        searchPlaceholder="Search use cases"
+                        searchText={(r) => r.useCase}
+                        pageSize={25}
+                        emptyTitle="No feedback yet"
+                        emptyDescription="No feedback has been recorded for any use case."
+                      />
+                      {feedbackSummary.perUseCase.map((u) => (
+                        <p key={u.useCase} className="form-note">
+                          <strong>{u.useCase}:</strong> {u.recommendation}
+                        </p>
+                      ))}
+                      <p className="form-note">
+                        {feedbackSummary.note}
+                      </p>
+                    </>
+                  )}
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Per-use-case thresholds</h3>
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    Stored on the use-case row — the source of truth that
+                    evaluations, comparisons, and the rules provider read.
+                    Changing a threshold is audited; it affects the next
+                    run, never stored history.
+                  </p>
+                  {Object.values(thresholdsByUseCase).map((t) => (
+                    <p key={t.useCase} className="form-note">
+                      <strong>{t.useCase}</strong> ({t.status}):{" "}
+                      {Object.entries(t.thresholds).map(([k, v]) => `${k} ${v}`).join(" · ") || "no thresholds stored"}
+                    </p>
+                  ))}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                    <label className="filter-select" htmlFor="intel-thr-usecase">
+                      <span className="filter-select-label">Use case</span>
+                      <select
+                        id="intel-thr-usecase"
+                        className="field-input"
+                        value={thrUseCase}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setThrUseCase(v);
+                          setThrKey(THRESHOLD_KEYS[v]?.[0] ?? "minPrecision");
+                        }}
+                        disabled={thrBusy}
+                      >
+                        {Object.keys(THRESHOLD_KEYS).map((u) => (
+                          <option key={u} value={u}>{u}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="filter-select" htmlFor="intel-thr-key">
+                      <span className="filter-select-label">Threshold</span>
+                      <select
+                        id="intel-thr-key"
+                        className="field-input"
+                        value={thrKey}
+                        onChange={(e) => setThrKey(e.target.value)}
+                        disabled={thrBusy}
+                      >
+                        {(THRESHOLD_KEYS[thrUseCase] ?? []).map((k) => (
+                          <option key={k} value={k}>{k}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <TextField
+                      id="intel-thr-value"
+                      label="New value"
+                      value={thrValue}
+                      onChange={(e) => setThrValue(e.target.value)}
+                      disabled={thrBusy}
+                    />
+                    <Button disabled={thrBusy} onClick={() => void setThreshold()}>
+                      Set threshold
+                    </Button>
+                  </div>
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Model comparison</h3>
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    The rules baseline and every configured provider over
+                    the same held-out dataset, with identical harness
+                    metrics and margins against the rules baseline. A
+                    not-configured provider (laya-onnx, onnx-local) is
+                    recorded blocked with its reason — no metrics are
+                    shown for it, because none were measured.
+                  </p>
+                  {comparisons.length === 0 ? (
+                    <EmptyState
+                      title="No comparisons yet"
+                      description="No model comparisons have been run. Run one against a held-out dataset below."
+                    />
+                  ) : (
+                    <DataTable
+                      columns={comparisonColumns}
+                      rows={comparisons}
+                      rowKey={(r) => r.comparisonId}
+                      searchPlaceholder="Search comparisons"
+                      searchText={(r) => `${r.comparisonId} ${r.useCase} ${r.datasetId}`}
+                      pageSize={25}
+                      emptyTitle="No comparisons match"
+                      emptyDescription="No comparisons match the table search."
+                    />
+                  )}
+                  {selectedComparison ? (
+                    <div style={{ marginTop: 12 }}>
+                      <h4 style={{ margin: "0 0 8px" }}>Providers — {selectedComparison.comparisonId}</h4>
+                      <dl className="kv-list">
+                        {selectedComparison.results.providers.map((pr) => (
+                          <div key={pr.providerId}>
+                            <dt>{pr.providerId}</dt>
+                            <dd>
+                              {pr.status === "blocked"
+                                ? `Blocked — ${pr.blockedReason ?? "no runtime"} (not evaluated, no metrics)`
+                                : `F1 ${pr.headlineF1 === null ? "—" : pr.headlineF1.toFixed(3)} · margin ${pr.marginVsBaseline === null ? "—" : pr.marginVsBaseline.toFixed(3)} · ${pr.passed === null ? "—" : pr.passed ? "passed" : "failed"} · ${pr.rowsEvaluated} rows evaluated`}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                      <p className="form-note">{selectedComparison.notes}</p>
+                    </div>
+                  ) : null}
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                      <label className="filter-select" htmlFor="intel-cmp-usecase">
+                        <span className="filter-select-label">Use case</span>
+                        <select
+                          id="intel-cmp-usecase"
+                          className="field-input"
+                          value={cmpUseCase}
+                          onChange={(e) => setCmpUseCase(e.target.value)}
+                          disabled={cmpBusy}
+                        >
+                          {activeUseCases.map((u) => (
+                            <option key={u.useCase} value={u.useCase}>{u.useCase}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="filter-select" htmlFor="intel-cmp-dataset">
+                        <span className="filter-select-label">Held-out dataset</span>
+                        <select
+                          id="intel-cmp-dataset"
+                          className="field-input"
+                          value={cmpDatasetId}
+                          onChange={(e) => setCmpDatasetId(e.target.value)}
+                          disabled={cmpBusy}
+                        >
+                          <option value="">Select a dataset…</option>
+                          {datasets
+                            .filter((d) => d.useCase === cmpUseCase && d.split === "held-out" && d.status === "active")
+                            .map((d) => (
+                              <option key={d.datasetId} value={d.datasetId}>
+                                {d.datasetId} ({d.rowCount} rows)
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <Button disabled={cmpBusy} onClick={() => void runComparison()}>
+                        Run comparison
+                      </Button>
+                    </div>
+                  </div>
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Calibration fitting</h3>
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    Temperature scaling fitted on a calibration-split
+                    dataset (never on held-out data). Classification is
+                    not-applicable — the rules provider carries no
+                    confidence, so there is nothing to calibrate. A fitted
+                    temperature is a recorded analysis artifact; it is
+                    never applied to live decisions.
+                  </p>
+                  {calibrations.length === 0 ? (
+                    <EmptyState
+                      title="No calibrations yet"
+                      description="No calibration has been fitted. Fit one against a calibration-split dataset below."
+                    />
+                  ) : (
+                    <DataTable
+                      columns={calibrationColumns}
+                      rows={calibrations}
+                      rowKey={(r) => r.calibrationId}
+                      searchPlaceholder="Search calibrations"
+                      searchText={(r) => `${r.calibrationId} ${r.useCase} ${r.providerId} ${r.datasetId}`}
+                      pageSize={25}
+                      emptyTitle="No calibrations match"
+                      emptyDescription="No calibrations match the table search."
+                    />
+                  )}
+                  {selectedCalibration ? (
+                    <div style={{ marginTop: 12 }}>
+                      <h4 style={{ margin: "0 0 8px" }}>Calibration bins — {selectedCalibration.calibrationId}</h4>
+                      {selectedCalibration.status === "fitted" ? (
+                        <dl className="kv-list">
+                          {selectedCalibration.bins.map((b) => (
+                            <div key={b.bin}>
+                              <dt>{b.bin}</dt>
+                              <dd>
+                                n {b.n} · mean score {b.meanScore === null ? "—" : b.meanScore} · observed precision {b.observedPrecision === null ? "—" : b.observedPrecision}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      ) : (
+                        <p className="form-note">
+                          {selectedCalibration.status === "blocked"
+                            ? `Blocked — ${selectedCalibration.blockedReason ?? "no runtime"}`
+                            : selectedCalibration.notes}
+                        </p>
+                      )}
+                    </div>
+                  ) : null}
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                      <label className="filter-select" htmlFor="intel-cal-usecase">
+                        <span className="filter-select-label">Use case</span>
+                        <select
+                          id="intel-cal-usecase"
+                          className="field-input"
+                          value={calUseCase}
+                          onChange={(e) => setCalUseCase(e.target.value)}
+                          disabled={calBusy}
+                        >
+                          {activeUseCases.map((u) => (
+                            <option key={u.useCase} value={u.useCase}>{u.useCase}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="filter-select" htmlFor="intel-cal-dataset">
+                        <span className="filter-select-label">Calibration dataset</span>
+                        <select
+                          id="intel-cal-dataset"
+                          className="field-input"
+                          value={calDatasetId}
+                          onChange={(e) => setCalDatasetId(e.target.value)}
+                          disabled={calBusy}
+                        >
+                          <option value="">Select a dataset…</option>
+                          {datasets
+                            .filter((d) => d.useCase === calUseCase && d.split === "calibration" && d.status === "active")
+                            .map((d) => (
+                              <option key={d.datasetId} value={d.datasetId}>
+                                {d.datasetId} ({d.rowCount} rows)
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label className="filter-select" htmlFor="intel-cal-provider">
+                        <span className="filter-select-label">Provider</span>
+                        <select
+                          id="intel-cal-provider"
+                          className="field-input"
+                          value={calProvider}
+                          onChange={(e) => setCalProvider(e.target.value)}
+                          disabled={calBusy}
+                        >
+                          <option value="rules">rules</option>
+                          <option value="laya-onnx">laya-onnx</option>
+                          <option value="onnx-local">onnx-local</option>
+                        </select>
+                      </label>
+                      <Button disabled={calBusy} onClick={() => void fitCalibration()}>
+                        Fit calibration
+                      </Button>
+                    </div>
+                  </div>
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Change-risk gate (S-14)</h3>
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    Change risk ships only with sufficient historical data,
+                    a passed held-out evaluation, and demonstrated
+                    calibration/abstention. This section evaluates the gate
+                    against real data and records the verdict. A verdict of
+                    refused is the honest outcome until all three
+                    conditions are met — and recording a verdict never
+                    un-gates the use case.
+                  </p>
+                  {latestGateVerdict === null ? (
+                    <EmptyState
+                      title="Gate not evaluated yet"
+                      description="No gate verdict has been recorded. Evaluate the gate below."
+                    />
+                  ) : (
+                    <>
+                      <p>
+                        <Badge tone={latestGateVerdict.verdict === "met" ? "ok" : "warning"}>
+                          {gateVerdictLabel(latestGateVerdict.verdict)}
+                        </Badge>{" "}
+                        <span className="form-note">
+                          {latestGateVerdict.verdictId} · by {latestGateVerdict.evaluatedBy} · {latestGateVerdict.evaluatedAt}
+                        </span>
+                      </p>
+                      <dl className="kv-list">
+                        {latestGateVerdict.conditions.map((c) => (
+                          <div key={c.id}>
+                            <dt>{gateConditionLabel(c.id)}</dt>
+                            <dd>
+                              <Badge tone={c.met ? "ok" : "warning"}>{c.met ? "Met" : "Not met"}</Badge>{" "}
+                              {c.detail}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                      <p className="form-note">{latestGateVerdict.notes}</p>
+                      {gateVerdicts.length > 1 ? (
+                        <p className="form-note">{gateVerdicts.length - 1} earlier verdict(s) recorded.</p>
+                      ) : null}
+                    </>
+                  )}
+                  <div style={{ marginTop: 12 }}>
+                    <Button disabled={gateBusy} onClick={() => void runGate()}>
+                      Evaluate change-risk gate
+                    </Button>
+                  </div>
+                </Card>
+              </div>
             </>
           ) : (
             <div style={{ marginTop: 20 }}>
               <Card title="Model registry, datasets and evaluations">
                 <EmptyState
                   title="Admin-only sections"
-                  description="Model governance, datasets and evaluations need the intel:admin permission (Admin only). Your account does not hold it, so those sections are not shown."
+                  description="Model governance, datasets, evaluations and the Step 12 advanced-intelligence sections need the intel:admin permission (Admin only). Your account does not hold it, so those sections are not shown."
                 />
               </Card>
             </div>
