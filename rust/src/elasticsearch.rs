@@ -1074,6 +1074,42 @@ fn note_probe_success(conn: &Connection, counts: Option<Map<String, Value>>) {
         0,
         counts_json.as_deref(),
     );
+    // A successful probe is evidence the cluster is back: pending
+    // rows become due immediately instead of waiting out a backoff
+    // computed while the cluster was down (Step 11 fix — the
+    // degrade/recover test showed recovery stalling on the backoff).
+    let _ = conn.execute(
+        "UPDATE search_es_pending SET next_retry_at = ?1",
+        params![now_str()],
+    );
+}
+
+/// Recompute the cached per-type ES counts from the local version
+/// table (`search_es_doc_versions`) — the authoritative record of
+/// what the cluster holds, advanced only on successful mirror ops.
+/// Called after every successful mirror upsert/delete so
+/// `search.status` per-type counts stay fresh without a network
+/// round-trip (`health_json` must never do network I/O). Without
+/// this, counts only refreshed on probe/rebuild and went stale
+/// after ordinary mirroring (Step 11 fix).
+fn refresh_counts_from_versions(conn: &Connection) {
+    let mut counts = empty_counts();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT record_type, COUNT(*) FROM search_es_doc_versions WHERE deleted = 0 GROUP BY record_type",
+    ) {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for row in rows.flatten() {
+                counts.insert(row.0, json!(row.1));
+            }
+        }
+    }
+    let counts_json = serde_json::to_string(&Value::Object(counts)).unwrap_or_default();
+    let _ = conn.execute(
+        "UPDATE search_elasticsearch_state SET counts_json = ?1 WHERE id = 1",
+        params![counts_json],
+    );
 }
 
 /// Record a failed live observation: state unavailable, failure
@@ -1177,6 +1213,7 @@ pub fn mirror_upsert(engine: &Engine, doc: &SearchDocument) -> Result<EsMirror, 
                 "DELETE FROM search_es_pending WHERE molecule_id = ?1",
                 params![doc.molecule_id],
             );
+            refresh_counts_from_versions(conn);
             Ok(EsMirror::Applied)
         }
         Err(e) => {
@@ -1232,6 +1269,7 @@ pub fn mirror_delete(
                 "DELETE FROM search_es_pending WHERE molecule_id = ?1",
                 params![molecule_id],
             );
+            refresh_counts_from_versions(conn);
             Ok(EsMirror::Applied)
         }
         Err(e) => {
@@ -1588,7 +1626,14 @@ pub fn reconcile_es(engine: &Engine) -> Result<Value, ApiError> {
         if let Ok(Some(doc)) = build_document(&engine.conn, rt, source_id) {
             let id = es_doc_id(&doc.record_type, &doc.molecule_id);
             expected.insert(id.clone(), doc.record_version);
-            expected_meta.insert(id, (doc.record_type.clone(), doc.molecule_id.clone()));
+            // Store the SOURCE id, not the molecule id: build_document
+            // looks records up by source id (for incidents the
+            // molecule id is the human number INC-000001, the source
+            // id is the UUID — storing the number here made reconcile
+            // silently skip re-indexing numbered records, counting
+            // them missing but never restoring them. Step 11 fix,
+            // caught by the reconcile integration test.
+            expected_meta.insert(id, (doc.record_type.clone(), source_id.clone()));
         }
     }
     let mut missing: i64 = 0;
@@ -1623,8 +1668,8 @@ pub fn reconcile_es(engine: &Engine) -> Result<Value, ApiError> {
     for id in expected.keys() {
         if !es_docs.iter().any(|(eid, _, _, _)| eid == id) {
             missing += 1;
-            if let Some((rt, molecule_id)) = expected_meta.get(id) {
-                if let Ok(Some(doc)) = build_document(&engine.conn, rt, molecule_id) {
+            if let Some((rt, source_id)) = expected_meta.get(id) {
+                if let Ok(Some(doc)) = build_document(&engine.conn, rt, source_id) {
                     to_index.push(doc);
                 }
             }
@@ -1906,4 +1951,168 @@ pub fn elasticsearch_reconcile(engine: &Engine, params: &Value) -> Result<Value,
         ),
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{ParsedQuery, SearchDocument, SearchFilters};
+
+    fn empty_filters() -> SearchFilters {
+        SearchFilters {
+            state: None,
+            assignee: None,
+            owner: None,
+            category: None,
+            date_from: None,
+            date_to: None,
+        }
+    }
+
+    fn sample_doc() -> SearchDocument {
+        SearchDocument {
+            molecule_id: "inc-1".to_string(),
+            source_id: "inc-1".to_string(),
+            record_type: "incident".to_string(),
+            record_version: Some(2),
+            number: Some("INC-000001".to_string()),
+            title: "Core switch down".to_string(),
+            body: "The core switch stopped responding.".to_string(),
+            status: Some("new".to_string()),
+            assignee: Some("op1".to_string()),
+            owner: None,
+            category: Some("network.device-down".to_string()),
+            filters_json: "{\"priority\":\"P1\"}".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+            schema_version: 1,
+        }
+    }
+
+    #[test]
+    fn es_doc_id_is_deterministic_and_namespaced() {
+        assert_eq!(es_doc_id("incident", "inc-1"), "incident:inc-1");
+        assert_eq!(
+            es_doc_id("incident", "inc-1"),
+            es_doc_id("incident", "inc-1")
+        );
+        assert_ne!(es_doc_id("incident", "inc-1"), es_doc_id("change", "inc-1"));
+    }
+
+    #[test]
+    fn es_document_json_is_allow_list_only() {
+        let doc = es_document_json(&sample_doc());
+        // Only allow-listed fields exist — no number-adjacent secret
+        // fields, no raw record, no credential of any kind.
+        for key in [
+            "molecule_id",
+            "source_id",
+            "record_type",
+            "record_version",
+            "title",
+            "body",
+            "status",
+            "assignee",
+            "owner",
+            "category",
+            "filters",
+            "created_at",
+            "updated_at",
+            "mapping_version",
+        ] {
+            assert!(doc.get(key).is_some(), "missing allow-listed field {key}");
+        }
+        assert_eq!(doc["record_version"], 2);
+        assert_eq!(doc["filters"]["priority"], "P1");
+        assert_eq!(doc["mapping_version"], ES_SCHEMA_VERSION);
+        let dumped = doc.to_string();
+        assert!(!dumped.contains("password"));
+        assert!(!dumped.contains("secret"));
+        assert!(!dumped.contains("token"));
+    }
+
+    #[test]
+    fn es_mapping_json_is_strict_and_versioned() {
+        let mapping: Value = serde_json::from_str(&es_mapping_json()).unwrap();
+        assert_eq!(mapping["dynamic"], "strict");
+        assert_eq!(mapping["settings"]["number_of_shards"], 1);
+        assert_eq!(mapping["settings"]["number_of_replicas"], 0);
+        assert_eq!(mapping["mappings"]["properties"]["title"]["type"], "text");
+        assert_eq!(
+            mapping["mappings"]["properties"]["molecule_id"]["type"],
+            "keyword"
+        );
+        assert_eq!(
+            mapping["mappings"]["properties"]["filters"]["dynamic"],
+            false
+        );
+    }
+
+    #[test]
+    fn es_search_body_has_no_prefix_clause() {
+        // HONEST PARITY GAP (Step 11): FTS5 prefix `term*` has no ES
+        // v1 equivalent. The provider must never build a `prefix`
+        // query — if this test fails, the gap (and the docs) changed.
+        let parsed = ParsedQuery {
+            match_expr: String::new(),
+            terms: vec!["quok".to_string(), "core".to_string()],
+            phrases: vec!["core outage".to_string()],
+        };
+        let body = es_search_body(&parsed, &["incident".to_string()], &empty_filters(), 25);
+        let dumped = body.to_string();
+        assert!(
+            !dumped.contains("prefix"),
+            "ES body must not contain a prefix query: {dumped}"
+        );
+        // Phrases go out as match_phrase; bare terms as multi_match
+        // with fuzziness AUTO; record types as a terms filter.
+        assert!(dumped.contains("phrase"), "phrase clause missing: {dumped}");
+        assert!(dumped.contains("AUTO"), "fuzziness AUTO missing: {dumped}");
+        assert!(
+            dumped.contains("record_type"),
+            "record_type filter missing: {dumped}"
+        );
+        assert_eq!(body["size"], 25);
+        assert_eq!(body["_source"], false);
+    }
+
+    #[test]
+    fn validate_base_url_rules() {
+        // Loopback http is fine for Model B.
+        assert_eq!(
+            validate_base_url("http://127.0.0.1:9200", "b").unwrap(),
+            "http://127.0.0.1:9200"
+        );
+        // Trailing slash is stripped; default ports are kept as given.
+        assert_eq!(
+            validate_base_url("http://localhost:9200/", "b").unwrap(),
+            "http://localhost:9200"
+        );
+        // Plaintext to a non-loopback host is refused (any model).
+        assert!(validate_base_url("http://192.168.1.10:9200", "b").is_err());
+        assert!(validate_base_url("http://192.168.1.10:9200", "a").is_err());
+        // Non-loopback URL refused for Model B even over https.
+        assert!(validate_base_url("https://es.example.com:9200", "b").is_err());
+        // https to a non-loopback host is allowed for Model A only.
+        assert_eq!(
+            validate_base_url("https://es.example.com:9200", "a").unwrap(),
+            "https://es.example.com:9200"
+        );
+        // Userinfo, path, query, fragment, and non-http(s) refused.
+        assert!(validate_base_url("http://user:pass@127.0.0.1:9200", "b").is_err());
+        assert!(validate_base_url("http://127.0.0.1:9200/es", "b").is_err());
+        assert!(validate_base_url("http://127.0.0.1:9200?x=1", "b").is_err());
+        assert!(validate_base_url("http://127.0.0.1:9200#frag", "b").is_err());
+        assert!(validate_base_url("ftp://127.0.0.1:9200", "b").is_err());
+        assert!(validate_base_url("127.0.0.1:9200", "b").is_err());
+        assert!(validate_base_url("", "b").is_err());
+    }
+
+    #[test]
+    fn degraded_notice_is_verbatim_d10() {
+        assert_eq!(
+            ES_DEGRADED_NOTICE,
+            "search degraded — Elasticsearch unavailable"
+        );
+    }
 }
