@@ -234,6 +234,7 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "chosenSource", "chosenValue", "conflictId", "resolution", "attribute", "itemId",
         "dependsOn", "name", "field", "localValue", "externalValue", "ownership", "fromStatus",
         "toStatus", "retiredBy", "retiredAt", "discoverySource", "confidence", "ownerId",
+        "supersededBy",
         "ownerGroup", "criticality", "className", "parentClass", "version",
     ];
     const SLA_APPROVAL_KNOWLEDGE: &[&str] = &[
@@ -243,20 +244,21 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "expiredAt", "revokedBy", "publishedBy", "authorId", "linkedRecordIds", "reviewerId", "category",
         "reviewDueAt", "feedbackId", "helpful", "assignmentGroup", "managerId", "warningPercent",
         "warningThresholdPercent", "riskThresholdPercent", "pausedMinutes", "pauseStartedAt",
+        "slaPaused",
         "resumeAt", "entityId", "entityType",
     ];
     const SECURITY_NETWORK: &[&str] = &[
         "username", "roles", "displayName", "service", "name", "address", "enabled",
         "clientId", "secretId", "secretName", "rotatedAt", "kind", "reference", "groupId",
-        "members", "reasonCode", "sessionId", "actorId", "policyKind", "policyName",
-        "mfaMethod", "lockoutMinutes", "failedAttempts", "threshold",
+        "members", "reasonCode", "sessionId", "actorId", "policyKind", "policyId", "policyName",
+        "mfaMethod", "lockoutMinutes", "failedAttempts", "threshold", "permissions",
     ];
     const NOTIFICATION: &[&str] = &[
         "recipientType", "recipientId", "subjectRef", "triggerEventType", "triggerEventId",
         "channel",
     ];
     const CUSTOMFIELD: &[&str] = &[
-        "definitionId", "key", "label", "fieldType", "recordType", "definitionVersion",
+        "definitionId", "fieldKey", "label", "fieldType", "recordType", "definitionVersion",
         "checked", "valid", "invalidCount", "required", "options", "minValue", "maxValue",
         "deprecatedBy",
     ];
@@ -374,7 +376,8 @@ const COMMON_KEYS: &[&str] = &[
     "toState", "fromLifecycle", "toLifecycle", "fromLifecycleState", "toLifecycleState",
     "deleted", "deletedBy", "createdBy", "createdAt", "updatedAt", "action", "operation",
     "status", "result", "resolvedBy", "closedBy", "cancelledBy", "reopenedBy", "requestedBy",
-    "changeId", "changeNumber", "reopenCount", "resolutionCode", "decidedBy",
+    "changeId", "changeNumber", "reopenCount", "resolutionCode", "decidedBy", "fieldKey",
+    "definitionId", "definitionVersion",
 ];
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,8 @@ use crate::{
     crypto,
     engine::{now, now_str, Engine, ALL_PERMISSIONS, BUILTIN_ROLES},
     error::{ApiError, ErrorCode},
+    events::{actor_for_username, emit_aaa, emit_aaa_actor},
+    itsm::in_tx,
 };
 
 fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
@@ -90,6 +92,52 @@ fn record_security_event(
         "INSERT INTO security_events(id, event_type, severity, actor, detail, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![crypto::new_uuid(), event_type, severity, actor, detail, now_str()],
     );
+}
+
+/// Active session ids for a user (optionally excluding one session).
+/// Read BEFORE a revoke, so each session the revoke actually ends gets
+/// its own `molecule.security.session_revoked` event (the revoke
+/// helpers return no ids). Only `active` sessions are listed: revoking
+/// an already-revoked session changes nothing and emits nothing.
+fn active_session_ids(
+    engine: &Engine,
+    username: &str,
+    except_id: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id FROM sessions WHERE username = ?1 AND state = 'active' AND (?2 IS NULL OR id != ?2)",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![username, except_id], |r| r.get::<_, String>(0))
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(out)
+}
+
+/// Emit one `session_revoked` event for a session id, as the given
+/// (session) actor. The caller runs this inside the same transaction
+/// as the revoke itself.
+fn emit_session_revoked(
+    engine: &Engine,
+    actor: &crate::engine::SessionCtx,
+    username: &str,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    emit_aaa(
+        engine,
+        "molecule.security.session_revoked",
+        "session",
+        session_id,
+        actor,
+        json!({"sessionId": session_id, "username": username}),
+    )?;
+    Ok(())
 }
 
 fn default_service_config(service: &str) -> Value {
@@ -391,33 +439,21 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             }))
         }
         "health.list" => {
-            // ITSM outbox health (Step 2): pending / dead-letter counts,
-            // computed live from the outbox table; no secrets involved.
-            let (pending, dead_letter): (i64, i64) = (
-                engine
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'pending'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0),
-                engine
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'dead_letter'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0),
-            );
+            // Step 5: dispatcher + kafka-producer entries, and the
+            // itsm-outbox entry now carries DLQ counts + oldest
+            // pending age (events::outbox_health_detail).
+            let dispatcher = crate::events::dispatcher_health(&engine.conn);
+            let kafka = crate::events::kafka_health(&engine.conn);
+            let outbox_detail = crate::events::outbox_health_detail(&engine.conn);
             Ok(json!([
                 {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
                 {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
                 {"service": "secret-store", "state": engine.secret_store.as_str(), "detail": engine.secret_store_detail, "lastCheckedAt": now_str()},
                 {"service": "tacacs-server", "state": "not-implemented", "detail": "TACACS+ protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
                 {"service": "radius-server", "state": "not-implemented", "detail": "RADIUS protocol server is not implemented in this phase; configuration and client registry only.", "lastCheckedAt": now_str()},
-                {"service": "itsm-outbox", "state": "running", "detail": format!("ITSM local outbox: {pending} pending events, {dead_letter} dead-letter."), "lastCheckedAt": now_str()},
+                {"service": "itsm-outbox", "state": "running", "detail": outbox_detail, "lastCheckedAt": now_str()},
+                {"service": "event-dispatcher", "state": dispatcher["state"], "detail": dispatcher["detail"], "lastCheckedAt": now_str()},
+                {"service": "kafka-producer", "state": kafka["state"], "detail": kafka["detail"], "lastCheckedAt": now_str()},
             ]))
         }
 
@@ -428,10 +464,23 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "auth.logout" => {
             let ctx = engine.require_session(params, method, None)?;
             let token = p_str(params, "sessionId")?;
-            let _ = engine.conn.execute(
-                "UPDATE sessions SET state = 'revoked' WHERE token_hash = ?1",
-                params![crypto::token_hash(token)],
-            );
+            // The session being logged out is the caller's own: its id
+            // is the session id, and the event names the caller.
+            let session_id = ctx.id.clone();
+            let changed = in_tx(engine, |engine| {
+                let changed = engine
+                    .conn
+                    .execute(
+                        "UPDATE sessions SET state = 'revoked' WHERE token_hash = ?1",
+                        params![crypto::token_hash(token)],
+                    )
+                    .map_err(ApiError::from)?;
+                if changed > 0 {
+                    emit_session_revoked(engine, &ctx, &ctx.username, &session_id)?;
+                }
+                Ok(changed)
+            })?;
+            let _ = changed;
             let _ = engine.audit(&ctx.username, "auth.logout", &ctx.username, "success", "");
             Ok(Value::Null)
         }
@@ -454,9 +503,16 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "users.revokeSessions" => {
             let ctx = engine.require_session(params, method, Some("user:admin"))?;
             let username = p_str(params, "username")?.to_string();
-            engine
-                .revoke_sessions_for_user(&username, None)
-                .map_err(ApiError::from)?;
+            let revoked = active_session_ids(engine, &username, None)?;
+            in_tx(engine, |engine| {
+                engine
+                    .revoke_sessions_for_user(&username, None)
+                    .map_err(ApiError::from)?;
+                for sid in &revoked {
+                    emit_session_revoked(engine, &ctx, &username, sid)?;
+                }
+                Ok(())
+            })?;
             let _ = engine.audit(
                 &ctx.username,
                 "users.revokeSessions",
@@ -592,7 +648,20 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 .cloned()
                 .unwrap_or(Value::Null)
                 .to_string();
-            Engine::set_setting(&engine.conn, &key, &value).map_err(ApiError::from)?;
+            in_tx(engine, |engine| {
+                Engine::set_setting(&engine.conn, &key, &value).map_err(ApiError::from)?;
+                // The value is never emitted: settings may hold
+                // sensitive configuration.
+                emit_aaa(
+                    engine,
+                    "molecule.security.settings_changed",
+                    "settings",
+                    &key,
+                    &ctx,
+                    json!({"name": key}),
+                )?;
+                Ok(())
+            })?;
             let _ = engine.audit(&ctx.username, "settings.set", &key, "success", "");
             Ok(
                 json!({"key": key, "value": serde_json::from_str::<Value>(&value).unwrap_or(Value::Null)}),
@@ -863,21 +932,34 @@ fn setup_first_admin(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     };
     let codes = crypto::new_recovery_codes(policy.recovery_codes_count);
     let code_hashes = crypto::hash_recovery_codes(&codes).map_err(ApiError::from)?;
-    engine
-        .conn
-        .execute(
-            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', '[\"Admin\"]', ?7, NULL, 0, NULL)",
-            params![
-                username,
-                display_name,
-                password_hash,
-                mfa_secret_enc,
-                if enable_mfa { 1 } else { 0 },
-                serde_json::to_string(&code_hashes).map_err(ApiError::from)?,
-                now_str(),
-            ],
-        )
-        .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', '[\"Admin\"]', ?7, NULL, 0, NULL)",
+                params![
+                    username,
+                    display_name,
+                    password_hash,
+                    mfa_secret_enc,
+                    if enable_mfa { 1 } else { 0 },
+                    serde_json::to_string(&code_hashes).map_err(ApiError::from)?,
+                    now_str(),
+                ],
+            )
+            .map_err(ApiError::from)?;
+        // The first admin is created with no session: the actor is the
+        // new admin themselves (system bootstrap).
+        emit_aaa_actor(
+            engine,
+            "molecule.security.user_created",
+            "user",
+            &username,
+            actor_for_username(&username),
+            json!({"username": username, "roles": ["Admin"], "displayName": display_name}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&username, "auth.setupFirstAdmin", &username, "success", "");
     let mut out = json!({"username": username, "recoveryCodes": codes});
     if let Some(b32) = totp_secret_b32 {
@@ -909,6 +991,18 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 "failure",
                 "invalid credentials",
             );
+            // No state change here, so the event is best-effort: the
+            // audit row above is the authoritative record of the
+            // attempt. (State-changing login paths emit inside the
+            // same transaction as the change.)
+            let _ = emit_aaa_actor(
+                engine,
+                "molecule.security.login_failed",
+                "user",
+                &username,
+                actor_for_username(&username),
+                json!({"username": username, "reasonCode": "invalid-credentials"}),
+            );
             return Err(generic());
         }
     };
@@ -919,6 +1013,14 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &username,
             "failure",
             "account not active",
+        );
+        let _ = emit_aaa_actor(
+            engine,
+            "molecule.security.login_failed",
+            "user",
+            &username,
+            actor_for_username(&username),
+            json!({"username": username, "reasonCode": "account-disabled"}),
         );
         return Err(ApiError::new(
             ErrorCode::AccountDisabled,
@@ -934,6 +1036,14 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                     &username,
                     "failure",
                     "account locked",
+                );
+                let _ = emit_aaa_actor(
+                    engine,
+                    "molecule.security.login_failed",
+                    "user",
+                    &username,
+                    actor_for_username(&username),
+                    json!({"username": username, "reasonCode": "account-locked"}),
                 );
                 return Err(ApiError::new(
                     ErrorCode::AccountLocked,
@@ -958,10 +1068,33 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 &format!("Account locked after {failed} failed login attempts."),
             );
         }
-        let _ = engine.conn.execute(
-            "UPDATE users SET failed_attempts = ?1, locked_until = ?2 WHERE username = ?3",
-            params![failed, locked_until, username],
-        );
+        // Counter bump + failure event (+ lockout event on the
+        // transition to locked) commit or roll back together.
+        in_tx(engine, |engine| {
+            let _ = engine.conn.execute(
+                "UPDATE users SET failed_attempts = ?1, locked_until = ?2 WHERE username = ?3",
+                params![failed, locked_until, username],
+            );
+            emit_aaa_actor(
+                engine,
+                "molecule.security.login_failed",
+                "user",
+                &username,
+                actor_for_username(&username),
+                json!({"username": username, "reasonCode": "invalid-credentials", "failedAttempts": failed}),
+            )?;
+            if locked_until.is_some() {
+                emit_aaa_actor(
+                    engine,
+                    "molecule.security.account_locked",
+                    "user",
+                    &username,
+                    actor_for_username(&username),
+                    json!({"username": username, "reasonCode": "lockout-threshold", "failedAttempts": failed, "threshold": policy.lockout_threshold, "lockoutMinutes": policy.lockout_minutes}),
+                )?;
+            }
+            Ok(())
+        })?;
         let _ = engine.audit(
             &username,
             "auth.login",
@@ -977,11 +1110,31 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         }
         return Err(generic());
     }
-    // Success: reset failure counters, record login time.
-    let _ = engine.conn.execute(
-        "UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1 WHERE username = ?2",
-        params![now_str(), username],
-    );
+    // Success: reset failure counters, record login time, create the
+    // session — and, for users without MFA, emit login_succeeded — all
+    // in one transaction. With MFA the login is not complete yet: the
+    // success event fires at mfa_challenge instead.
+    let mfa_pending = user.mfa_enabled;
+    let (_id, token) = in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1 WHERE username = ?2",
+            params![now_str(), username],
+        );
+        let created = engine
+            .create_session(&username, "password", false, mfa_pending, &policy)
+            .map_err(ApiError::from)?;
+        if !mfa_pending {
+            emit_aaa_actor(
+                engine,
+                "molecule.security.login_succeeded",
+                "user",
+                &username,
+                actor_for_username(&username),
+                json!({"username": username, "mfaMethod": "password"}),
+            )?;
+        }
+        Ok(created)
+    })?;
     let permissions = engine
         .permissions_for_roles(&user.roles)
         .map_err(ApiError::from)?;
@@ -991,10 +1144,7 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .any(|r| user.roles.contains(r))
         && !user.mfa_enabled;
     let _ = engine.audit(&username, "auth.login", &username, "success", "");
-    if user.mfa_enabled {
-        let (_id, token) = engine
-            .create_session(&username, "password", false, true, &policy)
-            .map_err(ApiError::from)?;
+    if mfa_pending {
         Ok(login_response(
             None,
             Some(&token),
@@ -1004,9 +1154,6 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             mfa_setup_required,
         ))
     } else {
-        let (_id, token) = engine
-            .create_session(&username, "password", false, false, &policy)
-            .map_err(ApiError::from)?;
         Ok(login_response(
             Some(&token),
             None,
@@ -1057,7 +1204,20 @@ fn mfa_challenge(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&expires_at) {
         if now() > exp.with_timezone(&chrono::Utc) {
-            let _ = engine.revoke_session_by_id(&id);
+            // Expired MFA session is revoked as system cleanup; the
+            // actor is the session's user (no session exists yet).
+            let _ = in_tx(engine, |engine| {
+                engine.revoke_session_by_id(&id).map_err(ApiError::from)?;
+                emit_aaa_actor(
+                    engine,
+                    "molecule.security.session_revoked",
+                    "session",
+                    &id,
+                    actor_for_username(&username),
+                    json!({"sessionId": id, "username": username}),
+                )?;
+                Ok(())
+            });
             return Err(ApiError::new(
                 ErrorCode::SessionExpired,
                 "MFA session expired",
@@ -1111,12 +1271,31 @@ fn mfa_challenge(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &username,
             "Failed MFA challenge.",
         );
+        let _ = emit_aaa_actor(
+            engine,
+            "molecule.security.login_failed",
+            "user",
+            &username,
+            actor_for_username(&username),
+            json!({"username": username, "reasonCode": "mfa-invalid", "mfaMethod": method}),
+        );
         return Err(ApiError::new(ErrorCode::MfaInvalid, "Invalid MFA code"));
     }
-    let _ = engine.conn.execute(
-        "UPDATE sessions SET pending = 0, mfa_verified = 1, auth_method = 'password+mfa', last_activity_at = ?1 WHERE id = ?2",
-        params![now_str(), id],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE sessions SET pending = 0, mfa_verified = 1, auth_method = 'password+mfa', last_activity_at = ?1 WHERE id = ?2",
+            params![now_str(), id],
+        );
+        emit_aaa_actor(
+            engine,
+            "molecule.security.login_succeeded",
+            "user",
+            &username,
+            actor_for_username(&username),
+            json!({"username": username, "mfaMethod": method}),
+        )?;
+        Ok(())
+    })?;
     let permissions = engine
         .permissions_for_roles(&user.roles)
         .map_err(ApiError::from)?;
@@ -1158,14 +1337,30 @@ fn change_password(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         ));
     }
     let hash = crypto::hash_password(&new).map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "UPDATE users SET password_hash = ?1 WHERE username = ?2",
-        params![hash, ctx.username],
-    );
-    // Revoke all other sessions; the current one stays valid.
-    engine
-        .revoke_sessions_for_user(&ctx.username, Some(&ctx.id))
-        .map_err(ApiError::from)?;
+    // Revoke all other sessions; the current one stays valid. The ids
+    // are read first so each revoked session gets its own event.
+    let revoked = active_session_ids(engine, &ctx.username, Some(&ctx.id))?;
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+            params![hash, ctx.username],
+        );
+        engine
+            .revoke_sessions_for_user(&ctx.username, Some(&ctx.id))
+            .map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.password_changed",
+            "user",
+            &ctx.username,
+            &ctx,
+            json!({"username": ctx.username}),
+        )?;
+        for sid in &revoked {
+            emit_session_revoked(engine, &ctx, &ctx.username, sid)?;
+        }
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "auth.changePassword",
@@ -1181,10 +1376,21 @@ fn setup_mfa(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let secret = crypto::new_totp_secret();
     let b32 = crypto::totp_secret_base32(&secret);
     let enc = engine.encrypt_value(&secret).map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "UPDATE users SET mfa_secret_enc = ?1 WHERE username = ?2",
-        params![enc, ctx.username],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET mfa_secret_enc = ?1 WHERE username = ?2",
+            params![enc, ctx.username],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.mfa_changed",
+            "user",
+            &ctx.username,
+            &ctx,
+            json!({"username": ctx.username, "mfaMethod": "totp", "action": "setup-started"}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "auth.setupMfa", &ctx.username, "success", "");
     Ok(json!({
         "totpSecret": b32,
@@ -1209,13 +1415,24 @@ fn verify_mfa_setup(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
     }
     let codes = crypto::new_recovery_codes(policy.recovery_codes_count);
     let hashes = crypto::hash_recovery_codes(&codes).map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "UPDATE users SET mfa_enabled = 1, recovery_codes_json = ?1 WHERE username = ?2",
-        params![
-            serde_json::to_string(&hashes).map_err(ApiError::from)?,
-            ctx.username
-        ],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET mfa_enabled = 1, recovery_codes_json = ?1 WHERE username = ?2",
+            params![
+                serde_json::to_string(&hashes).map_err(ApiError::from)?,
+                ctx.username
+            ],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.mfa_changed",
+            "user",
+            &ctx.username,
+            &ctx,
+            json!({"username": ctx.username, "mfaMethod": "totp", "action": "enabled"}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "auth.verifyMfaSetup",
@@ -1242,13 +1459,24 @@ fn regenerate_recovery_codes(engine: &Engine, params: &Value) -> Result<Value, A
     }
     let codes = crypto::new_recovery_codes(policy.recovery_codes_count);
     let hashes = crypto::hash_recovery_codes(&codes).map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "UPDATE users SET recovery_codes_json = ?1 WHERE username = ?2",
-        params![
-            serde_json::to_string(&hashes).map_err(ApiError::from)?,
-            ctx.username
-        ],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET recovery_codes_json = ?1 WHERE username = ?2",
+            params![
+                serde_json::to_string(&hashes).map_err(ApiError::from)?,
+                ctx.username
+            ],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.recovery_codes_regenerated",
+            "user",
+            &ctx.username,
+            &ctx,
+            json!({"username": ctx.username}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "auth.regenerateRecoveryCodes",
@@ -1293,16 +1521,27 @@ fn users_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         )));
     }
     let hash = crypto::hash_password(&password).map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES (?1, ?2, ?3, NULL, 0, '[]', 'active', ?4, ?5, NULL, 0, NULL)",
-        params![
-            username,
-            display_name,
-            hash,
-            serde_json::to_string(&roles).map_err(ApiError::from)?,
-            now_str(),
-        ],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES (?1, ?2, ?3, NULL, 0, '[]', 'active', ?4, ?5, NULL, 0, NULL)",
+            params![
+                username,
+                display_name,
+                hash,
+                serde_json::to_string(&roles).map_err(ApiError::from)?,
+                now_str(),
+            ],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.user_created",
+            "user",
+            &username,
+            &ctx,
+            json!({"username": username, "roles": roles, "displayName": display_name}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "users.create", &username, "success", "");
     user_summary_json(engine, &username)
 }
@@ -1310,36 +1549,30 @@ fn users_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "users.update", Some("user:admin"))?;
     let username = p_str(params, "username")?.to_string();
-    let existing = engine
+    let _existing = engine
         .get_user(&username)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::unknown(format!("User not found: {username}")))?;
-    if let Some(display_name) = p_opt_str(params, "displayName") {
-        let _ = engine.conn.execute(
-            "UPDATE users SET display_name = ?1 WHERE username = ?2",
-            params![display_name, username],
-        );
-    }
-    if let Some(roles_v) = params.get("roles") {
-        let roles: Vec<String> = serde_json::from_value(roles_v.clone())
-            .map_err(|_| ApiError::validation("roles must be an array of role names"))?;
-        if roles.is_empty() || !engine.roles_exist(&roles).map_err(ApiError::from)? {
-            return Err(ApiError::validation("One or more roles do not exist"));
+    // Validate everything before touching state, then apply all field
+    // updates, session revokes, and the user_updated event in one
+    // transaction. (Step 5: the old code swallowed UPDATE errors with
+    // `let _ =` and ran each update in its own autocommit — a failed
+    // update still returned success. Errors now surface.)
+    let new_display_name = p_opt_str(params, "displayName").map(|s| s.to_string());
+    let new_roles: Option<Vec<String>> = match params.get("roles") {
+        Some(roles_v) => {
+            let roles: Vec<String> = serde_json::from_value(roles_v.clone())
+                .map_err(|_| ApiError::validation("roles must be an array of role names"))?;
+            if roles.is_empty() || !engine.roles_exist(&roles).map_err(ApiError::from)? {
+                return Err(ApiError::validation("One or more roles do not exist"));
+            }
+            Some(roles)
         }
-        let _ = engine.conn.execute(
-            "UPDATE users SET roles_json = ?1 WHERE username = ?2",
-            params![
-                serde_json::to_string(&roles).map_err(ApiError::from)?,
-                username
-            ],
-        );
-        // Role change revokes the user's sessions (contract).
-        engine
-            .revoke_sessions_for_user(&username, None)
-            .map_err(ApiError::from)?;
-    }
-    if let Some(status) = p_opt_str(params, "status") {
-        if !["active", "suspended", "disabled"].contains(&status) {
+        None => None,
+    };
+    let new_status = p_opt_str(params, "status").map(|s| s.to_string());
+    if let Some(status) = &new_status {
+        if !["active", "suspended", "disabled"].contains(&status.as_str()) {
             return Err(ApiError::validation(
                 "status must be active, suspended or disabled",
             ));
@@ -1349,18 +1582,83 @@ fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         if status != "active" {
             ensure_not_last_active_admin(engine, &username)?;
         }
-        let _ = engine.conn.execute(
-            "UPDATE users SET status = ?1 WHERE username = ?2",
-            params![status, username],
-        );
-        if status != "active" {
+    }
+    let mut changed: Vec<&str> = Vec::new();
+    if new_display_name.is_some() {
+        changed.push("displayName");
+    }
+    if new_roles.is_some() {
+        changed.push("roles");
+    }
+    if new_status.is_some() {
+        changed.push("status");
+    }
+    // Role change or deactivation revokes the user's sessions
+    // (contract) — read the ids first so each gets its own event.
+    let must_revoke = new_roles.is_some()
+        || matches!(new_status.as_deref(), Some(s) if s != "active");
+    let revoked = if must_revoke {
+        active_session_ids(engine, &username, None)?
+    } else {
+        Vec::new()
+    };
+    in_tx(engine, |engine| {
+        if let Some(display_name) = &new_display_name {
+            engine
+                .conn
+                .execute(
+                    "UPDATE users SET display_name = ?1 WHERE username = ?2",
+                    params![display_name, username],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(roles) = &new_roles {
+            engine
+                .conn
+                .execute(
+                    "UPDATE users SET roles_json = ?1 WHERE username = ?2",
+                    params![
+                        serde_json::to_string(roles).map_err(ApiError::from)?,
+                        username
+                    ],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(status) = &new_status {
+            engine
+                .conn
+                .execute(
+                    "UPDATE users SET status = ?1 WHERE username = ?2",
+                    params![status, username],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if must_revoke {
             engine
                 .revoke_sessions_for_user(&username, None)
                 .map_err(ApiError::from)?;
+            for sid in &revoked {
+                emit_session_revoked(engine, &ctx, &username, sid)?;
+            }
         }
-    }
+        let mut payload = json!({"username": username, "changedFields": changed});
+        if let Some(roles) = &new_roles {
+            payload["roles"] = json!(roles);
+        }
+        if let Some(status) = &new_status {
+            payload["status"] = json!(status);
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.user_updated",
+            "user",
+            &username,
+            &ctx,
+            payload,
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "users.update", &username, "success", "");
-    let _ = existing;
     user_summary_json(engine, &username)
 }
 
@@ -1410,15 +1708,37 @@ fn users_set_status(engine: &Engine, params: &Value, status: &str) -> Result<Val
     if status != "active" {
         ensure_not_last_active_admin(engine, &username)?;
     }
-    let _ = engine.conn.execute(
-        "UPDATE users SET status = ?1 WHERE username = ?2",
-        params![status, username],
-    );
-    if status != "active" {
+    let revoked = if status != "active" {
+        active_session_ids(engine, &username, None)?
+    } else {
+        Vec::new()
+    };
+    in_tx(engine, |engine| {
         engine
-            .revoke_sessions_for_user(&username, None)
+            .conn
+            .execute(
+                "UPDATE users SET status = ?1 WHERE username = ?2",
+                params![status, username],
+            )
             .map_err(ApiError::from)?;
-    }
+        if status != "active" {
+            engine
+                .revoke_sessions_for_user(&username, None)
+                .map_err(ApiError::from)?;
+            for sid in &revoked {
+                emit_session_revoked(engine, &ctx, &username, sid)?;
+            }
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.user_updated",
+            "user",
+            &username,
+            &ctx,
+            json!({"username": username, "changedFields": ["status"], "status": status}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, method, &username, "success", "");
     user_summary_json(engine, &username)
 }
@@ -1487,16 +1807,33 @@ fn roles_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if exists > 0 {
         return Err(ApiError::validation(format!("Role already exists: {name}")));
     }
-    let _ = engine.conn.execute(
-        "INSERT INTO roles(name, display_name, builtin, description) VALUES (?1, ?2, 0, ?3)",
-        params![name, name, description],
-    );
-    for p in &permissions {
-        let _ = engine.conn.execute(
-            "INSERT INTO role_permissions(role, permission) VALUES (?1, ?2)",
-            params![name, p],
-        );
-    }
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO roles(name, display_name, builtin, description) VALUES (?1, ?2, 0, ?3)",
+                params![name, name, description],
+            )
+            .map_err(ApiError::from)?;
+        for p in &permissions {
+            engine
+                .conn
+                .execute(
+                    "INSERT INTO role_permissions(role, permission) VALUES (?1, ?2)",
+                    params![name, p],
+                )
+                .map_err(ApiError::from)?;
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.role_created",
+            "role",
+            &name,
+            &ctx,
+            json!({"name": name, "permissions": permissions}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "roles.create", &name, "success", "");
     Ok(
         json!({"name": name, "displayName": name, "builtin": false, "description": description, "permissions": permissions}),
@@ -1519,32 +1856,70 @@ fn roles_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         Some(b) => b != 0,
         None => return Err(ApiError::unknown(format!("Role not found: {name}"))),
     };
-    if let Some(description) = p_opt_str(params, "description") {
-        let _ = engine.conn.execute(
-            "UPDATE roles SET description = ?1 WHERE name = ?2",
-            params![description, name],
-        );
-    }
-    if let Some(perms_v) = params.get("permissions") {
-        if builtin {
-            return Err(ApiError::validation(
-                "Built-in roles cannot have their permissions changed",
-            ));
+    let new_description = p_opt_str(params, "description").map(|s| s.to_string());
+    let new_permissions: Option<Vec<String>> = match params.get("permissions") {
+        Some(perms_v) => {
+            if builtin {
+                return Err(ApiError::validation(
+                    "Built-in roles cannot have their permissions changed",
+                ));
+            }
+            let permissions: Vec<String> = serde_json::from_value(perms_v.clone())
+                .map_err(|_| ApiError::validation("permissions must be an array"))?;
+            validate_permissions(&permissions)?;
+            Some(permissions)
         }
-        let permissions: Vec<String> = serde_json::from_value(perms_v.clone())
-            .map_err(|_| ApiError::validation("permissions must be an array"))?;
-        validate_permissions(&permissions)?;
-        let _ = engine.conn.execute(
-            "DELETE FROM role_permissions WHERE role = ?1",
-            params![name],
-        );
-        for p in &permissions {
-            let _ = engine.conn.execute(
-                "INSERT INTO role_permissions(role, permission) VALUES (?1, ?2)",
-                params![name, p],
-            );
-        }
+        None => None,
+    };
+    let mut changed: Vec<&str> = Vec::new();
+    if new_description.is_some() {
+        changed.push("description");
     }
+    if new_permissions.is_some() {
+        changed.push("permissions");
+    }
+    in_tx(engine, |engine| {
+        if let Some(description) = &new_description {
+            engine
+                .conn
+                .execute(
+                    "UPDATE roles SET description = ?1 WHERE name = ?2",
+                    params![description, name],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(permissions) = &new_permissions {
+            engine
+                .conn
+                .execute(
+                    "DELETE FROM role_permissions WHERE role = ?1",
+                    params![name],
+                )
+                .map_err(ApiError::from)?;
+            for p in permissions {
+                engine
+                    .conn
+                    .execute(
+                        "INSERT INTO role_permissions(role, permission) VALUES (?1, ?2)",
+                        params![name, p],
+                    )
+                    .map_err(ApiError::from)?;
+            }
+        }
+        let mut payload = json!({"name": name, "changedFields": changed});
+        if let Some(permissions) = &new_permissions {
+            payload["permissions"] = json!(permissions);
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.role_updated",
+            "role",
+            &name,
+            &ctx,
+            payload,
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "roles.update", &name, "success", "");
     let roles = list_roles(engine)?;
     roles
@@ -1592,13 +1967,28 @@ fn roles_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "Role is assigned to {in_use} user(s) and cannot be deleted"
         )));
     }
-    let _ = engine.conn.execute(
-        "DELETE FROM role_permissions WHERE role = ?1",
-        params![name],
-    );
-    let _ = engine
-        .conn
-        .execute("DELETE FROM roles WHERE name = ?1", params![name]);
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "DELETE FROM role_permissions WHERE role = ?1",
+                params![name],
+            )
+            .map_err(ApiError::from)?;
+        engine
+            .conn
+            .execute("DELETE FROM roles WHERE name = ?1", params![name])
+            .map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.role_deleted",
+            "role",
+            &name,
+            &ctx,
+            json!({"name": name}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "roles.delete", &name, "success", "");
     Ok(json!({"deleted": true}))
 }
@@ -1666,13 +2056,33 @@ fn sessions_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if !own && !ctx.has("session:revoke") {
         return Err(ApiError::denied("Missing permission: session:revoke"));
     }
-    let changed = engine
+    // The id may be a session id or a raw token (token_hash match);
+    // resolve the owner first so the event names the right user.
+    let owner: Option<(String, String)> = engine
         .conn
-        .execute(
-            "UPDATE sessions SET state = 'revoked' WHERE id = ?1 OR token_hash = ?2",
+        .query_row(
+            "SELECT id, username FROM sessions WHERE id = ?1 OR token_hash = ?2",
             params![id, crypto::token_hash(&id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .optional()
         .map_err(ApiError::from)?;
+    let Some((session_id, owner)) = owner else {
+        return Err(ApiError::unknown(format!("Session not found: {id}")));
+    };
+    let changed = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute(
+                "UPDATE sessions SET state = 'revoked' WHERE id = ?1",
+                params![session_id],
+            )
+            .map_err(ApiError::from)?;
+        if changed > 0 {
+            emit_session_revoked(engine, &ctx, &owner, &session_id)?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(ApiError::unknown(format!("Session not found: {id}")));
     }
@@ -1684,16 +2094,46 @@ fn sessions_revoke_all(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let ctx = engine.require_session(params, "sessions.revokeAll", Some("session:revoke"))?;
     match p_opt_str(params, "username") {
         Some(username) => {
-            engine
-                .revoke_sessions_for_user(username, Some(&ctx.id))
-                .map_err(ApiError::from)?;
+            let revoked = active_session_ids(engine, username, Some(&ctx.id))?;
+            in_tx(engine, |engine| {
+                engine
+                    .revoke_sessions_for_user(username, Some(&ctx.id))
+                    .map_err(ApiError::from)?;
+                for sid in &revoked {
+                    emit_session_revoked(engine, &ctx, username, sid)?;
+                }
+                Ok(())
+            })?;
             let _ = engine.audit(&ctx.username, "sessions.revokeAll", username, "success", "");
         }
         None => {
-            let _ = engine.conn.execute(
-                "UPDATE sessions SET state = 'revoked' WHERE id != ?1 AND state = 'active'",
-                params![ctx.id],
-            );
+            // Every other active session on the instance.
+            let revoked: Vec<(String, String)> = {
+                let mut stmt = engine
+                    .conn
+                    .prepare("SELECT id, username FROM sessions WHERE id != ?1 AND state = 'active'")
+                    .map_err(ApiError::from)?;
+                let rows = stmt
+                    .query_map(params![ctx.id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(ApiError::from)?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r.map_err(ApiError::from)?);
+                }
+                v
+            };
+            in_tx(engine, |engine| {
+                let _ = engine.conn.execute(
+                    "UPDATE sessions SET state = 'revoked' WHERE id != ?1 AND state = 'active'",
+                    params![ctx.id],
+                );
+                for (sid, owner) in &revoked {
+                    emit_session_revoked(engine, &ctx, owner, sid)?;
+                }
+                Ok(())
+            })?;
             let _ = engine.audit(&ctx.username, "sessions.revokeAll", "", "success", "");
         }
     }
@@ -1811,7 +2251,18 @@ fn policies_set_auth(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         }
         policy.mfa_required_roles = roles;
     }
-    engine.set_auth_policy(&policy).map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine.set_auth_policy(&policy).map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.policy_changed",
+            "policy",
+            "auth",
+            &ctx,
+            json!({"policyKind": "auth", "policyId": "auth"}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "policies.setAuth", "", "success", "");
     serde_json::to_value(policy).map_err(ApiError::from)
 }
@@ -1855,14 +2306,28 @@ fn aaa_policy_create(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let description = p_opt_str(params, "description").unwrap_or("").to_string();
     let rules = params.get("rules").cloned().unwrap_or(json!({}));
     let id = crypto::new_uuid();
-    let r = engine.conn.execute(
-        "INSERT INTO aaa_policies(id, name, description, rules_json, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![id, name, description, rules.to_string(), ctx.username, now_str(), now_str()],
-    );
-    if r.is_err() {
-        return Err(ApiError::validation(format!(
-            "AAA policy already exists: {name}"
-        )));
+    let r = in_tx(engine, |engine| {
+        let r = engine.conn.execute(
+            "INSERT INTO aaa_policies(id, name, description, rules_json, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, name, description, rules.to_string(), ctx.username, now_str(), now_str()],
+        );
+        if r.is_err() {
+            return Err(ApiError::validation(format!(
+                "AAA policy already exists: {name}"
+            )));
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.policy_changed",
+            "policy",
+            &id,
+            &ctx,
+            json!({"policyKind": "aaa", "policyId": id, "policyName": name}),
+        )?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        return Err(e);
     }
     let _ = engine.audit(&ctx.username, "aaa.policies.create", &name, "success", "");
     Ok(
@@ -1884,28 +2349,64 @@ fn aaa_policy_update(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     if exists == 0 {
         return Err(ApiError::unknown(format!("AAA policy not found: {id}")));
     }
-    if let Some(name) = p_opt_str(params, "name") {
-        let _ = engine.conn.execute(
-            "UPDATE aaa_policies SET name = ?1 WHERE id = ?2",
-            params![name, id],
-        );
+    let new_name = p_opt_str(params, "name").map(|s| s.to_string());
+    let has_description = params.get("description").is_some();
+    let has_rules = params.get("rules").is_some();
+    let mut changed: Vec<&str> = Vec::new();
+    if new_name.is_some() {
+        changed.push("name");
     }
-    if let Some(description) = p_opt_str(params, "description") {
-        let _ = engine.conn.execute(
-            "UPDATE aaa_policies SET description = ?1 WHERE id = ?2",
-            params![description, id],
-        );
+    if has_description {
+        changed.push("description");
     }
-    if let Some(rules) = params.get("rules") {
-        let _ = engine.conn.execute(
-            "UPDATE aaa_policies SET rules_json = ?1 WHERE id = ?2",
-            params![rules.to_string(), id],
-        );
+    if has_rules {
+        changed.push("rules");
     }
-    let _ = engine.conn.execute(
-        "UPDATE aaa_policies SET updated_at = ?1 WHERE id = ?2",
-        params![now_str(), id],
-    );
+    in_tx(engine, |engine| {
+        if let Some(name) = &new_name {
+            engine
+                .conn
+                .execute(
+                    "UPDATE aaa_policies SET name = ?1 WHERE id = ?2",
+                    params![name, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(description) = p_opt_str(params, "description") {
+            engine
+                .conn
+                .execute(
+                    "UPDATE aaa_policies SET description = ?1 WHERE id = ?2",
+                    params![description, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(rules) = params.get("rules") {
+            engine
+                .conn
+                .execute(
+                    "UPDATE aaa_policies SET rules_json = ?1 WHERE id = ?2",
+                    params![rules.to_string(), id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        engine
+            .conn
+            .execute(
+                "UPDATE aaa_policies SET updated_at = ?1 WHERE id = ?2",
+                params![now_str(), id],
+            )
+            .map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.policy_changed",
+            "policy",
+            &id,
+            &ctx,
+            json!({"policyKind": "aaa", "policyId": id, "changedFields": changed}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "aaa.policies.update", &id, "success", "");
     let policies = list_aaa_policies(engine)?;
     policies
@@ -1963,10 +2464,21 @@ fn approvals_request(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let title = p_str(params, "title")?.to_string();
     let description = p_opt_str(params, "description").unwrap_or("").to_string();
     let id = crypto::new_uuid();
-    let _ = engine.conn.execute(
-        "INSERT INTO approvals(id, title, description, requested_by, status, reason, decided_by, created_at, decided_at) VALUES (?1, ?2, ?3, ?4, 'pending', '', NULL, ?5, NULL)",
-        params![id, title, description, ctx.username, now_str()],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "INSERT INTO approvals(id, title, description, requested_by, status, reason, decided_by, created_at, decided_at) VALUES (?1, ?2, ?3, ?4, 'pending', '', NULL, ?5, NULL)",
+            params![id, title, description, ctx.username, now_str()],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.approval_requested",
+            "approval",
+            &id,
+            &ctx,
+            json!({"requestedBy": ctx.username}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "aaa.approvals.request", &id, "success", "");
     Ok(
         json!({"id": id, "title": title, "description": description, "requestedBy": ctx.username, "status": "pending"}),
@@ -2012,10 +2524,26 @@ fn approvals_decide(engine: &Engine, params: &Value, status: &str) -> Result<Val
             "You cannot decide your own approval request",
         ));
     }
-    let _ = engine.conn.execute(
-        "UPDATE approvals SET status = ?1, reason = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?5",
-        params![status, reason, ctx.username, now_str(), id],
-    );
+    let event_type = if status == "approved" {
+        "molecule.security.approval_approved"
+    } else {
+        "molecule.security.approval_rejected"
+    };
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE approvals SET status = ?1, reason = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?5",
+            params![status, reason, ctx.username, now_str(), id],
+        );
+        emit_aaa(
+            engine,
+            event_type,
+            "approval",
+            &id,
+            &ctx,
+            json!({"requestedBy": requested_by, "decidedBy": ctx.username}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, method, &id, "success", "");
     let approvals = list_approvals(engine)?;
     approvals
@@ -2060,10 +2588,24 @@ fn service_set_config(engine: &Engine, params: &Value, service: &str) -> Result<
     if !config.is_object() {
         return Err(ApiError::validation("config must be an object"));
     }
-    let _ = engine.conn.execute(
-        "INSERT INTO service_config(service, config_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(service) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
-        params![service, config.to_string(), now_str()],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "INSERT INTO service_config(service, config_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(service) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
+            params![service, config.to_string(), now_str()],
+        );
+        // Config values are never emitted: they may hold shared
+        // secrets (TACACS+/RADIUS keys). The event names the service
+        // only.
+        emit_aaa(
+            engine,
+            "molecule.network.aaa_config_changed",
+            "aaa-config",
+            service,
+            &ctx,
+            json!({"service": service}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         &format!("aaa.{service}.setConfig"),
@@ -2186,10 +2728,21 @@ fn service_add_client(engine: &Engine, params: &Value, service: &str) -> Result<
     let enc = engine
         .encrypt_value(secret.as_bytes())
         .map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "INSERT INTO clients(id, service, name, address, secret_enc, enabled, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
-        params![id, service, name, address, enc, now_str(), now_str()],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "INSERT INTO clients(id, service, name, address, secret_enc, enabled, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+            params![id, service, name, address, enc, now_str(), now_str()],
+        );
+        emit_aaa(
+            engine,
+            "molecule.network.aaa_client_changed",
+            "aaa-client",
+            &id,
+            &ctx,
+            json!({"clientId": id, "service": service, "name": name, "address": address, "enabled": true, "action": "added"}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         &format!("aaa.{service}.addClient"),
@@ -2225,7 +2778,8 @@ fn service_update_client(
     if exists == 0 {
         return Err(ApiError::unknown(format!("Client not found: {id}")));
     }
-    if let Some(name) = p_opt_str(params, "name") {
+    let new_name = p_opt_str(params, "name").map(|s| s.to_string());
+    if let Some(name) = &new_name {
         // A-D4: a rename must not collide with another client of the
         // same service.
         let clash: i64 = engine
@@ -2241,28 +2795,77 @@ fn service_update_client(
                 "Client already exists: {name}"
             )));
         }
-        let _ = engine.conn.execute(
-            "UPDATE clients SET name = ?1 WHERE id = ?2",
-            params![name, id],
-        );
     }
-    if let Some(address) = p_opt_str(params, "address") {
+    let new_address = p_opt_str(params, "address").map(|s| s.to_string());
+    if let Some(address) = &new_address {
         valid_client_address(address)?;
-        let _ = engine.conn.execute(
-            "UPDATE clients SET address = ?1 WHERE id = ?2",
-            params![address, id],
-        );
     }
-    if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
-        let _ = engine.conn.execute(
-            "UPDATE clients SET enabled = ?1 WHERE id = ?2",
-            params![if enabled { 1 } else { 0 }, id],
-        );
+    let new_enabled = params.get("enabled").and_then(|v| v.as_bool());
+    let mut changed: Vec<&str> = Vec::new();
+    if new_name.is_some() {
+        changed.push("name");
     }
-    let _ = engine.conn.execute(
-        "UPDATE clients SET updated_at = ?1 WHERE id = ?2",
-        params![now_str(), id],
-    );
+    if new_address.is_some() {
+        changed.push("address");
+    }
+    if new_enabled.is_some() {
+        changed.push("enabled");
+    }
+    in_tx(engine, |engine| {
+        if let Some(name) = &new_name {
+            engine
+                .conn
+                .execute(
+                    "UPDATE clients SET name = ?1 WHERE id = ?2",
+                    params![name, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(address) = &new_address {
+            engine
+                .conn
+                .execute(
+                    "UPDATE clients SET address = ?1 WHERE id = ?2",
+                    params![address, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(enabled) = new_enabled {
+            engine
+                .conn
+                .execute(
+                    "UPDATE clients SET enabled = ?1 WHERE id = ?2",
+                    params![if enabled { 1 } else { 0 }, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        engine
+            .conn
+            .execute(
+                "UPDATE clients SET updated_at = ?1 WHERE id = ?2",
+                params![now_str(), id],
+            )
+            .map_err(ApiError::from)?;
+        let mut payload = json!({"clientId": id, "service": service, "action": "updated", "changedFields": changed});
+        if let Some(name) = &new_name {
+            payload["name"] = json!(name);
+        }
+        if let Some(address) = &new_address {
+            payload["address"] = json!(address);
+        }
+        if let Some(enabled) = new_enabled {
+            payload["enabled"] = json!(enabled);
+        }
+        emit_aaa(
+            engine,
+            "molecule.network.aaa_client_changed",
+            "aaa-client",
+            &id,
+            &ctx,
+            payload,
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         &format!("aaa.{service}.updateClient"),
@@ -2292,13 +2895,26 @@ fn service_disable_client(
         Some("service:admin"),
     )?;
     let id = p_str(params, "id")?.to_string();
-    let changed = engine
-        .conn
-        .execute(
-            "UPDATE clients SET enabled = 0, updated_at = ?1 WHERE id = ?2 AND service = ?3",
-            params![now_str(), id, service],
-        )
-        .map_err(ApiError::from)?;
+    let changed = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute(
+                "UPDATE clients SET enabled = 0, updated_at = ?1 WHERE id = ?2 AND service = ?3",
+                params![now_str(), id, service],
+            )
+            .map_err(ApiError::from)?;
+        if changed > 0 {
+            emit_aaa(
+                engine,
+                "molecule.network.aaa_client_changed",
+                "aaa-client",
+                &id,
+                &ctx,
+                json!({"clientId": id, "service": service, "action": "disabled", "enabled": false}),
+            )?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(ApiError::unknown(format!("Client not found: {id}")));
     }
@@ -2338,10 +2954,24 @@ fn service_rotate_client_secret(
     let enc = engine
         .encrypt_value(secret.as_bytes())
         .map_err(ApiError::from)?;
-    let _ = engine.conn.execute(
-        "UPDATE clients SET secret_enc = ?1, updated_at = ?2 WHERE id = ?3",
-        params![enc, now_str(), id],
-    );
+    let rotated_at = now_str();
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE clients SET secret_enc = ?1, updated_at = ?2 WHERE id = ?3",
+            params![enc, rotated_at, id],
+        );
+        // Metadata only: the new secret value is returned to the
+        // caller once and never enters an event.
+        emit_aaa(
+            engine,
+            "molecule.network.aaa_client_changed",
+            "aaa-client",
+            &id,
+            &ctx,
+            json!({"clientId": id, "service": service, "action": "secret-rotated", "rotatedAt": rotated_at}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         &format!("aaa.{service}.rotateClientSecret"),
@@ -2475,10 +3105,21 @@ fn groups_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::validation("service must be tacacs or radius"));
     }
     let id = crypto::new_uuid();
-    let _ = engine.conn.execute(
-        "INSERT INTO server_groups(id, service, name, members_json, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, service, name, members.to_string(), description, now_str()],
-    );
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "INSERT INTO server_groups(id, service, name, members_json, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, service, name, members.to_string(), description, now_str()],
+        );
+        emit_aaa(
+            engine,
+            "molecule.network.server_group_changed",
+            "server-group",
+            &id,
+            &ctx,
+            json!({"groupId": id, "service": service, "name": name, "members": members, "action": "created"}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "aaa.groups.create", &name, "success", "");
     Ok(
         json!({"id": id, "service": service, "name": name, "members": members, "description": description}),
@@ -2499,24 +3140,64 @@ fn groups_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if exists == 0 {
         return Err(ApiError::unknown(format!("Server group not found: {id}")));
     }
-    if let Some(name) = p_opt_str(params, "name") {
-        let _ = engine.conn.execute(
-            "UPDATE server_groups SET name = ?1 WHERE id = ?2",
-            params![name, id],
-        );
+    let new_name = p_opt_str(params, "name").map(|s| s.to_string());
+    let new_description = p_opt_str(params, "description").map(|s| s.to_string());
+    let new_members = params.get("members").cloned();
+    let mut changed: Vec<&str> = Vec::new();
+    if new_name.is_some() {
+        changed.push("name");
     }
-    if let Some(description) = p_opt_str(params, "description") {
-        let _ = engine.conn.execute(
-            "UPDATE server_groups SET description = ?1 WHERE id = ?2",
-            params![description, id],
-        );
+    if new_description.is_some() {
+        changed.push("description");
     }
-    if let Some(members) = params.get("members") {
-        let _ = engine.conn.execute(
-            "UPDATE server_groups SET members_json = ?1 WHERE id = ?2",
-            params![members.to_string(), id],
-        );
+    if new_members.is_some() {
+        changed.push("members");
     }
+    in_tx(engine, |engine| {
+        if let Some(name) = &new_name {
+            engine
+                .conn
+                .execute(
+                    "UPDATE server_groups SET name = ?1 WHERE id = ?2",
+                    params![name, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(description) = &new_description {
+            engine
+                .conn
+                .execute(
+                    "UPDATE server_groups SET description = ?1 WHERE id = ?2",
+                    params![description, id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some(members) = &new_members {
+            engine
+                .conn
+                .execute(
+                    "UPDATE server_groups SET members_json = ?1 WHERE id = ?2",
+                    params![members.to_string(), id],
+                )
+                .map_err(ApiError::from)?;
+        }
+        let mut payload = json!({"groupId": id, "action": "updated", "changedFields": changed});
+        if let Some(name) = &new_name {
+            payload["name"] = json!(name);
+        }
+        if let Some(members) = &new_members {
+            payload["members"] = members.clone();
+        }
+        emit_aaa(
+            engine,
+            "molecule.network.server_group_changed",
+            "server-group",
+            &id,
+            &ctx,
+            payload,
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(&ctx.username, "aaa.groups.update", &id, "success", "");
     let groups = list_groups(engine, &json!({}))?;
     groups
@@ -2528,10 +3209,23 @@ fn groups_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 fn groups_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "aaa.groups.delete", Some("service:admin"))?;
     let id = p_str(params, "id")?.to_string();
-    let changed = engine
-        .conn
-        .execute("DELETE FROM server_groups WHERE id = ?1", params![id])
-        .map_err(ApiError::from)?;
+    let changed = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute("DELETE FROM server_groups WHERE id = ?1", params![id])
+            .map_err(ApiError::from)?;
+        if changed > 0 {
+            emit_aaa(
+                engine,
+                "molecule.network.server_group_changed",
+                "server-group",
+                &id,
+                &ctx,
+                json!({"groupId": id, "action": "deleted"}),
+            )?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(ApiError::unknown(format!("Server group not found: {id}")));
     }
@@ -2651,14 +3345,28 @@ fn secrets_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let enc = engine
         .encrypt_value(value.as_bytes())
         .map_err(ApiError::from)?;
-    let r = engine.conn.execute(
-        "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![id, name, kind, reference, enc, ctx.username, now_str(), now_str()],
-    );
-    if r.is_err() {
-        return Err(ApiError::validation(format!(
-            "Secret already exists: {name}"
-        )));
+    let r = in_tx(engine, |engine| {
+        let r = engine.conn.execute(
+            "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, name, kind, reference, enc, ctx.username, now_str(), now_str()],
+        );
+        if r.is_err() {
+            return Err(ApiError::validation(format!(
+                "Secret already exists: {name}"
+            )));
+        }
+        emit_aaa(
+            engine,
+            "molecule.security.secret_created",
+            "secret",
+            &id,
+            &ctx,
+            json!({"id": id, "name": name, "kind": kind, "reference": reference}),
+        )?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        return Err(e);
     }
     let _ = engine.audit(&ctx.username, "aaa.secrets.create", &name, "success", "");
     Ok(
@@ -2677,13 +3385,37 @@ fn secrets_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let enc = engine
         .encrypt_value(value.as_bytes())
         .map_err(ApiError::from)?;
-    let changed = engine
+    let secret_name: Option<String> = engine
         .conn
-        .execute(
-            "UPDATE secrets SET value_enc = ?1, updated_at = ?2 WHERE id = ?3",
-            params![enc, now_str(), id],
+        .query_row(
+            "SELECT name FROM secrets WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
         )
+        .optional()
         .map_err(ApiError::from)?;
+    let rotated_at = now_str();
+    let changed = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute(
+                "UPDATE secrets SET value_enc = ?1, updated_at = ?2 WHERE id = ?3",
+                params![enc, rotated_at, id],
+            )
+            .map_err(ApiError::from)?;
+        if changed > 0 {
+            // Metadata only: the rotated value never enters an event.
+            emit_aaa(
+                engine,
+                "molecule.security.secret_rotated",
+                "secret",
+                &id,
+                &ctx,
+                json!({"id": id, "name": secret_name, "rotatedAt": rotated_at}),
+            )?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(ApiError::unknown(format!("Secret not found: {id}")));
     }
@@ -2698,10 +3430,32 @@ fn secrets_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         Some("secret:reference:manage"),
     )?;
     let id = p_str(params, "id")?.to_string();
-    let changed = engine
+    let secret_name: Option<String> = engine
         .conn
-        .execute("DELETE FROM secrets WHERE id = ?1", params![id])
+        .query_row(
+            "SELECT name FROM secrets WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()
         .map_err(ApiError::from)?;
+    let changed = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute("DELETE FROM secrets WHERE id = ?1", params![id])
+            .map_err(ApiError::from)?;
+        if changed > 0 {
+            emit_aaa(
+                engine,
+                "molecule.security.secret_deleted",
+                "secret",
+                &id,
+                &ctx,
+                json!({"id": id, "name": secret_name}),
+            )?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(ApiError::unknown(format!("Secret not found: {id}")));
     }

@@ -1246,6 +1246,15 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 None,
             )?;
         }
+        enqueue(
+            &engine.conn,
+            "approval",
+            "itsm.approval.revoked",
+            &approval_id,
+            &ctx,
+            params,
+            json!({"approvalId": approval_id, "recordId": record_id, "recordType": record_type, "revokedBy": ctx_username, "reason": reason}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -2553,7 +2562,7 @@ pub fn link_problem_incident(engine: &Engine, params: &Value) -> Result<Value, A
     let row_id = row.id.clone();
     let ctx_username = ctx.username.clone();
     in_tx(engine, |engine| {
-        link_incidents_to_problem(&engine.conn, &row_id, &[incident_id], &ctx_username)?;
+        link_incidents_to_problem(&engine.conn, &row_id, &[incident_id.clone()], &ctx_username)?;
         engine
             .conn
             .execute(
@@ -2567,6 +2576,15 @@ pub fn link_problem_incident(engine: &Engine, params: &Value) -> Result<Value, A
             "linked",
             &ctx_username,
             "Incident linked",
+        )?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "linkedIncidentId": incident_id, "changedFields": ["links"]}),
         )?;
         Ok(())
     })?;
@@ -2624,6 +2642,15 @@ pub fn unlink_problem_incident(engine: &Engine, params: &Value) -> Result<Value,
             "unlinked",
             &ctx_username,
             "Incident unlinked",
+        )?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "linkedIncidentId": uuid, "changedFields": ["links"]}),
         )?;
         Ok(())
     })?;
@@ -2686,6 +2713,15 @@ pub fn add_problem_action_item(engine: &Engine, params: &Value) -> Result<Value,
                 params![id, row_id, title, owner_id, due_date, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "actionItemId": id, "actionItemState": "pending", "changedFields": ["actionItems"]}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -2726,6 +2762,15 @@ pub fn update_problem_action_item(engine: &Engine, params: &Value) -> Result<Val
             )));
         }
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "actionItemId": item_id, "actionItemState": state}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -2763,6 +2808,15 @@ pub fn add_problem_evidence(engine: &Engine, params: &Value) -> Result<Value, Ap
                 params![crypto::new_uuid(), row_id, kind, reference, note, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "evidenceKind": kind, "evidenceRef": reference}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -2807,6 +2861,15 @@ pub fn link_problem_change(engine: &Engine, params: &Value) -> Result<Value, Api
             &ctx_username,
             &change_id,
         )?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "linkedChangeId": change_id}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -2832,12 +2895,22 @@ pub fn add_problem_comment(engine: &Engine, params: &Value) -> Result<Value, Api
     }
     let row_id = row.id.clone();
     let ctx_username = ctx.username.clone();
+    let comment_id = crypto::new_uuid();
     in_tx(engine, |engine| {
         engine.conn.execute(
             "INSERT INTO itsm_problem_activities(id, problem_id, kind, actor, body, visibility, created_at) VALUES (?1, ?2, 'comment', ?3, ?4, ?5, ?6)",
-            params![crypto::new_uuid(), row_id, ctx_username, body, visibility, now_str()],
+            params![comment_id, row_id, ctx_username, body, visibility, now_str()],
         )
         .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "problem",
+            "itsm.problem.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "commentId": comment_id, "authorId": ctx_username, "visibility": visibility}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -3710,6 +3783,15 @@ pub fn deactivate_catalog_item(engine: &Engine, params: &Value) -> Result<Value,
                 params![now_str(), ctx_username, id, version],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "catalog",
+            "itsm.catalog.updated",
+            &id,
+            &ctx,
+            params,
+            json!({"itemId": id, "fromStatus": "active", "toStatus": "inactive"}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -3739,6 +3821,15 @@ pub fn activate_catalog_item(engine: &Engine, params: &Value) -> Result<Value, A
             )
             .map_err(ApiError::from)?;
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            "catalog",
+            "itsm.catalog.updated",
+            &id,
+            &ctx,
+            params,
+            json!({"itemId": id, "fromStatus": "inactive", "toStatus": "active"}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -4533,6 +4624,15 @@ pub fn update_request_task(engine: &Engine, params: &Value) -> Result<Value, Api
             )));
         }
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            "request",
+            "itsm.request.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "taskId": task_id, "taskState": state}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -4585,12 +4685,22 @@ pub fn add_request_comment(engine: &Engine, params: &Value) -> Result<Value, Api
     }
     let row_id = row.id.clone();
     let ctx_username = ctx.username.clone();
+    let comment_id = crypto::new_uuid();
     in_tx(engine, |engine| {
         engine.conn.execute(
             "INSERT INTO itsm_request_activities(id, request_id, kind, actor, body, visibility, created_at) VALUES (?1, ?2, 'comment', ?3, ?4, ?5, ?6)",
-            params![crypto::new_uuid(), row_id, ctx_username, body, visibility, now_str()],
+            params![comment_id, row_id, ctx_username, body, visibility, now_str()],
         )
         .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "request",
+            "itsm.request.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "commentId": comment_id, "authorId": ctx_username, "visibility": visibility}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -4624,14 +4734,24 @@ pub fn add_request_attachment(engine: &Engine, params: &Value) -> Result<Value, 
     let external_ref = valid_text(p_str(params, "externalRef")?, "externalRef", 2000)?;
     let row_id = row.id.clone();
     let ctx_username = ctx.username.clone();
+    let attachment_id = crypto::new_uuid();
     in_tx(engine, |engine| {
         engine
             .conn
             .execute(
                 "INSERT INTO itsm_request_attachments(id, request_id, file_name, size_bytes, content_hash, external_ref, uploaded_by, uploaded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![crypto::new_uuid(), row_id, file_name, size_bytes, content_hash, external_ref, ctx_username, now_str()],
+                params![attachment_id, row_id, file_name, size_bytes, content_hash, external_ref, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "request",
+            "itsm.request.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "attachmentId": attachment_id, "fileName": file_name, "sizeBytes": size_bytes, "contentHash": content_hash, "externalRef": external_ref}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -4842,6 +4962,15 @@ pub fn create_change_from_request(engine: &Engine, params: &Value) -> Result<Val
             "change-created",
             &ctx_username,
             &format!("Change {change_number} created from this request"),
+        )?;
+        enqueue(
+            &engine.conn,
+            "request",
+            "itsm.request.updated",
+            &row_id,
+            &ctx,
+            params,
+            json!({"number": row.number, "linkedChangeId": change_id, "changedFields": ["linkedChange"]}),
         )?;
         Ok(())
     })?;
@@ -5066,6 +5195,15 @@ pub fn create_cmdb_class(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 ],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "cmdb-class",
+            "itsm.cmdb.class_created",
+            &name2,
+            &ctx,
+            params,
+            json!({"className": name2, "parentClass": parent_class}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -6641,6 +6779,24 @@ pub fn merge_cis(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             params![winner_id, ctx_username, now_str(), loser_id],
         )
         .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "cmdb-ci",
+            "itsm.cmdb.ci.updated",
+            &winner_id,
+            &ctx,
+            params,
+            json!({"number": winner.number, "ciId": winner_id, "changedFields": ["mergedFrom"], "fromCiId": loser_id}),
+        )?;
+        enqueue(
+            &engine.conn,
+            "cmdb-ci",
+            "itsm.cmdb.ci.updated",
+            &loser_id,
+            &ctx,
+            params,
+            json!({"number": loser.number, "ciId": loser_id, "toStatus": "superseded", "supersededBy": winner_id}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -7050,15 +7206,32 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
         .get("value")
         .cloned()
         .ok_or_else(|| ApiError::validation("Missing parameter: value"))?;
-    let (table, write_perm, label): (&str, &str, &str) = match record_type.as_str() {
-        "problem" => ("itsm_problems", PERM_PROBLEM_WRITE, "Problem"),
-        "request" => ("itsm_requests", PERM_REQUEST_WRITE, "Request"),
-        "ci" => ("itsm_cmdb_cis", PERM_CMDB_WRITE, "CI"),
-        "catalog" => ("itsm_catalog_items", PERM_CATALOG_WRITE, "Catalog item"),
+    let (table, write_perm, label, event_type): (&str, &str, &str, &str) =
+        match record_type.as_str() {
+        "problem" => (
+            "itsm_problems",
+            PERM_PROBLEM_WRITE,
+            "Problem",
+            "itsm.problem.updated",
+        ),
+        "request" => (
+            "itsm_requests",
+            PERM_REQUEST_WRITE,
+            "Request",
+            "itsm.request.updated",
+        ),
+        "ci" => ("itsm_cmdb_cis", PERM_CMDB_WRITE, "CI", "itsm.cmdb.ci.updated"),
+        "catalog" => (
+            "itsm_catalog_items",
+            PERM_CATALOG_WRITE,
+            "Catalog item",
+            "itsm.catalog.updated",
+        ),
         "knowledge" => (
             "itsm_knowledge_articles",
             PERM_KNOWLEDGE_WRITE,
             "Knowledge article",
+            "itsm.knowledge.updated",
         ),
         _ => {
             return Err(ApiError::validation(
@@ -7109,6 +7282,19 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
                 )
                 .map_err(ApiError::from)?;
         }
+        // The value itself is never emitted: custom-field values are
+        // arbitrary user data (they may hold secrets or free text).
+        // Consumers learn the field changed and its definition
+        // version; the value stays in the record.
+        enqueue(
+            &engine.conn,
+            &record_type,
+            event_type,
+            &record_id2,
+            &ctx,
+            params,
+            json!({"recordId": record_id2, "recordType": record_type, "fieldKey": key, "definitionId": def.id, "definitionVersion": def.version, "changedFields": ["customFields"]}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -7624,6 +7810,15 @@ pub fn update_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 params![name, response.to_string(), resolution.to_string(), fulfilment.to_string(), warning_percent, ctx_username, now_str(), id],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "sla",
+            "itsm.sla.updated",
+            &id,
+            &ctx,
+            params,
+            json!({"policyId": id, "recordType": pol.record_type, "warningPercent": warning_percent}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -7652,6 +7847,15 @@ pub fn deactivate_sla_policy(engine: &Engine, params: &Value) -> Result<Value, A
             )
             .map_err(ApiError::from)?;
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            "sla",
+            "itsm.sla.updated",
+            &id,
+            &ctx,
+            params,
+            json!({"policyId": id, "recordType": pol.record_type, "status": "inactive"}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -7856,6 +8060,15 @@ pub fn create_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, Api
                 ],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "sla",
+            "itsm.sla.defined",
+            &id2,
+            &ctx,
+            params,
+            json!({"calendarId": id2, "calendarTimezone": timezone}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -7943,6 +8156,15 @@ pub fn update_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, Api
             params![ctx_username, now_str(), id],
         )
         .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "sla",
+            "itsm.sla.updated",
+            &id,
+            &ctx,
+            params,
+            json!({"calendarId": id, "calendarTimezone": cal.timezone}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -8127,6 +8349,8 @@ pub fn evaluate_sla_internal(
         catalog_item_id,
         paused_total,
         is_terminal_success,
+        record_assignment_group,
+        record_manager_id,
     ) = if entity_type == "incident" {
         let row = itsm::load_incident(&engine.conn, &entity_id, false)?;
         let terminal_success = matches!(row.lifecycle_state.as_str(), "resolved" | "closed");
@@ -8139,6 +8363,8 @@ pub fn evaluate_sla_internal(
             None,
             row.total_paused_minutes,
             terminal_success,
+            row.assignment_group.clone(),
+            row.major_incident_manager_id.clone(),
         )
     } else {
         let row = load_request(&engine.conn, &entity_id, false)?;
@@ -8152,6 +8378,8 @@ pub fn evaluate_sla_internal(
             row.catalog_item_id.clone(),
             row.total_paused_minutes,
             terminal_success,
+            row.assignment_group.clone(),
+            None,
         )
     };
     let policy = applicable_policy(
@@ -8286,15 +8514,19 @@ pub fn evaluate_sla_internal(
                 _ => None,
             };
             if let Some(ev) = event {
-                enqueue(
-                    conn,
-                    &entity_type,
-                    ev,
-                    &entity_id,
-                    &ctx,
-                    params,
-                    json!({"policyId": pol.id, "target": target, "dueAt": due.to_rfc3339(), "elapsedMinutes": elapsed, "targetMinutes": mins}),
-                )?;
+                // Recipients for the breach-notify rule: the record's
+                // assignment group, plus the major-incident manager
+                // when one exists (incidents only; requests have no
+                // manager). Absent refs are omitted, never null —
+                // `resolve_recipients` skips paths that do not resolve.
+                let mut payload = json!({"policyId": pol.id, "target": target, "dueAt": due.to_rfc3339(), "elapsedMinutes": elapsed, "targetMinutes": mins});
+                if let Some(grp) = &record_assignment_group {
+                    payload["assignmentGroup"] = json!(grp);
+                }
+                if let Some(mgr) = &record_manager_id {
+                    payload["managerId"] = json!(mgr);
+                }
+                enqueue(conn, &entity_type, ev, &entity_id, &ctx, params, payload)?;
             }
             // Store due dates on the record itself.
             if entity_type == "incident" {
@@ -8453,6 +8685,15 @@ pub fn pause_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             )
             .map_err(ApiError::from)?;
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            &entity_type,
+            "itsm.sla.updated",
+            &entity_id,
+            &ctx,
+            params,
+            json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": true, "reason": reason}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -8572,6 +8813,15 @@ pub fn resume_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         )
         .map_err(ApiError::from)?;
         let _ = ctx_username;
+        enqueue(
+            &engine.conn,
+            &entity_type,
+            "itsm.sla.updated",
+            &entity_id,
+            &ctx,
+            params,
+            json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": false, "pausedMinutes": paused_minutes_total}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -9087,6 +9337,15 @@ fn set_kb_revision_state(
                 params![to, ctx_username, now_str(), article_id, version],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "knowledge",
+            "itsm.knowledge.updated",
+            &article_id,
+            ctx,
+            params,
+            json!({"number": article.number, "version": version, "fromState": article.state, "toState": to}),
+        )?;
         Ok(())
     })?;
     let _ = params;
@@ -9181,6 +9440,20 @@ pub fn publish_knowledge(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 params![ctx_username, now_str(), article_id],
             )
             .map_err(ApiError::from)?;
+        let linked_record_ids: Vec<String> = {
+            let mut stmt = engine.conn.prepare(
+                "SELECT target_id FROM itsm_knowledge_links WHERE article_id = ?1 AND article_version = ?2 ORDER BY created_at ASC",
+            )
+            .map_err(ApiError::from)?;
+            let rows = stmt
+                .query_map(params![article_id, version], |r| r.get::<_, String>(0))
+                .map_err(ApiError::from)?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r.map_err(ApiError::from)?);
+            }
+            v
+        };
         enqueue(
             &engine.conn,
             "knowledge",
@@ -9188,7 +9461,7 @@ pub fn publish_knowledge(engine: &Engine, params: &Value) -> Result<Value, ApiEr
             &article_id,
             &ctx,
             params,
-            json!({"number": article_number, "version": version, "publishedBy": reviewer}),
+            json!({"number": article_number, "version": version, "publishedBy": reviewer, "authorId": revision.author_id, "linkedRecordIds": linked_record_ids}),
         )?;
         Ok(())
     })?;
@@ -9314,14 +9587,24 @@ pub fn add_knowledge_feedback(engine: &Engine, params: &Value) -> Result<Value, 
     let ctx_username = ctx.username.clone();
     let article_id = article.id.clone();
     let version = revision.version;
+    let feedback_id = crypto::new_uuid();
     in_tx(engine, |engine| {
         engine
             .conn
             .execute(
                 "INSERT INTO itsm_knowledge_feedback(id, article_id, article_version, helpful, note, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![crypto::new_uuid(), article_id, version, helpful as i64, note, ctx_username, now_str()],
+                params![feedback_id, article_id, version, helpful as i64, note, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "knowledge",
+            "itsm.knowledge.updated",
+            &article_id,
+            &ctx,
+            params,
+            json!({"number": article.number, "version": version, "feedbackId": feedback_id, "helpful": helpful}),
+        )?;
         Ok(())
     })?;
     audit(
@@ -9371,6 +9654,15 @@ pub fn link_knowledge_record(engine: &Engine, params: &Value) -> Result<Value, A
                 params![crypto::new_uuid(), article_id, version, target_type, target_id, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        enqueue(
+            &engine.conn,
+            "knowledge",
+            "itsm.knowledge.updated",
+            &article_id,
+            &ctx,
+            params,
+            json!({"number": article.number, "version": version, "linkedRecordIds": [target_id], "targetType": target_type}),
+        )?;
         Ok(())
     })?;
     audit(

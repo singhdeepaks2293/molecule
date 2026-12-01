@@ -2909,6 +2909,26 @@ pub fn add_comment(engine: &Engine, params: &Value, work_note: bool) -> Result<V
                     "visibility": visibility,
                 }),
             )?;
+        } else {
+            // Work notes are state too: they bump the version, so they
+            // get an updated event (comment text is never emitted).
+            enqueue_event(
+                conn,
+                &engine.instance_id,
+                EVENT_UPDATED,
+                &row_id,
+                &row_id,
+                &ctx,
+                correlation_from(params).as_deref(),
+                None,
+                json!({
+                    "number": row_number,
+                    "commentId": id,
+                    "authorId": ctx.username,
+                    "visibility": visibility,
+                    "kind": "work-note",
+                }),
+            )?;
         }
         Ok(id)
     })?;
@@ -4079,26 +4099,41 @@ fn create_custom_field_def_with_bounds(
     }
     let id = crypto::new_uuid();
     let now = now_str();
-    engine
-        .conn
-        .execute(
-            "INSERT INTO itsm_custom_field_defs(id, record_type, key, label, field_type, required, options_json, min_value, max_value, max_length, status, version, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 1, ?11, ?12, ?12)",
-            params![
-                id,
-                record_type,
-                key,
-                label,
-                field_type,
-                if required { 1 } else { 0 },
-                serde_json::to_string(options).unwrap(),
-                min_value,
-                max_value,
-                max_length,
-                ctx.username,
-                now,
-            ],
-        )
-        .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO itsm_custom_field_defs(id, record_type, key, label, field_type, required, options_json, min_value, max_value, max_length, status, version, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 1, ?11, ?12, ?12)",
+                params![
+                    id,
+                    record_type,
+                    key,
+                    label,
+                    field_type,
+                    if required { 1 } else { 0 },
+                    serde_json::to_string(options).unwrap(),
+                    min_value,
+                    max_value,
+                    max_length,
+                    ctx.username,
+                    now,
+                ],
+            )
+            .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "customfield",
+            "itsm.customfield.created",
+            &id,
+            &id,
+            ctx,
+            correlation_from(_params).as_deref(),
+            None,
+            json!({"definitionId": id, "fieldKey": key, "label": label, "fieldType": field_type, "recordType": record_type, "required": required}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.customfield.create",
@@ -4204,22 +4239,37 @@ pub fn update_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
     }
     // Definition change = new version; existing values are untouched
     // and keep the version they were validated against (D-06).
-    engine
-        .conn
-        .execute(
-            "UPDATE itsm_custom_field_defs SET label = ?1, required = ?2, options_json = ?3, min_value = ?4, max_value = ?5, max_length = ?6, version = version + 1, updated_at = ?7 WHERE id = ?8",
-            params![
-                new_label,
-                if new_required { 1 } else { 0 },
-                serde_json::to_string(&new_options).unwrap(),
-                new_min,
-                new_max,
-                new_max_length,
-                now_str(),
-                id,
-            ],
-        )
-        .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE itsm_custom_field_defs SET label = ?1, required = ?2, options_json = ?3, min_value = ?4, max_value = ?5, max_length = ?6, version = version + 1, updated_at = ?7 WHERE id = ?8",
+                params![
+                    new_label,
+                    if new_required { 1 } else { 0 },
+                    serde_json::to_string(&new_options).unwrap(),
+                    new_min,
+                    new_max,
+                    new_max_length,
+                    now_str(),
+                    id,
+                ],
+            )
+            .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "customfield",
+            "itsm.customfield.updated",
+            &id,
+            &id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            None,
+            json!({"definitionId": id, "fieldKey": def.key, "label": new_label, "fieldType": def.field_type, "recordType": def.record_type, "definitionVersion": def.version + 1}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.customfield.update",
@@ -4245,13 +4295,28 @@ pub fn deprecate_custom_field_def(engine: &Engine, params: &Value) -> Result<Val
             def.key
         )));
     }
-    engine
-        .conn
-        .execute(
-            "UPDATE itsm_custom_field_defs SET status = 'deprecated', version = version + 1, updated_at = ?1 WHERE id = ?2",
-            params![now_str(), id],
-        )
-        .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE itsm_custom_field_defs SET status = 'deprecated', version = version + 1, updated_at = ?1 WHERE id = ?2",
+                params![now_str(), id],
+            )
+            .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "customfield",
+            "itsm.customfield.deprecated",
+            &id,
+            &id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            None,
+            json!({"definitionId": id, "fieldKey": def.key, "fieldType": def.field_type, "recordType": def.record_type, "deprecatedBy": ctx.username}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.customfield.deprecate",
@@ -4365,16 +4430,6 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
         )));
     }
     let normalized = validate_custom_value(&engine.conn, &def, &value)?;
-    let old_value: Option<Value> = engine
-        .conn
-        .query_row(
-            "SELECT value_json FROM itsm_custom_field_values WHERE record_type = 'incident' AND record_id = ?1 AND definition_id = ?2",
-            params![row.id, def.id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(ApiError::from)?
-        .map(|s| serde_json::from_str(&s).unwrap_or(Value::Null));
     let row_id = row.id.clone();
     let row_number = row.number.clone();
     let def_version = def.version;
@@ -4391,7 +4446,11 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
             &ctx,
             correlation_from(params).as_deref(),
             None,
-            json!({"number": row_number, "changes": {format!("customFields.{key}"): {"old": old_value, "new": normalized}}, "updatedBy": ctx.username}),
+            // Step 5: the value itself is never emitted (arbitrary
+            // user data — may hold a secret or free text). The nested
+            // key also used to be the raw field key, which the secret
+            // scan refuses when a key ends in `_key`.
+            json!({"number": row_number, "changes": {"customFields": {"fieldKey": key, "definitionVersion": def_version}}, "updatedBy": ctx.username}),
         )?;
         Ok(())
     })?;
@@ -8182,7 +8241,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                     &row_id,
                     &ctx,
                     corr.as_deref(),
-                    json!({"number": row_number, "approvalId": inst_id, "decidedBy": decider}),
+                    json!({"number": row_number, "approvalId": inst_id, "decidedBy": decider, "scheduledStart": row.scheduled_start, "scheduledEnd": row.scheduled_end, "requesterId": row.requester_id}),
                 )?;
             }
             Some("rejected") => {
@@ -8216,7 +8275,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                     &row_id,
                     &ctx,
                     corr.as_deref(),
-                    json!({"number": row_number, "approvalId": inst_id, "decidedBy": decider}),
+                    json!({"number": row_number, "approvalId": inst_id, "decidedBy": decider, "scheduledStart": row.scheduled_start, "scheduledEnd": row.scheduled_end, "requesterId": row.requester_id}),
                 )?;
             }
             Some(_) => unreachable!(),
@@ -8452,6 +8511,15 @@ pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             )
             .map_err(ApiError::from)?;
         bump_change_version(&engine.conn, &row, &ctx_username)?;
+        enqueue_change_event(
+            &engine.conn,
+            &engine.instance_id,
+            CHG_EVENT_UPDATED,
+            &row_id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            json!({"number": row.number, "changedFields": ["conflictCheckedAt"]}),
+        )?;
         Ok(())
     })?;
     let blocked = conflicts.iter().any(|c| c.kind == "freeze-overlap")
@@ -10096,11 +10164,26 @@ pub fn add_calendar_entry(engine: &Engine, params: &Value) -> Result<Value, ApiE
     let reason = p_opt_str(params, "reason").unwrap_or("").to_string();
     let id = crypto::new_uuid();
     let ctx_username = ctx.username.clone();
-    engine.conn.execute(
-        "INSERT INTO itsm_change_calendar(id, kind, name, ci_scope_json, start_at, end_at, timezone, owner, reason, active, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11)",
-        params![id, kind, name, to_json_array(&ci_scope), start, end, tz, owner, reason, ctx_username, now_str()],
-    )
-    .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine.conn.execute(
+            "INSERT INTO itsm_change_calendar(id, kind, name, ci_scope_json, start_at, end_at, timezone, owner, reason, active, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11)",
+            params![id, kind, name, to_json_array(&ci_scope), start, end, tz, owner, reason, ctx_username, now_str()],
+        )
+        .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "change-calendar",
+            "itsm.change.calendar_entry_created",
+            &id,
+            &id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            None,
+            json!({"id": id, "kind": kind, "name": name, "windowTimezone": tz}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.change.calendar.add",
@@ -10258,20 +10341,35 @@ pub fn create_change_template(engine: &Engine, params: &Value) -> Result<Value, 
     let id = format!("tpl_{}", crypto::new_uuid());
     let ctx_username = ctx.username.clone();
     let now = now_str();
-    engine
-        .conn
-        .execute(
-            "INSERT INTO itsm_change_templates(id, version, name, description, steps_json, verification_plan, backout_plan, risk_level, allowed_ci_scope_json, allowed_windows_json, approval_policy_id, active, created_by, created_at) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
-            params![
-                id, name, description,
-                serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string()),
-                verification_plan, backout_plan, risk_level,
-                to_json_array(&allowed_ci_scope),
-                serde_json::to_string(&allowed_windows).unwrap_or_else(|_| "[]".to_string()),
-                approval_policy_id, ctx_username, now,
-            ],
-        )
-        .map_err(ApiError::from)?;
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO itsm_change_templates(id, version, name, description, steps_json, verification_plan, backout_plan, risk_level, allowed_ci_scope_json, allowed_windows_json, approval_policy_id, active, created_by, created_at) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
+                params![
+                    id, name, description,
+                    serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string()),
+                    verification_plan, backout_plan, risk_level,
+                    to_json_array(&allowed_ci_scope),
+                    serde_json::to_string(&allowed_windows).unwrap_or_else(|_| "[]".to_string()),
+                    approval_policy_id, ctx_username, now,
+                ],
+            )
+            .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "change-template",
+            "itsm.change.template_created",
+            &id,
+            &id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            None,
+            json!({"id": id, "name": name, "riskLevel": risk_level}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.change.template.create",
@@ -10324,13 +10422,29 @@ pub fn deactivate_change_template(engine: &Engine, params: &Value) -> Result<Val
             "Template {id} is already deactivated"
         )));
     }
-    engine
-        .conn
-        .execute(
-            "UPDATE itsm_change_templates SET active = 0, deactivated_at = ?1, deactivated_by = ?2 WHERE id = ?3",
-            params![now_str(), ctx.username, id],
-        )
-        .map_err(ApiError::from)?;
+    let tpl_name = tpl.name.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE itsm_change_templates SET active = 0, deactivated_at = ?1, deactivated_by = ?2 WHERE id = ?3",
+                params![now_str(), ctx.username, id],
+            )
+            .map_err(ApiError::from)?;
+        enqueue_event_for(
+            &engine.conn,
+            &engine.instance_id,
+            "change-template",
+            "itsm.change.template_deactivated",
+            &id,
+            &id,
+            &ctx,
+            correlation_from(params).as_deref(),
+            None,
+            json!({"id": id, "name": tpl_name}),
+        )?;
+        Ok(())
+    })?;
     let _ = engine.audit(
         &ctx.username,
         "itsm.change.template.deactivate",
