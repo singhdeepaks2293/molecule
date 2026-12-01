@@ -68,6 +68,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "search:admin",
     "integration:admin",
     "itsm.sync:manage",
+    "intel:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).

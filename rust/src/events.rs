@@ -67,12 +67,14 @@ pub const MAX_REPLAY_BATCH: i64 = 100;
 
 /// Consumers in this phase. `kafka` is created only when a Kafka
 /// broker is configured — otherwise no kafka deliveries exist.
-/// `search-indexer` (Step 6) is always registered: the FTS5 indexer
-/// consumes the event stream like any other local consumer.
+/// `search-indexer` (Step 6) and `intel` (Step 9) are always
+/// registered: the FTS5 indexer and the intelligence foundation
+/// consume the event stream like any other local consumer.
 pub const CONSUMER_ECA: &str = "eca";
 pub const CONSUMER_LOCAL_SWEEP: &str = "local-sweep";
 pub const CONSUMER_KAFKA: &str = "kafka";
 pub const CONSUMER_SEARCH_INDEXER: &str = crate::search::CONSUMER_SEARCH_INDEXER;
+pub const CONSUMER_INTEL: &str = crate::itsm_step9::CONSUMER_INTEL;
 
 /// Service identity for ECA rule actions (the full identity /
 /// authorization model is Track B's design note; this string plus
@@ -1157,7 +1159,12 @@ fn kafka_configured(conn: &Connection) -> bool {
 }
 
 fn consumers_for(conn: &Connection) -> Vec<&'static str> {
-    let mut out = vec![CONSUMER_ECA, CONSUMER_LOCAL_SWEEP, CONSUMER_SEARCH_INDEXER];
+    let mut out = vec![
+        CONSUMER_ECA,
+        CONSUMER_LOCAL_SWEEP,
+        CONSUMER_SEARCH_INDEXER,
+        CONSUMER_INTEL,
+    ];
     if kafka_configured(conn) {
         out.push(CONSUMER_KAFKA);
     }
@@ -1211,6 +1218,13 @@ fn process_delivery(engine: &Engine, row: &OutboxRow, consumer: &str) -> Deliver
             Ok(()) => DeliveryOutcome::Ok,
             Err(crate::search::SearchIndexError::Retryable(m)) => DeliveryOutcome::Retryable(m),
             Err(crate::search::SearchIndexError::Terminal(m)) => DeliveryOutcome::Terminal(m),
+        },
+        CONSUMER_INTEL => match crate::itsm_step9::apply_event(engine, row) {
+            Ok(()) => DeliveryOutcome::Ok,
+            Err(crate::itsm_step9::IntelConsumerError::Retryable(m)) => {
+                DeliveryOutcome::Retryable(m)
+            }
+            Err(crate::itsm_step9::IntelConsumerError::Terminal(m)) => DeliveryOutcome::Terminal(m),
         },
         CONSUMER_KAFKA => {
             let topic = match crate::kafka::topic_for(&row.event_type) {
@@ -1281,8 +1295,9 @@ fn refresh_outbox_status(conn: &Connection, event_id: &str) -> Result<(), ApiErr
 /// pending/failed-due events in creation order (single-threaded sweep
 /// preserves per-aggregate sequence order), one delivery attempt per
 /// consumer per event. Step 2's "empty consumer set" honesty note is
-/// superseded: consumers are now `eca` + `local-sweep` (+ `kafka`
-/// when configured).
+/// superseded: consumers are now `eca` + `local-sweep` +
+/// `search-indexer` (Step 6) + `intel` (Step 9) (+ `kafka` when
+/// configured).
 pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_any(
         params,
@@ -1294,7 +1309,7 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     if let Some(c) = &only_consumer {
         if !matches!(
             c.as_str(),
-            "eca" | "local-sweep" | "kafka" | "search-indexer"
+            "eca" | "local-sweep" | "kafka" | "search-indexer" | "intel"
         ) {
             return Err(ApiError::validation(format!("Unknown consumer: {c}")));
         }

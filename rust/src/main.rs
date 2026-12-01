@@ -17,6 +17,7 @@ mod itsm;
 mod itsm_step4;
 mod itsm_step7;
 mod itsm_step8;
+mod itsm_step9;
 mod kafka;
 mod migrations;
 mod search;

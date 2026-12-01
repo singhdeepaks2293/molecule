@@ -456,6 +456,34 @@ pub fn is_known_method(method: &str) -> bool {
             | "integration.generic.testConnection"
             | "integration.generic.dryRun"
             | "integration.health.list"
+            // ----- ITSM Step 9: intelligence foundation
+            // (rust/src/itsm_step9.rs) -----
+            | "intel.status"
+            | "intel.provider.list"
+            | "intel.provider.health"
+            | "intel.features.extract"
+            | "intel.decision.request"
+            | "intel.decision.list"
+            | "intel.decision.get"
+            | "intel.feedback.record"
+            | "intel.feedback.list"
+            | "intel.model.list"
+            | "intel.model.get"
+            | "intel.model.register"
+            | "intel.model.approve"
+            | "intel.model.activate"
+            | "intel.model.deprecate"
+            | "intel.model.quarantine"
+            | "intel.model.rollback"
+            | "intel.dataset.create"
+            | "intel.dataset.list"
+            | "intel.dataset.get"
+            | "intel.dataset.addRow"
+            | "intel.dataset.quarantine"
+            | "intel.dataset.unquarantine"
+            | "intel.evaluation.run"
+            | "intel.evaluation.list"
+            | "intel.evaluation.get"
     )
 }
 
@@ -815,6 +843,33 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         }
         "integration.generic.dryRun" => crate::itsm_step7::generic_dry_run(engine, params),
         "integration.health.list" => crate::itsm_step7::health_list(engine, params),
+        // ----- ITSM Step 9: intelligence foundation -----
+        "intel.status" => crate::itsm_step9::status(engine, params),
+        "intel.provider.list" => crate::itsm_step9::provider_list(engine, params),
+        "intel.provider.health" => crate::itsm_step9::provider_health(engine, params),
+        "intel.features.extract" => crate::itsm_step9::features_extract(engine, params),
+        "intel.decision.request" => crate::itsm_step9::decision_request(engine, params),
+        "intel.decision.list" => crate::itsm_step9::decision_list(engine, params),
+        "intel.decision.get" => crate::itsm_step9::decision_get(engine, params),
+        "intel.feedback.record" => crate::itsm_step9::feedback_record(engine, params),
+        "intel.feedback.list" => crate::itsm_step9::feedback_list(engine, params),
+        "intel.model.list" => crate::itsm_step9::model_list(engine, params),
+        "intel.model.get" => crate::itsm_step9::model_get(engine, params),
+        "intel.model.register" => crate::itsm_step9::model_register(engine, params),
+        "intel.model.approve" => crate::itsm_step9::model_approve(engine, params),
+        "intel.model.activate" => crate::itsm_step9::model_activate(engine, params),
+        "intel.model.deprecate" => crate::itsm_step9::model_deprecate(engine, params),
+        "intel.model.quarantine" => crate::itsm_step9::model_quarantine(engine, params),
+        "intel.model.rollback" => crate::itsm_step9::model_rollback(engine, params),
+        "intel.dataset.create" => crate::itsm_step9::dataset_create(engine, params),
+        "intel.dataset.list" => crate::itsm_step9::dataset_list(engine, params),
+        "intel.dataset.get" => crate::itsm_step9::dataset_get(engine, params),
+        "intel.dataset.addRow" => crate::itsm_step9::dataset_add_row(engine, params),
+        "intel.dataset.quarantine" => crate::itsm_step9::dataset_quarantine(engine, params),
+        "intel.dataset.unquarantine" => crate::itsm_step9::dataset_unquarantine(engine, params),
+        "intel.evaluation.run" => crate::itsm_step9::evaluation_run(engine, params),
+        "intel.evaluation.list" => crate::itsm_step9::evaluation_list(engine, params),
+        "intel.evaluation.get" => crate::itsm_step9::evaluation_get(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

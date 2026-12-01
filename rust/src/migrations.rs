@@ -1658,6 +1658,221 @@ UPDATE integration_adapters SET implementation = 'implemented', adapter_version 
 UPDATE integration_adapters SET notes = 'Step 8 adapter (D-12 order #7). GATED (S-08): no version floor can be pinned from verified docs — the EMS REST API is versioned by product release (2022.11, 2023.05, 24.x, 25.x, 26.x), not by a URI version, and no version endpoint exists to refuse below at connect time. Web re-check 2026-12-01 confirmed EMS docs across releases with no pinnable API version. Adapter stays not-implemented until a version is pinned from verified docs + tenant test.' WHERE adapter_key = 'smax';
 "#;
 
+/// Migration v11: ITSM Step 9 — intelligence foundation (decision
+/// intelligence contracts, feature extraction, evaluation harness +
+/// model governance, feedback loop, provider interface).
+///
+/// Tables:
+/// * `intel_providers` — provider registry. `rules` is implemented
+///   (in-process deterministic rules, v1.0.0); `laya-onnx` and
+///   `onnx-local` are seeded `not-configured` stubs — the Laya
+///   Option A runtime is Step 10's concern and needs the `ort` /
+///   `laya-onnx` crate approval plus the second production approval
+///   (standing gate 2026-12-01). No cloud provider exists; the
+///   cloud allow-list starts empty (D-08).
+/// * `intel_use_cases` — versioned use-case registry with routing.
+///   `incident.duplicate_detection` and `incident.classification`
+///   route to `rules` (active). `change.risk` is `gated` with no
+///   provider: S-14 / architecture §7.4 — it ships only with
+///   sufficient historical data, a held-out evaluation meeting
+///   pre-agreed thresholds, and demonstrated calibration/abstention.
+///   Step 9 produces no risk score, ever.
+/// * `intel_models` — model registry / model cards (governance doc
+///   §3). Two seeded rule-pack cards (slim cards, governance §3.6)
+///   for the rules provider, `active`, owned by `system`.
+/// * `intel_decisions` — decision/prediction records with full
+///   provenance (contracts §5.2): provider/model/schema/feature
+///   versions, source record type/id/version, result, evidence,
+///   validation status, human decision (filled by feedback only —
+///   the original recommendation is never edited).
+/// * `intel_feedback` — append-only human feedback, one record per
+///   decision (accepted / edited / rejected + coded reason).
+///   Feedback never auto-applies: no code path exists from a
+///   decision to a record mutation.
+/// * `intel_datasets` / `intel_dataset_rows` — versioned datasets
+///   per use case, split train / calibration / held-out. Disjointness
+///   is enforced in code (a record id lives in at most one split per
+///   use case) and by UNIQUE(dataset_id, record_id). A secret found
+///   in a dataset row is a data incident (S-20): the row is refused,
+///   the dataset is quarantined, and the event is audited.
+/// * `intel_evaluations` — evaluation-harness runs: thresholds fixed
+///   before the run, metrics (per-class precision/recall/F1,
+///   confusion matrix, abstention / false-positive rates, latency),
+///   baseline comparison, pass/fail. The Step 9 baseline is the rules
+///   provider itself (no ML model exists to beat it); the margin is
+///   recorded as 0 with that note, never invented.
+pub const MIGRATION_V11_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS intel_providers (
+    provider_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    version TEXT NOT NULL,
+    adapter_version TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    use_cases_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    health TEXT NOT NULL DEFAULT 'unknown',
+    health_reason TEXT NOT NULL DEFAULT '',
+    health_checked_at TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intel_use_cases (
+    use_case TEXT PRIMARY KEY,
+    decision_type TEXT NOT NULL,
+    provider_id TEXT,
+    status TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    context_schema_json TEXT NOT NULL DEFAULT '{}',
+    option_set_json TEXT,
+    thresholds_json TEXT NOT NULL DEFAULT '{}',
+    min_data INTEGER,
+    gate_reason TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intel_models (
+    id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    use_case TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    status TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    input_schema_version INTEGER NOT NULL DEFAULT 1,
+    output_schema_version INTEGER NOT NULL DEFAULT 1,
+    feature_extractor_version INTEGER NOT NULL DEFAULT 1,
+    licence TEXT NOT NULL DEFAULT '',
+    training_provenance_json TEXT NOT NULL DEFAULT '{}',
+    evaluation_summary_json TEXT NOT NULL DEFAULT '{}',
+    min_records INTEGER,
+    calibration_status TEXT NOT NULL DEFAULT 'not-applicable',
+    integrity_sha256 TEXT,
+    registered_by TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
+    approval_conditions TEXT NOT NULL DEFAULT '',
+    evaluation_id TEXT,
+    activated_at TEXT,
+    review_due_at TEXT,
+    limitations TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (model_id, version)
+);
+CREATE TABLE IF NOT EXISTS intel_decisions (
+    id TEXT PRIMARY KEY,
+    use_case TEXT NOT NULL,
+    decision_type TEXT NOT NULL,
+    state TEXT NOT NULL,
+    kind TEXT,
+    provider_id TEXT,
+    provider_version TEXT,
+    model_id TEXT,
+    model_version TEXT,
+    input_schema_version INTEGER NOT NULL DEFAULT 1,
+    feature_extractor_version INTEGER NOT NULL DEFAULT 1,
+    source_record_type TEXT NOT NULL,
+    source_record_id TEXT NOT NULL,
+    source_record_version INTEGER NOT NULL,
+    request_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    confidence REAL,
+    validation_status TEXT NOT NULL DEFAULT 'validated',
+    validation_reason TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    trigger_event_id TEXT,
+    expires_at TEXT,
+    human_decision TEXT,
+    human_decision_by TEXT,
+    human_decision_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intel_decisions_use_case_state ON intel_decisions(use_case, state);
+CREATE INDEX IF NOT EXISTS idx_intel_decisions_source ON intel_decisions(source_record_type, source_record_id);
+CREATE INDEX IF NOT EXISTS idx_intel_decisions_trigger ON intel_decisions(trigger_event_id);
+CREATE TABLE IF NOT EXISTS intel_feedback (
+    id TEXT PRIMARY KEY,
+    decision_id TEXT NOT NULL REFERENCES intel_decisions(id),
+    original_recommendation_json TEXT NOT NULL,
+    final_decision TEXT NOT NULL,
+    final_values_json TEXT,
+    correction_reason TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    reviewer TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (decision_id)
+);
+CREATE TABLE IF NOT EXISTS intel_datasets (
+    id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    split TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    row_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    quarantined_at TEXT,
+    quarantine_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS intel_dataset_rows (
+    id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL REFERENCES intel_datasets(id),
+    record_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    record_version INTEGER NOT NULL,
+    label_json TEXT NOT NULL,
+    features_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'manual',
+    added_by TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    UNIQUE (dataset_id, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intel_dataset_rows_record ON intel_dataset_rows(record_id);
+CREATE TABLE IF NOT EXISTS intel_evaluations (
+    id TEXT PRIMARY KEY,
+    evaluation_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    dataset_version INTEGER NOT NULL,
+    harness_version TEXT NOT NULL,
+    thresholds_json TEXT NOT NULL DEFAULT '{}',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+    baseline_margin REAL,
+    calibration_status TEXT NOT NULL DEFAULT 'not-applicable',
+    passed INTEGER NOT NULL DEFAULT 0,
+    rows_evaluated INTEGER NOT NULL DEFAULT 0,
+    rows_skipped INTEGER NOT NULL DEFAULT 0,
+    evaluated_by TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO intel_providers(provider_id, display_name, kind, status, version, adapter_version, capabilities_json, use_cases_json, enabled, health, health_reason, notes, created_at, updated_at) VALUES
+('rules', 'Rules provider (deterministic, in-process)', 'rule_based', 'implemented', '1.0.0', '1.0.0', '["choice","abstention"]', '["incident.duplicate_detection","incident.classification"]', 1, 'available', 'In-process deterministic rules; no model, no network.', 'Step 9 rules provider. Ships first for every use case (contracts §10): deterministic token-overlap similarity for duplicate detection and keyword rules for classification. Kind rule_based: no confidence field, evidence is rule ID + matched facts.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('laya-onnx', 'Laya adapter (ONNX, classic checkpoints)', 'ml', 'not-configured', '0.0.0', '0.0.0', '[]', '["incident.duplicate_detection"]', 0, 'unavailable', 'Not configured: no Laya runtime is wired in Step 9 (Step 10 prototype concern; needs ort/laya-onnx crate approval + the second production approval).', 'Step 9 stub (S-13 Option A). The provider interface exists; the runtime does not. Requests route to abstention (provider_unavailable), never to a faked suggestion.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('onnx-local', 'Local ONNX provider', 'ml', 'not-configured', '0.0.0', '0.0.0', '[]', '[]', 0, 'unavailable', 'Not configured: no ONNX Runtime is bundled in Step 9 (no ort crate; see OPEN-9-1).', 'Step 9 stub. Reserved for a future local ONNX model behind the same provider interface; no model is registered.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO intel_use_cases(use_case, decision_type, provider_id, status, schema_version, context_schema_json, option_set_json, thresholds_json, min_data, gate_reason, notes, created_at, updated_at) VALUES
+('incident.duplicate_detection', 'choice', 'rules', 'active', 1, '{"fields":["title","description","category","service","lifecycleState"],"textFields":["title","description"],"recordTypes":["incident"]}', '{"kind":"candidate-pool","description":"Open incidents excluding the source record; ranked by similarity, top 5."}', '{"minSimilarity":0.35,"maxCandidates":5}', NULL, '', 'First use case (S-14): similar-incident / duplicate-and-related suggestions. Read-only recommendations with shared evidence, never auto-merge.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('incident.classification', 'choice', 'rules', 'active', 1, '{"fields":["title","description"],"textFields":["title","description"],"recordTypes":["incident"]}', '{"id":"incident-category-v1","options":["network.device-down","network.link-down","network.latency-loss","network.vpn","network.wireless","network.dns-dhcp","network.aaa-auth","network.firewall","network.routing-switching","network.capacity","service.application","service.security-event","other"]}', '{"minKeywordHits":1}', NULL, '', 'Second use case (S-14): triage classification from title/description via keyword rules over the real incident category taxonomy. Abstains (insufficient_data) when no rule matches.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('change.risk', 'score', NULL, 'gated', 1, '{"fields":["title","description","changeType","riskLevel"],"textFields":["title","description"],"recordTypes":["change"]}', NULL, '{"minHistoryPerClass":null}', NULL, 'S-14 / architecture §7.4: change risk ships only with sufficient historical data, a held-out evaluation meeting pre-agreed thresholds, and demonstrated calibration/abstention. No risk score is produced in Step 9.', 'Last use case (S-14), gated. Requests return an abstention (insufficient_data) with this gate reason; change risk is never wired into any decision path in Step 9.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO intel_models(id, model_id, version, use_case, kind, runtime, status, owner, input_schema_version, output_schema_version, feature_extractor_version, licence, training_provenance_json, evaluation_summary_json, calibration_status, integrity_sha256, registered_by, approved_by, approved_at, approval_conditions, activated_at, review_due_at, limitations, created_at, updated_at) VALUES
+('model_rules_duplicate_v1', 'rules-duplicate-detection', '1.0.0', 'incident.duplicate_detection', 'rule_based', 'rules', 'active', 'system', 1, 1, 1, 'Molecule built-in (no external artifact)', '{"source":"in-tree deterministic rules; no training data"}', '{}', 'not-applicable', NULL, 'system', 'system', '2026-12-01T00:00:00Z', 'Seeded rule-pack card (governance §3.6 slim card) by migration v11. Deterministic rules only; no ML model, no training, no confidence.', '2026-12-01T00:00:00Z', '2027-03-01T00:00:00Z', 'Token-overlap similarity only (Jaccard on redacted title/description tokens, +0.2 same category, +0.1 same service); threshold 0.35; top 5. No semantic understanding.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('model_rules_classification_v1', 'rules-classification', '1.0.0', 'incident.classification', 'rule_based', 'rules', 'active', 'system', 1, 1, 1, 'Molecule built-in (no external artifact)', '{"source":"in-tree deterministic rules; no training data"}', '{}', 'not-applicable', NULL, 'system', 'system', '2026-12-01T00:00:00Z', 'Seeded rule-pack card (governance §3.6 slim card) by migration v11. Deterministic rules only; no ML model, no training, no confidence.', '2026-12-01T00:00:00Z', '2027-03-01T00:00:00Z', 'Keyword rules over title/description tokens only; abstains when no keyword matches; ties resolve to the first category in taxonomy order.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1710,6 +1925,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 10,
         description: "ITSM Step 8: external platform adapters (D-12 order) — 7 adapters flip to implemented v1.0.0 (ServiceNow Table API v2, Helix SaaS 26.2, Jira Cloud v3, ManageEngine v3, Ivanti OData v2, Freshservice v2, SolarWinds v2.1); SMAX stays not-implemented, gated (S-08: no version floor pinnable from verified docs). Registry rows only; no tables added, no instance/mapping/correlation data touched.",
         sql: MIGRATION_V10_SQL,
+    },
+    Migration {
+        version: 11,
+        description: "ITSM Step 9: intelligence foundation — provider registry (rules implemented; laya-onnx + onnx-local not-configured stubs), versioned use-case registry (duplicate detection + classification active on rules; change.risk gated), model registry / model cards (2 seeded rule-pack cards, active), decision records with provenance, append-only feedback, versioned datasets (train/calibration/held-out), evaluation runs.",
+        sql: MIGRATION_V11_SQL,
     },
 ];
 
@@ -1872,12 +2092,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
-        assert_eq!(latest_version(), 10);
+        assert_eq!(latest_version(), 11);
         for t in [
             "users",
             "roles",
@@ -2041,8 +2261,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10 applied on top"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -2093,10 +2313,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let title: String = conn
             .query_row(
@@ -2124,10 +2344,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let title: String = conn
             .query_row(
@@ -2163,10 +2383,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2217,10 +2437,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let title: String = conn
             .query_row(
@@ -2270,10 +2490,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2352,10 +2572,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10]);
+        assert_eq!(applied, vec![8, 9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         for t in [
             "search_documents",
@@ -2471,10 +2691,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10]);
+        assert_eq!(applied, vec![9, 10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         for t in [
             "integration_adapters",
@@ -2571,10 +2791,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10]);
+        assert_eq!(applied, vec![10, 11]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         for key in [
             "servicenow",
@@ -2635,6 +2855,122 @@ mod tests {
     }
 
     #[test]
+    fn v10_db_upgrades_to_v11_with_intel_tables_and_seeds() {
+        // Simulate a Step 8 (v10) database: one incident + one adapter
+        // instance. After the v11 run the rows survive, the intel
+        // tables exist with the seeded providers / use cases / rule-pack
+        // cards, and the laya-onnx + onnx-local providers are honest
+        // not-configured stubs (never implemented).
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
+                MIGRATIONS[5],
+                MIGRATIONS[6],
+                MIGRATIONS[7],
+                MIGRATIONS[8],
+                MIGRATIONS[9],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_incidents(id, number, version, title, description, category, subcategory, service, configuration_item_id, impact, urgency, priority, reporter_id, lifecycle_state, created_by, created_at, updated_by, updated_at) VALUES ('inc_kept', 'INC-000001', 1, 'Core switch down', 'The core switch stopped responding.', 'network.device-down', NULL, NULL, NULL, 1, 1, 'P1', 'admin', 'new', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![11]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
+        // Seeded Step 8 data survives the upgrade untouched.
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_incidents WHERE id = 'inc_kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        // Provider seeds: rules implemented, Laya + ONNX stubs.
+        let rules: (String, String) = conn
+            .query_row(
+                "SELECT status, version FROM intel_providers WHERE provider_id = 'rules'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rules, ("implemented".to_string(), "1.0.0".to_string()));
+        for stub in ["laya-onnx", "onnx-local"] {
+            let (status, version, enabled): (String, String, i64) = conn
+                .query_row(
+                    "SELECT status, version, enabled FROM intel_providers WHERE provider_id = ?1",
+                    rusqlite::params![stub],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "not-configured", "{stub} must stay a stub");
+            assert_eq!(version, "0.0.0");
+            assert_eq!(enabled, 0);
+        }
+        // Use-case seeds: duplicate + classification active on rules,
+        // change.risk gated with no provider.
+        let dup: (String, String) = conn
+            .query_row(
+                "SELECT status, provider_id FROM intel_use_cases WHERE use_case = 'incident.duplicate_detection'",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap())),
+            )
+            .unwrap();
+        assert_eq!(dup, ("active".to_string(), "rules".to_string()));
+        let risk: (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT status, provider_id, gate_reason FROM intel_use_cases WHERE use_case = 'change.risk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(risk.0, "gated");
+        assert_eq!(risk.1, None);
+        assert!(
+            risk.2.contains("S-14"),
+            "change.risk gate reason must cite S-14"
+        );
+        // Rule-pack cards seeded active.
+        let cards: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM intel_models WHERE runtime = 'rules' AND status = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cards, 2);
+        // Re-running v11 is a no-op (seeds are INSERT OR IGNORE).
+        assert!(run_migrations(&mut conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fresh_db_migrates_to_v11_with_intel_seeds() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, (1..=11).collect::<Vec<u32>>());
+        let providers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(providers, 3);
+        let use_cases: i64 = conn
+            .query_row("SELECT COUNT(*) FROM intel_use_cases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(use_cases, 3);
+    }
+
+    #[test]
     fn rerun_is_noop_and_preserves_applied_at() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
@@ -2657,20 +2993,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 11, not 10 — v10 is the
-        // real Step 8 adapter migration (MIGRATIONS[9]), so reusing 10
-        // would collide with its recorded checksum instead of
-        // exercising the abort path.
+        // NOTE: the throwaway version here is 12, not 11 — v11 is the
+        // real Step 9 intelligence migration (MIGRATIONS[10]), so
+        // reusing 11 would collide with its recorded checksum instead
+        // of exercising the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 11,
+            version: 12,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -2685,24 +3021,25 @@ mod tests {
             MIGRATIONS[7],
             MIGRATIONS[8],
             MIGRATIONS[9],
+            MIGRATIONS[10],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v11") && msg.contains("rolled back"),
+            msg.contains("migration v12") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v11, no partial objects, v1-v10 untouched.
+        // Clean abort: no record for v12, no partial objects, v1-v11 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 11,
+            version: 12,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -2717,11 +3054,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![11]);
+        assert_eq!(applied, vec![12]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 
@@ -2742,7 +3079,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
     }
 
