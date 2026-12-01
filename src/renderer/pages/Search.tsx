@@ -178,7 +178,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
     <div>
       <PageHeader
         title="Search"
-        description="Search across incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients and secret references. Results are ranked by relevance and limited to records you are allowed to read."
+        description="Search across incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients, secret references and roles. Results are ranked by relevance and limited to records you are allowed to read."
         actions={
           <>
             <Button
@@ -405,7 +405,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         ) : !searched ? (
           <EmptyState
             title="No query entered"
-            description="Type search terms above and press Search. The search covers incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients and secret references."
+            description="Type search terms above and press Search. The search covers incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients, secret references and roles."
           />
         ) : results.length === 0 ? (
           <EmptyState

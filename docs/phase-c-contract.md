@@ -1255,6 +1255,94 @@ preload bridge (`src/preload/preload.ts`) exposes them as pass-throughs
 (`src/renderer/lib/api.ts` Step 5 section + `src/renderer/lib/step5.ts`,
 pages `Events.tsx` / `Outbox.tsx`).
 
+## ITSM Step 6 — global search: SQLite FTS5 provider + event-driven indexer (additive, apiVersion "1")
+
+Engine implementation in `rust/src/search.rs` (FTS5 provider, event-driven
+indexer as the `search-indexer` Step 5 dispatcher consumer, fail-closed
+redaction, versioned per-type field mappings) and `rust/src/migrations.rs`
+(migration v8: `search_documents` + standalone `search_documents_fts`
+(no triggers), `search_mappings` seeded at v1, `search_schema_versions`,
+`search_index_state`; `itsm.incident.sla_breached` marked superseded by
+`itsm.sla.breached`, closing the Step 5 open item). `rust/src/engine.rs`
+seeds `search:admin` in `ALL_PERMISSIONS`. No new crates (FTS5 comes with
+rusqlite bundled); no Elasticsearch (Step 11), no Laya/ML.
+
+**Reconciliation status (Track B, 2026-12-01 — read before trusting the
+method list below):** at reconciliation time the engine code had landed
+in the working tree but was NOT yet wired — no `mod search` in
+`rust/src/main.rs`, no dispatch entries, and no JSON-RPC handler
+functions for the five methods. The Track B UI codes against the brief
+contract below and adapts to the engine when the handlers land; the
+renderer normalizers (`src/renderer/lib/search.ts`) accept both
+snake_case and camelCase wire shapes plus the engine's `molecule_id` /
+`source_id` / `status` field names. What IS verified against
+`rust/src/search.rs` (engine is the authority):
+
+- **11 record types, not 10:** `RECORD_TYPES` is incident, change,
+  problem, request, cmdb, knowledge, audit, user, device, secret,
+  **role** (the brief requires roles indexed from role events). The
+  Track B `SearchRecordType` union gains `role` by the same additive
+  change; `search.status` counts and the mappings seeds cover all 11.
+- **Permissions:** there is deliberately NO `search:read` permission.
+  Search is gated by each record class's existing `:read` permission
+  (`read_permission` / `can_read` in search.rs; user/device/role use
+  any-of gates — `user:admin` / `service:admin` / `role:admin` or
+  `aaa.intent:read`). `search:admin` (Admin only) gates reindex /
+  reconcile / mapping updates.
+- **Elasticsearch:** the ES provider is a stub reporting
+  `{state: "not-configured", note: "Elasticsearch is not configured in
+  this build (Step 11). Search is served by the local SQLite FTS5
+  provider; nothing is sent to an external cluster."}` (shared by
+  `search.status` and health). Step 6 always serves FTS5.
+- **`search.query` freshness:** bounded synchronous catch-up (cap 200
+  search-consumer deliveries + audit sweep + backfill batch) before the
+  FTS5 query; the response returns the remaining `lag` (pending
+  search-consumer events) so staleness is always visible. Audit rows
+  have no events and are indexed by a sweep in the same catch-up (a
+  documented deviation from pure event-driven indexing).
+- **Query path:** provider pre-filter → engine re-fetch by Molecule ID
+  → permission revalidation with the same check as a direct read.
+  Candidates failing re-fetch/revalidation are dropped SILENTLY (no
+  hidden-result counts — decided behaviour). Snippets are built from
+  the re-fetched record's permitted fields only, never from raw index
+  content; snippet length is bounded (200 chars); content is escaped.
+  BM25 ranking, title weight 10.0 / body 1.0, tokenizer `unicode61
+  remove_diacritics 2`, `prefix='2 3 4'`; unquoted multi-word input is
+  an implicit AND, quoted input is a phrase query; max 10 query terms.
+- **Redaction is fail-closed** (versioned pattern list, redaction
+  failure dead-letters the event immediately, never indexes
+  unredacted). No secrets in the DB or index (metadata only).
+
+The five methods (brief contract — handler wire shapes still to be
+verified once Track A wires dispatch):
+
+- `search.query` {query, recordTypes?, state?, assignee?, owner?,
+  category?, dateFrom?, dateTo?, limit?, offset?} →
+  {results: [{recordType, recordId, number, title, snippet, state,
+  rank, updatedAt}], total, lag, provider: "fts5", degraded: false}
+- `search.status` → {provider: "fts5", elasticsearch: {state:
+  "not-configured", note}, counts: {incident, change, problem,
+  request, cmdb, knowledge, audit, user, device, secret, role},
+  lastIndexedEventId, pendingEvents, lag, integrity, schemaVersion,
+  mappingVersions}
+- `search.reindex` {recordType?} (`search:admin`) → progress/result
+- `search.reconcile` (`search:admin`) → {checked, missing, stale,
+  removed, drift}
+- `search.mappings.list` → [{recordType, mappingVersion, textFields,
+  filterFields, neverIndexed}]
+
+TypeScript types live in `src/shared/ipc.ts` (`SearchRecordType`,
+`SearchResult`, `SearchQueryRequest/Response`, `SearchStatus`,
+`SearchReindexResult`, `SearchReconcileResult`, `SearchMapping`); the
+preload bridge exposes them as pass-throughs (`searchQuery`,
+`getSearchStatus`, `reindexSearch`, `reconcileSearch`,
+`listSearchMappings`). Renderer wrappers are Track B's
+(`src/renderer/lib/api.ts` Step 6 section + `src/renderer/lib/search.ts`,
+pages `Search.tsx` / `SearchStatus.tsx`, header box
+`src/renderer/components/GlobalSearchBox.tsx`). The UI gates the status
+page on `search:admin` (Admin-visible) and never gates the search box
+on a `search:read` permission, which does not exist.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

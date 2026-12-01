@@ -1829,6 +1829,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
             user: 0,
             device: 0,
             secret: 0,
+            role: 0,
           },
           lastIndexedEventId: null,
           pendingEvents: 0,

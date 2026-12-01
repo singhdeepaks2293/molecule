@@ -1583,14 +1583,35 @@ export interface KafkaStatus {
 /* ITSM Step 6 — global search (SQLite FTS5).                          */
 /*                                                                     */
 /* CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns  */
-/* the Step 6 engine methods. The shapes below are the method         */
-/* contract from the Step 6 brief, NOT yet reconciled against a       */
-/* landed engine: at the time this UI was written (2026-12-01) no     */
-/* `search.*` method existed in rust/ and no Step 6 engine commit    */
-/* had landed on main. The renderer normalizers in                    */
+/* the Step 6 engine methods. RECONCILED 2026-12-01 against Track     */
+/* A's landed-but-uncommitted `rust/src/search.rs` (1941 lines) +    */
+/* migration v8: the indexer, redaction, FTS5 provider, document     */
+/* builders and `search:admin` permission exist; the JSON-RPC         */
+/* handlers (`search.query` / `search.status` / `search.reindex` /   */
+/* `search.reconcile` / `search.mappings.list`) are NOT yet wired —  */
+/* no `mod search` in main.rs, no dispatch entries — so the wire     */
+/* field names below are still the brief contract, NOT yet verified   */
+/* against a live handler. The renderer normalizers in                */
 /* src/renderer/lib/search.ts accept both snake_case and camelCase    */
-/* wire shapes, and the UI adapts to the ENGINE if Track A lands      */
-/* different names/shapes — never the other way round.                */
+/* wire shapes (plus the engine's `molecule_id` / `source_id` /      */
+/* `status` field names), and the UI adapts to the ENGINE if Track    */
+/* A lands different names/shapes — never the other way round.        */
+/*                                                                     */
+/* Reconciled from search.rs (engine is the authority):               */
+/* - 11 record types, NOT 10: `role` is indexed too (RECORD_TYPES,   */
+/*   build_role, v1 mapping seed). `SearchRecordType` gains `role`.   */
+/* - No `search:read` permission (confirmed in the search.rs header  */
+/*   + read_permission/can_read): per-class `:read`, with any-of      */
+/*   gates for user/device/role. The UI never gates the search box.   */
+/* - `search:admin` gates reindex / reconcile / mapping updates      */
+/*   (PERM_SEARCH_ADMIN in search.rs, seeded in ALL_PERMISSIONS).    */
+/* - Elasticsearch health is `{state: "not-configured", note}` with  */
+/*   the Step 11 note (elasticsearch_health()).                       */
+/* - `search.query` does a bounded synchronous catch-up (cap 200)    */
+/*   and returns remaining lag; snippets are built from the          */
+/*   re-fetched record's permitted fields only, escaped, max 200     */
+/*   chars; candidates failing re-fetch/revalidation are dropped     */
+/*   silently (no hidden-result counts).                              */
 /*                                                                     */
 /* Permissions (docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md §3.10):  */
 /* `search.query` is permission-aware per record class — it uses the  */
@@ -1605,7 +1626,8 @@ export interface KafkaStatus {
 /* only, never stored, never logged.                                  */
 /* ------------------------------------------------------------------ */
 
-/** Record types the global search can return. */
+/** Record types the global search can return (11 — see above: the
+ *  engine indexes `role` too). */
 export type SearchRecordType =
   | "incident"
   | "change"
@@ -1616,14 +1638,15 @@ export type SearchRecordType =
   | "audit"
   | "user"
   | "device"
-  | "secret";
+  | "secret"
+  | "role";
 
 export interface SearchResult {
   recordType: SearchRecordType;
   /** Engine record id (UUID). The human number is `number`. */
   recordId: string;
   /** Human record number (INC-000001, CHG-…, KB-…, CI-…) or null
-   *  for types without one (audit, user, device, secret). */
+   *  for types without one (audit, user, device, secret, role). */
   number: string | null;
   title: string;
   /** Plain-text excerpt. Rendered as text only — never as HTML. */

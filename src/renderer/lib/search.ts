@@ -2,13 +2,31 @@
  * ITSM Step 6 — global search renderer helpers (presentation only).
  *
  * CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns
- * the Step 6 IPC contract. The shapes below are the method contract
- * from the Step 6 brief, NOT yet reconciled against a landed engine:
- * at the time this file was written (2026-12-01) no `search.*`
- * method existed in rust/ and no Step 6 engine commit had landed on
- * main. Every normalizer below accepts BOTH snake_case and camelCase
- * wire shapes and produces one canonical camelCase view, so a Track A
- * casing choice cannot break the pages. Unknown extra fields are
+ * the Step 6 IPC contract. RECONCILED 2026-12-01 against Track A's
+ * landed-but-uncommitted `rust/src/search.rs` (1941 lines) + migration
+ * v8: the indexer, redaction, FTS5 provider, document builders and
+ * `search:admin` exist; the JSON-RPC handlers (`search.query` /
+ * `search.status` / `search.reindex` / `search.reconcile` /
+ * `search.mappings.list`) are NOT yet wired — no `mod search` in
+ * main.rs, no dispatch entries — so the wire field names are still
+ * the brief contract, NOT yet verified against a live handler.
+ * Reconciled from search.rs (engine is the authority):
+ * - 11 record types, NOT 10: `role` is indexed too (RECORD_TYPES,
+ *   build_role, v1 mapping seed).
+ * - No `search:read` permission (header doc + read_permission /
+ *   can_read): per-class `:read`, with any-of gates for user /
+ *   device / role. The UI never gates the search box on one.
+ * - `search:admin` gates reindex / reconcile / mapping updates.
+ * - Elasticsearch health is `{state: "not-configured", note}` with
+ *   the Step 11 note.
+ * - `search.query` does a bounded synchronous catch-up (cap 200)
+ *   and returns remaining lag; snippets come from the re-fetched
+ *   record's permitted fields only, escaped, max 200 chars;
+ *   candidates failing re-fetch/revalidation are dropped silently.
+ * Every normalizer below accepts BOTH snake_case and camelCase wire
+ * shapes (plus the engine's `molecule_id` / `source_id` / `status`
+ * field names) and produces one canonical camelCase view, so a Track
+ * A naming choice cannot break the pages. Unknown extra fields are
  * ignored (never rendered as prose, never logged). If the landed
  * engine differs in names/shapes, adapt THIS file and the pages to
  * the ENGINE — never the other way round.
@@ -45,7 +63,8 @@ import type {
 
 export const PERM_SEARCH_ADMIN = "search:admin";
 
-/** All record types the global search can return, in display order. */
+/** All record types the global search can return, in display order
+ *  (11 — the engine indexes `role` too; see search.rs RECORD_TYPES). */
 export const SEARCH_RECORD_TYPES: SearchRecordType[] = [
   "incident",
   "change",
@@ -57,6 +76,7 @@ export const SEARCH_RECORD_TYPES: SearchRecordType[] = [
   "user",
   "device",
   "secret",
+  "role",
 ];
 
 export function searchRecordTypeLabel(recordType: string): string {
@@ -81,6 +101,8 @@ export function searchRecordTypeLabel(recordType: string): string {
       return "Device client";
     case "secret":
       return "Secret reference";
+    case "role":
+      return "Role";
     default:
       return recordType;
   }
@@ -109,6 +131,8 @@ export function searchRecordTypeIcon(recordType: string): string {
       return "⬡";
     case "secret":
       return "✦";
+    case "role":
+      return "◆";
     default:
       return "•";
   }
@@ -146,6 +170,9 @@ export function detailPathForResult(result: SearchResult): string | null {
       return "/app/clients";
     case "secret":
       return "/app/secrets";
+    case "role":
+      // No per-role detail page exists; the Roles list is the target.
+      return "/app/roles";
     default:
       return null;
   }
@@ -188,7 +215,13 @@ export function normalizeSearchResult(raw: unknown): SearchResult | null {
   const row = asRecord(raw);
   if (!row) return null;
   const recordType = asString(pick(row, "recordType", "record_type"));
-  const recordId = asString(pick(row, "recordId", "record_id"));
+  // The engine's document key is `molecule_id` (the stable key, e.g.
+  // INC-000001 / username) with `source_id` the internal id — accept
+  // either as the record id if the handler returns those names.
+  const recordId =
+    asString(pick(row, "recordId", "record_id")) ??
+    asString(row.molecule_id) ??
+    asString(row.source_id);
   if (!recordType || !recordId) return null;
   return {
     recordType: isRecordType(recordType) ? recordType : (recordType as SearchRecordType),
@@ -197,7 +230,8 @@ export function normalizeSearchResult(raw: unknown): SearchResult | null {
     title: asString(pick(row, "title", "title")) ?? recordId,
     // Rendered as plain text by React (never innerHTML) — see Search.tsx.
     snippet: asString(pick(row, "snippet", "snippet")) ?? "",
-    state: asString(pick(row, "state", "state")),
+    // The engine document field is `status`; the brief calls it `state`.
+    state: asString(pick(row, "state", "state")) ?? asString(row.status),
     rank: asNumber(pick(row, "rank", "rank")) ?? 0,
     updatedAt: asString(pick(row, "updatedAt", "updated_at")),
   };
