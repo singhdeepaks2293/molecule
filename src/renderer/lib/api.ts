@@ -153,6 +153,29 @@ import {
   type VerifyChangeRequest,
   type VerifyMfaSetupResponse,
 } from "../../shared/ipc";
+import {
+  normalizeDlqList,
+  normalizeEcaRule,
+  normalizeEcaRuleList,
+  normalizeEcaTestResult,
+  normalizeEventList,
+  normalizeEventSchema,
+  normalizeEventSchemaList,
+  normalizeKafkaStatus,
+  normalizeOutboxActionResult,
+  normalizeReplayResult,
+  normalizeSingleEvent,
+  type DlqListResult,
+  type EcaRule,
+  type EcaTestResult,
+  type EventListFilters,
+  type EventListResult,
+  type EventSchemaEntry,
+  type KafkaStatus,
+  type OutboxActionResult,
+  type ReplayResult,
+  type Step5Event,
+} from "./step5";
 
 export const isDesignPreview: boolean =
   import.meta.env.VITE_DESIGN_PREVIEW === "1";
@@ -327,6 +350,61 @@ export interface RendererApi {
   getOutboxStatus(): Promise<ApiResult<OutboxStatus>>;
   listOutboxEvents(status?: "pending" | "dispatched" | "failed" | "dead_letter"): Promise<ApiResult<OutboxEvent[]>>;
   dispatchOutbox(limit?: number): Promise<ApiResult<OutboxDispatchResult>>;
+  // ----- ITSM Step 5: shared events, outbox/DLQ/replay, ECA rules,
+  // Kafka status. The bridge methods are Track A's to add to
+  // `MoleculeApi`/preload; until they land, `buildApi` reports an
+  // honest "not exposed yet" failure instead of faking data (see
+  // `Step5Bridge` below and `lib/step5.ts`). -----
+  listEvents(filters?: EventListFilters): Promise<ApiResult<EventListResult>>;
+  getEvent(eventId: string): Promise<ApiResult<Step5Event>>;
+  listEventSchemas(): Promise<ApiResult<EventSchemaEntry[]>>;
+  getEventSchema(eventType: string, version?: number): Promise<ApiResult<EventSchemaEntry>>;
+  listOutboxEventsExtended(filters?: {
+    status?: "pending" | "dispatched" | "failed" | "dead_letter";
+    eventType?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResult<OutboxEvent[]>>;
+  retryOutboxEvent(eventId: string, reason: string): Promise<ApiResult<OutboxActionResult>>;
+  discardOutboxEvent(eventId: string, reason: string): Promise<ApiResult<OutboxActionResult>>;
+  replayOutbox(req: {
+    aggregateId?: string;
+    eventType?: string;
+    from?: string;
+    to?: string;
+    reason: string;
+    limit?: number;
+  }): Promise<ApiResult<ReplayResult>>;
+  listDlqEntries(filters?: {
+    consumer?: string;
+    eventType?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResult<DlqListResult>>;
+  listEcaRules(): Promise<ApiResult<EcaRule[]>>;
+  getEcaRule(id: string): Promise<ApiResult<EcaRule>>;
+  createEcaRule(req: {
+    name: string;
+    triggerEventType: string;
+    condition: unknown;
+    actions: unknown[];
+  }): Promise<ApiResult<EcaRule>>;
+  updateEcaRule(req: {
+    id: string;
+    version: number;
+    name?: string;
+    triggerEventType?: string;
+    condition?: unknown;
+    actions?: unknown[];
+  }): Promise<ApiResult<EcaRule>>;
+  enableEcaRule(id: string): Promise<ApiResult<EcaRule>>;
+  disableEcaRule(id: string): Promise<ApiResult<EcaRule>>;
+  testEcaRule(req: {
+    ruleId?: string;
+    rule?: unknown;
+    eventId: string;
+  }): Promise<ApiResult<EcaTestResult>>;
+  getKafkaStatus(): Promise<ApiResult<KafkaStatus>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -953,6 +1031,110 @@ function noSession<T>(previewValue: T): ApiResult<T> {
 
 const STEP4_FALLBACK: never = null as unknown as never;
 
+/**
+ * ITSM Step 5 bridge surface (Track A). These methods do NOT exist on
+ * `MoleculeApi` yet — Track A adds them to `src/shared/ipc.ts` and
+ * `src/preload/preload.ts` with the camelCase names below (the mapping
+ * from the dotted engine names is documented in `lib/step5.ts`). The
+ * cast keeps the renderer typechecking until then; every call first
+ * checks the function exists and otherwise returns an honest
+ * "not exposed yet" failure — never a faked success, never a crash.
+ * Once Track A lands the typed entries, replace the cast with direct
+ * `bridge!.<method>` calls and delete this interface.
+ */
+interface Step5Bridge {
+  listEvents(req: {
+    sessionId: string;
+    module?: string;
+    eventType?: string;
+    aggregateId?: string;
+    actorId?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResult<unknown>>;
+  getEvent(req: { sessionId: string; eventId: string }): Promise<ApiResult<unknown>>;
+  listEventSchemas(req: { sessionId: string }): Promise<ApiResult<unknown>>;
+  getEventSchema(req: {
+    sessionId: string;
+    eventType: string;
+    version?: number;
+  }): Promise<ApiResult<unknown>>;
+  retryOutboxEvent(req: {
+    sessionId: string;
+    eventId: string;
+    reason: string;
+  }): Promise<ApiResult<unknown>>;
+  discardOutboxEvent(req: {
+    sessionId: string;
+    eventId: string;
+    reason: string;
+  }): Promise<ApiResult<unknown>>;
+  replayOutbox(req: {
+    sessionId: string;
+    aggregateId?: string;
+    eventType?: string;
+    from?: string;
+    to?: string;
+    reason: string;
+    limit?: number;
+  }): Promise<ApiResult<unknown>>;
+  listDlqEntries(req: {
+    sessionId: string;
+    consumer?: string;
+    eventType?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResult<unknown>>;
+  listEcaRules(req: { sessionId: string }): Promise<ApiResult<unknown>>;
+  getEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
+  createEcaRule(req: {
+    sessionId: string;
+    name: string;
+    triggerEventType: string;
+    condition: unknown;
+    actions: unknown[];
+  }): Promise<ApiResult<unknown>>;
+  updateEcaRule(req: {
+    sessionId: string;
+    id: string;
+    version: number;
+    name?: string;
+    triggerEventType?: string;
+    condition?: unknown;
+    actions?: unknown[];
+  }): Promise<ApiResult<unknown>>;
+  enableEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
+  disableEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
+  testEcaRule(req: {
+    sessionId: string;
+    ruleId?: string;
+    rule?: unknown;
+    eventId: string;
+  }): Promise<ApiResult<unknown>>;
+  getKafkaStatus(req: { sessionId: string }): Promise<ApiResult<unknown>>;
+}
+
+/** Honest failure when the Step 5 bridge method is absent. */
+function step5BridgeMissing<T>(method: string): ApiResult<T> {
+  return fail(
+    "UNKNOWN",
+    `The Step 5 engine method "${method}" is not exposed by this build yet — the engine or preload bridge does not include Step 5 (Track A). No data was loaded.`,
+  );
+}
+
+/** Look up one Step 5 bridge function; null when Track A has not
+ *  exposed it (yet) on the preload bridge. */
+function step5Fn<K extends keyof Step5Bridge>(
+  bridge: MoleculeApi | null,
+  name: K,
+): Step5Bridge[K] | null {
+  if (!bridge) return null;
+  const fn = (bridge as unknown as Partial<Step5Bridge>)[name];
+  return typeof fn === "function" ? (fn as Step5Bridge[K]) : null;
+}
+
 function buildApi(bridge: MoleculeApi | null): RendererApi {
   const authed = <T>(
     previewValue: T,
@@ -1340,6 +1522,245 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       authed<OutboxDispatchResult>(
         { dispatched: [], dispatchedCount: 0, remainingPending: 0, consumers: [], note: "Design preview — nothing dispatched." },
         (s) => bridge!.dispatchOutbox({ sessionId: s, limit }),
+      ),
+    // ----- ITSM Step 5 -----
+    listEvents: (filters) =>
+      authed<EventListResult>(
+        { events: [], total: 0, limit: 25, offset: 0 },
+        async (s) => {
+          const fn = step5Fn(bridge, "listEvents");
+          if (!fn) return step5BridgeMissing("events.list");
+          const res = await fn({ sessionId: s, ...filters });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeEventList(res.data));
+        },
+      ),
+    getEvent: (eventId) =>
+      authed<Step5Event>(
+        {
+          eventId,
+          eventType: "",
+          eventVersion: null,
+          schemaId: null,
+          occurredAt: "",
+          producer: "",
+          source: "",
+          workspace: "",
+          entityType: "",
+          entityId: "",
+          aggregateId: "",
+          actorType: "",
+          actorId: "",
+          actorRoles: [],
+          correlationId: null,
+          causationId: null,
+          aggregateSequence: null,
+          payload: {},
+          status: null,
+          attempts: null,
+          raw: {},
+        },
+        async (s) => {
+          const fn = step5Fn(bridge, "getEvent");
+          if (!fn) return step5BridgeMissing("events.get");
+          const res = await fn({ sessionId: s, eventId });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const event = normalizeSingleEvent(res.data);
+          if (!event) {
+            return fail("UNKNOWN", "The engine returned an event the UI could not read (missing event id or type).");
+          }
+          return ok(event);
+        },
+      ),
+    listEventSchemas: () =>
+      authed<EventSchemaEntry[]>([], async (s) => {
+        const fn = step5Fn(bridge, "listEventSchemas");
+        if (!fn) return step5BridgeMissing("events.schema.list");
+        const res = await fn({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(normalizeEventSchemaList(res.data));
+      }),
+    getEventSchema: (eventType, version) =>
+      authed<EventSchemaEntry>(
+        { eventType, version: version ?? null, schemaId: "", compatibility: null },
+        async (s) => {
+          const fn = step5Fn(bridge, "getEventSchema");
+          if (!fn) return step5BridgeMissing("events.schema.get");
+          const res = await fn({ sessionId: s, eventType, version });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const schema = normalizeEventSchema(res.data);
+          if (!schema) {
+            return fail("UNKNOWN", "The engine returned a schema entry the UI could not read.");
+          }
+          return ok(schema);
+        },
+      ),
+    listOutboxEventsExtended: (filters) =>
+      authed<OutboxEvent[]>([], (s) =>
+        // The preload wrapper spreads the request object, so the
+        // extended Step 5 filters (eventType, offset) flow through
+        // to `itsm.outbox.list` even though the Step 2 type lists
+        // only status/limit.
+        bridge!.listOutboxEvents({
+          sessionId: s,
+          status: filters?.status,
+          limit: filters?.limit,
+          ...(filters?.eventType ? { eventType: filters.eventType } : {}),
+          ...(filters?.offset !== undefined ? { offset: filters.offset } : {}),
+        } as Parameters<MoleculeApi["listOutboxEvents"]>[0]),
+      ),
+    retryOutboxEvent: (eventId, reason) =>
+      authed<OutboxActionResult>(
+        { eventId, status: "pending", note: "Design preview — nothing retried.", raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "retryOutboxEvent");
+          if (!fn) return step5BridgeMissing("itsm.outbox.retry");
+          const res = await fn({ sessionId: s, eventId, reason });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeOutboxActionResult(res.data));
+        },
+      ),
+    discardOutboxEvent: (eventId, reason) =>
+      authed<OutboxActionResult>(
+        { eventId, status: "dead_letter", note: "Design preview — nothing discarded.", raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "discardOutboxEvent");
+          if (!fn) return step5BridgeMissing("itsm.outbox.discard");
+          const res = await fn({ sessionId: s, eventId, reason });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeOutboxActionResult(res.data));
+        },
+      ),
+    replayOutbox: (req) =>
+      authed<ReplayResult>(
+        { replayedCount: 0, raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "replayOutbox");
+          if (!fn) return step5BridgeMissing("itsm.outbox.replay");
+          const res = await fn({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeReplayResult(res.data));
+        },
+      ),
+    listDlqEntries: (filters) =>
+      authed<DlqListResult>(
+        { entries: [], total: 0 },
+        async (s) => {
+          const fn = step5Fn(bridge, "listDlqEntries");
+          if (!fn) return step5BridgeMissing("events.dlq.list");
+          const res = await fn({ sessionId: s, ...filters });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeDlqList(res.data));
+        },
+      ),
+    listEcaRules: () =>
+      authed<EcaRule[]>([], async (s) => {
+        const fn = step5Fn(bridge, "listEcaRules");
+        if (!fn) return step5BridgeMissing("events.rules.list");
+        const res = await fn({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(normalizeEcaRuleList(res.data));
+      }),
+    getEcaRule: (id) =>
+      authed<EcaRule>(
+        { id, name: "", version: null, triggerEventType: "", condition: null, actions: [], enabled: false, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "getEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.get");
+          const res = await fn({ sessionId: s, id });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const rule = normalizeEcaRule(res.data);
+          if (!rule) {
+            return fail("UNKNOWN", "The engine returned a rule the UI could not read (missing id or name).");
+          }
+          return ok(rule);
+        },
+      ),
+    createEcaRule: (req) =>
+      authed<EcaRule>(
+        { id: "preview-rule-1", name: req.name, version: 1, triggerEventType: req.triggerEventType, condition: req.condition, actions: [], enabled: true, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString(), updatedAt: null, recentRuns: [], raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "createEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.create");
+          const res = await fn({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const rule = normalizeEcaRule(res.data);
+          if (!rule) {
+            return fail("UNKNOWN", "The engine returned a rule the UI could not read (missing id or name).");
+          }
+          return ok(rule);
+        },
+      ),
+    updateEcaRule: (req) =>
+      authed<EcaRule>(
+        { id: req.id, name: req.name ?? "", version: req.version, triggerEventType: req.triggerEventType ?? "", condition: req.condition ?? null, actions: [], enabled: false, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "updateEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.update");
+          const res = await fn({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const rule = normalizeEcaRule(res.data);
+          if (!rule) {
+            return fail("UNKNOWN", "The engine returned a rule the UI could not read (missing id or name).");
+          }
+          return ok(rule);
+        },
+      ),
+    enableEcaRule: (id) =>
+      authed<EcaRule>(
+        { id, name: "", version: null, triggerEventType: "", condition: null, actions: [], enabled: true, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "enableEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.enable");
+          const res = await fn({ sessionId: s, id });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const rule = normalizeEcaRule(res.data);
+          if (!rule) {
+            return fail("UNKNOWN", "The engine returned a rule the UI could not read (missing id or name).");
+          }
+          return ok(rule);
+        },
+      ),
+    disableEcaRule: (id) =>
+      authed<EcaRule>(
+        { id, name: "", version: null, triggerEventType: "", condition: null, actions: [], enabled: false, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "disableEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.disable");
+          const res = await fn({ sessionId: s, id });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const rule = normalizeEcaRule(res.data);
+          if (!rule) {
+            return fail("UNKNOWN", "The engine returned a rule the UI could not read (missing id or name).");
+          }
+          return ok(rule);
+        },
+      ),
+    testEcaRule: (req) =>
+      authed<EcaTestResult>(
+        { matched: null, actionsWouldFire: [], conditionResult: null, raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "testEcaRule");
+          if (!fn) return step5BridgeMissing("events.rules.test");
+          const res = await fn({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeEcaTestResult(res.data));
+        },
+      ),
+    getKafkaStatus: () =>
+      authed<KafkaStatus>(
+        { state: "not-configured", broker: null, tls: null, saslMechanism: null, lastError: null, raw: {} },
+        async (s) => {
+          const fn = step5Fn(bridge, "getKafkaStatus");
+          if (!fn) return step5BridgeMissing("events.kafka.status");
+          const res = await fn({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const status = normalizeKafkaStatus(res.data);
+          if (!status) {
+            return fail("UNKNOWN", "The engine returned a Kafka status the UI could not read.");
+          }
+          return ok(status);
+        },
       ),
     // ----- ITSM Step 3 -----
     listChanges: (filters) =>
