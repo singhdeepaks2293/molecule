@@ -331,14 +331,21 @@ everywhere. The page never shows a confidence score.
 ## Open items
 
 - **OPEN-9-1:** no `ort`/ONNX/tokenizer crate added in Step 9.
-  If Step 10 needs `ort` (per the Laya dossier, `ort` 2.0.0-rc.15
-  / ONNX Runtime 1.31, pin exact RC, never floating `2.0`)
-  and/or `laya-onnx` (crates.io status unverified as of the
-  dossier — budget for a pinned git dependency), the exact
-  crate + version needs approval exactly as the Phase C crate
-  list was approved, plus the supply-chain choice (vendored
-  load-dynamic vs build-from-source; default CDN
-  download-binaries NOT acceptable).
+  Step 10 verified the exact crates + versions + supply chain
+  and recorded the approval proposal in
+  `docs/itsm/MOLECULE_ITSM_STEP10_LAYA_PROTOTYPE.md` §8:
+  `ort =2.0.0-rc.15` (crates.io, MIT OR Apache-2.0, no stable
+  2.0 exists), `laya-onnx 0.1.0` (NOT on crates.io — pinned git
+  dependency `github.com/NandhaKishorM/laya`, `laya-rust/`,
+  commit `e799f059b37deb8ea58a9f3232d0047cbb8915a8`),
+  `tokenizers 0.23` (resolved 0.23.2); 125-package closure,
+  zero non-permissive licences; vendored `load-dynamic` with a
+  hash-verified vendored `libonnxruntime` (the default
+  download-binaries CDN fetch FAILS in this environment,
+  cdn.pyke.io 403; load-dynamic builds and runs). Still OPEN:
+  the user has not approved it, and the runtime binary
+  sourcing decision (vendored 1.31.0 vs build-from-source) is
+  still open alongside it.
 - **OPEN-9-2:** per-use-case evaluation thresholds above were
   set by Step 9 as defaults — user confirmation welcome (S-14
   deliverable).

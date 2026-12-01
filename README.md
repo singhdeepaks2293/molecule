@@ -1349,6 +1349,152 @@ path (D-08: local-only, allow-list starts empty).
   crate), OPEN-8-1 (Helix AR-JWT), OPEN-13 (Kafka client crate
   pick) still stand.
 
+## What ITSM Step 10 changed (Laya prototype, evaluation-only)
+
+Step 10 builds the Laya prototype on the Step 9 foundation
+(new `rust/src/itsm_step10.rs`, ~1,200 lines, schema migration
+v12, 7 new IPC methods, no new permission — `intel:admin`
+covers it) — the prototype harness, the checkpoint registry,
+and the prototype-run evaluation pipeline behind the Step 9
+provider interface, with the `laya-onnx` provider still honestly
+`not-configured` because **no `ort` / ONNX Runtime / tokenizer /
+`laya-onnx` crate is approved (OPEN-9-1, still open)**. Live
+Laya inference cannot run until the user approves the exact
+crates + versions + supply-chain choice in the proposal below.
+Still under `apiVersion: "1"`. Full detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP10_LAYA_PROTOTYPE.md`. No new
+crates (`Cargo.toml` / `Cargo.lock` untouched); no new mandatory
+infrastructure; no Elasticsearch (Step 11, gated); no cloud
+inference path (D-08: local-only, allow-list starts empty).
+
+- **Prototype harness (`intel.prototype.*`, 7 methods):**
+  `intel.prototype.status` (any session: evaluation-only, rules
+  stays active, runtime `not-configured` with the blocked reason,
+  the 5 ordered load checks, the missing crates, production wiring
+  blocked, cloud inference not allowed, checkpoint identity, run
+  counts), `intel.prototype.checkpoint.register` / `.list` /
+  `.get` (admin registers a checkpoint *identity only* — only
+  Apache 2.0 + opset 18 accepted, https source URL required,
+  SHA-256 64-hex or omitted; no artifact is downloaded, bundled,
+  or loaded), `intel.prototype.run` / `.run.list` / `.run.get`
+  (admin; held-out datasets only, `change.risk` refused with the
+  S-14 gate message, named checkpoint must exist in the registry).
+  `intel.status` counts gained `prototypeCheckpoints` and
+  `prototypeRuns`.
+- **Blocked `laya-onnx` provider:** `LayaPrototypeProvider`
+  implements the Step 9 `IntelProvider` trait — health
+  `unavailable`, `infer` returns a `provider_unavailable`
+  abstention, and `load_checkpoint` returns the ordered load
+  checklist (crate_approval blocked, runtime_binary blocked,
+  checkpoint_artifact blocked/not-verified, production_wiring
+  blocked, calibration not-verified) instead of loading anything.
+  A run against `laya-onnx` / `onnx-local` is stored as `blocked`
+  with the blocked reason and metrics / calibration / abstention /
+  passed all NULL — a blocked run is not an evaluation, and no
+  scores are invented.
+- **Prototype runs (`rules` provider — real runs):** reuses Step
+  9's feature extraction + rules provider + metric code, so the
+  run computes Step 9-identical metrics on the same held-out rows,
+  plus calibration analysis (duplicate: computed, 5 bins, ECE-style
+  error; classification: honestly `not-applicable` — the rules
+  provider carries no confidence), abstention analysis (rate, by
+  reason, by actual class), and a baseline comparison against the
+  latest Step 9 evaluation for the same use case + dataset (margin
+  = this F1 minus baseline F1; NULL with a "run
+  `intel.evaluation.run` first" note when none exists). Pass/fail
+  vs the Step 9 default thresholds. Every run is audited.
+- **Checkpoint identity (verified 2026-12-01):**
+  `convaiinnovations/laya-multilingual` (classic encoder,
+  mmBERT-base 322M), revision
+  `44240c3b14f06c5559c20adeb61eb6aa89fa2007` (2026-11-30), Apache
+  2.0, safetensors 643,835,514 bytes, opset 18. SHA-256 not
+  recorded (no artifact downloaded — identity only, per the gate).
+  **No upstream ONNX export exists yet** (upstream: "exporting it
+  yourself is the only way to get the artifacts today") — the
+  artifact must be produced by running upstream
+  `tools/export_onnx.py` and hash-verified; community mirrors are
+  NOT upstream artifacts. No evidence the Rust SDK supports the
+  vega engine — classic checkpoints only.
+- **Calibration / abstention findings:** classification fixture
+  reproduces the Step 9 baseline exactly (macroF1 0.857,
+  abstention 1/7, baseline margin 0.0; calibration
+  not-applicable). Duplicate fixture: precision/recall/MRR 1.0,
+  calibration computed, ECE 0.1 — the twin scores 0.9, not 1.0,
+  because neither record has a service so the +0.1 same-service
+  bonus does not apply (the similarity scale's 0.9 ceiling for
+  service-less records).
+- **UI (`/app/intelligence`):** a "Laya prototype
+  (evaluation-only)" Card after Providers — Prototype +
+  Evaluation-only badges, blocked runtime + missing crates +
+  load checklist + production wiring, run counts, checkpoint
+  identities table + admin register form, admin prototype runs
+  table + run form — and a run-details dialog (metrics with
+  latency as p50/p95 ms, calibration bins, abstention analysis,
+  blocked reason with no metrics for blocked runs, baseline
+  margin). The page never presents the prototype as production
+  inference.
+- **Verified:** `cargo test --release` (79 unit incl. 3 new Step
+  10 unit tests + 14 + 23 + 22 + 16 + 12 + 9 + 5 + 9 = 189 tests,
+  all pass, incl. 5 new Step 10 stdio tests),
+  `cargo clippy --release --all-targets` clean,
+  `cargo fmt --check` clean, `npm run typecheck` and `npm run
+  build` clean; `scripts/step10-verify.mjs` (engine checklist +
+  headless-Electron CDP checks, 0 failures) — status honesty,
+  checkpoint registry validation + gating, rules prototype runs
+  vs the Step 9 baseline, duplicate calibration, blocked Laya
+  runs, change.risk + train-split refusals, `intel:admin` gating,
+  audit chain valid. Screenshots in `docs/screenshots/step10/`
+  (prototype overview, completed-run details, blocked-run details
+  — dark, 1440). Migration tests cover fresh DB → v12 and Step 9
+  DB → v12. `scripts/step9-verify.mjs` re-run in full after the
+  Step 10 UI changes: 0 failures (no Step 9 regression).
+- **Defects found and fixed:** (1) the run-details dialog never
+  opened — its JSX was nested inside the dataset-quarantine
+  dialog's children instead of after it, so it could only render
+  when that dialog was also open (caught by the verify script's
+  dialog checks, 2/2 failing before the fix); (2) the metrics
+  list rendered `latencyMs` as `[object Object]` — now p50/p95 ms
+  with a JSON fallback; (3) a blocked run's reason dumped the
+  whole checklist JSON — now a human-readable `check=status`
+  summary (full JSON stays in `intel.prototype.status`); (4) the
+  7 prototype methods were missing from the `MoleculeApi`
+  interface in `src/shared/ipc.ts` (8 typecheck errors) and the
+  preload imports lacked the `IntelPrototype*` types; (5) two
+  missing parens and a bad dereference in the engine; (6) the
+  duplicate ECE expectation 0.0 → 0.1 (the honest 0.9-score
+  ceiling, above).
+- **OPEN-9-1 approval proposal (needs the user — the headline
+  item):** `ort =2.0.0-rc.15` (crates.io, MIT OR Apache-2.0, wraps
+  ONNX Runtime 1.31.0; no stable 2.0 exists — pin the exact RC);
+  `laya-onnx 0.1.0` (NOT on crates.io — pinned git dependency
+  `github.com/NandhaKishorM/laya`, `laya-rust/`, commit
+  `e799f059b37deb8ea58a9f3232d0047cbb8915a8`, Apache-2.0);
+  `tokenizers 0.23` (crates.io, Apache-2.0, default-features off,
+  onig backend). Transitive closure: 125 unique packages, zero
+  non-permissive licences (`vegaml-learn`, PolyForm Noncommercial
+  1.0.0, is nowhere in it). **Supply chain:** vendored
+  `load-dynamic` (ort `load-dynamic` feature, `ORT_DYLIB_PATH` at
+  runtime) with a hash-verified vendored `libonnxruntime`; NOT
+  the default `download-binaries` CDN fetch — evidence: the
+  default-features build FAILS in this sandbox (cdn.pyke.io 403,
+  via cargo and direct curl), while the load-dynamic build
+  SUCCEEDS and runs, and `laya-onnx 0.1.0` itself compiled and
+  linked in a throwaway crate in 4m 28s and runs. The runtime
+  binary sourcing decision (vendored 1.31.0 from the PyPI wheel /
+  Microsoft release vs build-from-source) still needs a decision
+  at approval time. Approving this unlocks wiring
+  `LayaPrototypeProvider` to a real `LayaEngine` and running the
+  prototype harness against `laya-onnx` on held-out data;
+  production wiring still needs the SECOND explicit approval
+  after prototype evaluation (standing gate 2026-12-01 04:23 IST).
+  What could NOT be verified: live Laya inference (no crate in
+  the build), the runtime binary, opset 18 of the exported
+  artifact, and the artifact SHA-256.
+- **Open items from Step 10:** OPEN-9-1 still open (proposal
+  above); OPEN-9-2 and OPEN-9-3 unchanged; new: the vendored
+  `libonnxruntime` sourcing decision, to be settled alongside the
+  OPEN-9-1 approval.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

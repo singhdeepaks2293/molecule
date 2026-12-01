@@ -1724,6 +1724,81 @@ permission matrix (§3.11): the implemented admin permission is
 `intel:admin`, not the design doc's `ml:configure` (unseeded).
 OPEN-7-1, OPEN-8-1, OPEN-13 still open.
 
+## ITSM Step 10 — Laya prototype, evaluation-only (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step10.rs` (~1,200 lines:
+`LayaPrototypeProvider` implementing the Step 9 `IntelProvider`
+trait, checkpoint registry, prototype-run pipeline with
+calibration/abstention analysis and baseline comparison,
+`laya_load_checklist` + `checklist_summary`) plus migration v12
+in `rust/src/migrations.rs` (2 new tables:
+`intel_prototype_checkpoints`, `intel_prototype_runs`) and 7 new
+IPC methods in `rust/src/handlers.rs`. No new permission
+(`intel:admin` covers the admin methods; status/checkpoint reads
+need only a valid session). **No new crates** — `Cargo.toml` /
+`Cargo.lock` untouched; no Laya runtime wiring; no cloud
+inference path (D-08). Full detail:
+`docs/itsm/MOLECULE_ITSM_STEP10_LAYA_PROTOTYPE.md`.
+
+**Landed state (2026-12-01):** engine + IPC + UI + tests + docs
+in the working tree. `mod itsm_step10` is in `rust/src/main.rs`,
+all 7 methods are dispatched in `rust/src/handlers.rs`, and the
+wire shapes in `src/shared/ipc.ts` are VERIFIED against the live
+handlers by 5 stdio integration tests in
+`rust/tests/itsm_step10_tests.rs` (plus
+`scripts/step10-verify.mjs`: engine checklist against the built
+binary + headless-Electron CDP checks, 0 failures, 3 screenshots
+in `docs/screenshots/step10/`). UI: `/app/intelligence` — a
+"Laya prototype (evaluation-only)" Card after Providers, with
+Prototype + Evaluation-only badges, blocked runtime + missing
+crates + load checklist + production wiring, checkpoint
+identities + admin register form, prototype runs + run form, and
+a run-details dialog.
+
+Prototype harness: `intel.prototype.status` (evaluation-only,
+rules stays active, runtime `not-configured`, 5 ordered load
+checks, production wiring blocked, cloud not allowed);
+checkpoint registry (identity only — Apache 2.0 + opset 18
+only, SHA-256 NULL until verified, no artifact downloaded);
+prototype runs on held-out data only — `rules` runs compute
+Step 9-identical metrics plus calibration (duplicate: computed,
+ECE 0.1 on the twin fixture; classification: honestly
+not-applicable) and abstention analysis, with a baseline margin
+vs the latest Step 9 evaluation (0 by construction until a real
+model runs); `laya-onnx` / `onnx-local` runs are stored as
+`blocked` with NULL metrics, never faked; `change.risk` refused
+(gated, S-14). Classification fixture reproduces the Step 9
+baseline exactly (macroF1 0.857, abstention 1/7); duplicate
+fixture precision/recall/MRR 1.0.
+
+**Defects found by the Step 10 tests and fixed in the build:**
+(1) the run-details dialog never opened — its JSX was nested
+inside the dataset-quarantine dialog's children instead of
+after it (caught by the verify script's dialog checks, 2/2
+failing before the fix); (2) the metrics list rendered
+`latencyMs` as `[object Object]` — now p50/p95 ms; (3) a blocked
+run's reason dumped the whole checklist JSON — now a
+human-readable `check=status` summary; (4) the 7 prototype
+methods were missing from the `MoleculeApi` interface in
+`src/shared/ipc.ts` (8 typecheck errors) and the preload imports
+lacked the `IntelPrototype*` types.
+
+**Open items from Step 10 (not decided here):** OPEN-9-1 still
+open — the approval proposal is recorded in the Step 10 doc §8
+(`ort =2.0.0-rc.15`, `laya-onnx 0.1.0` pinned git
+`github.com/NandhaKishorM/laya` commit
+`e799f059b37deb8ea58a9f3232d0047cbb8915a8`, `tokenizers 0.23`;
+125-package closure, zero non-permissive licences; vendored
+`load-dynamic` — the default download-binaries CDN fetch FAILS
+in this environment, cdn.pyke.io 403, while load-dynamic builds
+and runs; `laya-onnx` itself compiled and linked in a throwaway
+crate in 4m 28s). The runtime binary sourcing decision
+(vendored libonnxruntime 1.31.0 vs build-from-source) is still
+open alongside it. Live Laya inference could NOT be verified
+without the approved crate. OPEN-9-2 and OPEN-9-3 unchanged.
+Production wiring still needs the SECOND explicit approval after
+prototype evaluation (standing gate 2026-12-01 04:23 IST).
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +
