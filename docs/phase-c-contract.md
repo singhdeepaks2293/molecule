@@ -969,6 +969,253 @@ added by the Step 4 UI track, with ITSM pages under
 `Knowledge.tsx`, `KnowledgeDetail.tsx`) and shared rules in
 `src/renderer/lib/itsm.ts`.
 
+## ITSM Step 5 — shared events: envelope + registry, dispatcher + DLQ + replay, ECA rules, Kafka surface (additive, apiVersion "1")
+
+Engine implementation in `rust/src/events.rs` (new: envelope, registry,
+dispatcher/DLQ/replay, ECA engine, Kafka config surface) and
+`rust/src/kafka.rs` (new: producer trait + `NoopProducer`), plus the
+Step 5 edits to `rust/src/itsm.rs` (shared emitter, gap fills),
+`rust/src/itsm_step4.rs` (gap fills, SLA causation threading),
+`rust/src/handlers.rs` (AAA emission retrofit, health wiring) and
+`rust/src/migrations.rs` (migration v7). No new crates
+(`Cargo.toml` gains only `[features] kafka = []`, with no dependencies
+behind it — a real client crate is a separate, separately approved
+decision). One new error code: `UNSUPPORTED_CAPABILITY` (ECA
+time-window/correlation conditions, see below).
+
+**Method count correction (honest):** the Step 5 brief said "21 new
+methods (234 → 255)". The brief's own list contains 20 names, of which
+3 are extensions of existing methods (`itsm.outbox.status/list/dispatch`),
+leaving **17 genuinely new method names** — the method total is **251,
+not 255**. The 17 are: `events.list`, `events.get`,
+`events.schema.list`, `events.schema.get`, `itsm.outbox.retry`,
+`itsm.outbox.discard`, `itsm.outbox.replay`, `events.dlq.list`,
+`events.rules.list/get/create/update/enable/disable/test`,
+`events.kafka.status`, `events.kafka.configure`. Track C's UI codes
+against exactly these names.
+
+- **Envelope + schema registry (migration v7, forward-only,
+  checksummed).** `itsm_outbox` gains `source` (default `'molecule'`),
+  `workspace` (default `'default'`), `schema_id` (e.g.
+  `itsm.incident.created/v1`); existing rows are backfilled in place
+  (`schema_id = event_type || '/v' || event_version`); `event_id`,
+  `aggregate_sequence` and all existing events are preserved. New table
+  `event_schemas` (event_type, version, schema_id UNIQUE, compatibility,
+  created_at, superseded_by), seeded with **141 event types at v1**
+  (incidents 18, changes 26, problems 10, requests 13, CMDB 12, catalog
+  2, SLA 6, approvals 5, knowledge 4, notification 1, integrations /
+  sync / webhook 19 — seeded, not emitted in Step 5, no adapters exist —
+  AAA/security 21, network 3, custom-field 3).
+  `molecule.network.device_backup_completed/failed` are deliberately
+  NOT seeded (reserved, never faked). Unknown/future versions are
+  refused at emission (`VALIDATION_FAILED`), never silently accepted.
+  **Envelope on read is the architecture doc §4 shape, with snake_case
+  keys** (`event_id`, `event_type`, `event_version`, `occurred_at`,
+  `producer`, `source`, `workspace`, `entity {type, id, aggregate_id}`,
+  `actor`, `correlation_id`, `causation_id`, `aggregate_sequence`,
+  `payload`, `metadata {schema_id, instance_id, api_version}`, plus
+  `status`, `attempts`, `dispatched_at`, `last_error`) — this is the
+  Step 2 wire shape, unchanged by Step 5; `schema_id` lives in
+  `metadata` only, there is no top-level `schema_id` key. Every other
+  Step 5 return shape is camelCase (`outbox.status`, `outbox.dispatch`,
+  `events.schema.*`, `events.rules.*`, `events.dlq.list`,
+  `events.kafka.*`). The TypeScript `OutboxEvent` type in
+  `src/shared/ipc.ts` is camelCase (pre-existing Step 2 type); the
+  renderer normalizers accept both casings (`pick(r, "eventId",
+  "event_id")` in `src/renderer/lib/step5.ts`) — do not "fix" one side
+  without the other. A fresh `corr_<uuid>` correlation_id is minted
+  when none is supplied; `causation_id` is null except on events an
+  ECA action emits, where it is the triggering event's id.
+- **One shared enqueue path.** `enqueue_event_for` /
+  `enqueue_event_for_actor` (`rust/src/itsm.rs`) is the single envelope
+  emitter for ITSM and AAA. Payload allow-list per event family
+  (family base set + `COMMON_KEYS` — `events.schema.get` returns the
+  sorted union via `declared_fields`, i.e. exactly what validation
+  accepts); any secret-named key (`password`/`secret`/`token`/`seed`/
+  `apikey` substring, bare `key`, `*_key`, `key_id`) is refused at
+  emission (fail-closed), never stripped silently. Payloads carry
+  ids/states/codes only — no free text, no secrets, no Layer-3
+  snapshots, attachments by reference only. 256 KiB soft cap.
+- **AAA emission retrofit (the Kafka mandate).** Every AAA domain
+  operation writes a versioned event in the same transaction as the
+  state change, using catalogue §10 names (audit actions unchanged;
+  events are in addition to audit rows). Catalogue §10 names no
+  user/role/group/config/secret-create events, so Step 5 adds these
+  (all seeded): `molecule.security.user_created`, `user_updated`,
+  `role_created`, `role_updated`, `role_deleted`, `password_changed`,
+  `mfa_changed`, `recovery_codes_regenerated`, `settings_changed`,
+  `secret_created`, `secret_deleted`,
+  `molecule.network.aaa_config_changed`,
+  `molecule.network.server_group_changed`. Login-failure events for
+  attempts with **no state change** (unknown user, disabled account,
+  locked-account attempt, MFA failure) are emitted best-effort
+  (`let _ =`); the audit row is authoritative. Secret events identify
+  secrets by `id` + `name` only — `secretId`/`secretName` are refused
+  by the secret scan, and secret values never enter any event. Per-module
+  emission table:
+  `docs/itsm/MOLECULE_ITSM_EMISSION_CHECKLIST.md`.
+- **Dispatcher + DLQ + replay.** `itsm.outbox.dispatch` is now a real
+  dispatcher: per-consumer delivery tracking table `event_deliveries`
+  (event_id, consumer, status pending/dispatched/failed/dead_letter,
+  attempts, next_attempt_at, last_error). Consumers: `eca` (rules
+  engine), `local-sweep` (bookkeeping), `kafka` (only when a broker is
+  configured — otherwise no kafka deliveries are created). Dispatch
+  processes pending events in creation order (single-threaded sweep
+  preserves per-aggregate sequence order). Bounded retry: exponential
+  backoff with jitter, 60 s cap, max 10 attempts, then `dead_letter`
+  with last error + attempt count preserved; terminal errors dead-letter
+  immediately. `itsm.outbox.retry` (requeue failed/dead_letter, reason
+  required), `itsm.outbox.discard` (terminal discard, reason required,
+  row never deleted), `itsm.outbox.replay` (re-emit by
+  aggregate/event-type/time-window, **same event_ids**, reason required,
+  bounded batch 100, no replay-everything without a scope) — all three
+  permission-gated (`events:manage`) and audited with the reason.
+  `events.dlq.list` filters by consumer/event type. **This CLOSES the
+  Step 2 "no dead-letter producer" open item.** Dispatch gating:
+  `require_any([events:manage, itsm.incident:write])` — Operator keeps
+  the Step 2 dispatch ability; retry/discard/replay are strictly
+  `events:manage`. `outbox_list` keeps the Step 2 bare-array return
+  shape; `events.list` (new) returns `{events, limit, offset}`.
+- **ECA rules engine (in-engine, ITSM aggregates only).** Tables
+  `eca_rules` (id, name, version, trigger_event_type, condition_json,
+  actions_json, enabled, created_by, created_at, updated_at),
+  `eca_rule_versions` (old versions retained on update),
+  `eca_rule_runs` (id, rule_id, rule_version, triggering_event_id,
+  correlation_id, condition_result, action outcomes, duration_ms,
+  created_at). Condition language: field paths over event fields +
+  `payload.*` (dot notation), operators `== != < <= > >= in contains
+  exists`; AND/OR/NOT groups, nestable; validated at save time.
+  **Time-window/correlation conditions parse but are EXPLICITLY refused
+  with `UNSUPPORTED_CAPABILITY` + explanation** (later shared phase).
+  `exists` treats null as not-existing. Actions (only these two):
+  `sla.evaluate` (calls the Step 4 evaluator with entityType/entityId
+  from the triggering event) and `notification.send` (emits an
+  `itsm.notification.sent` event — notification IS an outbox event, not
+  a toast; payload carries recipient type/id + subject reference, never
+  secrets). Each action emits its own event with `causation_id` =
+  triggering event and the same `correlation_id` — for `sla.evaluate`
+  this is threaded through `evaluate_sla_internal`'s new `causation`
+  parameter via `enqueue_caused` (`rust/src/itsm_step4.rs`); direct
+  `itsm.sla.evaluate` calls pass `causation: None`. Loop guard: max
+  chain depth 5 (enforced), and a rule never fires on an event whose
+  causation chain already contains a run of the same rule. Rules
+  evaluate on dispatch (consumer `eca`), not inline in the domain
+  transaction. Rule-action failures are recorded in `eca_rule_runs` and
+  do NOT fail the `eca` delivery. Service identity: `system:eca`
+  (identity string + minimal permissions it needs — the full
+  identity/authorization model is Track B's design note).
+  **Seed rules (exactly 4, enabled by default):**
+  (1) `itsm.sla.evaluate-on-incident-created` — WHEN
+  `itsm.incident.created` → `sla.evaluate` on the incident;
+  (2) `itsm.sla.breach-notify` — WHEN `itsm.sla.breached` →
+  `notification.send` to the assignment group + manager refs from the
+  payload (fires once per breach-transition event, never re-spams on
+  re-evaluation); (3) `itsm.change.approved-reminder` — WHEN
+  `itsm.change.approved` AND the change has no scheduled window
+  (`payload.scheduledStart` present-but-null, so `exists:false`
+  matches) → `notification.send` to the requester/owner;
+  (4) `itsm.knowledge.published-notify` — WHEN
+  `itsm.knowledge.published` → `notification.send` to the article
+  author + linked-record owners named in the payload. No cross-module
+  rules, no scheduled triggers, no multi-step orchestration, no device
+  execution. Kafka is NEVER the workflow engine.
+- **Kafka producer trait (feature-flagged, disabled by default, no
+  client crate).** `rust/src/kafka.rs`: `trait KafkaProducer {
+  publish(topic, key, payload); health() }` + `NoopProducer`
+  (not-configured). Config table `kafka_config` (broker address, tls
+  bool, sasl mechanism + username, password as SECRET REFERENCE only —
+  never a value). Topic mapping exactly per catalogue §11 (one topic
+  per family, key = aggregate ID); `itsm.notification.*` has NO topic
+  in §11, so no topic is guessed — a kafka delivery for a notification
+  event fails terminally (DLQ), it is never published. Methods:
+  `events.kafka.status` (states `not-configured` /
+  `configured-no-client` / `connected` / `degraded` / `unavailable` —
+  with no client crate approved, a configured broker honestly reports
+  `configured-no-client`, never `connected`; the state is derived from
+  `NoopProducer.health()`), `events.kafka.configure` (Admin /
+  `events:manage`, validates broker shape `host:port`, refuses a
+  password value — only `passwordSecretRef` — never claims
+  connectivity). Health entries: `health.list` gains
+  `event-dispatcher` and `kafka-producer`; the `itsm-outbox` entry
+  carries DLQ counts + oldest pending age. No broker is ever contacted
+  in tests or by default. Kafka deliveries for a configured broker fail
+  retryably via `NoopProducer` (up to 10 attempts, then DLQ).
+- **Permissions (minimal additive set; Track B writes the matrix):**
+  `events:read`, `events:manage` (37 total permissions). Admin holds
+  all; Operator `events:read` (21 total); Read-Only `events:read`
+  (12 total); Approver `events:read` (10 total).
+- **Step 5 gap fills (found by the audit, fixed in-engine, not noted):**
+  every Step 2–4 mutation now emits an event in the same transaction —
+  change approval revoke, problem sub-actions (link/unlink incident,
+  action items, evidence, change link, comments), catalog
+  activate/deactivate, request task/comment/attachment,
+  `createChangeFromRequest` request-side link, CMDB class create +
+  CI merge, generic `setCustomFieldValue` (value never emitted),
+  SLA policy/calendar create/update/deactivate + pause/resume,
+  knowledge submit/archive/expire/feedback/link, custom-field
+  definitions (`itsm.customfield.created/updated/deprecated`), change
+  calendar entries + templates, `checkConflicts` write side effect.
+  Defect fixed in passing: incident `setCustomFieldValue` emitted the
+  old/new field VALUES into the outbox (arbitrary user data, may hold
+  secrets) — it now emits only the field key and definition version.
+  Behaviour changes to note: `users_update` UPDATE errors now surface
+  instead of being swallowed (the old code ran each update in its own
+  autocommit with `let _ =`); `evaluate_sla_internal` gained a
+  `causation` parameter (see ECA above); `events.schema.get` returns
+  the family ∪ `COMMON_KEYS` field union (`declared_fields`), not just
+  the family slice.
+- **Verification (2026-12-01, Track A):** `cargo test --release` —
+  115 passed (43 unit + 14 engine + 23 change + 22 step4 + 13 new
+  Step 5 integration tests in `rust/tests/itsm_step5_tests.rs`:
+  envelope + registry, per-aggregate ordering, atomicity, AAA
+  checklist, lockout, all 4 seed rules, negative firing, loop guard,
+  rules CRUD/validation/dry-run, Kafka honesty, DLQ/retry/discard/
+  replay); `cargo clippy --release --all-targets` — zero warnings;
+  `cargo fmt --check` — clean; `npm run typecheck` — **fails ONLY on
+  two Track C preview literals in `src/renderer/lib/api.ts`
+  (`PREVIEW_OUTBOX_STATUS` line 1016, `dispatchOutbox` fallback line
+  1521) that lack the new required `OutboxStatus`/`OutboxDispatchResult`
+  fields (`perConsumerPending`, `deadLetterDeliveries`, `deadLettered`,
+  `perConsumer`) — Track C-owned file, one-line fix each, untouched by
+  Track A**; `npm run build` fails at the same `tsc` step for the same
+  reason. The Step 5 `events.*` / outbox / ECA / Kafka preload
+  pass-throughs typecheck; Track C's `Step5Bridge` names were matched
+  (`replayOutbox`, rule methods take `ruleId`, `updateEcaRule` does not
+  rename — the engine takes `ruleId`, not `id`).
+- **Open items / honest limits (Step 5):**
+  - Chain-depth guard (max 5) is enforced in `run_eca_rules` but is NOT
+    reachable with the two Step 5 action types (each rule fires at most
+    once per causation chain, so chains stay short); the
+    already-in-chain loop guard IS integration-tested
+    (`eca_loop_guard_same_rule_fires_once_per_chain`). The Kafka
+    10-attempt retry exhaustion path is not wall-clock driven in tests
+    (backoff would take ~4 minutes); the DLQ is reached via a terminal
+    delivery failure instead, and the backoff schedule (60 s cap) is
+    unit-tested (`backoff_delay_secs`).
+  - A seeded default SLA policy (`sla-incident-default`, 15/240 min)
+    wins the applicable-policy lookup (`ORDER BY name ASC`) unless the
+    record pins `slaPolicyId` — the Step 5 breach test pins it.
+  - `itsm.notification.sent` has no Kafka topic (catalogue §11 assigns
+    none) — see Kafka above.
+  - The `OutboxEvent` TypeScript type is camelCase while the engine
+    envelope is snake_case (Step 2 heritage) — see envelope bullet.
+  - Step 2 "no dead-letter producer" open item: **CLOSED** by this step.
+
+TypeScript types for all of the above live in `src/shared/ipc.ts`
+(`EventSchema`, `EventsListResponse`, `DlqEntry`, `EcaRule`,
+`EcaRuleTestResult`, `KafkaStatus`, `OutboxRetryResult`,
+`OutboxDiscardResult`, `OutboxReplayResult`, extended `OutboxStatus` /
+`OutboxDispatchResult`, `UNSUPPORTED_CAPABILITY` error code); the
+preload bridge (`src/preload/preload.ts`) exposes them as pass-throughs
+(`listEvents`, `getEvent`, `listEventSchemas`, `getEventSchema`,
+`listDlqEntries`, `listEcaRules`, `getEcaRule`, `createEcaRule`,
+`updateEcaRule`, `enableEcaRule`, `disableEcaRule`, `testEcaRule`,
+`getKafkaStatus`, `configureKafka`, `retryOutboxEvent`,
+`discardOutboxEvent`, `replayOutbox`, plus extended `listOutboxEvents`
+/ `dispatchOutbox`). Renderer wrappers are Track C's
+(`src/renderer/lib/api.ts` Step 5 section + `src/renderer/lib/step5.ts`,
+pages `Events.tsx` / `Outbox.tsx`).
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +
