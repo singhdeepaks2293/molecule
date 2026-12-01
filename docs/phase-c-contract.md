@@ -276,7 +276,7 @@ rules in `src/renderer/lib/itsm.ts`.
 Engine implementation in `rust/src/itsm.rs` (Step 3 section),
 schema migration v3 (`rust/src/migrations.rs`). Changes only —
 problems, requests, and CMDB are Step 4 and have no methods yet.
-No contract bump: all 37 methods below are additive under v1; no
+No contract bump: all 36 methods below are additive under v1; no
 new error codes (existing `CONFLICT`, `VALIDATION_FAILED`,
 `PERMISSION_DENIED`, `NOT_FOUND` cover Step 3). No new crates.
 
@@ -302,7 +302,9 @@ new error codes (existing `CONFLICT`, `VALIDATION_FAILED`,
   pending-approval → approved → scheduled → in-execution →
   executed → verified → closed`; `rejected` (terminal, via the
   approval service only); `cancelled` from any non-terminal state
-  (reason required); `failed` (execution failed, never
+  (reason required; cancelling an approved/scheduled change revokes
+  the approval instance and sets `approvalState` to `revoked` —
+  verification fix, 2026-12-01); `failed` (execution failed, never
   auto-closed/retried; `failed → draft` re-plan resets approval
   to `not-required` and marks the old instance `superseded`);
   `executed → in-execution` rework with reason. Approval,
@@ -427,6 +429,16 @@ new error codes (existing `CONFLICT`, `VALIDATION_FAILED`,
   rule for requests (`REQ-000001` or UUID). CI ids are opaque
   strings — no CMDB until Step 4, so the engine cannot resolve
   them to real CIs. Origin is immutable.
+- **Incident ↔ change linking (Step 3 verification, 2026-12-01):**
+  `itsm.incident.transition` / `itsm.incident.resolve` accept
+  `changeId` / `changeNumber`. `pendingReason awaiting-change`
+  requires an existing non-terminal change; `resolutionCode
+  fixed-by-change` requires an existing executed/verified/closed
+  change. The link is recorded on the change side
+  (`fixed-by-change` / `relates-to`) with the denormalised id list
+  kept in sync — the same shape as `createFromIncident` /
+  `addChangeLink`. `itsm.change.listAttachments` (36th method) lists
+  change attachment references; attachments stay metadata-only.
 - **Provenance (S-01):** every record carries `source`,
   `externalId`, `originSystem`, `originInstance`, `ownership`.
   All Step 3 records are Molecule-owned. `windowTimezone` is

@@ -166,23 +166,26 @@ A legacy Phase C database (v1 schema, no migration history) upgrades
 in place at startup: v1 is adopted, v2 applied, existing data intact
 (verified against the real binary, not just unit tests).
 
-## What ITSM Step 3 changed (Rust engine + UI) — ENGINE PART (Track A)
+## What ITSM Step 3 changed (Rust engine + UI)
 
 Step 3 adds native change management to the Rust engine
 (`rust/src/itsm.rs`, schema migration v3), still under
-`apiVersion: "1"` — the method count grows from 96 to 133 (37
-change methods) — and the renderer UI for it. The UI track builds
-screens against the contract in `docs/phase-c-contract.md`
+`apiVersion: "1"` — the method count grows from 96 to 132 (36
+change methods; the Step 3 verification added
+`itsm.change.listAttachments` as the 36th) — and the renderer UI
+for it. The UI track builds screens against the contract in
+`docs/phase-c-contract.md`
 (Step 3 section) and the typed bridge in `src/shared/ipc.ts` /
 `src/preload/preload.ts`; renderer wrappers live in
 `src/renderer/lib/api.ts` and shared ITSM rules in
-`src/renderer/lib/itsm.ts`. (Track B/coordinator finalises the UI
-part of this section; what follows is the engine part only.)
+`src/renderer/lib/itsm.ts`.
 
 - **Changes:** full lifecycle (`draft → pending-approval →
   approved → scheduled → in-execution → executed → verified →
   closed`; `rejected` terminal via approval only; `cancelled`
-  from any non-terminal state with reason; `failed` never
+  from any non-terminal state with reason (cancelling an
+  approved/scheduled change revokes the approval instance and sets
+  approvalState to `revoked`); `failed` never
   auto-closed/retried; `failed → draft` re-plan and
   `executed → in-execution` rework with reason), three creation
   paths (standalone, from incident with pre-fill + link,
@@ -265,7 +268,7 @@ How to verify (in `rust/`):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --release        # 32 unit + 14 engine + 20 change integration tests
+cargo test --release        # 32 unit + 14 engine + 23 change integration tests
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine
@@ -310,10 +313,13 @@ the renderer never touches the database or the engine process.
   the current state are offered (triage requires an assignee/group;
   pending requires a reason; resolve requires code + notes, with
   `duplicate` needing a target; close/reopen/cancel require a
-  reason). `known-error` and `fixed-by-change` resolution codes and
-  the `awaiting-change` pending reason are shown disabled with the
-  reason — the engine refuses them because no problems/changes exist
-  yet. Execution/verification stay `not-applicable` and cannot be
+  reason). The `known-error` resolution code is shown disabled with
+  the reason — the engine refuses it because no problems exist yet
+  (Step 4). `fixed-by-change` and the `awaiting-change` pending
+  reason were disabled the same way in Step 2; since Step 3 they are
+  wired to the engine with a CHG number (the change must exist, and
+  for `fixed-by-change` must have run). Execution/verification stay
+  `not-applicable` and cannot be
   advanced. Delete is Admin-only (`itsm.record:delete`), soft-delete
   with a reason and type-to-confirm. Version conflicts (`CONFLICT`)
   reload the record and ask the user to retry.
@@ -340,6 +346,73 @@ the renderer never touches the database or the engine process.
   commission, not the domain model's recommended new-linked-incident
   behaviour; no dead-letter producer exists yet. Screenshots of the
   new screens: `docs/screenshots/step2/`.
+
+### ITSM Step 3 UI (renderer only)
+
+A new **Changes** section appears in the sidebar (ITSM area), with
+four screens plus the change detail page; the Step 2 screens are
+unchanged except that `fixed-by-change` / `awaiting-change` are now
+wired (see above). All screens reuse the Phase A/B patterns and
+talk to the engine only through the preload bridge.
+
+- **Changes** (`/app/changes`, `src/renderer/pages/Changes.tsx`):
+  DataTable over `itsm.change.list` — number, title, type, state,
+  approval/execution/verification states, risk, window; sort, search,
+  pagination, selection, column visibility; filters for state/type/
+  risk. **New change** opens a validated form (title, type Standard /
+  Normal / Emergency, risk, assessments, plans, steps, CIs, window)
+  with inline errors, a validation summary, and an unsaved-changes
+  guard; creating from an incident pre-fills title/description/link
+  from it. Standard changes require an existing active template.
+  Creating navigates to the new change.
+- **Change detail** (`/app/changes/CHG-000001`,
+  `src/renderer/pages/ChangeDetail.tsx`): full record (fields,
+  lifecycle/approval/execution/verification/rollback states, policy,
+  steps with per-step state, precheck/dry-run/backup evidence,
+  execution log, conflicts, linked records, attachment references,
+  custom-field values), activity timeline, and actions wired to the
+  real engine methods — request approval (inline single/sequential/
+  parallel policy), decide (approve/reject, with delegation),
+  revoke, schedule, precheck, backup, dry-run, execute, record
+  execution, rollback, verify, close, cancel (reason required),
+  comments/work notes, links, attachments, custom fields. Linked
+  incident targets are stored as UUIDs and shown as INC numbers
+  (resolved via `itsm.incident.get`; the stored value is unchanged).
+  Attachment references are listed via
+  `itsm.change.listAttachments`. Cancelling an approved/scheduled
+  change shows approvalState `revoked`. Version conflicts
+  (`CONFLICT`) reload the record and ask the user to retry.
+- **Pending Approvals** (`/app/pending-approvals`,
+  `src/renderer/pages/PendingApprovals.tsx`): the approver's queue
+  over `itsm.change.list` with `approvalState: "pending"` — approve /
+  reject with a reason, delegate a decider slot (SoD R5), and the
+  SoD blocks named (requester cannot approve their own change).
+  Approvers see only what `itsm.change:approve` + the companion
+  `itsm.change:read` grant allows.
+- **Change Calendar** (`/app/changes/calendar`,
+  `src/renderer/pages/ChangeCalendar.tsx`): month/week/day views over
+  `itsm.change.listCalendar` — scheduled changes, maintenance /
+  blackout / freeze windows, open conflicts; data only, no
+  rescheduling from the calendar.
+- **Change Templates** (`/app/change-templates`,
+  `src/renderer/pages/ChangeTemplates.tsx`): list/create/deactivate
+  standard-change templates with versions, steps, verification /
+  backout plans, allowed CI scope and windows. Creating a new version
+  duplicates as a new template (the engine has no updateTemplate).
+- **Per-role behaviour (engine-enforced, UI reflects it):** Admin can
+  do everything; Operator reads/writes/executes/verifies (NOT
+  approve); Approver approves from the queue and reads changes (the
+  companion `itsm.change:read` grant — needs the user's
+  confirmation); Read-Only sees a read-only UI and engine refusals on
+  write attempts. Approver still holds no `itsm.incident:read` in
+  Step 3 (matrix OPEN-8, open item), so incident links from a change
+  resolve to INC numbers only where the reader holds incident read —
+  otherwise the raw id is shown.
+- **Open items from the Step 3 UI:** the calendar is read-only (no
+  drag-to-reschedule); template versions are duplicate-as-new;
+  `itsm.change:read`-for-Approver and Approver incident read are user
+  decisions (see the permission matrix). Screenshots of the new
+  screens: `docs/screenshots/step3/` (11 screenshots).
 
 ## What is implemented vs explicitly not-implemented
 

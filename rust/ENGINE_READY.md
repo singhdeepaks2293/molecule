@@ -375,3 +375,147 @@ TypeScript: `npm run typecheck` clean; `npm run build` clean
 6. **Python SDK**: `python-sdk/` uses a generic `_call(method,
    params)` client with no method enumeration, so no SDK change was
    needed for the 32 new methods.
+
+## ITSM Step 3 — native change management (Tracks A + B, 2026-12-01)
+
+Engine + UI step. Implementation in `rust/src/itsm.rs` (Step 3
+section), schema migration v3 in `rust/src/migrations.rs`
+(`itsm_changes`, `itsm_change_approvals`, `itsm_change_links`,
+`itsm_change_activities`, `itsm_change_attachments`,
+`itsm_change_calendar`, `itsm_change_conflicts`,
+`itsm_change_execution_log`, `itsm_change_templates`),
+36 new JSON-RPC methods (96 → 132 total), `apiVersion` stays "1".
+Contract: `docs/phase-c-contract.md` ("ITSM Step 3" section);
+TypeScript types in `src/shared/ipc.ts`, preload pass-throughs in
+`src/preload/preload.ts`, renderer wrappers in
+`src/renderer/lib/api.ts`, UI in `src/renderer/pages/Changes.tsx`,
+`ChangeDetail.tsx`, `PendingApprovals.tsx`, `ChangeCalendar.tsx`,
+`ChangeTemplates.tsx`. (This section supersedes the Step 2 note
+"UI: no ITSM screens exist yet" — the ITSM screens now exist.)
+
+### What was built
+
+- Change lifecycle `draft → pending-approval → approved →
+  scheduled → in-execution → executed → verified → closed`;
+  `rejected` (approval only), `cancelled` (any non-terminal state,
+  reason required), `failed` (never auto-closed/retried).
+  Approval, execution, verification are separate fields, each
+  advanced only by its own operation. Numbers `CHG-000001`,
+  sequential, never reused. Optimistic concurrency (`version`).
+- Approval service: inline policies (single / sequential /
+  parallel; `quorum` refused), request / decide / revoke / lazy
+  expiry, delegation on `decideApproval`, material-field
+  revalidation, pre-approved standard templates recorded as a
+  `pre-approved-template` instance. SoD R1/R2 (high-risk only)/R3/
+  R5/R6 engine-enforced, denials audited with the rule named.
+- Execution gate (evaluated at execution time): approval valid,
+  window open, conflict re-check passed, dry-run/backup where
+  applicable, precheck not failed, executor holds
+  `itsm.change:execute`. Execution/verification are interfaces
+  recording real reports only — never simulated success.
+- Conflicts (overlapping windows on shared CIs, maintenance /
+  blackout / freeze overlap, approval deadlines) block scheduling
+  and execution unless overridden with a reason; freeze/blackout
+  overlap is a hard refusal. Calendar data via
+  `itsm.change.listCalendar`.
+- Five new permissions (`itsm.change:read/write/approve/execute/
+  verify`); Admin holds all 22 permissions, Operator
+  read/write/execute/verify (NOT approve), Approver holds
+  `itsm.change:approve` AND `itsm.change:read` (companion read —
+  needs the user's confirmation), Read-Only reads. Approver does
+  NOT get `itsm.incident:read` in Step 3 (matrix OPEN-8, open item).
+- UI: Changes list + create form, change detail (all actions),
+  Pending Approvals queue, Change Calendar (month/week/day),
+  Templates. Incident `awaiting-change` / `fixed-by-change` are
+  wired since Step 3 (CHG number required; the change must exist,
+  and for `fixed-by-change` must have run); `known-error` stays
+  disabled (problems are Step 4).
+
+### Verification results (exact commands, all run in `~/workspace/molecule/rust`)
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release
+# running 32 tests (unit)
+# test result: ok. 32 passed; 0 failed
+# running 14 tests (integration: tests/engine_tests.rs — unchanged,
+#   all Phase C flows still pass)
+# test result: ok. 14 passed; 0 failed
+# running 23 tests (integration: tests/itsm_change_tests.rs —
+#   lifecycle, approvals incl. sequential + delegation, SoD R1/R2/R3,
+#   conflicts + freeze hard refusal, execution gate + failure kinds,
+#   rollback, templates + pre-approval, cancel revokes approval and
+#   sets approvalState 'revoked', attachments listed, incident
+#   pending awaiting-change / resolve fixed-by-change with linked
+#   change, permission matrix per role)
+# test result: ok. 23 passed; 0 failed
+
+cargo clippy --release --all-targets
+# Finished `release` profile — no warnings, no errors
+
+cargo fmt --check
+# clean (FMT_OK)
+```
+
+Renderer: `npm run typecheck` (exit 0), `npm run build`
+(exit 0). Stdio smoke test against the real binary (throwaway data
+dir): full lifecycle create → approve → schedule → dry-run →
+backup → execute → recordExecution → verify (different user) →
+close; createFromIncident; Read-Only create refused
+(`PERMISSION_DENIED`).
+
+### Defects found and fixed during Step 3 verification
+
+- `itsm.change.listAttachments` did not exist — attachments were
+  write-only from the UI. Added (engine + handlers + ipc +
+  preload + api + ChangeDetail list) with a test.
+- Cancelling an approved change left `approvalState` as `approved`
+  while the approval instance was `revoked`. Cancel now sets
+  `approvalState` to `revoked` when it revokes the instance
+  (consistent with change doc §5.6); draft cancel keeps
+  `not-required`.
+- ChangeDetail showed engine-created fixed-by-change links as raw
+  incident UUIDs. The detail page now resolves them to INC numbers
+  via `itsm.incident.get` (stored value unchanged; raw id shown on
+  lookup failure).
+- The Step 2 engine still refused `awaiting-change` /
+  `fixed-by-change` with "no change records exist". Both now accept
+  a linked change (`changeId`/`changeNumber`) and record the link
+  on the change side; `fixed-by-change` requires an
+  executed/verified/closed change, `awaiting-change` requires a
+  non-terminal one. UI dialogs wired with a CHG-number field.
+- Track A recorded "37 change methods, 133 total" — the dispatch
+  implements 35 (96 → 131); with `listAttachments` it is 36
+  (96 → 132). Contract and README corrected.
+- The phase-c-contract Step 3 section exists (Track B's claim that
+  it was missing was wrong); only the method count and the two
+  verification notes above were added to it.
+
+### What could NOT be verified
+
+- Absolute session expiry (8 h) and lockout expiry (15 min)
+  wall-clock behaviour — unchanged from Phase D (same limitation).
+- Live-device / real-network behaviour: none exists in Step 3 by
+  design (no adapters, no CMDB, no live execution).
+- UI: headless Electron screenshots only (`docs/screenshots/step3/`,
+  11 screenshots); no real-display click-through was done.
+- Outbox delivery to real consumers: none are registered in Step 3;
+  the dispatcher sweep + bookkeeping are verified, fan-out is not.
+
+### Open items / decisions needing the user (new in Step 3)
+
+1. **Approver `itsm.change:read` companion grant** (D-01 literal
+   is "approve only") — implemented as a minimal change, needs the
+   user's confirmation.
+2. **Approver cannot read incidents in Step 3** (matrix OPEN-8) —
+   incident links on a change resolve to INC numbers only where the
+   reader holds `itsm.incident:read`.
+3. **`change:approve` (AAA) vs `itsm.change:approve` are distinct
+   permissions** (matrix OPEN-6 recommendation, implemented) —
+   needs user confirmation.
+4. **High-risk definition** (high/critical vs any change, SoD R2) —
+   recorded choice, needs user confirmation; the stricter "any
+   change" reading is deliberately not implemented.
+5. **Emergency freeze override; retrospective-approval deadline
+   default (24 h); ECAB expiry** — unresolved decisions, not
+   guessed.
