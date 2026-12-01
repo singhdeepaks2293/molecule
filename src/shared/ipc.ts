@@ -714,6 +714,12 @@ export type MoleculeMethod =
   | "search.reconcile"
   | "search.mappings.list"
   | "search.mappings.update"
+  | "search.elasticsearch.configure"
+  | "search.elasticsearch.getConfig"
+  | "search.elasticsearch.disable"
+  | "search.elasticsearch.probe"
+  | "search.elasticsearch.rebuild"
+  | "search.elasticsearch.reconcile"
   | "integration.adapters.list"
   | "integration.adapter.profile"
   | "integration.adapter.defaultMapping"
@@ -1065,6 +1071,16 @@ export interface MoleculeApi {
   reconcileSearch(req: { sessionId: string }): Promise<ApiResult<SearchReconcileResult>>;
   listSearchMappings(req: { sessionId: string }): Promise<ApiResult<SearchMapping[]>>;
   updateSearchMapping(req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }): Promise<ApiResult<SearchMapping>>;
+  // ----- ITSM Step 11: Elasticsearch provider (Model B first).
+  // All six require `search:admin` (no new permission — Step 11
+  // decision). The API key is a secret reference only; its value is
+  // never returned by any of these. -----
+  configureElasticsearch(req: { sessionId: string; model?: "a" | "b"; baseUrl: string; apiKeySecretId: string; enabled?: boolean }): Promise<ApiResult<EsConfig>>;
+  getElasticsearchConfig(req: { sessionId: string }): Promise<ApiResult<EsConfig>>;
+  disableElasticsearch(req: { sessionId: string }): Promise<ApiResult<EsConfig>>;
+  probeElasticsearch(req: { sessionId: string }): Promise<ApiResult<SearchElasticsearchState>>;
+  rebuildElasticsearch(req: { sessionId: string; recordType?: SearchRecordType }): Promise<ApiResult<EsRebuildResult>>;
+  reconcileElasticsearch(req: { sessionId: string }): Promise<ApiResult<EsReconcileResult>>;
   // ----- ITSM Step 7: adapter framework (migration v9,
   // rust/src/itsm_step7.rs; verified by 9 stdio integration tests in
   // rust/tests/itsm_step7_tests.rs). `integration:admin` (Admin only)
@@ -1794,6 +1810,48 @@ export interface KafkaStatus {
 /* only, never stored, never logged.                                  */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* ITSM Step 11 — Elasticsearch provider (Model B first).             */
+/*                                                                     */
+/* CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns  */
+/* the Step 11 engine methods. LANDED 2026-12-01:                     */
+/* `rust/src/elasticsearch.rs` + migration v13 are committed, `mod    */
+/* elasticsearch` is in main.rs, and the handlers                     */
+/* (`search.elasticsearch.configure` / `getConfig` / `disable` /      */
+/* `probe` / `rebuild` / `reconcile`) are wired in handlers.rs and    */
+/* verified by stdio integration tests in                             */
+/* rust/tests/itsm_step11_tests.rs. The wire shapes below are the     */
+/* verified live-handler shapes; the renderer normalizers in          */
+/* src/renderer/lib/search.ts accept both snake_case and camelCase    */
+/* wire shapes, and the UI adapts to the ENGINE if Track A lands      */
+/* different names/shapes — never the other way round.                */
+/*                                                                     */
+/* Reconciled from elasticsearch.rs (engine is the authority):        */
+/* - The provider is Elasticsearch 9.5.7 pinned (Model B compose)    */
+/*   with OpenSearch 3.10.1 as the evaluated Apache 2.0 alternative;  */
+/*   the bundling gate OPEN-11-1 (licence sign-off) is still open —   */
+/*   the UI shows the gate note from `search.status` and must never   */
+/*   present Model B as shipped/approved.                              */
+/* - D-10 degradation, for real: ES configured → ES primary, FTS5    */
+/*   maintained in parallel; ES down → `search.query` returns         */
+/*   `provider: "fts5"`, `degraded: true`, and the D-10 notice        */
+/*   "search degraded — Elasticsearch unavailable" (never stale ES    */
+/*   results as current). `search.status` reports `degraded` + the    */
+/*   notice the same way.                                              */
+/* - No new permission: all six ES methods require `search:admin`     */
+/*   (Admin only). The API key is a secret *reference* only           */
+/*   (`apiKeySecretId`); the value is never returned, logged, or      */
+/*   emitted. `search.elasticsearch.configure` live-probes and        */
+/*   reports the honest outcome — a saved config for a stopped node   */
+/*   reports `unavailable`, not healthy.                               */
+/* - `search.query` provider is now `"fts5" | "elasticsearch"`; the   */
+/*   empty-query path returns the computed provider/degraded too.     */
+/* - Prefix search is NOT an ES v1 feature (FTS5 `term*` has no ES    */
+/*   equivalent in this step) — the UI must not promise it when the    */
+/*   provider is Elasticsearch. Phrase search and `fuzziness: AUTO`   */
+/*   are ES-side; FTS5 has no fuzziness.                               */
+/* ------------------------------------------------------------------ */
+
 /** Record types the global search can return (11 — see above: the
  *  engine indexes `role` too). */
 export type SearchRecordType =
@@ -1845,17 +1903,45 @@ export interface SearchQueryResponse {
   total: number;
   /** Events the index is behind at query time (0 = up to date). */
   lag: number;
-  provider: "fts5";
+  provider: "fts5" | "elasticsearch";
   degraded: boolean;
+  /** D-10 notice when degraded ("search degraded — Elasticsearch
+   *  unavailable"), else null. Rendered verbatim by the UI. */
+  degradationNotice?: string | null;
 }
 
+/** Elasticsearch provider state as reported by `search.status`
+ *  (Step 11, `health_json` in rust/src/elasticsearch.rs). Every
+ *  field is the engine's cached state — no network call is made to
+ *  produce it. `counts` is null until a probe/rebuild has populated
+ *  it; `model`/`baseUrl` are null while not configured. */
 export interface SearchElasticsearchState {
-  state: string;
+  state: "not-configured" | "available" | "degraded" | "unavailable" | string;
   note: string;
+  model: "a" | "b" | null;
+  baseUrl: string | null;
+  indexName: string;
+  /** True when an API-key secret id is set — the value is never returned. */
+  apiKeyConfigured: boolean;
+  lastIndexedEventId: string | null;
+  pendingDocuments: number;
+  lastError: string | null;
+  lastProbeAt: string | null;
+  consecutiveFailures: number;
+  counts: Record<string, number> | null;
+  schemaVersion: number;
+  pinnedVersion: string;
+  /** Bundling-gate note (OPEN-11-1): Model B cannot ship until
+   *  licence sign-off + OpenSearch evaluation. */
+  bundlingGate: string;
+  /** Live-probe extras (probe/configure only): cluster version and
+   *  cluster health as reported by the cluster. */
+  clusterVersion?: string | null;
+  clusterHealth?: unknown;
 }
 
 export interface SearchStatus {
-  provider: "fts5";
+  provider: "fts5" | "elasticsearch";
   elasticsearch: SearchElasticsearchState;
   counts: Record<SearchRecordType, number | null>;
   lastIndexedEventId: string | null;
@@ -1885,6 +1971,58 @@ export interface SearchStatus {
   redactionVersion?: number;
   schemaCurrent?: boolean;
   degraded?: boolean;
+  /** D-10 notice when `degraded` is true, else null. */
+  degradationNotice?: string | null;
+}
+
+/** Elasticsearch provider configuration (Step 11). The API-key
+ *  *value* is never in this shape — only the secret-id reference
+ *  (`apiKeySecretId`), exactly as Step 7/8 return secret references.
+ *  `clusterVersion` appears on configure/probe responses when the
+ *  live probe reached the cluster. */
+export interface EsConfig {
+  enabled: boolean;
+  model: "a" | "b";
+  baseUrl: string;
+  apiKeySecretId: string | null;
+  indexName: string;
+  clusterVersion?: string | null;
+  /** Extra fields `config_json` returns (state snapshot, never a value). */
+  apiKeyConfigured?: boolean;
+  state?: string | null;
+  note?: string | null;
+  lastError?: string | null;
+  lastProbeAt?: string | null;
+  pendingDocuments?: number | null;
+  pinnedVersion?: string | null;
+  openSearchAlternativeVersion?: string | null;
+}
+
+export interface EsConfigureRequest {
+  model?: "a" | "b";
+  baseUrl: string;
+  apiKeySecretId: string;
+  enabled?: boolean;
+}
+
+/** Full ES rebuild result (`search.elasticsearch.rebuild`). */
+export interface EsRebuildResult {
+  recordType: string | null;
+  indexed: number;
+  skipped: number;
+  total: number;
+  durationMs: number;
+  status: string;
+  drift: number;
+}
+
+/** ES reconcile result (`search.elasticsearch.reconcile`). */
+export interface EsReconcileResult {
+  checked: number;
+  missing: number;
+  stale: number;
+  removed: number;
+  drift: number;
 }
 
 export interface SearchReindexResult {
@@ -1899,6 +2037,19 @@ export interface SearchReindexResult {
   skipped?: number | null;
   drift?: number | null;
   status?: string | null;
+  /** Step 11: the ES side of the rebuild when ES is configured
+   *  (`{status: "completed" | "deferred", ...}` — `deferred` with a
+   *  note when the ES rebuild could not run; never a silent success). */
+  elasticsearch?: {
+    status?: string | null;
+    note?: string | null;
+    recordType?: string | null;
+    indexed?: number | null;
+    skipped?: number | null;
+    total?: number | null;
+    durationMs?: number | null;
+    drift?: number | null;
+  } | null;
 }
 
 export interface SearchReconcileResult {

@@ -52,6 +52,10 @@
  */
 
 import type {
+  EsConfig,
+  EsRebuildResult,
+  EsReconcileResult,
+  SearchElasticsearchState,
   SearchMapping,
   SearchQueryResponse,
   SearchReconcileResult,
@@ -245,12 +249,49 @@ export function normalizeSearchResponse(raw: unknown): SearchQueryResponse | nul
   const results = resultsRaw
     .map(normalizeSearchResult)
     .filter((r): r is SearchResult => r !== null);
+  const providerRaw = asString(pick(row, "provider", "provider"));
   return {
     results,
     total: asNumber(pick(row, "total", "total")) ?? results.length,
     lag: asNumber(pick(row, "lag", "lag")) ?? 0,
-    provider: "fts5",
+    provider: providerRaw === "elasticsearch" ? "elasticsearch" : "fts5",
     degraded: pick(row, "degraded", "degraded") === true,
+    degradationNotice:
+      asString(pick(row, "degradationNotice", "degradation_notice")) ?? null,
+  };
+}
+
+export function normalizeSearchElasticsearch(raw: unknown): SearchElasticsearchState {
+  const es = asRecord(raw);
+  const countsRaw = asRecord(es?.counts);
+  let counts: Record<string, number> | null = null;
+  if (countsRaw) {
+    counts = {};
+    for (const [key, value] of Object.entries(countsRaw)) {
+      const n = asNumber(value);
+      if (n !== null) counts[key] = n;
+    }
+  }
+  const modelRaw = asString(es?.model);
+  return {
+    state: asString(es?.state) ?? "unknown",
+    note: asString(es?.note) ?? "",
+    model: modelRaw === "a" || modelRaw === "b" ? modelRaw : null,
+    baseUrl: asString(es?.baseUrl) ?? asString(es?.base_url) ?? null,
+    indexName: asString(es?.indexName) ?? asString(es?.index_name) ?? "molecule_itsm_v1",
+    apiKeyConfigured: es?.apiKeyConfigured === true || es?.api_key_configured === true,
+    lastIndexedEventId:
+      asString(es?.lastIndexedEventId) ?? asString(es?.last_indexed_event_id) ?? null,
+    pendingDocuments: asNumber(es?.pendingDocuments) ?? asNumber(es?.pending_documents) ?? 0,
+    lastError: asString(es?.lastError) ?? asString(es?.last_error) ?? null,
+    lastProbeAt: asString(es?.lastProbeAt) ?? asString(es?.last_probe_at) ?? null,
+    consecutiveFailures: asNumber(es?.consecutiveFailures) ?? asNumber(es?.consecutive_failures) ?? 0,
+    counts,
+    schemaVersion: asNumber(es?.schemaVersion) ?? asNumber(es?.schema_version) ?? 1,
+    pinnedVersion: asString(es?.pinnedVersion) ?? asString(es?.pinned_version) ?? "9.5.7",
+    bundlingGate: asString(es?.bundlingGate) ?? asString(es?.bundling_gate) ?? "",
+    clusterVersion: asString(es?.clusterVersion) ?? asString(es?.cluster_version) ?? null,
+    clusterHealth: es?.clusterHealth ?? es?.cluster_health ?? undefined,
   };
 }
 
@@ -268,12 +309,10 @@ export function normalizeSearchStatus(raw: unknown): SearchStatus | null {
   for (const [key, value] of Object.entries(mappingsRaw)) {
     mappingVersions[key] = asNumber(value);
   }
+  const providerRaw = asString(pick(row, "provider", "provider"));
   return {
-    provider: "fts5",
-    elasticsearch: {
-      state: asString(esRaw?.state) ?? "unknown",
-      note: asString(esRaw?.note) ?? "",
-    },
+    provider: providerRaw === "elasticsearch" ? "elasticsearch" : "fts5",
+    elasticsearch: normalizeSearchElasticsearch(esRaw),
     counts,
     lastIndexedEventId: asString(pick(row, "lastIndexedEventId", "last_indexed_event_id")),
     pendingEvents: asNumber(pick(row, "pendingEvents", "pending_events")) ?? 0,
@@ -281,6 +320,9 @@ export function normalizeSearchStatus(raw: unknown): SearchStatus | null {
     integrity: asString(pick(row, "integrity", "integrity")) ?? "unknown",
     schemaVersion: asNumber(pick(row, "schemaVersion", "schema_version")),
     mappingVersions,
+    degraded: pick(row, "degraded", "degraded") === true,
+    degradationNotice:
+      asString(pick(row, "degradationNotice", "degradation_notice")) ?? null,
   };
 }
 
@@ -301,10 +343,82 @@ export function normalizeSearchMapping(raw: unknown): SearchMapping | null {
 export function normalizeSearchReindex(raw: unknown): SearchReindexResult | null {
   const row = asRecord(raw);
   if (!row) return null;
+  const esRaw = asRecord(pick(row, "elasticsearch", "elasticsearch"));
+  let elasticsearch: SearchReindexResult["elasticsearch"] = null;
+  if (esRaw) {
+    elasticsearch = {
+      status: asString(esRaw.status),
+      note: asString(esRaw.note),
+      recordType: asString(pick(esRaw, "recordType", "record_type")),
+      indexed: asNumber(pick(esRaw, "indexed", "indexed")),
+      skipped: asNumber(pick(esRaw, "skipped", "skipped")),
+      total: asNumber(pick(esRaw, "total", "total")),
+      durationMs: asNumber(pick(esRaw, "durationMs", "duration_ms")),
+      drift: asNumber(pick(esRaw, "drift", "drift")),
+    };
+  }
   return {
     recordType: asString(pick(row, "recordType", "record_type")),
     indexed: asNumber(pick(row, "indexed", "indexed")),
     durationMs: asNumber(pick(row, "durationMs", "duration_ms")),
+    total: asNumber(pick(row, "total", "total")),
+    skipped: asNumber(pick(row, "skipped", "skipped")),
+    drift: asNumber(pick(row, "drift", "drift")),
+    status: asString(pick(row, "status", "status")),
+    elasticsearch,
+  };
+}
+
+/** Normalizer for the ES config shape (`search.elasticsearch.*`). */
+export function normalizeEsConfig(raw: unknown): EsConfig | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const modelRaw = asString(pick(row, "model", "model"));
+  return {
+    enabled: row.enabled === true,
+    model: modelRaw === "a" ? "a" : "b",
+    baseUrl: asString(pick(row, "baseUrl", "base_url")) ?? "",
+    apiKeySecretId: asString(pick(row, "apiKeySecretId", "api_key_secret_id")),
+    indexName: asString(pick(row, "indexName", "index_name")) ?? "molecule_itsm_v1",
+    clusterVersion: asString(pick(row, "clusterVersion", "cluster_version")),
+    apiKeyConfigured: row.apiKeyConfigured === true || row.api_key_configured === true,
+    state: asString(pick(row, "state", "state")),
+    note: asString(pick(row, "note", "note")),
+    lastError: asString(pick(row, "lastError", "last_error")),
+    lastProbeAt: asString(pick(row, "lastProbeAt", "last_probe_at")),
+    pendingDocuments: asNumber(pick(row, "pendingDocuments", "pending_documents")),
+    pinnedVersion: asString(pick(row, "pinnedVersion", "pinned_version")),
+    openSearchAlternativeVersion: asString(
+      pick(row, "openSearchAlternativeVersion", "open_search_alternative_version"),
+    ),
+  };
+}
+
+/** Normalizer for `search.elasticsearch.rebuild` results. */
+export function normalizeEsRebuild(raw: unknown): EsRebuildResult | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  return {
+    recordType: asString(pick(row, "recordType", "record_type")),
+    indexed: asNumber(pick(row, "indexed", "indexed")) ?? 0,
+    skipped: asNumber(pick(row, "skipped", "skipped")) ?? 0,
+    total: asNumber(pick(row, "total", "total")) ?? 0,
+    durationMs: asNumber(pick(row, "durationMs", "duration_ms")) ?? 0,
+    status: asString(pick(row, "status", "status")) ?? "",
+    drift: asNumber(pick(row, "drift", "drift")) ?? 0,
+  };
+}
+
+/** Normalizer for `search.elasticsearch.reconcile` results. */
+export function normalizeEsReconcile(raw: unknown): EsReconcileResult | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  return {
+    checked: asNumber(pick(row, "checked", "checked")) ?? 0,
+    missing: asNumber(pick(row, "missing", "missing")) ?? 0,
+    stale: asNumber(pick(row, "stale", "stale")) ?? 0,
+    removed: asNumber(pick(row, "removed", "removed")) ?? 0,
+    drift: asNumber(pick(row, "drift", "drift")) ?? 0,
   };
 }
 

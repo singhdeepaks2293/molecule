@@ -129,6 +129,10 @@ import type {
   SearchRecordType,
   SearchReindexResult,
   SearchStatus,
+  EsConfig,
+  EsRebuildResult,
+  EsReconcileResult,
+  SearchElasticsearchState,
   IntegrationAdapter,
   IntegrationAdapterProfile,
   IntegrationCapability,
@@ -450,6 +454,22 @@ const api: MoleculeApi = {
     invoke<SearchMapping[]>("search.mappings.list", { ...req }),
   updateSearchMapping: (req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }) =>
     invoke<SearchMapping>("search.mappings.update", { ...req }),
+  // ----- ITSM Step 11: Elasticsearch provider (pass-throughs only;
+  // the Rust engine is the sole authority — see src/shared/ipc.ts).
+  // All six require `search:admin`; the API key is a secret reference
+  // only — its value is never returned by any of these. -----
+  configureElasticsearch: (req: { sessionId: string; model?: "a" | "b"; baseUrl: string; apiKeySecretId: string; enabled?: boolean }) =>
+    invoke<EsConfig>("search.elasticsearch.configure", { ...req }),
+  getElasticsearchConfig: (req: { sessionId: string }) =>
+    invoke<EsConfig>("search.elasticsearch.getConfig", { ...req }),
+  disableElasticsearch: (req: { sessionId: string }) =>
+    invoke<EsConfig>("search.elasticsearch.disable", { ...req }),
+  probeElasticsearch: (req: { sessionId: string }) =>
+    invoke<SearchElasticsearchState>("search.elasticsearch.probe", { ...req }),
+  rebuildElasticsearch: (req: { sessionId: string; recordType?: SearchRecordType }) =>
+    invoke<EsRebuildResult>("search.elasticsearch.rebuild", { ...req }),
+  reconcileElasticsearch: (req: { sessionId: string }) =>
+    invoke<EsReconcileResult>("search.elasticsearch.reconcile", { ...req }),
   // ----- ITSM Step 7: adapter framework (pass-throughs only; the
   // Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listAdapters: (req: { sessionId: string }) =>

@@ -14,11 +14,12 @@ import { navigate } from "../lib/router";
  * the query applied. This keeps the engine load to one call per
  * submitted query and needs no debounce timer.
  *
- * The box labels the active provider (FTS5) from one `search.status`
- * read per shell mount, and shows a degraded badge when the status
- * reports the index behind (lag > 0). If that read fails (engine
- * down, or the caller may not read status) the box shows no badge —
- * the results page is the source of truth for provider/lag.
+ * The box labels the active provider (FTS5 / Elasticsearch) from one
+ * `search.status` read per shell mount, and shows a degraded badge
+ * when the status reports the index degraded (ES down — the D-10
+ * notice) or behind (lag > 0). If that read fails (engine down, or
+ * the caller may not read status) the box shows no badge — the
+ * results page is the source of truth for provider/lag.
  *
  * Privacy: the typed text is a query string only. It is never stored,
  * never logged, and is sent nowhere except the engine search call
@@ -29,6 +30,8 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
   const [draft, setDraft] = useState(currentQuery);
   const [provider, setProvider] = useState<string | null>(null);
   const [lag, setLag] = useState(0);
+  const [degraded, setDegraded] = useState(false);
+  const [degradationNotice, setDegradationNotice] = useState<string | null>(null);
 
   // Follow the query in the URL (e.g. after navigating to results).
   useEffect(() => {
@@ -41,8 +44,16 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
       .getSearchStatus()
       .then((res) => {
         if (cancelled || !res.ok) return;
-        setProvider(res.data.provider === "fts5" ? "FTS5" : res.data.provider);
+        setProvider(
+          res.data.provider === "fts5"
+            ? "FTS5"
+            : res.data.provider === "elasticsearch"
+              ? "Elasticsearch"
+              : res.data.provider,
+        );
         setLag(res.data.lag);
+        setDegraded(res.data.degraded === true);
+        setDegradationNotice(res.data.degradationNotice ?? null);
       })
       .catch(() => {
         // No badge on a failed status read; the results page reports it.
@@ -62,9 +73,10 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
     navigate(`/app/search?q=${encodeURIComponent(query)}`);
   };
 
-  // The status contract carries no `degraded` flag — the index being
-  // behind (lag > 0) is the degraded signal the header can show.
-  const showDegraded = lag > 0;
+  // Step 11: the D-10 degraded signal (ES down) is the degraded
+  // badge; lag > 0 is the behind signal. The notice text is the
+  // engine's verbatim D-10 notice when present.
+  const showDegraded = degraded || lag > 0;
 
   return (
     <form
@@ -94,10 +106,13 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
       {provider && showDegraded ? (
         <span
           className="topbar-search-degraded"
-          title={`Search index is ${lag} event${lag === 1 ? "" : "s"} behind — results may be slightly stale`}
+          title={
+            degradationNotice ??
+            `Search index is ${lag} event${lag === 1 ? "" : "s"} behind — results may be slightly stale`
+          }
         >
           <Badge tone="warning">
-            Degraded{lag > 0 ? ` — ${lag} behind` : ""}
+            Degraded{degraded ? "" : lag > 0 ? ` — ${lag} behind` : ""}
           </Badge>
         </span>
       ) : null}

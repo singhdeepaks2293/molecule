@@ -245,3 +245,45 @@ pattern list is versioned; adding a pattern bumps
 - **Audit sweep failures** advance the high-water mark past the
   failed row; the row stays unindexed until reconcile flags it
   (recorded as a Step 6 open item, not silent).
+
+## 7. Elasticsearch mappings (Step 11 — extends v1, does not rebuild it)
+
+The ES provider (`rust/src/elasticsearch.rs`, `es_mapping_json()`)
+indexes exactly the same v1 allow-list as §1 — same fields, same
+§2 exclusions, same §3 redaction (fail-closed, reusing Step 6
+redaction). The ES mapping is the v1 allow-list translated to ES
+types, in the versioned index `molecule_itsm_v1` (schema v1,
+recorded in `search_schema_versions` under provider
+`elasticsearch`).
+
+- `dynamic: strict` at the mappings root (unknown fields are
+  rejected, never silently indexed); `filters` is an `object` with
+  `dynamic: false`.
+- 1 shard / 0 replicas (single-node local deployment).
+- Types: `molecule_id`, `source_id`, `record_type`, `status`,
+  `assignee`, `owner`, `category` are `keyword`; `record_version`,
+  `mapping_version` are `long`; `title`, `body` are `text`;
+  `created_at`, `updated_at` are `date`.
+- Doc id is `<record_type>:<molecule_id>` (deterministic,
+  idempotent redelivery).
+- Query shape (no prefix clause — see §8): phrases →
+  `multi_match` type `phrase` on `title^10`/`body`; bare terms →
+  one `multi_match` (`operator: and`, `fuzziness: AUTO`); filters
+  as term filters + a `terms` filter on `record_type`; `_source:
+  false` on search (candidates only — snippets and permissions are
+  resolved in Rust from SQLite).
+
+## 8. Parity differences, ES v1 vs FTS5 (Step 11, honest)
+
+- **Prefix search has no ES v1 equivalent.** FTS5 `term*` prefix
+  matching is not reproduced: `es_search_body` never builds a
+  `prefix` query (unit test `es_search_body_has_no_prefix_clause`
+  enforces this). A prefix query against ES returns nothing for
+  the prefix term; against FTS5 it matches. Documented, not a bug.
+- **Fuzzy matching is ES-only** (`fuzziness: AUTO`); FTS5 has
+  none. Real-ES fuzzy behaviour is unverified (stub-approximated
+  as exact substring in the Step 11 tests; live-cluster host step).
+- **Ranking weights are the same** (title 10 / body 1) in both
+  providers; the stub approximates ES scoring as title 10 / body 1.
+- **A mapping change means a new index version + rebuild**, never
+  an in-place mapping mutation (same rule as §4).

@@ -53,6 +53,8 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
   const [total, setTotal] = useState(0);
   const [lag, setLag] = useState(0);
   const [degraded, setDegraded] = useState(false);
+  /** D-10 notice verbatim from the engine when degraded, else null. */
+  const [degradationNotice, setDegradationNotice] = useState<string | null>(null);
   const [providerLine, setProviderLine] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
@@ -66,6 +68,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         setTotal(0);
         setLag(0);
         setDegraded(false);
+        setDegradationNotice(null);
         setProviderLine(null);
         setSearched(false);
         setLoading(false);
@@ -104,9 +107,16 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
       setTotal(queryRes.data.total);
       setLag(queryRes.data.lag);
       setDegraded(queryRes.data.degraded);
+      // The D-10 notice, verbatim from the engine — the visible
+      // "search degraded" signal (Step 11). Never invented here.
+      setDegradationNotice(queryRes.data.degradationNotice ?? null);
       setSearched(true);
       const providerName =
-        queryRes.data.provider === "fts5" ? "SQLite FTS5" : queryRes.data.provider;
+        queryRes.data.provider === "fts5"
+          ? "SQLite FTS5"
+          : queryRes.data.provider === "elasticsearch"
+            ? "Elasticsearch"
+            : queryRes.data.provider;
       if (statusRes.ok) {
         const es = statusRes.data.elasticsearch;
         setProviderLine(
@@ -197,6 +207,16 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         <p className="form-note" role="note">
           {providerLine}
           {degraded ? " · Index degraded" : ""}
+        </p>
+      ) : null}
+      {degraded && degradationNotice ? (
+        <p
+          className="form-note"
+          role="alert"
+          style={{ color: "var(--warning, #9a6b0f)" }}
+        >
+          {degradationNotice} — results below are served by SQLite FTS5,
+          not by Elasticsearch.
         </p>
       ) : null}
       {lag > 0 ? (

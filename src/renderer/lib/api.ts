@@ -106,6 +106,10 @@ import {
   type DecideApprovalRequest,
   type DecideChangeApprovalRequest,
   type EngineStatusEvent,
+  type EsConfig,
+  type EsConfigureRequest,
+  type EsRebuildResult,
+  type EsReconcileResult,
   type FirstAdminRequest,
   type FirstAdminResponse,
   type HealthEntry,
@@ -134,6 +138,7 @@ import {
   type RotateClientSecretResponse,
   type ScheduleChangeRequest,
   type SearchMapping,
+  type SearchElasticsearchState,
   type SearchQueryRequest,
   type SearchQueryResponse,
   type SearchReconcileResult,
@@ -219,6 +224,10 @@ import {
   type Step5Event,
 } from "./step5";
 import {
+  normalizeEsConfig,
+  normalizeEsRebuild,
+  normalizeEsReconcile,
+  normalizeSearchElasticsearch,
   normalizeSearchMapping,
   normalizeSearchReconcile,
   normalizeSearchReindex,
@@ -463,6 +472,15 @@ export interface RendererApi {
   reindexSearch(recordType?: SearchRecordType): Promise<ApiResult<SearchReindexResult>>;
   reconcileSearch(): Promise<ApiResult<SearchReconcileResult>>;
   listSearchMappings(): Promise<ApiResult<SearchMapping[]>>;
+  // ----- ITSM Step 11: Elasticsearch provider (Model B first).
+  // All six require `search:admin`. The API key is a secret
+  // reference only — its value is never returned. -----
+  configureElasticsearch(req: Omit<EsConfigureRequest, "sessionId">): Promise<ApiResult<EsConfig>>;
+  getElasticsearchConfig(): Promise<ApiResult<EsConfig>>;
+  disableElasticsearch(): Promise<ApiResult<EsConfig>>;
+  probeElasticsearch(): Promise<ApiResult<SearchElasticsearchState>>;
+  rebuildElasticsearch(recordType?: SearchRecordType): Promise<ApiResult<EsRebuildResult>>;
+  reconcileElasticsearch(): Promise<ApiResult<EsReconcileResult>>;
   // ----- ITSM Step 7: adapter framework. Engine is the authority
   // (rust/src/itsm_step7.rs); `integration:admin` administers
   // instances/credentials/trusted auto-import and reads snapshots;
@@ -1933,6 +1951,19 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
           elasticsearch: {
             state: "not-configured",
             note: "Elasticsearch is not configured — search runs on SQLite FTS5 only.",
+            model: null,
+            baseUrl: null,
+            indexName: "molecule_itsm_v1",
+            apiKeyConfigured: false,
+            lastIndexedEventId: null,
+            pendingDocuments: 0,
+            lastError: null,
+            lastProbeAt: null,
+            consecutiveFailures: 0,
+            counts: null,
+            schemaVersion: 1,
+            pinnedVersion: "9.5.7",
+            bundlingGate: "Model B cannot ship until licence sign-off + OpenSearch evaluation (OPEN-11-1).",
           },
           counts: {
             incident: 0,
@@ -2034,6 +2065,149 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
           );
         },
       ),
+    // ----- ITSM Step 11: Elasticsearch provider -----
+    configureElasticsearch: (req) => {
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<EsConfig>(
+            "NOT_CONFIGURED",
+            "Elasticsearch configuration is not available in design preview — there is no cluster to configure.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<EsConfig>({ enabled: false, model: "b", baseUrl: "", apiKeySecretId: null, indexName: "molecule_itsm_v1" }),
+        );
+      }
+      return bridge
+        .configureElasticsearch({ sessionId: currentSession.sessionId, ...req })
+        .then((res) => {
+          if (!res.ok) return fail<EsConfig>(res.error.code, res.error.message);
+          const normalized = normalizeEsConfig(res.data);
+          if (!normalized) {
+            return fail<EsConfig>("UNKNOWN", "The engine returned an Elasticsearch configuration the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
+    getElasticsearchConfig: () =>
+      authed<EsConfig>(
+        { enabled: false, model: "b", baseUrl: "", apiKeySecretId: null, indexName: "molecule_itsm_v1" },
+        async (s) => {
+          const res = await bridge!.getElasticsearchConfig({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const normalized = normalizeEsConfig(res.data);
+          if (!normalized) {
+            return fail("UNKNOWN", "The engine returned an Elasticsearch configuration the UI could not read.");
+          }
+          return ok(normalized);
+        },
+      ),
+    disableElasticsearch: () => {
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<EsConfig>(
+            "NOT_CONFIGURED",
+            "Elasticsearch is not available in design preview — there is nothing to disable.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<EsConfig>({ enabled: false, model: "b", baseUrl: "", apiKeySecretId: null, indexName: "molecule_itsm_v1" }),
+        );
+      }
+      return bridge
+        .disableElasticsearch({ sessionId: currentSession.sessionId })
+        .then((res) => {
+          if (!res.ok) return fail<EsConfig>(res.error.code, res.error.message);
+          const normalized = normalizeEsConfig(res.data);
+          if (!normalized) {
+            return fail<EsConfig>("UNKNOWN", "The engine returned an Elasticsearch configuration the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
+    probeElasticsearch: () =>
+      authed<SearchElasticsearchState>(
+        {
+          state: "not-configured",
+          note: "Elasticsearch is not configured — search runs on SQLite FTS5 only.",
+          model: null,
+          baseUrl: null,
+          indexName: "molecule_itsm_v1",
+          apiKeyConfigured: false,
+          lastIndexedEventId: null,
+          pendingDocuments: 0,
+          lastError: null,
+          lastProbeAt: null,
+          consecutiveFailures: 0,
+          counts: null,
+          schemaVersion: 1,
+          pinnedVersion: "9.5.7",
+          bundlingGate: "Model B cannot ship until licence sign-off + OpenSearch evaluation (OPEN-11-1).",
+        },
+        async (s) => {
+          const res = await bridge!.probeElasticsearch({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(normalizeSearchElasticsearch(res.data));
+        },
+      ),
+    rebuildElasticsearch: (recordType) => {
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<EsRebuildResult>(
+            "NOT_CONFIGURED",
+            "Elasticsearch rebuild is not available in design preview — there is no cluster to rebuild.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<EsRebuildResult>({ recordType: recordType ?? null, indexed: 0, skipped: 0, total: 0, durationMs: 0, status: "", drift: 0 }),
+        );
+      }
+      return bridge
+        .rebuildElasticsearch({ sessionId: currentSession.sessionId, recordType })
+        .then((res) => {
+          if (!res.ok) return fail<EsRebuildResult>(res.error.code, res.error.message);
+          const normalized = normalizeEsRebuild(res.data);
+          if (!normalized) {
+            return fail<EsRebuildResult>("UNKNOWN", "The engine returned an Elasticsearch rebuild result the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
+    reconcileElasticsearch: () => {
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<EsReconcileResult>(
+            "NOT_CONFIGURED",
+            "Elasticsearch reconciliation is not available in design preview — there is no cluster to reconcile.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<EsReconcileResult>({ checked: 0, missing: 0, stale: 0, removed: 0, drift: 0 }),
+        );
+      }
+      return bridge
+        .reconcileElasticsearch({ sessionId: currentSession.sessionId })
+        .then((res) => {
+          if (!res.ok) return fail<EsReconcileResult>(res.error.code, res.error.message);
+          const normalized = normalizeEsReconcile(res.data);
+          if (!normalized) {
+            return fail<EsReconcileResult>("UNKNOWN", "The engine returned an Elasticsearch reconciliation result the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
     // ----- ITSM Step 7: adapter framework (pass-throughs; the engine
     // returns camelCase shapes verified by the Step 7 stdio tests). -----
     listAdapters: () =>

@@ -407,6 +407,20 @@ row is a Step 11 operation (ES is a stub reporting
 this step. Full mappings + redaction list:
 `docs/itsm/MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`.
 
+**Step 11 decision (implemented 2026-12-01): NO new permission.**
+All six `search.elasticsearch.*` methods (`configure`,
+`getConfig`, `disable`, `probe`, `rebuild`, `reconcile`) require
+the existing `search:admin` (Admin only). The ES provider is
+administered, not used, through these methods: `search.query`
+stays permission-aware per record class with no `search:read`,
+and ES candidates are re-fetched + re-validated in Rust before
+being returned, so the cluster never decides what a caller may
+see. The API key is a secret reference only (`apiKeySecretId`);
+its value is never returned, logged, or emitted. The bundling
+gate (OPEN-11-1, licence sign-off) is still open — Model B is not
+shipped/approved until the user picks Elasticsearch 9.5.7 (ELv2)
+or OpenSearch 3.10.1 (Apache 2.0).
+
 ### 3.11 ML / decision intelligence (Steps 9–10)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
