@@ -1144,12 +1144,8 @@ fn process_delivery(engine: &Engine, row: &OutboxRow, consumer: &str) -> Deliver
         CONSUMER_LOCAL_SWEEP => DeliveryOutcome::Ok,
         CONSUMER_SEARCH_INDEXER => match crate::search::apply_event(engine, row) {
             Ok(()) => DeliveryOutcome::Ok,
-            Err(crate::search::SearchIndexError::Retryable(m)) => {
-                DeliveryOutcome::Retryable(m)
-            }
-            Err(crate::search::SearchIndexError::Terminal(m)) => {
-                DeliveryOutcome::Terminal(m)
-            }
+            Err(crate::search::SearchIndexError::Retryable(m)) => DeliveryOutcome::Retryable(m),
+            Err(crate::search::SearchIndexError::Terminal(m)) => DeliveryOutcome::Terminal(m),
         },
         CONSUMER_KAFKA => {
             let topic = match crate::kafka::topic_for(&row.event_type) {

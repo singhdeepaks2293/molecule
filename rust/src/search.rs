@@ -62,6 +62,11 @@
 //! (metadata only); no tokens/secrets in renderer state, logs, or
 //! events.
 
+// Row tuples from rusqlite are inherently 11–13 elements wide (one
+// per selected column); spelling each as a named alias would
+// duplicate every SELECT without adding safety.
+#![allow(clippy::type_complexity)]
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -218,23 +223,23 @@ const SECRET_KEYS: &[&str] = &[
 /// Known credential prefixes whose following token is redacted
 /// whole (prefix + the token characters that follow it).
 const SECRET_PREFIXES: &[&str] = &[
-    "AKIA",         // AWS access key id
-    "ghp_",         // GitHub personal access token
-    "gho_",         // GitHub OAuth token
-    "ghu_",         // GitHub user-to-server token
-    "ghs_",         // GitHub server-to-server token
-    "ghr_",         // GitHub refresh token
-    "github_pat_",  // GitHub fine-grained token
-    "sk-",          // Stripe / OpenAI-style secret key
-    "sk_live_",     // Stripe live secret key
-    "sk_test_",     // Stripe test secret key
-    "xoxb-",        // Slack bot token
-    "xoxp-",        // Slack user token
-    "xoxa-",        // Slack app token
-    "xoxr-",        // Slack refresh token
-    "xoxs-",        // Slack session token
-    "AIza",         // Google API key
-    "SG.",          // SendGrid API key
+    "AKIA",        // AWS access key id
+    "ghp_",        // GitHub personal access token
+    "gho_",        // GitHub OAuth token
+    "ghu_",        // GitHub user-to-server token
+    "ghs_",        // GitHub server-to-server token
+    "ghr_",        // GitHub refresh token
+    "github_pat_", // GitHub fine-grained token
+    "sk-",         // Stripe / OpenAI-style secret key
+    "sk_live_",    // Stripe live secret key
+    "sk_test_",    // Stripe test secret key
+    "xoxb-",       // Slack bot token
+    "xoxp-",       // Slack user token
+    "xoxa-",       // Slack app token
+    "xoxr-",       // Slack refresh token
+    "xoxs-",       // Slack session token
+    "AIza",        // Google API key
+    "SG.",         // SendGrid API key
 ];
 
 /// Redact secret-shaped content from one text field. Redacted content
@@ -386,17 +391,13 @@ fn redact_bearer_tokens(input: &str) -> String {
         while j < input.len() && matches!(bytes[j], b' ' | b'\t') {
             j += 1;
         }
-        if j >= input.len()
-            || matches!(bytes[j], b'\n' | b'\r' | b',' | b';' | b' ' | b'\t')
-        {
+        if j >= input.len() || matches!(bytes[j], b'\n' | b'\r' | b',' | b';' | b' ' | b'\t') {
             out.push_str(&input[i..j]);
             i = j;
             continue;
         }
         out.push_str(&input[i..j]);
-        while j < input.len()
-            && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b',' | b';')
-        {
+        while j < input.len() && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b',' | b';') {
             j += 1;
         }
         out.push_str("[REDACTED]");
@@ -418,8 +419,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
                 let mut j = i + prefix.len();
                 let bytes = input.as_bytes();
                 while j < input.len()
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || matches!(bytes[j], b'_' | b'-' | b'.'))
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.'))
                 {
                     j += 1;
                 }
@@ -589,12 +589,27 @@ fn emit_term(parts: &mut Vec<String>, clean: &str) {
     }
 }
 
-/// Sanitise one query word: keep Unicode alphanumeric characters
-/// only (FTS5 `unicode61` tokenises on everything else).
-fn sanitise_term(raw: &str) -> String {
-    raw.chars().filter(|c| c.is_alphanumeric()).collect()
+/// Sanitise one query word: split on non-alphanumeric characters
+/// (mirroring how FTS5 `unicode61` tokenises the indexed text) and
+/// keep the alphanumeric pieces. A hyphenated word such as
+/// `quokka-secret` must become TWO terms (`quokka`, `secret`) —
+/// deleting the hyphen would join them into `quokkasecret`, a token
+/// that matches nothing in the index.
+fn split_query_word(word: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut cur = String::new();
+    for ch in word.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            pieces.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    pieces
 }
-
 /// Parse user input into an FTS5 MATCH expression:
 /// * quoted input (`"bgp flap"`) → phrase query `"bgp flap"`;
 /// * unquoted words → implicit AND, each word ≥ 2 chars as a prefix
@@ -608,19 +623,15 @@ pub fn build_match_query(input: &str) -> ParsedQuery {
     let mut terms: Vec<String> = Vec::new();
     let mut chars = input.chars().peekable();
     let mut bare = String::new();
-    let flush_bare = |bare: &mut String,
-                          parts: &mut Vec<String>,
-                          terms: &mut Vec<String>| {
+    let flush_bare = |bare: &mut String, parts: &mut Vec<String>, terms: &mut Vec<String>| {
         for word in bare.split_whitespace() {
-            let clean = sanitise_term(word);
-            if clean.is_empty() {
-                continue;
+            for clean in split_query_word(word) {
+                if terms.len() >= MAX_QUERY_TERMS {
+                    break;
+                }
+                terms.push(clean.to_lowercase());
+                emit_term(parts, &clean);
             }
-            if terms.len() >= MAX_QUERY_TERMS {
-                break;
-            }
-            terms.push(clean.to_lowercase());
-            emit_term(parts, &clean);
         }
         bare.clear();
     };
@@ -637,8 +648,7 @@ pub fn build_match_query(input: &str) -> ParsedQuery {
                 }
                 let words: Vec<String> = phrase
                     .split_whitespace()
-                    .map(sanitise_term)
-                    .filter(|w| !w.is_empty())
+                    .flat_map(split_query_word)
                     .collect();
                 if !words.is_empty() && terms.len() < MAX_QUERY_TERMS {
                     for w in &words {
@@ -912,6 +922,9 @@ pub fn build_document(
     }
 }
 
+/// `finish_doc` takes the full document field list (same convention
+/// as the `too_many_arguments` allows elsewhere in this codebase).
+#[allow(clippy::too_many_arguments)]
 fn finish_doc(
     molecule_id: String,
     source_id: &str,
@@ -1119,11 +1132,14 @@ fn build_problem(
     id: &str,
     schema_version: i64,
 ) -> Result<Option<SearchDocument>, SearchIndexError> {
+    // `known_error` is an INTEGER flag in itsm_problems, not text;
+    // the known-error *text* lives in root_cause / workaround.
     let row: Option<(
         String,
         i64,
         String,
         String,
+        Option<String>,
         Option<String>,
         String,
         Option<String>,
@@ -1133,7 +1149,7 @@ fn build_problem(
         Option<String>,
     )> = conn
         .query_row(
-            "SELECT number, version, title, description, known_error, lifecycle_state, cause_category, owner_id, created_at, updated_at, deleted_at FROM itsm_problems WHERE id = ?1",
+            "SELECT number, version, title, description, root_cause, workaround, lifecycle_state, cause_category, owner_id, created_at, updated_at, deleted_at FROM itsm_problems WHERE id = ?1",
             params![id],
             |r| {
                 Ok((
@@ -1148,6 +1164,7 @@ fn build_problem(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             },
         )
@@ -1157,7 +1174,8 @@ fn build_problem(
         version,
         title,
         description,
-        known_error,
+        root_cause,
+        workaround,
         state,
         cause_category,
         owner,
@@ -1172,10 +1190,10 @@ fn build_problem(
         return Ok(None);
     }
     let mut body = description;
-    if let Some(ke) = known_error {
-        if !ke.trim().is_empty() {
+    for text in [root_cause, workaround].into_iter().flatten() {
+        if !text.trim().is_empty() {
             body.push('\n');
-            body.push_str(&ke);
+            body.push_str(&text);
         }
     }
     finish_doc(
@@ -1468,8 +1486,16 @@ fn build_knowledge(
             },
         )
         .optional()?;
-    let Some((number, current_version, state, visibility, _created_by, created_at, updated_at, deleted_at)) =
-        article
+    let Some((
+        number,
+        current_version,
+        state,
+        visibility,
+        _created_by,
+        created_at,
+        updated_at,
+        deleted_at,
+    )) = article
     else {
         return Ok(None);
     };
@@ -1659,8 +1685,7 @@ fn build_secret(
             },
         )
         .optional()?;
-    let Some((secret_id, name, kind, reference, created_by, created_at, updated_at)) = row
-    else {
+    let Some((secret_id, name, kind, reference, created_by, created_at, updated_at)) = row else {
         return Ok(None);
     };
     // Metadata ONLY (name, kind, reference) — the value (`value_enc`)
@@ -1741,7 +1766,8 @@ fn in_search_tx<T, F: FnOnce(&Connection) -> Result<T, SearchIndexError>>(
             Ok(v)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT search_txn; RELEASE SAVEPOINT search_txn");
+            let _ = conn
+                .execute_batch("ROLLBACK TO SAVEPOINT search_txn; RELEASE SAVEPOINT search_txn");
             Err(e)
         }
     }
@@ -1752,10 +1778,7 @@ fn in_search_tx<T, F: FnOnce(&Connection) -> Result<T, SearchIndexError>>(
 /// newer-or-equal (out-of-order redelivery is a no-op). Records
 /// without a version column (`user`, `device`, `secret`, `role`)
 /// always overwrite — the write is idempotent.
-pub fn upsert_document(
-    conn: &Connection,
-    doc: &SearchDocument,
-) -> Result<bool, SearchIndexError> {
+pub fn upsert_document(conn: &Connection, doc: &SearchDocument) -> Result<bool, SearchIndexError> {
     in_search_tx(conn, |conn| {
         let existing: Option<(i64, Option<i64>)> = conn
             .query_row(
@@ -1843,10 +1866,7 @@ pub fn delete_document(conn: &Connection, molecule_id: &str) -> Result<(), Searc
                 "DELETE FROM search_documents_fts WHERE rowid = ?1",
                 params![id],
             )?;
-            conn.execute(
-                "DELETE FROM search_documents WHERE id = ?1",
-                params![id],
-            )?;
+            conn.execute("DELETE FROM search_documents WHERE id = ?1", params![id])?;
         }
         Ok(())
     })
@@ -1931,9 +1951,9 @@ fn search_candidates(
 pub fn fts5_integrity(conn: &Connection) -> Result<(), String> {
     // The FTS5 integrity-check is issued as a special INSERT whose
     // result set carries one row per problem (empty = clean).
-    let mut stmt = match conn.prepare(
-        "INSERT INTO search_documents_fts(search_documents_fts) VALUES('integrity-check')",
-    ) {
+    let mut stmt = match conn
+        .prepare("INSERT INTO search_documents_fts(search_documents_fts) VALUES('integrity-check')")
+    {
         Ok(s) => s,
         Err(e) => return Err(format!("integrity-check failed to run: {e}")),
     };
@@ -2030,9 +2050,8 @@ pub fn apply_record(
                 let mut stmt = conn.prepare(
                     "SELECT molecule_id FROM search_documents WHERE source_id = ?1 AND record_type = ?2",
                 )?;
-                let rows = stmt.query_map(params![source_id, record_type], |r| {
-                    r.get::<_, String>(0)
-                })?;
+                let rows =
+                    stmt.query_map(params![source_id, record_type], |r| r.get::<_, String>(0))?;
                 let mut out = Vec::new();
                 for r in rows {
                     out.push(r?);
@@ -2049,9 +2068,18 @@ pub fn apply_record(
 
 /// Pending search-consumer events (the `lag` signal): deliveries
 /// for `search-indexer` in `pending` or `failed` status.
+/// Pending search work ("lag"): outbox events with no `dispatched`
+/// `search-indexer` delivery yet. (The delivery success status is
+/// `dispatched`, not `delivered` — see `dispatch_events`.) This
+/// counts from the outbox, not from the deliveries table —
+/// deliveries are created lazily by the dispatcher, so counting
+/// deliveries alone reports lag 0 for events that were emitted but
+/// never dispatched. A dead-lettered event stays counted: its
+/// record is genuinely missing from the index, and the lag makes
+/// that visible instead of hiding it.
 pub fn pending_search_events(conn: &Connection) -> i64 {
     conn.query_row(
-        "SELECT COUNT(*) FROM event_deliveries WHERE consumer = 'search-indexer' AND status IN ('pending', 'failed')",
+        "SELECT COUNT(*) FROM itsm_outbox o WHERE NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = o.event_id AND d.consumer = 'search-indexer' AND d.status = 'dispatched')",
         [],
         |r| r.get(0),
     )
@@ -2066,7 +2094,9 @@ fn set_last_indexed_event(conn: &Connection, event_id: &str) -> Result<(), Searc
     Ok(())
 }
 
-fn get_index_state(conn: &Connection) -> Result<(Option<String>, i64, i64, i64, i64, Option<String>), SearchIndexError> {
+fn get_index_state(
+    conn: &Connection,
+) -> Result<(Option<String>, i64, i64, i64, i64, Option<String>), SearchIndexError> {
     let row: Option<(Option<String>, i64, i64, i64, i64, Option<String>)> = conn
         .query_row(
             "SELECT last_indexed_event_id, last_audit_rowid, backfill_done, backfill_total, backfill_indexed, last_reconcile_json FROM search_index_state WHERE id = 'search-indexer'",
@@ -2142,9 +2172,8 @@ fn sweep_audit(conn: &Connection, cap: i64) -> Result<i64, SearchIndexError> {
 /// non-deleted records of every indexed type, plus users / roles /
 /// clients / secrets / audit rows).
 fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
-    let count = |sql: &str| -> Result<i64, SearchIndexError> {
-        Ok(conn.query_row(sql, [], |r| r.get(0))?)
-    };
+    let count =
+        |sql: &str| -> Result<i64, SearchIndexError> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
     let mut total = 0;
     total += count("SELECT COUNT(*) FROM itsm_incidents WHERE deleted_at IS NULL")?;
     total += count("SELECT COUNT(*) FROM itsm_changes WHERE deleted_at IS NULL")?;
@@ -2167,7 +2196,7 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
 /// re-indexes through `apply_record`, which is version-aware), so
 /// re-running it after an interruption is safe.
 fn backfill_batch(conn: &Connection, batch: i64) -> Result<i64, SearchIndexError> {
-    let (_, _, done, total, indexed, _) = get_index_state(conn)?;
+    let (_, _, done, total, _, _) = get_index_state(conn)?;
     if done != 0 {
         return Ok(0);
     }
@@ -2184,24 +2213,9 @@ fn backfill_batch(conn: &Connection, batch: i64) -> Result<i64, SearchIndexError
     // The backfill walks the companion table's complement: records
     // with no search_documents row yet, oldest first, across all
     // types. One UNION query keeps the batch bounded and ordered.
-    let sql = format!(
-        "SELECT 'incident' AS rt, id FROM itsm_incidents WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'incident') \
-         UNION ALL SELECT 'change', id FROM itsm_changes WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'change') \
-         UNION ALL SELECT 'problem', id FROM itsm_problems WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'problem') \
-         UNION ALL SELECT 'request', id FROM itsm_requests WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'request') \
-         UNION ALL SELECT 'cmdb', id FROM itsm_cmdb_cis WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'cmdb') \
-         UNION ALL SELECT 'knowledge', id FROM itsm_knowledge_articles WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'knowledge') \
-         UNION ALL SELECT 'audit', id FROM audit WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'audit') \
-         UNION ALL SELECT 'user', username FROM users WHERE username NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'user') \
-         UNION ALL SELECT 'device', id FROM clients WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'device') \
-         UNION ALL SELECT 'secret', id FROM secrets WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'secret') \
-         UNION ALL SELECT 'role', name FROM roles WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'role') \
-         ORDER BY 1, 2 LIMIT {batch}"
-    );
+    let sql = format!("{} ORDER BY 1, 2 LIMIT {batch}", backfill_union_sql());
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut pending: Vec<(String, String)> = Vec::new();
     for r in rows {
         pending.push(r?);
@@ -2217,13 +2231,43 @@ fn backfill_batch(conn: &Connection, batch: i64) -> Result<i64, SearchIndexError
             continue;
         }
     }
-    let indexed = indexed + n;
-    let finished = indexed >= total || n == 0;
+    // Progress is measured against what is LEFT, not against the
+    // rows this batch happened to touch: records indexed by the
+    // event path in the same catch-up are not in this batch, so
+    // `indexed + n` undercounts and backfill would never report
+    // done. (Defect found by the Step 6 integration tests.)
+    let remaining: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM ({})", backfill_union_sql()),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let indexed = (total - remaining).max(0);
+    let finished = remaining == 0;
     conn.execute(
         "UPDATE search_index_state SET backfill_indexed = ?1, backfill_done = ?2, updated_at = ?3 WHERE id = 'search-indexer'",
         params![indexed, if finished { 1 } else { 0 }, now_str()],
     )?;
     Ok(n)
+}
+
+/// The backfill's complement query: every live domain record with
+/// no `search_documents` row yet. (No ORDER BY / LIMIT: the batch
+/// and the remaining-count both build on it.)
+fn backfill_union_sql() -> String {
+    "SELECT 'incident' AS rt, id FROM itsm_incidents WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'incident') \
+     UNION ALL SELECT 'change', id FROM itsm_changes WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'change') \
+     UNION ALL SELECT 'problem', id FROM itsm_problems WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'problem') \
+     UNION ALL SELECT 'request', id FROM itsm_requests WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'request') \
+     UNION ALL SELECT 'cmdb', id FROM itsm_cmdb_cis WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'cmdb') \
+     UNION ALL SELECT 'knowledge', id FROM itsm_knowledge_articles WHERE deleted_at IS NULL AND number NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'knowledge') \
+     UNION ALL SELECT 'audit', id FROM audit WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'audit') \
+     UNION ALL SELECT 'user', username FROM users WHERE username NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'user') \
+     UNION ALL SELECT 'device', id FROM clients WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'device') \
+     UNION ALL SELECT 'secret', id FROM secrets WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'secret') \
+     UNION ALL SELECT 'role', name FROM roles WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'role')"
+        .to_string()
 }
 
 /// Backfill progress for health/status: (done, indexed, total).
@@ -2282,13 +2326,11 @@ pub fn build_snippet(doc: &SearchDocument, terms: &[String]) -> String {
         start += 1;
     }
     let mut end = start;
-    let mut count = 0;
-    for (idx, _) in haystack[start..].char_indices() {
+    for (count, (idx, _)) in haystack[start..].char_indices().enumerate() {
         if count >= SNIPPET_MAX_CHARS {
             break;
         }
         end = start + idx;
-        count += 1;
     }
     if end < haystack.len() {
         // Extend to the end of the current char.
@@ -2334,10 +2376,7 @@ fn read_types_for(ctx: &SessionCtx, requested: Option<Vec<String>>) -> Vec<Strin
             .collect(),
         None => RECORD_TYPES.iter().map(|s| s.to_string()).collect(),
     };
-    wanted
-        .into_iter()
-        .filter(|t| can_read(ctx, t))
-        .collect()
+    wanted.into_iter().filter(|t| can_read(ctx, t)).collect()
 }
 
 /// `search.query` — permission-aware global search. Any signed-in
@@ -2346,7 +2385,13 @@ fn read_types_for(ctx: &SessionCtx, requested: Option<Vec<String>>) -> Vec<Strin
 /// A bounded catch-up runs first; the remaining `lag` is reported.
 pub fn search_query(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "search.query", None)?;
-    let query_raw = p_str(params, "query")?.to_string();
+    // An empty/missing query is a valid query with no results (not
+    // a validation error): the catch-up still runs so lag is fresh.
+    let query_raw = params
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let requested = p_opt_string_array(params, "recordTypes");
     let filters = SearchFilters {
         state: p_opt_str(params, "state").map(|s| s.to_string()),
@@ -2412,9 +2457,7 @@ pub fn search_query(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
             )
             .optional()
             .map_err(ApiError::from)?;
-        if let (Some(Some(indexed)), Some(current)) =
-            (indexed_version, doc.record_version)
-        {
+        if let (Some(Some(indexed)), Some(current)) = (indexed_version, doc.record_version) {
             if indexed != current {
                 continue;
             }
@@ -2473,10 +2516,7 @@ pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let mut counts = Map::new();
     for record_type in RECORD_TYPES {
         let value = if can_read(&ctx, record_type) {
-            counts_all
-                .get(*record_type)
-                .cloned()
-                .unwrap_or(json!(0))
+            counts_all.get(*record_type).cloned().unwrap_or(json!(0))
         } else {
             Value::Null
         };
@@ -2502,12 +2542,12 @@ pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let mut mapping_versions = Map::new();
     let mut stmt = engine
         .conn
-        .prepare("SELECT record_type, mapping_version FROM search_mappings ORDER BY record_type ASC")
+        .prepare(
+            "SELECT record_type, mapping_version FROM search_mappings ORDER BY record_type ASC",
+        )
         .map_err(ApiError::from)?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
         .map_err(ApiError::from)?;
     for row in rows {
         let (record_type, version) = row.map_err(ApiError::from)?;
@@ -2559,28 +2599,56 @@ fn authoritative_ids(
     };
     let want = |rt: &str| record_type.map(|t| t == rt).unwrap_or(true);
     if want("incident") {
-        push(conn, "incident", "SELECT id FROM itsm_incidents WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "incident",
+            "SELECT id FROM itsm_incidents WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("change") {
-        push(conn, "change", "SELECT id FROM itsm_changes WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "change",
+            "SELECT id FROM itsm_changes WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("problem") {
-        push(conn, "problem", "SELECT id FROM itsm_problems WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "problem",
+            "SELECT id FROM itsm_problems WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("request") {
-        push(conn, "request", "SELECT id FROM itsm_requests WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "request",
+            "SELECT id FROM itsm_requests WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("cmdb") {
-        push(conn, "cmdb", "SELECT id FROM itsm_cmdb_cis WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "cmdb",
+            "SELECT id FROM itsm_cmdb_cis WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("knowledge") {
-        push(conn, "knowledge", "SELECT id FROM itsm_knowledge_articles WHERE deleted_at IS NULL ORDER BY id ASC")?;
+        push(
+            conn,
+            "knowledge",
+            "SELECT id FROM itsm_knowledge_articles WHERE deleted_at IS NULL ORDER BY id ASC",
+        )?;
     }
     if want("audit") {
         push(conn, "audit", "SELECT id FROM audit ORDER BY rowid ASC")?;
     }
     if want("user") {
-        push(conn, "user", "SELECT username FROM users ORDER BY username ASC")?;
+        push(
+            conn,
+            "user",
+            "SELECT username FROM users ORDER BY username ASC",
+        )?;
     }
     if want("device") {
         push(conn, "device", "SELECT id FROM clients ORDER BY id ASC")?;
@@ -2631,14 +2699,15 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
                 == record_type.as_deref().or(Some("__all__"))
                 && v.get("status").and_then(|x| x.as_str()) == Some("running")
             {
-                v.get("lastSourceId").and_then(|x| x.as_str()).map(|s| s.to_string())
+                v.get("lastSourceId")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
             } else {
                 None
             }
         })
     };
-    let ids = authoritative_ids(&engine.conn, record_type.as_deref())
-        .map_err(ApiError::from)?;
+    let ids = authoritative_ids(&engine.conn, record_type.as_deref()).map_err(ApiError::from)?;
     let total = ids.len() as i64;
     // Clear the scope's index rows first (in-place rebuild; the
     // corpora are small and the rebuild runs synchronously — the
@@ -2664,7 +2733,10 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
                 for id in stale {
                     engine
                         .conn
-                        .execute("DELETE FROM search_documents_fts WHERE rowid = ?1", params![id])
+                        .execute(
+                            "DELETE FROM search_documents_fts WHERE rowid = ?1",
+                            params![id],
+                        )
                         .map_err(ApiError::from)?;
                 }
                 engine
@@ -2730,7 +2802,7 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
     let drift = reconcile["drift"].as_i64().unwrap_or(-1);
     let duration_ms = started.elapsed().as_millis() as i64;
     let (status, result) = if drift == 0 && skipped == 0 {
-        ("complete", "success")
+        ("completed", "success")
     } else {
         ("completed-with-drift", "failure")
     };
@@ -2775,10 +2847,7 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
 /// where `drift` is the REMAINING drift after repair (0 = clean).
 /// The run is recorded in `search_index_state.last_reconcile_json`
 /// and visible in health.
-fn reconcile_internal(
-    engine: &Engine,
-    record_type: Option<&str>,
-) -> Result<Value, ApiError> {
+fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Value, ApiError> {
     let ids = authoritative_ids(&engine.conn, record_type).map_err(ApiError::from)?;
     let checked = ids.len() as i64;
     let mut missing: i64 = 0;
@@ -2800,8 +2869,7 @@ fn reconcile_internal(
                 let _ = apply_record(&engine.conn, rt, source_id);
             }
             (Some((indexed_version, indexed_schema)), Some(doc)) => {
-                let current_mapping =
-                    mapping_version(&engine.conn, rt).map_err(ApiError::from)?;
+                let current_mapping = mapping_version(&engine.conn, rt).map_err(ApiError::from)?;
                 let version_stale = match (indexed_version, doc.record_version) {
                     (Some(i), Some(c)) => i != c,
                     _ => false,
@@ -2822,9 +2890,8 @@ fn reconcile_internal(
     // Orphan index rows: indexed but no longer authoritative.
     let mut removed: i64 = 0;
     let indexed_rows: Vec<(String, String, String)> = {
-        let mut sql =
-            "SELECT molecule_id, record_type, source_id FROM search_documents WHERE 1=1"
-                .to_string();
+        let mut sql = "SELECT molecule_id, record_type, source_id FROM search_documents WHERE 1=1"
+            .to_string();
         let mut args: Vec<String> = Vec::new();
         if let Some(t) = record_type {
             sql.push_str(" AND record_type = ?");
@@ -2851,8 +2918,7 @@ fn reconcile_internal(
         }
         out
     };
-    let authoritative: std::collections::HashSet<(String, String)> =
-        ids.into_iter().collect();
+    let authoritative: std::collections::HashSet<(String, String)> = ids.into_iter().collect();
     for (molecule_id, rt, source_id) in &indexed_rows {
         if !authoritative.contains(&(rt.clone(), source_id.clone())) {
             // Confirm the record is really gone / soft-deleted
@@ -2919,8 +2985,8 @@ fn verify_drift(engine: &Engine, record_type: Option<&str>) -> Result<i64, ApiEr
         match indexed {
             None => drift += 1,
             Some(indexed_version) => {
-                if let Some(doc) = build_document(&engine.conn, rt, source_id)
-                    .map_err(ApiError::from)?
+                if let Some(doc) =
+                    build_document(&engine.conn, rt, source_id).map_err(ApiError::from)?
                 {
                     if let (Some(i), Some(c)) = (indexed_version, doc.record_version) {
                         if i != c {
@@ -2986,9 +3052,7 @@ pub fn search_mappings_list(engine: &Engine, params: &Value) -> Result<Value, Ap
     for row in rows {
         let (record_type, version, text_fields, filter_fields, never_indexed) =
             row.map_err(ApiError::from)?;
-        let parse = |s: &str| -> Vec<String> {
-            serde_json::from_str(s).unwrap_or_default()
-        };
+        let parse = |s: &str| -> Vec<String> { serde_json::from_str(s).unwrap_or_default() };
         out.push(json!({
             "recordType": record_type,
             "mappingVersion": version,
@@ -3065,7 +3129,14 @@ fn known_fields(record_type: &str) -> &'static [&'static str] {
         ],
         "audit" => &["action", "actor", "record_reference", "created_at"],
         "user" => &["display_name", "username", "status", "created_at"],
-        "device" => &["hostname", "address", "client_name", "status", "service", "created_at"],
+        "device" => &[
+            "hostname",
+            "address",
+            "client_name",
+            "status",
+            "service",
+            "created_at",
+        ],
         "secret" => &["name", "description", "references", "kind", "created_at"],
         "role" => &["name", "description", "created_at"],
         _ => &[],
@@ -3370,6 +3441,16 @@ mod tests {
         assert!(!q.match_expr.contains(" OR "));
         assert!(!q.match_expr.contains('('));
         assert_eq!(q.match_expr, "bgp* \"or\" flap* core*");
+
+        // Hyphenated input splits into separate terms, mirroring
+        // FTS5 tokenisation of the indexed text.
+        let q = build_match_query("quokka-secret");
+        assert_eq!(q.match_expr, "quokka* secret*");
+        assert_eq!(q.terms, vec!["quokka", "secret"]);
+        let q = build_match_query("\"quokka-secret\"");
+        assert_eq!(q.match_expr, "\"quokka secret\"");
+        let q = build_match_query("users.create");
+        assert_eq!(q.match_expr, "users* create*");
         // Empty / punctuation-only input parses to no terms.
         let q = build_match_query("  \"\"  *** ");
         assert!(q.match_expr.is_empty());

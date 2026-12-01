@@ -1642,7 +1642,10 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert_eq!(latest_version(), 8);
         for t in [
             "users",
@@ -1860,7 +1863,10 @@ mod tests {
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![3, 4, 5, 6, 7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
@@ -1888,7 +1894,10 @@ mod tests {
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![4, 5, 6, 7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_changes WHERE number = 'CHG-000001'",
@@ -1924,7 +1933,10 @@ mod tests {
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![5, 6, 7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1975,7 +1987,10 @@ mod tests {
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![6, 7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_request_tasks WHERE id = 'task-1'",
@@ -2025,7 +2040,10 @@ mod tests {
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(applied, vec![7, 8]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         let (schema_id, source, workspace, seq, payload): (
             String,
             String,
@@ -2212,7 +2230,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]
@@ -2246,7 +2267,10 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v9, no partial objects, v1-v8 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
@@ -2289,7 +2313,10 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]

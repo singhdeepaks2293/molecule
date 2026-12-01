@@ -413,6 +413,8 @@ const api: MoleculeApi = {
     invoke<SearchReconcileResult>("search.reconcile", { ...req }),
   listSearchMappings: (req: { sessionId: string }) =>
     invoke<SearchMapping[]>("search.mappings.list", { ...req }),
+  updateSearchMapping: (req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }) =>
+    invoke<SearchMapping>("search.mappings.update", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

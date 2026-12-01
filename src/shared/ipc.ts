@@ -713,6 +713,7 @@ export type MoleculeMethod =
   | "search.reindex"
   | "search.reconcile"
   | "search.mappings.list"
+  | "search.mappings.update"
   | "itsm.change.list"
   | "itsm.change.get"
   | "itsm.change.create"
@@ -979,15 +980,17 @@ export interface MoleculeApi {
   configureKafka(req: { sessionId: string; broker: string; tls?: boolean; saslMechanism?: "none" | "plain" | "scram-sha-256" | "scram-sha-512"; saslUsername?: string; passwordSecretRef?: string }): Promise<ApiResult<KafkaStatus>>;
   // ----- ITSM Step 6: global search (SQLite FTS5). Engine methods
   // are `search.query` / `search.status` / `search.reindex` /
-  // `search.reconcile` / `search.mappings.list` (see the Step 6 block
-  // above KafkaStatus). Reindex/reconcile require `search:admin`;
-  // search.query is permission-aware per record class (no
-  // `search:read` permission exists — matrix §3.10). -----
+  // `search.reconcile` / `search.mappings.list` /
+  // `search.mappings.update` (see the Step 6 block above
+  // KafkaStatus). Reindex/reconcile/mappings.update require
+  // `search:admin`; search.query is permission-aware per record
+  // class (no `search:read` permission exists — matrix §3.10). -----
   searchQuery(req: SearchQueryRequest): Promise<ApiResult<SearchQueryResponse>>;
   getSearchStatus(req: { sessionId: string }): Promise<ApiResult<SearchStatus>>;
   reindexSearch(req: { sessionId: string; recordType?: SearchRecordType }): Promise<ApiResult<SearchReindexResult>>;
   reconcileSearch(req: { sessionId: string }): Promise<ApiResult<SearchReconcileResult>>;
   listSearchMappings(req: { sessionId: string }): Promise<ApiResult<SearchMapping[]>>;
+  updateSearchMapping(req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }): Promise<ApiResult<SearchMapping>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -1582,20 +1585,20 @@ export interface KafkaStatus {
 /* ------------------------------------------------------------------ */
 /* ITSM Step 6 — global search (SQLite FTS5).                          */
 /*                                                                     */
-/* CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns  */
-/* the Step 6 engine methods. RECONCILED 2026-12-01 against Track     */
-/* A's landed-but-uncommitted `rust/src/search.rs` (1941 lines) +    */
-/* migration v8: the indexer, redaction, FTS5 provider, document     */
-/* builders and `search:admin` permission exist; the JSON-RPC         */
-/* handlers (`search.query` / `search.status` / `search.reindex` /   */
-/* `search.reconcile` / `search.mappings.list`) are NOT yet wired —  */
-/* no `mod search` in main.rs, no dispatch entries — so the wire     */
-/* field names below are still the brief contract, NOT yet verified   */
-/* against a live handler. The renderer normalizers in                */
-/* src/renderer/lib/search.ts accept both snake_case and camelCase    */
-/* wire shapes (plus the engine's `molecule_id` / `source_id` /      */
-/* `status` field names), and the UI adapts to the ENGINE if Track    */
-/* A lands different names/shapes — never the other way round.        */
+/* CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns
+/* the Step 6 engine methods. LANDED 2026-12-01 (commit 662a43f +
+/* Step 6 engine fixes): `rust/src/search.rs` + migration v8 are
+/* committed, `mod search` is in main.rs, and the handlers
+/* (`search.query` / `search.status` / `search.reindex` /
+/* `search.reconcile` / `search.mappings.list` /
+/* `search.mappings.update`) are wired in handlers.rs and verified
+/* by 11 stdio integration tests in rust/tests/itsm_step6_tests.rs
+/* (53 unit tests in search.rs). The wire shapes below are the
+/* verified live-handler shapes; the renderer normalizers in
+/* src/renderer/lib/search.ts accept both snake_case and camelCase
+/* wire shapes (plus the engine's `molecule_id` / `source_id` /
+/* `status` field names), and the UI adapts to the ENGINE if Track
+/* A lands different names/shapes — never the other way round.     */
 /*                                                                     */
 /* Reconciled from search.rs (engine is the authority):               */
 /* - 11 record types, NOT 10: `role` is indexed too (RECORD_TYPES,   */
@@ -1619,9 +1622,12 @@ export interface KafkaStatus {
 /* results to records the caller may read. There is NO `search:read`  */
 /* permission and the UI must not gate the search box on one.         */
 /* `search.reindex` / `search.reconcile` / mappings management       */
-/* require `search:admin` (Admin only). `search.status` is treated    */
-/* as Admin-visible by this UI (see SearchStatus.tsx) — if Track A    */
-/* makes it readable with any per-class `:read`, loosen that gate.    */
+/* require `search:admin` (Admin only). `search.status` and
+/* `search.mappings.list` are session-readable by any signed-in user
+/* (counts are null for types the caller cannot read — Track A
+/* 2026-12-01: the UI's Admin-only gate on status can be loosened).   */
+/* `search.query` does a bounded synchronous catch-up (cap 200
+/* events/call) before the FTS5 query and returns the remaining lag.
 /* No search history is kept: a query string is sent to the engine   */
 /* only, never stored, never logged.                                  */
 /* ------------------------------------------------------------------ */
@@ -1696,12 +1702,41 @@ export interface SearchStatus {
   integrity: string;
   schemaVersion: number | null;
   mappingVersions: Record<string, number | null>;
+  /** Engine extras (optional for forward-compat): FTS5 provider
+   *  capabilities, backfill progress, stale-mapping drift count,
+   *  bundled SQLite version, redaction pattern-list version, and
+   *  whether the recorded schema matches the engine's expectation. */
+  capabilities?: {
+    providerId: string;
+    rankingModel: string;
+    bm25TitleWeight: number;
+    bm25BodyWeight: number;
+    prefixSearch: boolean;
+    phraseSearch: boolean;
+    faceting: boolean;
+    fuzzyMatching: boolean;
+    languages: string[];
+  };
+  backfill?: { done: boolean; indexed: number; total: number };
+  staleMappingRows?: number;
+  sqliteVersion?: string;
+  redactionVersion?: number;
+  schemaCurrent?: boolean;
+  degraded?: boolean;
 }
 
 export interface SearchReindexResult {
   recordType: string | null;
   indexed: number | null;
   durationMs: number | null;
+  /** Engine extras (optional for forward-compat): total records in
+   *  scope, records skipped (e.g. redaction failures), remaining
+   *  drift after the post-rebuild reconcile, and the completion
+   *  status (`completed` | `completed-with-drift`). */
+  total?: number | null;
+  skipped?: number | null;
+  drift?: number | null;
+  status?: string | null;
 }
 
 export interface SearchReconcileResult {
