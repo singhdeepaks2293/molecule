@@ -979,6 +979,122 @@ export interface MoleculeApi {
   getChangeTemplate(req: GetChangeTemplateRequest): Promise<ApiResult<ChangeTemplate>>;
   deactivateChangeTemplate(req: DeactivateChangeTemplateRequest): Promise<ApiResult<ChangeTemplate>>;
   deleteChange(req: DeleteChangeRequest): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  // ----- ITSM Step 4: problems, requests, catalog, CMDB, SLA,
+  // knowledge, generic approvals (Track B reconciliation,
+  // 2026-12-01 — every name/shape probed live against the engine
+  // in rust/src/itsm_step4.rs, commit f90387e; see the probe
+  // notes in src/renderer/lib/itsmStep4.ts). Lists return bare
+  // arrays. Sub-object mutations (addActionItem, addEvidence,
+  // addComment, updateActionItem, updateTask, addAttachment)
+  // return the FULL parent record, not the sub-object. Deletes
+  // require a `reason` and return { id, number, deleted }.
+  // User references (ownerId, verifiedBy, reviewerId, …) are
+  // usernames, not UUIDs. Every successful mutation bumps
+  // `version`; callers must use the version from the latest
+  // response (the engine silently ignores unknown update fields
+  // but still bumps the version).
+  listGenericApprovals(req: { sessionId: string; recordType?: "problem" | "request" | "knowledge"; state?: string }): Promise<ApiResult<GenericApproval[]>>;
+  getGenericApproval(req: { sessionId: string; id: string }): Promise<ApiResult<GenericApproval>>;
+  decideGenericApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; delegateTo?: string }): Promise<ApiResult<GenericApproval>>;
+  revokeGenericApproval(req: { sessionId: string; approvalId: string; reason: string }): Promise<ApiResult<GenericApproval>>;
+  listProblems(req: { sessionId: string; lifecycleState?: ProblemLifecycleState; ownerId?: string; knownError?: boolean; id?: string; number?: string }): Promise<ApiResult<Problem[]>>;
+  getProblem(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<Problem>>;
+  createProblem(req: { sessionId: string; title: string; description?: string; ownerId?: string; assignmentGroup?: string; investigationTeam?: string[]; configurationItemIds?: string[]; affectedServices?: string[]; trendNotes?: string; impactAssessment?: string; reviewCadenceDays?: number; linkedIncidentIds?: string[] }): Promise<ApiResult<Problem>>;
+  createProblemFromIncidents(req: { sessionId: string; incidentIds: string[]; title: string; description?: string; ownerId?: string; assignmentGroup?: string }): Promise<ApiResult<Problem>>;
+  updateProblem(req: { sessionId: string; id?: string; number?: string; version: number; title?: string; description?: string; assignmentGroup?: string; impactAssessment?: string; trendNotes?: string; reviewCadenceDays?: number; configurationItemIds?: string[] }): Promise<ApiResult<Problem>>;
+  transitionProblem(req: { sessionId: string; id?: string; number?: string; version: number; toState: ProblemLifecycleState; reason?: string; proactiveTrigger?: boolean }): Promise<ApiResult<Problem>>;
+  resolveProblem(req: { sessionId: string; id?: string; number?: string; version: number; resolutionCode: ProblemResolutionCode; resolutionNotes: string; verifiedBy: string }): Promise<ApiResult<Problem>>;
+  closeProblem(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Problem>>;
+  reopenProblem(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Problem>>;
+  cancelProblem(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Problem>>;
+  assignProblem(req: { sessionId: string; id?: string; number?: string; version: number; ownerId?: string; assignmentGroup?: string }): Promise<ApiResult<Problem>>;
+  recordProblemRootCause(req: { sessionId: string; id?: string; number?: string; version: number; rootCause: string; causeCategory: ProblemCauseCategory; unknownExplanation?: string }): Promise<ApiResult<Problem>>;
+  markProblemKnownError(req: { sessionId: string; id?: string; number?: string; version: number; workaround: string; fixChangeId?: string }): Promise<ApiResult<Problem>>;
+  addProblemWorkaround(req: { sessionId: string; id?: string; number?: string; version: number; workaround: string }): Promise<ApiResult<Problem>>;
+  linkProblemIncident(req: { sessionId: string; id?: string; number?: string; version?: number; incidentId: string }): Promise<ApiResult<Problem>>;
+  unlinkProblemIncident(req: { sessionId: string; id?: string; number?: string; version?: number; incidentId: string }): Promise<ApiResult<Problem>>;
+  linkProblemChange(req: { sessionId: string; id?: string; number?: string; version?: number; changeId: string }): Promise<ApiResult<Problem>>;
+  getProblemRecurrence(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ProblemRecurrence>>;
+  addProblemActionItem(req: { sessionId: string; id?: string; number?: string; version: number; title: string; ownerId?: string; dueDate?: string }): Promise<ApiResult<Problem>>;
+  updateProblemActionItem(req: { sessionId: string; id?: string; number?: string; version: number; actionItemId: string; state?: "pending" | "in-progress" | "done" | "cancelled"; evidence?: string }): Promise<ApiResult<Problem>>;
+  addProblemEvidence(req: { sessionId: string; id?: string; number?: string; version: number; kind: string; reference: string; note?: string }): Promise<ApiResult<Problem>>;
+  addProblemComment(req: { sessionId: string; id?: string; number?: string; version: number; body: string; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<Problem>>;
+  listProblemActivities(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ProblemActivity[]>>;
+  deleteProblem(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  createProblemKnowledgeDraft(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<KnowledgeArticle>>;
+  listRequests(req: { sessionId: string; lifecycleState?: RequestLifecycleState; requesterId?: string; catalogItemId?: string; uncatalogued?: boolean; id?: string; number?: string }): Promise<ApiResult<ServiceRequest[]>>;
+  getRequest(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ServiceRequest>>;
+  createRequest(req: { sessionId: string; title: string; description?: string; requesterId?: string; requestedForId?: string; configurationItemIds?: string[]; dueDate?: string; linkedIncidentId?: string; catalogItemId?: string; catalogItemVersion?: number; requestedFields?: Record<string, unknown> }): Promise<ApiResult<ServiceRequest>>;
+  transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string }): Promise<ApiResult<ServiceRequest>>;
+  triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string }): Promise<ApiResult<ServiceRequest>>;
+  requestRequestApproval(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
+  decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string }): Promise<ApiResult<GenericApproval>>;
+  startRequestFulfilment(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
+  updateRequestTask(req: { sessionId: string; id?: string; number?: string; version: number; taskId: string; state: FulfilmentTaskState; evidence?: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;
+  fulfilRequest(req: { sessionId: string; id?: string; number?: string; version: number; fulfilmentEvidence: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;
+  closeRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<ServiceRequest>>;
+  reopenRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<ServiceRequest>>;
+  cancelRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<ServiceRequest>>;
+  addRequestComment(req: { sessionId: string; id?: string; number?: string; version: number; body: string; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<ServiceRequest>>;
+  addRequestAttachment(req: { sessionId: string; id?: string; number?: string; version: number; fileName: string; sizeBytes: number; contentHash: string; externalRef: string }): Promise<ApiResult<ServiceRequest>>;
+  listRequestAttachments(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<RequestAttachment[]>>;
+  listRequestActivities(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<RequestActivity[]>>;
+  deleteRequest(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  createChangeFromRequest(req: { sessionId: string; id?: string; number?: string; version?: number; taskId?: string; title?: string; description?: string; changeType?: ChangeType; riskLevel?: ChangeRiskLevel }): Promise<ApiResult<Change>>;
+  listCatalogItems(req: { sessionId: string; category?: string }): Promise<ApiResult<CatalogItem[]>>;
+  getCatalogItem(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<CatalogItem>>;
+  listCatalogCategories(req: { sessionId: string }): Promise<ApiResult<CatalogCategoryCount[]>>;
+  createCatalogItem(req: { sessionId: string; id: string; name: string; description?: string; category: string; subcategory?: string; formFields?: CatalogFormField[]; approvalRequired?: boolean; policy?: Record<string, unknown>; fulfilmentType?: "manual" | "automated" | "mixed"; fulfilmentTasks?: Array<Record<string, unknown>>; expectedDurationMinutes?: number; fulfilmentGroup?: string; cost?: number; costCurrency?: string; slaPolicyId?: string; ownerGroup?: string; supportGroup?: string; visibleToRoles?: string[] }): Promise<ApiResult<CatalogItem>>;
+  updateCatalogItem(req: { sessionId: string; id: string; name?: string; description?: string; category?: string; subcategory?: string; formFields?: CatalogFormField[]; approvalRequired?: boolean; policy?: Record<string, unknown>; fulfilmentType?: "manual" | "automated" | "mixed"; fulfilmentTasks?: Array<Record<string, unknown>>; expectedDurationMinutes?: number; fulfilmentGroup?: string; cost?: number; costCurrency?: string; slaPolicyId?: string; ownerGroup?: string; supportGroup?: string; visibleToRoles?: string[] }): Promise<ApiResult<CatalogItem>>;
+  deactivateCatalogItem(req: { sessionId: string; id: string }): Promise<ApiResult<CatalogItem>>;
+  activateCatalogItem(req: { sessionId: string; id: string }): Promise<ApiResult<CatalogItem>>;
+  orderCatalogItem(req: { sessionId: string; catalogItemId: string; catalogItemVersion?: number; title?: string; description?: string; requesterId?: string; requestedForId?: string; configurationItemIds?: string[]; dueDate?: string; linkedIncidentId?: string; requestedFields?: Record<string, unknown> }): Promise<ApiResult<ServiceRequest>>;
+  listCmdbClasses(req: { sessionId: string }): Promise<ApiResult<CmdbClass[]>>;
+  getCmdbClass(req: { sessionId: string; className: string }): Promise<ApiResult<CmdbClass>>;
+  createCmdbClass(req: { sessionId: string; className: string; parentClass?: string; displayName: string; description?: string; attributes?: CmdbClassAttribute[]; allowedRelationships?: string[]; abstract?: boolean }): Promise<ApiResult<CmdbClass>>;
+  listCis(req: { sessionId: string; ciClass?: string; lifecycleState?: CiLifecycleState; status?: string; criticality?: string; site?: string; ownerId?: string; query?: string; id?: string; number?: string }): Promise<ApiResult<ConfigurationItem[]>>;
+  getCi(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ConfigurationItem>>;
+  createCi(req: { sessionId: string; ciClass: string; name: string; displayName?: string; description?: string; attributes?: Record<string, unknown>; status?: string; operationalState?: string; criticality?: string; ownerId?: string; ownerGroup?: string; site?: string; serialNumber?: string; assetTag?: string; discoverySource?: string }): Promise<ApiResult<ConfigurationItem>>;
+  updateCi(req: { sessionId: string; id?: string; number?: string; version: number; name?: string; status?: string; criticality?: string; serialNumber?: string; assetTag?: string; site?: string; ownerId?: string; attributes?: Record<string, unknown> }): Promise<ApiResult<ConfigurationItem>>;
+  transitionCi(req: { sessionId: string; id?: string; number?: string; version: number; toState: CiLifecycleState; reason?: string; status?: string; supersededById?: string }): Promise<ApiResult<ConfigurationItem>>;
+  deleteCi(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  addCiRelationship(req: { sessionId: string; type: CmdbRelationshipType; fromCiId: string; toCiId: string }): Promise<ApiResult<CmdbRelationship>>;
+  removeCiRelationship(req: { sessionId: string; id: string }): Promise<ApiResult<{ id: string; deleted: boolean }>>;
+  listCiRelationships(req: { sessionId: string; ciId: string; type?: CmdbRelationshipType }): Promise<ApiResult<CmdbRelationship[]>>;
+  getCiTopology(req: { sessionId: string; ciId: string; direction?: "upstream" | "downstream" | "both"; depth?: number; types?: string[] }): Promise<ApiResult<CiTopologyResult>>;
+  getCiBlastRadius(req: { sessionId: string; ciId: string; depth?: number }): Promise<ApiResult<CiBlastRadiusResult>>;
+  findCiDuplicates(req: { sessionId: string; ciId: string }): Promise<ApiResult<CiDuplicateResult>>;
+  mergeCis(req: { sessionId: string; winnerCiId: string; loserCiId: string; reason: string }): Promise<ApiResult<ConfigurationItem>>;
+  reconcileCiCandidate(req: { sessionId: string; ciClass: string; name: string; source: string; externalId?: string; serialNumber?: string; assetTag?: string; site?: string; attributes?: Record<string, unknown> }): Promise<ApiResult<CiReconcileResult>>;
+  listReconConflicts(req: { sessionId: string; ciId?: string; state?: string }): Promise<ApiResult<CmdbReconConflict[]>>;
+  resolveReconConflict(req: { sessionId: string; conflictId: string; chosenSource: "local" | "incoming"; reason: string }): Promise<ApiResult<{ id: string; state: string; chosenSource: string }>>;
+  setStep4CustomFieldValue(req: { sessionId: string; recordType: "problem" | "request" | "ci" | "catalog" | "knowledge"; recordId: string; key: string; value: unknown; version?: number }): Promise<ApiResult<{ recordType: string; recordId: string; key: string; value: unknown }>>;
+  listSlaPolicies(req: { sessionId: string; recordType?: "incident" | "request" }): Promise<ApiResult<SlaPolicy[]>>;
+  getSlaPolicy(req: { sessionId: string; id: string }): Promise<ApiResult<SlaPolicy>>;
+  createSlaPolicy(req: { sessionId: string; id: string; name: string; recordType: "incident" | "request"; calendarId: string; responseMinutes?: Record<string, number>; resolutionMinutes?: Record<string, number>; fulfilmentMinutes?: Record<string, number>; warningPercent?: number; scope?: Record<string, unknown>; escalation?: Record<string, unknown>; pauseOnPendingRequester?: boolean }): Promise<ApiResult<SlaPolicy>>;
+  updateSlaPolicy(req: { sessionId: string; id: string; version: number; name?: string; responseMinutes?: Record<string, number>; resolutionMinutes?: Record<string, number>; fulfilmentMinutes?: Record<string, number>; warningPercent?: number; scope?: Record<string, unknown>; escalation?: Record<string, unknown>; calendarId?: string; pauseOnPendingRequester?: boolean }): Promise<ApiResult<SlaPolicy>>;
+  deactivateSlaPolicy(req: { sessionId: string; id: string }): Promise<ApiResult<SlaPolicy>>;
+  listSlaCalendars(req: { sessionId: string }): Promise<ApiResult<SlaCalendar[]>>;
+  getSlaCalendar(req: { sessionId: string; id: string }): Promise<ApiResult<SlaCalendar>>;
+  createSlaCalendar(req: { sessionId: string; id: string; name: string; timezone: string; offsetMinutes: number; dstTransitions?: Array<{ at: string; offsetMinutesAfter: number }>; workingHours?: Record<string, [number, number]>; holidays?: Array<{ date: string; name?: string }> }): Promise<ApiResult<SlaCalendar>>;
+  updateSlaCalendar(req: { sessionId: string; id: string; version: number; name?: string; timezone?: string; offsetMinutes?: number; dstTransitions?: Array<{ at: string; offsetMinutesAfter: number }>; workingHours?: Record<string, [number, number]>; holidays?: Array<{ date: string; name?: string }> }): Promise<ApiResult<SlaCalendar>>;
+  evaluateSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string; asOf?: string }): Promise<ApiResult<SlaEvaluateResult>>;
+  pauseSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string; reason?: string }): Promise<ApiResult<{ entityId: string; entityType: string; slaPaused: boolean }>>;
+  resumeSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string }): Promise<ApiResult<{ entityId: string; entityType: string; pausedMinutes: number; slaPaused: boolean }>>;
+  listSlaEvaluations(req: { sessionId: string; entityType?: "incident" | "request"; entityId?: string; state?: string }): Promise<ApiResult<SlaEvaluation[]>>;
+  listKnowledgeArticles(req: { sessionId: string; state?: KnowledgeState; category?: string; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<KnowledgeArticle[]>>;
+  getKnowledgeArticle(req: { sessionId: string; id?: string; number?: string; version?: number }): Promise<ApiResult<KnowledgeArticle>>;
+  createKnowledgeArticle(req: { sessionId: string; title: string; summary?: string; body: string; category?: string; tags?: string[]; visibility?: "internal" | "requester-visible"; reviewDueAt?: string; sourceProblemId?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  updateKnowledgeArticle(req: { sessionId: string; id?: string; number?: string; title?: string; summary?: string; body?: string; category?: string; tags?: string[]; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<KnowledgeArticle>>;
+  submitKnowledgeForReview(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  publishKnowledgeArticle(req: { sessionId: string; id?: string; number?: string; reviewerId: string; approvalId?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  requestKnowledgeApproval(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<GenericApproval>>;
+  archiveKnowledgeArticle(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  expireKnowledgeArticle(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  addKnowledgeFeedback(req: { sessionId: string; id?: string; number?: string; version?: number; helpful: boolean; note?: string }): Promise<ApiResult<KnowledgeArticle>>;
+  linkKnowledgeRecord(req: { sessionId: string; id?: string; number?: string; targetType: string; targetId: string }): Promise<ApiResult<KnowledgeArticle>>;
+  listKnowledgeRevisions(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<KnowledgeRevision[]>>;
+  deleteKnowledgeArticle(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
   /** Subscribe to engine lifecycle events pushed from main. Optional: absent in a plain browser. */
   onEngineStatus?: (
     cb: (event: EngineStatusEvent) => void,
@@ -2413,30 +2529,42 @@ export type ProblemResolutionCode =
   | "vendor-fix"
   | "no-fault-found";
 
+/** One incident linked to a problem, as embedded by the engine
+ *  (`problem_json` in rust/src/itsm_step4.rs — probed 2026-12-01:
+ *  the engine embeds the incident's number, title and state, not
+ *  a join row). */
 export interface ProblemLinkedIncident {
   id: string;
-  incidentId: string;
-  incidentNumber?: string | null;
-  linkedAt: string;
-  linkedBy: string;
+  number: string;
+  title: string;
+  lifecycleState: string;
 }
 
+/** Action item on a problem, as embedded by the engine
+ *  (`problem_json` — probed 2026-12-01). The engine key is
+ *  `ownerId` (a username), the due field is `dueDate`, and the
+ *  item carries `evidence`; there is no `assigneeId`, `dueAt` or
+ *  `completedAt`. State starts at "pending". */
 export interface ProblemActionItem {
   id: string;
   title: string;
-  assigneeId?: string | null;
-  dueAt?: string | null;
-  state: "open" | "in-progress" | "done" | "cancelled";
+  ownerId?: string | null;
+  state: "pending" | "in-progress" | "done" | "blocked" | "cancelled";
+  dueDate?: string | null;
+  evidence?: string | null;
   createdBy: string;
   createdAt: string;
-  completedAt?: string | null;
+  updatedAt: string;
 }
 
+/** Evidence reference on a problem, as embedded by the engine
+ *  (`problem_json` — probed 2026-12-01). The engine key for the
+ *  free-text note is `note`, and every row carries a `kind`. */
 export interface ProblemEvidence {
   id: string;
-  /** References only — a URL or external reference, never a file blob. */
+  kind: "log" | "config" | "ticket" | "capture" | "other";
   reference: string;
-  description?: string | null;
+  note?: string | null;
   createdBy: string;
   createdAt: string;
 }
@@ -2467,15 +2595,15 @@ export interface Problem {
   closedAt?: string | null;
   cancelledReason?: string | null;
   reopenCount: number;
-  reviewCadenceDays?: number | null;
+  reviewCadenceDays: number;
   nextReviewAt?: string | null;
   configurationItemIds: string[];
   affectedServices: string[];
   /** Record source: "manual" | "incident" | "trend" | "monitoring". */
   source: string;
   externalId?: string | null;
-  originSystem?: string | null;
-  originInstance?: string | null;
+  originSystem: string;
+  originInstance: string;
   ownership: string;
   createdBy: string;
   createdAt: string;
@@ -2507,17 +2635,29 @@ export type FulfilmentTaskState =
   | "blocked"
   | "skipped";
 
+/** One fulfilment task on a request, as embedded by the engine
+ *  (`request_json` — probed 2026-12-01). Tasks are materialised
+ *  by `itsm.request.startFulfilment` from the catalog item's
+ *  task titles; the order response carries an empty list. The
+ *  engine key is `ownerId` (the item's fulfilment group), the
+ *  task carries its `position`, and there is no `description`,
+ *  `assigneeId`, `skippedReason` or `completedAt`. */
 export interface FulfilmentTask {
   id: string;
+  position: number;
   title: string;
-  description?: string | null;
+  ownerId?: string | null;
   /** Task ids this task depends on; order is enforced by the engine. */
   dependsOn: string[];
   state: FulfilmentTaskState;
-  assigneeId?: string | null;
   evidence?: string | null;
+  /** Retained skip reason (migration v6); null unless the task is
+   *  currently skipped. A skip requires a reason, which used to be
+   *  validated and then discarded. */
   skippedReason?: string | null;
-  completedAt?: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ServiceRequest {
@@ -2561,8 +2701,8 @@ export interface ServiceRequest {
   closedAt?: string | null;
   source: string;
   externalId?: string | null;
-  originSystem?: string | null;
-  originInstance?: string | null;
+  originSystem: string;
+  originInstance: string;
   ownership: string;
   createdBy: string;
   createdAt: string;
@@ -2574,15 +2714,22 @@ export interface ServiceRequest {
   customFields: Record<string, unknown>;
 }
 
+/** One typed field on a catalog item's order form, as stored by
+ *  the engine (`catalog_json` — probed 2026-12-01). Only
+ *  `key`/`label`/`type`/`required`/`options`/`minValue`/
+ *  `maxValue`/`maxLength` survive the engine's validator;
+ *  `dependsOnKey`/`dependsOnValue`/`helpText`/`defaultValue` are
+ *  dropped on create/update, so conditional fields and help text
+ *  never round-trip through the real engine. */
 export interface CatalogFormField {
   key: string;
   label: string;
-  type: string;
+  type: CatalogFieldType;
   required?: boolean;
   options?: string[];
-  defaultValue?: unknown;
-  /** Custom-field definition key this form field validates against. */
-  customFieldKey?: string;
+  minValue?: number | null;
+  maxValue?: number | null;
+  maxLength?: number | null;
 }
 
 export interface CatalogItem {
@@ -2599,11 +2746,12 @@ export interface CatalogItem {
   supportGroup?: string | null;
   formFields: CatalogFormField[];
   approvalRequired: boolean;
-  /** Inline approval policy object, never a policy id. */
-  approvalPolicy: Record<string, unknown>;
+  /** Inline approval policy object, never a policy id; null when
+   *  the item needs no approval. */
+  approvalPolicy?: CatalogApprovalPolicy | null;
   autoApproveWhen?: Record<string, unknown> | null;
   fulfilmentType: "manual" | "automated" | "mixed";
-  fulfilmentTasks: Array<Record<string, unknown>>;
+  fulfilmentTasks: Array<{ title: string; dependsOn?: string[] }>;
   expectedDurationMinutes?: number | null;
   fulfilmentGroup?: string | null;
   cost?: number | null;
@@ -2617,23 +2765,38 @@ export interface CatalogItem {
   deactivatedBy?: string | null;
 }
 
+/** One typed attribute on a CMDB class definition, as returned
+ *  by the engine (`cmdb_class_json` — probed 2026-12-01). */
+export interface CmdbClassAttribute {
+  key: string;
+  label: string;
+  type: string;
+  required: boolean;
+  minValue?: number | null;
+  maxValue?: number | null;
+}
+
+/** A CMDB class definition, as returned by the engine
+ *  (`cmdb_class_json` — probed 2026-12-01). The engine key is
+ *  `className` (there is no `id`), the parent key is
+ *  `parentClass`, and the row carries its `lifecycleStates`.
+ *  `attributes` include inherited ones (walked from the parent
+ *  chain by the engine). */
 export interface CmdbClass {
-  name: string;
-  version: number;
+  className: string;
+  parentClass?: string | null;
   displayName: string;
   description?: string | null;
-  parent?: string | null;
   /** True when the class is abstract (not directly instantiable). */
   abstract: boolean;
   active: boolean;
-  /** Typed attribute schema; inherited union is via
-   *  `itsm.cmdb.getClass` (attributes include inherited ones). */
-  attributes: Array<Record<string, unknown>>;
+  /** Typed attribute schema, inherited attributes included. */
+  attributes: CmdbClassAttribute[];
   /** Relationship types this class may participate in (subset of
    *  the four stored types). */
   allowedRelationships: string[];
-  createdBy: string;
-  createdAt: string;
+  lifecycleStates: string[];
+  version: number;
 }
 
 export type CmdbRelationshipType =
@@ -2642,15 +2805,23 @@ export type CmdbRelationshipType =
   | "connected-to"
   | "member-of";
 
+/** One CMDB relationship, as returned by the engine (probed
+ *  2026-12-01). `listRelationships` rows carry `attributes` and
+ *  no `role`/`otherCiId`; the relationships embedded in a CI
+ *  (`ci_json`) add `role` ("from"/"to") and `otherCiId` from
+ *  that CI's point of view. */
 export interface CmdbRelationship {
   id: string;
   fromCiId: string;
   toCiId: string;
   type: CmdbRelationshipType;
+  attributes: Record<string, unknown>;
+  /** Present only on the relationships embedded in a CI. */
+  role?: "from" | "to";
+  /** Present only on the relationships embedded in a CI. */
+  otherCiId?: string;
   createdBy: string;
   createdAt: string;
-  deletedAt?: string | null;
-  deletedBy?: string | null;
 }
 
 export type CiLifecycleState =
@@ -2658,7 +2829,54 @@ export type CiLifecycleState =
   | "active"
   | "maintenance"
   | "decommissioned"
-  | "superseded";
+  | "superseded"
+  | "cancelled";
+
+/** CI operational status (engine-validated enum, probed
+ *  2026-12-01). "operational" is refused on create without a
+ *  confirmation event — new CIs start "unknown". */
+export type CiStatus =
+  | "operational"
+  | "degraded"
+  | "down"
+  | "maintenance"
+  | "decommissioned"
+  | "unknown";
+
+export type CiOperationalState = "in-service" | "out-of-service" | "standby";
+
+export type CiConfidence =
+  | "unverified"
+  | "single-source"
+  | "multi-source"
+  | "verified";
+
+/** Catalog form-field type vocabulary (probed 2026-12-01). */
+export type CatalogFieldType =
+  | "text"
+  | "integer"
+  | "enum"
+  | "date"
+  | "boolean"
+  | "ip-address"
+  | "subnet"
+  | "user-reference"
+  | "ci-reference"
+  | "mac-address"
+  | "hostname"
+  | "secret-reference";
+
+/** Approval policy as stored in a catalog item's
+ *  `approval_policy_json` (probed 2026-12-01). The create/update
+ *  INPUT key is `policy`; the output key is `approvalPolicy`. */
+export interface CatalogApprovalPolicy {
+  type?: string;
+  steps?: Array<{
+    deciders?: { roles?: string[]; users?: string[] };
+  }>;
+  expiryMinutes?: number;
+  quorumThreshold?: number;
+}
 
 export interface ConfigurationItem {
   id: string;
@@ -2672,8 +2890,8 @@ export interface ConfigurationItem {
   attributes: Record<string, unknown>;
   /** Operational status: "operational" is refused without
    *  confirmation — new CIs start "unknown". */
-  status: string;
-  operationalState?: string | null;
+  status: CiStatus;
+  operationalState: CiOperationalState;
   criticality: "low" | "medium" | "high" | "critical";
   ownerId?: string | null;
   ownerGroup?: string | null;
@@ -2682,13 +2900,13 @@ export interface ConfigurationItem {
   assetTag?: string | null;
   discoverySource?: string | null;
   lastVerifiedAt?: string | null;
-  confidence: string;
+  confidence: CiConfidence;
   lifecycleState: CiLifecycleState;
   supersededById?: string | null;
   source: string;
   externalId?: string | null;
-  originSystem?: string | null;
-  originInstance?: string | null;
+  originSystem: string;
+  originInstance: string;
   ownership: string;
   createdBy: string;
   createdAt: string;
@@ -2697,7 +2915,11 @@ export interface ConfigurationItem {
   deletedAt?: string | null;
   deletedBy?: string | null;
   relationships: CmdbRelationship[];
-  linkedRecords: Array<Record<string, unknown>>;
+  linkedRecords: Array<{
+    recordType: "incident" | "change";
+    recordId: string;
+    number: string;
+  }>;
   customFields: Record<string, unknown>;
 }
 
@@ -2710,7 +2932,9 @@ export interface SlaCalendar {
   dstTransitions: Array<{ at: string; offsetMinutesAfter: number }>;
   /** Working hours keyed by weekday ("0"=Sunday.. "6"=Saturday) as
    *  [startMinute, endMinute] pairs; empty means 24x7. */
-  workingHours: Record<string, Array<[number, number]>>;
+  /* Non-working days are omitted, not null — the engine validator
+   *  refuses null entries (validate_working_hours). */
+  workingHours: Record<string, [number, number]>;
   holidays: Array<{ date: string; name?: string }>;
   active: boolean;
   version: number;
@@ -2739,7 +2963,11 @@ export interface SlaEvaluation {
   policyId: string;
   target: "response" | "resolution" | "fulfilment";
   dueAt?: string | null;
-  state: "on-track" | "warning" | "breached" | "met" | "paused";
+  /** Engine evaluation `state`: rows start at "active"; the
+   *  engine writes only "active" | "warning" | "breached" |
+   *  "met" — there is no "on-track" or "paused" state in the
+   *  engine (verified in rust/src/itsm_step4.rs). */
+  state: "active" | "warning" | "breached" | "met";
   warnedAt?: string | null;
   breachedAt?: string | null;
   pausedTotalMinutes: number;
@@ -2822,6 +3050,9 @@ export interface GenericApproval {
   policyType: ApprovalPolicyType;
   policy: Record<string, unknown>;
   state: "pending" | "approved" | "rejected" | "revoked" | "expired";
+  /** Present on the decide/decideApproval response: the outcome
+   *  of the decision just recorded. Absent on list/get rows. */
+  outcome?: "approved" | "rejected" | null;
   currentStep: number;
   deciders: Array<Record<string, unknown>>;
   delegations: Array<Record<string, unknown>>;
@@ -2835,6 +3066,189 @@ export interface GenericApproval {
   decisions: ApprovalDecision[];
 }
 
+
+/** One activity entry on a problem, as returned by
+ *  `itsm.problem.listActivities` (probed 2026-12-01). There is
+ *  no problem id/number on the row; `kind` is an engine string
+ *  ("created", "transition", "comment", …) and `body`/`visibility`
+ *  are always present. */
+export interface ProblemActivity {
+  id: string;
+  kind: string;
+  actor: string;
+  body: string;
+  visibility: "internal" | "requester-visible";
+  createdAt: string;
+}
+
+/** One activity entry on a request, as returned by
+ *  `itsm.request.listActivities` (probed 2026-12-01). Same shape
+ *  as ProblemActivity. */
+export interface RequestActivity {
+  id: string;
+  kind: string;
+  actor: string;
+  body: string;
+  visibility: "internal" | "requester-visible";
+  createdAt: string;
+}
+
+/** One attachment reference on a request, as returned by
+ *  `itsm.request.listAttachments` (probed 2026-12-01).
+ *  Attachments are references only (fileName, size, SHA-256
+ *  contentHash, externalRef) — never file blobs. */
+export interface RequestAttachment {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  contentHash: string;
+  externalRef: string;
+  uploadedBy: string;
+  uploadedAt: string;
+}
+
+/** Recurrence report for a problem, as returned by
+ *  `itsm.problem.recurrence` (probed 2026-12-01): the same data
+ *  as the problem's embedded linked incidents. */
+export interface ProblemRecurrence {
+  problemId: string;
+  number: string;
+  incidentCount: number;
+  incidents: ProblemLinkedIncident[];
+}
+
+/** One node in a `itsm.cmdb.topology` result (probed 2026-12-01). */
+export interface CiTopologyNode {
+  id: string;
+  number: string;
+  ciClass: string;
+  name: string;
+  status: string;
+  criticality: string;
+  lifecycleState: string;
+}
+
+/** One edge in a `itsm.cmdb.topology` result. */
+export interface CiTopologyEdge {
+  fromCiId: string;
+  toCiId: string;
+  type: string;
+}
+
+/** Result of `itsm.cmdb.topology` (probed 2026-12-01). `partial`
+ *  is true only when a frontier node has a followable
+ *  relationship to an excluded node. */
+export interface CiTopologyResult {
+  ciId: string;
+  number: string;
+  direction: "upstream" | "downstream" | "both";
+  depth: number;
+  nodes: CiTopologyNode[];
+  edges: CiTopologyEdge[];
+  partial: boolean;
+  traversedTypes: string[];
+}
+
+/** One CI in a `itsm.cmdb.blastRadius` result (probed 2026-12-01). */
+export interface CiBlastRadiusAffected {
+  id: string;
+  number: string;
+  ciClass: string;
+  name: string;
+  status: string;
+  criticality: string;
+}
+
+/** Result of `itsm.cmdb.blastRadius` (probed 2026-12-01): the
+ *  rule is transitive depends-on/hosted-on downstream only. */
+export interface CiBlastRadiusResult {
+  ciId: string;
+  number: string;
+  rule: string;
+  depth: number;
+  partial: boolean;
+  affectedCount: number;
+  affected: CiBlastRadiusAffected[];
+}
+
+/** One duplicate candidate, as returned by
+ *  `itsm.cmdb.findDuplicates` (probed 2026-12-01). */
+export interface CiDuplicateCandidate {
+  ciId: string;
+  number: string;
+  matchRule: string;
+}
+
+/** Result of `itsm.cmdb.findDuplicates` (probed 2026-12-01). */
+export interface CiDuplicateResult {
+  ciId: string;
+  number: string;
+  candidates: CiDuplicateCandidate[];
+}
+
+/** One target evaluated by `itsm.sla.evaluate` (probed
+ *  2026-12-01). `dueAt`/`warnedAt`/`breachedAt` are computed by
+ *  the engine's own clock; the renderer never computes them. */
+export interface SlaEvaluateTarget {
+  target: "response" | "resolution" | "fulfilment";
+  targetMinutes: number;
+  dueAt?: string | null;
+  state: string;
+  elapsedMinutes: number;
+  warnedAt?: string | null;
+  breachedAt?: string | null;
+}
+
+/** Result of `itsm.sla.evaluate` (probed 2026-12-01). Evaluating
+ *  also writes the due dates onto the record itself. */
+export interface SlaEvaluateResult {
+  entityType: "incident" | "request";
+  entityId: string;
+  slaPolicyId?: string | null;
+  policyName?: string | null;
+  calendarId?: string | null;
+  calendarTimezone?: string | null;
+  evaluatedAt: string;
+  targets: SlaEvaluateTarget[];
+}
+
+/** One row of `itsm.cmdb.listReconConflicts` (probed from source
+ *  2026-12-01: rust/src/itsm_step4.rs `list_recon_conflicts`).
+ *  Reconciliation conflicts are created by
+ *  `itsm.cmdb.reconcileCandidate` when an incoming record matches
+ *  an existing CI but disagrees on an attribute. */
+export interface CmdbReconConflict {
+  id: string;
+  ciId: string;
+  attribute: string;
+  values: Record<string, unknown>;
+  state: string;
+  resolution?: Record<string, unknown> | null;
+  source: string;
+  createdBy: string;
+  createdAt: string;
+  resolvedBy?: string | null;
+  resolvedAt?: string | null;
+}
+
+/** Result of `itsm.cmdb.reconcileCandidate` (source 2026-12-01):
+ *  `outcome` is "created" when no CI matched, "matched" when an
+ *  existing CI was found (and any attribute disagreements were
+ *  recorded as open recon conflicts, counted in
+ *  `conflictsCreated`). */
+export interface CiReconcileResult {
+  outcome: string;
+  matchRule?: string | null;
+  ci: ConfigurationItem;
+  conflictsCreated: number;
+}
+
+/** One row of `itsm.catalog.listCategories` (probed 2026-12-01):
+ *  all 10 seeded items share category "network". */
+export interface CatalogCategoryCount {
+  category: string;
+  itemCount: number;
+}
 
 declare global {
   interface Window {
