@@ -1062,8 +1062,8 @@ impl IntelProvider for StubProvider {
 
 pub(crate) fn stub_reason(provider_id: &str) -> &'static str {
     match provider_id {
-        PROVIDER_LAYA => "Not configured: no Laya runtime is wired in Step 9 (Step 10 prototype concern; needs ort/laya-onnx crate approval + the second production approval).",
-        PROVIDER_ONNX => "Not configured: no ONNX Runtime is bundled in Step 9 (no ort crate; see OPEN-9-1).",
+        PROVIDER_LAYA => "Not configured: no Laya runtime is wired in (OPEN-9-1: needs ort/laya-onnx crate approval + the second production approval).",
+        PROVIDER_ONNX => "Not configured: no ONNX Runtime is bundled (no ort crate; see OPEN-9-1).",
         _ => "Not configured.",
     }
 }

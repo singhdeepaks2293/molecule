@@ -870,16 +870,31 @@ fn event_consumer_generates_suggestions_idempotently() {
         "intel.decision.list",
         json!({"sessionId": admin, "sourceRecordId": b_id}),
     );
+    // Step 12: the consumer generates BOTH active use cases for the
+    // new incident — duplicate detection AND triage classification —
+    // one decision per (event, use case).
     assert_eq!(
-        list["total"], 1,
-        "one suggestion for the new incident: {list}"
+        list["total"], 2,
+        "two suggestions for the new incident (duplicate + classification): {list}"
     );
-    let dec = &list["decisions"][0];
-    assert_eq!(dec["state"], "proposed");
-    assert_eq!(dec["requestedBy"], "system:event");
-    assert!(dec["triggerEventId"].as_str().is_some());
-    assert_eq!(dec["result"]["candidates"][0]["recordId"], a["id"]);
-    // Second dispatch: idempotent — no duplicate decision.
+    let by_use_case = |uc: &str| {
+        list["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["useCase"] == uc)
+            .cloned()
+    };
+    let dup = by_use_case("incident.duplicate_detection").expect("duplicate decision");
+    assert_eq!(dup["state"], "proposed");
+    assert_eq!(dup["requestedBy"], "system:event");
+    assert!(dup["triggerEventId"].as_str().is_some());
+    assert_eq!(dup["result"]["candidates"][0]["recordId"], a["id"]);
+    let cls = by_use_case("incident.classification").expect("classification decision");
+    assert_eq!(cls["state"], "proposed");
+    assert_eq!(cls["requestedBy"], "system:event");
+    assert_eq!(cls["result"]["choice"], "network.routing-switching");
+    // Second dispatch: idempotent — no duplicate decision per use case.
     rpc.ok(
         "itsm.outbox.dispatch",
         json!({"sessionId": admin, "limit": 100}),
@@ -888,7 +903,7 @@ fn event_consumer_generates_suggestions_idempotently() {
         "intel.decision.list",
         json!({"sessionId": admin, "sourceRecordId": b_id}),
     );
-    assert_eq!(list2["total"], 1);
+    assert_eq!(list2["total"], 2);
     // A dissimilar new incident generates no decision at all.
     let c = rpc.incident(
         &op,

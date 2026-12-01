@@ -262,10 +262,14 @@ try {
   ok("outbox dispatch runs", d1.ok === true && (d1.data?.dispatchedCount ?? 0) >= 2, JSON.stringify(d1.data?.dispatchedCount));
   const q1 = await engA.api("intel.decision.list", { sessionId: admin, sourceRecordId: y.data.id, limit: 100 });
   const auto = (q1.data?.decisions ?? []).filter((dd) => dd.triggerEventId && dd.state === "proposed");
-  ok("consumer generated a suggestion for the twin (idempotent by event id)", auto.length === 1 && (auto[0].result?.candidates ?? [])[0]?.recordId === x.data.id, JSON.stringify(auto.map((dd) => dd.decisionId)));
+  // Step 12: the consumer generates BOTH use cases per new incident
+  // (duplicate + classification), one decision per (event, use case).
+  const autoDup = auto.find((dd) => dd.useCase === "incident.duplicate_detection");
+  const autoCls = auto.find((dd) => dd.useCase === "incident.classification");
+  ok("consumer generated duplicate + classification suggestions for the twin (idempotent by event id + use case)", auto.length === 2 && (autoDup?.result?.candidates ?? [])[0]?.recordId === x.data.id && autoCls?.result?.choice === "network.routing-switching", JSON.stringify(auto.map((dd) => dd.decisionId)));
   const d2 = await engA.api("itsm.outbox.dispatch", { sessionId: admin, limit: 100 });
   const q2 = await engA.api("intel.decision.list", { sessionId: admin, sourceRecordId: y.data.id, limit: 100 });
-  ok("re-dispatch creates no duplicate suggestion", d2.ok && (q2.data?.decisions ?? []).filter((dd) => dd.triggerEventId).length === 1, JSON.stringify((q2.data?.decisions ?? []).length));
+  ok("re-dispatch creates no duplicate suggestion", d2.ok && (q2.data?.decisions ?? []).filter((dd) => dd.triggerEventId).length === 2, JSON.stringify((q2.data?.decisions ?? []).length));
 
   // --- Permission gating ---
   const opModel = await engA.api("intel.model.register", { sessionId: op, modelId: "nope", version: "1.0.0", useCase: "incident.classification", kind: "rule_based", runtime: "rules", owner: "op1" });
@@ -309,10 +313,12 @@ try {
   const d = await engB.api("itsm.outbox.dispatch", { sessionId: admin, limit: 100 });
   ok("seed: dispatch generated the suggestion", d.ok && (d.data?.dispatchedCount ?? 0) >= 2);
   const q = await engB.api("intel.decision.list", { sessionId: admin, state: "proposed", limit: 100 });
-  // Two, not one: the consumer evaluates the record's CURRENT state
+  // Four, not two: the consumer evaluates the record's CURRENT state
   // at dispatch time, and by then both twins exist — so each
-  // incident's created-event finds the other as a candidate.
-  ok("seed: 2 proposed decisions in the queue (one per twin)", (q.data?.decisions ?? []).length === 2, JSON.stringify((q.data?.decisions ?? []).map((x) => x.decisionId)));
+  // incident's created-event finds the other as a candidate — and
+  // since Step 12 each incident gets BOTH a duplicate and a
+  // classification suggestion (2 use cases x 2 twins).
+  ok("seed: 4 proposed decisions in the queue (duplicate + classification per twin)", (q.data?.decisions ?? []).length === 4, JSON.stringify((q.data?.decisions ?? []).map((x) => x.decisionId)));
   const cls = await engB.api("intel.decision.request", { sessionId: op, recordType: "incident", recordId: a.data.id, recordVersion: 1, useCase: "incident.classification" });
   ok("seed: classification decision proposed", cls.ok && cls.data.state === "proposed", cls.message ?? "");
   await engB.stop();
