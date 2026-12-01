@@ -14,6 +14,7 @@ import type {
   AppSettings,
   AuthPolicy,
   ChangePasswordRequest,
+  ChangePasswordResponse,
   CreateAaaPolicyRequest,
   CatalogCategoryCount,
   CatalogItem,
@@ -227,7 +228,7 @@ const api: MoleculeApi = {
   logout: (sessionId: string) =>
     invoke<null>("auth.logout", { sessionId }),
   changePassword: (req: ChangePasswordRequest) =>
-    invoke<null>("auth.changePassword", { ...req }),
+    invoke<ChangePasswordResponse>("auth.changePassword", { ...req }),
   setupMfa: (req: { sessionId: string }) =>
     invoke<MfaSetupResponse>("auth.setupMfa", { ...req }),
   verifyMfaSetup: (req: VerifyMfaSetupRequest) =>
@@ -242,6 +243,12 @@ const api: MoleculeApi = {
     invoke<UserSummary>("users.create", { ...req }),
   updateUser: (req: UpdateUserRequest) =>
     invoke<UserSummary>("users.update", { ...req }),
+  deleteUser: (req: { sessionId: string; username: string }) =>
+    invoke<null>("users.delete", { ...req }),
+  adminResetPassword: (req: { sessionId: string; username: string; newPassword: string; mustChangePassword?: boolean }) =>
+    invoke<null>("auth.adminResetPassword", { ...req }),
+  adminResetMfa: (req: { sessionId: string; username: string }) =>
+    invoke<null>("auth.adminResetMfa", { ...req }),
   suspendUser: (req: { sessionId: string; username: string }) =>
     invoke<UserSummary>("users.suspend", { ...req }),
   reactivateUser: (req: { sessionId: string; username: string }) =>
@@ -331,6 +338,8 @@ const api: MoleculeApi = {
     invoke<AccessDecision[]>("aaa.accessDecisions.list", { ...req }),
   listSecurityEvents: (req: { sessionId: string }) =>
     invoke<SecurityEvent[]>("aaa.securityEvents.list", { ...req }),
+  acknowledgeSecurityEvent: (req: { sessionId: string; id: string }) =>
+    invoke<SecurityEvent>("aaa.securityEvents.acknowledge", { ...req }),
   listSecrets: (req: { sessionId: string }) =>
     invoke<SecretRef[]>("aaa.secrets.list", { ...req }),
   createSecret: (req: CreateSecretRequest) =>

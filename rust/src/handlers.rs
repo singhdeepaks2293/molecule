@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     crypto,
-    engine::{now, now_str, Engine, ALL_PERMISSIONS, BUILTIN_ROLES},
+    engine::{now, now_str, AuthPolicy, Engine, ALL_PERMISSIONS, BUILTIN_ROLES},
     error::{ApiError, ErrorCode},
     events::{actor_for_username, emit_aaa, emit_aaa_actor},
     itsm::in_tx,
@@ -48,6 +48,12 @@ fn valid_username(username: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Step 13: `password_change_required` is true when the login is a
+/// pending password-change session (the user must change their
+/// password before any full session exists). It is separate from
+/// `mfa_required`: a password-change pending session is never also
+/// an MFA pending session — the password is changed first, and if
+/// MFA is enabled the change returns a fresh MFA pending session.
 fn login_response(
     session_id: Option<&str>,
     pending_session_id: Option<&str>,
@@ -55,6 +61,7 @@ fn login_response(
     permissions: &[String],
     mfa_required: bool,
     mfa_setup_required: bool,
+    password_change_required: bool,
 ) -> Value {
     // B-D3: `sessionId` is omitted entirely when MFA is required —
     // never emitted as an empty string (the contract says "absent").
@@ -62,6 +69,7 @@ fn login_response(
         "pendingSessionId": pending_session_id,
         "mfaRequired": mfa_required,
         "mfaSetupRequired": mfa_setup_required,
+        "passwordChangeRequired": password_change_required,
         "username": user.username,
         "displayName": user.display_name,
         "roles": user.roles,
@@ -140,6 +148,26 @@ fn emit_session_revoked(
     Ok(())
 }
 
+/// Same as [`emit_session_revoked`] but with an explicit actor JSON
+/// object, for paths that hold no session yet (the pending
+/// password-change path of `auth.changePassword`).
+fn emit_session_revoked_actor(
+    engine: &Engine,
+    actor: &Value,
+    username: &str,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    emit_aaa_actor(
+        engine,
+        "molecule.security.session_revoked",
+        "session",
+        session_id,
+        actor.clone(),
+        json!({"sessionId": session_id, "username": username}),
+    )?;
+    Ok(())
+}
+
 fn default_service_config(service: &str) -> Value {
     match service {
         "tacacs" => json!({
@@ -178,9 +206,13 @@ pub fn is_known_method(method: &str) -> bool {
             | "auth.setupMfa"
             | "auth.verifyMfaSetup"
             | "auth.regenerateRecoveryCodes"
+            | "auth.me"
+            | "auth.adminResetPassword"
+            | "auth.adminResetMfa"
             | "users.list"
             | "users.create"
             | "users.update"
+            | "users.delete"
             | "users.suspend"
             | "users.reactivate"
             | "users.revokeSessions"
@@ -225,6 +257,7 @@ pub fn is_known_method(method: &str) -> bool {
             | "aaa.accounting.list"
             | "aaa.accessDecisions.list"
             | "aaa.securityEvents.list"
+            | "aaa.securityEvents.acknowledge"
             | "aaa.secrets.list"
             | "aaa.secrets.create"
             | "aaa.secrets.rotate"
@@ -585,6 +618,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "auth.setupMfa" => setup_mfa(engine, params),
         "auth.verifyMfaSetup" => verify_mfa_setup(engine, params),
         "auth.regenerateRecoveryCodes" => regenerate_recovery_codes(engine, params),
+        "auth.me" => auth_me(engine, params),
+        "auth.adminResetPassword" => admin_reset_password(engine, params),
+        "auth.adminResetMfa" => admin_reset_mfa(engine, params),
 
         // ----- users -----
         "users.list" => {
@@ -595,6 +631,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         }
         "users.create" => users_create(engine, params),
         "users.update" => users_update(engine, params),
+        "users.delete" => users_delete(engine, params),
         "users.suspend" => users_set_status(engine, params, "suspended"),
         "users.reactivate" => users_set_status(engine, params, "active"),
         "users.revokeSessions" => {
@@ -717,6 +754,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             let _ = engine.require_any(params, method, &["audit:read", "aaa.intent:read"])?;
             Ok(Value::Array(list_security_events(engine)?))
         }
+        "aaa.securityEvents.acknowledge" => acknowledge_security_event(engine, params),
 
         // ----- secrets (metadata only, except creation/rotation return) -----
         "aaa.secrets.list" => {
@@ -1335,16 +1373,33 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     // session — and, for users without MFA, emit login_succeeded — all
     // in one transaction. With MFA the login is not complete yet: the
     // success event fires at mfa_challenge instead.
+    //
+    // Step 13: a user flagged `must_change_password` (admin-created
+    // with a temporary password, or after an admin reset) never gets
+    // a usable session here — not even an MFA pending one. Login
+    // returns a pending session with `passwordChangeRequired: true`;
+    // the password is changed first (pending-session path of
+    // `auth.changePassword`, which consumes the pending token), and
+    // only then does MFA (if enabled) get its own pending session.
+    // No `login_succeeded` event fires for this branch: the login is
+    // not complete until the password has been changed.
     let mfa_pending = user.mfa_enabled;
+    let must_change = user.must_change_password;
     let (_id, token) = in_tx(engine, |engine| {
         let _ = engine.conn.execute(
             "UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1 WHERE username = ?2",
             params![now_str(), username],
         );
         let created = engine
-            .create_session(&username, "password", false, mfa_pending, &policy)
+            .create_session(
+                &username,
+                "password",
+                false,
+                mfa_pending || must_change,
+                &policy,
+            )
             .map_err(ApiError::from)?;
-        if !mfa_pending {
+        if !mfa_pending && !must_change {
             emit_aaa_actor(
                 engine,
                 "molecule.security.login_succeeded",
@@ -1365,6 +1420,17 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .any(|r| user.roles.contains(r))
         && !user.mfa_enabled;
     let _ = engine.audit(&username, "auth.login", &username, "success", "");
+    if must_change {
+        return Ok(login_response(
+            None,
+            Some(&token),
+            &user,
+            &permissions,
+            false,
+            mfa_setup_required,
+            true,
+        ));
+    }
     if mfa_pending {
         Ok(login_response(
             None,
@@ -1373,6 +1439,7 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &permissions,
             true,
             mfa_setup_required,
+            false,
         ))
     } else {
         Ok(login_response(
@@ -1382,6 +1449,7 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &permissions,
             false,
             mfa_setup_required,
+            false,
         ))
     }
 }
@@ -1533,20 +1601,46 @@ fn mfa_challenge(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         &permissions,
         false,
         mfa_setup_required,
+        false,
     ))
 }
 
+/// Step 13: two paths, one method.
+///
+/// * Full-session path (the pre-Step 13 behaviour): a valid session
+///   + the current password. Revokes all other sessions; the current
+///     one stays valid.
+/// * Pending path: the caller holds a *pending* password-change
+///   session (issued by `auth.login` when `must_change_password` is
+///   set). No current password is needed — the pending token proves
+///   the password was verified at login moments ago — but the token
+///   is single-use: it is revoked as part of the change, together
+///   with every other session the user holds. On success the login
+///   completes: a full session when MFA is off (with a
+///   `login_succeeded` event), or a fresh MFA pending session when
+///   MFA is on. The return value is therefore a `LoginResponse` on
+///   the pending path and `{"changed": true}` on the full path.
 fn change_password(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "auth.changePassword", None)?;
-    let current = p_str(params, "currentPassword")?.to_string();
-    let new = p_str(params, "newPassword")?.to_string();
     let policy = engine.get_auth_policy().map_err(ApiError::from)?;
+    let new = p_str(params, "newPassword")?.to_string();
     if new.len() < policy.min_password_length {
         return Err(ApiError::validation(format!(
             "Password must be at least {} characters",
             policy.min_password_length
         )));
     }
+    // Pending path first: require_session rejects pending sessions,
+    // so a pending token only reaches this code via the lookup below.
+    if engine
+        .require_session(params, "auth.changePassword", None)
+        .is_err()
+    {
+        if let Some(out) = try_pending_password_change(engine, params, &new, &policy)? {
+            return Ok(out);
+        }
+    }
+    let ctx = engine.require_session(params, "auth.changePassword", None)?;
+    let current = p_str(params, "currentPassword")?.to_string();
     let user = engine
         .get_user(&ctx.username)
         .map_err(ApiError::from)?
@@ -1563,7 +1657,7 @@ fn change_password(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let revoked = active_session_ids(engine, &ctx.username, Some(&ctx.id))?;
     in_tx(engine, |engine| {
         let _ = engine.conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+            "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE username = ?2",
             params![hash, ctx.username],
         );
         engine
@@ -1590,6 +1684,139 @@ fn change_password(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "",
     );
     Ok(json!({"changed": true}))
+}
+
+/// Pending-session path of `auth.changePassword` (Step 13). Returns
+/// `Ok(None)` when the supplied token is not a usable pending
+/// password-change session, so the caller falls through to the
+/// full-session path (which produces the proper SESSION_EXPIRED
+/// error for a bogus token); `Ok(Some(login_response))` on success.
+fn try_pending_password_change(
+    engine: &Engine,
+    params: &Value,
+    new_password: &str,
+    policy: &AuthPolicy,
+) -> Result<Option<Value>, ApiError> {
+    let token = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let row = engine
+        .conn
+        .query_row(
+            "SELECT id, username, expires_at, state, pending FROM sessions WHERE token_hash = ?1",
+            params![crypto::token_hash(token)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let (_id, username, expires_at, state, pending) = match row {
+        Some(r) => r,
+        None => return Ok(None),
+    };
+    if state != "active" || pending != 1 {
+        return Ok(None);
+    }
+    if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&expires_at) {
+        if now() > exp.with_timezone(&chrono::Utc) {
+            return Ok(None);
+        }
+    }
+    let user = engine
+        .get_user(&username)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "Session expired"))?;
+    if !user.must_change_password {
+        // A pending token for a user who no longer has the flag
+        // (e.g. an MFA pending session, or an already-completed
+        // change) is not a password-change session.
+        return Ok(None);
+    }
+    let hash = crypto::hash_password(new_password).map_err(ApiError::from)?;
+    // The pending token is consumed: every session the user holds —
+    // including this one — is revoked, and the login completes fresh
+    // below (full session, or a new MFA pending session).
+    let revoked = active_session_ids(engine, &username, None)?;
+    let mfa_pending = user.mfa_enabled;
+    let (_new_id, new_token) = in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE username = ?2",
+            params![hash, username],
+        );
+        engine
+            .revoke_sessions_for_user(&username, None)
+            .map_err(ApiError::from)?;
+        let created = engine
+            .create_session(&username, "password", false, mfa_pending, policy)
+            .map_err(ApiError::from)?;
+        // The new session's actor is the user themselves (no session
+        // existed yet); the password change and the completion of the
+        // login commit together.
+        let actor = actor_for_username(&username);
+        emit_aaa_actor(
+            engine,
+            "molecule.security.password_changed",
+            "user",
+            &username,
+            actor.clone(),
+            json!({"username": username}),
+        )?;
+        for sid in &revoked {
+            emit_session_revoked_actor(engine, &actor, &username, sid)?;
+        }
+        if !mfa_pending {
+            emit_aaa_actor(
+                engine,
+                "molecule.security.login_succeeded",
+                "user",
+                &username,
+                actor,
+                json!({"username": username, "mfaMethod": "password"}),
+            )?;
+        }
+        Ok(created)
+    })?;
+    let permissions = engine
+        .permissions_for_roles(&user.roles)
+        .map_err(ApiError::from)?;
+    let mfa_setup_required = policy
+        .mfa_required_roles
+        .iter()
+        .any(|r| user.roles.contains(r))
+        && !user.mfa_enabled;
+    let _ = engine.audit(&username, "auth.changePassword", &username, "success", "");
+    if mfa_pending {
+        Ok(Some(login_response(
+            None,
+            Some(&new_token),
+            &user,
+            &permissions,
+            true,
+            mfa_setup_required,
+            false,
+        )))
+    } else {
+        Ok(Some(login_response(
+            Some(&new_token),
+            None,
+            &user,
+            &permissions,
+            false,
+            mfa_setup_required,
+            false,
+        )))
+    }
 }
 
 fn setup_mfa(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -1708,6 +1935,165 @@ fn regenerate_recovery_codes(engine: &Engine, params: &Value) -> Result<Value, A
     Ok(json!({"recoveryCodes": codes}))
 }
 
+/// Step 13: `auth.me` — return the caller's own identity, roles,
+/// permissions and MFA state for the session that is being used.
+/// The renderer already called this best-effort (`api.refreshSession`
+/// treated a failure as "engine may not implement it yet"); with the
+/// engine method in place, session refresh is real: role or
+/// permission changes made by an admin are picked up without
+/// re-login, and a revoked/expired session surfaces SESSION_EXPIRED
+/// here. No permission is required beyond a valid session — every
+/// authenticated user may read their own identity — but a user
+/// flagged `must_change_password` gets PASSWORD_CHANGE_REQUIRED from
+/// `require_session` (they must change their password first).
+fn auth_me(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "auth.me", None)?;
+    let user = engine
+        .get_user(&ctx.username)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(ErrorCode::SessionExpired, "Session expired"))?;
+    let policy = engine.get_auth_policy().map_err(ApiError::from)?;
+    let mfa_setup_required = policy
+        .mfa_required_roles
+        .iter()
+        .any(|r| user.roles.contains(r))
+        && !user.mfa_enabled;
+    Ok(json!({
+        "username": user.username,
+        "displayName": user.display_name,
+        "roles": user.roles,
+        "permissions": ctx.permissions,
+        "mfaEnabled": user.mfa_enabled,
+        "mfaSetupRequired": mfa_setup_required,
+        "status": user.status,
+    }))
+}
+
+/// Step 13: admin password reset — the secure recovery flow for a
+/// local-first app with no mail channel (Phase D open item "secure
+/// recovery flow"). An admin (`user:admin`) sets a new temporary
+/// password for another user; the target's sessions are all revoked
+/// and `must_change_password` is set (default true), so the next
+/// login returns a pending password-change session instead of access.
+/// The reset itself is audited and emitted as
+/// `molecule.security.password_reset`. The new password is never
+/// returned, logged, or placed in any event payload — the admin
+/// conveys it to the user out of band. Self-reset is refused: an
+/// admin changes their own password via `auth.changePassword`.
+fn admin_reset_password(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "auth.adminResetPassword", Some("user:admin"))?;
+    let username = p_str(params, "username")?.to_string();
+    let new_password = p_str(params, "newPassword")?.to_string();
+    let must_change = params
+        .get("mustChangePassword")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if username == ctx.username {
+        return Err(ApiError::validation(
+            "Use Change password for your own account; admin reset is for other users.",
+        ));
+    }
+    let policy = engine.get_auth_policy().map_err(ApiError::from)?;
+    if new_password.len() < policy.min_password_length {
+        return Err(ApiError::validation(format!(
+            "Password must be at least {} characters",
+            policy.min_password_length
+        )));
+    }
+    let target = engine
+        .get_user(&username)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::unknown(format!("User not found: {username}")))?;
+    let _ = target;
+    let hash = crypto::hash_password(&new_password).map_err(ApiError::from)?;
+    let revoked = active_session_ids(engine, &username, None)?;
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET password_hash = ?1, must_change_password = ?2, failed_attempts = 0, locked_until = NULL WHERE username = ?3",
+            params![hash, if must_change { 1 } else { 0 }, username],
+        );
+        engine
+            .revoke_sessions_for_user(&username, None)
+            .map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.password_reset",
+            "user",
+            &username,
+            &ctx,
+            json!({"username": username, "action": "admin-reset"}),
+        )?;
+        for sid in &revoked {
+            emit_session_revoked(engine, &ctx, &username, sid)?;
+        }
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "auth.adminResetPassword",
+        &username,
+        "success",
+        "",
+    );
+    Ok(json!({"reset": true, "mustChangePassword": must_change}))
+}
+
+/// Step 13: admin MFA reset — per-user MFA reset (Phase D open
+/// item). An admin (`user:admin`) clears another user's MFA
+/// enrolment (TOTP secret, enabled flag, recovery codes) so the user
+/// re-enrols on next login via `auth.setupMfa` (the MFA-enrolment
+/// prompt in the shell already fires from `mfaSetupRequired`). No
+/// recovery codes are issued to the admin — the user generates their
+/// own at enrolment, so no secret is ever exposed to a second party.
+/// All of the target's sessions are revoked. Self-reset is refused:
+/// an admin manages their own MFA via the MFA pages.
+fn admin_reset_mfa(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "auth.adminResetMfa", Some("user:admin"))?;
+    let username = p_str(params, "username")?.to_string();
+    if username == ctx.username {
+        return Err(ApiError::validation(
+            "Use MFA management for your own account; admin reset is for other users.",
+        ));
+    }
+    if engine
+        .get_user(&username)
+        .map_err(ApiError::from)?
+        .is_none()
+    {
+        return Err(ApiError::unknown(format!("User not found: {username}")));
+    }
+    let revoked = active_session_ids(engine, &username, None)?;
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE users SET mfa_secret_enc = NULL, mfa_enabled = 0, recovery_codes_json = '[]' WHERE username = ?1",
+            params![username],
+        );
+        engine
+            .revoke_sessions_for_user(&username, None)
+            .map_err(ApiError::from)?;
+        emit_aaa(
+            engine,
+            "molecule.security.mfa_reset",
+            "user",
+            &username,
+            &ctx,
+            json!({"username": username, "mfaMethod": "totp", "action": "reset-by-admin"}),
+        )?;
+        for sid in &revoked {
+            emit_session_revoked(engine, &ctx, &username, sid)?;
+        }
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "auth.adminResetMfa",
+        &username,
+        "success",
+        "",
+    );
+    Ok(json!({"reset": true}))
+}
+
 // ============================ users ============================
 
 fn users_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -1742,15 +2128,24 @@ fn users_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         )));
     }
     let hash = crypto::hash_password(&password).map_err(ApiError::from)?;
+    // Step 13: an admin creating a user with a temporary password
+    // can flag it so the first login forces a change (default false
+    // here — the Users page defaults the checkbox on; the engine
+    // stays permissive so existing callers are unaffected).
+    let must_change = params
+        .get("mustChangePassword")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     in_tx(engine, |engine| {
         let _ = engine.conn.execute(
-            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES (?1, ?2, ?3, NULL, 0, '[]', 'active', ?4, ?5, NULL, 0, NULL)",
+            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until, must_change_password) VALUES (?1, ?2, ?3, NULL, 0, '[]', 'active', ?4, ?5, NULL, 0, NULL, ?6)",
             params![
                 username,
                 display_name,
                 hash,
                 serde_json::to_string(&roles).map_err(ApiError::from)?,
                 now_str(),
+                if must_change { 1 } else { 0 },
             ],
         );
         emit_aaa(
@@ -1801,7 +2196,16 @@ fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         // Same last-admin guard as users_set_status (A-D1): the edit
         // form can suspend via users.update too.
         if status != "active" {
-            ensure_not_last_active_admin(engine, &username)?;
+            ensure_not_last_active_admin(engine, &username, "suspend or disable")?;
+        }
+    }
+    // Step 13 — A-D1-adjacent hazard, fixed: removing the Admin
+    // *role* from the last active admin via users.update was NOT
+    // guarded (only status changes were). A role change that would
+    // leave zero active Admins is refused the same way.
+    if let Some(roles) = &new_roles {
+        if !roles.iter().any(|r| r == "Admin") {
+            ensure_not_last_active_admin(engine, &username, "remove the Admin role from")?;
         }
     }
     let mut changed: Vec<&str> = Vec::new();
@@ -1883,11 +2287,18 @@ fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     user_summary_json(engine, &username)
 }
 
-/// A-D1: refuse a status change that would leave zero active users
-/// with the Admin role. Without this, the sole admin can suspend
-/// themselves, revoking their own session with nobody left to
-/// reactivate the account — and no recovery endpoint exists.
-fn ensure_not_last_active_admin(engine: &Engine, username: &str) -> Result<(), ApiError> {
+/// A-D1: refuse a change that would leave zero active users with
+/// the Admin role. Without this, the sole admin can suspend
+/// themselves (or have the Admin role removed), revoking their own
+/// session with nobody left to reactivate the account — and no
+/// recovery endpoint exists. `action` names the refused operation
+/// for the error message ("suspend or disable" /
+/// "remove the Admin role from").
+fn ensure_not_last_active_admin(
+    engine: &Engine,
+    username: &str,
+    action: &str,
+) -> Result<(), ApiError> {
     let target = engine
         .get_user(username)
         .map_err(ApiError::from)?
@@ -1905,7 +2316,7 @@ fn ensure_not_last_active_admin(engine: &Engine, username: &str) -> Result<(), A
         .map_err(ApiError::from)?;
     if active_admins <= 1 {
         return Err(ApiError::validation(format!(
-            "Cannot suspend or disable {username}: they are the last active administrator. Create or reactivate another administrator first."
+            "Cannot {action} {username}: they are the last active administrator. Create or reactivate another administrator first."
         )));
     }
     Ok(())
@@ -1927,7 +2338,7 @@ fn users_set_status(engine: &Engine, params: &Value, status: &str) -> Result<Val
         return Err(ApiError::unknown(format!("User not found: {username}")));
     }
     if status != "active" {
-        ensure_not_last_active_admin(engine, &username)?;
+        ensure_not_last_active_admin(engine, &username, "suspend or disable")?;
     }
     let revoked = if status != "active" {
         active_session_ids(engine, &username, None)?
@@ -1962,6 +2373,60 @@ fn users_set_status(engine: &Engine, params: &Value, status: &str) -> Result<Val
     })?;
     let _ = engine.audit(&ctx.username, method, &username, "success", "");
     user_summary_json(engine, &username)
+}
+
+/// Step 13: `users.delete` (Phase D open item — there was no delete
+/// path; the `molecule.security.user_deleted` event existed in the
+/// catalogue but no method emitted it). Hard delete, explicit and
+/// permission-gated per D-21: `user:admin` only, audited, and
+/// emitted as `molecule.security.user_deleted`. Guards: an admin
+/// cannot delete their own account (another admin must do it), and
+/// the last active administrator cannot be deleted. The delete
+/// revokes all of the target's sessions first. Audit rows are
+/// append-only and are NOT touched — the deleted username remains
+/// readable in the audit trail (actor strings, not foreign keys).
+/// ITSM records the user created (incidents, changes, …) keep their
+/// stored reporter/owner strings; there are no foreign keys from
+/// those tables to `users`.
+fn users_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "users.delete", Some("user:admin"))?;
+    let username = p_str(params, "username")?.to_string();
+    if username == ctx.username {
+        return Err(ApiError::validation(
+            "You cannot delete your own account. Another administrator must delete it.",
+        ));
+    }
+    if engine
+        .get_user(&username)
+        .map_err(ApiError::from)?
+        .is_none()
+    {
+        return Err(ApiError::unknown(format!("User not found: {username}")));
+    }
+    ensure_not_last_active_admin(engine, &username, "delete")?;
+    let revoked = active_session_ids(engine, &username, None)?;
+    in_tx(engine, |engine| {
+        engine
+            .revoke_sessions_for_user(&username, None)
+            .map_err(ApiError::from)?;
+        for sid in &revoked {
+            emit_session_revoked(engine, &ctx, &username, sid)?;
+        }
+        let _ = engine
+            .conn
+            .execute("DELETE FROM users WHERE username = ?1", params![username]);
+        emit_aaa(
+            engine,
+            "molecule.security.user_deleted",
+            "user",
+            &username,
+            &ctx,
+            json!({"username": username, "deleted": true, "deletedBy": ctx.username}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(&ctx.username, "users.delete", &username, "success", "");
+    Ok(json!({"deleted": true}))
 }
 
 // ============================ roles ============================
@@ -3495,7 +3960,7 @@ fn list_access_decisions(engine: &Engine) -> Result<Vec<Value>, ApiError> {
 fn list_security_events(engine: &Engine) -> Result<Vec<Value>, ApiError> {
     let mut stmt = engine
         .conn
-        .prepare("SELECT id, event_type, severity, actor, detail, timestamp FROM security_events ORDER BY timestamp DESC LIMIT 500")
+        .prepare("SELECT id, event_type, severity, actor, detail, timestamp, acknowledged_by, acknowledged_at FROM security_events ORDER BY timestamp DESC LIMIT 500")
         .map_err(ApiError::from)?;
     let rows = stmt
         .query_map([], |r| {
@@ -3506,18 +3971,79 @@ fn list_security_events(engine: &Engine) -> Result<Vec<Value>, ApiError> {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, event_type, severity, actor, detail, timestamp) = row.map_err(ApiError::from)?;
+        let (id, event_type, severity, actor, detail, timestamp, ack_by, ack_at) =
+            row.map_err(ApiError::from)?;
         out.push(json!({
             "id": id, "eventType": event_type, "severity": severity,
             "actor": actor, "detail": detail, "timestamp": timestamp,
+            "acknowledgedBy": ack_by, "acknowledgedAt": ack_at,
         }));
     }
     Ok(out)
+}
+
+/// Step 13: `aaa.securityEvents.acknowledge` (Phase D open item —
+/// security events were list-only). Records who acknowledged an
+/// event and when (migration v15 columns); acknowledgement is an
+/// operator triage marker, not a deletion — the event row stays.
+/// Gated like the list (`audit:read` or `aaa.intent:read`). The
+/// acknowledgement is audited and emitted as
+/// `molecule.security.security_event_acknowledged`. Re-acknowledging
+/// an already-acknowledged event updates the marker (idempotent in
+/// effect: the latest acknowledgement wins).
+fn acknowledge_security_event(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_any(
+        params,
+        "aaa.securityEvents.acknowledge",
+        &["audit:read", "aaa.intent:read"],
+    )?;
+    let id = p_str(params, "id")?.to_string();
+    let exists: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM security_events WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if exists == 0 {
+        return Err(ApiError::unknown(format!("Security event not found: {id}")));
+    }
+    let at = now_str();
+    in_tx(engine, |engine| {
+        let _ = engine.conn.execute(
+            "UPDATE security_events SET acknowledged_by = ?1, acknowledged_at = ?2 WHERE id = ?3",
+            params![ctx.username, at, id],
+        );
+        emit_aaa(
+            engine,
+            "molecule.security.security_event_acknowledged",
+            "security-event",
+            &id,
+            &ctx,
+            json!({"recordId": id, "action": "acknowledged"}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "aaa.securityEvents.acknowledge",
+        &id,
+        "success",
+        "",
+    );
+    let events = list_security_events(engine)?;
+    events
+        .into_iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+        .ok_or_else(|| ApiError::unknown(format!("Security event not found: {id}")))
 }
 
 // ============================ secrets ============================

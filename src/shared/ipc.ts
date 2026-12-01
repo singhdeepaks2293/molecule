@@ -123,6 +123,13 @@ export interface LoginResponse {
   /** Granular permissions granted to this session, enforced by the engine. */
   permissions: string[];
   mfaRequired: boolean;
+  /**
+   * True when the login is a pending password-change session (Step 13):
+   * the user must change their password before any full session
+   * exists. `pendingSessionId` carries the single-use token for
+   * `auth.changePassword`; `sessionId` is absent.
+   */
+  passwordChangeRequired?: boolean;
   /** True when the session's roles require MFA but the user has not
    *  enrolled yet (the engine reports this at login). */
   mfaSetupRequired?: boolean;
@@ -153,9 +160,19 @@ export interface FirstAdminResponse {
 
 export interface ChangePasswordRequest {
   sessionId: string;
-  currentPassword: string;
+  /** Not required on the pending password-change path (Step 13):
+   * the pending token already proves the password was verified at
+   * login. Required on the full-session path. */
+  currentPassword?: string;
   newPassword: string;
 }
+
+/** Step 13: `auth.changePassword` returns `{"changed": true}` on the
+ * full-session path, and a `LoginResponse` (new session or fresh MFA
+ * pending session) on the pending password-change path. */
+export type ChangePasswordResponse =
+  | { changed: true }
+  | LoginResponse;
 
 export interface MfaSetupResponse {
   /** TOTP secret (base32), shown ONCE at setup. Never logged. */
@@ -206,6 +223,8 @@ export interface UserSummary {
   mfaEnabled: boolean;
   lastLoginAt: string | null;
   createdAt: string;
+  /** Step 13: the user must change their password at next login. */
+  mustChangePassword?: boolean;
 }
 
 export interface CreateUserRequest {
@@ -216,6 +235,9 @@ export interface CreateUserRequest {
   password: string;
   displayName: string;
   roles: string[];
+  /** Step 13: force a password change at first login (the Users page
+   * defaults this on for admin-created accounts). */
+  mustChangePassword?: boolean;
 }
 
 export interface UpdateUserRequest {
@@ -560,6 +582,9 @@ export interface SecurityEvent {
   actor: string;
   detail: string;
   timestamp: string;
+  /** Step 13: who acknowledged the event, and when (null = unacknowledged). */
+  acknowledgedBy?: string | null;
+  acknowledgedAt?: string | null;
 }
 
 export interface SecretRef {
@@ -605,9 +630,12 @@ export type MoleculeMethod =
   | "auth.verifyMfaSetup"
   | "auth.regenerateRecoveryCodes"
   | "auth.me"
+  | "auth.adminResetPassword"
+  | "auth.adminResetMfa"
   | "users.list"
   | "users.create"
   | "users.update"
+  | "users.delete"
   | "users.suspend"
   | "users.reactivate"
   | "users.revokeSessions"
@@ -653,6 +681,7 @@ export type MoleculeMethod =
   | "aaa.accounting.list"
   | "aaa.accessDecisions.list"
   | "aaa.securityEvents.list"
+  | "aaa.securityEvents.acknowledge"
   | "aaa.secrets.list"
   | "aaa.secrets.create"
   | "aaa.secrets.rotate"
@@ -964,15 +993,26 @@ export interface MoleculeApi {
   mfaChallenge(req: MfaChallengeRequest): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
   logout(sessionId: string): Promise<ApiResult<null>>;
-  changePassword(req: ChangePasswordRequest): Promise<ApiResult<null>>;
+  /** Step 13: `{"changed": true}` on the full-session path, a
+   * `LoginResponse` (new session or fresh MFA pending session) on
+   * the pending password-change path. */
+  changePassword(req: ChangePasswordRequest): Promise<ApiResult<ChangePasswordResponse>>;
   setupMfa(req: { sessionId: string }): Promise<ApiResult<MfaSetupResponse>>;
   verifyMfaSetup(req: VerifyMfaSetupRequest): Promise<ApiResult<VerifyMfaSetupResponse>>;
   regenerateRecoveryCodes(req: RegenerateRecoveryCodesRequest): Promise<ApiResult<RegenerateRecoveryCodesResponse>>;
-  /** Best-effort refresh of the current session (roles/permissions). */
+  /** Refresh of the current session (roles/permissions) — Step 13:
+   * now implemented in the engine, no longer best-effort. */
   me(req: { sessionId: string }): Promise<ApiResult<LoginResponse>>;
   listUsers(req: { sessionId: string }): Promise<ApiResult<UserSummary[]>>;
   createUser(req: CreateUserRequest): Promise<ApiResult<UserSummary>>;
   updateUser(req: UpdateUserRequest): Promise<ApiResult<UserSummary>>;
+  deleteUser(req: { sessionId: string; username: string }): Promise<ApiResult<null>>;
+  /** Step 13: admin password reset (temporary password + forced
+   * change on next login) and admin MFA reset (clears enrolment so
+   * the user re-enrols). Both are for OTHER users; self-service
+   * equivalents are changePassword / the MFA pages. */
+  adminResetPassword(req: { sessionId: string; username: string; newPassword: string; mustChangePassword?: boolean }): Promise<ApiResult<null>>;
+  adminResetMfa(req: { sessionId: string; username: string }): Promise<ApiResult<null>>;
   suspendUser(req: { sessionId: string; username: string }): Promise<ApiResult<UserSummary>>;
   reactivateUser(req: { sessionId: string; username: string }): Promise<ApiResult<UserSummary>>;
   revokeUserSessions(req: { sessionId: string; username: string }): Promise<ApiResult<null>>;
@@ -1018,6 +1058,8 @@ export interface MoleculeApi {
   listAccounting(req: { sessionId: string }): Promise<ApiResult<AccountingRecord[]>>;
   listAccessDecisions(req: { sessionId: string }): Promise<ApiResult<AccessDecision[]>>;
   listSecurityEvents(req: { sessionId: string }): Promise<ApiResult<SecurityEvent[]>>;
+  /** Step 13: acknowledge one security event (triage marker, not a deletion). */
+  acknowledgeSecurityEvent(req: { sessionId: string; id: string }): Promise<ApiResult<SecurityEvent>>;
   listSecrets(req: { sessionId: string }): Promise<ApiResult<SecretRef[]>>;
   createSecret(req: CreateSecretRequest): Promise<ApiResult<SecretRef>>;
   rotateSecret(req: { sessionId: string; id: string; value: string }): Promise<ApiResult<null>>;

@@ -2123,6 +2123,46 @@ CREATE INDEX IF NOT EXISTS idx_intel_gate_verdicts_use_case ON intel_gate_verdic
 UPDATE intel_use_cases SET thresholds_json = '{"minHistoryPerClass":30,"minPrecision":0.70,"minRecall":0.60,"minF1":0.65,"maxFalsePositiveRate":0.25,"maxAbstentionRate":0.50}', min_data = 30, updated_at = '2026-12-01T00:00:00Z' WHERE use_case = 'change.risk';
 "#;
 
+/// ITSM Step 13 — hardening: identity/account lifecycle columns and
+/// the event-registry rows for the new Step 13 security events.
+///
+/// * `users.must_change_password` — set by `users.create`
+///   (`mustChangePassword`, default false) and by
+///   `auth.adminResetPassword` (default true). While set, `auth.login`
+///   returns a pending session with `passwordChangeRequired: true`
+///   instead of a full session; the password is changed via the
+///   pending-session path of `auth.changePassword`, which consumes the
+///   pending token. This closes the Phase D open item
+///   "password-change-required state" (no engine path returned it).
+///   There is deliberately no self-service email/SMS recovery flow:
+///   Molecule is local-first with no mail channel, so recovery is the
+///   admin-assisted reset above — audited, session-revoking, and
+///   forcing a change on next login. That is the secure recovery flow
+///   for this deployment model, recorded as a design decision in the
+///   Step 13 hardening doc, not a missing endpoint.
+/// * `security_events.acknowledged_by` / `acknowledged_at` — backing
+///   for `aaa.securityEvents.acknowledge` (Phase D open item).
+/// * New `event_schemas` rows (fail-closed registry, Step 5): the
+///   Step 13 security events must be registered before they can be
+///   emitted — `molecule.security.user_deleted` (`users.delete`),
+///   `molecule.security.password_reset` (admin password reset),
+///   `molecule.security.mfa_reset` (admin MFA reset),
+///   `molecule.security.security_event_acknowledged`.
+///   Payloads use only fields already allowed for the
+///   `molecule.security.*` family (`username`, `action`, `deleted`,
+///   `deletedBy`, `recordId`) — no new allow-list entries.
+///   Never edit this string: its SHA-256 is recorded in
+///   `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V15_SQL: &str = r#"
+ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE security_events ADD COLUMN acknowledged_by TEXT;
+ALTER TABLE security_events ADD COLUMN acknowledged_at TEXT;
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.user_deleted', 1, 'molecule.security.user_deleted/v1', 'Step 13: users.delete had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.password_reset', 1, 'molecule.security.password_reset/v1', 'Step 13: admin password reset', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.mfa_reset', 1, 'molecule.security.mfa_reset/v1', 'Step 13: admin MFA reset', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.security_event_acknowledged', 1, 'molecule.security.security_event_acknowledged/v1', 'Step 13: security-event acknowledge', '2026-12-01T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2195,6 +2235,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 14,
         description: "ITSM Step 12: advanced intelligence — intel_comparisons (rules-baseline vs configured providers on held-out data; not-configured providers recorded blocked, never faked), intel_calibrations (temperature-scaling fits on calibration-split data; classification not-applicable, blocked/insufficient-data recorded honestly; fitted values are analysis artifacts, never applied to live decisions), intel_gate_verdicts (S-14 change-risk gate verdicts with per-condition evidence), change.risk gains Step 12 gate defaults (minHistoryPerClass 30, evaluation thresholds, min_data 30).",
         sql: MIGRATION_V14_SQL,
+    },
+    Migration {
+        version: 15,
+        description: "ITSM Step 13: hardening — users.must_change_password (password-change-required flow), security_events.acknowledged_by/acknowledged_at (security-event acknowledge), event_schemas rows for molecule.security.user_deleted / password_reset / mfa_reset / security_event_acknowledged.",
+        sql: MIGRATION_V15_SQL,
     },
 ];
 
@@ -2354,15 +2399,107 @@ mod tests {
     }
 
     #[test]
+    fn v15_adds_step13_columns_and_event_registry() {
+        // Fresh DB: the Step 13 columns exist and the four new
+        // security event types are registered (fail-closed emission
+        // needs the registry row).
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        for col in ["must_change_password"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = ?1",
+                    params![col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing users.{col}");
+        }
+        for col in ["acknowledged_by", "acknowledged_at"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('security_events') WHERE name = ?1",
+                    params![col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing security_events.{col}");
+        }
+        for event_type in [
+            "molecule.security.user_deleted",
+            "molecule.security.password_reset",
+            "molecule.security.mfa_reset",
+            "molecule.security.security_event_acknowledged",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
+                    params![event_type],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing event_schemas row for {event_type}");
+        }
+    }
+
+    #[test]
+    fn v14_db_upgrades_to_v15_with_user_data_intact() {
+        // Simulate a Step 12 database: v1–v14 applied, with a real
+        // user row and a security event; only v15 is newly applied
+        // and both rows survive, with the new columns defaulted
+        // (must_change_password 0, acknowledgement NULL).
+        let mut conn = Connection::open_in_memory().unwrap();
+        let upto14: Vec<Migration> = MIGRATIONS[..14].to_vec();
+        run_migrations_with(&mut conn, &upto14).unwrap();
+        conn.execute(
+            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES ('op1', 'Operator One', 'phc', NULL, 0, '[]', 'active', '[\"Operator\"]', '2026-12-01T00:00:00Z', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO security_events(id, event_type, severity, actor, detail, timestamp) VALUES ('ev-1', 'account-locked', 'warning', 'op1', 'locked', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![15]);
+        let (flag, status): (i64, String) = conn
+            .query_row(
+                "SELECT must_change_password, status FROM users WHERE username = 'op1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(flag, 0);
+        assert_eq!(status, "active");
+        let (by, at): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT acknowledged_by, acknowledged_at FROM security_events WHERE id = 'ev-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(by, None);
+        assert_eq!(at, None);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+    }
+
+    #[test]
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            applied,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
-        assert_eq!(latest_version(), 14);
+        assert_eq!(latest_version(), 15);
         for t in [
             "users",
             "roles",
@@ -2530,7 +2667,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -2582,10 +2719,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         let title: String = conn
             .query_row(
@@ -2613,10 +2750,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         let title: String = conn
             .query_row(
@@ -2652,10 +2789,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2706,10 +2843,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         let title: String = conn
             .query_row(
@@ -2759,10 +2896,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2841,10 +2978,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         for t in [
             "search_documents",
@@ -2960,10 +3097,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         for t in [
             "integration_adapters",
@@ -3060,10 +3197,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         for key in [
             "servicenow",
@@ -3155,10 +3292,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3374,20 +3511,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 15, not 14 — v14 is the
-        // real Step 12 migration (MIGRATIONS[13]), so reusing 14 would
+        // NOTE: the throwaway version here is 16, not 15 — v15 is the
+        // real Step 13 migration (MIGRATIONS[14]), so reusing 15 would
         // collide with its recorded checksum instead of exercising
         // the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 15,
+            version: 16,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3406,24 +3543,25 @@ mod tests {
             MIGRATIONS[11],
             MIGRATIONS[12],
             MIGRATIONS[13],
+            MIGRATIONS[14],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v15") && msg.contains("rolled back"),
+            msg.contains("migration v16") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v15, no partial objects, v1-v14 untouched.
+        // Clean abort: no record for v16, no partial objects, v1-v15 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 15,
+            version: 16,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3438,11 +3576,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![15]);
+        assert_eq!(applied, vec![16]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 
@@ -3463,7 +3601,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
     }
 

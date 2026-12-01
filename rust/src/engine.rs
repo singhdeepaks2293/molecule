@@ -229,6 +229,11 @@ pub struct UserRow {
     pub last_login_at: Option<String>,
     pub failed_attempts: u32,
     pub locked_until: Option<String>,
+    /// Step 13: set by an admin (user creation with a temporary
+    /// password, or `auth.adminResetPassword`). While set, login
+    /// returns a pending session with `passwordChangeRequired`
+    /// instead of a full session.
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +353,21 @@ impl Engine {
         })
     }
 
+    /// Load the data-encryption key (DEK).
+    ///
+    /// Step 13 hardening (fail-closed re-keying): the previous code
+    /// minted a FRESH key whenever the stored key material could not
+    /// be read or decoded — a corrupt `dek.key` (partial write, disk
+    /// glitch) or a corrupt keyring entry silently destroyed access
+    /// to every encrypted secret (MFA secrets, secret values). Now:
+    /// key material that EXISTS but is invalid aborts startup with a
+    /// clear error instead of re-keying; a fresh key is minted ONLY
+    /// when no key material exists anywhere. Recovery is explicit:
+    /// restore `dek.key` (or the keyring entry) from backup; if it
+    /// is unrecoverable, encrypted secrets must be re-created
+    /// (there is no DEK rotation / escrow — D-17, known limitation).
+    /// A valid key file whose mode drifted from 0600 is repaired in
+    /// place and the repair is reported in the health detail.
     fn load_dek(
         data_dir: &Path,
     ) -> Result<(Zeroizing<[u8; 32]>, SecretStoreState, String), EngineError> {
@@ -355,8 +375,8 @@ impl Engine {
         // 1. Try the OS credential store.
         if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
             if let Ok(stored) = entry.get_password() {
-                if let Ok(bytes) = data_encoding::HEXLOWER.decode(stored.trim().as_bytes()) {
-                    if bytes.len() == 32 {
+                match data_encoding::HEXLOWER.decode(stored.trim().as_bytes()) {
+                    Ok(bytes) if bytes.len() == 32 => {
                         let mut key = [0u8; 32];
                         key.copy_from_slice(&bytes);
                         return Ok((
@@ -365,24 +385,58 @@ impl Engine {
                             "Data-encryption key held in the OS credential store.".to_string(),
                         ));
                     }
+                    _ => {
+                        return Err(EngineError::Crypto(
+                            "Stored data-encryption key in the OS credential store is corrupt (not 32-byte hex). Refusing to mint a replacement key: re-keying would destroy access to all encrypted secrets. Restore the keyring entry 'molecule / data-encryption-key' from backup, or delete it only if you accept losing encrypted secrets.".to_string(),
+                        ));
+                    }
                 }
             }
         }
         // 2. Existing key file (created by an earlier fallback run).
         if key_file.exists() {
-            if let Ok(hex) = std::fs::read_to_string(&key_file) {
-                if let Ok(bytes) = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()) {
-                    if bytes.len() == 32 {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        return Ok((
-                            Zeroizing::new(key),
-                            SecretStoreState::DegradedFallback,
-                            "OS credential store unavailable; data-encryption key held in a 0600 key file under the data directory.".to_string(),
-                        ));
+            let hex = std::fs::read_to_string(&key_file).map_err(|e| {
+                EngineError::Crypto(format!(
+                    "Stored data-encryption key file {} cannot be read ({e}). Refusing to mint a replacement key: re-keying would destroy access to all encrypted secrets. Restore dek.key from backup.",
+                    key_file.display()
+                ))
+            })?;
+            let bytes = data_encoding::HEXLOWER.decode(hex.trim().as_bytes()).map_err(|_| {
+                EngineError::Crypto(format!(
+                    "Stored data-encryption key file {} is corrupt (not hex). Refusing to mint a replacement key: re-keying would destroy access to all encrypted secrets. Restore dek.key from backup, or delete it only if you accept losing encrypted secrets.",
+                    key_file.display()
+                ))
+            })?;
+            if bytes.len() != 32 {
+                return Err(EngineError::Crypto(format!(
+                    "Stored data-encryption key file {} is corrupt (not 32 bytes). Refusing to mint a replacement key: re-keying would destroy access to all encrypted secrets. Restore dek.key from backup, or delete it only if you accept losing encrypted secrets.",
+                    key_file.display()
+                )));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            // Repair a drifted mode; report it so the operator knows.
+            let mut detail = "OS credential store unavailable; data-encryption key held in a 0600 key file under the data directory.".to_string();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&key_file) {
+                    if meta.permissions().mode() & 0o777 != 0o600
+                        && std::fs::set_permissions(
+                            &key_file,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .is_ok()
+                    {
+                        detail.push_str(" Key file permissions were repaired to 0600.");
                     }
                 }
             }
+            return Ok((
+                Zeroizing::new(key),
+                SecretStoreState::DegradedFallback,
+                detail,
+            ));
         }
         // 3. Fresh key: try to store it in the OS credential store first.
         let fresh: [u8; 32] = rand::rng().random();
@@ -528,7 +582,7 @@ impl Engine {
         let row = self
             .conn
             .query_row(
-                "SELECT username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until FROM users WHERE username = ?1",
+                "SELECT username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until, must_change_password FROM users WHERE username = ?1",
                 params![username],
                 |r| {
                     let codes_json: String = r.get(5)?;
@@ -547,6 +601,7 @@ impl Engine {
                         last_login_at: r.get(9)?,
                         failed_attempts: r.get::<_, i64>(10)? as u32,
                         locked_until: r.get(11)?,
+                        must_change_password: r.get::<_, i64>(12)? != 0,
                     })
                 },
             )
@@ -745,6 +800,19 @@ impl Engine {
                 "Account is not active",
             ));
         }
+        // Step 13: a user flagged `must_change_password` (admin reset
+        // or temporary password) may do exactly two things with an
+        // existing session — change the password, or log out. Every
+        // other call fails with PASSWORD_CHANGE_REQUIRED so a session
+        // created before the flag was set cannot keep working past
+        // it. (A *new* login with the flag set never creates a usable
+        // session at all — see `login`.)
+        if user.must_change_password && method != "auth.changePassword" && method != "auth.logout" {
+            return Err(ApiError::new(
+                ErrorCode::PasswordChangeRequired,
+                "Password change required: change your password before continuing.",
+            ));
+        }
         let permissions = self
             .permissions_for_roles(&user.roles)
             .map_err(ApiError::from)?;
@@ -811,7 +879,7 @@ impl Engine {
 
     pub fn user_summaries(&self) -> Result<Vec<Value>, EngineError> {
         let mut stmt = self.conn.prepare(
-            "SELECT username, display_name, roles_json, status, mfa_enabled, last_login_at, created_at FROM users ORDER BY username ASC",
+            "SELECT username, display_name, roles_json, status, mfa_enabled, last_login_at, created_at, must_change_password FROM users ORDER BY username ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -822,12 +890,21 @@ impl Engine {
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (username, display_name, roles_json, status, mfa_enabled, last_login, created) =
-                row?;
+            let (
+                username,
+                display_name,
+                roles_json,
+                status,
+                mfa_enabled,
+                last_login,
+                created,
+                must_change,
+            ) = row?;
             let roles: Vec<String> = serde_json::from_str(&roles_json).unwrap_or_default();
             out.push(json!({
                 "username": username,
@@ -837,6 +914,7 @@ impl Engine {
                 "mfaEnabled": mfa_enabled != 0,
                 "lastLoginAt": last_login,
                 "createdAt": created,
+                "mustChangePassword": must_change != 0,
             }));
         }
         Ok(out)

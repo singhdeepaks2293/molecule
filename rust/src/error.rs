@@ -91,7 +91,7 @@ impl std::error::Error for ApiError {}
 pub enum EngineError {
     #[error("database error")]
     Db(#[from] rusqlite::Error),
-    #[error("crypto error")]
+    #[error("crypto error: {0}")]
     Crypto(String),
     #[error("serialization error")]
     Serde(#[from] serde_json::Error),
