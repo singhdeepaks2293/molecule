@@ -10,7 +10,6 @@ import {
   ValidationSummary,
 } from "../components/primitives";
 import {
-  ConfirmDialog,
   Dialog,
   ErrorState,
   LoadingState,
@@ -28,25 +27,30 @@ import {
   maxLength,
   required,
   useForm,
-  useUnsavedChanges,
 } from "../lib/forms";
 import { navigate } from "../lib/router";
 import type {
   ApiError,
   Change,
   ChangeActivity,
+  ChangeApprovalPolicy,
   ChangeConflict,
+  ChangeFailureKind,
   ChangeLifecycleState,
+  ChangeLinkType,
   ChangeRiskLevel,
   ChangeTemplate,
+  UpdateChangeRequest,
   CustomFieldDefinition,
   Role,
   UserSummary,
 } from "../../shared/ipc";
 import {
+  CHANGE_FAILURE_KINDS,
+  CHANGE_LINK_TYPES,
   CHANGE_RISK_LEVELS,
-  DIRECT_TRANSITIONS,
   MATERIAL_FIELDS,
+  PERM_APPLY_REQUEST,
   PERM_CHANGE_APPROVE,
   PERM_CHANGE_EXECUTE,
   PERM_CHANGE_READ,
@@ -54,22 +58,36 @@ import {
   PERM_CHANGE_WRITE,
   PERM_RECORD_DELETE,
   approvalBlockReason,
-  assignableChangeUsers,
+  buildChangePolicy,
+  changeActivityKindLabel,
   changeApprovalLabel,
+  changeApproverUsers,
+  changeCheckResultLabel,
+  changeConflictKindLabel,
   changeExecutionLabel,
+  changeFailureKindLabel,
   changeLifecycleLabel,
+  changeLinkTypeLabel,
   changeOriginLabel,
+  changePolicyTypeLabel,
   changeRiskLabel,
+  changeStepStateLabel,
   changeTypeLabel,
   changeVerificationLabel,
   executionBlockReason,
+  executionGateChecklist,
   formatDateTime,
+  isChangeDecider,
+  parseIds,
+  policyStepDeciders,
+  recordExecutionBlockReason,
+  rollbackBlockReason,
   rollbackLabel,
   verificationBlockReason,
 } from "../lib/itsm";
 import { CustomFieldRow } from "./IncidentDetail";
 
-function riskTone(r: string): "danger" | "warning" | "info" | "muted" {
+function riskTone(r: string | null): "danger" | "warning" | "info" | "muted" {
   if (r === "critical") return "danger";
   if (r === "high") return "warning";
   if (r === "medium") return "info";
@@ -103,6 +121,7 @@ function approvalTone(s: string): "info" | "warning" | "ok" | "muted" | "danger"
   switch (s) {
     case "pending":
     case "revalidation-required":
+    case "retrospective-pending":
       return "warning";
     case "approved":
       return "ok";
@@ -123,51 +142,28 @@ function activityTone(
       return "info";
     case "work-note":
       return "warning";
-    case "state-change":
-    case "approval":
+    case "approval-decision":
+    case "approval-requested":
+    case "approval-revoked":
+    case "approval-delegated":
       return "ok";
-    case "execution":
+    case "execution-started":
     case "verification":
       return "info";
+    case "cancelled":
+    case "revalidation-required":
+      return "danger";
     default:
       return "muted";
   }
 }
 
-function activityLabel(kind: string): string {
-  switch (kind) {
-    case "comment":
-      return "Comment";
-    case "work-note":
-      return "Work note (private)";
-    case "state-change":
-      return "State change";
-    case "assignment":
-      return "Assignment";
-    case "approval":
-      return "Approval";
-    case "execution":
-      return "Execution";
-    case "verification":
-      return "Verification";
-    case "system":
-      return "System";
-    default:
-      return kind;
-  }
-}
-
-function conflictKindLabel(kind: ChangeConflict["kind"]): string {
-  switch (kind) {
-    case "ci-overlap":
-      return "CI overlap";
-    case "freeze":
-      return "Freeze period";
-    case "blackout":
-      return "Blackout period";
-    case "maintenance-window":
-      return "Maintenance window";
-  }
+/** One step title per line of a steps textarea. */
+function parseUsernames(text: string): string[] {
+  return text
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /* ---------- Small one-field dialogs (reason / note / text) ---------- */
@@ -230,6 +226,8 @@ export function ChangeDetailPage({ number }: { number: string }) {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
   const [templates, setTemplates] = useState<ChangeTemplate[]>([]);
+  const [conflicts, setConflicts] = useState<ChangeConflict[] | null>(null);
+  const [conflictsCheckedAt, setConflictsCheckedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [action, setAction] = useState<string | null>(null);
@@ -241,11 +239,12 @@ export function ChangeDetailPage({ number }: { number: string }) {
   const canWrite = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
   const canApprove = isDesignPreview || hasPermission(PERM_CHANGE_APPROVE);
   const canExecute = isDesignPreview || hasPermission(PERM_CHANGE_EXECUTE);
+  const canApply = isDesignPreview || hasPermission(PERM_APPLY_REQUEST);
   const canVerify = isDesignPreview || hasPermission(PERM_CHANGE_VERIFY);
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
-  const assignable = useMemo(
-    () => assignableChangeUsers(users, roles),
+  const approvers = useMemo(
+    () => changeApproverUsers(users, roles),
     [users, roles],
   );
 
@@ -271,7 +270,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
     if (defRes.ok) setDefinitions(defRes.data.filter((d) => d.recordType === "change"));
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
-    if (templatesRes.ok) setTemplates(templatesRes.data);
+    if (templatesRes.ok) setTemplates(templatesRes.data.templates);
     setLoading(false);
   }, [number]);
 
@@ -361,15 +360,22 @@ export function ChangeDetailPage({ number }: { number: string }) {
   const ch = change;
   const state = ch.lifecycleState;
   const isTerminal = state === "closed" || state === "cancelled" || state === "rejected";
+  const isExternalOwned = ch.ownership !== "molecule";
   const approveBlock = approvalBlockReason(ch, username, canApprove);
-  const executeBlock = executionBlockReason(ch, username, canExecute);
+  const executeBlock = executionBlockReason(ch, username, canExecute, canApply);
   const verifyBlock = verificationBlockReason(ch, username, canVerify);
-  const rollbackSupported = ch.rollbackState !== "not-supported";
-  const canRollback =
-    (state === "failed" || state === "executed") &&
-    rollbackSupported &&
-    ch.rollbackState !== "completed" &&
-    ch.rollbackState !== "in-progress";
+  const recordBlock = recordExecutionBlockReason(ch, username, canExecute);
+  const rollbackBlock = rollbackBlockReason(ch, username, canExecute);
+  const canRollback = rollbackBlock === null;
+  const gateItems = executionGateChecklist(ch);
+  const precheckChecks = ch.checks.filter((c) => c.kind === "precheck");
+  const verificationChecks = ch.checks.filter((c) => c.kind === "verification");
+  const canEdit =
+    !isTerminal &&
+    (state === "draft" ||
+      state === "pending-approval" ||
+      state === "approved" ||
+      state === "scheduled");
 
   const doTransition = (to: ChangeLifecycleState, reason?: string) =>
     runMutation(`Change ${ch.number} moved to ${changeLifecycleLabel(to)}.`, () =>
@@ -380,8 +386,6 @@ export function ChangeDetailPage({ number }: { number: string }) {
         reason,
       }),
     );
-
-  const directNext = DIRECT_TRANSITIONS[state] ?? [];
 
   return (
     <div>
@@ -399,12 +403,42 @@ export function ChangeDetailPage({ number }: { number: string }) {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
+      {isExternalOwned ? (
+        <p className="field-error" role="alert">
+          This change is owned by external system &lsquo;{ch.originSystem}&rsquo;
+          (instance &lsquo;{ch.originInstance}&rsquo;) and is a read-only
+          mirror — Molecule edits are disabled until ownership is declared.
+        </p>
+      ) : null}
+      {ch.policyViolation ? (
+        <p className="field-error" role="alert">
+          Policy violation recorded: {ch.policyViolation.kind} (
+          {ch.policyViolation.reasonCode}) — executed without approval and
+          without a covering retrospective policy, recorded{" "}
+          {formatDateTime(ch.policyViolation.recordedAt)} by{" "}
+          {ch.policyViolation.recordedBy}. This is never presented as an
+          approved execution.
+        </p>
+      ) : null}
+      {ch.deviationFromTemplate ? (
+        <p className="field-error" role="alert">
+          Deviation from the standard template: {ch.deviationFromTemplate}.
+          The template pre-approval is void and this instance routes as a
+          Normal change.
+        </p>
+      ) : null}
+      {ch.approvalState === "revalidation-required" && ch.approval?.revalidationReason ? (
+        <p className="field-error" role="alert">
+          Revalidation required: {ch.approval.revalidationReason}. Request
+          a fresh approval before scheduling or executing.
+        </p>
+      ) : null}
 
       {/* Four states, shown separately — never collapsed into one "status". */}
       <p style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <Badge tone={lifecycleTone(state)}>Lifecycle: {changeLifecycleLabel(state)}</Badge>
         <Badge tone={approvalTone(ch.approvalState)}>Approval: {changeApprovalLabel(ch.approvalState)}</Badge>
-        <Badge tone={ch.executionState === "executed" ? "ok" : ch.executionState === "failed" ? "danger" : "muted"}>
+        <Badge tone={ch.executionState === "executed" || ch.executionState === "precheck-passed" ? "ok" : ch.executionState === "failed" || ch.executionState === "precheck-failed" ? "danger" : "muted"}>
           Execution: {changeExecutionLabel(ch.executionState)}
         </Badge>
         <Badge tone={ch.verificationState === "verified" ? "ok" : ch.verificationState === "verification-failed" ? "danger" : "muted"}>
@@ -421,8 +455,9 @@ export function ChangeDetailPage({ number }: { number: string }) {
           <p className="form-note">
             You have read-only access to this change. Actions below are
             disabled — write needs itsm.change:write, approval needs
-            itsm.change:approve, execution needs itsm.change:execute,
-            verification needs itsm.change:verify.
+            itsm.change:approve, execution needs itsm.change:execute
+            (plus aaa.apply:request), verification needs
+            itsm.change:verify.
           </p>
         ) : null}
         {isTerminal ? (
@@ -460,11 +495,28 @@ export function ChangeDetailPage({ number }: { number: string }) {
               >
                 Reject…
               </Button>
+              <Button
+                disabled={
+                  !canApprove ||
+                  busy ||
+                  !isChangeDecider(ch, username)
+                }
+                title={
+                  !canApprove
+                    ? "Requires the itsm.change:approve permission."
+                    : !isChangeDecider(ch, username)
+                      ? "Only a decider of the current approval step may delegate."
+                      : undefined
+                }
+                onClick={() => setAction("delegate")}
+              >
+                Delegate decision…
+              </Button>
             </>
           ) : null}
           {state === "approved" || state === "scheduled" ? (
             <>
-              {state === "approved" ? (
+              {state === "approved" && !ch.unscheduled ? (
                 <Button
                   disabled={!canWrite || busy}
                   title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
@@ -493,23 +545,14 @@ export function ChangeDetailPage({ number }: { number: string }) {
             </>
           ) : null}
           {state === "in-execution" ? (
-            <>
-              <Button
-                disabled={!canWrite || busy}
-                title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
-                onClick={() => void doTransition("executed")}
-              >
-                Mark executed
-              </Button>
-              <Button
-                variant="danger"
-                disabled={!canWrite || busy}
-                title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
-                onClick={() => setAction("mark-failed")}
-              >
-                Mark failed…
-              </Button>
-            </>
+            <Button
+              variant="primary"
+              disabled={recordBlock !== null || busy}
+              title={recordBlock ?? undefined}
+              onClick={() => setAction("record-execution")}
+            >
+              Record execution…
+            </Button>
           ) : null}
           {state === "executed" ? (
             <>
@@ -526,36 +569,27 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
                 onClick={() => setAction("rework")}
               >
-                Return to execution…
+                Rework (return to execution)…
               </Button>
             </>
           ) : null}
           {state === "verified" ? (
-            <>
-              <Button
-                variant="primary"
-                disabled={!canWrite || busy}
-                title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
-                onClick={() => setAction("close")}
-              >
-                Close…
-              </Button>
-              <Button
-                disabled={!canWrite || busy}
-                title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
-                onClick={() => setAction("rework")}
-              >
-                Return to execution…
-              </Button>
-            </>
+            <Button
+              variant="primary"
+              disabled={!canWrite || busy}
+              title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
+              onClick={() => setAction("close")}
+            >
+              Close…
+            </Button>
           ) : null}
           {state === "failed" ? (
             <Button
               disabled={!canWrite || busy}
               title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
-              onClick={() => setAction("rework")}
+              onClick={() => setAction("replan")}
             >
-              Re-plan (return to execution)…
+              Re-plan (return to draft)…
             </Button>
           ) : null}
           {!isTerminal ? (
@@ -568,7 +602,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
               Cancel…
             </Button>
           ) : null}
-          {!isTerminal ? (
+          {canEdit ? (
             <Button
               disabled={!canWrite || busy}
               title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
@@ -592,61 +626,70 @@ export function ChangeDetailPage({ number }: { number: string }) {
         </div>
         <p className="form-note" style={{ marginBottom: 0 }}>
           Only the legal next steps from {changeLifecycleLabel(state)} are
-          offered
-          {directNext.length > 0
-            ? ` (direct: ${directNext.map((s) => changeLifecycleLabel(s)).join(", ")}).`
-            : "."}{" "}
-          Approval, execution and verification are separate operations
-          with separate permissions — the engine is the authority and a
-          refused action surfaces the engine&apos;s error honestly.
-          Separation of duties: the requester cannot approve (R1); an
-          approver cannot execute a high-risk change (R2); the executor
-          cannot verify (R3).
+          offered. Approval, execution and verification are separate
+          operations with separate permissions — the engine is the
+          authority and a refused action surfaces the engine&apos;s error
+          honestly. Separation of duties: the requester cannot approve
+          (R1); an approver cannot execute a high-risk change (R2); the
+          executor cannot verify (R3). Execution also needs
+          aaa.apply:request alongside itsm.change:execute.
         </p>
       </Card>
 
       <div className="card-grid" style={{ marginTop: 20 }}>
         <Card title="Approval">
-          {ch.approvalInstance ? (
+          {ch.approval ? (
             <dl className="kv-list">
               <dt>Instance</dt>
-              <dd className="mono">{ch.approvalInstance.id}</dd>
-              <dt>Kind</dt>
-              <dd>
-                {ch.approvalInstance.kind === "pre-approved-template"
-                  ? "Pre-approved template"
-                  : "Policy"}
-              </dd>
+              <dd className="mono">{ch.approval.id}</dd>
+              <dt>Policy type</dt>
+              <dd>{changePolicyTypeLabel(ch.approval.policyType)}</dd>
               <dt>Policy</dt>
               <dd>
-                {ch.approvalInstance.policyName ??
-                  ch.approvalInstance.policyId ??
-                  "—"}
+                {ch.approval.policyType === "sequential"
+                  ? `Steps: ${ch.approval.policy.steps?.map((s) => s.join(", ")).join(" → ") ?? "—"}`
+                  : ch.approval.policy.deciders?.join(", ") ?? "—"}
+                {ch.approval.policy.expiryMinutes
+                  ? ` · expires after ${ch.approval.policy.expiryMinutes} min`
+                  : ""}
+                {ch.approval.policy.allowsRetrospective
+                  ? " · allows retrospective execution"
+                  : ""}
               </dd>
-              <dt>State</dt>
-              <dd>{changeApprovalLabel(ch.approvalState)}</dd>
+              <dt>Instance state</dt>
+              <dd>
+                {ch.approval.state}
+                {ch.approval.state === "approved" ? " — approved" : ""}
+                {ch.approval.state === "rejected" ? " — rejected" : ""}
+              </dd>
+              <dt>Current step</dt>
+              <dd>
+                {ch.approval.policyType === "sequential"
+                  ? `Step ${ch.approval.currentStep + 1} of ${policyStepDeciders(ch.approval.policy, ch.approval.currentStep).length > 0 ? (ch.approval.policy.steps?.length ?? 1) : 1}`
+                  : "Single step"}
+              </dd>
               <dt>Requested by</dt>
               <dd>
-                {ch.approvalInstance.requestedBy} ·{" "}
-                {formatDateTime(ch.approvalInstance.requestedAt)}
+                {ch.approval.requestedBy} ·{" "}
+                {formatDateTime(ch.approval.requestedAt)}
               </dd>
               <dt>Expires</dt>
-              <dd>{formatDateTime(ch.approvalInstance.expiresAt)}</dd>
-              <dt>Deciders</dt>
+              <dd>{formatDateTime(ch.approval.expiresAt)}</dd>
+              <dt>Deciders (current step)</dt>
               <dd>
-                {ch.approvalInstance.deciders.length > 0
-                  ? ch.approvalInstance.deciders.join(", ")
+                {ch.approval.deciders.length > 0
+                  ? ch.approval.deciders.join(", ")
                   : "None recorded"}
               </dd>
               <dt>Decisions</dt>
               <dd>
-                {ch.approvalInstance.decisions.length === 0 ? (
+                {ch.approval.decisions.length === 0 ? (
                   "No decisions recorded yet."
                 ) : (
                   <ul style={{ margin: 0, paddingLeft: 18 }}>
-                    {ch.approvalInstance.decisions.map((d) => (
+                    {ch.approval.decisions.map((d) => (
                       <li key={d.id}>
-                        {d.deciderId} — {d.decision} ·{" "}
+                        {d.decider} — {d.decision} (step {d.stepIndex + 1}) ·{" "}
                         {formatDateTime(d.decidedAt)}
                         {d.delegatedFrom ? ` (delegated from ${d.delegatedFrom})` : ""}
                         <br />
@@ -656,23 +699,31 @@ export function ChangeDetailPage({ number }: { number: string }) {
                   </ul>
                 )}
               </dd>
-              {ch.approvalInstance.kind === "pre-approved-template" &&
-              ch.approvalInstance.preApprovedTemplate ? (
+              {ch.approval.preApprovedTemplate ? (
                 <>
                   <dt>Pre-approval provenance</dt>
                   <dd>
-                    Template {ch.approvalInstance.preApprovedTemplate.templateId}{" "}
-                    v{ch.approvalInstance.preApprovedTemplate.templateVersion} —
-                    approved once at the template level, not per instance.
+                    Template {ch.approval.templateId ?? "—"} v
+                    {ch.approval.templateVersion ?? "?"} — approved once at
+                    the template level, not per instance.
                   </dd>
                 </>
               ) : null}
-              {ch.approvalInstance.delegations.length > 0 ? (
+              {ch.approval.decidedBy ? (
+                <>
+                  <dt>Decided</dt>
+                  <dd>
+                    by {ch.approval.decidedBy} ·{" "}
+                    {formatDateTime(ch.approval.decidedAt)}
+                  </dd>
+                </>
+              ) : null}
+              {ch.approval.delegations.length > 0 ? (
                 <>
                   <dt>Delegations</dt>
                   <dd>
                     <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {ch.approvalInstance.delegations.map((g, i) => (
+                      {ch.approval.delegations.map((g, i) => (
                         <li key={i}>
                           {g.from} → {g.to} · {formatDateTime(g.at)}
                         </li>
@@ -681,16 +732,21 @@ export function ChangeDetailPage({ number }: { number: string }) {
                   </dd>
                 </>
               ) : null}
-              {ch.approvalInstance.revokedBy ? (
+              {ch.approval.revokedBy ? (
                 <>
                   <dt>Revoked</dt>
                   <dd>
-                    by {ch.approvalInstance.revokedBy} ·{" "}
-                    {formatDateTime(ch.approvalInstance.revokedAt)}
-                    {ch.approvalInstance.revokeReason
-                      ? ` — ${ch.approvalInstance.revokeReason}`
+                    by {ch.approval.revokedBy}
+                    {ch.approval.revokedReason
+                      ? ` — ${ch.approval.revokedReason}`
                       : ""}
                   </dd>
+                </>
+              ) : null}
+              {ch.approval.revalidationReason ? (
+                <>
+                  <dt>Revalidation reason</dt>
+                  <dd>{ch.approval.revalidationReason}</dd>
                 </>
               ) : null}
             </dl>
@@ -700,10 +756,10 @@ export function ChangeDetailPage({ number }: { number: string }) {
               state is {changeApprovalLabel(ch.approvalState)}.
               {ch.changeType === "emergency" ? (
                 <>
-                  {" "}Emergency changes are approved by ECAB before
-                  execution by default; retrospective approval is only
-                  available where a policy explicitly allows it for a
-                  named class — this change has no such policy recorded.
+                  {" "}Emergency changes execute after approval by
+                  default; retrospective execution is only available
+                  where the stored policy explicitly allows it
+                  (allowsRetrospective).
                 </>
               ) : null}
             </p>
@@ -725,18 +781,14 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 ? `${formatDateTime(ch.executedAt)} by ${ch.executedBy ?? "—"}`
                 : "Not executed"}
             </dd>
-            <dt>Precheck</dt>
-            <dd>
-              {ch.precheck
-                ? `${ch.precheck.status}${ch.precheck.completedAt ? ` · completed ${formatDateTime(ch.precheck.completedAt)}` : ""}`
-                : "Not started"}
-            </dd>
             <dt>Dry-run</dt>
             <dd>
               {ch.dryRunResult
-                ? ch.dryRunResult.passed
-                  ? `Passed · ${formatDateTime(ch.dryRunResult.runAt)} by ${ch.dryRunResult.runBy}`
-                  : `FAILED · ${formatDateTime(ch.dryRunResult.runAt)} by ${ch.dryRunResult.runBy} — execution is blocked until it passes`
+                ? ch.dryRunResult.notSupported
+                  ? `Not supported — ${ch.dryRunResult.reason ?? "no reason recorded"} · ${formatDateTime(ch.dryRunResult.runAt)} by ${ch.dryRunResult.runBy}`
+                  : ch.dryRunResult.passed
+                    ? `Passed · ${formatDateTime(ch.dryRunResult.runAt)} by ${ch.dryRunResult.runBy}`
+                    : `FAILED · ${formatDateTime(ch.dryRunResult.runAt)} by ${ch.dryRunResult.runBy} — execution is blocked until it passes`
                 : "No dry-run recorded yet"}
             </dd>
             <dt>Backup</dt>
@@ -744,41 +796,101 @@ export function ChangeDetailPage({ number }: { number: string }) {
             <dt>Rollback</dt>
             <dd>
               {rollbackLabel(ch.rollbackState)}
-              {!rollbackSupported
-                ? " — no rollback exists for this change; the risk assessment must address it, and no Roll back button is shown."
+              {ch.rollbackState === "not-supported"
+                ? " — no rollback exists for this change; the backout plan declared none and the approval accepted that, so no Roll back button is shown."
                 : ""}
             </dd>
           </dl>
+          <p className="form-note">Execution gate (checked by the engine at execute time):</p>
+          <dl className="kv-list">
+            {gateItems.map((item) => (
+              <span key={item.key} style={{ display: "contents" }}>
+                <dt>{item.label}</dt>
+                <dd>
+                  <Badge tone={item.ok ? "ok" : "danger"}>{item.ok ? "Ready" : "Not ready"}</Badge>{" "}
+                  {item.detail}
+                </dd>
+              </span>
+            ))}
+          </dl>
+          {ch.steps.length > 0 ? (
+            <>
+              <p className="form-note">Implementation steps:</p>
+              <ol style={{ margin: "0 0 12px", paddingLeft: 20 }}>
+                {ch.steps.map((s) => (
+                  <li key={s.id} style={{ marginBottom: 8 }}>
+                    <strong>{s.title}</strong> — {changeStepStateLabel(s.state)}
+                    {s.ciId ? ` · CI ${s.ciId}` : ""}
+                    {s.lockoutRisk ? " · lockout risk" : ""}
+                    <br />
+                    <span className="form-note">
+                      {s.action ? `Action: ${s.action}. ` : ""}
+                      {s.expectedOutcome ? `Expected: ${s.expectedOutcome}. ` : ""}
+                      Dry-run {s.dryRunSupported ? "supported" : "not supported"} · backup{" "}
+                      {s.backupSupported ? "supported" : "not supported"}
+                      {s.detail ? ` · ${s.detail}` : ""}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </>
+          ) : (
+            <p className="form-note">No implementation steps recorded — only the implementation plan text.</p>
+          )}
+          {precheckChecks.length > 0 ? (
+            <>
+              <p className="form-note">Precheck checks:</p>
+              <ul style={{ margin: "0 0 12px", paddingLeft: 18 }}>
+                {precheckChecks.map((c) => (
+                  <li key={c.id}>
+                    {c.name} — {changeCheckResultLabel(c.result)}
+                    {c.required ? "" : " (optional)"}
+                    {c.evidence ? (
+                      <>
+                        <br />
+                        <span className="form-note">{c.evidence}</span>
+                      </>
+                    ) : null}
+                    {c.checkedBy ? (
+                      <>
+                        <br />
+                        <span className="form-note">
+                          by {c.checkedBy} · {formatDateTime(c.checkedAt)}
+                        </span>
+                      </>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Button
-              disabled={!canExecute || busy || ch.precheck?.status === "in-progress"}
+              disabled={
+                !canExecute ||
+                busy ||
+                (state !== "approved" && state !== "scheduled")
+              }
               title={
                 !canExecute
                   ? "Requires the itsm.change:execute permission."
-                  : ch.precheck?.status === "in-progress"
-                    ? "A precheck is already in progress."
+                  : state !== "approved" && state !== "scheduled"
+                    ? "Precheck can only start from approved/scheduled."
                     : undefined
               }
-              onClick={() =>
-                void runMutation("Precheck started.", () =>
-                  getApi().startChangePrecheck({
-                    number: ch.number,
-                    version: ch.version,
-                  }),
-                )
-              }
+              onClick={() => setAction("start-precheck")}
             >
-              Start precheck
+              Start precheck…
             </Button>
             <Button
               disabled={
-                !canExecute || busy || ch.precheck?.status !== "in-progress"
+                !canExecute || busy || ch.executionState !== "precheck-in-progress"
               }
               title={
                 !canExecute
                   ? "Requires the itsm.change:execute permission."
-                  : ch.precheck?.status !== "in-progress"
-                    ? "Start a precheck first."
+                  : ch.executionState !== "precheck-in-progress"
+                    ? "No precheck is in progress — start one first."
                     : undefined
               }
               onClick={() => setAction("complete-precheck")}
@@ -786,46 +898,34 @@ export function ChangeDetailPage({ number }: { number: string }) {
               Complete precheck…
             </Button>
             <Button
-              disabled={!canExecute || busy}
+              disabled={
+                !canExecute ||
+                busy ||
+                (state !== "draft" && state !== "approved" && state !== "scheduled")
+              }
               title={
                 !canExecute
                   ? "Requires the itsm.change:execute permission."
-                  : undefined
+                  : state !== "draft" && state !== "approved" && state !== "scheduled"
+                    ? "Dry-run can only run from draft/approved/scheduled."
+                    : undefined
               }
-              onClick={() =>
-                void runMutation("Dry-run recorded.", () =>
-                  getApi().dryRunChange({
-                    number: ch.number,
-                    version: ch.version,
-                  }),
-                )
-              }
+              onClick={() => setAction("dry-run")}
             >
-              Dry-run
+              Dry-run…
             </Button>
             <Button
-              disabled={!canExecute || busy}
+              disabled={!canExecute || busy || isTerminal}
               title={
                 !canExecute
                   ? "Requires the itsm.change:execute permission."
-                  : undefined
+                  : isTerminal
+                    ? "The change is terminal."
+                    : undefined
               }
               onClick={() => setAction("record-backup")}
             >
               Record backup…
-            </Button>
-            <Button
-              disabled={!canWrite || busy || state !== "in-execution"}
-              title={
-                !canWrite
-                  ? "Requires the itsm.change:write permission."
-                  : state !== "in-execution"
-                    ? "Execution steps are recorded while the change is in execution."
-                    : undefined
-              }
-              onClick={() => setAction("record-step")}
-            >
-              Record execution step…
             </Button>
             {canRollback ? (
               <Button
@@ -846,8 +946,9 @@ export function ChangeDetailPage({ number }: { number: string }) {
             Execution is a distinct, gated operation: approval still
             valid, window open, conflict re-check passed, dry-run passed
             where it applies, backup taken where it applies, executor
-            holds itsm.change:execute and is not the approver. A refused
-            execution is not a failed execution — the change stays{" "}
+            holds itsm.change:execute plus aaa.apply:request and is not
+            the approver of a high-risk change. A refused execution is
+            not a failed execution — the change stays{" "}
             {changeLifecycleLabel(state)}. Nothing here is shown as done
             until the engine says so.
           </p>
@@ -858,11 +959,18 @@ export function ChangeDetailPage({ number }: { number: string }) {
           ) : null}
           {ch.executionLog.length > 0 ? (
             <ol style={{ margin: "12px 0 0", paddingLeft: 20 }}>
-              {ch.executionLog.map((e, i) => (
-                <li key={i} style={{ marginBottom: 8 }}>
-                  <strong>{e.step}</strong> — {e.outcome} · {e.actor} ·{" "}
+              {ch.executionLog.map((e) => (
+                <li key={e.id} style={{ marginBottom: 8 }}>
+                  <strong>
+                    {e.stepPosition !== null && e.stepPosition !== undefined
+                      ? `Step ${e.stepPosition}: `
+                      : ""}
+                    {e.stepTitle ?? "Execution"}
+                  </strong>{" "}
+                  — {e.outcome} · {e.actor} ·{" "}
                   {formatDateTime(e.startedAt)}
                   {e.finishedAt ? ` → ${formatDateTime(e.finishedAt)}` : ""}
+                  {e.failureKind ? ` · failure: ${changeFailureKindLabel(e.failureKind as ChangeFailureKind)}` : ""}
                   <br />
                   <span className="form-note">{e.detail}</span>
                 </li>
@@ -883,18 +991,24 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 ? `${formatDateTime(ch.verifiedAt)} by ${ch.verifiedBy ?? "—"}`
                 : "Not verified"}
             </dd>
-            <dt>Evidence</dt>
-            <dd>{ch.verificationEvidence ?? "None recorded"}</dd>
           </dl>
-          {ch.verificationChecks.length > 0 ? (
+          {verificationChecks.length > 0 ? (
             <ul style={{ margin: "0 0 12px", paddingLeft: 18 }}>
-              {ch.verificationChecks.map((c, i) => (
-                <li key={i}>
-                  {c.name} — {c.outcome}
+              {verificationChecks.map((c) => (
+                <li key={c.id}>
+                  {c.name} — {changeCheckResultLabel(c.result)}
                   {c.evidence ? (
                     <>
                       <br />
                       <span className="form-note">{c.evidence}</span>
+                    </>
+                  ) : null}
+                  {c.checkedBy ? (
+                    <>
+                      <br />
+                      <span className="form-note">
+                        by {c.checkedBy} · {formatDateTime(c.checkedAt)}
+                      </span>
                     </>
                   ) : null}
                 </li>
@@ -920,8 +1034,8 @@ export function ChangeDetailPage({ number }: { number: string }) {
           <p className="form-note">
             The verifier must be distinct from the executor (R3). A
             failed check cannot be marked not-applicable after the fact;
-            a failed verification returns the change to execution or to
-            failed — it is never closed anyway.
+            a failed verification returns the change to in-execution
+            with verification-failed — it is never closed anyway.
           </p>
         </Card>
 
@@ -931,59 +1045,75 @@ export function ChangeDetailPage({ number }: { number: string }) {
             <dd>
               {ch.scheduledStart
                 ? `${formatDateTime(ch.scheduledStart)} → ${formatDateTime(ch.scheduledEnd)}`
-                : "Unscheduled"}
+                : ch.unscheduled
+                  ? "Unscheduled (standard on-demand)"
+                  : "Unscheduled"}
             </dd>
             <dt>Window timezone</dt>
             <dd>{ch.windowTimezone ?? "—"}</dd>
             <dt>Last conflict check</dt>
-            <dd>{formatDateTime(ch.conflictCheckedAt)}</dd>
+            <dd>{formatDateTime(conflictsCheckedAt ?? ch.conflictCheckedAt)}</dd>
           </dl>
-          {ch.conflicts.length === 0 ? (
+          {conflicts === null ? (
             <p className="form-note">
-              No conflicts reported by the last check. Conflicts are
+              No conflict check has run in this session. Conflicts are
               records, not transient warnings: an overlap in time that
-              shares a CI, or an overlap with a freeze/blackout period.
+              shares a CI, an overlap with a maintenance window, a
+              freeze/blackout overlap, or an approval expiring before
+              the window starts.
+            </p>
+          ) : conflicts.length === 0 ? (
+            <p className="form-note">
+              No conflicts reported by the last check.
             </p>
           ) : (
             <ul style={{ margin: "0 0 12px", paddingLeft: 18 }}>
-              {ch.conflicts.map((c) => (
+              {conflicts.map((c) => (
                 <li key={c.id}>
                   <Badge tone={c.state === "open" ? "danger" : "muted"}>
-                    {conflictKindLabel(c.kind)}
+                    {changeConflictKindLabel(c.kind)}
                   </Badge>{" "}
-                  {c.otherChangeNumber ? (
+                  {c.otherType === "change" && c.otherNumber ? (
                     <>
                       overlaps{" "}
                       <button
                         type="button"
                         className="link-button mono"
-                        onClick={() => navigate(`/app/changes/${c.otherChangeNumber}`)}
+                        onClick={() => navigate(`/app/changes/${c.otherNumber}`)}
                       >
-                        {c.otherChangeNumber}
+                        {c.otherNumber}
                       </button>{" "}
                     </>
+                  ) : c.otherNumber ? (
+                    <>with {c.otherNumber} · </>
                   ) : null}
                   {formatDateTime(c.overlapStart)} →{" "}
                   {formatDateTime(c.overlapEnd)} · {c.state}
-                  <br />
-                  <span className="form-note">{c.detail}</span>
+                  {c.sharedCiIds.length > 0 ? (
+                    <>
+                      <br />
+                      <span className="form-note">
+                        Shared CIs: {c.sharedCiIds.join(", ")}
+                      </span>
+                    </>
+                  ) : null}
                 </li>
               ))}
             </ul>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Button
-              disabled={!canWrite || busy || !ch.scheduledStart}
+              disabled={!canRead || busy || (!ch.scheduledStart && !ch.scheduledEnd)}
               title={
-                !canWrite
-                  ? "Requires the itsm.change:write permission."
+                !canRead
+                  ? "Requires the itsm.change:read permission."
                   : !ch.scheduledStart
                     ? "Set a scheduled window first."
                     : undefined
               }
               onClick={() => setAction("check-conflicts")}
             >
-              Re-check conflicts…
+              Check conflicts…
             </Button>
           </div>
         </Card>
@@ -1008,6 +1138,8 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 ? `${ch.templateId} v${ch.templateVersion ?? "?"}`
                 : "None"}
             </dd>
+            <dt>Unscheduled</dt>
+            <dd>{ch.unscheduled ? "Yes — standard on-demand" : "No"}</dd>
             <dt>Risk level</dt>
             <dd>{changeRiskLabel(ch.riskLevel)}</dd>
             <dt>Risk assessment</dt>
@@ -1033,21 +1165,29 @@ export function ChangeDetailPage({ number }: { number: string }) {
                   : "None listed"}
             </dd>
             <dt>Approval policy</dt>
-            <dd>{ch.approvalPolicyId ?? "—"}</dd>
+            <dd>
+              {ch.approvalPolicy && ch.approvalPolicy.type
+                ? `${changePolicyTypeLabel(ch.approvalPolicy.type)}${ch.approvalPolicy.type === "sequential" ? `: ${(ch.approvalPolicy.steps ?? []).map((s) => s.join(", ")).join(" → ")}` : `: ${(ch.approvalPolicy.deciders ?? []).join(", ")}`}${ch.approvalPolicy.expiryMinutes ? ` · ${ch.approvalPolicy.expiryMinutes} min expiry` : ""}${ch.approvalPolicy.allowsRetrospective ? " · allows retrospective" : ""}`
+                : "None stored"}
+            </dd>
             <dt>Requester</dt>
             <dd>{ch.requesterId}</dd>
-            <dt>Assignee</dt>
-            <dd>{ch.assigneeId ?? "Unassigned"}</dd>
-            <dt>Assignment group</dt>
-            <dd>{ch.assignmentGroup ?? "—"}</dd>
+            <dt>Deviation from template</dt>
+            <dd>{ch.deviationFromTemplate ?? "None"}</dd>
+            <dt>Failure kind</dt>
+            <dd>{ch.failureKind ? changeFailureKindLabel(ch.failureKind as ChangeFailureKind) : "—"}</dd>
             <dt>Failure note</dt>
             <dd>{ch.failureNote ?? "—"}</dd>
+            <dt>Closure reason</dt>
+            <dd>{ch.closedReason ?? "—"}</dd>
             <dt>Closure notes</dt>
             <dd>{ch.closureNotes ?? "—"}</dd>
             <dt>Cancelled reason</dt>
             <dd>{ch.cancelledReason ?? "—"}</dd>
-            <dt>Rejected reason</dt>
-            <dd>{ch.rejectedReason ?? "—"}</dd>
+            <dt>Ownership</dt>
+            <dd>
+              {ch.ownership} · {ch.originSystem} / {ch.originInstance}
+            </dd>
             <dt>Created</dt>
             <dd>{formatDateTime(ch.createdAt)} by {ch.createdBy}</dd>
             <dt>Updated</dt>
@@ -1056,64 +1196,47 @@ export function ChangeDetailPage({ number }: { number: string }) {
         </Card>
 
         <Card title="Linked records">
-          {ch.links.length === 0 &&
-          ch.linkedIncidentIds.length === 0 &&
-          ch.linkedProblemIds.length === 0 ? (
+          {ch.links.length === 0 ? (
             <p className="form-note">
-              No linked records. Links to incidents, other changes and
-              (as stored references) problems appear here.
+              No linked records. Links to incidents, problems (as stored
+              references) and requests appear here. The link created by
+              createFromIncident (fixed-by-change) is provenance and
+              cannot be removed.
             </p>
           ) : (
             <ul style={{ margin: 0, paddingLeft: 18 }}>
-              {ch.linkedIncidentIds.map((id) => (
-                <li key={`inc-${id}`}>
-                  <button
-                    type="button"
-                    className="link-button mono"
-                    onClick={() => navigate(`/app/incidents/${id}`)}
-                  >
-                    {id}
-                  </button>{" "}
-                  (incident — origin link)
-                </li>
-              ))}
-              {ch.linkedProblemIds.map((id) => (
-                <li key={`prb-${id}`}>
-                  <span className="mono">{id}</span> (problem reference —
-                  stored unresolved; problems are Step 4)
-                </li>
-              ))}
               {ch.links.map((l) => (
                 <li key={l.id}>
-                  {l.targetType === "change" && l.targetNumber ? (
+                  {l.targetType === "incident" ? (
                     <button
                       type="button"
                       className="link-button mono"
-                      onClick={() => navigate(`/app/changes/${l.targetNumber}`)}
+                      onClick={() => navigate(`/app/incidents/${l.targetId}`)}
                     >
-                      {l.targetNumber}
-                    </button>
-                  ) : l.targetType === "incident" && l.targetNumber ? (
-                    <button
-                      type="button"
-                      className="link-button mono"
-                      onClick={() => navigate(`/app/incidents/${l.targetNumber}`)}
-                    >
-                      {l.targetNumber}
+                      {l.targetId}
                     </button>
                   ) : (
-                    <span className="mono">{l.targetNumber ?? l.targetId}</span>
+                    <span className="mono">{l.targetId}</span>
                   )}{" "}
-                  ({l.linkType}
-                  {l.targetType === "problem" ? " · problem reference, stored unresolved" : ""})
+                  ({changeLinkTypeLabel(l.linkType)} · {l.targetType}
+                  {l.targetType === "problem" || l.targetType === "request"
+                    ? " — stored unresolved"
+                    : ""}
+                  )
                   · by {l.createdBy} · {formatDateTime(l.createdAt)}{" "}
                   <Button
                     variant="ghost"
-                    disabled={!canWrite || busy}
+                    disabled={
+                      !canWrite ||
+                      busy ||
+                      (l.linkType === "fixed-by-change" && ch.origin === "incident")
+                    }
                     title={
-                      canWrite
-                        ? undefined
-                        : "Requires the itsm.change:write permission."
+                      !canWrite
+                        ? "Requires the itsm.change:write permission."
+                        : l.linkType === "fixed-by-change" && ch.origin === "incident"
+                          ? "The incident link created by createFromIncident is provenance and cannot be removed."
+                          : undefined
                     }
                     onClick={() =>
                       void runMutation("Link removed.", () =>
@@ -1241,7 +1364,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 <li key={a.id} style={{ marginBottom: 12 }}>
                   <p style={{ margin: "0 0 4px" }}>
                     <Badge tone={activityTone(a.kind)}>
-                      {activityLabel(a.kind)}
+                      {changeActivityKindLabel(a.kind)}
                     </Badge>{" "}
                     <Badge tone={a.visibility === "internal" ? "muted" : "info"}>
                       {a.visibility === "internal"
@@ -1268,13 +1391,14 @@ export function ChangeDetailPage({ number }: { number: string }) {
       {action === "request-approval" ? (
         <RequestApprovalDialog
           change={ch}
+          approvers={approvers}
           onClose={() => setAction(null)}
-          onSubmit={(policyId) =>
+          onSubmit={(policy) =>
             runMutation(`Approval requested for ${ch.number}.`, () =>
               getApi().requestChangeApproval({
                 number: ch.number,
                 version: ch.version,
-                approvalPolicyId: policyId || undefined,
+                policy,
               }),
             )
           }
@@ -1291,8 +1415,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
               () =>
                 getApi().decideChangeApproval({
                   number: ch.number,
-                  approvalInstanceId:
-                    ch.approvalInstance?.id ?? undefined,
+                  approvalId: ch.approval?.id,
                   decision: action === "decide-approve" ? "approve" : "reject",
                   reason,
                 }),
@@ -1300,18 +1423,33 @@ export function ChangeDetailPage({ number }: { number: string }) {
           }
         />
       ) : null}
-      {action === "revoke-approval" ? (
-        <ReasonDialog
-          title="Revoke approval"
-          description={`Revoke the approved approval on ${ch.number}? The change returns to pending approval (fresh approval needed) or to draft — the engine records the revocation and the reason.`}
-          confirmLabel="Revoke approval"
+      {action === "delegate" ? (
+        <DelegateDialog
+          change={ch}
+          approvers={approvers}
           onClose={() => setAction(null)}
-          onSubmit={(reason) =>
+          onSubmit={(delegateTo) =>
+            runMutation(`Approval decision delegated to ${delegateTo}.`, () =>
+              getApi().decideChangeApproval({
+                number: ch.number,
+                approvalId: ch.approval?.id,
+                delegateTo,
+              }),
+            )
+          }
+        />
+      ) : null}
+      {action === "revoke-approval" ? (
+        <RevokeApprovalDialog
+          change={ch}
+          onClose={() => setAction(null)}
+          onSubmit={(reason, returnTo) =>
             runMutation(`Approval revoked on ${ch.number}.`, () =>
               getApi().revokeChangeApproval({
                 number: ch.number,
-                version: ch.version,
+                approvalId: ch.approval?.id,
                 reason,
+                returnTo,
               }),
             )
           }
@@ -1340,19 +1478,52 @@ export function ChangeDetailPage({ number }: { number: string }) {
         <CheckConflictsDialog
           change={ch}
           onClose={() => setAction(null)}
+          onChecked={(found, checkedAt) => {
+            setConflicts(found);
+            setConflictsCheckedAt(checkedAt);
+          }}
+        />
+      ) : null}
+      {action === "start-precheck" ? (
+        <StartPrecheckDialog
+          change={ch}
+          onClose={() => setAction(null)}
+          onSubmit={(checks) =>
+            runMutation("Precheck started.", () =>
+              getApi().startChangePrecheck({
+                number: ch.number,
+                checks,
+              }),
+            )
+          }
         />
       ) : null}
       {action === "complete-precheck" ? (
         <CompletePrecheckDialog
           change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(outcome, detail) =>
-            runMutation(`Precheck ${outcome} for ${ch.number}.`, () =>
+          onSubmit={(results) =>
+            runMutation(`Precheck recorded for ${ch.number}.`, () =>
               getApi().completeChangePrecheck({
                 number: ch.number,
-                version: ch.version,
-                outcome,
-                detail: detail || undefined,
+                results,
+              }),
+            )
+          }
+        />
+      ) : null}
+      {action === "dry-run" ? (
+        <DryRunDialog
+          change={ch}
+          onClose={() => setAction(null)}
+          onSubmit={(passed, notSupported, reason, diff) =>
+            runMutation("Dry-run recorded.", () =>
+              getApi().dryRunChange({
+                number: ch.number,
+                passed,
+                notSupported,
+                reason: reason || undefined,
+                diff: diff || undefined,
               }),
             )
           }
@@ -1365,7 +1536,6 @@ export function ChangeDetailPage({ number }: { number: string }) {
             runMutation("Backup recorded.", () =>
               getApi().recordChangeBackup({
                 number: ch.number,
-                version: ch.version,
                 backupRef,
               }),
             )
@@ -1376,44 +1546,40 @@ export function ChangeDetailPage({ number }: { number: string }) {
         <ExecuteDialog
           change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(reason) =>
+          onSubmit={(retrospectiveReason) =>
             runMutation(`Execution started for ${ch.number}.`, () =>
               getApi().executeChange({
                 number: ch.number,
-                version: ch.version,
-                reason: reason || undefined,
+                retrospectiveReason: retrospectiveReason || undefined,
               }),
             )
           }
         />
       ) : null}
-      {action === "record-step" ? (
-        <RecordStepDialog
+      {action === "record-execution" ? (
+        <RecordExecutionDialog
+          change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(step, outcome, detail) =>
-            runMutation("Execution step recorded.", () =>
+          onSubmit={(steps) =>
+            runMutation("Execution recorded.", () =>
               getApi().recordChangeExecution({
                 number: ch.number,
-                step,
-                outcome,
-                detail: detail || undefined,
+                steps,
               }),
             )
           }
         />
       ) : null}
       {action === "rollback" ? (
-        <ReasonDialog
-          title="Roll back change"
-          description={`Run the backout plan for ${ch.number}? Rollback runs the backout plan and records its outcome honestly — a failed rollback is escalated, never retried blindly.`}
-          confirmLabel="Roll back change"
+        <RollbackDialog
+          change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(reason) =>
-            runMutation(`Rollback started for ${ch.number}.`, () =>
+          onSubmit={(reason, outcome) =>
+            runMutation(`Rollback ${outcome} for ${ch.number}.`, () =>
               getApi().rollbackChange({
                 number: ch.number,
-                version: ch.version,
                 reason,
+                outcome,
               }),
             )
           }
@@ -1423,49 +1589,45 @@ export function ChangeDetailPage({ number }: { number: string }) {
         <VerifyDialog
           change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(checks, evidence) =>
-            runMutation(`Change ${ch.number} verified.`, () =>
+          onSubmit={(checks) =>
+            runMutation(`Verification recorded for ${ch.number}.`, () =>
               getApi().verifyChange({
                 number: ch.number,
-                version: ch.version,
                 checks,
-                evidence: evidence || undefined,
               }),
             )
           }
         />
       ) : null}
-      {action === "mark-failed" ? (
-        <ReasonDialog
-          title="Mark execution failed"
-          description={`Mark the execution of ${ch.number} as failed? A failed change is never auto-closed and never auto-retried — it needs a backout/rollback decision next.`}
-          confirmLabel="Mark failed"
-          reasonLabel="Failure note"
-          reasonHint="What failed, and what state the change is in now."
-          onClose={() => setAction(null)}
-          onSubmit={(reason) => void doTransition("failed", reason)}
-        />
-      ) : null}
       {action === "rework" ? (
         <ReasonDialog
           title="Return to execution"
-          description={`Return ${ch.number} to execution for rework? If the rework changes material fields (${MATERIAL_FIELDS.join(", ")}), re-approval is required — the engine enforces it.`}
+          description={`Return ${ch.number} to execution for rework? The verification failure is recorded; rework continues from the executed state. If the rework changes material fields (${MATERIAL_FIELDS.join(", ")}), re-approval is required — the engine enforces it.`}
           confirmLabel="Return to execution"
           onClose={() => setAction(null)}
           onSubmit={(reason) => void doTransition("in-execution", reason)}
+        />
+      ) : null}
+      {action === "replan" ? (
+        <ReasonDialog
+          title="Re-plan failed change"
+          description={`Return ${ch.number} to draft as a new planning round? The failed execution stays in the record; the change needs a fresh approval (the approval state resets).`}
+          confirmLabel="Re-plan change"
+          onClose={() => setAction(null)}
+          onSubmit={(reason) => void doTransition("draft", reason)}
         />
       ) : null}
       {action === "close" ? (
         <CloseDialog
           change={ch}
           onClose={() => setAction(null)}
-          onSubmit={(reason, notes) =>
+          onSubmit={(reason, closureNotes) =>
             runMutation(`Change ${ch.number} closed.`, () =>
               getApi().closeChange({
                 number: ch.number,
                 version: ch.version,
                 reason,
-                notes: notes || undefined,
+                closureNotes: closureNotes || undefined,
               }),
             )
           }
@@ -1520,10 +1682,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
               getApi().addChangeLink({
                 number: ch.number,
                 targetType,
-                toChangeNumber: targetType === "change" ? target : undefined,
-                toIncidentNumber: targetType === "incident" ? target : undefined,
-                toProblemRef: targetType === "problem" ? target : undefined,
-                toRequestId: targetType === "request" ? target : undefined,
+                targetId: target,
                 linkType,
               }),
             )
@@ -1549,13 +1708,18 @@ export function ChangeDetailPage({ number }: { number: string }) {
       {action === "edit" ? (
         <EditDialog
           change={ch}
-          assignable={assignable}
+          approvers={approvers}
           templates={templates}
           onClose={() => setAction(null)}
-          onSaved={() => {
-            setAction(null);
-            void load();
-          }}
+          onSubmit={(patch) =>
+            runMutation(`Change ${ch.number} updated.`, () =>
+              getApi().updateChange({
+                number: ch.number,
+                version: ch.version,
+                ...patch,
+              }),
+            )
+          }
         />
       ) : null}
       {confirmDelete ? (
@@ -1566,7 +1730,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
             setConfirmDelete(false);
             void runMutation(`Change ${ch.number} deleted.`, () =>
               getApi()
-                .deleteChange({ number: ch.number, reason })
+                .deleteChange({ number: ch.number, version: ch.version, reason })
                 .then((res) => {
                   if (res.ok) navigate("/app/changes");
                   return res;
@@ -1597,28 +1761,154 @@ function AttachmentList({ changeNumber }: { changeNumber: string }) {
 
 /* ---------- Per-action dialogs ---------- */
 
+/** Shared validation for the inline approval-policy fields used by
+ *  the request-approval and edit dialogs. Returns an error string,
+ *  or null when the fields are valid. */
+function validatePolicyFields(
+  policyType: string,
+  decidersText: string,
+  stepsText: string,
+  expiryText: string,
+  approvers: UserSummary[],
+): string | null {
+  if (policyType === "none") return null;
+  if (policyType === "sequential") {
+    const steps = stepsText
+      .split("\n")
+      .map((line) => parseUsernames(line))
+      .filter((d) => d.length > 0);
+    if (steps.length === 0 || steps.length > 10)
+      return "A sequential policy needs 1–10 steps, each with at least one decider.";
+  } else if (policyType === "single" || policyType === "parallel") {
+    const deciders = parseUsernames(decidersText);
+    if (deciders.length === 0 || deciders.length > 50)
+      return "A single or parallel policy needs 1–50 deciders.";
+  } else {
+    return "Unknown policy type.";
+  }
+  const expiry = Number(expiryText);
+  if (expiryText.trim() !== "" && (!Number.isInteger(expiry) || expiry < 1 || expiry > 43200))
+    return "Approval expiry must be a whole number of minutes between 1 and 43200.";
+  const named =
+    policyType === "sequential"
+      ? stepsText.split("\n").flatMap((line) => parseUsernames(line))
+      : parseUsernames(decidersText);
+  const unknown = named.filter((d) => !approvers.some((u) => u.username === d));
+  if (unknown.length > 0)
+    return `Deciders must be active users holding itsm.change:approve — unknown or ineligible: ${unknown.join(", ")}.`;
+  return null;
+}
+
+function buildPolicyFromFields(
+  policyType: string,
+  decidersText: string,
+  stepsText: string,
+  expiryText: string,
+  allowsRetrospective: string,
+): ChangeApprovalPolicy | undefined {
+  if (policyType === "none") return undefined;
+  const type = policyType as "single" | "sequential" | "parallel";
+  const steps =
+    type === "sequential"
+      ? stepsText
+          .split("\n")
+          .map((line) => parseUsernames(line))
+          .filter((d) => d.length > 0)
+      : [];
+  return buildChangePolicy(
+    type,
+    parseUsernames(decidersText),
+    steps,
+    Number(expiryText) || 1440,
+    allowsRetrospective === "yes",
+  );
+}
+
+/** Fields the engine requires before approval can be requested
+ *  (pending_approval_requirements). Shown so the operator knows why
+ *  the engine would refuse. */
+function missingApprovalRequirements(change: Change): string[] {
+  const missing: string[] = [];
+  if (!change.riskLevel) missing.push("riskLevel");
+  if (!change.riskAssessment?.trim()) missing.push("riskAssessment");
+  if (!change.impactAssessment?.trim()) missing.push("impactAssessment");
+  if (!change.implementationPlan?.trim()) missing.push("implementationPlan");
+  if (!change.verificationPlan?.trim()) missing.push("verificationPlan");
+  if (!change.backoutPlan?.trim() && !change.backoutNotApplicable)
+    missing.push("backoutPlan (or backoutNotApplicable with a reason)");
+  if (change.configurationItemIds.length === 0 && !change.noCi)
+    missing.push("configurationItemIds (or noCi with a reason)");
+  return missing;
+}
+
 function RequestApprovalDialog({
   change,
+  approvers,
   onClose,
   onSubmit,
 }: {
   change: Change;
+  approvers: UserSummary[];
   onClose: () => void;
-  onSubmit: (policyId: string) => void;
+  onSubmit: (policy: ChangeApprovalPolicy | undefined) => void;
 }) {
-  const [policyId, setPolicyId] = useState(change.approvalPolicyId ?? "");
+  const stored = change.approvalPolicy;
+  const storedType =
+    stored.type === "single" || stored.type === "sequential" || stored.type === "parallel"
+      ? stored.type
+      : "none";
+  const [policyType, setPolicyType] = useState<string>(storedType);
+  const [deciders, setDeciders] = useState(
+    storedType === "sequential"
+      ? ""
+      : (stored.deciders ?? []).join(", "),
+  );
+  const [steps, setSteps] = useState(
+    storedType === "sequential"
+      ? (stored.steps ?? []).map((s) => s.join(", ")).join("\n")
+      : "",
+  );
+  const [expiry, setExpiry] = useState(
+    stored.expiryMinutes ? String(stored.expiryMinutes) : "1440",
+  );
+  const [allowsRetro, setAllowsRetro] = useState(
+    stored.allowsRetrospective === true ? "yes" : "no",
+  );
   const [localError, setLocalError] = useState<string | null>(null);
+  const missing = missingApprovalRequirements(change);
+  const preApproved =
+    change.changeType === "standard" &&
+    change.approvalState === "approved" &&
+    change.approval?.preApprovedTemplate === true;
+  const approverHint =
+    approvers.length > 0
+      ? `Eligible deciders: ${approvers.map((u) => u.username).join(", ")}.`
+      : "No active users holding itsm.change:approve were found.";
   const submit = () => {
-    if (
-      (change.changeType === "normal" || change.changeType === "emergency") &&
-      !policyId.trim()
-    ) {
+    if (preApproved) {
+      setLocalError("This change is already pre-approved by its standard template; no per-instance approval is needed.");
+      return;
+    }
+    if (missing.length > 0) {
       setLocalError(
-        "Normal and Emergency changes need an approval policy selected.",
+        `Cannot request approval yet — missing required fields: ${missing.join(", ")}.`,
       );
       return;
     }
-    onSubmit(policyId.trim());
+    if (
+      policyType === "none" &&
+      storedType === "none" &&
+      (change.changeType === "normal" || change.changeType === "emergency")
+    ) {
+      setLocalError("Normal and Emergency changes need an approval policy — the engine refuses to request approval without one.");
+      return;
+    }
+    const err = validatePolicyFields(policyType, deciders, steps, expiry, approvers);
+    if (err) {
+      setLocalError(err);
+      return;
+    }
+    onSubmit(buildPolicyFromFields(policyType, deciders, steps, expiry, allowsRetro));
   };
   return (
     <Dialog title="Request approval" onClose={onClose}>
@@ -1629,24 +1919,87 @@ function RequestApprovalDialog({
         freely — after approval, edits to material fields (
         {MATERIAL_FIELDS.join(", ")}) void the approval.
       </p>
+      {preApproved ? (
+        <p className="form-note" role="note">
+          This Standard change is already pre-approved by its template —
+          no per-instance approval is needed (unless the instance
+          deviates, in which case it routes as Normal).
+        </p>
+      ) : null}
+      {missing.length > 0 ? (
+        <p className="field-error" role="alert">
+          Missing before approval can be requested: {missing.join(", ")}.
+        </p>
+      ) : null}
       {localError ? (
         <p className="field-error" role="alert">
           {localError}
         </p>
       ) : null}
-      <TextField
-        id="approval-policy"
+      <Select
+        id="approval-policy-type"
         label="Approval policy"
-        hint="Policy id or name. Standard changes use the template default; Normal and Emergency changes must name one."
-        placeholder="e.g. sequential-two-approvers"
-        value={policyId}
-        onChange={(e) => setPolicyId(e.target.value)}
+        hint="The policy is an inline rule, not a stored policy id. Choosing “None” reuses the policy stored on the change, if any. Quorum policies are not available (deferred by the engine)."
+        value={policyType}
+        onChange={(e) => setPolicyType(e.target.value)}
+        options={[
+          { value: "none", label: "None — use the stored policy" },
+          { value: "single", label: changePolicyTypeLabel("single") },
+          { value: "sequential", label: changePolicyTypeLabel("sequential") },
+          { value: "parallel", label: changePolicyTypeLabel("parallel") },
+        ]}
       />
+      {policyType === "single" || policyType === "parallel" ? (
+        <TextField
+          id="approval-policy-deciders"
+          label="Deciders"
+          required
+          hint={`Comma-separated usernames. ${approverHint}`}
+          placeholder="approver-1, approver-2"
+          value={deciders}
+          onChange={(e) => setDeciders(e.target.value)}
+        />
+      ) : null}
+      {policyType === "sequential" ? (
+        <Textarea
+          id="approval-policy-steps"
+          label="Approval steps"
+          required
+          hint={`One step per line; each line is a comma-separated list of usernames for that step. ${approverHint}`}
+          rows={3}
+          value={steps}
+          onChange={(e) => setSteps(e.target.value)}
+        />
+      ) : null}
+      {policyType !== "none" ? (
+        <>
+          <TextField
+            id="approval-policy-expiry"
+            label="Approval expiry (minutes)"
+            hint="How long the approval stays pending before it expires (1–43200). Default 1440 (24 hours)."
+            value={expiry}
+            onChange={(e) => setExpiry(e.target.value)}
+          />
+          {change.changeType === "emergency" ? (
+            <Select
+              id="approval-policy-retro"
+              label="Allows retrospective execution?"
+              hint="Emergency only. Without this, executing before approval is recorded as a policy violation."
+              value={allowsRetro}
+              onChange={(e) => setAllowsRetro(e.target.value)}
+              options={[
+                { value: "no", label: "No — execute only after approval" },
+                { value: "yes", label: "Yes — may execute before approval, then seek retrospective approval" },
+              ]}
+            />
+          ) : null}
+        </>
+      ) : null}
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <Button type="button" onClick={onClose}>
           Cancel
         </Button>
-        <Button variant="primary" onClick={submit}>
+        <Button variant="primary" onClick={submit} disabled={preApproved}>
           Request approval
         </Button>
       </div>
@@ -1675,7 +2028,7 @@ function DecideDialog({
     },
     onSubmit: (v) => onSubmit(v.reason.trim()),
   });
-  const instance = change.approvalInstance;
+  const instance = change.approval;
   return (
     <Dialog
       title={`${decision === "approve" ? "Approve" : "Reject"} change`}
@@ -1688,7 +2041,9 @@ function DecideDialog({
       </p>
       {instance ? (
         <p className="form-note">
-          Policy: {instance.policyName ?? instance.policyId ?? "—"} ·{" "}
+          Policy: {changePolicyTypeLabel(instance.policyType)} · step{" "}
+          {instance.currentStep + 1} · deciders:{" "}
+          {instance.deciders.join(", ") || "none"} ·{" "}
           {instance.decisions.length} decision
           {instance.decisions.length === 1 ? "" : "s"} recorded ·{" "}
           {instance.expiresAt
@@ -1701,7 +2056,11 @@ function DecideDialog({
         <Textarea
           label="Reason"
           required
-          hint="Required for both approve and reject. A rejection is terminal for this change — rework means a new change."
+          hint={
+            decision === "reject"
+              ? "Required. A rejection is terminal for this change — rework means a new change (except a retrospective rejection, which leaves the executed change pending a follow-up)."
+              : "Required for both approve and reject."
+          }
           rows={3}
           {...form.fieldProps("reason")}
         />
@@ -1715,6 +2074,130 @@ function DecideDialog({
             loading={form.isSubmitting}
           >
             {decision === "approve" ? "Approve change" : "Reject change"}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+function DelegateDialog({
+  change,
+  approvers,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  approvers: UserSummary[];
+  onClose: () => void;
+  onSubmit: (delegateTo: string) => void;
+}) {
+  const username = getCurrentSession()?.username ?? "";
+  const candidates = approvers.filter(
+    (u) => u.username !== username && u.username !== change.requesterId,
+  );
+  const [delegateTo, setDelegateTo] = useState(candidates[0]?.username ?? "");
+  const [localError, setLocalError] = useState<string | null>(null);
+  return (
+    <Dialog title="Delegate approval decision" onClose={onClose}>
+      <p>
+        Delegate your decider slot on {change.number} to another
+        approver (SoD R5). Delegation decides nothing — the delegate
+        records the decision in your place. Delegation to the requester
+        is refused, and a delegate must hold itsm.change:approve.
+      </p>
+      {candidates.length === 0 ? (
+        <p className="field-error" role="alert">
+          No eligible delegate is available (active users holding
+          itsm.change:approve, other than you and the requester).
+        </p>
+      ) : null}
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      <Select
+        id="delegate-to"
+        label="Delegate to"
+        value={delegateTo}
+        onChange={(e) => setDelegateTo(e.target.value)}
+        options={candidates.map((u) => ({
+          value: u.username,
+          label: `${u.displayName} (${u.username})`,
+        }))}
+      />
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="primary"
+          disabled={candidates.length === 0}
+          onClick={() => {
+            if (!delegateTo) {
+              setLocalError("Choose a delegate.");
+              return;
+            }
+            onSubmit(delegateTo);
+          }}
+        >
+          Delegate decision
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
+
+function RevokeApprovalDialog({
+  change,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  onClose: () => void;
+  onSubmit: (reason: string, returnTo: "draft" | "pending-approval") => void;
+}) {
+  const form = useForm<{ reason: string; returnTo: string }>({
+    initialValues: { reason: "", returnTo: "draft" },
+    fields: {
+      reason: { label: "Reason", id: "revoke-reason" },
+      returnTo: { label: "Return to", id: "revoke-return-to" },
+    },
+    validators: { reason: required("A reason is required.") },
+    onSubmit: (v) =>
+      onSubmit(v.reason.trim(), v.returnTo as "draft" | "pending-approval"),
+  });
+  return (
+    <Dialog title="Revoke approval" onClose={onClose}>
+      <p>
+        Revoke the approved approval on {change.number}? The engine
+        records the revocation and the reason. The change returns to
+        draft (approval not required) or to pending approval (a fresh
+        approval is requested).
+      </p>
+      <form onSubmit={form.handleSubmit} noValidate>
+        <ValidationSummary errors={form.errorList} />
+        <Textarea
+          label="Reason"
+          required
+          rows={3}
+          {...form.fieldProps("reason")}
+        />
+        <Select
+          label="Return to"
+          options={[
+            { value: "draft", label: "Draft — approval not required" },
+            { value: "pending-approval", label: "Pending approval — fresh approval needed" },
+          ]}
+          {...form.fieldProps("returnTo")}
+        />
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <Button type="button" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" type="submit" loading={form.isSubmitting}>
+            Revoke approval
           </Button>
         </div>
       </form>
@@ -1772,9 +2255,7 @@ function ScheduleDialog({
         setLocalError("The scheduled window end must be after its start.");
         return;
       }
-      const hard = (conflicts ?? []).some(
-        (c) => c.kind === "freeze" || c.kind === "blackout",
-      );
+      const hard = (conflicts ?? []).some((c) => c.kind === "freeze-overlap");
       if (hard) {
         setLocalError(
           "This window overlaps a freeze or blackout period — scheduling is refused, not overridable.",
@@ -1805,11 +2286,6 @@ function ScheduleDialog({
       number: change.number,
       scheduledStart: new Date(form.values.start).toISOString(),
       scheduledEnd: new Date(form.values.end).toISOString(),
-      windowTimezone: form.values.tz.trim() || undefined,
-      configurationItemIds:
-        change.configurationItemIds.length > 0
-          ? change.configurationItemIds
-          : undefined,
     });
     setChecking(false);
     if (!res.ok) {
@@ -1819,14 +2295,15 @@ function ScheduleDialog({
     setConflicts(res.data.conflicts);
   };
   const hardConflict = (conflicts ?? []).some(
-    (c) => c.kind === "freeze" || c.kind === "blackout",
+    (c) => c.kind === "freeze-overlap",
   );
   return (
     <Dialog title="Schedule change" onClose={onClose}>
       <p>
-        Scheduling requires a window that does not conflict. A CI
-        overlap is a warning that can be overridden with a reason; a
-        freeze/blackout overlap is a hard refusal.
+        Scheduling requires a window that does not conflict. A CI,
+        maintenance or approval-deadline conflict can be overridden
+        with a reason (audited); a freeze/blackout overlap is a hard
+        refusal.
       </p>
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
@@ -1872,12 +2349,18 @@ function ScheduleDialog({
               <ul style={{ margin: "0 0 12px", paddingLeft: 18 }}>
                 {conflicts.map((c) => (
                   <li key={c.id}>
-                    {conflictKindLabel(c.kind)}
-                    {c.otherChangeNumber ? ` with ${c.otherChangeNumber}` : ""} ·{" "}
+                    {changeConflictKindLabel(c.kind)}
+                    {c.otherNumber ? ` with ${c.otherNumber}` : ""} ·{" "}
                     {formatDateTime(c.overlapStart)} →{" "}
                     {formatDateTime(c.overlapEnd)}
-                    <br />
-                    <span className="form-note">{c.detail}</span>
+                    {c.sharedCiIds.length > 0 ? (
+                      <>
+                        <br />
+                        <span className="form-note">
+                          Shared CIs: {c.sharedCiIds.join(", ")}
+                        </span>
+                      </>
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -1927,26 +2410,25 @@ function ScheduleDialog({
 function CheckConflictsDialog({
   change,
   onClose,
+  onChecked,
 }: {
   change: Change;
   onClose: () => void;
+  onChecked: (conflicts: ChangeConflict[], checkedAt: string) => void;
 }) {
   const { notify } = useToast();
   const [conflicts, setConflicts] = useState<ChangeConflict[] | null>(null);
   const [checking, setChecking] = useState(true);
   useEffect(() => {
     let cancelled = false;
+    const start = change.scheduledStart ?? new Date().toISOString();
+    const end =
+      change.scheduledEnd ?? new Date(Date.now() + 3600_000).toISOString();
     void getApi()
       .checkChangeConflicts({
         number: change.number,
-        scheduledStart: change.scheduledStart ?? new Date().toISOString(),
-        scheduledEnd:
-          change.scheduledEnd ?? new Date(Date.now() + 3600_000).toISOString(),
-        windowTimezone: change.windowTimezone ?? undefined,
-        configurationItemIds:
-          change.configurationItemIds.length > 0
-            ? change.configurationItemIds
-            : undefined,
+        scheduledStart: start,
+        scheduledEnd: end,
       })
       .then((res) => {
         if (cancelled) return;
@@ -1957,11 +2439,13 @@ function CheckConflictsDialog({
           return;
         }
         setConflicts(res.data.conflicts);
+        onChecked(res.data.conflicts, res.data.checkedAt);
       });
     return () => {
       cancelled = true;
     };
-  }, [change, notify, onClose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [change.number]);
   return (
     <Dialog title="Conflict check" onClose={onClose}>
       {checking ? (
@@ -1974,13 +2458,19 @@ function CheckConflictsDialog({
             {conflicts.map((c) => (
               <li key={c.id} style={{ marginBottom: 8 }}>
                 <Badge tone={c.state === "open" ? "danger" : "muted"}>
-                  {conflictKindLabel(c.kind)}
+                  {changeConflictKindLabel(c.kind)}
                 </Badge>{" "}
-                {c.otherChangeNumber ? `with ${c.otherChangeNumber} · ` : ""}
+                {c.otherNumber ? `with ${c.otherNumber} · ` : ""}
                 {formatDateTime(c.overlapStart)} →{" "}
                 {formatDateTime(c.overlapEnd)} · {c.state}
-                <br />
-                <span className="form-note">{c.detail}</span>
+                {c.sharedCiIds.length > 0 ? (
+                  <>
+                    <br />
+                    <span className="form-note">
+                      Shared CIs: {c.sharedCiIds.join(", ")}
+                    </span>
+                  </>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -1995,6 +2485,63 @@ function CheckConflictsDialog({
   );
 }
 
+function StartPrecheckDialog({
+  change,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  onClose: () => void;
+  onSubmit: (checks: Array<{ name: string; required: boolean }>) => void;
+}) {
+  const [names, setNames] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const submit = () => {
+    const list = names
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.length === 0 || list.length > 100) {
+      setLocalError("A precheck needs 1–100 named checks.");
+      return;
+    }
+    onSubmit(list.map((name) => ({ name, required: true })));
+  };
+  return (
+    <Dialog title="Start precheck" onClose={onClose}>
+      <p>
+        Start the execution-gate precheck for {change.number}. Each
+        check names something that must be true before execution (a
+        target reachable, a backup verified, a window confirmed). The
+        precheck runs from approved/scheduled; completing it records a
+        result per check.
+      </p>
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      <Textarea
+        id="precheck-checks"
+        label="Precheck checks"
+        required
+        hint="One check name per line. All checks are required by default."
+        rows={5}
+        value={names}
+        onChange={(e) => setNames(e.target.value)}
+      />
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button variant="primary" onClick={submit}>
+          Start precheck
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
+
 function CompletePrecheckDialog({
   change,
   onClose,
@@ -2002,65 +2549,205 @@ function CompletePrecheckDialog({
 }: {
   change: Change;
   onClose: () => void;
-  onSubmit: (outcome: "passed" | "failed", detail: string) => void;
+  onSubmit: (
+    results: Array<{
+      name: string;
+      result: "passed" | "failed" | "not-applicable";
+      evidence?: string;
+    }>,
+  ) => void;
 }) {
-  const form = useForm<{ outcome: string; detail: string }>({
-    initialValues: { outcome: "passed", detail: "" },
-    fields: {
-      outcome: { label: "Outcome", id: "precheck-outcome" },
-      detail: { label: "Detail", id: "precheck-detail" },
-    },
-    validators: {
-      outcome: required("An outcome is required."),
-    },
-    onSubmit: (v) =>
-      onSubmit(v.outcome as "passed" | "failed", v.detail.trim()),
-  });
+  const started = change.checks.filter(
+    (c) => c.kind === "precheck" && c.result === "pending",
+  );
+  const [results, setResults] = useState(
+    started.map((c) => ({
+      name: c.name,
+      result: "passed" as "passed" | "failed" | "not-applicable",
+      evidence: "",
+      required: c.required,
+    })),
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+  const submit = () => {
+    if (results.length === 0) {
+      setLocalError("No precheck checks are pending — start a precheck first.");
+      return;
+    }
+    const failedRequired = results.filter(
+      (r) => r.result === "failed" && r.required,
+    );
+    if (failedRequired.length > 0) {
+      // A failed required check is a legitimate outcome (the
+      // precheck fails and blocks execution); confirm by submitting.
+    }
+    onSubmit(
+      results.map((r) => ({
+        name: r.name,
+        result: r.result,
+        evidence: r.evidence.trim() || undefined,
+      })),
+    );
+  };
   return (
     <Dialog title="Complete precheck" onClose={onClose}>
       <p>
-        Record the outcome of the execution-gate precheck for{" "}
-        {change.number}: approval still valid, window open, conflicts
-        re-checked, dry-run passed, backup taken, targets reachable. A
-        failed precheck blocks execution.
+        Record a result for each started precheck check on{" "}
+        {change.number}. A failed required check fails the precheck and
+        blocks execution until it is resolved.
       </p>
-      {change.precheck?.checks.length ? (
-        <ul style={{ margin: "0 0 12px", paddingLeft: 18 }}>
-          {change.precheck.checks.map((c, i) => (
-            <li key={i}>
-              {c.name} — {c.outcome}
-              <br />
-              <span className="form-note">{c.detail}</span>
-            </li>
-          ))}
-        </ul>
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
       ) : null}
-      <form onSubmit={form.handleSubmit} noValidate>
-        <ValidationSummary errors={form.errorList} />
-        <Select
-          label="Outcome"
-          required
-          options={[
-            { value: "passed", label: "Passed" },
-            { value: "failed", label: "Failed" },
-          ]}
-          {...form.fieldProps("outcome")}
-        />
+      {results.length === 0 ? (
+        <p className="form-note">
+          No precheck checks are pending for this change.
+        </p>
+      ) : (
+        results.map((r, i) => (
+          <div key={r.name} style={{ borderTop: "1px solid var(--hatch-widget-border)", paddingTop: 12, marginTop: 12 }}>
+            <p style={{ margin: "0 0 8px" }}>
+              <strong>{r.name}</strong>
+              {r.required ? "" : " (optional)"}
+            </p>
+            <Select
+              id={`precheck-${i}-result`}
+              label="Result"
+              value={r.result}
+              onChange={(e) =>
+                setResults((prev) =>
+                  prev.map((row, j) =>
+                    j === i
+                      ? {
+                          ...row,
+                          result: e.target.value as
+                            | "passed"
+                            | "failed"
+                            | "not-applicable",
+                        }
+                      : row,
+                  ),
+                )
+              }
+              options={[
+                { value: "passed", label: "Passed" },
+                { value: "failed", label: "Failed" },
+                { value: "not-applicable", label: "Not applicable" },
+              ]}
+            />
+            <TextField
+              id={`precheck-${i}-evidence`}
+              label="Evidence"
+              hint="What was observed."
+              value={r.evidence}
+              onChange={(e) =>
+                setResults((prev) =>
+                  prev.map((row, j) =>
+                    j === i ? { ...row, evidence: e.target.value } : row,
+                  ),
+                )
+              }
+            />
+          </div>
+        ))
+      )}
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button variant="primary" onClick={submit} disabled={results.length === 0}>
+          Record precheck results
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
+
+function DryRunDialog({
+  change,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  onClose: () => void;
+  onSubmit: (
+    passed: boolean | undefined,
+    notSupported: boolean,
+    reason: string,
+    diff: string,
+  ) => void;
+}) {
+  const [mode, setMode] = useState<"passed" | "failed" | "not-supported">("passed");
+  const [reason, setReason] = useState("");
+  const [diff, setDiff] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const submit = () => {
+    if (mode === "not-supported" && !reason.trim()) {
+      setLocalError("A dry-run recorded as not-supported needs a reason.");
+      return;
+    }
+    onSubmit(
+      mode === "not-supported" ? undefined : mode === "passed",
+      mode === "not-supported",
+      reason.trim(),
+      diff.trim(),
+    );
+  };
+  return (
+    <Dialog title="Dry-run change" onClose={onClose}>
+      <p>
+        Record a dry-run for {change.number}. A dry-run is a report of
+        what would change — it executes nothing. A failed dry-run blocks
+        execution; recording it as not-supported (with a reason) lets
+        the gate pass where dry-run genuinely does not apply.
+      </p>
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      <Select
+        id="dryrun-mode"
+        label="Dry-run outcome"
+        value={mode}
+        onChange={(e) =>
+          setMode(e.target.value as "passed" | "failed" | "not-supported")
+        }
+        options={[
+          { value: "passed", label: "Passed" },
+          { value: "failed", label: "Failed" },
+          { value: "not-supported", label: "Not supported (with a reason)" },
+        ]}
+      />
+      {mode === "not-supported" ? (
         <Textarea
-          label="Detail"
-          hint="What was checked and what the result was."
-          rows={3}
-          {...form.fieldProps("detail")}
+          id="dryrun-reason"
+          label="Reason dry-run is not supported"
+          required
+          rows={2}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
         />
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <Button type="button" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" type="submit" loading={form.isSubmitting}>
-            Record precheck outcome
-          </Button>
-        </div>
-      </form>
+      ) : (
+        <Textarea
+          id="dryrun-diff"
+          label="Diff / preview (optional)"
+          hint="What the dry-run showed would change."
+          rows={3}
+          value={diff}
+          onChange={(e) => setDiff(e.target.value)}
+        />
+      )}
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button variant="primary" onClick={submit}>
+          Record dry-run
+        </Button>
+      </div>
     </Dialog>
   );
 }
@@ -2118,48 +2805,23 @@ function ExecuteDialog({
 }: {
   change: Change;
   onClose: () => void;
-  onSubmit: (reason: string) => void;
+  onSubmit: (retrospectiveReason: string) => void;
 }) {
-  const form = useForm<{ reason: string }>({
-    initialValues: { reason: "" },
-    fields: { reason: { label: "Reason", id: "execute-reason" } },
-    validators: {},
-    onSubmit: (v) => onSubmit(v.reason.trim()),
-  });
-  const gate: Array<[string, boolean, string]> = [
-    [
-      "Approval",
-      change.approvalState === "approved",
-      changeApprovalLabel(change.approvalState),
-    ],
-    [
-      "Dry-run",
-      !change.dryRunResult || change.dryRunResult.passed,
-      change.dryRunResult
-        ? change.dryRunResult.passed
-          ? "passed"
-          : "FAILED — blocks execution"
-        : "not recorded (required where dry-run applies)",
-    ],
-    [
-      "Backup",
-      change.backupRef !== null && change.backupRef !== undefined,
-      change.backupRef ?? "not recorded (required where backup applies)",
-    ],
-    [
-      "Precheck",
-      !change.precheck || change.precheck.status === "passed",
-      change.precheck?.status ?? "not started",
-    ],
-    [
-      "Window",
-      change.scheduledStart !== null && change.scheduledStart !== undefined,
-      change.scheduledStart
-        ? `${formatDateTime(change.scheduledStart)} → ${formatDateTime(change.scheduledEnd)}`
-        : "unscheduled — Standard on-demand only",
-    ],
-  ];
-  const blocked = gate.some(([, ok]) => !ok);
+  const gateItems = executionGateChecklist(change);
+  const isEmergency = change.changeType === "emergency";
+  const needsRetroReason =
+    isEmergency && change.approvalState !== "approved";
+  const allowsRetro = change.approvalPolicy.allowsRetrospective === true;
+  const [retroReason, setRetroReason] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const blocked = gateItems.some((item) => !item.ok);
+  const submit = () => {
+    if (needsRetroReason && allowsRetro && !retroReason.trim()) {
+      setLocalError("A retrospective reason is required for an emergency execution before approval.");
+      return;
+    }
+    onSubmit(retroReason.trim());
+  };
   return (
     <Dialog title="Execute change" onClose={onClose}>
       <p>
@@ -2171,12 +2833,12 @@ function ExecuteDialog({
         failed.
       </p>
       <dl className="kv-list">
-        {gate.map(([label, ok, detail]) => (
-          <span key={label} style={{ display: "contents" }}>
-            <dt>{label}</dt>
+        {gateItems.map((item) => (
+          <span key={item.key} style={{ display: "contents" }}>
+            <dt>{item.label}</dt>
             <dd>
-              <Badge tone={ok ? "ok" : "danger"}>{ok ? "Ready" : "Not ready"}</Badge>{" "}
-              {detail}
+              <Badge tone={item.ok ? "ok" : "danger"}>{item.ok ? "Ready" : "Not ready"}</Badge>{" "}
+              {item.detail}
             </dd>
           </span>
         ))}
@@ -2188,92 +2850,262 @@ function ExecuteDialog({
           submitting and relying on the refusal.
         </p>
       ) : null}
-      <form onSubmit={form.handleSubmit} noValidate>
+      {isEmergency && change.approvalState !== "approved" ? (
+        allowsRetro ? (
+          <p className="form-note" role="note">
+            Emergency retrospective path: this policy allows execution
+            before approval. A fresh approval instance is requested
+            immediately after execution and must be decided before the
+            deadline.
+          </p>
+        ) : (
+          <p className="field-error" role="alert">
+            This emergency change has no covering retrospective policy.
+            Executing now proceeds, but the engine records it as a
+            policy violation — it is never presented as approved.
+          </p>
+        )
+      ) : null}
+      {needsRetroReason ? (
         <Textarea
-          label="Reason (optional)"
-          hint="Why this change is being executed now."
+          id="execute-retro-reason"
+          label="Retrospective reason"
+          required={allowsRetro}
+          hint={
+            allowsRetro
+              ? "Why this emergency change is executing before approval."
+              : "Recorded with the policy violation."
+          }
           rows={2}
-          {...form.fieldProps("reason")}
+          value={retroReason}
+          onChange={(e) => setRetroReason(e.target.value)}
         />
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <Button type="button" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" type="submit" loading={form.isSubmitting}>
-            Execute change
-          </Button>
-        </div>
-      </form>
+      ) : null}
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button variant="primary" onClick={submit}>
+          Execute change
+        </Button>
+      </div>
     </Dialog>
   );
 }
 
-function RecordStepDialog({
+function RecordExecutionDialog({
+  change,
   onClose,
   onSubmit,
 }: {
+  change: Change;
   onClose: () => void;
   onSubmit: (
-    step: string,
-    outcome: "success" | "failed" | "skipped-with-reason",
-    detail: string,
+    steps: Array<{
+      position?: number;
+      outcome: "success" | "failed" | "skipped-with-reason";
+      detail?: string;
+      failureKind?: ChangeFailureKind;
+    }>,
   ) => void;
 }) {
-  const form = useForm<{ step: string; outcome: string; detail: string }>({
-    initialValues: { step: "", outcome: "success", detail: "" },
+  const [rows, setRows] = useState(
+    change.steps.length > 0
+      ? change.steps.map((s) => ({
+          position: s.position,
+          title: s.title,
+          outcome: "success" as "success" | "failed" | "skipped-with-reason",
+          detail: "",
+          failureKind: "" as "" | ChangeFailureKind,
+        }))
+      : [
+          {
+            position: undefined as number | undefined,
+            title: "Execution",
+            outcome: "success" as "success" | "failed" | "skipped-with-reason",
+            detail: "",
+            failureKind: "" as "" | ChangeFailureKind,
+          },
+        ],
+  );
+  const [localError, setLocalError] = useState<string | null>(null);
+  const submit = () => {
+    for (const r of rows) {
+      if (r.outcome === "failed" && !r.failureKind) {
+        setLocalError(`Step “${r.title}” failed — a failure kind is required.`);
+        return;
+      }
+      if (r.outcome === "skipped-with-reason" && !r.detail.trim()) {
+        setLocalError(`Step “${r.title}” was skipped — a reason is required.`);
+        return;
+      }
+    }
+    const anyFailed = rows.some((r) => r.outcome === "failed");
+    if (anyFailed) {
+      // A failed step is a legitimate outcome: the change moves to
+      // failed and needs a rollback / re-plan decision next.
+    }
+    onSubmit(
+      rows.map((r) => ({
+        position: r.position,
+        outcome: r.outcome,
+        detail: r.detail.trim() || undefined,
+        failureKind: r.outcome === "failed" ? (r.failureKind as ChangeFailureKind) : undefined,
+      })),
+    );
+  };
+  return (
+    <Dialog title="Record execution" onClose={onClose}>
+      <p>
+        Record what actually happened for each step of {change.number}.
+        Recording completes the execution: all steps successful moves
+        the change to executed; any failed step moves it to failed. Only
+        the executor who started the execution may record outcomes.
+      </p>
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      {rows.map((r, i) => (
+        <div key={r.position ?? `generic-${i}`} style={{ borderTop: "1px solid var(--hatch-widget-border)", paddingTop: 12, marginTop: 12 }}>
+          <p style={{ margin: "0 0 8px" }}>
+            <strong>
+              {r.position !== undefined ? `Step ${r.position}: ` : ""}
+              {r.title}
+            </strong>
+          </p>
+          <Select
+            id={`exec-${i}-outcome`}
+            label="Outcome"
+            value={r.outcome}
+            onChange={(e) =>
+              setRows((prev) =>
+                prev.map((row, j) =>
+                  j === i
+                    ? {
+                        ...row,
+                        outcome: e.target.value as
+                          | "success"
+                          | "failed"
+                          | "skipped-with-reason",
+                      }
+                    : row,
+                ),
+              )
+            }
+            options={[
+              { value: "success", label: "Success" },
+              { value: "failed", label: "Failed" },
+              { value: "skipped-with-reason", label: "Skipped (with reason)" },
+            ]}
+          />
+          {r.outcome === "failed" ? (
+            <Select
+              id={`exec-${i}-failure-kind`}
+              label="Failure kind"
+              required
+              value={r.failureKind}
+              onChange={(e) =>
+                setRows((prev) =>
+                  prev.map((row, j) =>
+                    j === i
+                      ? { ...row, failureKind: e.target.value as ChangeFailureKind }
+                      : row,
+                  ),
+                )
+              }
+              options={[
+                { value: "", label: "Select a failure kind" },
+                ...CHANGE_FAILURE_KINDS.map((k) => ({
+                  value: k,
+                  label: changeFailureKindLabel(k),
+                })),
+              ]}
+            />
+          ) : null}
+          <TextField
+            id={`exec-${i}-detail`}
+            label={r.outcome === "skipped-with-reason" ? "Reason" : "Detail"}
+            required={r.outcome === "skipped-with-reason"}
+            hint="What happened, including any output or error."
+            value={r.detail}
+            onChange={(e) =>
+              setRows((prev) =>
+                prev.map((row, j) =>
+                  j === i ? { ...row, detail: e.target.value } : row,
+                ),
+              )
+            }
+          />
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button variant="primary" onClick={submit}>
+          Record execution
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
+
+function RollbackDialog({
+  change,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  onClose: () => void;
+  onSubmit: (reason: string, outcome: "completed" | "failed") => void;
+}) {
+  const form = useForm<{ reason: string; outcome: string }>({
+    initialValues: { reason: "", outcome: "completed" },
     fields: {
-      step: { label: "Step", id: "exec-step" },
-      outcome: { label: "Outcome", id: "exec-outcome" },
-      detail: { label: "Detail", id: "exec-detail" },
+      reason: { label: "Reason", id: "rollback-reason" },
+      outcome: { label: "Outcome", id: "rollback-outcome" },
     },
-    validators: {
-      step: required("A step name is required."),
-      outcome: required("An outcome is required."),
-    },
+    validators: { reason: required("A reason is required.") },
     onSubmit: (v) =>
-      onSubmit(
-        v.step.trim(),
-        v.outcome as "success" | "failed" | "skipped-with-reason",
-        v.detail.trim(),
-      ),
+      onSubmit(v.reason.trim(), v.outcome as "completed" | "failed"),
   });
   return (
-    <Dialog title="Record execution step" onClose={onClose}>
-      <p className="form-note">
-        Each step is appended to the execution log with its outcome.
-        Record what actually happened — a step is never marked
-        successful unless it was.
+    <Dialog title="Roll back change" onClose={onClose}>
+      <p>
+        Run the backout plan for {change.number} and record its outcome
+        honestly — a failed rollback is escalated, never retried
+        blindly. The change must be failed or executed to roll back.
       </p>
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
-        <TextField
-          label="Step"
+        <Textarea
+          label="Reason"
           required
-          hint="The implementation-plan step this records, e.g. 'Apply the authorization set on core-sw-01'."
-          {...form.fieldProps("step")}
+          rows={3}
+          {...form.fieldProps("reason")}
         />
         <Select
-          label="Outcome"
+          label="Rollback outcome"
           required
           options={[
-            { value: "success", label: "Success" },
-            { value: "failed", label: "Failed" },
-            { value: "skipped-with-reason", label: "Skipped (with reason)" },
+            { value: "completed", label: "Completed — the change was rolled back" },
+            { value: "failed", label: "Failed — the rollback did not complete" },
           ]}
           {...form.fieldProps("outcome")}
-        />
-        <Textarea
-          label="Detail"
-          hint="What happened, including any output or error."
-          rows={3}
-          {...form.fieldProps("detail")}
         />
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <Button type="button" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" type="submit" loading={form.isSubmitting}>
-            Record step
+          <Button variant="danger" type="submit" loading={form.isSubmitting}>
+            Roll back change
           </Button>
         </div>
       </form>
@@ -2289,23 +3121,33 @@ function VerifyDialog({
   change: Change;
   onClose: () => void;
   onSubmit: (
-    checks: Array<{ name: string; outcome: "passed" | "failed" | "not-applicable"; evidence?: string }>,
-    evidence: string,
+    checks: Array<{
+      name: string;
+      result: "passed" | "failed" | "not-applicable";
+      evidence?: string;
+      reason?: string;
+    }>,
   ) => void;
 }) {
-  const { notify } = useToast();
   const [checks, setChecks] = useState<
-    Array<{ name: string; outcome: "passed" | "failed" | "not-applicable"; evidence: string }>
+    Array<{
+      name: string;
+      result: "passed" | "failed" | "not-applicable";
+      evidence: string;
+      reason: string;
+    }>
   >(
-    change.verificationChecks.length > 0
-      ? change.verificationChecks.map((c) => ({
-          name: c.name,
-          outcome: c.outcome,
-          evidence: c.evidence ?? "",
-        }))
-      : [{ name: "", outcome: "passed", evidence: "" }],
+    change.checks.filter((c) => c.kind === "verification").length > 0
+      ? change.checks
+          .filter((c) => c.kind === "verification")
+          .map((c) => ({
+            name: c.name,
+            result: c.result === "pending" ? "passed" : c.result,
+            evidence: c.evidence ?? "",
+            reason: "",
+          }))
+      : [{ name: "", result: "passed", evidence: "", reason: "" }],
   );
-  const [evidence, setEvidence] = useState(change.verificationEvidence ?? "");
   const [localError, setLocalError] = useState<string | null>(null);
   const submit = () => {
     if (checks.length === 0) {
@@ -2316,22 +3158,23 @@ function VerifyDialog({
       setLocalError("Every check needs a name.");
       return;
     }
-    if (checks.some((c) => c.outcome === "failed")) {
-      notify(
-        "error",
-        "A check failed — verification cannot pass. Record the failure and return the change to execution, or mark it failed.",
-      );
+    if (
+      checks.some((c) => c.result === "not-applicable" && !c.reason.trim())
+    ) {
+      setLocalError("A check marked not-applicable requires a reason.");
       return;
     }
     onSubmit(
       checks.map((c) => ({
         name: c.name.trim(),
-        outcome: c.outcome,
+        result: c.result,
         evidence: c.evidence.trim() || undefined,
+        reason:
+          c.result === "not-applicable" ? c.reason.trim() : undefined,
       })),
-      evidence.trim(),
     );
   };
+  const anyFailed = checks.some((c) => c.result === "failed");
   return (
     <Dialog title="Verify change" onClose={onClose}>
       <p>
@@ -2344,6 +3187,12 @@ function VerifyDialog({
       <p className="form-note">
         Verification plan: {change.verificationPlan || "—"}
       </p>
+      {anyFailed ? (
+        <p className="field-error" role="alert">
+          A check failed — submitting records a failed verification and
+          returns the change to in-execution for rework.
+        </p>
+      ) : null}
       {localError ? (
         <p className="field-error" role="alert">
           {localError}
@@ -2370,14 +3219,14 @@ function VerifyDialog({
               { value: "failed", label: "Failed" },
               { value: "not-applicable", label: "Not applicable" },
             ]}
-            value={c.outcome}
+            value={c.result}
             onChange={(e) =>
               setChecks((prev) =>
                 prev.map((row, j) =>
                   j === i
                     ? {
                         ...row,
-                        outcome: e.target.value as
+                        result: e.target.value as
                           | "passed"
                           | "failed"
                           | "not-applicable",
@@ -2398,6 +3247,20 @@ function VerifyDialog({
               )
             }
           />
+          {c.result === "not-applicable" ? (
+            <TextField
+              id={`verify-check-${i}-reason`}
+              label="Not-applicable reason"
+              required
+              hint="Why this check does not apply. A failed check cannot be marked not-applicable after the fact."
+              value={c.reason}
+              onChange={(e) =>
+                setChecks((prev) =>
+                  prev.map((row, j) => (j === i ? { ...row, reason: e.target.value } : row)),
+                )
+              }
+            />
+          ) : null}
           <Button
             variant="ghost"
             disabled={checks.length <= 1}
@@ -2412,21 +3275,13 @@ function VerifyDialog({
           onClick={() =>
             setChecks((prev) => [
               ...prev,
-              { name: "", outcome: "passed", evidence: "" },
+              { name: "", result: "passed", evidence: "", reason: "" },
             ])
           }
         >
           Add check
         </Button>
       </p>
-      <Textarea
-        id="verify-evidence"
-        label="Verification evidence (overall)"
-        hint="Overall evidence for the verification, e.g. a link to the test run."
-        rows={2}
-        value={evidence}
-        onChange={(e) => setEvidence(e.target.value)}
-      />
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <Button type="button" onClick={onClose}>
           Cancel
@@ -2446,18 +3301,18 @@ function CloseDialog({
 }: {
   change: Change;
   onClose: () => void;
-  onSubmit: (reason: string, notes: string) => void;
+  onSubmit: (reason: string, closureNotes: string) => void;
 }) {
-  const form = useForm<{ reason: string; notes: string }>({
-    initialValues: { reason: "", notes: "" },
+  const form = useForm<{ reason: string; closureNotes: string }>({
+    initialValues: { reason: "", closureNotes: "" },
     fields: {
       reason: { label: "Reason", id: "close-reason" },
-      notes: { label: "Closure notes", id: "close-notes" },
+      closureNotes: { label: "Closure notes", id: "close-notes" },
     },
     validators: {
       reason: required("A reason is required."),
     },
-    onSubmit: (v) => onSubmit(v.reason.trim(), v.notes.trim()),
+    onSubmit: (v) => onSubmit(v.reason.trim(), v.closureNotes.trim()),
   });
   return (
     <Dialog title="Close change" onClose={onClose}>
@@ -2478,7 +3333,7 @@ function CloseDialog({
           label="Closure notes"
           hint="What was delivered, and anything the linked incident or problem needs to know."
           rows={3}
-          {...form.fieldProps("notes")}
+          {...form.fieldProps("closureNotes")}
         />
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <Button type="button" onClick={onClose}>
@@ -2587,13 +3442,13 @@ function AddLinkDialog({
 }: {
   onClose: () => void;
   onSubmit: (
-    targetType: "change" | "incident" | "problem" | "request",
+    targetType: "incident" | "problem" | "request" | "ci",
     target: string,
-    linkType: "related-to" | "caused-by" | "fixes" | "duplicate-of",
+    linkType: ChangeLinkType,
   ) => void;
 }) {
   const form = useForm<{ targetType: string; target: string; linkType: string }>({
-    initialValues: { targetType: "incident", target: "", linkType: "related-to" },
+    initialValues: { targetType: "incident", target: "", linkType: "relates-to" },
     fields: {
       targetType: { label: "Target type", id: "link-target-type" },
       target: { label: "Target", id: "link-target" },
@@ -2604,9 +3459,9 @@ function AddLinkDialog({
     },
     onSubmit: (v) =>
       onSubmit(
-        v.targetType as "change" | "incident" | "problem" | "request",
+        v.targetType as "incident" | "problem" | "request" | "ci",
         v.target.trim(),
-        v.linkType as "related-to" | "caused-by" | "fixes" | "duplicate-of",
+        v.linkType as ChangeLinkType,
       ),
   });
   const targetType = form.values.targetType;
@@ -2618,9 +3473,9 @@ function AddLinkDialog({
           label="Target type"
           options={[
             { value: "incident", label: "Incident" },
-            { value: "change", label: "Change" },
             { value: "problem", label: "Problem (reference only — problems are Step 4)" },
             { value: "request", label: "Service request" },
+            { value: "ci", label: "Configuration item" },
           ]}
           {...form.fieldProps("targetType")}
         />
@@ -2628,41 +3483,39 @@ function AddLinkDialog({
           label={
             targetType === "incident"
               ? "Target incident number"
-              : targetType === "change"
-                ? "Target change number"
-                : targetType === "problem"
-                  ? "Problem reference"
-                  : "Request id"
+              : targetType === "problem"
+                ? "Problem reference"
+                : targetType === "request"
+                  ? "Request reference"
+                  : "CI reference"
           }
           required
           hint={
             targetType === "problem"
               ? "Stored unresolved — problems are Step 4, so this is kept as text and never shown as a real problem record."
               : targetType === "incident"
-                ? "e.g. INC-000002."
-                : targetType === "change"
-                  ? "e.g. CHG-000002."
-                  : "The request record id."
+                ? "e.g. INC-000002 (id or number)."
+                : targetType === "request"
+                  ? "e.g. REQ-000001 (stored unresolved — requests are Step 4)."
+                  : "Free-text CI reference — there is no CMDB yet."
           }
           placeholder={
             targetType === "incident"
               ? "INC-000002"
-              : targetType === "change"
-                ? "CHG-000002"
-                : targetType === "problem"
-                  ? "PRB-000001"
-                  : ""
+              : targetType === "problem"
+                ? "PRB-000001"
+                : targetType === "request"
+                  ? "REQ-000001"
+                  : "core-sw-01"
           }
           {...form.fieldProps("target")}
         />
         <Select
           label="Link type"
-          options={[
-            { value: "related-to", label: "Related to" },
-            { value: "caused-by", label: "Caused by" },
-            { value: "fixes", label: "Fixes" },
-            { value: "duplicate-of", label: "Duplicate of" },
-          ]}
+          options={CHANGE_LINK_TYPES.map((t) => ({
+            value: t,
+            label: changeLinkTypeLabel(t),
+          }))}
           {...form.fieldProps("linkType")}
         />
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -2690,6 +3543,7 @@ function AttachmentDialog({
     contentHash: string,
   ) => void;
 }) {
+  const [localError, setLocalError] = useState<string | null>(null);
   const form = useForm<{
     fileName: string;
     externalRef: string;
@@ -2714,13 +3568,19 @@ function AttachmentDialog({
           ? undefined
           : "Content hash must be a 64-character SHA-256 hex string, or empty.",
     },
-    onSubmit: (v) =>
+    onSubmit: (v) => {
+      const size = Number(v.sizeBytes) || 0;
+      if (size < 0 || size > 25 * 1024 * 1024) {
+        setLocalError("Size must be between 0 and 25 MiB.");
+        return;
+      }
       onSubmit(
         v.fileName.trim(),
         v.externalRef.trim(),
-        Number(v.sizeBytes) || 0,
+        size,
         v.contentHash.trim(),
-      ),
+      );
+    },
   });
   return (
     <Dialog title="Add attachment reference" onClose={onClose}>
@@ -2731,6 +3591,11 @@ function AttachmentDialog({
       </p>
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
+        {localError ? (
+          <p className="field-error" role="alert">
+            {localError}
+          </p>
+        ) : null}
         <TextField
           label="File name"
           required
@@ -2767,21 +3632,28 @@ function AttachmentDialog({
   );
 }
 
+/* ---------- Edit + delete dialogs ---------- */
+
 function EditDialog({
   change,
-  assignable,
+  approvers,
   templates,
   onClose,
-  onSaved,
+  onSubmit,
 }: {
   change: Change;
-  assignable: UserSummary[];
+  approvers: UserSummary[];
   templates: ChangeTemplate[];
   onClose: () => void;
-  onSaved: () => void;
+  onSubmit: (patch: Partial<UpdateChangeRequest>) => void;
 }) {
   const { notify } = useToast();
-  const [localError, setLocalError] = useState<string | null>(null);
+  const isDraft = change.lifecycleState === "draft";
+  const stored = change.approvalPolicy;
+  const storedType =
+    stored.type === "single" || stored.type === "sequential" || stored.type === "parallel"
+      ? stored.type
+      : "none";
   const form = useForm<{
     title: string;
     description: string;
@@ -2796,223 +3668,363 @@ function EditDialog({
     ciIds: string;
     noCi: string;
     noCiReason: string;
-    scheduledStart: string;
-    scheduledEnd: string;
-    windowTimezone: string;
-    approvalPolicyId: string;
-    assigneeId: string;
-    assignmentGroup: string;
+    start: string;
+    end: string;
+    tz: string;
+    unscheduled: string;
+    steps: string;
+    replacePolicy: string;
+    policyType: string;
+    policyDeciders: string;
+    policySteps: string;
+    policyExpiry: string;
+    policyRetro: string;
   }>({
     initialValues: {
       title: change.title,
       description: change.description,
-      riskLevel: change.riskLevel,
-      riskAssessment: change.riskAssessment,
-      impactAssessment: change.impactAssessment,
-      implementationPlan: change.implementationPlan,
-      verificationPlan: change.verificationPlan,
+      riskLevel: change.riskLevel ?? "",
+      riskAssessment: change.riskAssessment ?? "",
+      impactAssessment: change.impactAssessment ?? "",
+      implementationPlan: change.implementationPlan ?? "",
+      verificationPlan: change.verificationPlan ?? "",
       backoutPlan: change.backoutPlan ?? "",
       backoutNotApplicable: change.backoutNotApplicable ? "yes" : "no",
       backoutReason: change.backoutNotApplicableReason ?? "",
       ciIds: change.configurationItemIds.join(", "),
       noCi: change.noCi ? "yes" : "no",
       noCiReason: change.noCiReason ?? "",
-      scheduledStart: change.scheduledStart ? change.scheduledStart.slice(0, 16) : "",
-      scheduledEnd: change.scheduledEnd ? change.scheduledEnd.slice(0, 16) : "",
-      windowTimezone: change.windowTimezone ?? "UTC",
-      approvalPolicyId: change.approvalPolicyId ?? "",
-      assigneeId: change.assigneeId ?? "",
-      assignmentGroup: change.assignmentGroup ?? "",
+      start: change.scheduledStart ? change.scheduledStart.slice(0, 16) : "",
+      end: change.scheduledEnd ? change.scheduledEnd.slice(0, 16) : "",
+      tz: change.windowTimezone ?? "UTC",
+      unscheduled: change.unscheduled ? "yes" : "no",
+      steps: change.steps.map((s) => s.title).join("\n"),
+      replacePolicy: "no",
+      policyType: storedType,
+      policyDeciders:
+        storedType === "sequential" ? "" : (stored.deciders ?? []).join(", "),
+      policySteps:
+        storedType === "sequential"
+          ? (stored.steps ?? []).map((s) => s.join(", ")).join("\n")
+          : "",
+      policyExpiry: stored.expiryMinutes ? String(stored.expiryMinutes) : "1440",
+      policyRetro: stored.allowsRetrospective === true ? "yes" : "no",
     },
     fields: {
       title: { label: "Title", id: "edit-title" },
       description: { label: "Description", id: "edit-description" },
       riskLevel: { label: "Risk level", id: "edit-risk" },
       riskAssessment: { label: "Risk assessment", id: "edit-risk-assessment" },
-      impactAssessment: { label: "Impact assessment", id: "edit-impact-assessment" },
-      implementationPlan: { label: "Implementation plan", id: "edit-implementation-plan" },
-      verificationPlan: { label: "Verification plan", id: "edit-verification-plan" },
-      backoutPlan: { label: "Backout plan", id: "edit-backout-plan" },
+      impactAssessment: { label: "Impact assessment", id: "edit-impact" },
+      implementationPlan: { label: "Implementation plan", id: "edit-impl" },
+      verificationPlan: { label: "Verification plan", id: "edit-verify" },
+      backoutPlan: { label: "Backout plan", id: "edit-backout" },
       backoutNotApplicable: { label: "Backout not applicable", id: "edit-backout-na" },
       backoutReason: { label: "Backout not-applicable reason", id: "edit-backout-reason" },
-      ciIds: { label: "Affected CIs", id: "edit-cis" },
-      noCi: { label: "No CI touched", id: "edit-no-ci" },
+      ciIds: { label: "Configuration item references", id: "edit-ci" },
+      noCi: { label: "No CIs affected", id: "edit-no-ci" },
       noCiReason: { label: "No-CI reason", id: "edit-no-ci-reason" },
-      scheduledStart: { label: "Scheduled start", id: "edit-window-start" },
-      scheduledEnd: { label: "Scheduled end", id: "edit-window-end" },
-      windowTimezone: { label: "Window timezone", id: "edit-window-tz" },
-      approvalPolicyId: { label: "Approval policy", id: "edit-policy" },
-      assigneeId: { label: "Assignee", id: "edit-assignee" },
-      assignmentGroup: { label: "Assignment group", id: "edit-group" },
+      start: { label: "Scheduled start", id: "edit-start" },
+      end: { label: "Scheduled end", id: "edit-end" },
+      tz: { label: "Window timezone", id: "edit-tz" },
+      unscheduled: { label: "Unscheduled", id: "edit-unscheduled" },
+      steps: { label: "Steps (one title per line)", id: "edit-steps" },
+      replacePolicy: { label: "Replace approval policy", id: "edit-replace-policy" },
+      policyType: { label: "Approval policy", id: "edit-policy-type" },
+      policyDeciders: { label: "Deciders", id: "edit-policy-deciders" },
+      policySteps: { label: "Approval steps", id: "edit-policy-steps" },
+      policyExpiry: { label: "Approval expiry (minutes)", id: "edit-policy-expiry" },
+      policyRetro: { label: "Allows retrospective execution?", id: "edit-policy-retro" },
     },
     validators: {
       title: combineValidators(
         required("A title is required."),
-        maxLength(200, "Title must be at most 200 characters."),
+        maxLength(500, "Title must be at most 500 characters."),
       ),
-      description: required("A description is required."),
-      riskLevel: required("A risk level is required."),
     },
     onSubmit: async (v) => {
-      const ciIds = v.ciIds.split(",").map((c) => c.trim()).filter(Boolean);
-      if (v.backoutNotApplicable === "yes" && !v.backoutReason.trim()) {
-        setLocalError("A backout plan marked not-applicable needs a reason.");
+      const patch: Partial<UpdateChangeRequest> = {};
+      const set = <K extends keyof Partial<UpdateChangeRequest>>(
+        key: K,
+        value: Partial<UpdateChangeRequest>[K],
+      ) => {
+        patch[key] = value;
+      };
+      if (v.title.trim() !== change.title) set("title", v.title.trim());
+      if (v.description.trim() !== change.description)
+        set("description", v.description.trim());
+      // The engine treats a null/absent value as "unchanged"
+      // (p_opt_str) — a set field cannot be cleared through update,
+      // so refuse the clear honestly instead of silently doing nothing.
+      if (v.riskLevel === "" && change.riskLevel !== null) {
+        notify(
+          "error",
+          "Risk level cannot be cleared once set — choose a level or leave it unchanged.",
+        );
         return;
       }
-      if (v.backoutNotApplicable === "no" && !v.backoutPlan.trim()) {
-        setLocalError("A backout plan is required unless explicitly not-applicable with a reason.");
+      const newRisk =
+        v.riskLevel === "" ? undefined : (v.riskLevel as ChangeRiskLevel);
+      if (newRisk !== undefined && newRisk !== change.riskLevel)
+        set("riskLevel", newRisk);
+      if (v.riskAssessment.trim() !== (change.riskAssessment ?? ""))
+        set("riskAssessment", v.riskAssessment.trim());
+      if (v.impactAssessment.trim() !== (change.impactAssessment ?? ""))
+        set("impactAssessment", v.impactAssessment.trim());
+      if (v.implementationPlan.trim() !== (change.implementationPlan ?? ""))
+        set("implementationPlan", v.implementationPlan.trim());
+      if (v.verificationPlan.trim() !== (change.verificationPlan ?? ""))
+        set("verificationPlan", v.verificationPlan.trim());
+      const na = v.backoutNotApplicable === "yes";
+      if (v.backoutPlan.trim() !== (change.backoutPlan ?? "") || na !== change.backoutNotApplicable)
+        set("backoutPlan", v.backoutPlan.trim());
+      if (na !== change.backoutNotApplicable)
+        set("backoutNotApplicable", na);
+      if (na && v.backoutReason.trim() !== (change.backoutNotApplicableReason ?? ""))
+        set("backoutNotApplicableReason", v.backoutReason.trim());
+      const ciIds = parseIds(v.ciIds);
+      if (ciIds.join(",") !== change.configurationItemIds.join(","))
+        set("configurationItemIds", ciIds);
+      const noCi = v.noCi === "yes";
+      if (noCi !== change.noCi) set("noCi", noCi);
+      if (noCi && v.noCiReason.trim() !== (change.noCiReason ?? ""))
+        set("noCiReason", v.noCiReason.trim());
+      // Same rule as risk: a cleared window is "unchanged" to the
+      // engine, so refuse the clear honestly.
+      if (
+        (v.start.trim() === "" ||
+          v.end.trim() === "" ||
+          v.tz.trim() === "") &&
+        (change.scheduledStart !== null ||
+          change.scheduledEnd !== null ||
+          change.windowTimezone !== null)
+      ) {
+        notify(
+          "error",
+          "The scheduled window cannot be cleared once set — pick a new window or leave it unchanged.",
+        );
         return;
       }
-      if (v.noCi === "yes" && !v.noCiReason.trim()) {
-        setLocalError("A change that touches no CI needs a reason.");
-        return;
+      const start =
+        v.start.trim() === "" ? undefined : new Date(v.start).toISOString();
+      const end =
+        v.end.trim() === "" ? undefined : new Date(v.end).toISOString();
+      const tz = v.tz.trim() === "" ? undefined : v.tz.trim();
+      if (start !== undefined && start !== change.scheduledStart)
+        set("scheduledStart", start);
+      if (end !== undefined && end !== change.scheduledEnd)
+        set("scheduledEnd", end);
+      if (tz !== undefined && tz !== change.windowTimezone)
+        set("windowTimezone", tz);
+      const newUnscheduled = v.unscheduled === "yes";
+      if (newUnscheduled !== change.unscheduled)
+        set("unscheduled", newUnscheduled);
+      if (isDraft) {
+        const newSteps = v.steps
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((title, i) => ({ title, position: i + 1 }));
+        const oldSteps = change.steps.map((s) => s.title).join("\n");
+        if (v.steps.trim() !== oldSteps)
+          set("steps", newSteps);
       }
-      if (v.noCi === "no" && ciIds.length === 0) {
-        setLocalError("List at least one affected CI reference, or mark the change as touching no CI with a reason.");
-        return;
-      }
-      if (v.scheduledStart && v.scheduledEnd) {
-        const start = new Date(v.scheduledStart);
-        const end = new Date(v.scheduledEnd);
-        if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end <= start) {
-          setLocalError("The scheduled window end must be after its start.");
+      if (v.replacePolicy === "yes") {
+        if (v.policyType === "none") {
+          notify("error", "A replacement policy needs a type — single, sequential or parallel.");
           return;
         }
+        const err = validatePolicyFields(
+          v.policyType,
+          v.policyDeciders,
+          v.policySteps,
+          v.policyExpiry,
+          approvers,
+        );
+        if (err) {
+          notify("error", err);
+          return;
+        }
+        set(
+          "policy",
+          buildPolicyFromFields(
+            v.policyType,
+            v.policyDeciders,
+            v.policySteps,
+            v.policyExpiry,
+            v.policyRetro,
+          ),
+        );
       }
-      if (isDesignPreview) {
-        notify("success", "Preview only — no backend change was made");
-        onSaved();
+      if (Object.keys(patch).length === 0) {
+        notify("error", "No changes to save.");
         return;
       }
-      const res = await getApi().updateChange({
-        number: change.number,
-        version: change.version,
-        title: v.title.trim(),
-        description: v.description.trim(),
-        riskLevel: v.riskLevel as ChangeRiskLevel,
-        riskAssessment: v.riskAssessment.trim(),
-        impactAssessment: v.impactAssessment.trim(),
-        implementationPlan: v.implementationPlan.trim(),
-        verificationPlan: v.verificationPlan.trim(),
-        backoutPlan:
-          v.backoutNotApplicable === "yes" ? null : v.backoutPlan.trim() || null,
-        backoutNotApplicable: v.backoutNotApplicable === "yes",
-        backoutNotApplicableReason:
-          v.backoutNotApplicable === "yes" ? v.backoutReason.trim() : null,
-        configurationItemIds: ciIds,
-        noCi: v.noCi === "yes",
-        noCiReason: v.noCi === "yes" ? v.noCiReason.trim() : null,
-        scheduledStart: v.scheduledStart
-          ? new Date(v.scheduledStart).toISOString()
-          : null,
-        scheduledEnd: v.scheduledEnd
-          ? new Date(v.scheduledEnd).toISOString()
-          : null,
-        windowTimezone: v.windowTimezone.trim() || null,
-        approvalPolicyId: v.approvalPolicyId.trim() || null,
-        assigneeId: v.assigneeId || null,
-        assignmentGroup: v.assignmentGroup.trim() || null,
-      });
-      if (!res.ok) {
-        notify("error", res.error.message);
-        return;
-      }
-      notify("success", `Change ${res.data.number} updated.`);
-      onSaved();
+      onSubmit(patch);
     },
   });
-  const unsaved = useUnsavedChanges(form.dirty);
-  const pastDraft = change.lifecycleState !== "draft";
-  const template = templates.find((t) => t.id === change.templateId) ?? null;
+  const isPendingApproval = change.lifecycleState === "pending-approval";
+  const approverHint =
+    approvers.length > 0
+      ? `Eligible deciders: ${approvers.map((u) => u.username).join(", ")}.`
+      : "No active users holding itsm.change:approve were found.";
   return (
-    <Dialog title={`Edit ${change.number}`} onClose={() => unsaved.requestLeave(onClose)} size="large">
+    <Dialog title={`Edit ${change.number}`} onClose={onClose}>
+      <p>
+        Edit {change.number}. Only fields you change are sent. State,
+        approval, execution, verification and rollback state, origin,
+        template and requester cannot be edited. Drafts may be edited
+        freely — after approval, edits to material fields (
+        {MATERIAL_FIELDS.join(", ")}) void the approval.
+      </p>
+      {isPendingApproval ? (
+        <p className="field-error" role="alert">
+          Material edits are refused while approval is pending — revoke
+          the approval first, or edit only non-material fields.
+        </p>
+      ) : null}
+      {change.changeType === "standard" && change.templateId ? (
+        <p className="form-note" role="note">
+          Standard change from template{" "}
+          {templates.find((t) => t.id === change.templateId)?.name ??
+            change.templateId}{" "}
+          (v{change.templateVersion ?? "—"}). Editing CI set, window or
+          steps away from the template may void pre-approval.
+        </p>
+      ) : null}
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
-        {localError ? (
-          <p className="field-error" role="alert">
-            {localError}
-          </p>
-        ) : null}
-        {pastDraft ? (
-          <p className="form-note" role="note">
-            This change is past Draft. Editing a material field (
-            {MATERIAL_FIELDS.join(", ")}) voids the approval — the
-            approval becomes revalidation-required and the execution gate
-            refuses until it is re-approved. The engine enforces this.
-          </p>
-        ) : null}
-        {template ? (
-          <p className="form-note" role="note">
-            Standard change from template {template.name} v
-            {change.templateVersion}. Editing the implementation plan,
-            CI set or window away from the template voids the
-            pre-approval and routes the instance as Normal.
-          </p>
-        ) : null}
         <TextField label="Title" required {...form.fieldProps("title")} />
-        <Textarea
-          label="Description"
-          required
-          rows={4}
-          {...form.fieldProps("description")}
-        />
+        <Textarea label="Description" rows={3} {...form.fieldProps("description")} />
         <Select
           label="Risk level"
-          required
-          options={CHANGE_RISK_LEVELS.map((r) => ({
-            value: r,
-            label: r,
-          }))}
+          hint="A change cannot be created without a risk level; the engine enforces this when approval is requested."
+          options={[
+            { value: "", label: "Not assessed" },
+            ...CHANGE_RISK_LEVELS.map((level) => ({
+              value: level,
+              label: changeRiskLabel(level),
+            })),
+          ]}
           {...form.fieldProps("riskLevel")}
         />
-        <Textarea label="Risk assessment" rows={3} {...form.fieldProps("riskAssessment")} />
-        <Textarea label="Impact assessment" rows={3} {...form.fieldProps("impactAssessment")} />
-        <Textarea label="Implementation plan" rows={5} {...form.fieldProps("implementationPlan")} />
-        <Textarea label="Verification plan" rows={3} {...form.fieldProps("verificationPlan")} />
+        <Textarea label="Risk assessment" rows={2} {...form.fieldProps("riskAssessment")} />
+        <Textarea label="Impact assessment" rows={2} {...form.fieldProps("impactAssessment")} />
+        <Textarea label="Implementation plan" rows={3} {...form.fieldProps("implementationPlan")} />
+        <Textarea label="Verification plan" rows={2} {...form.fieldProps("verificationPlan")} />
         <Textarea label="Backout plan" rows={3} {...form.fieldProps("backoutPlan")} />
         <Select
-          label="Backout plan not applicable?"
+          label="Backout not applicable"
           options={[
-            { value: "no", label: "No — a backout plan is provided above" },
-            { value: "yes", label: "Yes — no backout exists (reason required)" },
+            { value: "no", label: "No — a backout plan applies" },
+            { value: "yes", label: "Yes — no backout plan applies (reason required)" },
           ]}
           {...form.fieldProps("backoutNotApplicable")}
         />
         {form.values.backoutNotApplicable === "yes" ? (
-          <TextField
-            label="Backout not-applicable reason"
-            required
-            {...form.fieldProps("backoutReason")}
-          />
+          <TextField label="Backout not-applicable reason" required {...form.fieldProps("backoutReason")} />
         ) : null}
-        <TextField label="Affected CIs" hint="Comma-separated CI references." {...form.fieldProps("ciIds")} />
+        <TextField
+          label="Configuration item references"
+          hint="Comma-separated free-text references (e.g. core-sw-01). No CMDB yet."
+          {...form.fieldProps("ciIds")}
+        />
         <Select
-          label="This change touches no CI"
+          label="No CIs affected"
           options={[
-            { value: "no", label: "No — it touches the CIs above" },
-            { value: "yes", label: "Yes — no CI is touched (reason required)" },
+            { value: "no", label: "No — this change affects CIs" },
+            { value: "yes", label: "Yes — no CIs affected (reason required)" },
           ]}
           {...form.fieldProps("noCi")}
         />
         {form.values.noCi === "yes" ? (
           <TextField label="No-CI reason" required {...form.fieldProps("noCiReason")} />
         ) : null}
-        <TextField label="Scheduled start" type="datetime-local" {...form.fieldProps("scheduledStart")} />
-        <TextField label="Scheduled end" type="datetime-local" {...form.fieldProps("scheduledEnd")} />
-        <TextField label="Window timezone" {...form.fieldProps("windowTimezone")} />
-        <TextField label="Approval policy" {...form.fieldProps("approvalPolicyId")} />
+        <TextField label="Scheduled start" type="datetime-local" {...form.fieldProps("start")} />
+        <TextField label="Scheduled end" type="datetime-local" {...form.fieldProps("end")} />
+        <TextField label="Window timezone" hint="IANA timezone name, e.g. UTC or Asia/Kolkata." {...form.fieldProps("tz")} />
         <Select
-          label="Assignee"
-          placeholder="Unassigned"
-          options={assignable.map((u) => ({
-            value: u.username,
-            label: `${u.displayName} (${u.username})`,
-          }))}
-          {...form.fieldProps("assigneeId")}
+          label="Unscheduled"
+          hint="An unscheduled change executes directly from approved with no window. Flipping this keeps any stored window (ignored while unscheduled; re-used if flipped back)."
+          options={[
+            { value: "no", label: "No — scheduled, uses the window above" },
+            { value: "yes", label: "Yes — unscheduled, executes directly when approved" },
+          ]}
+          {...form.fieldProps("unscheduled")}
         />
-        <TextField label="Assignment group" {...form.fieldProps("assignmentGroup")} />
+        {isDraft ? (
+          <Textarea
+            label="Steps (one title per line)"
+            hint="Steps may only be edited while the change is a draft; the engine replaces the whole list."
+            rows={4}
+            {...form.fieldProps("steps")}
+          />
+        ) : (
+          <p className="form-note">
+            Steps can only be edited while the change is a draft.
+          </p>
+        )}
+        <Select
+          label="Replace approval policy"
+          options={[
+            { value: "no", label: "No — keep the stored policy" },
+            { value: "yes", label: "Yes — replace it" },
+          ]}
+          {...form.fieldProps("replacePolicy")}
+        />
+        {form.values.replacePolicy === "yes" ? (
+          <>
+            <Select
+              label="Approval policy"
+              options={[
+                { value: "none", label: "Select a policy type" },
+                { value: "single", label: changePolicyTypeLabel("single") },
+                { value: "sequential", label: changePolicyTypeLabel("sequential") },
+                { value: "parallel", label: changePolicyTypeLabel("parallel") },
+              ]}
+              {...form.fieldProps("policyType")}
+            />
+            {form.values.policyType === "single" ||
+            form.values.policyType === "parallel" ? (
+              <TextField
+                label="Deciders"
+                required
+                hint={`Comma-separated usernames. ${approverHint}`}
+                {...form.fieldProps("policyDeciders")}
+              />
+            ) : null}
+            {form.values.policyType === "sequential" ? (
+              <Textarea
+                label="Approval steps"
+                required
+                hint={`One step per line; each line is a comma-separated list of usernames. ${approverHint}`}
+                rows={3}
+                {...form.fieldProps("policySteps")}
+              />
+            ) : null}
+            {form.values.policyType !== "none" ? (
+              <>
+                <TextField
+                  label="Approval expiry (minutes)"
+                  hint="1–43200. Default 1440 (24 hours)."
+                  {...form.fieldProps("policyExpiry")}
+                />
+                {change.changeType === "emergency" ? (
+                  <Select
+                    label="Allows retrospective execution?"
+                    options={[
+                      { value: "no", label: "No — execute only after approval" },
+                      { value: "yes", label: "Yes — may execute before approval, then seek retrospective approval" },
+                    ]}
+                    {...form.fieldProps("policyRetro")}
+                  />
+                ) : null}
+              </>
+            ) : null}
+          </>
+        ) : null}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <Button type="button" onClick={() => unsaved.requestLeave(onClose)}>
+          <Button type="button" onClick={onClose}>
             Cancel
           </Button>
           <Button variant="primary" type="submit" loading={form.isSubmitting}>
@@ -3020,22 +4032,10 @@ function EditDialog({
           </Button>
         </div>
       </form>
-      <ConfirmDialog
-        open={unsaved.hasPendingNavigation}
-        title="Discard changes?"
-        description="You have unsaved changes. Closing will discard them."
-        confirmLabel="Discard changes"
-        onConfirm={unsaved.confirmLeave}
-        onCancel={unsaved.cancelLeave}
-      />
     </Dialog>
   );
 }
 
-/** Delete is soft-delete (reason required) with type-to-confirm, per
- *  the existing destructive-action pattern. The confirm button stays
- *  disabled until the change number is typed exactly AND a reason
- *  is entered. */
 function DeleteDialog({
   change,
   onClose,
@@ -3045,57 +4045,52 @@ function DeleteDialog({
   onClose: () => void;
   onConfirm: (reason: string) => void;
 }) {
-  const [typed, setTyped] = useState("");
-  const [reason, setReason] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const canConfirm = typed === change.number && reason.trim() !== "";
+  const form = useForm<{ reason: string; confirmation: string }>({
+    initialValues: { reason: "", confirmation: "" },
+    fields: {
+      reason: { label: "Reason", id: "delete-reason" },
+      confirmation: { label: "Type DELETE to confirm", id: "delete-confirm" },
+    },
+    validators: {
+      reason: required("A reason is required."),
+      confirmation: (value) =>
+        value.trim() === "DELETE"
+          ? undefined
+          : "Type DELETE to confirm.",
+    },
+    onSubmit: (v) => onConfirm(v.reason.trim()),
+  });
   return (
-    <Dialog title="Delete change?" onClose={onClose}>
+    <Dialog title={`Delete ${change.number}`} onClose={onClose}>
       <p>
-        Soft-delete {change.number}? The record is kept with a deletion
-        marker and excluded from lists unless deleted records are
-        explicitly requested. This cannot be undone from the UI.
+        Soft-delete {change.number} ({change.title})? The record is
+        retained as deleted and stops appearing in lists; it can be
+        restored by the engine later. Deletion is Admin-only and is
+        audited.
       </p>
-      <TextField
-        id="delete-confirm-text"
-        label={`Type “${change.number}” to confirm`}
-        hint="This must match exactly, including capitalisation."
-        value={typed}
-        onChange={(e) => setTyped(e.target.value)}
-        autoComplete="off"
-      />
-      <Textarea
-        id="delete-reason"
-        label="Reason"
-        required
-        hint="Why this change is being deleted."
-        rows={3}
-        value={reason}
-        onChange={(e) => setReason(e.target.value)}
-      />
-      {error ? (
-        <p className="field-error" role="alert">
-          {error}
-        </p>
-      ) : null}
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-        <Button type="button" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button
-          variant="danger"
-          disabled={!canConfirm}
-          onClick={() => {
-            if (!reason.trim()) {
-              setError("A reason is required to delete a change.");
-              return;
-            }
-            onConfirm(reason.trim());
-          }}
-        >
-          Delete change
-        </Button>
-      </div>
+      <form onSubmit={form.handleSubmit} noValidate>
+        <ValidationSummary errors={form.errorList} />
+        <Textarea
+          label="Reason"
+          required
+          rows={2}
+          {...form.fieldProps("reason")}
+        />
+        <TextField
+          label="Type DELETE to confirm"
+          required
+          autoComplete="off"
+          {...form.fieldProps("confirmation")}
+        />
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <Button type="button" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="danger" type="submit" loading={form.isSubmitting}>
+            Delete change
+          </Button>
+        </div>
+      </form>
     </Dialog>
   );
 }

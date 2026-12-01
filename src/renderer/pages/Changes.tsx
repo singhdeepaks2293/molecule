@@ -33,7 +33,9 @@ import { navigate } from "../lib/router";
 import type {
   ApiError,
   Change,
+  ChangeApprovalPolicy,
   ChangeRiskLevel,
+  ChangeStep,
   ChangeTemplate,
   ChangeType,
   Role,
@@ -46,19 +48,22 @@ import {
   PERM_CHANGE_READ,
   PERM_CHANGE_WRITE,
   PREVIEW_CHANGES,
-  assignableChangeUsers,
+  buildChangePolicy,
   changeApprovalLabel,
+  changeApproverUsers,
   changeExecutionLabel,
   changeLifecycleLabel,
+  changePolicyTypeLabel,
   changeRiskLabel,
   changeTypeLabel,
   changeVerificationLabel,
   formatDateTime,
   takePendingChangePrefill,
+  templateDeviation,
   type ChangePrefill,
 } from "../lib/itsm";
 
-function riskTone(r: string): "danger" | "warning" | "info" | "muted" {
+function riskTone(r: string | null): "danger" | "warning" | "info" | "muted" {
   if (r === "critical") return "danger";
   if (r === "high") return "warning";
   if (r === "medium") return "info";
@@ -93,6 +98,7 @@ function approvalTone(s: string): "info" | "warning" | "ok" | "muted" | "danger"
   switch (s) {
     case "pending":
     case "revalidation-required":
+    case "retrospective-pending":
       return "warning";
     case "approved":
       return "ok";
@@ -105,35 +111,19 @@ function approvalTone(s: string): "info" | "warning" | "ok" | "muted" | "danger"
   }
 }
 
-/** "HH:MM–HH:MM" ranges inside a template's allowedWindows strings.
- *  Returns null when nothing parseable is found — the UI then says
- *  the window cannot be checked automatically instead of guessing. */
-function parseAllowedRanges(allowedWindows: string[]): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
-  const re = /(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})/;
-  for (const w of allowedWindows) {
-    const m = re.exec(w);
-    if (!m) continue;
-    const start = Number(m[1]) * 60 + Number(m[2]);
-    const end = Number(m[3]) * 60 + Number(m[4]);
-    if (start < end) ranges.push([start, end]);
-  }
-  return ranges;
+/** One step title per line of the steps textarea. */
+function parseStepTitles(text: string): string[] {
+  return text
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
-function windowWithinAllowed(
-  startIso: string,
-  endIso: string,
-  allowedWindows: string[],
-): boolean | null {
-  const ranges = parseAllowedRanges(allowedWindows);
-  if (ranges.length === 0) return null;
-  const start = new Date(startIso);
-  const end = new Date(endIso);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
-  const startMin = start.getUTCHours() * 60 + start.getUTCMinutes();
-  const endMin = end.getUTCHours() * 60 + end.getUTCMinutes();
-  return ranges.some(([rStart, rEnd]) => startMin >= rStart && endMin <= rEnd);
+function parseUsernames(text: string): string[] {
+  return text
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 type CreateFormValues = {
@@ -148,6 +138,7 @@ type CreateFormValues = {
   riskAssessment: string;
   impactAssessment: string;
   implementationPlan: string;
+  stepsText: string;
   verificationPlan: string;
   backoutPlan: string;
   backoutNotApplicable: string;
@@ -158,19 +149,22 @@ type CreateFormValues = {
   scheduledStart: string;
   scheduledEnd: string;
   windowTimezone: string;
-  approvalPolicyId: string;
-  assigneeId: string;
-  assignmentGroup: string;
+  unscheduled: string;
+  policyType: string;
+  policyDeciders: string;
+  policySteps: string;
+  policyExpiryMinutes: string;
+  allowsRetrospective: string;
 };
 
 function CreateChangeForm({
-  assignable,
+  approvers,
   templates,
   prefill,
   onClose,
   onSubmit,
 }: {
-  assignable: UserSummary[];
+  approvers: UserSummary[];
   templates: ChangeTemplate[];
   prefill: ChangePrefill | null;
   onClose: () => void;
@@ -190,6 +184,7 @@ function CreateChangeForm({
       riskAssessment: "",
       impactAssessment: "",
       implementationPlan: "",
+      stepsText: "",
       verificationPlan: "",
       backoutPlan: "",
       backoutNotApplicable: "no",
@@ -200,15 +195,18 @@ function CreateChangeForm({
       scheduledStart: "",
       scheduledEnd: "",
       windowTimezone: "UTC",
-      approvalPolicyId: "",
-      assigneeId: "",
-      assignmentGroup: "",
+      unscheduled: "no",
+      policyType: "none",
+      policyDeciders: "",
+      policySteps: "",
+      policyExpiryMinutes: "1440",
+      allowsRetrospective: "no",
     },
     fields: {
       title: { label: "Title", id: "change-title" },
       description: { label: "Description", id: "change-description" },
       changeType: { label: "Change type", id: "change-type" },
-      origin: { label: "Origin", id: "change-origin" },
+      origin: { label: "Creation path", id: "change-origin" },
       incidentNumber: { label: "Incident number", id: "change-incident" },
       problemRef: { label: "Problem reference", id: "change-problem-ref" },
       templateId: { label: "Standard template", id: "change-template" },
@@ -216,6 +214,7 @@ function CreateChangeForm({
       riskAssessment: { label: "Risk assessment", id: "change-risk-assessment" },
       impactAssessment: { label: "Impact assessment", id: "change-impact-assessment" },
       implementationPlan: { label: "Implementation plan", id: "change-implementation-plan" },
+      stepsText: { label: "Implementation steps", id: "change-steps" },
       verificationPlan: { label: "Verification plan", id: "change-verification-plan" },
       backoutPlan: { label: "Backout plan", id: "change-backout-plan" },
       backoutNotApplicable: { label: "Backout not applicable", id: "change-backout-na" },
@@ -226,9 +225,12 @@ function CreateChangeForm({
       scheduledStart: { label: "Scheduled start", id: "change-window-start" },
       scheduledEnd: { label: "Scheduled end", id: "change-window-end" },
       windowTimezone: { label: "Window timezone", id: "change-window-tz" },
-      approvalPolicyId: { label: "Approval policy", id: "change-policy" },
-      assigneeId: { label: "Assignee", id: "change-assignee" },
-      assignmentGroup: { label: "Assignment group", id: "change-group" },
+      unscheduled: { label: "Unscheduled", id: "change-unscheduled" },
+      policyType: { label: "Approval policy", id: "change-policy" },
+      policyDeciders: { label: "Policy deciders", id: "change-policy-deciders" },
+      policySteps: { label: "Policy steps", id: "change-policy-steps" },
+      policyExpiryMinutes: { label: "Approval expiry (minutes)", id: "change-policy-expiry" },
+      allowsRetrospective: { label: "Allows retrospective execution", id: "change-policy-retro" },
     },
     validators: {
       title: combineValidators(
@@ -258,6 +260,13 @@ function CreateChangeForm({
         v.trim() === "" || v.trim().length > 100
           ? "Enter a valid IANA timezone name, e.g. UTC or Asia/Kolkata."
           : undefined,
+      policyExpiryMinutes: (v) => {
+        if (v.trim() === "") return undefined;
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 1 || n > 43200)
+          return "Expiry must be a whole number of minutes between 1 and 43200.";
+        return undefined;
+      },
     },
     onSubmit: (v) => {
       // Cross-field rules the per-field validators cannot see.
@@ -298,10 +307,8 @@ function CreateChangeForm({
         );
         return;
       }
-      if ((v.changeType === "normal" || v.changeType === "emergency") && !v.approvalPolicyId.trim()) {
-        setLocalError(
-          "Normal and Emergency changes need an approval policy selected before approval is requested.",
-        );
+      if (v.unscheduled === "yes" && (v.scheduledStart || v.scheduledEnd)) {
+        setLocalError("An unscheduled change must not carry a scheduled window — clear the window first.");
         return;
       }
       if (v.scheduledStart && v.scheduledEnd) {
@@ -309,6 +316,45 @@ function CreateChangeForm({
         const end = new Date(v.scheduledEnd);
         if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end <= start) {
           setLocalError("The scheduled window end must be after its start.");
+          return;
+        }
+      }
+      // Approval policy: required for Normal/Emergency (the engine
+      // refuses requestApproval without one); optional for Standard
+      // (the template pre-approval covers it).
+      if (
+        (v.changeType === "normal" || v.changeType === "emergency") &&
+        v.policyType === "none"
+      ) {
+        setLocalError(
+          "Normal and Emergency changes need an approval policy — the engine refuses to request approval without one.",
+        );
+        return;
+      }
+      if (v.policyType !== "none") {
+        if (v.policyType === "sequential") {
+          const steps = v.policySteps
+            .split("\n")
+            .map((line) => parseUsernames(line))
+            .filter((d) => d.length > 0);
+          if (steps.length === 0 || steps.length > 10) {
+            setLocalError("A sequential policy needs 1–10 steps, each with at least one decider.");
+            return;
+          }
+        } else {
+          const deciders = parseUsernames(v.policyDeciders);
+          if (deciders.length === 0 || deciders.length > 50) {
+            setLocalError("A single or parallel policy needs 1–50 deciders.");
+            return;
+          }
+        }
+        const unknown = policyDeciders(v).filter(
+          (d) => !approvers.some((u) => u.username === d),
+        );
+        if (unknown.length > 0) {
+          setLocalError(
+            `Deciders must be active users holding itsm.change:approve — unknown or ineligible: ${unknown.join(", ")}.`,
+          );
           return;
         }
       }
@@ -326,26 +372,37 @@ function CreateChangeForm({
   const activeTemplates = templates.filter((t) => t.active);
 
   // Deviation from the selected standard template (change doc §2
-  // path C): any deviation voids the pre-approval and routes the
-  // instance as Normal. Steps are compared exactly; the window is
-  // compared against parseable "HH:MM–HH:MM" ranges in the template's
-  // allowed windows (unparseable windows are reported as
-  // uncheckable, never guessed).
-  const stepsDiffer =
-    selectedTemplate !== null &&
-    form.values.implementationPlan.trim() !== "" &&
-    form.values.implementationPlan.trim() !== selectedTemplate.steps.join("\n");
-  const windowCheck =
-    selectedTemplate !== null &&
-    form.values.scheduledStart &&
-    form.values.scheduledEnd
-      ? windowWithinAllowed(
-          new Date(form.values.scheduledStart).toISOString(),
-          new Date(form.values.scheduledEnd).toISOString(),
-          selectedTemplate.allowedWindows ?? [],
-        )
+  // path C, engine `template_deviation`): any deviation voids the
+  // pre-approval and routes the instance as Normal. When no steps
+  // are typed, the engine copies the template steps, so the
+  // effective steps are the template's and there is no deviation.
+  const formSteps = parseStepTitles(form.values.stepsText);
+  const effectiveSteps =
+    formSteps.length > 0
+      ? formSteps.map((title) => ({ title }))
+      : (selectedTemplate?.steps.map((s) => ({ title: s.title })) ?? []);
+  const deviation =
+    selectedTemplate !== null
+      ? templateDeviation(selectedTemplate, {
+          configurationItemIds: form.values.ciIds
+            .split(",")
+            .map((c) => c.trim())
+            .filter(Boolean),
+          scheduledStart: form.values.scheduledStart
+            ? new Date(form.values.scheduledStart).toISOString()
+            : null,
+          scheduledEnd: form.values.scheduledEnd
+            ? new Date(form.values.scheduledEnd).toISOString()
+            : null,
+          steps: effectiveSteps,
+          riskLevel: (form.values.riskLevel || null) as ChangeRiskLevel | null,
+        })
       : null;
-  const deviates = stepsDiffer || windowCheck === false;
+
+  const approverHint =
+    approvers.length > 0
+      ? `Eligible deciders: ${approvers.map((u) => u.username).join(", ")}.`
+      : "No active users holding itsm.change:approve were found — add one before requesting approval.";
 
   return (
     <>
@@ -388,14 +445,14 @@ function CreateChangeForm({
           {...form.fieldProps("description")}
         />
         <Select
-          label="Origin"
+          label="Creation path"
           required
           options={[
             { value: "standalone", label: "Standalone" },
             { value: "incident", label: "From incident" },
             { value: "problem", label: "From problem (reference only — problems are Step 4)" },
           ]}
-          hint="How this change started. The origin is recorded as provenance and cannot be changed later."
+          hint="How this change started. The engine records the origin as provenance — it is derived, not typed, and cannot be changed later."
           {...form.fieldProps("origin")}
         />
         {form.values.origin === "incident" ? (
@@ -439,32 +496,18 @@ function CreateChangeForm({
                   Template v{selectedTemplate.version}:{" "}
                   {selectedTemplate.steps.length} steps · risk ceiling{" "}
                   {changeRiskLabel(selectedTemplate.riskLevel)} ·{" "}
-                  {selectedTemplate.allowedWindows?.length
-                    ? `allowed windows: ${selectedTemplate.allowedWindows.join("; ")}`
+                  {selectedTemplate.allowedWindows.length > 0
+                    ? `allowed windows: ${selectedTemplate.allowedWindows.map((w) => `${formatDateTime(w.start)} → ${formatDateTime(w.end)}`).join("; ")}`
                     : "no window restriction recorded"}
-                  {selectedTemplate.allowedCiScope
-                    ? ` · CI scope: ${selectedTemplate.allowedCiScope}`
-                    : ""}
-                  {selectedTemplate.preApprovedBy
-                    ? ` · pre-approved by ${selectedTemplate.preApprovedBy}`
+                  {selectedTemplate.allowedCiScope.length > 0
+                    ? ` · CI scope: ${selectedTemplate.allowedCiScope.join(", ")}`
                     : ""}
                 </p>
-                {deviates ? (
+                {deviation ? (
                   <p className="field-error" role="alert">
-                    Deviation from the template
-                    {stepsDiffer ? " — the implementation plan differs from the template steps" : ""}
-                    {windowCheck === false ? " — the scheduled window is outside the template's allowed windows" : ""}.
-                    A deviation voids the template pre-approval and this
-                    instance will route as a Normal change instead.
-                  </p>
-                ) : null}
-                {windowCheck === null &&
-                form.values.scheduledStart &&
-                form.values.scheduledEnd ? (
-                  <p className="form-note" role="note">
-                    The template's allowed windows could not be checked
-                    automatically — confirm the window above is inside
-                    them before submitting.
+                    Deviation from the template: {deviation}. A deviation
+                    voids the template pre-approval and this instance
+                    will route as a Normal change instead.
                   </p>
                 ) : null}
               </div>
@@ -472,13 +515,22 @@ function CreateChangeForm({
           </>
         ) : null}
         <Select
+          label="Scheduling"
+          options={[
+            { value: "no", label: "Scheduled — use the window below" },
+            { value: "yes", label: "Unscheduled — executes directly when approved, with no window" },
+          ]}
+          hint="An unscheduled change skips scheduling and executes directly from approved. Standard on-demand changes are the usual case, but any type may be unscheduled — this is also how an emergency change executes immediately for a retrospective approval."
+          {...form.fieldProps("unscheduled")}
+        />
+        <Select
           label="Risk level"
           required
           options={CHANGE_RISK_LEVELS.map((r) => ({
             value: r,
             label: changeRiskLabel(r),
           }))}
-          hint="Assessed by the requester. Critical requires a CAB policy — the engine checks the policy, not the judgement."
+          hint="Assessed by the requester. The engine requires an assessed risk before approval can be requested."
           {...form.fieldProps("riskLevel")}
         />
         <Textarea
@@ -503,6 +555,12 @@ function CreateChangeForm({
           {...form.fieldProps("implementationPlan")}
         />
         <Textarea
+          label="Implementation steps"
+          hint="One step title per line (optional). For a Standard change, leaving this blank copies the template steps; typing different steps is a template deviation."
+          rows={4}
+          {...form.fieldProps("stepsText")}
+        />
+        <Textarea
           label="Verification plan"
           required
           hint="The checks that will prove the change worked, and the evidence each produces (1–16 KiB)."
@@ -522,7 +580,7 @@ function CreateChangeForm({
             { value: "no", label: "No — a backout plan is provided above" },
             { value: "yes", label: "Yes — no backout exists (reason required)" },
           ]}
-          hint="e.g. a one-way data migration with no inverse. The reason is reviewed at approval, and the approval may refuse it."
+          hint="e.g. a one-way data migration with no inverse. The reason is reviewed at approval, and the approval may refuse it. Rollback is honestly not-supported for such a change."
           {...form.fieldProps("backoutNotApplicable")}
         />
         {form.values.backoutNotApplicable === "yes" ? (
@@ -571,35 +629,64 @@ function CreateChangeForm({
           hint="IANA timezone name for the window, e.g. UTC or Asia/Kolkata."
           {...form.fieldProps("windowTimezone")}
         />
-        <TextField
+        <Select
           label="Approval policy"
           required={
             form.values.changeType === "normal" ||
             form.values.changeType === "emergency"
           }
-          hint="Policy id or name. Required for Normal and Emergency changes; optional for Standard (template default)."
-          placeholder="e.g. sequential-two-approvers"
-          {...form.fieldProps("approvalPolicyId")}
+          options={[
+            { value: "none", label: "None — add a policy before requesting approval" },
+            { value: "single", label: changePolicyTypeLabel("single") },
+            { value: "sequential", label: changePolicyTypeLabel("sequential") },
+            { value: "parallel", label: changePolicyTypeLabel("parallel") },
+          ]}
+          hint="The approval policy is an inline rule, not a stored policy id: who decides, in what order, and when it expires. Quorum policies are not available (deferred by the engine). For Standard changes the template pre-approval covers the instance, so no policy is needed unless the instance deviates."
+          {...form.fieldProps("policyType")}
         />
-        <Select
-          label="Assignee"
-          placeholder="Unassigned"
-          options={assignable.map((u) => ({
-            value: u.username,
-            label: `${u.displayName} (${u.username})`,
-          }))}
-          hint="Only active users holding itsm.change:write can be assigned — the engine enforces this."
-          {...form.fieldProps("assigneeId")}
-        />
-        <TextField
-          label="Assignment group"
-          hint="Optional group name (at most 100 characters)."
-          {...form.fieldProps("assignmentGroup")}
-        />
+        {form.values.policyType === "single" ||
+        form.values.policyType === "parallel" ? (
+          <TextField
+            label="Deciders"
+            required
+            hint={`Comma-separated usernames. ${approverHint}`}
+            placeholder="approver-1, approver-2"
+            {...form.fieldProps("policyDeciders")}
+          />
+        ) : null}
+        {form.values.policyType === "sequential" ? (
+          <Textarea
+            label="Approval steps"
+            required
+            hint={`One step per line; each line is a comma-separated list of usernames for that step. ${approverHint}`}
+            rows={3}
+            placeholder={"approver-1\napprover-2"}
+            {...form.fieldProps("policySteps")}
+          />
+        ) : null}
+        {form.values.policyType !== "none" ? (
+          <TextField
+            label="Approval expiry (minutes)"
+            hint="How long the approval stays pending before it expires (1–43200). Default 1440 (24 hours)."
+            {...form.fieldProps("policyExpiryMinutes")}
+          />
+        ) : null}
+        {form.values.changeType === "emergency" &&
+        form.values.policyType !== "none" ? (
+          <Select
+            label="Allows retrospective execution?"
+            options={[
+              { value: "no", label: "No — execute only after approval" },
+              { value: "yes", label: "Yes — may execute before approval, then seek retrospective approval" },
+            ]}
+            hint="Emergency only. Without this, executing before approval is recorded as a policy violation — it is never presented as approved."
+            {...form.fieldProps("allowsRetrospective")}
+          />
+        ) : null}
         <p className="form-note">
           {isDesignPreview
             ? "Design preview: creating adds a preview row only. No backend change is made."
-            : "Creating a change writes a real record to the ITSM engine as a draft. Approval, scheduling and execution are separate steps on the change detail page."}
+            : "Creating a change writes a real record to the ITSM engine as a draft. Approval, scheduling and execution are separate steps on the change detail page. Changes have no assignee — the requester owns the record."}
         </p>
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <Button type="button" onClick={requestClose}>
@@ -622,6 +709,36 @@ function CreateChangeForm({
   );
 }
 
+/** All deciders named by the policy form (both shapes). */
+function policyDeciders(v: CreateFormValues): string[] {
+  if (v.policyType === "sequential") {
+    return v.policySteps
+      .split("\n")
+      .flatMap((line) => parseUsernames(line));
+  }
+  return parseUsernames(v.policyDeciders);
+}
+
+function buildPolicy(v: CreateFormValues): ChangeApprovalPolicy | undefined {
+  if (v.policyType === "none") return undefined;
+  const type = v.policyType as "single" | "sequential" | "parallel";
+  const expiry = Number(v.policyExpiryMinutes) || 1440;
+  const steps =
+    type === "sequential"
+      ? v.policySteps
+          .split("\n")
+          .map((line) => parseUsernames(line))
+          .filter((d) => d.length > 0)
+      : [];
+  return buildChangePolicy(
+    type,
+    parseUsernames(v.policyDeciders),
+    steps,
+    expiry,
+    v.allowsRetrospective === "yes",
+  );
+}
+
 export function ChangesPage() {
   const { notify } = useToast();
   const [realRows, setRealRows] = useState<Change[]>([]);
@@ -640,8 +757,8 @@ export function ChangesPage() {
   const canRead = isDesignPreview || hasPermission(PERM_CHANGE_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
-  const assignable = useMemo(
-    () => assignableChangeUsers(users, roles),
+  const approvers = useMemo(
+    () => changeApproverUsers(users, roles),
     [users, roles],
   );
 
@@ -665,7 +782,7 @@ export function ChangesPage() {
     ]);
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
-    if (templatesRes.ok) setTemplates(templatesRes.data);
+    if (templatesRes.ok) setTemplates(templatesRes.data.templates);
     setLoading(false);
   }, []);
 
@@ -695,6 +812,8 @@ export function ChangesPage() {
         : values.origin === "problem"
           ? "problem"
           : "standalone";
+    const policy = buildPolicy(values);
+    const steps = parseStepTitles(values.stepsText).map((title) => ({ title }));
     const base = {
       title: values.title.trim(),
       description: values.description.trim(),
@@ -724,13 +843,26 @@ export function ChangesPage() {
         ? new Date(values.scheduledEnd).toISOString()
         : undefined,
       windowTimezone: values.windowTimezone.trim() || undefined,
-      approvalPolicyId: values.approvalPolicyId.trim() || undefined,
-      assigneeId: values.assigneeId || undefined,
-      assignmentGroup: values.assignmentGroup.trim() || undefined,
+      unscheduled: values.unscheduled === "yes" ? true : undefined,
+      policy,
+      steps: steps.length > 0 ? steps : undefined,
     };
     if (isDesignPreview) {
       const now = new Date().toISOString();
       const number = `CHG-${String(previewRows.length + 1).padStart(6, "0")}`;
+      const previewSteps: ChangeStep[] = steps.map((s, i) => ({
+        id: `preview-step-${i + 1}`,
+        position: i + 1,
+        title: s.title,
+        ciId: null,
+        action: "",
+        expectedOutcome: "",
+        state: "pending",
+        dryRunSupported: true,
+        backupSupported: true,
+        lockoutRisk: false,
+        detail: "",
+      }));
       setPreviewRows((prev) => [
         {
           ...PREVIEW_CHANGES[0],
@@ -762,13 +894,26 @@ export function ChangesPage() {
           scheduledStart: base.scheduledStart ?? null,
           scheduledEnd: base.scheduledEnd ?? null,
           windowTimezone: base.windowTimezone ?? null,
+          unscheduled: base.unscheduled ?? false,
           lifecycleState: "draft",
           approvalState: "not-required",
-          approvalInstance: null,
+          approval: null,
           approvalInstanceId: null,
-          approvalPolicyId: base.approvalPolicyId ?? null,
-          assigneeId: base.assigneeId ?? null,
-          assignmentGroup: base.assignmentGroup ?? null,
+          approvalPolicy: policy ?? {},
+          steps: previewSteps,
+          links:
+            origin === "incident"
+              ? [
+                  {
+                    id: "preview-link-new",
+                    targetType: "incident" as const,
+                    targetId: values.incidentNumber.trim(),
+                    linkType: "fixed-by-change" as const,
+                    createdBy: "preview",
+                    createdAt: now,
+                  },
+                ]
+              : [],
           createdAt: now,
           updatedAt: now,
         },
@@ -789,11 +934,10 @@ export function ChangesPage() {
           })
         : await api.createChange({
             ...base,
-            origin,
             templateId:
               changeType === "standard" ? values.templateId : undefined,
-            linkedProblemIds:
-              origin === "problem" ? [values.problemRef.trim()] : undefined,
+            problemId:
+              origin === "problem" ? values.problemRef.trim() : undefined,
           });
     if (!res.ok) {
       notify("error", res.error.message);
@@ -804,14 +948,6 @@ export function ChangesPage() {
     setPrefill(null);
     navigate(`/app/changes/${res.data.number}`);
   };
-
-  const assigneeOptions = useMemo(() => {
-    const values = new Set<string>();
-    rows.forEach((r) => {
-      if (r.assigneeId) values.add(r.assigneeId);
-    });
-    return [...values].sort();
-  }, [rows]);
 
   const columns: Column<Change>[] = [
     {
@@ -885,7 +1021,7 @@ export function ChangesPage() {
       key: "risk",
       header: "Risk",
       sortable: true,
-      sortValue: (r) => r.riskLevel,
+      sortValue: (r) => r.riskLevel ?? "",
       render: (r) => (
         <Badge tone={riskTone(r.riskLevel)}>
           {changeRiskLabel(r.riskLevel)}
@@ -901,14 +1037,17 @@ export function ChangesPage() {
       render: (r) =>
         r.scheduledStart
           ? `${formatDateTime(r.scheduledStart)} → ${formatDateTime(r.scheduledEnd)}${r.windowTimezone ? ` (${r.windowTimezone})` : ""}`
-          : "Unscheduled",
+          : r.unscheduled
+            ? "Unscheduled (on-demand)"
+            : "Unscheduled",
     },
     {
-      key: "assignee",
-      header: "Assignee",
+      key: "requester",
+      header: "Requester",
       sortable: true,
-      sortValue: (r) => r.assigneeId ?? "",
-      render: (r) => r.assigneeId ?? r.assignmentGroup ?? "Unassigned",
+      sortValue: (r) => r.requesterId,
+      hideable: true,
+      render: (r) => r.requesterId,
     },
     {
       key: "created",
@@ -932,7 +1071,7 @@ export function ChangesPage() {
     <div>
       <PageHeader
         title="Changes"
-        description="Native change records managed by the Molecule ITSM engine. Lifecycle, approval, execution and verification are four separate states — a change is never reduced to a single status."
+        description="Native change records managed by the Molecule ITSM engine. Lifecycle, approval, execution and verification are four separate states — a change is never reduced to a single status. Changes have no assignee: the requester owns the record."
         actions={
           <Button
             variant="primary"
@@ -989,7 +1128,7 @@ export function ChangesPage() {
           rowKey={(r) => r.number}
           searchPlaceholder="Search changes"
           searchText={(r) =>
-            `${r.number} ${r.title} ${r.changeType} ${r.riskLevel} ${r.assigneeId ?? ""} ${r.assignmentGroup ?? ""}`
+            `${r.number} ${r.title} ${r.changeType} ${r.riskLevel ?? ""} ${r.requesterId}`
           }
           emptyTitle="No changes yet"
           emptyDescription="No change records exist yet. Create the first one to start planning a controlled change."
@@ -1032,13 +1171,13 @@ export function ChangesPage() {
                 value: r,
                 label: changeRiskLabel(r),
               })),
-              getValue: (r) => r.riskLevel,
+              getValue: (r) => r.riskLevel ?? "",
             },
             {
-              key: "assignee",
-              label: "Assignee",
-              options: assigneeOptions,
-              getValue: (r) => r.assigneeId ?? "",
+              key: "requester",
+              label: "Requester",
+              options: [...new Set(rows.map((r) => r.requesterId))].sort(),
+              getValue: (r) => r.requesterId,
             },
           ]}
           selectable
@@ -1056,7 +1195,7 @@ export function ChangesPage() {
           size="large"
         >
           <CreateChangeForm
-            assignable={assignable}
+            approvers={approvers}
             templates={templates}
             prefill={prefill}
             onClose={() => {
