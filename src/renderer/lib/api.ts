@@ -141,7 +141,9 @@ import {
   type SearchReindexResult,
   type SearchStatus,
   type IntegrationAdapter,
+  type IntegrationAdapterProfile,
   type IntegrationCapability,
+  type IntegrationDefaultMapping,
   type IntegrationConnectionTest,
   type IntegrationCorrelation,
   type IntegrationDryRun,
@@ -452,6 +454,12 @@ export interface RendererApi {
   // review items. The poller is inbound-only; no outbound send path
   // and no webhook listener ship in Step 7. -----
   listAdapters(): Promise<ApiResult<IntegrationAdapter[]>>;
+  // ----- ITSM Step 8: platform adapters (pass-throughs; the engine
+  // is the authority, rust/src/itsm_step8.rs). Profiles and default
+  // mappings are read-only; the poller stays inbound-only and no
+  // webhook listener ships. -----
+  getAdapterProfile(adapterKey: string): Promise<ApiResult<IntegrationAdapterProfile>>;
+  getAdapterDefaultMapping(adapterKey: string, aggregate?: string): Promise<ApiResult<IntegrationDefaultMapping>>;
   createIntegrationInstance(req: Omit<CreateIntegrationInstanceRequest, "sessionId">): Promise<ApiResult<IntegrationInstance>>;
   listIntegrationInstances(includeDeleted?: boolean): Promise<ApiResult<IntegrationInstance[]>>;
   getIntegrationInstance(instanceId: string): Promise<ApiResult<IntegrationInstance>>;
@@ -1976,6 +1984,18 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         const res = await bridge!.listAdapters({ sessionId: s });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data.adapters);
+      }),
+    getAdapterProfile: (adapterKey) =>
+      authed<IntegrationAdapterProfile>(null as unknown as IntegrationAdapterProfile, async (s) => {
+        const res = await bridge!.getAdapterProfile({ sessionId: s, adapterKey });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getAdapterDefaultMapping: (adapterKey, aggregate) =>
+      authed<IntegrationDefaultMapping>(null as unknown as IntegrationDefaultMapping, async (s) => {
+        const res = await bridge!.getAdapterDefaultMapping({ sessionId: s, adapterKey, aggregate });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
       }),
     createIntegrationInstance: (req) =>
       authed<IntegrationInstance>(null as unknown as IntegrationInstance, async (s) => {

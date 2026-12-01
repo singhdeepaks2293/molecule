@@ -715,6 +715,8 @@ export type MoleculeMethod =
   | "search.mappings.list"
   | "search.mappings.update"
   | "integration.adapters.list"
+  | "integration.adapter.profile"
+  | "integration.adapter.defaultMapping"
   | "integration.instance.create"
   | "integration.instance.list"
   | "integration.instance.get"
@@ -1030,6 +1032,8 @@ export interface MoleculeApi {
   // client crate yet — OPEN-7-1); verifiable connections run against
   // loopback stubs only. -----
   listAdapters(req: { sessionId: string }): Promise<ApiResult<{ adapters: IntegrationAdapter[] }>>;
+  getAdapterProfile(req: { sessionId: string; adapterKey: string }): Promise<ApiResult<IntegrationAdapterProfile>>;
+  getAdapterDefaultMapping(req: { sessionId: string; adapterKey: string; aggregate?: string }): Promise<ApiResult<IntegrationDefaultMapping>>;
   createIntegrationInstance(req: CreateIntegrationInstanceRequest): Promise<ApiResult<IntegrationInstance>>;
   listIntegrationInstances(req: { sessionId: string; includeDeleted?: boolean }): Promise<ApiResult<{ instances: IntegrationInstance[] }>>;
   getIntegrationInstance(req: { sessionId: string; instanceId: string }): Promise<ApiResult<IntegrationInstance>>;
@@ -1828,9 +1832,10 @@ export interface SearchMapping {
 /* authority; the shapes below are the verified live-handler shapes   */
 /* (9 stdio integration tests, rust/tests/itsm_step7_tests.rs).       */
 /*                                                                     */
-/* - Registry: 10 adapters; only `generic-rest` is `implemented` in   */
-/*   Step 7. The 8 platform adapters are registered `not-implemented` */
-/*   (Step 8, D-12 order); custom SDK is post-v1 (S-09).              */
+/* - Registry: 10 adapters; `generic-rest` is `implemented` in Step 7
+ *   and the 7 Step 8 platform adapters are `implemented` in Step 8
+ *   (migration v10); SMAX stays `not-implemented`, gated (S-08), and
+ *   custom SDK is post-v1 (S-09).                                 */
 /* - Capability states are spec §6.2 verbatim (7 states); `unknown`   */
 /*   never renders as supported and never permits a write.             */
 /* - Secrets are references only (`authSecretId`); values are never   */
@@ -1852,6 +1857,68 @@ export interface IntegrationAdapter {
   eventTypes: string[];
   implementation: "implemented" | "not-implemented";
   notes: string;
+}
+
+/** One auth method a Step 8 platform adapter accepts (profile data
+ *  only — header shapes and secret *forms*, never values). */
+export interface IntegrationAuthMethod {
+  method: string;
+  header: string;
+  secretForm: string;
+  notes: string;
+}
+
+/** One capability declaration in a Step 8 adapter profile (spec §6.2
+ *  state + dossier basis; `limits` lists the limits — there is no
+ *  `partial` state). */
+export interface IntegrationCapabilityDecl {
+  capability: string;
+  state: string;
+  basis: string;
+  limits: string[];
+}
+
+/** Full per-platform adapter profile
+ *  (`integration.adapter.profile`, Step 8, `rust/src/itsm_step8.rs`).
+ *  `dossierCapabilities` is populated only for the gated SMAX adapter
+ *  (dossier findings for display; the adapter itself is gated). */
+export interface IntegrationAdapterProfile {
+  adapterKey: string;
+  name: string;
+  adapterVersion: string;
+  apiVersions: string[];
+  minApiVersion: string;
+  implementation: "implemented" | "not-implemented";
+  gated: boolean;
+  gateReason: string | null;
+  authMethods: IntegrationAuthMethod[];
+  listPath: string;
+  testPath: string;
+  pagination: string;
+  pageSize: number;
+  envelopeKeys: string[];
+  acceptHeader: string | null;
+  defaultRetryAfterSeconds: number;
+  errorNotes: string;
+  rateLimitNotes: string;
+  capabilities: IntegrationCapabilityDecl[];
+  dossierCapabilities: IntegrationCapabilityDecl[];
+  conditions: string;
+  dossierBasis: string;
+  confidence: string;
+}
+
+/** Default incident mapping for a Step 8 adapter
+ *  (`integration.adapter.defaultMapping`). A starting template, not
+ *  a verified schema — field names, choice values, and statuses are
+ *  per-tenant; unmapped enum values are flagged, never guessed. */
+export interface IntegrationDefaultMapping {
+  adapterKey: string;
+  aggregate: string;
+  definition: IntegrationMappingDefinition;
+  basis: string;
+  confidence: string;
+  note: string;
 }
 
 export interface IntegrationInstance {
@@ -1891,7 +1958,7 @@ export interface CreateIntegrationInstanceRequest {
   baseUrl: string;
   apiVersion: string;
   deployment?: string;
-  authMethod?: "api-key" | "bearer" | "basic";
+  authMethod?: "api-key" | "bearer" | "basic" | "ar-jwt" | "rest-api-key" | "samanage";
   authSecretId?: string;
   allowPlaintextLoopback?: boolean;
 }

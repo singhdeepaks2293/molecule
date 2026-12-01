@@ -21,6 +21,7 @@ import { useToast } from "../lib/toast";
 import type {
   ApiError,
   IntegrationAdapter,
+  IntegrationAdapterProfile,
   IntegrationCapability,
   IntegrationConnectionTest,
   IntegrationCorrelation,
@@ -47,7 +48,14 @@ import {
 import { formatDateTime } from "../lib/itsm";
 
 const AGGREGATES = ["incident", "change", "problem", "request", "ci", "knowledge"] as const;
-const CANONICAL_INCIDENT_FIELDS = ["title", "description", "status", "priority", "category", "assignee", "reporter", "source"];
+// Adapters with a Step 8 profile (integration.adapter.profile). The
+// Step 7 generic-rest adapter and the post-v1 custom SDK have no
+// Step 8 profile, so the registry shows no profile button for them.
+const STEP8_ADAPTER_KEYS = new Set(["servicenow", "helix", "jira", "manageengine", "ivanti", "freshservice", "smax", "solarwinds"]);
+// Canonical incident fields the engine accepts (rust/src/itsm_step7.rs
+// `canonical_fields`); "status" is not one of them — the incident
+// lifecycle field is "lifecycleState" (Step 8 default mappings use it).
+const CANONICAL_INCIDENT_FIELDS = ["title", "description", "priority", "urgency", "impact", "category", "lifecycleState", "assignee", "reporter"];
 
 function prettyJson(value: unknown): string {
   try {
@@ -79,6 +87,13 @@ export function IntegrationsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [adapters, setAdapters] = useState<IntegrationAdapter[]>([]);
+  // Step 8 adapter profile shown in the adapters tab (read-only).
+  const [profileKey, setProfileKey] = useState<string | null>(null);
+  const [profile, setProfile] = useState<IntegrationAdapterProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  // Step 8 profile for the adapter picked in the create dialog, so
+  // the auth-method list only offers what that adapter supports.
+  const [draftProfile, setDraftProfile] = useState<IntegrationAdapterProfile | null>(null);
   const [instances, setInstances] = useState<IntegrationInstance[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [instance, setInstance] = useState<IntegrationInstance | null>(null);
@@ -192,6 +207,58 @@ export function IntegrationsPage() {
     setOpenApiResult(null);
   };
 
+  const loadProfile = useCallback(async (adapterKey: string) => {
+    setProfileKey(adapterKey);
+    setProfileLoading(true);
+    const res = await getApi().getAdapterProfile(adapterKey);
+    setProfileLoading(false);
+    if (!res.ok) {
+      notify("error", `Could not load the adapter profile: ${res.error.message}`);
+      setProfile(null);
+      return;
+    }
+    setProfile(res.data);
+  }, [notify]);
+
+  // Keep the create dialog's auth list honest: only the methods the
+  // picked adapter actually supports (Step 8 profiles).
+  useEffect(() => {
+    if (!showCreate) {
+      setDraftProfile(null);
+      return;
+    }
+    let cancelled = false;
+    void getApi().getAdapterProfile(draftAdapter).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setDraftProfile(res.data);
+        if (res.data.authMethods.length > 0 && !res.data.authMethods.some((m) => m.method === draftAuth)) {
+          setDraftAuth(res.data.authMethods[0].method);
+        }
+      } else {
+        setDraftProfile(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showCreate, draftAdapter]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const loadDefaultMapping = async () => {
+    if (!selectedId || !instance) return;
+    setBusy(true);
+    const res = await getApi().getAdapterDefaultMapping(instance.adapterKey, "incident");
+    setBusy(false);
+    if (!res.ok) {
+      notify("error", `No default incident mapping for this adapter: ${res.error.message}`);
+      return;
+    }
+    setMapAggregate("incident");
+    setMapFields(res.data.definition.fields);
+    setMapErrors([]);
+    notify("info", `Default incident mapping loaded (${res.data.basis}; ${res.data.confidence} confidence). Confirm field names and choice values against your tenant, then validate.`);
+  };
+
   const createInstance = async () => {
     if (!draftName.trim() || !draftBaseUrl.trim()) {
       notify("error", "A display name and a base URL are required.");
@@ -203,7 +270,7 @@ export function IntegrationsPage() {
       displayName: draftName.trim(),
       baseUrl: draftBaseUrl.trim(),
       apiVersion: draftApiVersion.trim(),
-      authMethod: draftAuth as "api-key" | "bearer" | "basic",
+      authMethod: draftAuth as "api-key" | "bearer" | "basic" | "ar-jwt" | "rest-api-key" | "samanage",
       authSecretId: draftSecret.trim() || undefined,
       allowPlaintextLoopback: draftLoopback,
     });
@@ -476,7 +543,7 @@ export function IntegrationsPage() {
     <div>
       <PageHeader
         title="Integrations"
-        description="External ITSM adapters, connections, mappings, sync and manual review. The poller is inbound-only; imported records are external-owned read-only mirrors until a direction is declared. No platform adapter is implemented yet — only the generic REST/OpenAPI adapter is live; the eight platform adapters are registered for Step 8."
+        description="External ITSM adapters, connections, mappings, sync and manual review. The poller is inbound-only; imported records are external-owned read-only mirrors until a direction is declared. Step 8 implements the seven platform adapters (ServiceNow, Helix, Jira, ManageEngine, Ivanti, Freshservice, SolarWinds); SMAX stays gated and the generic REST/OpenAPI adapter remains live. Nothing is verified against a live tenant."
       />
       {!canAdmin && !canSync && (
         <Card>
@@ -746,10 +813,13 @@ export function IntegrationsPage() {
       {tab === "adapters" && (
         <div>
           <p>
-            One versioned adapter interface; no adapter runs without registration. Only{" "}
-            <span className="mono">generic-rest</span> is implemented in Step 7 — the eight platform adapters are
-            registered for Step 8 (ServiceNow, Helix, Jira, ManageEngine, Ivanti, Freshservice, SMAX, SolarWinds, in
-            that order). Custom third-party adapters are post-v1 (S-09).
+            One versioned adapter interface; no adapter runs without registration. Step 8 implements the seven platform
+            adapters (ServiceNow, Helix, Jira, ManageEngine, Ivanti, Freshservice, SolarWinds, in D-12 order) alongside{" "}
+            <span className="mono">generic-rest</span> from Step 7. OpenText SMAX stays{" "}
+            <span className="mono">not-implemented</span> — gated (S-08) until a version is pinned from verified
+            documentation. Custom third-party adapters are post-v1 (S-09). Nothing here is verified against a live
+            tenant: dossier findings are <span className="mono">supported_untested</span> until a probe against your
+            instance promotes them.
           </p>
           <DataTable<IntegrationAdapter>
             columns={[
@@ -765,12 +835,115 @@ export function IntegrationsPage() {
                 ),
               },
               { key: "notes", header: "Notes", render: (a) => a.notes },
+              {
+                key: "profile",
+                header: "Profile",
+                render: (a) =>
+                  STEP8_ADAPTER_KEYS.has(a.adapterKey) ? (
+                    <Button
+                      variant="secondary"
+                      disabled={profileLoading && profileKey === a.adapterKey}
+                      onClick={() => {
+                        if (profileKey === a.adapterKey && profile) {
+                          setProfile(null);
+                          setProfileKey(null);
+                        } else {
+                          void loadProfile(a.adapterKey);
+                        }
+                      }}
+                    >
+                      {profileKey === a.adapterKey && profile ? "Hide profile" : "View profile"}
+                    </Button>
+                  ) : (
+                    <span style={{ color: "var(--color-muted, #888)" }}>—</span>
+                  ),
+              },
             ]}
             rows={adapters}
             rowKey={(a) => a.adapterKey}
             emptyTitle="No adapters registered"
             emptyDescription="The adapter registry is empty — this should not happen."
           />
+          {profileKey && profile && (
+            <div style={{ marginTop: 16 }}>
+            <Card title={`${profile.name} — adapter profile`}>
+              {profile.gated && profile.gateReason && (
+                <p style={{ color: "var(--color-warning, #a60)" }}>
+                  Gated — not implemented: {profile.gateReason}
+                </p>
+              )}
+              <p>
+                Adapter v{profile.adapterVersion} · API floor <span className="mono">{profile.minApiVersion}</span>{" "}
+                · API versions: {profile.apiVersions.join(", ") || "—"} · List{" "}
+                <span className="mono">{profile.listPath || "—"}</span> · Test{" "}
+                <span className="mono">{profile.testPath || "—"}</span> · Pagination {profile.pagination} (page{" "}
+                {profile.pageSize}){profile.acceptHeader && (
+                  <> · Accept <span className="mono">{profile.acceptHeader}</span></>
+                )}
+              </p>
+              {profile.conditions && <p>Conditions: {profile.conditions}</p>}
+              <p>
+                Basis: {profile.dossierBasis} · confidence {profile.confidence}. Default 429 retry:{" "}
+                {profile.defaultRetryAfterSeconds}s. {profile.rateLimitNotes}
+              </p>
+              {profile.errorNotes && <p>Errors: {profile.errorNotes}</p>}
+              {profile.authMethods.length > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  <strong>Auth methods</strong>
+                  <ul>
+                    {profile.authMethods.map((m) => (
+                      <li key={m.method}>
+                        <span className="mono">{m.method}</span> — <span className="mono">{m.header}</span> · secret{" "}
+                        <span className="mono">{m.secretForm}</span> · {m.notes}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {profile.capabilities.length > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  <strong>Capabilities</strong>
+                  <ul>
+                    {profile.capabilities.map((c) => (
+                      <li key={c.capability}>
+                        <span className="mono">{c.capability}</span> —{" "}
+                        <Badge tone={c.state === "supported_verified" ? "ok" : c.state === "supported_untested" ? "info" : "muted"}>
+                          {c.state}
+                        </Badge>{" "}
+                        ({c.basis}
+                        {c.limits.length > 0 ? `; ${c.limits.join("; ")}` : ""})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {profile.dossierCapabilities.length > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  <strong>Dossier capabilities (for display only — adapter gated)</strong>
+                  <ul>
+                    {profile.dossierCapabilities.map((c) => (
+                      <li key={c.capability}>
+                        <span className="mono">{c.capability}</span> — {c.state} ({c.basis}
+                        {c.limits.length > 0 ? `; ${c.limits.join("; ")}` : ""})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setProfile(null);
+                    setProfileKey(null);
+                  }}
+                >
+                  Close profile
+                </Button>
+              </div>
+            </Card>
+            </div>
+          )}
         </div>
       )}
 
@@ -790,11 +963,18 @@ export function IntegrationsPage() {
           label="Auth method"
           value={draftAuth}
           onChange={(e) => setDraftAuth(e.target.value)}
-          options={[
-            { value: "api-key", label: "API key" },
-            { value: "bearer", label: "Bearer token" },
-            { value: "basic", label: "Basic" },
-          ]}
+          options={
+            draftProfile
+              ? draftProfile.authMethods.map((m) => ({
+                  value: m.method,
+                  label: `${m.method} — ${m.header}`,
+                }))
+              : [
+                  { value: "api-key", label: "API key" },
+                  { value: "bearer", label: "Bearer token" },
+                  { value: "basic", label: "Basic" },
+                ]
+          }
         />
         <TextField
           id="new-secret"
@@ -829,6 +1009,17 @@ export function IntegrationsPage() {
           Writes into a field the target does not own are refused at validation time (S-01). Approval, execution and
           verification state can never be inbound-updatable (S-03).
         </p>
+        {instance && instance.adapterKey !== "generic-rest" && instance.adapterKey !== "custom-sdk" && (
+          <div style={{ marginBottom: 12 }}>
+            <Button variant="secondary" disabled={busy} onClick={() => void loadDefaultMapping()}>
+              Load {instance.adapterKey} default incident mapping
+            </Button>
+            <p style={{ marginTop: 4 }}>
+              Starting template from the Step 8 adapter profile — field names and choice values are per-tenant;
+              confirm them against your instance, then validate.
+            </p>
+          </div>
+        )}
         {mapFields.map((f, idx) => (
           <div key={idx} style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 8 }}>
             <TextField

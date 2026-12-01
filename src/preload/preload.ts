@@ -130,7 +130,9 @@ import type {
   SearchReindexResult,
   SearchStatus,
   IntegrationAdapter,
+  IntegrationAdapterProfile,
   IntegrationCapability,
+  IntegrationDefaultMapping,
   IntegrationConnectionTest,
   IntegrationCorrelation,
   IntegrationDryRun,
@@ -436,6 +438,12 @@ const api: MoleculeApi = {
   // Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listAdapters: (req: { sessionId: string }) =>
     invoke<{ adapters: IntegrationAdapter[] }>("integration.adapters.list", { ...req }),
+  // ----- ITSM Step 8: platform adapters (pass-throughs only; the
+  // Rust engine is the sole authority — see src/shared/ipc.ts). -----
+  getAdapterProfile: (req: { sessionId: string; adapterKey: string }) =>
+    invoke<IntegrationAdapterProfile>("integration.adapter.profile", { ...req }),
+  getAdapterDefaultMapping: (req: { sessionId: string; adapterKey: string; aggregate?: string }) =>
+    invoke<IntegrationDefaultMapping>("integration.adapter.defaultMapping", { ...req }),
   createIntegrationInstance: (req: CreateIntegrationInstanceRequest) =>
     invoke<IntegrationInstance>("integration.instance.create", { ...req }),
   listIntegrationInstances: (req: { sessionId: string; includeDeleted?: boolean }) =>
