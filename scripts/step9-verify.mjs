@@ -400,11 +400,19 @@ try {
   ok("review queue shows the seeded decision", await evalJs("document.body.innerText.includes('VPN tunnel') || document.body.innerText.includes('incident.duplicate_detection')"));
   await shot("01-intelligence-overview-1440.png");
 
-  // Open the review dialog for the seeded duplicate decision.
+  // Open the review dialog for a DUPLICATE decision. The queue order
+  // is not deterministic for same-second seeds (decision_list orders
+  // by requested_at DESC, id DESC, and requested_at is second
+  // precision), so pick the duplicate row by its use case instead of
+  // taking the first Review button.
   const reviewOpened = await evalJs(`(() => {
-    const btns = [...document.querySelectorAll("button")].filter((b) => b.textContent.trim() === "Review");
-    if (!btns.length) return "no Review button";
-    btns[0].click();
+    const rows = [...document.querySelectorAll("tr")];
+    const row = rows.find((tr) =>
+      tr.textContent.includes("incident.duplicate_detection") &&
+      [...tr.querySelectorAll("button")].some((b) => b.textContent.trim() === "Review"));
+    if (!row) return "no duplicate row with a Review button";
+    const btn = [...row.querySelectorAll("button")].find((b) => b.textContent.trim() === "Review");
+    btn.click();
     return "opened";
   })()`);
   await sleep(1500);
