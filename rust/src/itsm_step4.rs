@@ -7569,6 +7569,24 @@ pub fn create_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiEr
 pub fn update_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.updatePolicy", Some(PERM_SLA_MANAGE))?;
     let pol = load_policy(&engine.conn, p_str(params, "id")?)?;
+    // Verification fix (Step 4): these fields are set at creation and
+    // are NOT written by this update. Silently accepting and dropping
+    // them returned ok while losing the caller's data (found by the
+    // Track B probe: a calendar name update "succeeded" and reverted).
+    // Refuse loudly instead; whether they should become editable is
+    // an open item (Step 4 contract), not a silent default.
+    for key in [
+        "calendarId",
+        "pauseOnPendingRequester",
+        "recordType",
+        "scope",
+    ] {
+        if params.get(key).is_some() {
+            return Err(ApiError::validation(format!(
+                "{key} is set at creation and cannot be changed by updatePolicy"
+            )));
+        }
+    }
     check_version_generic(
         &engine.conn,
         "itsm_sla_policies",
@@ -7855,6 +7873,17 @@ pub fn create_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, Api
 pub fn update_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.updateCalendar", Some(PERM_SLA_MANAGE))?;
     let cal = load_calendar(&engine.conn, p_str(params, "id")?)?;
+    // Verification fix (Step 4): same silent-drop hazard as
+    // updatePolicy — name/timezone/offsetMinutes are set at creation
+    // and are NOT written by this update. Refuse loudly instead of
+    // returning ok and reverting (found by the Track B probe).
+    for key in ["name", "timezone", "offsetMinutes"] {
+        if params.get(key).is_some() {
+            return Err(ApiError::validation(format!(
+                "{key} is set at creation and cannot be changed by updateCalendar"
+            )));
+        }
+    }
     check_version_generic(
         &engine.conn,
         "itsm_sla_calendars",

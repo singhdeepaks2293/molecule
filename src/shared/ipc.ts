@@ -1025,8 +1025,8 @@ export interface MoleculeApi {
   listRequests(req: { sessionId: string; lifecycleState?: RequestLifecycleState; requesterId?: string; catalogItemId?: string; uncatalogued?: boolean; id?: string; number?: string }): Promise<ApiResult<ServiceRequest[]>>;
   getRequest(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ServiceRequest>>;
   createRequest(req: { sessionId: string; title: string; description?: string; requesterId?: string; requestedForId?: string; configurationItemIds?: string[]; dueDate?: string; linkedIncidentId?: string; catalogItemId?: string; catalogItemVersion?: number; requestedFields?: Record<string, unknown> }): Promise<ApiResult<ServiceRequest>>;
-  transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string }): Promise<ApiResult<ServiceRequest>>;
-  triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string }): Promise<ApiResult<ServiceRequest>>;
+  transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
+  triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
   requestRequestApproval(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
   decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string }): Promise<ApiResult<GenericApproval>>;
   startRequestFulfilment(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;

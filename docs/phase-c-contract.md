@@ -828,6 +828,20 @@ to the fulfilment-task table — see the fix bullets below.
   and the `sla_update_policy_and_calendar` integration test).
   No engine SQL was changed — the UPDATEs were correct, the
   DDL was the bug.
+- **SLA update immutable fields (verification fix, 2026-12-01):**
+  `updatePolicy` accepted `calendarId`, `pauseOnPendingRequester`,
+  `recordType`, `scope` and `updateCalendar` accepted `name`,
+  `timezone`, `offsetMinutes`, returned `ok`, and silently dropped
+  them (a calendar name update "succeeded" and the name reverted —
+  found by the Track B live probe, reproduced by the coordinator's
+  own stdio smoke test). Both updates now refuse those fields with
+  `VALIDATION_FAILED` ("set at creation and cannot be changed by
+  update…"). Writable fields are unchanged (`updatePolicy`: name,
+  minute maps, `warningPercent`; `updateCalendar`: `dstTransitions`,
+  `workingHours`, `holidays`). Whether the refused fields should
+  become editable after creation is an open item for the user, not
+  a silent default. Covered by the
+  `sla_update_refuses_immutable_fields` integration test.
 - **Fulfilment-task skip reason (type-reconciliation fix,
   2026-12-01):** `itsm.request.updateTask` REQUIRED a reason
   when skipping a task, then DISCARDED it — the reason was

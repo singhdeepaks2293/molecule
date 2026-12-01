@@ -278,7 +278,7 @@ How to verify (in `rust/`):
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --release        # 32 unit + 14 engine + 23 change integration tests
-# (Step 4 totals: 38 unit + 14 engine + 23 change + 18 step4 = 93 — see the Step 4 section)
+# (Step 4 totals: 40 unit + 14 engine + 23 change + 22 step4 = 99 — see the Step 4 section)
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine
@@ -456,13 +456,42 @@ typed bridge in `src/shared/ipc.ts`; renderer wrappers live in
   by probing the live binary) — and the fulfilment-task skip
   reason, which `updateTask` required and then discarded;
   fixed by migration v6. The same pass corrected `ipc.ts`
-  types that over-claimed against the engine serializers.
+  types that over-claimed against the engine serializers. A
+  fourth defect was found by the coordinator's verification
+  pass: `updatePolicy`/`updateCalendar` accepted creation-only
+  fields (`calendarId`/`pauseOnPendingRequester`/`recordType`/
+  `scope` on policies; `name`/`timezone`/`offsetMinutes` on
+  calendars), returned `ok`, and silently dropped them — a
+  calendar name update "succeeded" and the name reverted.
+  Both updates now refuse those fields with
+  `VALIDATION_FAILED`; whether they should become editable
+  after creation is an open item for the user (covered by the
+  `sla_update_refuses_immutable_fields` test).
+- **UI (Track B, verified headless against the real engine):**
+  Problems, Requests, CMDB (list-first browser + CI detail
+  with relationship lists and traversal results as lists — no
+  graph, deferred by D-04), Catalog (category browser, item
+  detail with typed forms, order flow → REQ), SLA (policy +
+  calendar management, per-record SLA status), Knowledge
+  (list/detail, revision history, review/publish/expire/
+  archive, feedback). Request portal + engineer-created
+  requests; incident known-error resolve flow links the
+  problem first; problem↔change and request↔change links
+  resolve UUIDs to PRB-/CHG-/REQ- numbers. Shared patterns
+  throughout (DataTable, useForm, type-to-confirm dialogs,
+  only legal next states offered, permission-denied states
+  naming the missing permission). Verified: seed 22/22, headless
+  Electron CDP driver 34/34 checks, 0 console errors, dark +
+  light themes, 1024/1440px no overflow. 19 screenshots in
+  `docs/screenshots/step4/`. Not verified: Approver-role UI
+  flow end to end in the browser; CMDB reconciliation-conflict
+  UI is wired but not surfaced in pages (follow-up).
 
 How to verify (in `rust/`):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --release        # 40 unit + 14 engine + 23 change + 21 step4 integration tests = 98
+cargo test --release        # 40 unit + 14 engine + 23 change + 22 step4 integration tests = 99
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine

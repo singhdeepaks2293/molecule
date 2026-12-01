@@ -1409,6 +1409,69 @@ fn sla_update_policy_and_calendar() {
     assert_eq!(code, "CONFLICT");
 }
 
+#[test]
+fn sla_update_refuses_immutable_fields() {
+    // Verification fix (Step 4): updatePolicy/updateCalendar used to
+    // accept creation-only fields, return ok, and silently drop them
+    // (a calendar name update "succeeded" and reverted). They must
+    // refuse loudly instead. Writable fields still update (covered by
+    // sla_update_policy_and_calendar).
+    let mut rpc = Rpc::new();
+    let (admin, _op, _appr, _ro) = rpc.users();
+    let pol = rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-imm", "name": "P",
+               "recordType": "incident", "calendarId": "cal-24x7",
+               "responseMinutes": {"P3": 240}, "resolutionMinutes": {"P3": 1440},
+               "fulfilmentMinutes": {}, "warningPercent": 75}),
+    );
+    for key in [
+        "calendarId",
+        "pauseOnPendingRequester",
+        "recordType",
+        "scope",
+    ] {
+        let mut p = json!({"sessionId": admin, "id": "sla-imm", "version": rpc.ver(&pol)});
+        p.as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), json!("x"));
+        let (code, msg) = rpc.err("itsm.sla.updatePolicy", p);
+        assert_eq!(
+            code, "VALIDATION_FAILED",
+            "key {key} should be refused: {msg}"
+        );
+    }
+    // The refused calls changed nothing (version still 1).
+    let pol2 = rpc.ok(
+        "itsm.sla.getPolicy",
+        json!({"sessionId": admin, "id": "sla-imm"}),
+    );
+    assert_eq!(pol2["version"], 1);
+    let cal = rpc.ok(
+        "itsm.sla.createCalendar",
+        json!({"sessionId": admin, "id": "cal-imm", "name": "C",
+               "timezone": "UTC", "offsetMinutes": 0,
+               "workingHours": {}, "holidays": []}),
+    );
+    for key in ["name", "timezone", "offsetMinutes"] {
+        let mut p = json!({"sessionId": admin, "id": "cal-imm", "version": rpc.ver(&cal)});
+        p.as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), json!("x"));
+        let (code, msg) = rpc.err("itsm.sla.updateCalendar", p);
+        assert_eq!(
+            code, "VALIDATION_FAILED",
+            "key {key} should be refused: {msg}"
+        );
+    }
+    let cal2 = rpc.ok(
+        "itsm.sla.getCalendar",
+        json!({"sessionId": admin, "id": "cal-imm"}),
+    );
+    assert_eq!(cal2["version"], 1);
+    assert_eq!(cal2["name"], "C");
+}
+
 /// Regression test for the type-reconciliation finding (2026-12-01):
 /// `itsm.request.updateTask` REQUIRED a reason when skipping, then
 /// discarded it — the reason was validated and never stored. Migration
