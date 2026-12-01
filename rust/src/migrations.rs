@@ -2931,8 +2931,10 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         // 141 Step 5 types + 3 Step 7 additions (connection_tested,
-        // mapping_changed, review_required).
-        assert_eq!(registry, 144);
+        // mapping_changed, review_required) + 4 Step 13 additions
+        // (user_deleted, password_reset, mfa_reset,
+        // security_event_acknowledged).
+        assert_eq!(registry, 148);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -3431,10 +3433,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_migrates_to_v14_with_es_and_step12_tables() {
+    fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=14).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=15).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();

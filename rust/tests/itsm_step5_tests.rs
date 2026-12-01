@@ -294,13 +294,15 @@ fn envelope_and_schema_registry() {
     // Registry: every seeded type at v1 (141 per the v7 migration,
     // plus 3 Step 7 additions in migration v9:
     // itsm.integration.connection_tested / mapping_changed /
-    // review_required).
+    // review_required, plus 4 Step 13 additions in migration v15:
+    // molecule.security.user_deleted / password_reset / mfa_reset /
+    // security_event_acknowledged).
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        144,
-        "registry must seed all 144 event types at v1"
+        148,
+        "registry must seed all 148 event types at v1"
     );
     assert!(schemas
         .iter()
@@ -313,6 +315,12 @@ fn envelope_and_schema_registry() {
     assert!(schemas
         .iter()
         .any(|s| s["eventType"] == "itsm.notification.sent"));
+    assert!(schemas
+        .iter()
+        .any(|s| s["eventType"] == "molecule.security.user_deleted"));
+    assert!(schemas
+        .iter()
+        .any(|s| s["eventType"] == "molecule.security.password_reset"));
     // Reserved names are never seeded (device execution does not exist).
     assert!(!schemas
         .iter()
