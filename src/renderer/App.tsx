@@ -60,6 +60,8 @@ import { CustomFieldsPage } from "./pages/CustomFields";
 import { OutboxPage } from "./pages/Outbox";
 import { EventsPage } from "./pages/Events";
 import { EcaRulesPage } from "./pages/EcaRules";
+import { SearchPage } from "./pages/Search";
+import { SearchStatusPage } from "./pages/SearchStatus";
 
 /** Authenticated session, held in memory only — never persisted to
  *  localStorage or any other insecure browser storage (spec §27).
@@ -216,6 +218,18 @@ export function App() {
   };
 
   const isShellRoute = route.startsWith("/app/");
+  /** Search routes carry a query string (/app/search?q=foo). The
+   *  path part selects the page; `q` is the applied query. */
+  const routePath = route.split("?")[0];
+  const isSearchRoute = routePath === "/app/search";
+  const isSearchStatusRoute = routePath === "/app/search/status";
+  const searchQuery = (() => {
+    try {
+      return new URLSearchParams(route.split("?")[1] ?? "").get("q") ?? "";
+    } catch {
+      return "";
+    }
+  })();
   /** Incident detail is a dynamic route: /app/incidents/INC-000001. */
   const incidentDetailNumber = route.startsWith("/app/incidents/")
     ? decodeURIComponent(route.slice("/app/incidents/".length)) || null
@@ -342,8 +356,12 @@ export function App() {
               <KnowledgeDetailPage number={knowledgeDetailNumber} />
             ) : changeDetailNumber ? (
               <ChangeDetailPage number={changeDetailNumber} />
-            ) : SHELL_ROUTES[route] ? (
-              SHELL_ROUTES[route](effectiveSession)
+            ) : isSearchRoute ? (
+              <SearchPage initialQuery={searchQuery} />
+            ) : isSearchStatusRoute ? (
+              <SearchStatusPage />
+            ) : SHELL_ROUTES[routePath] ? (
+              SHELL_ROUTES[routePath](effectiveSession)
             ) : (
               <NotFoundPage />
             ),

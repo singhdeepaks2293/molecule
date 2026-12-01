@@ -170,6 +170,15 @@ select {
   .topbar-user-role {
     display: none;
   }
+  /* The global search box shrinks to its input; the provider and
+     degraded badges move to the results page at this width. */
+  .topbar-search {
+    flex-basis: 180px;
+  }
+  .topbar-search-provider,
+  .topbar-search-degraded {
+    display: none;
+  }
   .workspace {
     padding: var(--space-4);
   }

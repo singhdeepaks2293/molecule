@@ -654,6 +654,74 @@ table.data-table {
   gap: var(--space-2);
   font-size: var(--font-size-base);
 }
+
+/* ---------- Global search box in the topbar (Step 6) ------------- */
+/* One search box for the whole app; submit-on-Enter only, no
+ * as-you-type engine calls (see GlobalSearchBox.tsx). */
+.topbar-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 1 360px;
+  min-width: 0;
+}
+.topbar-search-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.topbar-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.topbar-search-provider,
+.topbar-search-degraded {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* ---------- Search results (Step 6) ------------------------------ */
+.search-results {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.search-result {
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) var(--space-5);
+}
+.search-result-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+.search-result-type {
+  font-weight: 600;
+}
+.search-result-title {
+  display: block;
+  font-size: var(--font-size-lg);
+  font-weight: 650;
+  margin-top: 6px;
+  text-align: left;
+  padding: 0;
+}
+.search-result-snippet {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
+}
+.search-result-meta {
+  margin-top: 8px;
+}
 .workspace {
   flex: 1;
   overflow-y: auto;

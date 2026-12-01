@@ -3,6 +3,7 @@ import type { Session } from "../App";
 import { Badge, Button } from "../components/primitives";
 import { Dialog, EmptyState } from "../components/feedback";
 import { LogoMark } from "../components/Logo";
+import { GlobalSearchBox } from "../components/GlobalSearchBox";
 import { getApi } from "../lib/api";
 import { navigate } from "../lib/router";
 import type { Theme } from "../lib/theme";
@@ -13,6 +14,10 @@ interface NavItem {
   path: string;
   label: string;
   icon: string;
+  /** When set, the item is hidden unless the session holds this
+   *  permission (or is in design preview). The target page still
+   *  enforces the permission itself for direct-hash access. */
+  permission?: string;
 }
 
 interface NavSection {
@@ -82,11 +87,21 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
       { path: "/app/events", label: "Event Stream", icon: "◫" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
+      { path: "/app/search", label: "Search", icon: "⌕" },
+      {
+        path: "/app/search/status",
+        label: "Search Index",
+        icon: "▧",
+        permission: "search:admin",
+      },
     ],
   },
 ];
 
-function titleForRoute(route: string): string {
+function titleForRoute(rawRoute: string): string {
+  // Routes may carry a query string (e.g. /app/search?q=foo); match
+  // on the path part only.
+  const route = rawRoute.split("?")[0];
   for (const section of NAV_SECTIONS) {
     const item = section.items.find((i) => i.path === route);
     if (item) return item.label;
@@ -237,6 +252,16 @@ export function Shell({
   };
 
   const role = session.roles.length > 0 ? session.roles[0] : "No role assigned";
+  // Search routes carry a query string (/app/search?q=foo); match nav
+  // and titles on the path part, and feed the query to the header box.
+  const routePath = route.split("?")[0];
+  const currentQuery = (() => {
+    try {
+      return new URLSearchParams(route.split("?")[1] ?? "").get("q") ?? "";
+    } catch {
+      return "";
+    }
+  })();
 
   return (
     <div className="shell" data-collapsed={collapsed} data-narrow={narrow}>
@@ -251,24 +276,31 @@ export function Shell({
               {collapsed || narrow ? null : (
                 <div className="nav-section-title">{section.title}</div>
               )}
-              {section.items.map((item) => {
+              {section.items
+                .filter(
+                  (item) =>
+                    !item.permission ||
+                    session.preview ||
+                    session.permissions.includes(item.permission),
+                )
+                .map((item) => {
                 const isActive =
-                  route === item.path ||
+                  routePath === item.path ||
                   (item.path === "/app/incidents" &&
-                    route.startsWith("/app/incidents/")) ||
+                    routePath.startsWith("/app/incidents/")) ||
                   (item.path === "/app/problems" &&
-                    route.startsWith("/app/problems/")) ||
+                    routePath.startsWith("/app/problems/")) ||
                   (item.path === "/app/requests" &&
-                    route.startsWith("/app/requests/")) ||
+                    routePath.startsWith("/app/requests/")) ||
                   (item.path === "/app/catalog" &&
-                    route.startsWith("/app/catalog/")) ||
+                    routePath.startsWith("/app/catalog/")) ||
                   (item.path === "/app/cmdb" &&
-                    route.startsWith("/app/cmdb/")) ||
+                    routePath.startsWith("/app/cmdb/")) ||
                   (item.path === "/app/knowledge" &&
-                    route.startsWith("/app/knowledge/")) ||
+                    routePath.startsWith("/app/knowledge/")) ||
                   (item.path === "/app/changes" &&
-                    route.startsWith("/app/changes/") &&
-                    route !== "/app/changes/calendar");
+                    routePath.startsWith("/app/changes/") &&
+                    routePath !== "/app/changes/calendar");
                 return (
                 <button
                   key={item.path}
@@ -305,6 +337,7 @@ export function Shell({
             ☰
           </Button>
           <span className="topbar-title">{titleForRoute(route)}</span>
+          <GlobalSearchBox currentQuery={currentQuery} />
           <span className="topbar-spacer" />
           <label htmlFor="theme-select">Theme</label>
           <select
