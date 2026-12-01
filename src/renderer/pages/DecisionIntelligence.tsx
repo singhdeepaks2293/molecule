@@ -2038,6 +2038,8 @@ export function DecisionIntelligencePage() {
             onChange={(e) => setDsReason(e.target.value)}
             disabled={dsBusy}
           />
+        </Dialog>
+      ) : null}
 
       {selectedRun ? (
         <Dialog
@@ -2107,7 +2109,15 @@ export function DecisionIntelligencePage() {
                   .map(([k, v]) => (
                     <div key={k}>
                       <dt>{k}</dt>
-                      <dd>{typeof v === "number" ? v.toFixed(3) : String(v)}</dd>
+                      <dd>
+                        {typeof v === "number"
+                          ? v.toFixed(3)
+                          : k === "latencyMs" && v !== null && typeof v === "object"
+                            ? `p50 ${(asRecord(v).p50 as number | undefined)?.toFixed(3) ?? "—"} ms · p95 ${(asRecord(v).p95 as number | undefined)?.toFixed(3) ?? "—"} ms`
+                            : typeof v === "object"
+                              ? JSON.stringify(v)
+                              : String(v)}
+                      </dd>
                     </div>
                   ))}
               </dl>
@@ -2165,8 +2175,6 @@ export function DecisionIntelligencePage() {
               ) : null}
             </div>
           ) : null}
-        </Dialog>
-      ) : null}
         </Dialog>
       ) : null}
     </div>

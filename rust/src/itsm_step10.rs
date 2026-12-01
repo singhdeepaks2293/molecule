@@ -179,6 +179,30 @@ fn eval_thresholds(params: &Value) -> Value {
 /// load contract the real runtime will satisfy one check at a time
 /// once the crate approval lands, and the evidence the user approves
 /// against (OPEN-9-1).
+/// Human-readable one-line summary of a load checklist (`check=status`
+/// pairs), for blocked-run reasons and other prose surfaces. The full
+/// checklist JSON stays available from `intel.prototype.status`
+/// (`runtime.loadChecklist`); the summary keeps the run record readable
+/// instead of dumping raw JSON into the UI.
+pub fn checklist_summary(checklist: &Value) -> String {
+    checklist["checks"]
+        .as_array()
+        .map(|checks| {
+            checks
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}={}",
+                        c["check"].as_str().unwrap_or("?"),
+                        c["status"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
 pub fn laya_load_checklist(conn: &Connection, checkpoint_id: Option<&str>) -> Value {
     let checkpoint = checkpoint_id.and_then(|id| {
         conn.query_row(
@@ -770,8 +794,8 @@ pub fn prototype_run(engine: &Engine, params: &Value) -> Result<Value, ApiError>
             LayaPrototypeProvider::load_checkpoint(&engine.conn, checkpoint_id.as_deref());
         let blocked_reason = if provider_id == PROVIDER_LAYA {
             format!(
-                "{LAYA_BLOCKED_REASON} Load checklist: {}",
-                serde_json::to_string(&checklist).unwrap_or_default()
+                "{LAYA_BLOCKED_REASON} Load checklist: {}.",
+                checklist_summary(&checklist)
             )
         } else {
             "Not configured: no ONNX Runtime is bundled (no ort crate; see OPEN-9-1). The onnx-local provider has no runtime in Step 10.".to_string()
