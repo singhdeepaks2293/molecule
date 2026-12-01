@@ -100,8 +100,13 @@ and treat that as the compose check):
   the full Electron runtime set (`libgtk-3-0`, `libnotify4`,
   `libxss1`, `libxtst6`, `xdg-utils`, `libxcb1`, `libxcursor1`,
   `libxi6`, `libxinerama1`, `libxrender1`, `libxext6`), chosen from
-  the Electron binary's own linked-library list (`ldd`); this zip
+  the Electron binary's own linked-library list (`ldd`); the r3 zip
   contains the fix.
+- **Host result, 2026-12-01 (r3): PASS — 2 passed, 0 failed.**
+  `docker compose up --build` on the user's host: image built
+  (248 s), engine smoke 7/7 PASS, headless Electron start PASS
+  (app still running after 18s under Xvfb), container exited 0.
+  The compose check is done.
 
 ## Known limits of this snapshot
 
