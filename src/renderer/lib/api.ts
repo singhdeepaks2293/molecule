@@ -1021,6 +1021,8 @@ export const PREVIEW_OUTBOX_STATUS: OutboxStatus = {
   total: 0,
   oldestPending: null,
   oldestPendingAgeSeconds: null,
+  perConsumerPending: {},
+  deadLetterDeliveries: 0,
 };
 
 function noSession<T>(previewValue: T): ApiResult<T> {
@@ -1518,7 +1520,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     dispatchOutbox: (limit) =>
       authed<OutboxDispatchResult>(
-        { dispatched: [], dispatchedCount: 0, remainingPending: 0, consumers: [], note: "Design preview — nothing dispatched." },
+        { dispatched: [], dispatchedCount: 0, deadLettered: [], remainingPending: 0, consumers: [], perConsumer: {}, note: "Design preview — nothing dispatched." },
         (s) => bridge!.dispatchOutbox({ sessionId: s, limit }),
       ),
     // ----- ITSM Step 5 -----

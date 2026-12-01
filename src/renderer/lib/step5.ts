@@ -193,9 +193,8 @@ export function normalizeEvent(raw: unknown): Step5Event | null {
 
 export interface EventListResult {
   events: Step5Event[];
-  /** The engine's `events.list` does NOT return a total (Track A:
-   *  `{events, limit, offset}` only), so this is the page length
-   *  and `totalKnown` is false unless the engine adds a total. */
+  /** The engine returns a filter-wide `total` (added in the Step 5
+   *  verification pass); `totalKnown` is true when it is present. */
   total: number;
   totalKnown: boolean;
   limit: number;
@@ -215,10 +214,10 @@ export interface EventListFilters {
 
 /** Normalize an `events.list` response: either the brief's
  *  `{events, total, limit, offset}` envelope or a bare array (the
- *  Step 4 lists return bare arrays). The engine as landed returns
- *  `{events, limit, offset}` with NO total — then `totalKnown` is
- *  false and `total` is the page length; callers must not present
- *  it as the full match count. */
+ *  Step 4 lists return bare arrays). The engine returns a filter-wide
+ *  `total` (added in the Step 5 verification pass); when it is absent
+ *  `totalKnown` is false and `total` is the page length — callers must
+ *  not present it as the full match count. */
 export function normalizeEventList(raw: unknown): EventListResult {
   if (Array.isArray(raw)) {
     const events = raw

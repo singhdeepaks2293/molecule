@@ -560,7 +560,9 @@ export function OutboxPage() {
                 </p>
               ) : consumers.length === 0 ? (
                 <p className="form-note" style={{ marginBottom: 0 }}>
-                  No consumers have reported delivery status.
+                  All consumers are caught up — no deliveries are pending.
+                  The engine reports pending counts per consumer only, so a
+                  consumer with nothing pending does not appear here.
                 </p>
               ) : (
                 <dl className="kv-list">

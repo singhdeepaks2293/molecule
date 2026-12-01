@@ -1089,11 +1089,11 @@ export function EcaRulesPage() {
                       {selected.enabled ? "Disable" : "Enable"}
                     </Button>
                     <Button
-                      disabled={!canManage}
+                      disabled={!canRead}
                       title={
-                        canManage
+                        canRead
                           ? "Test this rule against an event without executing any action."
-                          : "Requires the events:manage permission."
+                          : "Requires the events:read permission."
                       }
                       onClick={() => {
                         setTestRule(selected);
