@@ -4,8 +4,9 @@
 //! and no real credentials exist.
 //!
 //! Covered end to end:
-//! - adapter registry (10 platforms; generic-rest implemented, the 8
-//!   platform adapters registered as not-implemented, custom SDK post-v1)
+//! - adapter registry (10 platforms; generic-rest implemented, the 7
+//!   Step 8 platform adapters implemented at their S-08 floors, SMAX
+//!   gated not-implemented, custom SDK post-v1)
 //! - instance CRUD + guards (non-loopback refused, https refused,
 //!   below-floor API version refused, unimplemented adapter refused)
 //! - connection test: success / auth failure / version refusal /
@@ -369,7 +370,7 @@ fn list_incidents(rpc: &mut Rpc, session: &str) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn registry_lists_ten_adapters_with_generic_only_implemented() {
+fn registry_lists_ten_adapters_with_step8_platforms_implemented() {
     let mut rpc = Rpc::new();
     let (admin, _, _) = rpc.users();
     let list = rpc.ok("integration.adapters.list", json!({"sessionId": admin}));
@@ -381,17 +382,25 @@ fn registry_lists_ten_adapters_with_generic_only_implemented() {
         .expect("generic-rest must be registered");
     assert_eq!(generic["implementation"], "implemented");
     assert_eq!(generic["minApiVersion"], "3.x");
-    for key in [
-        "servicenow",
-        "helix",
-        "jira",
-        "manageengine",
-        "ivanti",
-        "freshservice",
-        "smax",
-        "solarwinds",
-        "custom-sdk",
+    // Step 8 (D-12 order): the seven platform adapters are implemented
+    // at their S-08 floors; SMAX stays gated and custom SDK post-v1.
+    for (key, floor) in [
+        ("servicenow", "v2"),
+        ("helix", "26.2"),
+        ("jira", "v3"),
+        ("manageengine", "v3"),
+        ("ivanti", "odatav2"),
+        ("freshservice", "v2"),
+        ("solarwinds", "v2.1"),
     ] {
+        let a = adapters
+            .iter()
+            .find(|a| a["adapterKey"] == key)
+            .unwrap_or_else(|| panic!("{key} must be registered"));
+        assert_eq!(a["implementation"], "implemented", "{key}");
+        assert_eq!(a["minApiVersion"], floor, "{key}");
+    }
+    for key in ["smax", "custom-sdk"] {
         let a = adapters
             .iter()
             .find(|a| a["adapterKey"] == key)
@@ -402,6 +411,10 @@ fn registry_lists_ten_adapters_with_generic_only_implemented() {
     assert_eq!(
         smax["minApiVersion"], "",
         "SMAX has no version floor (S-08)"
+    );
+    assert!(
+        smax["notes"].as_str().unwrap().contains("GATED"),
+        "SMAX note names the gate"
     );
     // A read-only user may list the registry.
     let (_, _, ro) = (admin.clone(), String::new(), rpc.login_as("ro1"));
@@ -442,10 +455,17 @@ fn instance_create_guards() {
         json!({"sessionId": admin, "adapterKey": "generic-rest", "displayName": "x", "baseUrl": stub.base_url(), "apiVersion": "2.0", "authSecretId": secret_id}),
     );
     assert_eq!(code, "VALIDATION_FAILED");
-    // Unimplemented adapter refuses every operation (Step 8).
+    // Step 8: ServiceNow is implemented at its v2 floor, so create
+    // succeeds (basic auth is a supported method for it).
+    let inst = rpc.ok(
+        "integration.instance.create",
+        json!({"sessionId": admin, "adapterKey": "servicenow", "displayName": "x", "baseUrl": stub.base_url(), "apiVersion": "v2", "authMethod": "basic", "authSecretId": secret_id, "allowPlaintextLoopback": true}),
+    );
+    assert_eq!(inst["adapterKey"], "servicenow");
+    // SMAX is still gated (S-08): every operation is refused.
     let (code, msg) = rpc.err(
         "integration.instance.create",
-        json!({"sessionId": admin, "adapterKey": "servicenow", "displayName": "x", "baseUrl": stub.base_url(), "apiVersion": "v2", "authSecretId": secret_id}),
+        json!({"sessionId": admin, "adapterKey": "smax", "displayName": "x", "baseUrl": stub.base_url(), "apiVersion": "26.2", "authSecretId": secret_id}),
     );
     assert_eq!(code, "UNSUPPORTED_CAPABILITY", "{msg}");
     // Unknown auth secret reference refused.
