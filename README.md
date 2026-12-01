@@ -1074,6 +1074,123 @@ labels and permission constants).
   outbound send path; OPEN-7-5 no OpenAPI URL fetch. The Step 7
   permission split needs user confirmation (matrix §3.9).
 
+## What ITSM Step 8 changed (Rust engine + UI)
+
+Step 8 implements the 8 platform adapters in D-12 order on top of the
+Step 7 framework (new `rust/src/itsm_step8.rs`, schema migration
+v10, 2 new read-only IPC methods) — 7 implemented at their S-08
+floors, SMAX gated. Full per-adapter detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP8_ADAPTERS.md`. Still under
+`apiVersion: "1"` — no new permissions.
+
+- **Registry (migration v10):** ServiceNow (`servicenow`, Table API
+  v2), BMC Helix (`helix`, 26.2), Jira Service Management (`jira`,
+  Cloud platform v3 + JSM Cloud REST), ManageEngine ServiceDesk Plus
+  (`manageengine`, v3), Ivanti Neurons (`ivanti`, OData v2),
+  Freshservice (`freshservice`, v2), SolarWinds Service Desk
+  (`solarwinds`, v2.1) flip to `implemented`/`1.0.0`; OpenText SMAX
+  stays `not-implemented`, gated (S-08) — no version could be pinned
+  from verified docs (the API is versioned by product release, not
+  by URI, and has no version endpoint), so the gate is a correct
+  outcome, not a hidden failure. `generic-rest` and the custom-SDK
+  entry are untouched.
+- **Per-adapter profiles (`integration.adapter.profile`, read-only,
+  any signed-in user):** auth methods (header shape + secret form,
+  never values), list/test paths, pagination kind + page size,
+  envelope keys, Accept override, default 429 retry, error and
+  rate-limit notes, capability declarations (state + dossier basis +
+  limits), conditions, dossier basis, confidence. SMAX's profile
+  carries its dossier capabilities for display only.
+- **Auth per dossier:** ServiceNow basic + bearer; Helix AR-JWT
+  only (operator-obtained token, 1 h default — in-engine login +
+  refresh NOT built, OPEN-8-1); Jira basic (email:api-token) +
+  bearer; ManageEngine api-key (`authtoken`) + bearer (Zoho OAuth);
+  Ivanti `rest-api-key`; Freshservice basic only (`apikey:X`);
+  SolarWinds `samanage` (`X-Samanage-Authorization: Bearer`).
+  Instance create refuses auth methods the adapter does not
+  support; the engine additionally refuses them at header-build
+  time (defence in depth).
+- **Default incident mappings
+  (`integration.adapter.defaultMapping`, read-only):** starting
+  templates, not verified schemas — field names, choice values, and
+  statuses are per-tenant; unmapped enum values are flagged, never
+  guessed. All fields inbound + external-owned (S-01/S-03); the
+  poller stays incidents-only. The Integrations mapping dialog
+  offers "Load \<adapter\> default incident mapping" to fill the
+  draft, which still goes through validate + activate.
+- **Poller / connection test / discovery (Step 7 framework,
+  platform branches):** per-platform list URLs, pagination
+  (Jira `isLastPage`, ManageEngine `list_info.has_more_rows`,
+  short-page heuristic elsewhere), envelope extraction + record
+  flattening per dossier shape, per-platform error mapping
+  (SolarWinds 406 → `version_unsupported`, never retried; 429
+  honours `Retry-After`, else the profile default — 300 s for
+  ManageEngine, 60 s elsewhere). No numeric quota is coded against
+  any platform. Discovery probes the profile test path and promotes
+  only `incidents.read` to `supported_verified` on success.
+  Conditionals recorded plainly: Helix SaaS 26.2 (S-06) and Jira
+  Cloud-only (S-07) depend on the user's actual estate.
+- **UI (`/app/integrations`):** registry tab shows each adapter's
+  state honestly (`implemented` vs `not-implemented` with the SMAX
+  gate reason) with a per-adapter "View profile" panel (auth,
+  paths, pagination, capabilities with states, conditions, basis);
+  the create-instance dialog offers only the selected adapter's
+  auth methods; the page intro no longer claims no platform adapter
+  is implemented.
+- **Verified:** `cargo test --release` (66 unit + 14 + 23 + 22 + 16
+  + 12 + 9 + 5 = 167 tests, all pass), `cargo clippy --release
+  --all-targets` clean, `cargo fmt --check` clean, `npm run
+  typecheck` and `npm run build` clean; `scripts/step8-verify.mjs`
+  (108 engine checks per adapter over stdio against the built
+  binary with a loopback stub mimicking each platform's auth/list
+  shapes + headless-Electron CDP checks, 0 failures) — registry +
+  floors, create guards, connection test success / auth-failure /
+  SolarWinds 406 → version_unsupported, discovery promotion,
+  poller (untrusted held → trusted mirror import with dossier
+  record shapes, read-only mirror), SMAX gate. Screenshots in
+  `docs/screenshots/step8/` (instances, registry, ServiceNow
+  profile, instance detail, review queue — dark, 1440). Migration
+  tests cover fresh DB → v10 and Step 7 DB → v10 without data loss.
+  Nothing is verified against a live tenant; dossier findings are
+  `supported_untested` until a probe against your instance
+  promotes them.
+- **Defects found by the Step 8 tests and fixed:** (1) Step 7
+  latent bug — `capabilities_discover` wrote `verified_at` (NULL
+  for unprobed capabilities) into the NOT NULL `updated_at`
+  column, so discovery failed with an internal error for any
+  instance with unprobed capabilities; the generic path never hit
+  it because it only ever inserted the single probed capability —
+  fixed to write `now`; (2) the connection test mapped every
+  non-2xx status through the generic mapper, so SolarWinds 406
+  reported `validation_failed` instead of `version_unsupported` —
+  platform instances now map through their profile first, with
+  the health state following the error kind; (3) Jira flatten
+  never lifted `reporter.displayName` because the raw record
+  already contains a `reporter` key; (4) `platform_auth_header`
+  accepted methods outside the profile — now refused; (5) the
+  mapping dialog's canonical dropdown offered invalid `status`
+  and lacked `lifecycleState` (the incident lifecycle field) —
+  fixed to the engine's canonical incident fields; (6) the
+  Integrations intro still claimed no platform adapter is
+  implemented; (7) the registry offered "View profile" for
+  generic-rest/custom-sdk, which have no Step 8 profile — the
+  button now shows only for the eight platform adapters. The
+  verify script and the Rust tests each caught wrong expectations
+  of their own first (derive_priority maps high→P1, medium→P2;
+  unknown-adapter profile is `VALIDATION_FAILED`; trusted
+  auto-import needs the latest connection test to have passed) —
+  expectations fixed, engine unchanged.
+- **Open items from Step 8:** OPEN-8-1 Helix AR-JWT in-engine
+  login + refresh not built (needs a user decision; Simplified
+  REST v2 / RSSO OAuth not in v1); SMAX version pin still gated
+  (S-08); S-06/S-07 conditionals await a tenant test;
+  ManageEngine Cloud `authtoken` acceptance unverified
+  (contradictory dossiers); Jira approvals decision payload
+  shape to confirm; Ivanti field names are a starting template
+  (confirm against `$metadata`); SolarWinds pagination params
+  unverified in official docs. OPEN-7-1 (no TLS client crate)
+  still stands — real platform connections cannot work yet.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

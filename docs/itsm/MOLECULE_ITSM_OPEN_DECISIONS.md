@@ -1368,3 +1368,52 @@ now carries a **Decision (2026-12-01)** entry. No item in this document remains 
 ### Decision update (2026-12-01) — Kafka / Laya / Elasticsearch
 
 See the section of that name near the top of this document: Kafka adopted + mandatory event emission for every module (amends S-10/S-11, closes D-09); Laya confirmed (Option A, similar-incident suggestions first); Elasticsearch adopted with platform-wide "search anything" scope; ES deployment Model B CONFIRMED first, Model A still supported; bundling gate (licence sign-off + OpenSearch evaluation) still applies before B ships.
+
+### Step 8 outcome (2026-12-01) — adapters implemented, SMAX gated, OPEN-8-1 opened
+
+Step 8 is implemented and verified (see
+`docs/itsm/MOLECULE_ITSM_STEP8_ADAPTERS.md`, `README.md` Step 8
+section, `docs/phase-c-contract.md` Step 8 section). Outcomes
+against the decisions in this document:
+
+- **S-08 / SMAX version pin — gate stands, correctly.** A
+  version-pin attempt from verified SMAX documentation was made
+  (2026-12-01, web research): EMS REST API docs exist across
+  releases (docs.microfocus.com 2022.11 bulk/query pages), but the
+  API is versioned by product release (2022.11, 2023.05, 24.x, 25.x,
+  26.x), not by a URI version, and there is no version endpoint.
+  No version could be pinned from verified docs, so SMAX stays
+  registered `not-implemented`/`gated` with the reason recorded in
+  its profile and registry note. This is a correct Step 8 outcome,
+  not a failure to hide. The gate reopens on a verified version pin
+  from OpenText docs or a tenant's installed version.
+- **S-06 / S-07 — conditionals carried, not resolved.** The Helix
+  first profile is SaaS 26.2 (conditional on the user's estate)
+  and Jira is Cloud-only in v1; both await a tenant test. The
+  conditions register entries for S-06/S-07 still apply.
+- **OPEN-8-1 (new, needs user decision):** Helix AR-JWT in-engine
+  login + refresh is NOT built in Step 8. The token is
+  operator-obtained (POST `/api/jwt/login`, 1 h default lifetime)
+  and stored as an engine secret. Simplified REST v2 (RSSO OAuth)
+  is not implemented in v1. If in-engine login is wanted, it needs
+  a user decision (it is a credential-flow change, not a bug fix).
+- **Other Step 8 findings needing a tenant test (not user decisions
+  yet):** ManageEngine Cloud `authtoken` acceptance is
+  unverified/contradictory (tenant test F1/F2 decides); Jira
+  approvals decision payload shape to confirm before approvals
+  write is used; Ivanti default-mapping field names are a starting
+  template (confirm against the tenant's `$metadata`); SolarWinds
+  pagination params are unverified in official docs (secondary
+  only).
+- **OPEN-7-1 still open:** no TLS client crate; `https:` refused,
+  so real (non-loopback) platform connections cannot work yet.
+  Crate pick remains a user decision.
+- **Step 7 latent defects fixed by Step 8 verification:** (1)
+  `capabilities_discover` wrote `verified_at` (NULL for unprobed
+  capabilities) into NOT NULL `updated_at` — discovery failed
+  with an internal error for any instance with unprobed
+  capabilities; (2) the connection test mapped non-2xx statuses
+  through the generic mapper, so SolarWinds 406 reported
+  `validation_failed` instead of `version_unsupported`. Both are
+  fixed in the build; see the README/contract Step 8 sections for
+  the full list.

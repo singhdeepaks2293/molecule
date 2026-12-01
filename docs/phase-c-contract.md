@@ -1557,6 +1557,96 @@ same-transaction kill-mid-write crash test not performed; Kafka
 crate pick (rdkafka 0.39.0, needs approval); OPEN-9 events:manage
 choice; notification Kafka topic decision).
 
+## ITSM Step 8 — external adapters: the 8 platform adapters (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step8.rs` (~1,700 lines:
+per-adapter static profiles, auth headers, list URLs, record
+extraction/flattening, pagination, error mapping, capability
+discovery helper, default incident mappings, profile JSON, two IPC
+handlers, unit tests) on top of the Step 7 framework, plus platform
+branches in `rust/src/itsm_step7.rs` (auth-method validation at
+instance create, profile test path + Accept override in the
+connection test, platform probe in capability discovery, platform
+list/pagination/extraction/error mapping in the poller) and migration
+v10 in `rust/src/migrations.rs` (UPDATEs only — flips the seven
+adapters to `implemented`/`1.0.0`, updates the SMAX note with the
+gate reason). No new crates; no new permissions; no new mandatory
+infrastructure; no TLS client crate (OPEN-7-1 still stands, so
+`https:` is still refused and real platform connections cannot work
+yet).
+
+**Landed state (2026-12-01):** engine + IPC + UI + tests + docs in
+the working tree (commits to follow). `mod itsm_step8` is in
+`rust/src/main.rs`, both new methods are dispatched in
+`rust/src/handlers.rs`, and the wire shapes in `src/shared/ipc.ts`
+are VERIFIED against the live handlers by 5 stdio integration tests
+in `rust/tests/itsm_step8_tests.rs` (plus
+`scripts/step8-verify.mjs`: 108 engine checks per adapter against
+the built binary with a loopback stub mimicking each platform's
+auth/list shapes + headless-Electron CDP checks, 0 failures, 5
+screenshots in `docs/screenshots/step8/`). Full per-adapter detail:
+`docs/itsm/MOLECULE_ITSM_STEP8_ADAPTERS.md`.
+
+2 new methods (both read-only, any signed-in user — the data is
+public dossier material, not tenant data):
+`integration.adapter.profile` (full per-platform profile:
+auth methods, list/test paths, pagination, envelope keys, Accept
+override, default 429 retry, error/rate-limit notes, capability
+declarations with dossier basis + limits, conditions, confidence;
+SMAX returns `gated: true` with the S-08 reason and its dossier
+capabilities for display only),
+`integration.adapter.defaultMapping` (default incident mapping;
+typed `unsupported` for SMAX and for non-incident aggregates).
+
+Registry after v10 (D-12 order): ServiceNow `v2`, BMC Helix `26.2`,
+Jira Service Management Cloud `v3`, ManageEngine `v3`, Ivanti
+`odatav2`, Freshservice `v2`, SolarWinds `v2.1` — all `implemented`
+`1.0.0`; OpenText SMAX `not-implemented`, gated (S-08: no version
+pinnable from verified docs — the API is versioned by product
+release, not by URI, and has no version endpoint; a web-research
+attempt on 2026-12-01 confirmed this). Default incident mappings
+are starting templates, not verified schemas (field names, choice
+values, statuses per-tenant; unmapped enum values flagged, never
+guessed); all fields inbound + external-owned (S-01/S-03). The
+poller stays incidents-only; no webhook listener ships (D-13);
+no numeric quota is coded against any platform (only the 429
+backoff default when no `Retry-After`: 300 s ManageEngine, 60 s
+elsewhere). Dossier "verified (docs)" maps to `supported_untested`
+until a live probe against the instance promotes `incidents.read`
+to `supported_verified`. Conditionals: Helix SaaS 26.2 (S-06) and
+Jira Cloud-only (S-07) depend on the user's actual estate.
+
+**Defects found by the Step 8 tests and fixed in the build:** (1)
+Step 7 latent bug — `capabilities_discover` wrote `verified_at`
+(NULL for unprobed capabilities) into the NOT NULL `updated_at`
+column, so discovery failed with an internal error for any instance
+with unprobed capabilities (the generic path never hit it: it only
+ever inserted the single probed capability) — fixed to write `now`;
+(2) the connection test mapped every non-2xx status through the
+generic mapper, so SolarWinds 406 reported `validation_failed`
+instead of `version_unsupported` — platform instances now map
+through their profile first, with the health state following the
+error kind; (3) Jira flatten never lifted `reporter.displayName`
+(the raw record already contains a `reporter` key); (4)
+`platform_auth_header` accepted methods outside the profile — now
+refused; (5) the mapping dialog's canonical dropdown offered
+invalid `status` and lacked `lifecycleState` — fixed to the
+engine's canonical incident fields; (6) the Integrations intro
+still claimed no platform adapter is implemented; (7) the registry
+offered "View profile" for generic-rest/custom-sdk, which have no
+Step 8 profile — the button now shows only for the eight platform
+adapters.
+
+**Open items from Step 8 (not decided here):** OPEN-8-1 Helix
+AR-JWT in-engine login + refresh not built (operator-obtained token
+stored as an engine secret; Simplified REST v2 / RSSO OAuth not in
+v1); SMAX version pin still gated (S-08); S-06/S-07 conditionals
+await a tenant test; ManageEngine Cloud `authtoken` acceptance
+unverified (contradictory dossiers); Jira approvals decision
+payload shape to confirm; Ivanti field names are a starting
+template (confirm against `$metadata`); SolarWinds pagination
+params unverified in official docs. OPEN-7-1 still open.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

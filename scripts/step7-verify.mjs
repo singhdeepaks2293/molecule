@@ -210,7 +210,9 @@ try {
   ok("generic-rest implemented, floor 3.x", generic?.implementation === "implemented" && generic?.minApiVersion === "3.x");
   const smax = adapters.find((a) => a.adapterKey === "smax");
   ok("SMAX has no version floor (S-08)", smax?.minApiVersion === "");
-  ok("platform adapters not-implemented (Step 8)", adapters.filter((a) => a.implementation === "not-implemented").length === 9);
+  ok("platform adapters implemented in Step 8 (7) + SMAX/custom-sdk not-implemented", adapters.filter((a) => a.implementation === "implemented").length === 8 && adapters.filter((a) => a.implementation === "not-implemented").length === 2);
+  const snow = adapters.find((a) => a.adapterKey === "servicenow");
+  ok("ServiceNow implemented at floor v2 (Step 8)", snow?.implementation === "implemented" && snow?.minApiVersion === "v2");
 
   const secret = await engA.api("aaa.secrets.create", { sessionId: admin, name: "guard-key", kind: "api-key", reference: "stub", value: "v" });
   const sid = secret.data.id;
@@ -223,7 +225,7 @@ try {
   await guard({ adapterKey: "generic-rest", displayName: "x", baseUrl: "http://192.0.2.10:8080", apiVersion: "3.2", authSecretId: sid }, "VALIDATION_FAILED", "plaintext non-loopback refused (D-18)");
   await guard({ adapterKey: "generic-rest", displayName: "x", baseUrl: "https://127.0.0.1:8443", apiVersion: "3.2", authSecretId: sid }, "UNSUPPORTED_CAPABILITY", "https refused — no TLS client crate (OPEN-7-1)");
   await guard({ adapterKey: "generic-rest", displayName: "x", baseUrl, apiVersion: "2.0", authSecretId: sid }, "VALIDATION_FAILED", "below-floor API version refused (S-08)");
-  await guard({ adapterKey: "servicenow", displayName: "x", baseUrl, apiVersion: "v2", authSecretId: sid }, "UNSUPPORTED_CAPABILITY", "unimplemented platform adapter refused (Step 8)");
+  await guard({ adapterKey: "smax", displayName: "x", baseUrl, apiVersion: "26.2", authSecretId: sid }, "UNSUPPORTED_CAPABILITY", "gated platform adapter refused (S-08, Step 8)");
   await guard({ adapterKey: "generic-rest", displayName: "x", baseUrl, apiVersion: "3.2", authSecretId: "no-such-secret" }, "VALIDATION_FAILED", "unknown secret reference refused");
 
   // Connection tests: success / auth failure / version refusal.
