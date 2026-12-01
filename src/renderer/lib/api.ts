@@ -28,6 +28,29 @@
 import {
   fail,
   ok,
+  CatalogCategoryCount,
+  CatalogItem,
+  CiBlastRadiusResult,
+  CiDuplicateResult,
+  CiReconcileResult,
+  CiTopologyResult,
+  CmdbClass,
+  CmdbReconConflict,
+  CmdbRelationship,
+  ConfigurationItem,
+  GenericApproval,
+  KnowledgeArticle,
+  KnowledgeRevision,
+  Problem,
+  ProblemActivity,
+  ProblemRecurrence,
+  RequestActivity,
+  RequestAttachment,
+  ServiceRequest,
+  SlaCalendar,
+  SlaEvaluateResult,
+  SlaEvaluation,
+  SlaPolicy,
   type AaaClient,
   type AaaPolicy,
   type AccessDecision,
@@ -341,6 +364,112 @@ export interface RendererApi {
   getChangeTemplate(id: string): Promise<ApiResult<ChangeTemplate>>;
   deactivateChangeTemplate(id: string): Promise<ApiResult<ChangeTemplate>>;
   deleteChange(req: Omit<DeleteChangeRequest, "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  // ----- ITSM Step 4: problems, requests, catalog, CMDB, SLA,
+  // knowledge, generic approvals. All 102 engine methods are
+  // exposed; pages call them through lib/step4Api.ts, which
+  // owns the design-preview branch. -----
+  listGenericApprovals(req: Omit<Parameters<MoleculeApi["listGenericApprovals"]>[0], "sessionId">): Promise<ApiResult<GenericApproval[]>>;
+  getGenericApproval(req: Omit<Parameters<MoleculeApi["getGenericApproval"]>[0], "sessionId">): Promise<ApiResult<GenericApproval>>;
+  decideGenericApproval(req: Omit<Parameters<MoleculeApi["decideGenericApproval"]>[0], "sessionId">): Promise<ApiResult<GenericApproval>>;
+  revokeGenericApproval(req: Omit<Parameters<MoleculeApi["revokeGenericApproval"]>[0], "sessionId">): Promise<ApiResult<GenericApproval>>;
+  listProblems(req: Omit<Parameters<MoleculeApi["listProblems"]>[0], "sessionId">): Promise<ApiResult<Problem[]>>;
+  getProblem(req: Omit<Parameters<MoleculeApi["getProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  createProblem(req: Omit<Parameters<MoleculeApi["createProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  createProblemFromIncidents(req: Omit<Parameters<MoleculeApi["createProblemFromIncidents"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  updateProblem(req: Omit<Parameters<MoleculeApi["updateProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  transitionProblem(req: Omit<Parameters<MoleculeApi["transitionProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  resolveProblem(req: Omit<Parameters<MoleculeApi["resolveProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  closeProblem(req: Omit<Parameters<MoleculeApi["closeProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  reopenProblem(req: Omit<Parameters<MoleculeApi["reopenProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  cancelProblem(req: Omit<Parameters<MoleculeApi["cancelProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  assignProblem(req: Omit<Parameters<MoleculeApi["assignProblem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  recordProblemRootCause(req: Omit<Parameters<MoleculeApi["recordProblemRootCause"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  markProblemKnownError(req: Omit<Parameters<MoleculeApi["markProblemKnownError"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  addProblemWorkaround(req: Omit<Parameters<MoleculeApi["addProblemWorkaround"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  linkProblemIncident(req: Omit<Parameters<MoleculeApi["linkProblemIncident"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  unlinkProblemIncident(req: Omit<Parameters<MoleculeApi["unlinkProblemIncident"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  linkProblemChange(req: Omit<Parameters<MoleculeApi["linkProblemChange"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  getProblemRecurrence(req: Omit<Parameters<MoleculeApi["getProblemRecurrence"]>[0], "sessionId">): Promise<ApiResult<ProblemRecurrence>>;
+  addProblemActionItem(req: Omit<Parameters<MoleculeApi["addProblemActionItem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  updateProblemActionItem(req: Omit<Parameters<MoleculeApi["updateProblemActionItem"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  addProblemEvidence(req: Omit<Parameters<MoleculeApi["addProblemEvidence"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  addProblemComment(req: Omit<Parameters<MoleculeApi["addProblemComment"]>[0], "sessionId">): Promise<ApiResult<Problem>>;
+  listProblemActivities(req: Omit<Parameters<MoleculeApi["listProblemActivities"]>[0], "sessionId">): Promise<ApiResult<ProblemActivity[]>>;
+  deleteProblem(req: Omit<Parameters<MoleculeApi["deleteProblem"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  createProblemKnowledgeDraft(req: Omit<Parameters<MoleculeApi["createProblemKnowledgeDraft"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  listRequests(req: Omit<Parameters<MoleculeApi["listRequests"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest[]>>;
+  getRequest(req: Omit<Parameters<MoleculeApi["getRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  createRequest(req: Omit<Parameters<MoleculeApi["createRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  transitionRequest(req: Omit<Parameters<MoleculeApi["transitionRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  triageRequest(req: Omit<Parameters<MoleculeApi["triageRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  requestRequestApproval(req: Omit<Parameters<MoleculeApi["requestRequestApproval"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  decideRequestApproval(req: Omit<Parameters<MoleculeApi["decideRequestApproval"]>[0], "sessionId">): Promise<ApiResult<GenericApproval>>;
+  startRequestFulfilment(req: Omit<Parameters<MoleculeApi["startRequestFulfilment"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  updateRequestTask(req: Omit<Parameters<MoleculeApi["updateRequestTask"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  fulfilRequest(req: Omit<Parameters<MoleculeApi["fulfilRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  closeRequest(req: Omit<Parameters<MoleculeApi["closeRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  reopenRequest(req: Omit<Parameters<MoleculeApi["reopenRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  cancelRequest(req: Omit<Parameters<MoleculeApi["cancelRequest"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  addRequestComment(req: Omit<Parameters<MoleculeApi["addRequestComment"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  addRequestAttachment(req: Omit<Parameters<MoleculeApi["addRequestAttachment"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  listRequestAttachments(req: Omit<Parameters<MoleculeApi["listRequestAttachments"]>[0], "sessionId">): Promise<ApiResult<RequestAttachment[]>>;
+  listRequestActivities(req: Omit<Parameters<MoleculeApi["listRequestActivities"]>[0], "sessionId">): Promise<ApiResult<RequestActivity[]>>;
+  deleteRequest(req: Omit<Parameters<MoleculeApi["deleteRequest"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  createChangeFromRequest(req: Omit<Parameters<MoleculeApi["createChangeFromRequest"]>[0], "sessionId">): Promise<ApiResult<Change>>;
+  listCatalogItems(req: Omit<Parameters<MoleculeApi["listCatalogItems"]>[0], "sessionId">): Promise<ApiResult<CatalogItem[]>>;
+  getCatalogItem(req: Omit<Parameters<MoleculeApi["getCatalogItem"]>[0], "sessionId">): Promise<ApiResult<CatalogItem>>;
+  listCatalogCategories(req: Omit<Parameters<MoleculeApi["listCatalogCategories"]>[0], "sessionId">): Promise<ApiResult<CatalogCategoryCount[]>>;
+  createCatalogItem(req: Omit<Parameters<MoleculeApi["createCatalogItem"]>[0], "sessionId">): Promise<ApiResult<CatalogItem>>;
+  updateCatalogItem(req: Omit<Parameters<MoleculeApi["updateCatalogItem"]>[0], "sessionId">): Promise<ApiResult<CatalogItem>>;
+  deactivateCatalogItem(req: Omit<Parameters<MoleculeApi["deactivateCatalogItem"]>[0], "sessionId">): Promise<ApiResult<CatalogItem>>;
+  activateCatalogItem(req: Omit<Parameters<MoleculeApi["activateCatalogItem"]>[0], "sessionId">): Promise<ApiResult<CatalogItem>>;
+  orderCatalogItem(req: Omit<Parameters<MoleculeApi["orderCatalogItem"]>[0], "sessionId">): Promise<ApiResult<ServiceRequest>>;
+  listCmdbClasses(req: Omit<Parameters<MoleculeApi["listCmdbClasses"]>[0], "sessionId">): Promise<ApiResult<CmdbClass[]>>;
+  getCmdbClass(req: Omit<Parameters<MoleculeApi["getCmdbClass"]>[0], "sessionId">): Promise<ApiResult<CmdbClass>>;
+  createCmdbClass(req: Omit<Parameters<MoleculeApi["createCmdbClass"]>[0], "sessionId">): Promise<ApiResult<CmdbClass>>;
+  listCis(req: Omit<Parameters<MoleculeApi["listCis"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem[]>>;
+  getCi(req: Omit<Parameters<MoleculeApi["getCi"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem>>;
+  createCi(req: Omit<Parameters<MoleculeApi["createCi"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem>>;
+  updateCi(req: Omit<Parameters<MoleculeApi["updateCi"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem>>;
+  transitionCi(req: Omit<Parameters<MoleculeApi["transitionCi"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem>>;
+  deleteCi(req: Omit<Parameters<MoleculeApi["deleteCi"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  addCiRelationship(req: Omit<Parameters<MoleculeApi["addCiRelationship"]>[0], "sessionId">): Promise<ApiResult<CmdbRelationship>>;
+  removeCiRelationship(req: Omit<Parameters<MoleculeApi["removeCiRelationship"]>[0], "sessionId">): Promise<ApiResult<{ id: string; deleted: boolean }>>;
+  listCiRelationships(req: Omit<Parameters<MoleculeApi["listCiRelationships"]>[0], "sessionId">): Promise<ApiResult<CmdbRelationship[]>>;
+  getCiTopology(req: Omit<Parameters<MoleculeApi["getCiTopology"]>[0], "sessionId">): Promise<ApiResult<CiTopologyResult>>;
+  getCiBlastRadius(req: Omit<Parameters<MoleculeApi["getCiBlastRadius"]>[0], "sessionId">): Promise<ApiResult<CiBlastRadiusResult>>;
+  findCiDuplicates(req: Omit<Parameters<MoleculeApi["findCiDuplicates"]>[0], "sessionId">): Promise<ApiResult<CiDuplicateResult>>;
+  mergeCis(req: Omit<Parameters<MoleculeApi["mergeCis"]>[0], "sessionId">): Promise<ApiResult<ConfigurationItem>>;
+  reconcileCiCandidate(req: Omit<Parameters<MoleculeApi["reconcileCiCandidate"]>[0], "sessionId">): Promise<ApiResult<CiReconcileResult>>;
+  listReconConflicts(req: Omit<Parameters<MoleculeApi["listReconConflicts"]>[0], "sessionId">): Promise<ApiResult<CmdbReconConflict[]>>;
+  resolveReconConflict(req: Omit<Parameters<MoleculeApi["resolveReconConflict"]>[0], "sessionId">): Promise<ApiResult<{ id: string; state: string; chosenSource: string }>>;
+  setStep4CustomFieldValue(req: Omit<Parameters<MoleculeApi["setStep4CustomFieldValue"]>[0], "sessionId">): Promise<ApiResult<{ recordType: string; recordId: string; key: string; value: unknown }>>;
+  listSlaPolicies(req: Omit<Parameters<MoleculeApi["listSlaPolicies"]>[0], "sessionId">): Promise<ApiResult<SlaPolicy[]>>;
+  getSlaPolicy(req: Omit<Parameters<MoleculeApi["getSlaPolicy"]>[0], "sessionId">): Promise<ApiResult<SlaPolicy>>;
+  createSlaPolicy(req: Omit<Parameters<MoleculeApi["createSlaPolicy"]>[0], "sessionId">): Promise<ApiResult<SlaPolicy>>;
+  updateSlaPolicy(req: Omit<Parameters<MoleculeApi["updateSlaPolicy"]>[0], "sessionId">): Promise<ApiResult<SlaPolicy>>;
+  deactivateSlaPolicy(req: Omit<Parameters<MoleculeApi["deactivateSlaPolicy"]>[0], "sessionId">): Promise<ApiResult<SlaPolicy>>;
+  listSlaCalendars(req: Omit<Parameters<MoleculeApi["listSlaCalendars"]>[0], "sessionId">): Promise<ApiResult<SlaCalendar[]>>;
+  getSlaCalendar(req: Omit<Parameters<MoleculeApi["getSlaCalendar"]>[0], "sessionId">): Promise<ApiResult<SlaCalendar>>;
+  createSlaCalendar(req: Omit<Parameters<MoleculeApi["createSlaCalendar"]>[0], "sessionId">): Promise<ApiResult<SlaCalendar>>;
+  updateSlaCalendar(req: Omit<Parameters<MoleculeApi["updateSlaCalendar"]>[0], "sessionId">): Promise<ApiResult<SlaCalendar>>;
+  evaluateSla(req: Omit<Parameters<MoleculeApi["evaluateSla"]>[0], "sessionId">): Promise<ApiResult<SlaEvaluateResult>>;
+  pauseSla(req: Omit<Parameters<MoleculeApi["pauseSla"]>[0], "sessionId">): Promise<ApiResult<{ entityId: string; entityType: string; slaPaused: boolean }>>;
+  resumeSla(req: Omit<Parameters<MoleculeApi["resumeSla"]>[0], "sessionId">): Promise<ApiResult<{ entityId: string; entityType: string; pausedMinutes: number; slaPaused: boolean }>>;
+  listSlaEvaluations(req: Omit<Parameters<MoleculeApi["listSlaEvaluations"]>[0], "sessionId">): Promise<ApiResult<SlaEvaluation[]>>;
+  listKnowledgeArticles(req: Omit<Parameters<MoleculeApi["listKnowledgeArticles"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle[]>>;
+  getKnowledgeArticle(req: Omit<Parameters<MoleculeApi["getKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  createKnowledgeArticle(req: Omit<Parameters<MoleculeApi["createKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  updateKnowledgeArticle(req: Omit<Parameters<MoleculeApi["updateKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  submitKnowledgeForReview(req: Omit<Parameters<MoleculeApi["submitKnowledgeForReview"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  publishKnowledgeArticle(req: Omit<Parameters<MoleculeApi["publishKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  requestKnowledgeApproval(req: Omit<Parameters<MoleculeApi["requestKnowledgeApproval"]>[0], "sessionId">): Promise<ApiResult<GenericApproval>>;
+  archiveKnowledgeArticle(req: Omit<Parameters<MoleculeApi["archiveKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  expireKnowledgeArticle(req: Omit<Parameters<MoleculeApi["expireKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  addKnowledgeFeedback(req: Omit<Parameters<MoleculeApi["addKnowledgeFeedback"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  linkKnowledgeRecord(req: Omit<Parameters<MoleculeApi["linkKnowledgeRecord"]>[0], "sessionId">): Promise<ApiResult<KnowledgeArticle>>;
+  listKnowledgeRevisions(req: Omit<Parameters<MoleculeApi["listKnowledgeRevisions"]>[0], "sessionId">): Promise<ApiResult<KnowledgeRevision[]>>;
+  deleteKnowledgeArticle(req: Omit<Parameters<MoleculeApi["deleteKnowledgeArticle"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
   onEngineStatus?: (cb: (event: EngineStatusEvent) => void) => () => void;
 }
 
@@ -821,6 +950,8 @@ function noSession<T>(previewValue: T): ApiResult<T> {
   if (isDesignPreview) return ok(previewValue);
   return fail("SESSION_EXPIRED", SESSION_EXPIRED_MESSAGE);
 }
+
+const STEP4_FALLBACK: never = null as unknown as never;
 
 function buildApi(bridge: MoleculeApi | null): RendererApi {
   const authed = <T>(
@@ -1364,6 +1495,420 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     deleteChange: (req) =>
       authed({ id: "", number: req.number ?? "", deleted: true }, (s) =>
         bridge!.deleteChange({ sessionId: s, ...req }),
+      ),
+  // ----- ITSM Step 4 (see the interface note above). Fallbacks:
+  // design preview is intercepted by lib/step4Api.ts, which returns
+  // the labelled PREVIEW_* rows without calling these wrappers, so a
+  // single-record fallback is never surfaced; a missing session
+  // otherwise fails with SESSION_EXPIRED via `authed`. Lists fall
+  // back to [] and single records to the never-typed STEP4_FALLBACK. -----
+    listGenericApprovals: (req) =>
+      authed<GenericApproval[]>([], (s) =>
+        bridge!.listGenericApprovals({ sessionId: s, ...req }),
+      ),
+    getGenericApproval: (req) =>
+      authed<GenericApproval>(STEP4_FALLBACK, (s) =>
+        bridge!.getGenericApproval({ sessionId: s, ...req }),
+      ),
+    decideGenericApproval: (req) =>
+      authed<GenericApproval>(STEP4_FALLBACK, (s) =>
+        bridge!.decideGenericApproval({ sessionId: s, ...req }),
+      ),
+    revokeGenericApproval: (req) =>
+      authed<GenericApproval>(STEP4_FALLBACK, (s) =>
+        bridge!.revokeGenericApproval({ sessionId: s, ...req }),
+      ),
+    listProblems: (req) =>
+      authed<Problem[]>([], (s) =>
+        bridge!.listProblems({ sessionId: s, ...req }),
+      ),
+    getProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.getProblem({ sessionId: s, ...req }),
+      ),
+    createProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.createProblem({ sessionId: s, ...req }),
+      ),
+    createProblemFromIncidents: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.createProblemFromIncidents({ sessionId: s, ...req }),
+      ),
+    updateProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.updateProblem({ sessionId: s, ...req }),
+      ),
+    transitionProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.transitionProblem({ sessionId: s, ...req }),
+      ),
+    resolveProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.resolveProblem({ sessionId: s, ...req }),
+      ),
+    closeProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.closeProblem({ sessionId: s, ...req }),
+      ),
+    reopenProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.reopenProblem({ sessionId: s, ...req }),
+      ),
+    cancelProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.cancelProblem({ sessionId: s, ...req }),
+      ),
+    assignProblem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.assignProblem({ sessionId: s, ...req }),
+      ),
+    recordProblemRootCause: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.recordProblemRootCause({ sessionId: s, ...req }),
+      ),
+    markProblemKnownError: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.markProblemKnownError({ sessionId: s, ...req }),
+      ),
+    addProblemWorkaround: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.addProblemWorkaround({ sessionId: s, ...req }),
+      ),
+    linkProblemIncident: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.linkProblemIncident({ sessionId: s, ...req }),
+      ),
+    unlinkProblemIncident: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.unlinkProblemIncident({ sessionId: s, ...req }),
+      ),
+    linkProblemChange: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.linkProblemChange({ sessionId: s, ...req }),
+      ),
+    getProblemRecurrence: (req) =>
+      authed<ProblemRecurrence>({ problemId: "", number: "", incidentCount: 0, incidents: [] }, (s) =>
+        bridge!.getProblemRecurrence({ sessionId: s, ...req }),
+      ),
+    addProblemActionItem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.addProblemActionItem({ sessionId: s, ...req }),
+      ),
+    updateProblemActionItem: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.updateProblemActionItem({ sessionId: s, ...req }),
+      ),
+    addProblemEvidence: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.addProblemEvidence({ sessionId: s, ...req }),
+      ),
+    addProblemComment: (req) =>
+      authed<Problem>(STEP4_FALLBACK, (s) =>
+        bridge!.addProblemComment({ sessionId: s, ...req }),
+      ),
+    listProblemActivities: (req) =>
+      authed<ProblemActivity[]>([], (s) =>
+        bridge!.listProblemActivities({ sessionId: s, ...req }),
+      ),
+    deleteProblem: (req) =>
+      authed<{ id: string; number: string; deleted: boolean }>({ id: "", number: "", deleted: false }, (s) =>
+        bridge!.deleteProblem({ sessionId: s, ...req }),
+      ),
+    createProblemKnowledgeDraft: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.createProblemKnowledgeDraft({ sessionId: s, ...req }),
+      ),
+    listRequests: (req) =>
+      authed<ServiceRequest[]>([], (s) =>
+        bridge!.listRequests({ sessionId: s, ...req }),
+      ),
+    getRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.getRequest({ sessionId: s, ...req }),
+      ),
+    createRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.createRequest({ sessionId: s, ...req }),
+      ),
+    transitionRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.transitionRequest({ sessionId: s, ...req }),
+      ),
+    triageRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.triageRequest({ sessionId: s, ...req }),
+      ),
+    requestRequestApproval: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.requestRequestApproval({ sessionId: s, ...req }),
+      ),
+    decideRequestApproval: (req) =>
+      authed<GenericApproval>(STEP4_FALLBACK, (s) =>
+        bridge!.decideRequestApproval({ sessionId: s, ...req }),
+      ),
+    startRequestFulfilment: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.startRequestFulfilment({ sessionId: s, ...req }),
+      ),
+    updateRequestTask: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.updateRequestTask({ sessionId: s, ...req }),
+      ),
+    fulfilRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.fulfilRequest({ sessionId: s, ...req }),
+      ),
+    closeRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.closeRequest({ sessionId: s, ...req }),
+      ),
+    reopenRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.reopenRequest({ sessionId: s, ...req }),
+      ),
+    cancelRequest: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.cancelRequest({ sessionId: s, ...req }),
+      ),
+    addRequestComment: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.addRequestComment({ sessionId: s, ...req }),
+      ),
+    addRequestAttachment: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.addRequestAttachment({ sessionId: s, ...req }),
+      ),
+    listRequestAttachments: (req) =>
+      authed<RequestAttachment[]>([], (s) =>
+        bridge!.listRequestAttachments({ sessionId: s, ...req }),
+      ),
+    listRequestActivities: (req) =>
+      authed<RequestActivity[]>([], (s) =>
+        bridge!.listRequestActivities({ sessionId: s, ...req }),
+      ),
+    deleteRequest: (req) =>
+      authed<{ id: string; number: string; deleted: boolean }>({ id: "", number: "", deleted: false }, (s) =>
+        bridge!.deleteRequest({ sessionId: s, ...req }),
+      ),
+    createChangeFromRequest: (req) =>
+      authed<Change>(STEP4_FALLBACK, (s) =>
+        bridge!.createChangeFromRequest({ sessionId: s, ...req }),
+      ),
+    listCatalogItems: (req) =>
+      authed<CatalogItem[]>([], (s) =>
+        bridge!.listCatalogItems({ sessionId: s, ...req }),
+      ),
+    getCatalogItem: (req) =>
+      authed<CatalogItem>(STEP4_FALLBACK, (s) =>
+        bridge!.getCatalogItem({ sessionId: s, ...req }),
+      ),
+    listCatalogCategories: (req) =>
+      authed<CatalogCategoryCount[]>([], (s) =>
+        bridge!.listCatalogCategories({ sessionId: s, ...req }),
+      ),
+    createCatalogItem: (req) =>
+      authed<CatalogItem>(STEP4_FALLBACK, (s) =>
+        bridge!.createCatalogItem({ sessionId: s, ...req }),
+      ),
+    updateCatalogItem: (req) =>
+      authed<CatalogItem>(STEP4_FALLBACK, (s) =>
+        bridge!.updateCatalogItem({ sessionId: s, ...req }),
+      ),
+    deactivateCatalogItem: (req) =>
+      authed<CatalogItem>(STEP4_FALLBACK, (s) =>
+        bridge!.deactivateCatalogItem({ sessionId: s, ...req }),
+      ),
+    activateCatalogItem: (req) =>
+      authed<CatalogItem>(STEP4_FALLBACK, (s) =>
+        bridge!.activateCatalogItem({ sessionId: s, ...req }),
+      ),
+    orderCatalogItem: (req) =>
+      authed<ServiceRequest>(STEP4_FALLBACK, (s) =>
+        bridge!.orderCatalogItem({ sessionId: s, ...req }),
+      ),
+    listCmdbClasses: (req) =>
+      authed<CmdbClass[]>([], (s) =>
+        bridge!.listCmdbClasses({ sessionId: s, ...req }),
+      ),
+    getCmdbClass: (req) =>
+      authed<CmdbClass>(STEP4_FALLBACK, (s) =>
+        bridge!.getCmdbClass({ sessionId: s, ...req }),
+      ),
+    createCmdbClass: (req) =>
+      authed<CmdbClass>(STEP4_FALLBACK, (s) =>
+        bridge!.createCmdbClass({ sessionId: s, ...req }),
+      ),
+    listCis: (req) =>
+      authed<ConfigurationItem[]>([], (s) =>
+        bridge!.listCis({ sessionId: s, ...req }),
+      ),
+    getCi: (req) =>
+      authed<ConfigurationItem>(STEP4_FALLBACK, (s) =>
+        bridge!.getCi({ sessionId: s, ...req }),
+      ),
+    createCi: (req) =>
+      authed<ConfigurationItem>(STEP4_FALLBACK, (s) =>
+        bridge!.createCi({ sessionId: s, ...req }),
+      ),
+    updateCi: (req) =>
+      authed<ConfigurationItem>(STEP4_FALLBACK, (s) =>
+        bridge!.updateCi({ sessionId: s, ...req }),
+      ),
+    transitionCi: (req) =>
+      authed<ConfigurationItem>(STEP4_FALLBACK, (s) =>
+        bridge!.transitionCi({ sessionId: s, ...req }),
+      ),
+    deleteCi: (req) =>
+      authed<{ id: string; number: string; deleted: boolean }>({ id: "", number: "", deleted: false }, (s) =>
+        bridge!.deleteCi({ sessionId: s, ...req }),
+      ),
+    addCiRelationship: (req) =>
+      authed<CmdbRelationship>(STEP4_FALLBACK, (s) =>
+        bridge!.addCiRelationship({ sessionId: s, ...req }),
+      ),
+    removeCiRelationship: (req) =>
+      authed<{ id: string; deleted: boolean }>({ id: "", deleted: false }, (s) =>
+        bridge!.removeCiRelationship({ sessionId: s, ...req }),
+      ),
+    listCiRelationships: (req) =>
+      authed<CmdbRelationship[]>([], (s) =>
+        bridge!.listCiRelationships({ sessionId: s, ...req }),
+      ),
+    getCiTopology: (req) =>
+      authed<CiTopologyResult>({ ciId: "", number: "", direction: "both" as const, depth: 3, nodes: [], edges: [], partial: false, traversedTypes: [] }, (s) =>
+        bridge!.getCiTopology({ sessionId: s, ...req }),
+      ),
+    getCiBlastRadius: (req) =>
+      authed<CiBlastRadiusResult>({ ciId: "", number: "", rule: "", depth: 10, partial: false, affectedCount: 0, affected: [] }, (s) =>
+        bridge!.getCiBlastRadius({ sessionId: s, ...req }),
+      ),
+    findCiDuplicates: (req) =>
+      authed<CiDuplicateResult>({ ciId: "", number: "", candidates: [] }, (s) =>
+        bridge!.findCiDuplicates({ sessionId: s, ...req }),
+      ),
+    mergeCis: (req) =>
+      authed<ConfigurationItem>(STEP4_FALLBACK, (s) =>
+        bridge!.mergeCis({ sessionId: s, ...req }),
+      ),
+    reconcileCiCandidate: (req) =>
+      authed<CiReconcileResult>({ outcome: "", ci: STEP4_FALLBACK, conflictsCreated: 0 }, (s) =>
+        bridge!.reconcileCiCandidate({ sessionId: s, ...req }),
+      ),
+    listReconConflicts: (req) =>
+      authed<CmdbReconConflict[]>([], (s) =>
+        bridge!.listReconConflicts({ sessionId: s, ...req }),
+      ),
+    resolveReconConflict: (req) =>
+      authed<{ id: string; state: string; chosenSource: string }>({ id: "", state: "", chosenSource: "" }, (s) =>
+        bridge!.resolveReconConflict({ sessionId: s, ...req }),
+      ),
+    setStep4CustomFieldValue: (req) =>
+      authed<{ recordType: string; recordId: string; key: string; value: unknown }>({ recordType: "", recordId: "", key: "", value: null }, (s) =>
+        bridge!.setStep4CustomFieldValue({ sessionId: s, ...req }),
+      ),
+    listSlaPolicies: (req) =>
+      authed<SlaPolicy[]>([], (s) =>
+        bridge!.listSlaPolicies({ sessionId: s, ...req }),
+      ),
+    getSlaPolicy: (req) =>
+      authed<SlaPolicy>(STEP4_FALLBACK, (s) =>
+        bridge!.getSlaPolicy({ sessionId: s, ...req }),
+      ),
+    createSlaPolicy: (req) =>
+      authed<SlaPolicy>(STEP4_FALLBACK, (s) =>
+        bridge!.createSlaPolicy({ sessionId: s, ...req }),
+      ),
+    updateSlaPolicy: (req) =>
+      authed<SlaPolicy>(STEP4_FALLBACK, (s) =>
+        bridge!.updateSlaPolicy({ sessionId: s, ...req }),
+      ),
+    deactivateSlaPolicy: (req) =>
+      authed<SlaPolicy>(STEP4_FALLBACK, (s) =>
+        bridge!.deactivateSlaPolicy({ sessionId: s, ...req }),
+      ),
+    listSlaCalendars: (req) =>
+      authed<SlaCalendar[]>([], (s) =>
+        bridge!.listSlaCalendars({ sessionId: s, ...req }),
+      ),
+    getSlaCalendar: (req) =>
+      authed<SlaCalendar>(STEP4_FALLBACK, (s) =>
+        bridge!.getSlaCalendar({ sessionId: s, ...req }),
+      ),
+    createSlaCalendar: (req) =>
+      authed<SlaCalendar>(STEP4_FALLBACK, (s) =>
+        bridge!.createSlaCalendar({ sessionId: s, ...req }),
+      ),
+    updateSlaCalendar: (req) =>
+      authed<SlaCalendar>(STEP4_FALLBACK, (s) =>
+        bridge!.updateSlaCalendar({ sessionId: s, ...req }),
+      ),
+    evaluateSla: (req) =>
+      authed<SlaEvaluateResult>({ entityType: "incident" as const, entityId: "", evaluatedAt: "", targets: [] }, (s) =>
+        bridge!.evaluateSla({ sessionId: s, ...req }),
+      ),
+    pauseSla: (req) =>
+      authed<{ entityId: string; entityType: string; slaPaused: boolean }>({ entityId: "", entityType: "", slaPaused: false }, (s) =>
+        bridge!.pauseSla({ sessionId: s, ...req }),
+      ),
+    resumeSla: (req) =>
+      authed<{ entityId: string; entityType: string; pausedMinutes: number; slaPaused: boolean }>({ entityId: "", entityType: "", pausedMinutes: 0, slaPaused: false }, (s) =>
+        bridge!.resumeSla({ sessionId: s, ...req }),
+      ),
+    listSlaEvaluations: (req) =>
+      authed<SlaEvaluation[]>([], (s) =>
+        bridge!.listSlaEvaluations({ sessionId: s, ...req }),
+      ),
+    listKnowledgeArticles: (req) =>
+      authed<KnowledgeArticle[]>([], (s) =>
+        bridge!.listKnowledgeArticles({ sessionId: s, ...req }),
+      ),
+    getKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.getKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    createKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.createKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    updateKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.updateKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    submitKnowledgeForReview: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.submitKnowledgeForReview({ sessionId: s, ...req }),
+      ),
+    publishKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.publishKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    requestKnowledgeApproval: (req) =>
+      authed<GenericApproval>(STEP4_FALLBACK, (s) =>
+        bridge!.requestKnowledgeApproval({ sessionId: s, ...req }),
+      ),
+    archiveKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.archiveKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    expireKnowledgeArticle: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.expireKnowledgeArticle({ sessionId: s, ...req }),
+      ),
+    addKnowledgeFeedback: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.addKnowledgeFeedback({ sessionId: s, ...req }),
+      ),
+    linkKnowledgeRecord: (req) =>
+      authed<KnowledgeArticle>(STEP4_FALLBACK, (s) =>
+        bridge!.linkKnowledgeRecord({ sessionId: s, ...req }),
+      ),
+    listKnowledgeRevisions: (req) =>
+      authed<KnowledgeRevision[]>([], (s) =>
+        bridge!.listKnowledgeRevisions({ sessionId: s, ...req }),
+      ),
+    deleteKnowledgeArticle: (req) =>
+      authed<{ id: string; number: string; deleted: boolean }>({ id: "", number: "", deleted: false }, (s) =>
+        bridge!.deleteKnowledgeArticle({ sessionId: s, ...req }),
       ),
     onEngineStatus: bridge?.onEngineStatus,
   };

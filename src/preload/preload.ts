@@ -15,6 +15,29 @@ import type {
   AuthPolicy,
   ChangePasswordRequest,
   CreateAaaPolicyRequest,
+  CatalogCategoryCount,
+  CatalogItem,
+  CiBlastRadiusResult,
+  CiReconcileResult,
+  CmdbReconConflict,
+  CiDuplicateResult,
+  CiTopologyResult,
+  CmdbClass,
+  CmdbRelationship,
+  ConfigurationItem,
+  GenericApproval,
+  KnowledgeArticle,
+  KnowledgeRevision,
+  Problem,
+  ProblemActivity,
+  ProblemRecurrence,
+  RequestActivity,
+  RequestAttachment,
+  ServiceRequest,
+  SlaCalendar,
+  SlaEvaluateResult,
+  SlaEvaluation,
+  SlaPolicy,
   CreateChangeFromIncidentRequest,
   CreateChangeRequest,
   CreateChangeTemplateRequest,
@@ -400,6 +423,213 @@ const api: MoleculeApi = {
     invoke<ChangeTemplate>("itsm.change.deactivateTemplate", { ...req }),
   deleteChange: (req: DeleteChangeRequest) =>
     invoke<{ id: string; number: string; deleted: boolean }>("itsm.change.delete", { ...req }),
+  // ----- ITSM Step 4: problems, requests, catalog, CMDB, SLA,
+  // knowledge, generic approvals (pass-throughs only; the Rust
+  // engine is the sole authority — see src/shared/ipc.ts). -----
+  listGenericApprovals: (req: Parameters<MoleculeApi["listGenericApprovals"]>[0]) =>
+    invoke<GenericApproval[]>("itsm.approval.list", { ...req }),
+  getGenericApproval: (req: Parameters<MoleculeApi["getGenericApproval"]>[0]) =>
+    invoke<GenericApproval>("itsm.approval.get", { ...req }),
+  decideGenericApproval: (req: Parameters<MoleculeApi["decideGenericApproval"]>[0]) =>
+    invoke<GenericApproval>("itsm.approval.decide", { ...req }),
+  revokeGenericApproval: (req: Parameters<MoleculeApi["revokeGenericApproval"]>[0]) =>
+    invoke<GenericApproval>("itsm.approval.revoke", { ...req }),
+  listProblems: (req: Parameters<MoleculeApi["listProblems"]>[0]) =>
+    invoke<Problem[]>("itsm.problem.list", { ...req }),
+  getProblem: (req: Parameters<MoleculeApi["getProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.get", { ...req }),
+  createProblem: (req: Parameters<MoleculeApi["createProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.create", { ...req }),
+  createProblemFromIncidents: (req: Parameters<MoleculeApi["createProblemFromIncidents"]>[0]) =>
+    invoke<Problem>("itsm.problem.createFromIncidents", { ...req }),
+  updateProblem: (req: Parameters<MoleculeApi["updateProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.update", { ...req }),
+  transitionProblem: (req: Parameters<MoleculeApi["transitionProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.transition", { ...req }),
+  resolveProblem: (req: Parameters<MoleculeApi["resolveProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.resolve", { ...req }),
+  closeProblem: (req: Parameters<MoleculeApi["closeProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.close", { ...req }),
+  reopenProblem: (req: Parameters<MoleculeApi["reopenProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.reopen", { ...req }),
+  cancelProblem: (req: Parameters<MoleculeApi["cancelProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.cancel", { ...req }),
+  assignProblem: (req: Parameters<MoleculeApi["assignProblem"]>[0]) =>
+    invoke<Problem>("itsm.problem.assign", { ...req }),
+  recordProblemRootCause: (req: Parameters<MoleculeApi["recordProblemRootCause"]>[0]) =>
+    invoke<Problem>("itsm.problem.recordRootCause", { ...req }),
+  markProblemKnownError: (req: Parameters<MoleculeApi["markProblemKnownError"]>[0]) =>
+    invoke<Problem>("itsm.problem.markKnownError", { ...req }),
+  addProblemWorkaround: (req: Parameters<MoleculeApi["addProblemWorkaround"]>[0]) =>
+    invoke<Problem>("itsm.problem.addWorkaround", { ...req }),
+  linkProblemIncident: (req: Parameters<MoleculeApi["linkProblemIncident"]>[0]) =>
+    invoke<Problem>("itsm.problem.linkIncident", { ...req }),
+  unlinkProblemIncident: (req: Parameters<MoleculeApi["unlinkProblemIncident"]>[0]) =>
+    invoke<Problem>("itsm.problem.unlinkIncident", { ...req }),
+  linkProblemChange: (req: Parameters<MoleculeApi["linkProblemChange"]>[0]) =>
+    invoke<Problem>("itsm.problem.linkChange", { ...req }),
+  getProblemRecurrence: (req: Parameters<MoleculeApi["getProblemRecurrence"]>[0]) =>
+    invoke<ProblemRecurrence>("itsm.problem.recurrence", { ...req }),
+  addProblemActionItem: (req: Parameters<MoleculeApi["addProblemActionItem"]>[0]) =>
+    invoke<Problem>("itsm.problem.addActionItem", { ...req }),
+  updateProblemActionItem: (req: Parameters<MoleculeApi["updateProblemActionItem"]>[0]) =>
+    invoke<Problem>("itsm.problem.updateActionItem", { ...req }),
+  addProblemEvidence: (req: Parameters<MoleculeApi["addProblemEvidence"]>[0]) =>
+    invoke<Problem>("itsm.problem.addEvidence", { ...req }),
+  addProblemComment: (req: Parameters<MoleculeApi["addProblemComment"]>[0]) =>
+    invoke<Problem>("itsm.problem.addComment", { ...req }),
+  listProblemActivities: (req: Parameters<MoleculeApi["listProblemActivities"]>[0]) =>
+    invoke<ProblemActivity[]>("itsm.problem.listActivities", { ...req }),
+  deleteProblem: (req: Parameters<MoleculeApi["deleteProblem"]>[0]) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.problem.delete", { ...req }),
+  createProblemKnowledgeDraft: (req: Parameters<MoleculeApi["createProblemKnowledgeDraft"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.problem.createKnowledgeDraft", { ...req }),
+  listRequests: (req: Parameters<MoleculeApi["listRequests"]>[0]) =>
+    invoke<ServiceRequest[]>("itsm.request.list", { ...req }),
+  getRequest: (req: Parameters<MoleculeApi["getRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.get", { ...req }),
+  createRequest: (req: Parameters<MoleculeApi["createRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.create", { ...req }),
+  transitionRequest: (req: Parameters<MoleculeApi["transitionRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.transition", { ...req }),
+  triageRequest: (req: Parameters<MoleculeApi["triageRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.triage", { ...req }),
+  requestRequestApproval: (req: Parameters<MoleculeApi["requestRequestApproval"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.requestApproval", { ...req }),
+  decideRequestApproval: (req: Parameters<MoleculeApi["decideRequestApproval"]>[0]) =>
+    invoke<GenericApproval>("itsm.request.decideApproval", { ...req }),
+  startRequestFulfilment: (req: Parameters<MoleculeApi["startRequestFulfilment"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.startFulfilment", { ...req }),
+  updateRequestTask: (req: Parameters<MoleculeApi["updateRequestTask"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.updateTask", { ...req }),
+  fulfilRequest: (req: Parameters<MoleculeApi["fulfilRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.fulfil", { ...req }),
+  closeRequest: (req: Parameters<MoleculeApi["closeRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.close", { ...req }),
+  reopenRequest: (req: Parameters<MoleculeApi["reopenRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.reopen", { ...req }),
+  cancelRequest: (req: Parameters<MoleculeApi["cancelRequest"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.cancel", { ...req }),
+  addRequestComment: (req: Parameters<MoleculeApi["addRequestComment"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.addComment", { ...req }),
+  addRequestAttachment: (req: Parameters<MoleculeApi["addRequestAttachment"]>[0]) =>
+    invoke<ServiceRequest>("itsm.request.addAttachment", { ...req }),
+  listRequestAttachments: (req: Parameters<MoleculeApi["listRequestAttachments"]>[0]) =>
+    invoke<RequestAttachment[]>("itsm.request.listAttachments", { ...req }),
+  listRequestActivities: (req: Parameters<MoleculeApi["listRequestActivities"]>[0]) =>
+    invoke<RequestActivity[]>("itsm.request.listActivities", { ...req }),
+  deleteRequest: (req: Parameters<MoleculeApi["deleteRequest"]>[0]) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.request.delete", { ...req }),
+  createChangeFromRequest: (req: Parameters<MoleculeApi["createChangeFromRequest"]>[0]) =>
+    invoke<Change>("itsm.request.createChange", { ...req }),
+  listCatalogItems: (req: Parameters<MoleculeApi["listCatalogItems"]>[0]) =>
+    invoke<CatalogItem[]>("itsm.catalog.list", { ...req }),
+  getCatalogItem: (req: Parameters<MoleculeApi["getCatalogItem"]>[0]) =>
+    invoke<CatalogItem>("itsm.catalog.get", { ...req }),
+  listCatalogCategories: (req: Parameters<MoleculeApi["listCatalogCategories"]>[0]) =>
+    invoke<CatalogCategoryCount[]>("itsm.catalog.listCategories", { ...req }),
+  createCatalogItem: (req: Parameters<MoleculeApi["createCatalogItem"]>[0]) =>
+    invoke<CatalogItem>("itsm.catalog.create", { ...req }),
+  updateCatalogItem: (req: Parameters<MoleculeApi["updateCatalogItem"]>[0]) =>
+    invoke<CatalogItem>("itsm.catalog.update", { ...req }),
+  deactivateCatalogItem: (req: Parameters<MoleculeApi["deactivateCatalogItem"]>[0]) =>
+    invoke<CatalogItem>("itsm.catalog.deactivate", { ...req }),
+  activateCatalogItem: (req: Parameters<MoleculeApi["activateCatalogItem"]>[0]) =>
+    invoke<CatalogItem>("itsm.catalog.activate", { ...req }),
+  orderCatalogItem: (req: Parameters<MoleculeApi["orderCatalogItem"]>[0]) =>
+    invoke<ServiceRequest>("itsm.catalog.order", { ...req }),
+  listCmdbClasses: (req: Parameters<MoleculeApi["listCmdbClasses"]>[0]) =>
+    invoke<CmdbClass[]>("itsm.cmdb.listClasses", { ...req }),
+  getCmdbClass: (req: Parameters<MoleculeApi["getCmdbClass"]>[0]) =>
+    invoke<CmdbClass>("itsm.cmdb.getClass", { ...req }),
+  listCis: (req: Parameters<MoleculeApi["listCis"]>[0]) =>
+    invoke<ConfigurationItem[]>("itsm.cmdb.listCis", { ...req }),
+  getCi: (req: Parameters<MoleculeApi["getCi"]>[0]) =>
+    invoke<ConfigurationItem>("itsm.cmdb.getCi", { ...req }),
+  createCi: (req: Parameters<MoleculeApi["createCi"]>[0]) =>
+    invoke<ConfigurationItem>("itsm.cmdb.createCi", { ...req }),
+  updateCi: (req: Parameters<MoleculeApi["updateCi"]>[0]) =>
+    invoke<ConfigurationItem>("itsm.cmdb.updateCi", { ...req }),
+  transitionCi: (req: Parameters<MoleculeApi["transitionCi"]>[0]) =>
+    invoke<ConfigurationItem>("itsm.cmdb.transitionCi", { ...req }),
+  deleteCi: (req: Parameters<MoleculeApi["deleteCi"]>[0]) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.cmdb.deleteCi", { ...req }),
+  addCiRelationship: (req: Parameters<MoleculeApi["addCiRelationship"]>[0]) =>
+    invoke<CmdbRelationship>("itsm.cmdb.addRelationship", { ...req }),
+  removeCiRelationship: (req: Parameters<MoleculeApi["removeCiRelationship"]>[0]) =>
+    invoke<{ id: string; deleted: boolean }>("itsm.cmdb.removeRelationship", { ...req }),
+  listCiRelationships: (req: Parameters<MoleculeApi["listCiRelationships"]>[0]) =>
+    invoke<CmdbRelationship[]>("itsm.cmdb.listRelationships", { ...req }),
+  getCiTopology: (req: Parameters<MoleculeApi["getCiTopology"]>[0]) =>
+    invoke<CiTopologyResult>("itsm.cmdb.topology", { ...req }),
+  getCiBlastRadius: (req: Parameters<MoleculeApi["getCiBlastRadius"]>[0]) =>
+    invoke<CiBlastRadiusResult>("itsm.cmdb.blastRadius", { ...req }),
+  findCiDuplicates: (req: Parameters<MoleculeApi["findCiDuplicates"]>[0]) =>
+    invoke<CiDuplicateResult>("itsm.cmdb.findDuplicates", { ...req }),
+  mergeCis: (req: Parameters<MoleculeApi["mergeCis"]>[0]) =>
+    invoke<ConfigurationItem>("itsm.cmdb.mergeCis", { ...req }),
+  listSlaPolicies: (req: Parameters<MoleculeApi["listSlaPolicies"]>[0]) =>
+    invoke<SlaPolicy[]>("itsm.sla.listPolicies", { ...req }),
+  getSlaPolicy: (req: Parameters<MoleculeApi["getSlaPolicy"]>[0]) =>
+    invoke<SlaPolicy>("itsm.sla.getPolicy", { ...req }),
+  createSlaPolicy: (req: Parameters<MoleculeApi["createSlaPolicy"]>[0]) =>
+    invoke<SlaPolicy>("itsm.sla.createPolicy", { ...req }),
+  updateSlaPolicy: (req: Parameters<MoleculeApi["updateSlaPolicy"]>[0]) =>
+    invoke<SlaPolicy>("itsm.sla.updatePolicy", { ...req }),
+  deactivateSlaPolicy: (req: Parameters<MoleculeApi["deactivateSlaPolicy"]>[0]) =>
+    invoke<SlaPolicy>("itsm.sla.deactivatePolicy", { ...req }),
+  listSlaCalendars: (req: Parameters<MoleculeApi["listSlaCalendars"]>[0]) =>
+    invoke<SlaCalendar[]>("itsm.sla.listCalendars", { ...req }),
+  getSlaCalendar: (req: Parameters<MoleculeApi["getSlaCalendar"]>[0]) =>
+    invoke<SlaCalendar>("itsm.sla.getCalendar", { ...req }),
+  createSlaCalendar: (req: Parameters<MoleculeApi["createSlaCalendar"]>[0]) =>
+    invoke<SlaCalendar>("itsm.sla.createCalendar", { ...req }),
+  updateSlaCalendar: (req: Parameters<MoleculeApi["updateSlaCalendar"]>[0]) =>
+    invoke<SlaCalendar>("itsm.sla.updateCalendar", { ...req }),
+  evaluateSla: (req: Parameters<MoleculeApi["evaluateSla"]>[0]) =>
+    invoke<SlaEvaluateResult>("itsm.sla.evaluate", { ...req }),
+  pauseSla: (req: Parameters<MoleculeApi["pauseSla"]>[0]) =>
+    invoke<{ entityId: string; entityType: string; slaPaused: boolean }>("itsm.sla.pause", { ...req }),
+  resumeSla: (req: Parameters<MoleculeApi["resumeSla"]>[0]) =>
+    invoke<{ entityId: string; entityType: string; pausedMinutes: number; slaPaused: boolean }>("itsm.sla.resume", { ...req }),
+  listSlaEvaluations: (req: Parameters<MoleculeApi["listSlaEvaluations"]>[0]) =>
+    invoke<SlaEvaluation[]>("itsm.sla.listEvaluations", { ...req }),
+  listKnowledgeArticles: (req: Parameters<MoleculeApi["listKnowledgeArticles"]>[0]) =>
+    invoke<KnowledgeArticle[]>("itsm.knowledge.list", { ...req }),
+  getKnowledgeArticle: (req: Parameters<MoleculeApi["getKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.get", { ...req }),
+  createKnowledgeArticle: (req: Parameters<MoleculeApi["createKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.create", { ...req }),
+  updateKnowledgeArticle: (req: Parameters<MoleculeApi["updateKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.update", { ...req }),
+  submitKnowledgeForReview: (req: Parameters<MoleculeApi["submitKnowledgeForReview"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.submitForReview", { ...req }),
+  publishKnowledgeArticle: (req: Parameters<MoleculeApi["publishKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.publish", { ...req }),
+  requestKnowledgeApproval: (req: Parameters<MoleculeApi["requestKnowledgeApproval"]>[0]) =>
+    invoke<GenericApproval>("itsm.knowledge.requestApproval", { ...req }),
+  archiveKnowledgeArticle: (req: Parameters<MoleculeApi["archiveKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.archive", { ...req }),
+  expireKnowledgeArticle: (req: Parameters<MoleculeApi["expireKnowledgeArticle"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.expire", { ...req }),
+  addKnowledgeFeedback: (req: Parameters<MoleculeApi["addKnowledgeFeedback"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.addFeedback", { ...req }),
+  linkKnowledgeRecord: (req: Parameters<MoleculeApi["linkKnowledgeRecord"]>[0]) =>
+    invoke<KnowledgeArticle>("itsm.knowledge.linkRecord", { ...req }),
+  listKnowledgeRevisions: (req: Parameters<MoleculeApi["listKnowledgeRevisions"]>[0]) =>
+    invoke<KnowledgeRevision[]>("itsm.knowledge.listRevisions", { ...req }),
+  deleteKnowledgeArticle: (req: Parameters<MoleculeApi["deleteKnowledgeArticle"]>[0]) =>
+    invoke<{ id: string; number: string; deleted: boolean }>("itsm.knowledge.delete", { ...req }),
+  createCmdbClass: (req: Parameters<MoleculeApi["createCmdbClass"]>[0]) =>
+    invoke<CmdbClass>("itsm.cmdb.createClass", { ...req }),
+  reconcileCiCandidate: (req: Parameters<MoleculeApi["reconcileCiCandidate"]>[0]) =>
+    invoke<CiReconcileResult>("itsm.cmdb.reconcileCandidate", { ...req }),
+  listReconConflicts: (req: Parameters<MoleculeApi["listReconConflicts"]>[0]) =>
+    invoke<CmdbReconConflict[]>("itsm.cmdb.listReconConflicts", { ...req }),
+  resolveReconConflict: (req: Parameters<MoleculeApi["resolveReconConflict"]>[0]) =>
+    invoke<{ id: string; state: string; chosenSource: string }>("itsm.cmdb.resolveReconConflict", { ...req }),
+  setStep4CustomFieldValue: (req: Parameters<MoleculeApi["setStep4CustomFieldValue"]>[0]) =>
+    invoke<{ recordType: string; recordId: string; key: string; value: unknown }>("itsm.cmdb.setCustomFieldValue", { ...req }),
   onEngineStatus: (cb: (event: EngineStatusEvent) => void) => {
     const listener = (_event: unknown, payload: EngineStatusEvent) => cb(payload);
     ipcRenderer.on("molecule:engine-status", listener);

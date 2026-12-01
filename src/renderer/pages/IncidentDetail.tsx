@@ -61,6 +61,12 @@ import {
   setPendingChangePrefill,
   stateLabel,
 } from "../lib/itsm";
+import { SlaStatusCard } from "../components/SlaStatus";
+import { step4Problems } from "../lib/step4Api";
+import {
+  PERM_PROBLEM_WRITE,
+  setPendingProblemPrefill,
+} from "../lib/itsmStep4";
 
 function priorityTone(p: string): "danger" | "warning" | "info" | "muted" {
   if (p === "P1") return "danger";
@@ -200,6 +206,8 @@ export function IncidentDetailPage({ number }: { number: string }) {
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
   const canCreateChange =
     isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
+  const canCreateProblem =
+    isDesignPreview || hasPermission(PERM_PROBLEM_WRITE);
 
   const assignable = useMemo(
     () => assignableUsers(users, roles),
@@ -521,6 +529,26 @@ export function IncidentDetailPage({ number }: { number: string }) {
             Create change…
           </Button>
           <Button
+            disabled={!canCreateProblem || busy}
+            title={
+              !canCreateProblem
+                ? "Requires the itsm.problem:write permission."
+                : "Open the problem form pre-filled from this incident. The incident is linked as evidence; resolving the problem never auto-closes the incident."
+            }
+            onClick={() => {
+              setPendingProblemPrefill({
+                origin: "incident",
+                incidentNumber: inc.number,
+                incidentId: inc.id,
+                title: inc.title,
+                description: inc.description,
+              });
+              navigate("/app/problems");
+            }}
+          >
+            Create problem…
+          </Button>
+          <Button
             variant="danger"
             disabled={!canDelete || busy}
             title={
@@ -689,29 +717,20 @@ export function IncidentDetailPage({ number }: { number: string }) {
           </p>
         </Card>
 
-        <Card title="SLA (stored values only)">
-          <dl className="kv-list">
-            <dt>SLA policy</dt>
-            <dd>{inc.slaPolicyId ?? "None — no SLA policies exist in Step 2"}</dd>
-            <dt>Response due</dt>
-            <dd>{formatDateTime(inc.responseDueAt)}</dd>
-            <dt>Resolution due</dt>
-            <dd>{formatDateTime(inc.resolutionDueAt)}</dd>
-            <dt>Response breached</dt>
-            <dd>{inc.responseBreached ? "Yes" : "No"}</dd>
-            <dt>Resolution breached</dt>
-            <dd>{inc.resolutionBreached ? "Yes" : "No"}</dd>
-            <dt>SLA paused</dt>
-            <dd>{inc.slaPaused ? "Yes" : "No"}</dd>
-            <dt>Total paused</dt>
-            <dd>{inc.totalPausedMinutes} minutes</dd>
-          </dl>
-          <p className="form-note">
-            These are stored values only. There is no SLA evaluation engine
-            in Step 2 (SLA management is Step 4), so nothing here is a live
-            breach calculation.
-          </p>
-        </Card>
+        <SlaStatusCard
+          recordKind="incident"
+          status={{
+            policyId: inc.slaPolicyId ?? null,
+            policyName: inc.slaPolicyId ?? null,
+            responseDueAt: inc.responseDueAt ?? null,
+            resolutionDueAt: inc.resolutionDueAt ?? null,
+            responseBreached: inc.responseBreached,
+            resolutionBreached: inc.resolutionBreached,
+            fulfilmentBreached: false,
+            paused: inc.slaPaused,
+            totalPausedMinutes: inc.totalPausedMinutes,
+          }}
+        />
 
         <Card title="Provenance">
           <dl className="kv-list">
@@ -726,9 +745,33 @@ export function IncidentDetailPage({ number }: { number: string }) {
             <dt>External ID</dt>
             <dd>{inc.externalId ?? "—"}</dd>
             <dt>Linked problem</dt>
-            <dd>{inc.linkedProblemId ?? "None — problems are Step 4"}</dd>
+            <dd>
+              {inc.linkedProblemId ? (
+                <button
+                  type="button"
+                  className="link-button mono"
+                  onClick={() => navigate(`/app/problems/${inc.linkedProblemId}`)}
+                >
+                  {inc.linkedProblemId}
+                </button>
+              ) : (
+                "None"
+              )}
+            </dd>
             <dt>Configuration item</dt>
-            <dd>{inc.configurationItemId ?? "None — CMDB is Step 4"}</dd>
+            <dd>
+              {inc.configurationItemId ? (
+                <button
+                  type="button"
+                  className="link-button mono"
+                  onClick={() => navigate(`/app/cmdb/${inc.configurationItemId}`)}
+                >
+                  {inc.configurationItemId}
+                </button>
+              ) : (
+                "None"
+              )}
+            </dd>
           </dl>
         </Card>
       </div>
@@ -952,8 +995,42 @@ export function IncidentDetailPage({ number }: { number: string }) {
         <ResolveDialog
           incident={inc}
           onClose={() => setAction(null)}
-          onSubmit={(code, notes, duplicateOf, changeNumber) =>
-            runMutation(`Incident ${inc.number} resolved.`, () =>
+          onSubmit={async (code, notes, duplicateOf, changeNumber, problemNumber) => {
+            /* Known error: link first, then resolve. The engine reads
+             *  the STORED linked problem on resolve and refuses unless
+             *  it is itself a known error — so the problem is checked
+             *  here first for a clear error, the incident is linked
+             *  (idempotent; linking does not bump the incident
+             *  version), and only then is the incident resolved. */
+            if (code === "known-error") {
+              const target = problemNumber || inc.linkedProblemId;
+              if (target) {
+                const prob = await step4Problems.get(target);
+                if (!prob.ok) {
+                  notify("error", prob.error.message);
+                  return;
+                }
+                if (!prob.data.knownError) {
+                  notify(
+                    "error",
+                    `Problem ${prob.data.number} is not a known error yet — mark it as one (with a workaround) before resolving this incident against it.`,
+                  );
+                  return;
+                }
+                if (inc.linkedProblemId !== prob.data.id) {
+                  const link = await step4Problems.linkIncident({
+                    number: prob.data.number,
+                    version: prob.data.version,
+                    incidentId: inc.number,
+                  });
+                  if (!link.ok) {
+                    notify("error", link.error.message);
+                    return;
+                  }
+                }
+              }
+            }
+            await runMutation(`Incident ${inc.number} resolved.`, () =>
               getApi().resolveIncident({
                 number: inc.number,
                 version: inc.version,
@@ -962,8 +1039,8 @@ export function IncidentDetailPage({ number }: { number: string }) {
                 duplicateOfId: duplicateOf || undefined,
                 changeNumber: changeNumber || undefined,
               }),
-            )
-          }
+            );
+          }}
         />
       ) : null}
       {action === "close" ? (
@@ -1335,17 +1412,19 @@ function ResolveDialog({
     notes: string,
     duplicateOf: string,
     changeNumber: string,
+    problemNumber: string,
   ) => void;
 }) {
   const allowed = resolutionCodesForState(incident.lifecycleState);
   const [localError, setLocalError] = useState<string | null>(null);
-  const form = useForm<{ code: string; notes: string; duplicateOf: string; changeNumber: string }>({
-    initialValues: { code: allowed[0], notes: "", duplicateOf: "", changeNumber: "" },
+  const form = useForm<{ code: string; notes: string; duplicateOf: string; changeNumber: string; problemNumber: string }>({
+    initialValues: { code: allowed[0], notes: "", duplicateOf: "", changeNumber: "", problemNumber: "" },
     fields: {
       code: { label: "Resolution code", id: "resolve-code" },
       notes: { label: "Resolution notes", id: "resolve-notes" },
       duplicateOf: { label: "Duplicate of", id: "resolve-duplicate-of" },
       changeNumber: { label: "Change", id: "resolve-change-number" },
+      problemNumber: { label: "Problem", id: "resolve-problem-number" },
     },
     validators: {
       code: required("A resolution code is required."),
@@ -1364,7 +1443,11 @@ function ResolveDialog({
         setLocalError("A fixed-by-change resolution needs the change that fixed this incident (e.g. CHG-000001).");
         return;
       }
-      onSubmit(code, v.notes.trim(), v.duplicateOf.trim(), v.changeNumber.trim());
+      if (code === "known-error" && !v.problemNumber.trim() && !incident.linkedProblemId) {
+        setLocalError("A known-error resolution needs the problem this incident is caused by (e.g. PRB-000001) — create the problem from this incident first if none exists.");
+        return;
+      }
+      onSubmit(code, v.notes.trim(), v.duplicateOf.trim(), v.changeNumber.trim(), v.problemNumber.trim());
     },
   });
   const code = form.values.code as IncidentResolutionCode;
@@ -1389,7 +1472,7 @@ function ResolveDialog({
       label:
         resolutionCodeLabel(c) +
         (unavailable
-          ? " (not available in Step 2)"
+          ? " (not available yet)"
           : earlyBlocked
             ? " (not allowed from this state)"
             : ""),
@@ -1431,6 +1514,19 @@ function ResolveDialog({
             hint="The change that fixed this incident, e.g. CHG-000001. The engine refuses a change that has not run yet."
             placeholder="CHG-000001"
             {...form.fieldProps("changeNumber")}
+          />
+        ) : null}
+        {code === "known-error" ? (
+          <TextField
+            label="Problem (PRB number)"
+            required={!incident.linkedProblemId}
+            hint={
+              incident.linkedProblemId
+                ? `Already linked to problem ${incident.linkedProblemId} — leave blank to use it, or enter another problem number to re-link first.`
+                : "The problem that is itself a known error, e.g. PRB-000001. The incident is linked to it first; the engine refuses unless the problem is a known error."
+            }
+            placeholder="PRB-000001"
+            {...form.fieldProps("problemNumber")}
           />
         ) : null}
         <Textarea

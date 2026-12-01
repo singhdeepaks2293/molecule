@@ -40,6 +40,17 @@ import { ApprovalsPage } from "./pages/Approvals";
 import { SettingsPage } from "./pages/Settings";
 import { IncidentsPage } from "./pages/Incidents";
 import { IncidentDetailPage } from "./pages/IncidentDetail";
+import { ProblemsPage } from "./pages/Problems";
+import { ProblemDetailPage } from "./pages/ProblemDetail";
+import { RequestsPage } from "./pages/Requests";
+import { RequestDetailPage } from "./pages/RequestDetail";
+import { CatalogPage } from "./pages/Catalog";
+import { CatalogItemDetailPage } from "./pages/CatalogItemDetail";
+import { CmdbPage } from "./pages/Cmdb";
+import { CiDetailPage } from "./pages/CiDetail";
+import { KnowledgePage } from "./pages/Knowledge";
+import { KnowledgeDetailPage } from "./pages/KnowledgeDetail";
+import { SlaPage } from "./pages/Sla";
 import { ChangesPage } from "./pages/Changes";
 import { ChangeDetailPage } from "./pages/ChangeDetail";
 import { PendingApprovalsPage } from "./pages/PendingApprovals";
@@ -97,6 +108,12 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/approvals": () => <ApprovalsPage />,
   "/app/settings": () => <SettingsPage />,
   "/app/incidents": () => <IncidentsPage />,
+  "/app/problems": () => <ProblemsPage />,
+  "/app/requests": () => <RequestsPage />,
+  "/app/catalog": () => <CatalogPage />,
+  "/app/cmdb": () => <CmdbPage />,
+  "/app/knowledge": () => <KnowledgePage />,
+  "/app/sla": () => <SlaPage />,
   "/app/changes": () => <ChangesPage />,
   "/app/pending-approvals": () => <PendingApprovalsPage />,
   "/app/changes/calendar": () => <ChangeCalendarPage />,
@@ -199,6 +216,27 @@ export function App() {
   const incidentDetailNumber = route.startsWith("/app/incidents/")
     ? decodeURIComponent(route.slice("/app/incidents/".length)) || null
     : null;
+  /** Problem detail is a dynamic route: /app/problems/PRB-000001. */
+  const problemDetailNumber = route.startsWith("/app/problems/")
+    ? decodeURIComponent(route.slice("/app/problems/".length)) || null
+    : null;
+  /** Request detail is a dynamic route: /app/requests/REQ-000001. */
+  const requestDetailNumber = route.startsWith("/app/requests/")
+    ? decodeURIComponent(route.slice("/app/requests/".length)) || null
+    : null;
+  /** Catalog item detail is a dynamic route: /app/catalog/<id>
+   *  (/app/catalog/new is the create form). */
+  const catalogDetailId = route.startsWith("/app/catalog/")
+    ? decodeURIComponent(route.slice("/app/catalog/".length)) || null
+    : null;
+  /** CI detail is a dynamic route: /app/cmdb/CI-000001. */
+  const ciDetailNumber = route.startsWith("/app/cmdb/")
+    ? decodeURIComponent(route.slice("/app/cmdb/".length)) || null
+    : null;
+  /** Knowledge article detail is a dynamic route: /app/knowledge/KB-000001. */
+  const knowledgeDetailNumber = route.startsWith("/app/knowledge/")
+    ? decodeURIComponent(route.slice("/app/knowledge/".length)) || null
+    : null;
   /** Change detail is a dynamic route: /app/changes/CHG-000001.
    *  /app/changes/calendar is a static route, not a change number. */
   const changeDetailNumber =
@@ -288,6 +326,16 @@ export function App() {
           {cloneElement(
             incidentDetailNumber ? (
               <IncidentDetailPage number={incidentDetailNumber} />
+            ) : problemDetailNumber ? (
+              <ProblemDetailPage number={problemDetailNumber} />
+            ) : requestDetailNumber ? (
+              <RequestDetailPage number={requestDetailNumber} />
+            ) : catalogDetailId ? (
+              <CatalogItemDetailPage id={catalogDetailId} />
+            ) : ciDetailNumber ? (
+              <CiDetailPage number={ciDetailNumber} />
+            ) : knowledgeDetailNumber ? (
+              <KnowledgeDetailPage number={knowledgeDetailNumber} />
             ) : changeDetailNumber ? (
               <ChangeDetailPage number={changeDetailNumber} />
             ) : SHELL_ROUTES[route] ? (

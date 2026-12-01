@@ -238,14 +238,15 @@ export const EARLY_RESOLUTION_CODES: IncidentResolutionCode[] = [
  * the record they require does not exist yet. They are shown disabled
  * with the reason — never offered as working options.
  * (`fixed-by-change` was here in Step 2; changes exist since Step 3,
- * so it is now wired with a CHG number.)
+ * so it is now wired with a CHG number. `known-error` was here until
+ * Step 4: the problem engine has landed, so the resolve dialog now
+ * takes a problem number, links the incident to it, and resolves —
+ * the engine reads the stored linked problem and refuses unless it
+ * is itself a known error.)
  */
 export const UNAVAILABLE_RESOLUTION_CODES: Partial<
   Record<IncidentResolutionCode, string>
-> = {
-  "known-error":
-    "Requires a linked problem record — problems are Step 4, so this code cannot be used yet.",
-};
+> = {};
 
 export function resolutionCodesForState(
   state: IncidentLifecycleState,
@@ -1122,12 +1123,28 @@ export function templateDeviation(
  * the Changes page consumes it once to open the pre-filled create
  * form. Never persisted. */
 export interface ChangePrefill {
-  origin: "incident";
-  incidentNumber: string;
-  incidentId: string;
+  origin: "incident" | "problem" | "request";
+  incidentNumber?: string;
+  problemNumber?: string;
+  requestNumber?: string;
+  incidentId?: string;
+  problemId?: string;
+  requestId?: string;
   title: string;
   description: string;
   configurationItemIds: string[];
+}
+
+/** Human label for a prefill's source record. */
+export function changePrefillSourceLabel(prefill: ChangePrefill): string {
+  switch (prefill.origin) {
+    case "incident":
+      return `incident ${prefill.incidentNumber ?? ""}`;
+    case "problem":
+      return `problem ${prefill.problemNumber ?? ""}`;
+    case "request":
+      return `request ${prefill.requestNumber ?? ""}`;
+  }
 }
 
 let pendingChangePrefill: ChangePrefill | null = null;

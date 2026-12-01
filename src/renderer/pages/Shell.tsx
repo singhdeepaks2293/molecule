@@ -68,6 +68,12 @@ const NAV_SECTIONS: NavSection[] = [
     title: "ITSM",
     items: [
       { path: "/app/incidents", label: "Incidents", icon: "⚑" },
+      { path: "/app/problems", label: "Problems", icon: "◈" },
+      { path: "/app/requests", label: "Requests", icon: "✉" },
+      { path: "/app/catalog", label: "Service Catalog", icon: "▤" },
+      { path: "/app/cmdb", label: "CMDB", icon: "▦" },
+      { path: "/app/knowledge", label: "Knowledge", icon: "✎" },
+      { path: "/app/sla", label: "SLA", icon: "◷" },
       { path: "/app/changes", label: "Changes", icon: "⇄" },
       { path: "/app/pending-approvals", label: "Pending Approvals", icon: "☑" },
       { path: "/app/changes/calendar", label: "Change Calendar", icon: "◷" },
@@ -86,6 +92,27 @@ function titleForRoute(route: string): string {
   // Incident detail: /app/incidents/INC-000001
   if (route.startsWith("/app/incidents/")) {
     return `Incident ${decodeURIComponent(route.slice("/app/incidents/".length))}`;
+  }
+  // Problem detail: /app/problems/PRB-000001
+  if (route.startsWith("/app/problems/")) {
+    return `Problem ${decodeURIComponent(route.slice("/app/problems/".length))}`;
+  }
+  // Request detail: /app/requests/REQ-000001
+  if (route.startsWith("/app/requests/")) {
+    return `Request ${decodeURIComponent(route.slice("/app/requests/".length))}`;
+  }
+  // Catalog item detail: /app/catalog/<id> (or /app/catalog/new)
+  if (route.startsWith("/app/catalog/")) {
+    const id = decodeURIComponent(route.slice("/app/catalog/".length));
+    return id === "new" ? "New catalog item" : `Catalog item ${id}`;
+  }
+  // CI detail: /app/cmdb/CI-000001
+  if (route.startsWith("/app/cmdb/")) {
+    return `CI ${decodeURIComponent(route.slice("/app/cmdb/".length))}`;
+  }
+  // Knowledge article detail: /app/knowledge/KB-000001
+  if (route.startsWith("/app/knowledge/")) {
+    return `Article ${decodeURIComponent(route.slice("/app/knowledge/".length))}`;
   }
   // Change detail: /app/changes/CHG-000001
   if (route.startsWith("/app/changes/") && route !== "/app/changes/calendar") {
@@ -227,6 +254,16 @@ export function Shell({
                   route === item.path ||
                   (item.path === "/app/incidents" &&
                     route.startsWith("/app/incidents/")) ||
+                  (item.path === "/app/problems" &&
+                    route.startsWith("/app/problems/")) ||
+                  (item.path === "/app/requests" &&
+                    route.startsWith("/app/requests/")) ||
+                  (item.path === "/app/catalog" &&
+                    route.startsWith("/app/catalog/")) ||
+                  (item.path === "/app/cmdb" &&
+                    route.startsWith("/app/cmdb/")) ||
+                  (item.path === "/app/knowledge" &&
+                    route.startsWith("/app/knowledge/")) ||
                   (item.path === "/app/changes" &&
                     route.startsWith("/app/changes/") &&
                     route !== "/app/changes/calendar");

@@ -54,6 +54,7 @@ import {
   changeExecutionLabel,
   changeLifecycleLabel,
   changePolicyTypeLabel,
+  changePrefillSourceLabel,
   changeRiskLabel,
   changeTypeLabel,
   changeVerificationLabel,
@@ -133,6 +134,7 @@ type CreateFormValues = {
   origin: string;
   incidentNumber: string;
   problemRef: string;
+  requestRef: string;
   templateId: string;
   riskLevel: string;
   riskAssessment: string;
@@ -176,9 +178,10 @@ function CreateChangeForm({
       title: prefill?.title ?? "",
       description: prefill?.description ?? "",
       changeType: "normal",
-      origin: prefill ? "incident" : "standalone",
+      origin: prefill?.origin ?? "standalone",
       incidentNumber: prefill?.incidentNumber ?? "",
-      problemRef: "",
+      problemRef: prefill?.problemNumber ?? "",
+      requestRef: prefill?.requestNumber ?? "",
       templateId: "",
       riskLevel: "medium",
       riskAssessment: "",
@@ -209,6 +212,7 @@ function CreateChangeForm({
       origin: { label: "Creation path", id: "change-origin" },
       incidentNumber: { label: "Incident number", id: "change-incident" },
       problemRef: { label: "Problem reference", id: "change-problem-ref" },
+      requestRef: { label: "Request reference", id: "change-request-ref" },
       templateId: { label: "Standard template", id: "change-template" },
       riskLevel: { label: "Risk level", id: "change-risk" },
       riskAssessment: { label: "Risk assessment", id: "change-risk-assessment" },
@@ -282,6 +286,10 @@ function CreateChangeForm({
       }
       if (v.origin === "problem" && !v.problemRef.trim()) {
         setLocalError("A problem reference is required when the origin is a problem.");
+        return;
+      }
+      if (v.origin === "request" && !v.requestRef.trim()) {
+        setLocalError("A request reference is required when the origin is a service request.");
         return;
       }
       if (v.backoutNotApplicable === "yes" && !v.backoutReason.trim()) {
@@ -415,9 +423,9 @@ function CreateChangeForm({
         ) : null}
         {prefill ? (
           <p className="form-note" role="note">
-            Pre-filled from incident {prefill.incidentNumber}: title,
+            Pre-filled from {changePrefillSourceLabel(prefill)}: title,
             description and affected CIs were copied. The change still
-            needs its own approval — the incident link is evidence, not
+            needs its own approval — the source link is evidence, not
             approval.
           </p>
         ) : null}
@@ -450,7 +458,8 @@ function CreateChangeForm({
           options={[
             { value: "standalone", label: "Standalone" },
             { value: "incident", label: "From incident" },
-            { value: "problem", label: "From problem (reference only — problems are Step 4)" },
+            { value: "problem", label: "From problem" },
+            { value: "request", label: "From service request" },
           ]}
           hint="How this change started. The engine records the origin as provenance — it is derived, not typed, and cannot be changed later."
           {...form.fieldProps("origin")}
@@ -468,9 +477,18 @@ function CreateChangeForm({
           <TextField
             label="Problem reference"
             required
-            hint="Stored unresolved: problems land in Step 4, so this reference is kept as text and is never shown as a real problem record."
+            hint="The problem this change fixes, e.g. PRB-000001."
             placeholder="PRB-000001"
             {...form.fieldProps("problemRef")}
+          />
+        ) : null}
+        {form.values.origin === "request" ? (
+          <TextField
+            label="Request reference"
+            required
+            hint="The service request this change fulfils, e.g. REQ-000001."
+            placeholder="REQ-000001"
+            {...form.fieldProps("requestRef")}
           />
         ) : null}
         {form.values.changeType === "standard" ? (
@@ -811,7 +829,9 @@ export function ChangesPage() {
         ? "incident"
         : values.origin === "problem"
           ? "problem"
-          : "standalone";
+          : values.origin === "request"
+            ? "request"
+            : "standalone";
     const policy = buildPolicy(values);
     const steps = parseStepTitles(values.stepsText).map((title) => ({ title }));
     const base = {
@@ -880,6 +900,8 @@ export function ChangesPage() {
             origin === "incident" ? [values.incidentNumber.trim()] : [],
           linkedProblemIds:
             origin === "problem" ? [values.problemRef.trim()] : [],
+          linkedRequestIds:
+            origin === "request" ? [values.requestRef.trim()] : [],
           configurationItemIds: ciIds,
           noCi: base.noCi,
           noCiReason: base.noCiReason ?? null,
@@ -938,6 +960,8 @@ export function ChangesPage() {
               changeType === "standard" ? values.templateId : undefined,
             problemId:
               origin === "problem" ? values.problemRef.trim() : undefined,
+            linkedRequestIds:
+              origin === "request" ? [values.requestRef.trim()] : undefined,
           });
     if (!res.ok) {
       notify("error", res.error.message);
@@ -1187,7 +1211,7 @@ export function ChangesPage() {
       )}
       {dialogOpen ? (
         <Dialog
-          title={prefill ? `New change from ${prefill.incidentNumber}` : "New change"}
+          title={prefill ? `New change from ${changePrefillSourceLabel(prefill)}` : "New change"}
           onClose={() => {
             setDialogOpen(false);
             setPrefill(null);
