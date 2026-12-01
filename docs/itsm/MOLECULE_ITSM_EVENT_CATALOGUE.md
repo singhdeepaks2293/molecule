@@ -304,6 +304,7 @@ audit rows where listed, reusing the audit action vocabulary.
 | `molecule.itsm.sync.v1` | §9 sync | `sync_run id` / record id | 30 days |
 | `molecule.network.events.v1` | §10 network | `device/CI id` | 30 days |
 | `molecule.security.events.v1` | §10 security | `actor id` / aggregate | **90 days** (security retention; never compacted away — deletion only by retention policy) |
+| `molecule.itsm.notifications.v1` | §16 notification events | `notification id` | 30 days — **APPROVED DIRECTION (2026-12-01 resolution, decision 8); topic named, producer NOT built, implementation NOT authorized** |
 
 Rules:
 
@@ -368,6 +369,25 @@ Rules:
 6. CMDB coalescing window for discovery bursts.
 7. SLA evaluator placement (in-engine vs. local consumer).
 8. Tombstoning/redaction of event payloads on record deletion.
+9. **[APPROVED DIRECTION — 2026-12-01 resolution, decision 8 +
+   notification events]** The five notification events (§16) and the
+   `molecule.itsm.notifications.v1` topic are approved direction
+   only — NOT YET IMPLEMENTED. The fan-out/inbox question (whether
+   group references expand to individual members; whether an in-app
+   inbox or delivery channel consumes the events) remains OPEN
+   (permission matrix OPEN-10).
+10. **[GATE — 2026-12-01 resolution]** Canonical topic mapping
+    reconciliation is a precondition for the Kafka producer: reconcile
+    the `itsm.sync.*` → integrations-topic and `itsm.catalog.*` →
+    CMDB-topic divergence before the producer ships. No producer
+    implementation is authorized until the reconciliation is done and
+    recorded.
+11. **[UNVERIFIED — 2026-12-01 resolution]** Do not claim verified
+    interoperability without tenant evidence for: ManageEngine
+    `authtoken` acceptance, Jira approvals payload shape, Ivanti
+    field names, SolarWinds pagination parameters. Kill-mid-write
+    transaction crash test and Kafka retry exhaustion wall-clock test
+    remain UNVERIFIED.
 
 ## 14. Sources
 
@@ -486,3 +506,58 @@ No §10.3 event is missing. (65 events total.)
 | `itsm.integration.sync_completed` | Alias of `itsm.sync.completed` (§9) |
 | `itsm.integration.sync_conflict` | Alias of `itsm.sync.conflict_detected` (§9) |
 | `itsm.integration.sync_failed` | Alias of `itsm.sync.failed` (§9) |
+
+## 16. Notification events — APPROVED DIRECTION (2026-12-01 resolution)
+
+**Status: APPROVED DIRECTION — NOT YET IMPLEMENTED.** Source: user
+record dated 2026-12-01, "Molecule — Open Decisions Resolution"
+(decision 8 + "Notification events"). These names are approved for
+inclusion; no schema change, migration, or implementation is authorized
+by that record. Until implementation is separately approved, no code
+path emits these events and they are not seeded in `event_schemas`.
+
+| Event | Aggregate | Payload (approved shape — ids/references only) | Producer |
+|---|---|---|---|
+| `notification.requested` | notification | `notification_id, subject_ref, recipient_refs[], channel, requested_by, requested_at` | engine (notification service, when built) |
+| `notification.delivery.started` | notification | `notification_id, recipient_ref, channel, attempt, started_at` | engine (notification service, when built) |
+| `notification.delivery.completed` | notification | `notification_id, recipient_ref, channel, attempt, completed_at` | engine (notification service, when built) |
+| `notification.delivery.failed` | notification | `notification_id, recipient_ref, channel, attempt, error{code,message,retryable}, failed_at` | engine (notification service, when built) |
+| `notification.delivery.retry_scheduled` | notification | `notification_id, recipient_ref, channel, attempt, next_attempt_at, reason` | engine (notification service, when built) |
+
+**Constraints (part of the decision, not guidance):**
+
+- Notification events must **not** be authoritative — they record
+  that a notification was requested / delivered / failed; they never
+  decide an ITSM outcome. A consumer must never treat a
+  `notification.delivery.completed` as proof that the underlying
+  ITSM state changed.
+- Notification events must **avoid sensitive content** — payloads
+  carry ids and references only (recipient references, never secret
+  values, tokens, or message bodies that could carry secrets). The
+  Step 5 payload rules (ids/states/codes only, no free text, no
+  secrets) apply to these events as to all others.
+- Notification events must **not roll back ITSM transactions** —
+  a notification failure never undoes the domain change that caused
+  it; delivery failure is recorded (`delivery.failed` /
+  `delivery.retry_scheduled`), never compensated by reversing the
+  ITSM record.
+
+**Relation to the existing `itsm.notification.sent`:** Step 5's ECA
+action `notification.send` emits `itsm.notification.sent` into the
+outbox (event-only, per the Domain Model). That event is unchanged by
+this record. The five events above are the delivery-lifecycle
+companions for a future notification service; how `itsm.notification.sent`
+relates to `notification.requested` (same event renamed, or a distinct
+request record) is decided at implementation time, not by this record.
+
+**Kafka topic:** `molecule.itsm.notifications.v1` (§11) — approved
+direction, producer not built. Key: `notification id`. Retention:
+30 days (recommendation, same as §11 — the user must confirm
+retention numbers, §13 item 4).
+
+**Permission boundaries (planned, NOT implemented):** see permission
+matrix §7.7 — `events:replay` separate if implemented,
+`events:admin` only if justified by a distinct boundary. Notification
+delivery itself runs as an internal engine service when built; whether
+a standalone `itsm.notification:send` permission is needed remains
+OPEN (permission matrix OPEN-10).

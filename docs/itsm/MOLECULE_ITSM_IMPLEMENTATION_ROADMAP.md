@@ -34,6 +34,37 @@
   downloads, no Elasticsearch install, no migrations, no DB
   changes, no repo modifications before that approval.
 
+### 0.1 Status update (2026-12-01) — Steps 6–8 DONE, Step 9 in progress
+
+- Steps 2–8 are DONE and verified (see README.md and
+  `docs/phase-c-contract.md` for the per-step evidence). Step 9
+  (Intelligence foundation) is in progress. The "NOT built" lines
+  above are Step 1-era history; they are preserved, not rewritten.
+- **2026-12-01 open-decisions resolution (approved direction
+  ONLY):** the user approved 13 decisions as architectural
+  direction — Approver `itsm.incident:read`; companion grants
+  confirmed; `change:approve` vs `itsm.change:approve` distinct;
+  Step 7 permission split; `rdkafka 0.39.0` (conditional);
+  `ureq` + `rustls` (conditional, proper certificate validation);
+  Helix AR-JWT in-engine; `molecule.itsm.notifications.v1` topic;
+  dedicated `events:manage`; `chrono-tz`; governed knowledge
+  publish approval; SLA historical immutability; restricted
+  class-definition management. **None of these is authorized for
+  implementation by that record** — each needs separate approval,
+  and the conditional ones (rdkafka, ureq + rustls, chrono-tz)
+  need their dependency/licensing/compatibility/security/build
+  verification done and recorded first. Full record:
+  `MOLECULE_ITSM_OPEN_DECISIONS.md` ("Decision resolution
+  (2026-12-01)"), ADRs in
+  `MOLECULE_ITSM_ADR_DECISION_RESOLUTION_2026-12-01.md`.
+- **Kafka producer gate (unchanged, now explicit):** the producer
+  requires canonical topic mapping reconciliation, including the
+  `itsm.sync.*` / `itsm.catalog.*` reconciliation, before it ships.
+- **Standing gates (unchanged):** Laya production wiring needs a
+  second approval after prototype evaluation; Elasticsearch Model B
+  requires licence sign-off + OpenSearch evaluation before it
+  ships; dependencies must be verified before implementation.
+
 ## 1. Recommended sequence
 
 | Step | Name | Depends on |
@@ -203,6 +234,10 @@ preference alone.
   isolation, fallback behaviour when ES is down, and migration
   path from FTS5.
 - **Entry:** Steps 6 + 9 done; explicit user approval for ES.
+- **Gate (2026-12-01, unchanged):** ES Model B (one-command local)
+  requires licence sign-off + OpenSearch evaluation before it
+  ships. Model A (operator-managed external) remains supported.
+  No ES work starts before the gate is cleared.
 - **Exit:** Test Strategy §4 (ES portions) passes; ES-down
   behaviour verified; no secrets in the ES index.
 - **Risks:** operational burden (a second datastore in a
@@ -253,3 +288,12 @@ preference alone.
    step mistakes documentation for permission to build.
 5. Every step records what could NOT be verified, in the same
    style as the README Phase D notes.
+6. An approved direction is not an implementation authorization.
+   A decision recorded as "RESOLVED — APPROVED DIRECTION" (e.g.
+   the 2026-12-01 open-decisions resolution) approves the
+   direction only; implementation, dependency installation, schema
+   changes, migrations, source modification, and scaffolding each
+   need separate approval. Conditional approvals (rdkafka, ureq +
+   rustls, chrono-tz) need their verification done and recorded
+   before the dependency is added. The Kafka producer additionally
+   requires canonical topic mapping reconciliation first.

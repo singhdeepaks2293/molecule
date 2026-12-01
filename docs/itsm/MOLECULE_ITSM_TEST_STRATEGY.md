@@ -304,3 +304,100 @@ A step that needs a live provider and has none is reported as
 - **Log redaction:** adversarial record content (fake tokens,
   `Authorization:` headers pasted into descriptions) must not
   appear in `engine.log`.
+
+## 8. Decision-resolution verification items (2026-12-01)
+
+Source: user record dated 2026-12-01, "Molecule — Open Decisions
+Resolution". These items are **verification requirements**, not
+implementation. An item marked UNVERIFIED stays UNVERIFIED until a
+test evidences it; the record approves directions only and authorizes
+no implementation.
+
+**Status: NOT VERIFIED unless a test below says otherwise. Nothing in
+this section is verified by the record that created it.**
+
+### 8.1 Tenant evidence — do not claim verified interoperability
+
+The following must NOT be claimed as verified without tenant evidence
+(each needs a test against a real tenant before the claim is made):
+
+- ManageEngine `authtoken` acceptance.
+- Jira approvals payload shape.
+- Ivanti field names.
+- SolarWinds pagination parameters.
+
+A step that needs a live tenant and has none is reported as
+"not run — no tenant", never as passed (same rule as §0 for live
+providers).
+
+### 8.2 Still UNVERIFIED (recorded, not re-tested by this record)
+
+- **Kill-mid-write transaction crash test:** kill the engine
+  mid-transaction; restart; no orphan state row, no orphan event,
+  no half-written outbox row. UNVERIFIED.
+- **Kafka retry exhaustion wall-clock test:** drive the 10-attempt
+  exhaustion with real backoff timing; the DLQ must be reached by
+  the wall-clock path, not only by a terminal failure shortcut.
+  UNVERIFIED.
+
+### 8.3 New verification items created by the 2026-12-01 resolution
+
+- **SLA historical immutability:** for an evaluation instance,
+  verify that the original policy identity/version, original
+  calculation inputs, start timestamp, original breach target,
+  calendar version/reference, timezone context, and initial
+  evaluation context are all preserved after the policy is modified;
+  verify that existing instances are NOT silently recalculated from
+  the modified policy; verify that any correction to historical
+  context is auditable (audit row with actor, reason, before/after).
+- **Knowledge-publish governed approval:** verify that publishing
+  requires a governed approval policy and an auditable
+  revision-specific approval; verify that publishing without an
+  approved instance is refused; verify that an approval for
+  revision N does not authorize publishing revision N+1.
+- **Search audit-sweep high-water mark:** verify that the sweep
+  does NOT advance the high-water mark past failed/unprocessed
+  records; failed rows wait for reconcile (regression test against
+  the Step 6 behaviour where sweep failures advanced the mark).
+- **Catalog conditional-field round-trip:** verify that conditional
+  fields, help text, and default values survive a create → read →
+  update → read cycle unchanged (regression test against the Step 4
+  behaviour where the engine dropped them).
+- **SLA pause precision:** verify pause accounting precision and
+  record the observed granularity (whole-minute truncation is the
+  known Step 4 behaviour; any change to it is a decision, not a
+  silent fix).
+- **Reopening semantics:** verify same-incident reopen for the same
+  lifecycle, and new-linked-incident creation for a genuinely
+  recurring resolved issue; verify the two paths are distinguishable
+  in the record and the audit trail.
+- **Emergency freeze override governance:** verify the override is
+  explicitly governed, reason-required, audited, and time-limited;
+  verify an expired override no longer applies.
+- **ECAB approval expiry:** verify an ECAB approval carries an
+  explicit expiry and that an expired ECAB approval is refused
+  (never treated as approval).
+- **Retrospective emergency approval default:** verify the 24-hour
+  default applies where no policy states otherwise, and that a
+  retrospective rejection is recorded (not silently dropped).
+- **Notification-event constraints:** when the §16 notification
+  events are implemented, verify they are non-authoritative (no ITSM
+  outcome changes because a notification was delivered), carry no
+  sensitive content (adversarial payloads), and never roll back an
+  ITSM transaction on delivery failure.
+- **Event permission boundaries:** when `events:replay` /
+  `events:admin` are implemented, verify replay and destructive
+  capabilities are NOT implicitly granted by `events:manage`, and
+  that each boundary gates exactly its own operations.
+- **Approver incident read (decision 1):** when implemented, verify
+  an Approver can list/view the incidents relevant to its approvals
+  and cannot read incidents outside that scope (permission-aware
+  throughout, same bar as §4 search filtering).
+- **Helix AR-JWT in-engine lifecycle (decision 7):** when
+  implemented, verify login, refresh before expiry, and failure
+  handling (expired token refused, refresh failure surfaced, never
+  silently retried with a stale token).
+- **Chrono-tz (decision 10):** when implemented, verify IANA zone
+  handling in scheduling, calendars, and SLA calculations against
+  a DST-boundary case (the Step 4 fixed-offset + explicit
+  transitions model is the behaviour until then).

@@ -120,7 +120,7 @@ Permissions **reused from the existing 13** (no new permission):
 
 | Permission | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|
-| `itsm.incident:read` | ● | ● | — | ● |
+| `itsm.incident:read` | ● | ● | ● (2026-12-01 resolution — APPROVED, NOT YET IMPLEMENTED) | ● |
 | `itsm.incident:write` | ● DECIDED | ● DECIDED | — | — |
 | `itsm.problem:read` | ● | ● | — | ● |
 | `itsm.problem:write` | ● | ● (Step 4 decision — see note) | — | — |
@@ -162,10 +162,14 @@ Notes on the table:
   blinding the approver. **Needs the user's confirmation**; if the
   user rejects it, the grant is removed and approval decisions
   must be rendered from a read-scoped view instead.
-- **Approver + `itsm.incident:read`:** NOT granted in Step 3.
-  An Approver who must decide a change created from an incident
-  cannot open the linked incident — recorded as OPEN-8 below,
-  not granted silently.
+- **Approver + `itsm.incident:read`:** **RESOLVED — APPROVED DIRECTION
+  (2026-12-01 open-decisions resolution, decision 1):** Approver roles
+  receive `itsm.incident:read` for relevant incident context, so an
+  Approver deciding a change created from an incident can open the
+  linked incident. **NOT YET IMPLEMENTED** — the grant is approved
+  direction only; no code change is authorized by that record, so the
+  engine still does not grant it. Implementation needs separate
+  approval. OPEN-8 is resolved by this decision, not by code.
 - **STEP 4 DECISION (implemented 2026-12-01, engine
   `rust/src/engine.rs`, `rust/src/itsm_step4.rs`):** OPEN-2
   option (a) — the matrix's recommendation — is implemented:
@@ -178,11 +182,12 @@ Notes on the table:
   and `itsm.knowledge:read` as necessary companions — the same
   logic as the Step 3 `itsm.change:read` companion, since an
   approver cannot decide a request or knowledge-publish approval
-  it cannot read. Approver still holds NO `itsm.incident:read`
-  (OPEN-8, still open). **All of this needs the user's
-  confirmation**; if the user rejects any part, the grant is
-  removed from `BUILTIN_ROLES` (existing databases pick the change
-  up automatically at startup via idempotent seeding).
+  it cannot read. **CONFIRMED by the user's 2026-12-01 open-decisions
+  resolution (decision 2):** the companion grants
+  (`itsm.change:read`, `itsm.approval:decide`, `itsm.request:read`,
+  `itsm.knowledge:read`) are confirmed, not rolled back. The
+  `itsm.incident:read` grant (OPEN-8) is approved direction only by
+  the same record and is NOT YET IMPLEMENTED (see the note above).
 - **Approver's existing `change:approve`:** see §5 OPEN-6 — the
   existing AAA permission and the new `itsm.change:approve` must
   be reconciled (alias, rename, or two distinct permissions).
@@ -213,7 +218,7 @@ confirmation**.
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
-| List / view incident | `itsm.incident:read` | ● | ● | — | ● |
+| List / view incident | `itsm.incident:read` | ● | ● | ● (2026-12-01 resolution — APPROVED, NOT YET IMPLEMENTED) | ● |
 | Create incident | `itsm.incident:write` | ● | ● | — | — |
 | Edit incident fields / transition state | `itsm.incident:write` | ● | ● | — | — |
 | Add comment / work note | `itsm.incident:write` | ● | ● | — | — |
@@ -222,7 +227,7 @@ confirmation**.
 | Reopen incident | `itsm.incident:write` | ● | ● | — | — |
 | Create knowledge draft from resolution | `itsm.incident:read` + `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete incident | `itsm.record:delete` | ● | — | — | — |
-| Export incident (JSON/CSV) | `itsm.incident:read` | ● | ● | — | ● |
+| Export incident (JSON/CSV) | `itsm.incident:read` | ● | ● | ● (2026-12-01 resolution — APPROVED, NOT YET IMPLEMENTED) | ● |
 
 ### 3.2 Changes (Step 3 — implemented 2026-12-01)
 
@@ -275,6 +280,19 @@ confirmation**.
 | Reconcile / import CIs (manual) | `itsm.cmdb:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete CI | `itsm.record:delete` | ● | — | — | — |
 
+**2026-12-01 resolution (decision 13) — APPROVED DIRECTION, NOT
+IMPLEMENTED:** class-definition management must be restricted; `:write`
+must not implicitly authorize schema/class management. The direction is
+a dedicated permission for class-definition management (e.g.
+`itsm.cmdb:manage`, Admin-only) following the `:write` = record data /
+`:manage` = definitions, policies, configuration rule (see §5 OPEN-1).
+Until that permission is implemented under separate approval, the row
+above stays as implemented, and the engine behaviour recorded in the
+contract (OPEN-1: `itsm.cmdb.createClass` currently gates on
+`itsm.cmdb:write`, so class-definition management is Operator-reachable)
+is unchanged by this record. Operator must not implicitly gain
+class-definition management.
+
 ### 3.6 SLA (Step 4)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
@@ -291,6 +309,14 @@ confirmation**.
 | Create / edit draft article | `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
 | Publish / retire article | `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete article | `itsm.record:delete` | ● | — | — | — |
+
+**2026-12-01 resolution (decision 11) — APPROVED DIRECTION, NOT
+IMPLEMENTED:** knowledge publishing must enforce governed approval
+policies and auditable revision-specific approval. The engine currently
+enforces reviewer ≠ author SoD on publish and offers
+`itsm.knowledge.requestApproval`, but NO approval-policy gate is wired
+into publish (see §5 OPEN-7). Wiring the gate needs separate approval;
+until then the row above stays as implemented.
 
 ### 3.8 Approvals (shared service; ITSM list separate from AAA — D-02)
 
@@ -339,10 +365,16 @@ session-readable). **Needs user confirmation** (recorded as a Step 7
 decision in `docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md` §3.9): the
 D-01 literal said `integration:admin` administers instances; the split
 of connection-testing and OpenAPI import to `integration:admin` (rather
-than `itsm.sync:manage`) follows from that. Existing databases do NOT
+than `itsm.sync:manage`) follows from that. **CONFIRMED by the user's
+2026-12-01 open-decisions resolution (decision 4):** the Step 7 split
+is approved — `integration:admin` for connection tests and OpenAPI
+import/configuration administration, `itsm.sync:manage` for
+synchronization operational management. Existing databases do NOT
 auto-seed the new grants on upgrade (Step 2 precedent — OPEN-7-2); an
 Admin must grant them via `roles.update`. Fresh installs get them via
-`BUILTIN_ROLES`.
+`BUILTIN_ROLES`. The same resolution directs that the upgrade
+grant-seeding gap be fixed and made auditable (fix NOT yet
+implemented).
 
 ### 3.10 Search (Step 6)
 
@@ -456,6 +488,16 @@ hardening, not answered by inventing a permission here.
   `itsm.cmdb:write` and class-definition management
   `itsm.cmdb:manage` (a second permission, Admin-only). Needs a
   naming decision before Step 2 code.
+  **RESOLVED — APPROVED DIRECTION (2026-12-01 open-decisions
+  resolution, decision 13):** the recommendation is adopted as
+  direction — class-definition management must be restricted and
+  `:write` must not implicitly authorize schema/class management.
+  A dedicated permission (e.g. `itsm.cmdb:manage`, Admin-only) is
+  planned. **NOT YET IMPLEMENTED** — no new permission exists in
+  code; `itsm.cmdb.createClass` still gates on `itsm.cmdb:write`
+  (Operator-reachable) until the permission is implemented under
+  separate approval. Operator must not implicitly gain
+  class-definition management.
 - **OPEN-2 — Operator's write scope beyond incident/change.**
   D-01 grants Operator "incident/change write + apply-request"
   and nothing else. Steps 2–4 also need someone to write
@@ -506,10 +548,11 @@ hardening, not answered by inventing a permission here.
   `change:approve`; ITSM approvals on `itsm.change:approve`,
   because D-02 keeps the two approval lists separate and merging
   the permissions would blur that separation. The AAA approval
-  store is untouched by Step 3. **Needs the user's
-  confirmation**; if they are meant to be one permission, the
-  Approver's existing grant already covers ITSM approvals and
-  D-01's wording is redundant.
+  store is untouched by Step 3. **CONFIRMED by the user's
+  2026-12-01 open-decisions resolution (decision 3):**
+  `change:approve` and `itsm.change:approve` remain distinct; AAA
+  and ITSM approval permissions remain separate. OPEN-6 is
+  resolved.
 - **OPEN-8 — Approver cannot read incidents (Step 3 open item).**
   Approver holds no `itsm.incident:read` in Step 3 (carried from
   Step 2). A change created from an incident links to it, but the
@@ -523,6 +566,11 @@ hardening, not answered by inventing a permission here.
   `itsm.incident:read` was deliberately NOT granted — the
   incident-blindness for change approvals is unchanged and still
   needs a user decision.
+  **RESOLVED — APPROVED DIRECTION (2026-12-01 open-decisions
+  resolution, decision 1):** option (a) — Approver roles receive
+  `itsm.incident:read` for relevant incident context. **NOT YET
+  IMPLEMENTED** — the grant is approved direction only; no code
+  change is authorized by that record. See §2 (table + note).
 - **OPEN-7 — Knowledge publish gate.** The Domain Model says
   "nothing auto-publishes" and a human reviews and publishes, but
   no permission is named for publishing. This note folds publish
@@ -534,6 +582,11 @@ hardening, not answered by inventing a permission here.
   is available for knowledge (`itsm.knowledge.requestApproval`)
   but NO approval-policy gate was wired into publish — whether
   publish should REQUIRE an approval instance remains open.
+  **RESOLVED — APPROVED DIRECTION (2026-12-01 open-decisions
+  resolution, decision 11):** knowledge publishing must enforce
+  governed approval policies and auditable revision-specific
+  approval. **NOT YET IMPLEMENTED** — the gate is not wired;
+  wiring it needs separate approval. See §3.7.
 
 ## 6. What this note does not decide
 
@@ -713,12 +766,23 @@ not rewritten.
   `service:admin` (§7.4).** **STEP 5 DECISION:** `events:manage`
   (Admin-only among built-ins) gates DLQ retry/discard/replay,
   consumer registration, ECA rule administration, and Kafka
-  configuration. **Needs the user's confirmation**, mirroring how
-  Steps 3–4 recorded companion grants. Fallback if rejected: DLQ /
-  replay under `service:admin`, Kafka configuration under
-  `integration:admin`, rule administration under a to-be-named
-  permission.
+  configuration. **CONFIRMED by the user's 2026-12-01
+  open-decisions resolution (decision 9):** dedicated
+  `events:manage` is adopted; replay and destructive capabilities
+  must not be implicitly granted by it (see §7.7 for the
+  `events:replay` / `events:admin` boundaries). The §7.4 fallback
+  (DLQ/replay under `service:admin`, Kafka configuration under
+  `integration:admin`) is no longer live. OPEN-9 is resolved.
 - **OPEN-10 — Notification fan-out for ECA seed rules 2–4 (narrowed by verification, 2026-12-01).** `notification.send` exists as a Step 5 ECA action type emitting `itsm.notification.sent` into the outbox (event-only, per the Domain Model); rules 2–4 execute. Still undecided: whether group references (`payload.assignmentGroup`) should be expanded to individual members, whether an in-app inbox or delivery channel should consume `itsm.notification.sent`, and whether a standalone `itsm.notification:send` permission is needed (the action runs as `system:eca`, internal to the engine). Until decided, a notification names its recipient reference but fans out to nobody beyond the event stream. Detail: `MOLECULE_ITSM_ECA_DESIGN_NOTE.md` §§1.4, 5, 8.
+  **2026-12-01 open-decisions resolution (decision 8 + notification
+  events):** the notification event names (`notification.requested`,
+  `notification.delivery.started`, `notification.delivery.completed`,
+  `notification.delivery.failed`, `notification.delivery.retry_scheduled`)
+  and the Kafka topic `molecule.itsm.notifications.v1` are APPROVED
+  DIRECTION (not yet implemented). The fan-out/inbox question above
+  remains OPEN. Notification events must not be authoritative, must
+  avoid sensitive content, and must not roll back ITSM transactions.
+  Detail: event catalogue §16.
 - **OPEN-11 — Rule 3's "no scheduled window" condition source — RESOLVED by implementation (verification, 2026-12-01).** The `itsm.change.approved` payload DOES carry `scheduledStart` (null when unscheduled; `rust/src/itsm.rs` decide-approval emission), and the ECA `exists` operator treats JSON null as absent, so seed rule 3 fires exactly for unscheduled approvals. No fetch-at-fire-time and no payload extension needed. Detail: ECA note §§5 (rule 3), 8.
 - **OPEN-12 — `itsm.sla.breached` vs `itsm.incident.sla_breached` — RESOLVED by implementation (verification, 2026-12-01).** The engine emits exactly one: `itsm.sla.breached` (`rust/src/itsm_step4.rs` SLA evaluation); no code path emits `itsm.incident.sla_breached` — the catalogue §3 name is a registered-but-never-emitted alias (it remains seeded in `event_schemas` but fires never; seed rule 2 triggers on `itsm.sla.breached`). Follow-up (not done here): mark the alias superseded in the registry / catalogue. Detail: ECA note §§5 (rule 2), 8.
 - **OPEN-13 — Kafka client crate pick.** **RECOMMENDATION (not a
@@ -727,6 +791,14 @@ not rewritten.
   without user approval" policy. Detail (verified crate facts,
   comparison, exact `Cargo.toml` addition, trait boundary):
   `MOLECULE_ITSM_KAFKA_EVALUATION.md`.
+  **RESOLVED — APPROVED DIRECTION, CONDITIONAL (2026-12-01
+  open-decisions resolution, decision 5):** `rdkafka 0.39.0` is
+  approved conditionally on dependency, licensing, compatibility,
+  security and build verification. The conditions are NOT yet
+  verified; no crate has been added and no implementation is
+  authorized by that record. Until the conditions are verified and
+  recorded, the Kafka producer remains trait-only (`NoopProducer`)
+  and honestly `not-configured`.
 - **OPEN-14 — `rskafka` SCRAM status.** No SCRAM variant was found
   in the material read (docs.rs 0.5.0 `SaslConfig` shows PLAIN
   only). If a future evaluation revisits `rskafka`, check the 0.6.0
@@ -758,3 +830,34 @@ not rewritten.
   `events:read` / `events:manage`, and what happens to existing
   callers. Until decided, both gatings coexist (§7.3 note).
 
+
+### 7.7 Event permission boundaries (2026-12-01 resolution)
+
+**Status: APPROVED DIRECTION (2026-12-01 open-decisions resolution,
+decision 9) — `events:read` and `events:manage` are implemented in
+Step 5; `events:replay` and `events:admin` are planned boundaries,
+NOT implemented, and no implementation is authorized by that record.**
+
+| Permission | Meaning | Status |
+|---|---|---|
+| `events:read` | Read the event stream (§7.1) | IMPLEMENTED (Step 5) |
+| `events:manage` | Administer the event system (§7.1): DLQ retry/discard, consumer registration, ECA rule administration, Kafka configuration | IMPLEMENTED (Step 5) and CONFIRMED 2026-12-01 |
+| `events:replay` | Controlled outbox replay (re-emit by aggregate/event-type/time-window) | PLANNED — separate permission **if implemented**; replay must NOT be implicitly granted by `events:manage` |
+| `events:admin` | Event-system administration beyond `events:manage` | PLANNED — only **if justified by a distinct boundary**; no such boundary is established by the 2026-12-01 record |
+
+Rules from the resolution:
+
+- Event configuration management remains separate from replay and
+  destructive actions. Holding `events:manage` does not by itself
+  authorize a replay or a destructive act; those gate on their own
+  permission when it exists, and are refused (not silently allowed)
+  until it does.
+- The `itsm.outbox.replay` method exists in Step 5 and gates on
+  `events:manage` as implemented; the `events:replay` boundary above
+  is the direction for separating it. No re-gating is authorized by
+  the 2026-12-01 record — re-gating needs separate approval and its
+  own verification (OPEN-21 covers the related re-gating question
+  for the Step 2 outbox methods).
+- `events:admin` must not be created speculatively: it exists only
+  if a future step justifies a distinct administrative boundary
+  that neither `events:manage` nor `events:replay` covers.

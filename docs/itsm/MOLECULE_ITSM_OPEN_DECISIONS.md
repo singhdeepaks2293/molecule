@@ -1417,3 +1417,184 @@ against the decisions in this document:
   `validation_failed` instead of `version_unsupported`. Both are
   fixed in the build; see the README/contract Step 8 sections for
   the full list.
+
+## Decision resolution (2026-12-01) — open items resolved as approved direction
+
+**Source:** user record dated 2026-12-01, "Molecule — Open Decisions Resolution".
+Project state at the time: Steps 6, 7 and 8 completed; Step 9 (Intelligence
+Foundation) in progress.
+
+**Status discipline — read first.** This record approves architectural
+directions and decisions ONLY. It does **not** authorize implementation,
+dependency installation, schema changes, migrations, source modification,
+or scaffolding — each of those needs separate approval. Every item below
+therefore carries status **RESOLVED — APPROVED DIRECTION (implementation
+NOT authorized)** unless it says otherwise. Nothing in this section makes
+anything implemented or verified. Conditional approvals stay conditional;
+their conditions are recorded with the item. Standing gates are unchanged
+(see "Standing gates" below). Earlier evidence-based resolutions are not
+re-opened by this record (see "Reconciliation" below).
+
+### The 13 approved decisions
+
+| # | Decision (user's words, condensed) | Status | Open item |
+|---|---|---|---|
+| 1 | Approver roles receive `itsm.incident:read` for relevant incident context | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) | OPEN-8 |
+| 2 | Retain companion grants already implemented: `itsm.change:read`, `itsm.approval:decide`, `itsm.request:read`, `itsm.knowledge:read` | RESOLVED — CONFIRMED (already implemented in Steps 3–4; not rolled back) | §2 of the permission matrix |
+| 3 | `change:approve` and `itsm.change:approve` remain distinct | RESOLVED — CONFIRMED (already implemented in Step 3; AAA and ITSM approval permissions remain separate) | OPEN-6 |
+| 4 | Step 7 permission split approved: `integration:admin` = connection tests + OpenAPI import/configuration administration; `itsm.sync:manage` = synchronization operational management | RESOLVED — CONFIRMED (already implemented in Step 7) | OPEN-5 |
+| 5 | Kafka client `rdkafka 0.39.0` approved **conditionally** on dependency, licensing, compatibility, security and build verification | RESOLVED — APPROVED DIRECTION, CONDITIONAL (conditions not yet verified; no crate added; implementation NOT authorized) | OPEN-13 |
+| 6 | TLS-capable HTTP client direction, `ureq` + `rustls`, approved **conditionally** on dependency verification. HTTPS must use proper certificate validation | RESOLVED — APPROVED DIRECTION, CONDITIONAL (dependency verification pending; no crate added; implementation NOT authorized) | OPEN-7-1 |
+| 7 | Helix AR-JWT lifecycle must be implemented in-engine. Operator-supplied tokens are a temporary workaround | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) | OPEN-8-1 |
+| 8 | Include `molecule.itsm.notifications.v1` Kafka topic | RESOLVED — APPROVED DIRECTION (topic named; producer NOT built; implementation NOT authorized) | Notification topic item |
+| 9 | Adopt dedicated `events:manage`; replay and destructive capabilities must not be implicitly granted | RESOLVED — APPROVED DIRECTION (`events:manage` already implemented in Step 5 and confirmed; `events:replay` / `events:admin` are planned boundaries, NOT implemented) | OPEN-9 |
+| 10 | Approve `chrono-tz` for IANA timezone-aware scheduling, calendars and SLA calculations | RESOLVED — APPROVED DIRECTION (implementation NOT authorized; no crate added) | Chrono-tz item (new) |
+| 11 | Knowledge publishing must enforce governed approval policies and auditable revision-specific approval | RESOLVED — APPROVED DIRECTION (gate NOT wired; implementation NOT authorized) | OPEN-7 |
+| 12 | SLA historical evaluation context must remain immutable. Corrections must be auditable | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) | SLA immutable-fields item |
+| 13 | Class-definition management must be restricted; `:write` must not implicitly authorize schema/class management | RESOLVED — APPROVED DIRECTION (dedicated permission planned, e.g. `itsm.cmdb:manage`; NOT implemented) | OPEN-1 |
+
+### Permission decisions (2026-12-01 resolution)
+
+- Approvers must be able to inspect relevant incidents, changes and
+  approval context (decision 1 above; grant approved, implementation
+  pending separate approval).
+- Companion grants are confirmed, not rolled back (decision 2).
+- AAA and ITSM approval permissions remain separate (decision 3).
+- Integration administration and synchronization management remain
+  separate (decision 4).
+- Event configuration management remains separate from replay and
+  destructive actions (decision 9).
+- Operator must not implicitly gain class-definition management
+  (decision 13).
+
+### Notification events (2026-12-01 resolution)
+
+Approved for inclusion (direction only — **NOT YET IMPLEMENTED**, no
+schema change authorized):
+
+- `notification.requested`
+- `notification.delivery.started`
+- `notification.delivery.completed`
+- `notification.delivery.failed`
+- `notification.delivery.retry_scheduled`
+
+Constraints (part of the decision, not guidance): notification events
+must not be authoritative, must avoid sensitive content, and must not
+roll back ITSM transactions. Recorded in the event catalogue (§16) and
+the Kafka topic table (`molecule.itsm.notifications.v1`, §11).
+
+### Event permission boundaries (2026-12-01 resolution)
+
+- `events:read` — implemented in Step 5 (all roles).
+- `events:manage` — implemented in Step 5 (Admin-only among built-in
+  roles) and confirmed by this record; it covers event-system
+  administration, and replay/destructive capabilities must NOT be
+  implicitly granted by it.
+- `events:replay` — separate permission **if implemented** (planned
+  boundary, NOT implemented, NOT authorized by this record).
+- `events:admin` — only **if justified by a distinct boundary**
+  (planned boundary, NOT implemented, NOT authorized by this record).
+
+Detail: permission matrix §7.7.
+
+### SLA historical immutability (2026-12-01 resolution)
+
+Approved direction (implementation NOT authorized). The following must
+be preserved for every SLA evaluation instance:
+
+- Original SLA policy identity/version
+- Original calculation inputs
+- Start timestamp
+- Original breach target
+- Calendar version/reference
+- Timezone context
+- Initial evaluation context
+
+Existing SLA instances must not be silently recalculated from modified
+policy definitions. Corrections to historical context must be auditable.
+Verification items: Test Strategy §8.
+
+### Smaller items (2026-12-01 resolution)
+
+| Item | Resolution | Status |
+|---|---|---|
+| Reopening | Same incident when reopening the same lifecycle; new linked incident for a genuinely recurring resolved issue | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) |
+| Emergency freeze override | Explicitly governed, reason-required, audited and time-limited | RESOLVED — APPROVED DIRECTION |
+| Retrospective emergency approval | 24 hours proposed default | RESOLVED — APPROVED DIRECTION (default proposed, not a hard rule) |
+| ECAB approval | Explicit expiry | RESOLVED — APPROVED DIRECTION |
+| SoD R2 | Approver/executor separation for high/critical risk; not a blanket rule for all changes | RESOLVED — CONFIRMED (matches the Step 3 implementation) |
+| Catalog conditional fields, help text, defaults | Must round-trip (persist, not drop) | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) |
+| CMDB OPEN-1/3/5/6 scope note | Retained as written | RETAINED (no change) |
+| SLA pause precision | Tracked (whole-minute truncation is a known semantics question, not silently changed) | TRACKED |
+| Upgrade grant seeding | Must be auditable | RESOLVED — APPROVED DIRECTION (includes Step 7 OPEN-7-2: the Step 7 seeding gap must be fixed; fix NOT yet implemented) |
+| Event payloads | Continue excluding free-text bodies | RETAINED (no change) |
+| Search audit sweep | Must not advance high-water mark past failed/unprocessed records | RESOLVED — APPROVED DIRECTION (implementation NOT authorized) |
+| User deletion lifecycle event | Add a deletion lifecycle event if user deletion is supported | RESOLVED — APPROVED DIRECTION, CONDITIONAL on user deletion being supported (no `users.delete` exists today) |
+| Reindex improvement | Tracked; shadow swap considered where justified | TRACKED |
+| Outbound sync | Remains incomplete until implemented and verified | UNCHANGED (not implemented, not verified) |
+| OpenAPI import | Remains paste-only unless separately approved | RETAINED (no change) |
+| SMAX | Remains gated (S-08) | RETAINED (gate stands) |
+| Helix/Jira conditionals | Remain tenant-dependent (S-06/S-07) | RETAINED (conditions register still applies) |
+| Topic mappings | Reconcile `itsm.sync.*` and `itsm.catalog.*` topic mappings before Kafka producer implementation | RESOLVED — APPROVED DIRECTION; reconciliation is a **gate** on the Kafka producer (see "Standing gates") |
+
+### Verification requirements (2026-12-01 resolution)
+
+Do **not** claim verified interoperability without tenant evidence for:
+
+- ManageEngine `authtoken` acceptance
+- Jira approvals payload shape
+- Ivanti field names
+- SolarWinds pagination parameters
+
+Still **UNVERIFIED** (this record changes nothing about them):
+
+- Kill-mid-write transaction crash test
+- Kafka retry exhaustion wall-clock test
+
+New verification items created by this record (Test Strategy §8):
+SLA historical immutability, knowledge-publish governed approval,
+search audit-sweep high-water mark, catalog conditional-field
+round-trip, SLA pause precision, reopening semantics, emergency freeze
+override governance, ECAB expiry, notification-event constraints.
+
+### Standing gates (restated, unchanged by this record)
+
+- Laya production wiring requires a second approval after prototype
+  evaluation.
+- Elasticsearch Model B requires licence sign-off and OpenSearch
+  evaluation before it ships.
+- Kafka producer requires canonical topic mapping reconciliation
+  (including the `itsm.sync.*` / `itsm.catalog.*` reconciliation
+  above).
+- Dependencies must be verified before implementation (this covers
+  rdkafka 0.39.0, ureq + rustls, and chrono-tz — all three remain
+  conditional until their verification is done and recorded).
+
+### Reconciliation with earlier resolutions (no contradictions)
+
+- **OPEN-11 / OPEN-12 / OPEN-19** were already resolved by
+  implementation evidence in Step 5 verification (2026-12-01) and are
+  NOT re-opened or changed by this record.
+- **OPEN-10** (notification fan-out/inbox) was narrowed by Step 5
+  verification to fan-out/inbox. This record approves the
+  notification event names and the `molecule.itsm.notifications.v1`
+  topic as direction; the fan-out/inbox question (whether group
+  references expand to individual members, whether an in-app inbox or
+  delivery channel consumes the events) remains OPEN.
+- **OPEN-7-2** (Step 7 upgrade grant seeding): the Step 7 decision
+  note records that new grants do not auto-seed on upgrade. This
+  record directs that the seeding be fixed (and auditable); the fix
+  itself is NOT implemented by this record.
+- **OPEN-18** (ECA rule soft-delete permission) is NOT decided by
+  this record; the interim position (`events:manage`) stands until
+  `events:replay` / `events:admin` boundaries are settled.
+- **OPEN-20 / OPEN-21** (payload-inspection gating, re-gating of
+  Step 2 outbox methods) are NOT decided by this record.
+- **OPEN-14 / OPEN-15 / OPEN-16** (alternative Kafka clients) are
+  NOT decided by this record; they remain re-evaluation triggers
+  behind the rdkafka conditional approval.
+- **OPEN-4** (deletion permission shape) is NOT decided by this
+  record; the proposed single `itsm.record:delete` remains a
+  recommendation. The user-deletion lifecycle event above is
+  conditional on deletion support existing, which it does not for
+  users today.
