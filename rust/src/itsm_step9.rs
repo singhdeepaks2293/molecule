@@ -2654,6 +2654,25 @@ pub fn dataset_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     dataset_get_by_id(engine, &row_id)
 }
 
+/// Does a record of this type exist with this id? Used to tell a
+/// genuine record reference (foreign key) from secret-shaped content
+/// in dataset labels.
+fn record_exists(conn: &Connection, record_type: &str, id: &str) -> Result<bool, ApiError> {
+    let sql = match record_type {
+        "incident" => "SELECT COUNT(*) FROM itsm_incidents WHERE id = ?1",
+        "change" => "SELECT COUNT(*) FROM itsm_changes WHERE id = ?1",
+        "problem" => "SELECT COUNT(*) FROM itsm_problems WHERE id = ?1",
+        "request" => "SELECT COUNT(*) FROM itsm_requests WHERE id = ?1",
+        "knowledge" => "SELECT COUNT(*) FROM itsm_knowledge_articles WHERE id = ?1",
+        "user" => "SELECT COUNT(*) FROM users WHERE username = ?1",
+        _ => return Ok(false),
+    };
+    let n: i64 = conn
+        .query_row(sql, params![id], |r| r.get(0))
+        .map_err(ApiError::from)?;
+    Ok(n > 0)
+}
+
 /// Quarantine a dataset (S-20 data incident): the dataset stops being
 /// usable for training/evaluation until an admin reviews and
 /// unquarantines it. The quarantine itself is audited.
@@ -2757,13 +2776,36 @@ pub fn dataset_add_row(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             ));
         }
     }
-    // Secret scan on the caller-supplied label: redaction must be a
-    // no-op, or secret-shaped content was present.
-    let label_str = serde_json::to_string(&label).map_err(ApiError::from)?;
-    let redacted = search::redact_text(&label_str).map_err(|_| {
+    // S-20 secret scan on the caller-supplied label: redaction must
+    // be a no-op on the label's non-reference content, or secret-shaped
+    // content was present. A label string value that exactly equals an
+    // existing record id is a foreign-key reference, not a secret, and
+    // is neutralised before the scan — otherwise the high-entropy rule
+    // flags every UUID record reference (a duplicate label legitimately
+    // holds a record id). A `duplicateOf` value that does not reference
+    // an existing record is a validation error, not a secret.
+    if let Some(dup) = label.get("duplicateOf").and_then(|v| v.as_str()) {
+        if !record_exists(&engine.conn, &record_type, dup)? {
+            return Err(ApiError::validation(
+                "label.duplicateOf does not reference an existing record",
+            ));
+        }
+    }
+    let mut scan_label = label.clone();
+    if let Some(obj) = scan_label.as_object_mut() {
+        for (_k, v) in obj.iter_mut() {
+            if let Some(s) = v.as_str() {
+                if record_exists(&engine.conn, &record_type, s)? {
+                    *v = json!("RECORD_REF");
+                }
+            }
+        }
+    }
+    let scan_str = serde_json::to_string(&scan_label).map_err(ApiError::from)?;
+    let redacted = search::redact_text(&scan_str).map_err(|_| {
         ApiError::validation("Label contains content that cannot be redacted safely; row refused")
     })?;
-    if redacted != label_str {
+    if redacted != scan_str {
         quarantine_dataset(
             engine,
             &ds_id,
@@ -2776,7 +2818,11 @@ pub fn dataset_add_row(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         ));
     }
     // Features are extracted live (redacted, allow-listed) and stored
-    // as the row's snapshot.
+    // as the row's snapshot. The ORIGINAL label is stored (the scan
+    // copy above is only for the secret check — a neutralised
+    // duplicateOf reference must not overwrite the real record id,
+    // or evaluation MRR could never match it).
+    let label_str = serde_json::to_string(&label).map_err(ApiError::from)?;
     let features = extract_features(&engine.conn, &record_type, &record_id)?;
     let row_id = crypto::new_uuid();
     let now = now_str();
