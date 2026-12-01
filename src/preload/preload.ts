@@ -565,6 +565,23 @@ const api: MoleculeApi = {
     invoke<{ evaluations: IntelEvaluation[]; total: number }>("intel.evaluation.list", { ...req }),
   getIntelEvaluation: (req: { sessionId: string; evaluationId: string }) =>
     invoke<IntelEvaluation>("intel.evaluation.get", { ...req }),
+  // ----- ITSM Step 10: Laya prototype (evaluation-only)
+  // (pass-throughs only; the Rust engine is the sole authority —
+  // see src/shared/ipc.ts). -----
+  getIntelPrototypeStatus: (req: { sessionId: string }) =>
+    invoke<IntelPrototypeStatus>("intel.prototype.status", { ...req }),
+  registerIntelPrototypeCheckpoint: (req: IntelPrototypeCheckpointRegisterRequest) =>
+    invoke<IntelPrototypeCheckpoint>("intel.prototype.checkpoint.register", { ...req }),
+  listIntelPrototypeCheckpoints: (req: { sessionId: string }) =>
+    invoke<{ checkpoints: IntelPrototypeCheckpoint[]; total: number }>("intel.prototype.checkpoint.list", { ...req }),
+  getIntelPrototypeCheckpoint: (req: { sessionId: string; checkpointId: string }) =>
+    invoke<IntelPrototypeCheckpoint>("intel.prototype.checkpoint.get", { ...req }),
+  runIntelPrototype: (req: { sessionId: string; useCase: string; providerId: string; datasetId: string; checkpointId?: string; thresholds?: Record<string, number>; notes?: string }) =>
+    invoke<IntelPrototypeRun>("intel.prototype.run", { ...req }),
+  listIntelPrototypeRuns: (req: { sessionId: string; useCase?: string; providerId?: string; status?: string }) =>
+    invoke<{ runs: IntelPrototypeRun[]; total: number }>("intel.prototype.run.list", { ...req }),
+  getIntelPrototypeRun: (req: { sessionId: string; runId: string }) =>
+    invoke<IntelPrototypeRun>("intel.prototype.run.get", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

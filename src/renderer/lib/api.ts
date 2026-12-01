@@ -167,6 +167,10 @@ import {
   type IntelFeedbackRequest,
   type IntelModel,
   type IntelModelRegisterRequest,
+  type IntelPrototypeCheckpoint,
+  type IntelPrototypeCheckpointRegisterRequest,
+  type IntelPrototypeRun,
+  type IntelPrototypeStatus,
   type IntelProvider,
   type IntelStatus,
   type CreateIntegrationInstanceRequest,
@@ -530,6 +534,14 @@ export interface RendererApi {
   quarantineIntelDataset(datasetId: string, reason: string): Promise<ApiResult<IntelDataset>>;
   unquarantineIntelDataset(datasetId: string, reason: string): Promise<ApiResult<IntelDataset>>;
   runIntelEvaluation(req: Omit<Parameters<MoleculeApi["runIntelEvaluation"]>[0], "sessionId">): Promise<ApiResult<IntelEvaluation>>;
+  // ----- ITSM Step 10: Laya prototype (evaluation-only)
+  getIntelPrototypeStatus(): Promise<ApiResult<IntelPrototypeStatus>>;
+  listIntelPrototypeCheckpoints(): Promise<ApiResult<IntelPrototypeCheckpoint[]>>;
+  getIntelPrototypeCheckpoint(checkpointId: string): Promise<ApiResult<IntelPrototypeCheckpoint>>;
+  registerIntelPrototypeCheckpoint(req: Omit<IntelPrototypeCheckpointRegisterRequest, "sessionId">): Promise<ApiResult<IntelPrototypeCheckpoint>>;
+  runIntelPrototype(req: Omit<Parameters<MoleculeApi["runIntelPrototype"]>[0], "sessionId">): Promise<ApiResult<IntelPrototypeRun>>;
+  listIntelPrototypeRuns(filters?: { useCase?: string; providerId?: string; status?: string }): Promise<ApiResult<IntelPrototypeRun[]>>;
+  getIntelPrototypeRun(runId: string): Promise<ApiResult<IntelPrototypeRun>>;
   listIntelEvaluations(filters?: { useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<IntelEvaluation[]>>;
   getIntelEvaluation(evaluationId: string): Promise<ApiResult<IntelEvaluation>>;
   // ----- ITSM Step 3: native change management -----
@@ -2226,7 +2238,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
           harnessVersion: "unknown",
           providers: [],
           useCases: [],
-          counts: { decisionsByState: {}, models: 0, datasets: 0, datasetRows: 0, evaluations: 0, feedback: 0 },
+          counts: { decisionsByState: {}, models: 0, datasets: 0, datasetRows: 0, evaluations: 0, feedback: 0, prototypeCheckpoints: 0, prototypeRuns: 0 },
           cloudInference: { allowed: false, activeProviders: [], note: "Cloud inference is not configured." },
           autoAcceptance: { enabledUseCases: [], note: "Every decision requires human review." },
         },
@@ -2374,6 +2386,49 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     runIntelEvaluation: (req) =>
       authed<IntelEvaluation>(null as unknown as IntelEvaluation, async (s) => {
         const res = await bridge!.runIntelEvaluation({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- ITSM Step 10: Laya prototype (evaluation-only)
+    getIntelPrototypeStatus: () =>
+      authed<IntelPrototypeStatus>(null as unknown as IntelPrototypeStatus, async (s) => {
+        const res = await bridge!.getIntelPrototypeStatus({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelPrototypeCheckpoints: () =>
+      authed<IntelPrototypeCheckpoint[]>([], async (s) => {
+        const res = await bridge!.listIntelPrototypeCheckpoints({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.checkpoints);
+      }),
+    getIntelPrototypeCheckpoint: (checkpointId) =>
+      authed<IntelPrototypeCheckpoint>(null as unknown as IntelPrototypeCheckpoint, async (s) => {
+        const res = await bridge!.getIntelPrototypeCheckpoint({ sessionId: s, checkpointId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    registerIntelPrototypeCheckpoint: (req) =>
+      authed<IntelPrototypeCheckpoint>(null as unknown as IntelPrototypeCheckpoint, async (s) => {
+        const res = await bridge!.registerIntelPrototypeCheckpoint({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    runIntelPrototype: (req) =>
+      authed<IntelPrototypeRun>(null as unknown as IntelPrototypeRun, async (s) => {
+        const res = await bridge!.runIntelPrototype({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelPrototypeRuns: (filters) =>
+      authed<IntelPrototypeRun[]>([], async (s) => {
+        const res = await bridge!.listIntelPrototypeRuns({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.runs);
+      }),
+    getIntelPrototypeRun: (runId) =>
+      authed<IntelPrototypeRun>(null as unknown as IntelPrototypeRun, async (s) => {
+        const res = await bridge!.getIntelPrototypeRun({ sessionId: s, runId });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

@@ -1873,6 +1873,81 @@ INSERT OR IGNORE INTO intel_models(id, model_id, version, use_case, kind, runtim
 ('model_rules_classification_v1', 'rules-classification', '1.0.0', 'incident.classification', 'rule_based', 'rules', 'active', 'system', 1, 1, 1, 'Molecule built-in (no external artifact)', '{"source":"in-tree deterministic rules; no training data"}', '{}', 'not-applicable', NULL, 'system', 'system', '2026-12-01T00:00:00Z', 'Seeded rule-pack card (governance §3.6 slim card) by migration v11. Deterministic rules only; no ML model, no training, no confidence.', '2026-12-01T00:00:00Z', '2027-03-01T00:00:00Z', 'Keyword rules over title/description tokens only; abstains when no keyword matches; ties resolve to the first category in taxonomy order.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
 "#;
 
+/// Migration v12: ITSM Step 10 — Laya prototype (evaluation-only).
+///
+/// Tables:
+/// * `intel_prototype_checkpoints` — registered checkpoint identities
+///   for the prototype harness (S-13 Option A: classic encoder
+///   checkpoints only, one resident at a time, local-only D-08).
+///   Identity only: checkpoint id, repo revision, licence, pinned
+///   opset (18, S-16), source URL, artifact SHA-256 (NULL until a
+///   real artifact is hash-verified — a NULL sha256 means
+///   "not verified", never "verified"), export provenance, status
+///   (`proposed` on registration; no checkpoint is approved for
+///   production by this step). No checkpoint artifact is bundled or
+///   downloaded by the migration, and no checkpoint file is loaded
+///   by the engine: live inference needs the `ort` / `laya-onnx`
+///   crate approval (OPEN-9-1) plus the second production approval
+///   (standing gate 2026-12-01). Registration is an admin-only,
+///   audited action (`intel.prototype.checkpoint.register`).
+/// * `intel_prototype_runs` — prototype harness runs over held-out
+///   datasets: the evaluated provider, the checkpoint identity (when
+///   one is named), thresholds fixed before the run, metrics,
+///   calibration analysis, abstention analysis, the Step 9 rules
+///   baseline for the same use case + dataset, and the margin
+///   against it. A run against a not-configured provider
+///   (`laya-onnx`, `onnx-local`) is recorded with status `blocked`
+///   and the blocked reason — metrics stay NULL, never invented.
+///   `passed` is NULL for blocked runs. Change-risk is not a
+///   prototype use case (S-14 gated); a run for it is refused.
+pub const MIGRATION_V12_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS intel_prototype_checkpoints (
+    id TEXT PRIMARY KEY,
+    checkpoint_id TEXT NOT NULL,
+    revision TEXT,
+    licence TEXT NOT NULL,
+    opset INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    sha256 TEXT,
+    artifact_size_bytes INTEGER,
+    export_provenance_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    registered_by TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(checkpoint_id, revision)
+);
+CREATE TABLE IF NOT EXISTS intel_prototype_runs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    checkpoint_id TEXT,
+    dataset_id TEXT NOT NULL,
+    dataset_version INTEGER NOT NULL,
+    harness_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    blocked_reason TEXT,
+    metrics_json TEXT,
+    calibration_json TEXT,
+    abstention_json TEXT,
+    baseline_metrics_json TEXT,
+    baseline_margin REAL,
+    thresholds_json TEXT NOT NULL,
+    passed INTEGER,
+    rows_evaluated INTEGER NOT NULL DEFAULT 0,
+    rows_skipped INTEGER NOT NULL DEFAULT 0,
+    evaluated_by TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_prototype_runs_use_case ON intel_prototype_runs(use_case);
+CREATE INDEX IF NOT EXISTS idx_prototype_runs_dataset ON intel_prototype_runs(dataset_id);
+CREATE INDEX IF NOT EXISTS idx_prototype_checkpoints_status ON intel_prototype_checkpoints(status);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1930,6 +2005,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 11,
         description: "ITSM Step 9: intelligence foundation — provider registry (rules implemented; laya-onnx + onnx-local not-configured stubs), versioned use-case registry (duplicate detection + classification active on rules; change.risk gated), model registry / model cards (2 seeded rule-pack cards, active), decision records with provenance, append-only feedback, versioned datasets (train/calibration/held-out), evaluation runs.",
         sql: MIGRATION_V11_SQL,
+    },
+    Migration {
+        version: 12,
+        description: "ITSM Step 10: Laya prototype (evaluation-only) — prototype checkpoint identity registry (classic checkpoints only, opset 18, no artifact bundled) and prototype harness runs (rules-baseline metrics + calibration/abstention analysis vs the Step 9 baseline; runs against a not-configured provider recorded as blocked with the reason, never faked).",
+        sql: MIGRATION_V12_SQL,
     },
 ];
 
@@ -2092,12 +2172,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
-        assert_eq!(latest_version(), 11);
+        assert_eq!(latest_version(), 12);
         for t in [
             "users",
             "roles",
@@ -2261,8 +2341,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 applied on top"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -2313,10 +2393,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         let title: String = conn
             .query_row(
@@ -2344,10 +2424,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         let title: String = conn
             .query_row(
@@ -2383,10 +2463,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2437,10 +2517,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         let title: String = conn
             .query_row(
@@ -2490,10 +2570,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2572,10 +2652,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         for t in [
             "search_documents",
@@ -2691,10 +2771,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11]);
+        assert_eq!(applied, vec![9, 10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         for t in [
             "integration_adapters",
@@ -2791,10 +2871,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11]);
+        assert_eq!(applied, vec![10, 11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         for key in [
             "servicenow",
@@ -2855,7 +2935,7 @@ mod tests {
     }
 
     #[test]
-    fn v10_db_upgrades_to_v11_with_intel_tables_and_seeds() {
+    fn v10_db_upgrades_to_v12_with_intel_and_prototype_tables() {
         // Simulate a Step 8 (v10) database: one incident + one adapter
         // instance. After the v11 run the rows survive, the intel
         // tables exist with the seeded providers / use cases / rule-pack
@@ -2884,10 +2964,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11]);
+        assert_eq!(applied, vec![11, 12]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -2951,15 +3031,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cards, 2);
-        // Re-running v11 is a no-op (seeds are INSERT OR IGNORE).
+        // Step 10 (v12) prototype tables exist and start empty; the
+        // v11 data above is untouched by the v12 upgrade.
+        assert!(table_exists(&conn, "intel_prototype_checkpoints").unwrap());
+        assert!(table_exists(&conn, "intel_prototype_runs").unwrap());
+        let proto: i64 = conn
+            .query_row("SELECT COUNT(*) FROM intel_prototype_runs", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(proto, 0);
+        // Re-running v11+v12 is a no-op (seeds are INSERT OR IGNORE).
         assert!(run_migrations(&mut conn).unwrap().is_empty());
     }
 
     #[test]
-    fn fresh_db_migrates_to_v11_with_intel_seeds() {
+    fn fresh_db_migrates_to_v12_with_intel_and_prototype_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=11).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=12).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -2968,6 +3058,19 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM intel_use_cases", [], |r| r.get(0))
             .unwrap();
         assert_eq!(use_cases, 3);
+        // Step 10 prototype tables exist and start empty (no checkpoint
+        // identity is seeded: registration is an admin action, and no
+        // artifact is hash-verified yet).
+        assert!(table_exists(&conn, "intel_prototype_checkpoints").unwrap());
+        assert!(table_exists(&conn, "intel_prototype_runs").unwrap());
+        let checkpoints: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM intel_prototype_checkpoints",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoints, 0);
     }
 
     #[test]
@@ -2993,20 +3096,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 12, not 11 — v11 is the
-        // real Step 9 intelligence migration (MIGRATIONS[10]), so
-        // reusing 11 would collide with its recorded checksum instead
+        // NOTE: the throwaway version here is 13, not 12 — v12 is the
+        // real Step 10 prototype migration (MIGRATIONS[11]), so
+        // reusing 12 would collide with its recorded checksum instead
         // of exercising the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 12,
+            version: 13,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3022,24 +3125,25 @@ mod tests {
             MIGRATIONS[8],
             MIGRATIONS[9],
             MIGRATIONS[10],
+            MIGRATIONS[11],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v12") && msg.contains("rolled back"),
+            msg.contains("migration v13") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v12, no partial objects, v1-v11 untouched.
+        // Clean abort: no record for v13, no partial objects, v1-v12 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 12,
+            version: 13,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3054,11 +3158,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![12]);
+        assert_eq!(applied, vec![13]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
@@ -3079,7 +3183,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 

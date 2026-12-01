@@ -917,7 +917,18 @@ export type MoleculeMethod =
   | "intel.dataset.unquarantine"
   | "intel.evaluation.run"
   | "intel.evaluation.list"
-  | "intel.evaluation.get";
+  | "intel.evaluation.get"
+  // ITSM Step 10 — Laya prototype, evaluation-only (migration v12,
+  // rust/src/itsm_step10.rs). 7 methods, additive under apiVersion
+  // "1". `intel:admin` (Admin only) administers checkpoints and
+  // runs; status/checkpoint reads need only a valid session.
+  | "intel.prototype.status"
+  | "intel.prototype.checkpoint.register"
+  | "intel.prototype.checkpoint.list"
+  | "intel.prototype.checkpoint.get"
+  | "intel.prototype.run"
+  | "intel.prototype.run.list"
+  | "intel.prototype.run.get";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -2357,6 +2368,9 @@ export interface IntelStatus {
     datasetRows: number;
     evaluations: number;
     feedback: number;
+    // Step 10 prototype counts (migration v12).
+    prototypeCheckpoints: number;
+    prototypeRuns: number;
   };
   cloudInference: { allowed: boolean; activeProviders: string[]; note: string };
   autoAcceptance: { enabledUseCases: string[]; note: string };
@@ -2559,6 +2573,106 @@ export interface IntelEvaluation {
   evaluatedBy: string;
   evaluatedAt: string;
   notes: string;
+}
+
+/* ITSM Step 10 — Laya prototype, evaluation-only (migration v12).  */
+/* Reconciled from rust/src/itsm_step10.rs (engine is the authority): */
+/* - The runtime is `not-configured` until the OPEN-9-1 crate        */
+/*   approval lands: no `ort` / `laya-onnx` / tokenizer crate, no    */
+/*   ONNX Runtime binary, no checkpoint artifact loaded. A run       */
+/*   against `laya-onnx` / `onnx-local` is recorded as `blocked`     */
+/*   with the ordered load checklist; metrics stay null, never       */
+/*   invented.                                                        */
+/* - Checkpoints are identity records only (checkpoint id, repo      */
+/*   revision, licence, pinned opset 18, source URL, artifact        */
+/*   SHA-256 — null until hash-verified, never "verified" — export   */
+/*   provenance). Only Apache 2.0 + opset 18 are accepted.            */
+/* - Prototype runs report on held-out datasets only; `change.risk`  */
+/*   is refused (gated, S-14). A `rules` run computes real metrics   */
+/*   plus calibration analysis (duplicate score bins + ECE-style     */
+/*   error; classification is `not-applicable` — the rules provider  */
+/*   carries no confidence) and abstention analysis, and the margin  */
+/*   against the latest Step 9 rules evaluation for the same use     */
+/*   case + dataset (null when none exists yet).                      */
+/* - Evaluation-only: Laya production wiring needs a second explicit */
+/*   approval after prototype evaluation (standing gate 2026-12-01). */
+/*   The rules provider stays active; no cloud inference path.       */
+/* ------------------------------------------------------------------ */
+
+/** One registered prototype checkpoint identity (`intel.prototype.checkpoint.*`). `sha256` is null until a real artifact is hash-verified. */
+export interface IntelPrototypeCheckpoint {
+  id: string;
+  checkpointId: string;
+  revision: string | null;
+  licence: string;
+  opset: number;
+  sourceUrl: string;
+  sha256: string | null;
+  artifactSizeBytes: number | null;
+  exportProvenance: Record<string, unknown>;
+  status: "proposed" | string;
+  registeredBy: string;
+  registeredAt: string;
+  notes: string;
+}
+
+/** Register a prototype checkpoint identity (`intel.prototype.checkpoint.register`). */
+export interface IntelPrototypeCheckpointRegisterRequest {
+  sessionId: string;
+  checkpointId: string;
+  revision?: string;
+  licence: string;
+  opset?: number;
+  sourceUrl: string;
+  sha256?: string;
+  artifactSizeBytes?: number;
+  exportProvenance?: Record<string, unknown>;
+  notes?: string;
+}
+
+/** One prototype harness run (`intel.prototype.run.*`). `metrics` / `calibration` / `abstention` are null on a `blocked` run; `passed` is null there too. */
+export interface IntelPrototypeRun {
+  id: string;
+  runId: string;
+  useCase: string;
+  providerId: string;
+  checkpointId: string | null;
+  datasetId: string;
+  datasetVersion: number;
+  harnessVersion: string;
+  status: "completed" | "blocked" | "failed" | string;
+  blockedReason: string | null;
+  metrics: Record<string, unknown> | null;
+  calibration: Record<string, unknown> | null;
+  abstention: Record<string, unknown> | null;
+  baselineMetrics: Record<string, unknown> | null;
+  baselineMargin: number | null;
+  thresholds: Record<string, number>;
+  passed: boolean | null;
+  rowsEvaluated: number;
+  rowsSkipped: number;
+  evaluatedBy: string;
+  evaluatedAt: string;
+  notes: string;
+}
+
+/** Prototype harness status (`intel.prototype.status`). */
+export interface IntelPrototypeStatus {
+  harnessVersion: string;
+  evaluationOnly: boolean;
+  activeProvider: string;
+  runtime: {
+    provider: string;
+    state: string;
+    blockedReason: string;
+    missingCrates: string[];
+    loadChecklist: Record<string, unknown>;
+  };
+  checkpoint: IntelPrototypeCheckpoint | null;
+  recommendedCheckpoint: string;
+  counts: { checkpoints: number; runs: number; completedRuns: number; blockedRuns: number };
+  productionWiring: { allowed: boolean; note: string };
+  cloudInference: { allowed: boolean; note: string };
 }
 
 export interface OutboxRetryResult {

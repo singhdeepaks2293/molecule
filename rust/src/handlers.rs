@@ -484,6 +484,15 @@ pub fn is_known_method(method: &str) -> bool {
             | "intel.evaluation.run"
             | "intel.evaluation.list"
             | "intel.evaluation.get"
+            // ----- ITSM Step 10: Laya prototype (evaluation-only)
+            // (rust/src/itsm_step10.rs) -----
+            | "intel.prototype.status"
+            | "intel.prototype.checkpoint.register"
+            | "intel.prototype.checkpoint.list"
+            | "intel.prototype.checkpoint.get"
+            | "intel.prototype.run"
+            | "intel.prototype.run.list"
+            | "intel.prototype.run.get"
     )
 }
 
@@ -870,6 +879,16 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "intel.evaluation.run" => crate::itsm_step9::evaluation_run(engine, params),
         "intel.evaluation.list" => crate::itsm_step9::evaluation_list(engine, params),
         "intel.evaluation.get" => crate::itsm_step9::evaluation_get(engine, params),
+        // ----- ITSM Step 10: Laya prototype (evaluation-only) -----
+        "intel.prototype.status" => crate::itsm_step10::prototype_status(engine, params),
+        "intel.prototype.checkpoint.register" => {
+            crate::itsm_step10::checkpoint_register(engine, params)
+        }
+        "intel.prototype.checkpoint.list" => crate::itsm_step10::checkpoint_list(engine, params),
+        "intel.prototype.checkpoint.get" => crate::itsm_step10::checkpoint_get(engine, params),
+        "intel.prototype.run" => crate::itsm_step10::prototype_run(engine, params),
+        "intel.prototype.run.list" => crate::itsm_step10::prototype_run_list(engine, params),
+        "intel.prototype.run.get" => crate::itsm_step10::prototype_run_get(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

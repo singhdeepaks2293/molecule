@@ -2055,6 +2055,10 @@ pub fn status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "datasetRows": counts("intel_dataset_rows"),
             "evaluations": counts("intel_evaluations"),
             "feedback": counts("intel_feedback"),
+            // Step 10 prototype counts (migration v12; 0 on a Step 9
+            // database — `counts` swallows a missing table as 0).
+            "prototypeCheckpoints": counts("intel_prototype_checkpoints"),
+            "prototypeRuns": counts("intel_prototype_runs"),
         },
         "cloudInference": {
             "allowed": false,
@@ -2992,7 +2996,10 @@ fn next_evaluation_id(conn: &Connection) -> Result<String, ApiError> {
     Ok(format!("EV-{:06}", n + 1))
 }
 
-fn percentile(mut values: Vec<f64>, p: f64) -> f64 {
+/// Percentile of a latency sample. `pub(crate)` so the Step 10
+/// prototype harness reports latency with the same definition as
+/// the Step 9 harness instead of inventing its own.
+pub(crate) fn percentile(mut values: Vec<f64>, p: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
