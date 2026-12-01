@@ -3050,7 +3050,12 @@ pub fn search_reconcile(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         if drift == 0 { "success" } else { "failure" },
         &format!(
             "checked {}, missing {}, stale {}, removed {}, failed {}, remaining drift {}",
-            result["checked"], result["missing"], result["stale"], result["removed"], result["failed"], drift
+            result["checked"],
+            result["missing"],
+            result["stale"],
+            result["removed"],
+            result["failed"],
+            drift
         ),
     );
     Ok(result)

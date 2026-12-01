@@ -129,6 +129,23 @@ import type {
   SearchRecordType,
   SearchReindexResult,
   SearchStatus,
+  IntegrationAdapter,
+  IntegrationCapability,
+  IntegrationConnectionTest,
+  IntegrationCorrelation,
+  IntegrationDryRun,
+  IntegrationGenericDefinition,
+  IntegrationHealth,
+  IntegrationInstance,
+  IntegrationMapping,
+  IntegrationMappingDefinition,
+  IntegrationReviewItem,
+  IntegrationSelectedEndpoint,
+  IntegrationSnapshot,
+  IntegrationSyncRun,
+  IntegrationSyncRunResult,
+  CreateIntegrationInstanceRequest,
+  UpdateIntegrationInstanceRequest,
   RadiusConfig,
   RegenerateRecoveryCodesRequest,
   RegenerateRecoveryCodesResponse,
@@ -415,6 +432,64 @@ const api: MoleculeApi = {
     invoke<SearchMapping[]>("search.mappings.list", { ...req }),
   updateSearchMapping: (req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }) =>
     invoke<SearchMapping>("search.mappings.update", { ...req }),
+  // ----- ITSM Step 7: adapter framework (pass-throughs only; the
+  // Rust engine is the sole authority — see src/shared/ipc.ts). -----
+  listAdapters: (req: { sessionId: string }) =>
+    invoke<{ adapters: IntegrationAdapter[] }>("integration.adapters.list", { ...req }),
+  createIntegrationInstance: (req: CreateIntegrationInstanceRequest) =>
+    invoke<IntegrationInstance>("integration.instance.create", { ...req }),
+  listIntegrationInstances: (req: { sessionId: string; includeDeleted?: boolean }) =>
+    invoke<{ instances: IntegrationInstance[] }>("integration.instance.list", { ...req }),
+  getIntegrationInstance: (req: { sessionId: string; instanceId: string }) =>
+    invoke<IntegrationInstance>("integration.instance.get", { ...req }),
+  updateIntegrationInstance: (req: UpdateIntegrationInstanceRequest) =>
+    invoke<IntegrationInstance>("integration.instance.update", { ...req }),
+  deleteIntegrationInstance: (req: { sessionId: string; instanceId: string }) =>
+    invoke<{ deleted: boolean; instanceId: string }>("integration.instance.delete", { ...req }),
+  testIntegrationConnection: (req: { sessionId: string; instanceId: string; testPath?: string }) =>
+    invoke<IntegrationConnectionTest>("integration.instance.testConnection", { ...req }),
+  listCapabilities: (req: { sessionId: string; instanceId: string }) =>
+    invoke<{ instanceId: string; capabilities: IntegrationCapability[] }>("integration.capabilities.list", { ...req }),
+  discoverCapabilities: (req: { sessionId: string; instanceId: string }) =>
+    invoke<{ instanceId: string; capabilities: IntegrationCapability[] }>("integration.capabilities.discover", { ...req }),
+  createMapping: (req: { sessionId: string; instanceId: string; definition: IntegrationMappingDefinition }) =>
+    invoke<IntegrationMapping>("integration.mapping.create", { ...req }),
+  listMappings: (req: { sessionId: string; instanceId: string; aggregate?: string }) =>
+    invoke<{ mappings: IntegrationMapping[] }>("integration.mapping.list", { ...req }),
+  getMapping: (req: { sessionId: string; mappingId: string }) =>
+    invoke<IntegrationMapping>("integration.mapping.get", { ...req }),
+  activateMapping: (req: { sessionId: string; mappingId: string; reason: string }) =>
+    invoke<IntegrationMapping>("integration.mapping.activate", { ...req }),
+  validateMapping: (req: { sessionId: string; instanceId: string; definition: IntegrationMappingDefinition }) =>
+    invoke<{ valid: boolean; errors: string[] }>("integration.mapping.validate", { ...req }),
+  runSync: (req: { sessionId: string; instanceId: string; aggregate?: string }) =>
+    invoke<IntegrationSyncRunResult>("integration.sync.run", { ...req }),
+  listSyncRuns: (req: { sessionId: string; instanceId: string; limit?: number; offset?: number }) =>
+    invoke<{ runs: IntegrationSyncRun[] }>("integration.sync.listRuns", { ...req }),
+  getSyncRun: (req: { sessionId: string; runId: string }) =>
+    invoke<IntegrationSyncRun>("integration.sync.getRun", { ...req }),
+  listReviews: (req: { sessionId: string; instanceId?: string; status?: string; limit?: number; offset?: number }) =>
+    invoke<{ reviews: IntegrationReviewItem[] }>("integration.review.list", { ...req }),
+  resolveReview: (req: { sessionId: string; reviewId: string; resolution: string; reason: string; value?: unknown }) =>
+    invoke<IntegrationReviewItem>("integration.review.resolve", { ...req }),
+  listCorrelations: (req: { sessionId: string; instanceId?: string; recordType?: string; limit?: number; offset?: number }) =>
+    invoke<{ correlations: IntegrationCorrelation[] }>("integration.correlation.list", { ...req }),
+  linkCorrelation: (req: { sessionId: string; instanceId: string; recordType: string; moleculeId: string; externalId: string; externalUrl?: string }) =>
+    invoke<IntegrationCorrelation>("integration.correlation.link", { ...req }),
+  getSnapshot: (req: { sessionId: string; snapshotId: string }) =>
+    invoke<IntegrationSnapshot>("integration.snapshot.get", { ...req }),
+  importOpenApi: (req: { sessionId: string; instanceId: string; document: string; selectedEndpoints?: IntegrationSelectedEndpoint[]; allowWrite?: boolean; allowDelete?: boolean; pagination?: Record<string, unknown>; rateLimit?: Record<string, unknown> }) =>
+    invoke<IntegrationGenericDefinition>("integration.generic.importOpenApi", { ...req }),
+  listGenericDefinitions: (req: { sessionId: string; instanceId: string }) =>
+    invoke<{ definitions: IntegrationGenericDefinition[] }>("integration.generic.listDefinitions", { ...req }),
+  getGenericDefinition: (req: { sessionId: string; definitionId: string }) =>
+    invoke<IntegrationGenericDefinition>("integration.generic.getDefinition", { ...req }),
+  testGenericConnection: (req: { sessionId: string; definitionId: string; operationId: string; activate?: boolean }) =>
+    invoke<IntegrationConnectionTest>("integration.generic.testConnection", { ...req }),
+  dryRunGeneric: (req: { sessionId: string; definitionId: string; operationId: string; sampleResponse?: Record<string, unknown> }) =>
+    invoke<IntegrationDryRun>("integration.generic.dryRun", { ...req }),
+  listIntegrationHealth: (req: { sessionId: string }) =>
+    invoke<{ health: IntegrationHealth[] }>("integration.health.list", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

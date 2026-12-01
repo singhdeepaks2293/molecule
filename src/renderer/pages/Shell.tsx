@@ -88,6 +88,7 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/events", label: "Event Stream", icon: "◫" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
       { path: "/app/search", label: "Search", icon: "⌕" },
+      { path: "/app/integrations", label: "Integrations", icon: "⇄" },
       {
         path: "/app/search/status",
         label: "Search Index",

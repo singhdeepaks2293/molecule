@@ -291,13 +291,16 @@ fn envelope_and_schema_registry() {
     assert_eq!(got["event_id"], ev["event_id"]);
     assert_eq!(got["metadata"]["schema_id"], "itsm.incident.created/v1");
 
-    // Registry: every seeded type at v1 (141 per the v7 migration).
+    // Registry: every seeded type at v1 (141 per the v7 migration,
+    // plus 3 Step 7 additions in migration v9:
+    // itsm.integration.connection_tested / mapping_changed /
+    // review_required).
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        141,
-        "registry must seed all 141 event types at v1"
+        144,
+        "registry must seed all 144 event types at v1"
     );
     assert!(schemas
         .iter()

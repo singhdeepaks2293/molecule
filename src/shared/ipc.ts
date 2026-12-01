@@ -714,6 +714,34 @@ export type MoleculeMethod =
   | "search.reconcile"
   | "search.mappings.list"
   | "search.mappings.update"
+  | "integration.adapters.list"
+  | "integration.instance.create"
+  | "integration.instance.list"
+  | "integration.instance.get"
+  | "integration.instance.update"
+  | "integration.instance.delete"
+  | "integration.instance.testConnection"
+  | "integration.capabilities.list"
+  | "integration.capabilities.discover"
+  | "integration.mapping.create"
+  | "integration.mapping.list"
+  | "integration.mapping.get"
+  | "integration.mapping.activate"
+  | "integration.mapping.validate"
+  | "integration.sync.run"
+  | "integration.sync.listRuns"
+  | "integration.sync.getRun"
+  | "integration.review.list"
+  | "integration.review.resolve"
+  | "integration.correlation.list"
+  | "integration.correlation.link"
+  | "integration.snapshot.get"
+  | "integration.generic.importOpenApi"
+  | "integration.generic.listDefinitions"
+  | "integration.generic.getDefinition"
+  | "integration.generic.testConnection"
+  | "integration.generic.dryRun"
+  | "integration.health.list"
   | "itsm.change.list"
   | "itsm.change.get"
   | "itsm.change.create"
@@ -991,6 +1019,44 @@ export interface MoleculeApi {
   reconcileSearch(req: { sessionId: string }): Promise<ApiResult<SearchReconcileResult>>;
   listSearchMappings(req: { sessionId: string }): Promise<ApiResult<SearchMapping[]>>;
   updateSearchMapping(req: { sessionId: string; recordType: SearchRecordType; textFields?: string[]; filterFields?: string[]; neverIndexed?: string[] }): Promise<ApiResult<SearchMapping>>;
+  // ----- ITSM Step 7: adapter framework (migration v9,
+  // rust/src/itsm_step7.rs; verified by 9 stdio integration tests in
+  // rust/tests/itsm_step7_tests.rs). `integration:admin` (Admin only)
+  // administers instances/credentials/trusted auto-import and reads
+  // Layer-3 snapshots; `itsm.sync:manage` (Admin + Operator)
+  // configures mappings, runs sync, and resolves review items. The
+  // poller is inbound-only; no outbound send path and no webhook
+  // listener ship in Step 7. https is refused in this build (no TLS
+  // client crate yet — OPEN-7-1); verifiable connections run against
+  // loopback stubs only. -----
+  listAdapters(req: { sessionId: string }): Promise<ApiResult<{ adapters: IntegrationAdapter[] }>>;
+  createIntegrationInstance(req: CreateIntegrationInstanceRequest): Promise<ApiResult<IntegrationInstance>>;
+  listIntegrationInstances(req: { sessionId: string; includeDeleted?: boolean }): Promise<ApiResult<{ instances: IntegrationInstance[] }>>;
+  getIntegrationInstance(req: { sessionId: string; instanceId: string }): Promise<ApiResult<IntegrationInstance>>;
+  updateIntegrationInstance(req: UpdateIntegrationInstanceRequest): Promise<ApiResult<IntegrationInstance>>;
+  deleteIntegrationInstance(req: { sessionId: string; instanceId: string }): Promise<ApiResult<{ deleted: boolean; instanceId: string }>>;
+  testIntegrationConnection(req: { sessionId: string; instanceId: string; testPath?: string }): Promise<ApiResult<IntegrationConnectionTest>>;
+  listCapabilities(req: { sessionId: string; instanceId: string }): Promise<ApiResult<{ instanceId: string; capabilities: IntegrationCapability[] }>>;
+  discoverCapabilities(req: { sessionId: string; instanceId: string }): Promise<ApiResult<{ instanceId: string; capabilities: IntegrationCapability[] }>>;
+  createMapping(req: { sessionId: string; instanceId: string; definition: IntegrationMappingDefinition }): Promise<ApiResult<IntegrationMapping>>;
+  listMappings(req: { sessionId: string; instanceId: string; aggregate?: string }): Promise<ApiResult<{ mappings: IntegrationMapping[] }>>;
+  getMapping(req: { sessionId: string; mappingId: string }): Promise<ApiResult<IntegrationMapping>>;
+  activateMapping(req: { sessionId: string; mappingId: string; reason: string }): Promise<ApiResult<IntegrationMapping>>;
+  validateMapping(req: { sessionId: string; instanceId: string; definition: IntegrationMappingDefinition }): Promise<ApiResult<{ valid: boolean; errors: string[] }>>;
+  runSync(req: { sessionId: string; instanceId: string; aggregate?: string }): Promise<ApiResult<IntegrationSyncRunResult>>;
+  listSyncRuns(req: { sessionId: string; instanceId: string; limit?: number; offset?: number }): Promise<ApiResult<{ runs: IntegrationSyncRun[] }>>;
+  getSyncRun(req: { sessionId: string; runId: string }): Promise<ApiResult<IntegrationSyncRun>>;
+  listReviews(req: { sessionId: string; instanceId?: string; status?: string; limit?: number; offset?: number }): Promise<ApiResult<{ reviews: IntegrationReviewItem[] }>>;
+  resolveReview(req: { sessionId: string; reviewId: string; resolution: string; reason: string; value?: unknown }): Promise<ApiResult<IntegrationReviewItem>>;
+  listCorrelations(req: { sessionId: string; instanceId?: string; recordType?: string; limit?: number; offset?: number }): Promise<ApiResult<{ correlations: IntegrationCorrelation[] }>>;
+  linkCorrelation(req: { sessionId: string; instanceId: string; recordType: string; moleculeId: string; externalId: string; externalUrl?: string }): Promise<ApiResult<IntegrationCorrelation>>;
+  getSnapshot(req: { sessionId: string; snapshotId: string }): Promise<ApiResult<IntegrationSnapshot>>;
+  importOpenApi(req: { sessionId: string; instanceId: string; document: string; selectedEndpoints?: IntegrationSelectedEndpoint[]; allowWrite?: boolean; allowDelete?: boolean; pagination?: Record<string, unknown>; rateLimit?: Record<string, unknown> }): Promise<ApiResult<IntegrationGenericDefinition>>;
+  listGenericDefinitions(req: { sessionId: string; instanceId: string }): Promise<ApiResult<{ definitions: IntegrationGenericDefinition[] }>>;
+  getGenericDefinition(req: { sessionId: string; definitionId: string }): Promise<ApiResult<IntegrationGenericDefinition>>;
+  testGenericConnection(req: { sessionId: string; definitionId: string; operationId: string; activate?: boolean }): Promise<ApiResult<IntegrationConnectionTest>>;
+  dryRunGeneric(req: { sessionId: string; definitionId: string; operationId: string; sampleResponse?: Record<string, unknown> }): Promise<ApiResult<IntegrationDryRun>>;
+  listIntegrationHealth(req: { sessionId: string }): Promise<ApiResult<{ health: IntegrationHealth[] }>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -1753,6 +1819,321 @@ export interface SearchMapping {
   textFields: string[];
   filterFields: string[];
   neverIndexed: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* ITSM Step 7 — adapter framework (migration v9).                     */
+/*                                                                     */
+/* CONTRACT STATUS: the Rust engine (rust/src/itsm_step7.rs) is the   */
+/* authority; the shapes below are the verified live-handler shapes   */
+/* (9 stdio integration tests, rust/tests/itsm_step7_tests.rs).       */
+/*                                                                     */
+/* - Registry: 10 adapters; only `generic-rest` is `implemented` in   */
+/*   Step 7. The 8 platform adapters are registered `not-implemented` */
+/*   (Step 8, D-12 order); custom SDK is post-v1 (S-09).              */
+/* - Capability states are spec §6.2 verbatim (7 states); `unknown`   */
+/*   never renders as supported and never permits a write.             */
+/* - Secrets are references only (`authSecretId`); values are never   */
+/*   returned, logged, or emitted. Snapshots (Layer 3) are Admin-only */
+/*   reads and never appear in list responses.                         */
+/* - The poller is inbound-only. No outbound send path, no webhook    */
+/*   listener in Step 7.                                               */
+/* ------------------------------------------------------------------ */
+
+/** One registered adapter (versioned registry, migration v9 seed). */
+export interface IntegrationAdapter {
+  adapterKey: string;
+  name: string;
+  platform: string;
+  adapterVersion: string;
+  apiVersions: string[];
+  minApiVersion: string;
+  capabilities: string[];
+  eventTypes: string[];
+  implementation: "implemented" | "not-implemented";
+  notes: string;
+}
+
+export interface IntegrationInstance {
+  id: string;
+  adapterKey: string;
+  displayName: string;
+  baseUrl: string;
+  apiVersion: string;
+  deployment: string;
+  authMethod: string;
+  /** Secret reference only — never a credential value. */
+  authSecretId: string | null;
+  enabled: boolean;
+  /** D-18: plaintext HTTP only to loopback, behind this setting. */
+  allowPlaintextLoopback: boolean;
+  /** S-02: explicit audited Admin opt-in; starts false. */
+  trustedAutoImport: boolean;
+  directionDefaults: Record<string, unknown>;
+  ownership: Record<string, unknown>;
+  healthState: string;
+  lastTestedAt: string | null;
+  lastTestResult: IntegrationConnectionTest | null;
+  rateLimitUntil: string | null;
+  consecutive429: number;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt: string | null;
+  deletedBy: string | null;
+}
+
+export interface CreateIntegrationInstanceRequest {
+  sessionId: string;
+  adapterKey: string;
+  displayName: string;
+  baseUrl: string;
+  apiVersion: string;
+  deployment?: string;
+  authMethod?: "api-key" | "bearer" | "basic";
+  authSecretId?: string;
+  allowPlaintextLoopback?: boolean;
+}
+
+export interface UpdateIntegrationInstanceRequest {
+  sessionId: string;
+  instanceId: string;
+  displayName?: string;
+  enabled?: boolean;
+  /** Requires `integration:admin`. */
+  allowPlaintextLoopback?: boolean;
+  /** Requires `integration:admin` + a passed tenant verification +
+   *  an active mapping (S-02 trust criteria). */
+  trustedAutoImport?: boolean;
+  /** Requires `integration:admin`. */
+  authSecretId?: string;
+}
+
+/** Typed connection-test report (not a bare boolean). */
+export interface IntegrationConnectionTest {
+  instanceId?: string;
+  definitionId?: string;
+  operationId?: string;
+  testId?: string;
+  outcome: "success" | "failed";
+  reachable: boolean;
+  authOk: boolean;
+  versionOk: boolean;
+  versionReported: string | null;
+  latencyMs: number;
+  errorCode?: string;
+  errorMessage?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+  healthState?: string;
+  status?: string | null;
+}
+
+/** One per-instance, per-capability state (spec §6.2). */
+export interface IntegrationCapability {
+  instanceId: string;
+  capability: string;
+  state:
+    | "supported_verified"
+    | "supported_untested"
+    | "unsupported"
+    | "permission_denied"
+    | "not_configured"
+    | "temporarily_unavailable"
+    | "unknown";
+  limits: string[];
+  verifiedAt: string | null;
+  basis: string;
+  updatedAt: string | null;
+}
+
+export interface IntegrationMappingField {
+  source: string;
+  canonical: string;
+  extensionKey?: string;
+  transform: "copy" | "enum" | "constant" | "ignore";
+  enumMap?: Record<string, string>;
+  unmappedBehaviour?: "flag";
+  constant?: unknown;
+  direction: "inbound" | "outbound" | "bidirectional" | "read-only-mirror" | "disabled";
+  owner: "external" | "molecule";
+}
+
+export interface IntegrationMappingDefinition {
+  aggregate: "incident" | "change" | "problem" | "request" | "ci" | "knowledge";
+  fields: IntegrationMappingField[];
+  requiredCanonical?: string[];
+}
+
+export interface IntegrationMapping {
+  id: string;
+  instanceId: string;
+  aggregate: string;
+  version: number;
+  status: "draft" | "active" | "superseded";
+  definition: IntegrationMappingDefinition;
+  createdBy: string;
+  createdAt: string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  supersededAt: string | null;
+}
+
+export interface IntegrationSyncCounts {
+  imported: number;
+  updated: number;
+  skipped: number;
+  conflicts: number;
+  needsReview: number;
+  blocked: number;
+  rejected: number;
+  quarantinedFields: number;
+}
+
+export interface IntegrationSyncRun {
+  id: string;
+  instanceId: string;
+  kind: string;
+  direction: string;
+  status: string;
+  mappingVersion: number | null;
+  definitionVersion: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  counts: IntegrationSyncCounts;
+  errorCode: string | null;
+  errorMessage: string | null;
+  durationMs: number | null;
+  startedBy: string;
+}
+
+export interface IntegrationSyncRunResult {
+  runId: string;
+  instanceId: string;
+  status: string;
+  counts: IntegrationSyncCounts;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+/** One manual-review queue item: old / incoming / current /
+ *  ownership / proposed resolution, all five, always (sync §5). */
+export interface IntegrationReviewItem {
+  id: string;
+  instanceId: string;
+  recordType: string;
+  moleculeId: string | null;
+  externalId: string | null;
+  kind: string;
+  field: string | null;
+  oldValue: unknown;
+  incomingValue: unknown;
+  currentValue: unknown;
+  ownership: string | null;
+  proposedResolution: string | null;
+  reason: string;
+  status: string;
+  syncRunId: string | null;
+  snapshotId: string | null;
+  createdAt: string;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  resolution: string | null;
+  resolutionNote: string | null;
+}
+
+/** 1:1 correlation per instance (S-01). */
+export interface IntegrationCorrelation {
+  id: string;
+  instanceId: string;
+  recordType: string;
+  moleculeId: string;
+  externalId: string;
+  externalUrl: string | null;
+  direction: string;
+  fieldDirection: Record<string, unknown>;
+  ownership: Record<string, unknown>;
+  syncState: string;
+  lastSyncAt: string | null;
+  lastExternalVersion: string | null;
+  lastSynced: Record<string, unknown>;
+  loopCount: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  disabledReason: string | null;
+}
+
+/** Layer-3 source snapshot (Admin-only read). */
+export interface IntegrationSnapshot {
+  id: string;
+  correlationId: string | null;
+  instanceId: string;
+  externalId: string;
+  recordType: string;
+  fetchedAt: string;
+  fetchMethod: string;
+  payload: Record<string, unknown> | null;
+  payloadBytes: number;
+  createdAt: string;
+}
+
+export interface IntegrationSelectedEndpoint {
+  method: string;
+  path: string;
+  operationId?: string;
+  capability: string;
+}
+
+/** Versioned generic connector definition (OpenAPI). */
+export interface IntegrationGenericDefinition {
+  id: string;
+  instanceId: string;
+  version: number;
+  status: "draft" | "tested" | "active" | "superseded" | "disabled" | "retired";
+  openapiHash: string;
+  openapiVersion: string;
+  document?: Record<string, unknown> | null;
+  selectedEndpoints: IntegrationSelectedEndpoint[];
+  allowlist: string[];
+  allowWrite: boolean;
+  allowDelete: boolean;
+  pagination: Record<string, unknown>;
+  rateLimit: Record<string, unknown>;
+  createdBy: string;
+  createdAt: string;
+  testedAt: string | null;
+  testedBy: string | null;
+  supersededAt: string | null;
+  availableOperations?: IntegrationSelectedEndpoint[];
+}
+
+export interface IntegrationDryRun {
+  definitionId: string;
+  operationId: string;
+  request: { method: string; url: string; headers: { name: string; value: string }[]; body: unknown };
+  wouldProduce: Record<string, unknown>;
+  note: string;
+}
+
+export interface IntegrationHealth {
+  instanceId: string;
+  adapterKey: string;
+  displayName: string;
+  healthState: string;
+  lastTestedAt: string | null;
+  lastTestResult: IntegrationConnectionTest | null;
+  rateLimitUntil: string | null;
+  consecutive429: number;
+  lastSyncAt: string | null;
+  failedRuns: number;
+  openReviews: number;
+  openQuarantine: number;
+  /** The outbox DLQ is global in Step 5 (no per-instance column),
+   *  so this figure is a global total with its scope named. */
+  outboxDeadLetterTotal: number;
+  outboxDeadLetterScope: string;
 }
 
 export interface OutboxRetryResult {

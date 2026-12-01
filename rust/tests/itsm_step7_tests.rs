@@ -263,7 +263,12 @@ impl Stub {
                         )
                     }
                 } else {
-                    (404, "Not Found", String::new(), json!({"error": "not found"}).to_string())
+                    (
+                        404,
+                        "Not Found",
+                        String::new(),
+                        json!({"error": "not found"}).to_string(),
+                    )
                 };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n{body}",
@@ -350,7 +355,10 @@ fn working_instance(rpc: &mut Rpc, stub: &Stub, admin: &str) -> (String, String)
 }
 
 fn list_incidents(rpc: &mut Rpc, session: &str) -> Vec<Value> {
-    rpc.ok("itsm.incident.list", json!({"sessionId": session, "limit": 100}))["incidents"]
+    rpc.ok(
+        "itsm.incident.list",
+        json!({"sessionId": session, "limit": 100}),
+    )["incidents"]
         .as_array()
         .unwrap()
         .clone()
@@ -373,7 +381,17 @@ fn registry_lists_ten_adapters_with_generic_only_implemented() {
         .expect("generic-rest must be registered");
     assert_eq!(generic["implementation"], "implemented");
     assert_eq!(generic["minApiVersion"], "3.x");
-    for key in ["servicenow", "helix", "jira", "manageengine", "ivanti", "freshservice", "smax", "solarwinds", "custom-sdk"] {
+    for key in [
+        "servicenow",
+        "helix",
+        "jira",
+        "manageengine",
+        "ivanti",
+        "freshservice",
+        "smax",
+        "solarwinds",
+        "custom-sdk",
+    ] {
         let a = adapters
             .iter()
             .find(|a| a["adapterKey"] == key)
@@ -381,7 +399,10 @@ fn registry_lists_ten_adapters_with_generic_only_implemented() {
         assert_eq!(a["implementation"], "not-implemented", "{key}");
     }
     let smax = adapters.iter().find(|a| a["adapterKey"] == "smax").unwrap();
-    assert_eq!(smax["minApiVersion"], "", "SMAX has no version floor (S-08)");
+    assert_eq!(
+        smax["minApiVersion"], "",
+        "SMAX has no version floor (S-08)"
+    );
     // A read-only user may list the registry.
     let (_, _, ro) = (admin.clone(), String::new(), rpc.login_as("ro1"));
     let _ = rpc.ok("integration.adapters.list", json!({"sessionId": ro}));
@@ -451,7 +472,10 @@ fn connection_test_success_auth_failure_and_version_refusal() {
     );
     let id = inst["id"].as_str().unwrap().to_string();
     // Success: typed report, all three checks pass.
-    let report = rpc.ok("integration.instance.testConnection", json!({"sessionId": admin, "instanceId": id}));
+    let report = rpc.ok(
+        "integration.instance.testConnection",
+        json!({"sessionId": admin, "instanceId": id}),
+    );
     assert_eq!(report["outcome"], "success");
     assert_eq!(report["reachable"], true);
     assert_eq!(report["authOk"], true);
@@ -459,7 +483,10 @@ fn connection_test_success_auth_failure_and_version_refusal() {
     assert_eq!(report["versionReported"], "3.2");
     // Auth failure: stub returns 401.
     stub.set(|s| s.health_status = 401);
-    let report = rpc.ok("integration.instance.testConnection", json!({"sessionId": admin, "instanceId": id}));
+    let report = rpc.ok(
+        "integration.instance.testConnection",
+        json!({"sessionId": admin, "instanceId": id}),
+    );
     assert_eq!(report["outcome"], "failed");
     assert_eq!(report["reachable"], true);
     assert_eq!(report["authOk"], false);
@@ -469,7 +496,10 @@ fn connection_test_success_auth_failure_and_version_refusal() {
         s.health_status = 200;
         s.health_version = "2.0".to_string();
     });
-    let report = rpc.ok("integration.instance.testConnection", json!({"sessionId": admin, "instanceId": id}));
+    let report = rpc.ok(
+        "integration.instance.testConnection",
+        json!({"sessionId": admin, "instanceId": id}),
+    );
     assert_eq!(report["outcome"], "failed");
     assert_eq!(report["versionOk"], false);
     assert_eq!(report["errorCode"], "version_unsupported");
@@ -479,10 +509,16 @@ fn connection_test_success_auth_failure_and_version_refusal() {
         "integration.instance.update",
         json!({"sessionId": admin, "instanceId": id, "allowPlaintextLoopback": false}),
     );
-    let report = rpc.ok("integration.instance.testConnection", json!({"sessionId": admin, "instanceId": id}));
+    let report = rpc.ok(
+        "integration.instance.testConnection",
+        json!({"sessionId": admin, "instanceId": id}),
+    );
     assert_eq!(report["outcome"], "failed");
     assert_eq!(report["errorCode"], "connection_failed");
-    assert!(report["errorMessage"].as_str().unwrap().contains("allowPlaintextLoopback"));
+    assert!(report["errorMessage"]
+        .as_str()
+        .unwrap()
+        .contains("allowPlaintextLoopback"));
 }
 
 #[test]
@@ -499,7 +535,10 @@ fn mapping_validation_refuses_ownership_and_s03_violations() {
         json!({"sessionId": admin, "instanceId": instance_id, "definition": bad}),
     );
     assert_eq!(code, "VALIDATION_FAILED", "{msg}");
-    assert!(msg.contains("does not own") || msg.contains("S-01"), "{msg}");
+    assert!(
+        msg.contains("does not own") || msg.contains("S-01"),
+        "{msg}"
+    );
     // Inbound write into approvalState (S-03).
     let mut bad2 = incident_mapping();
     bad2["fields"].as_array_mut().unwrap().push(json!({
@@ -511,7 +550,10 @@ fn mapping_validation_refuses_ownership_and_s03_violations() {
         json!({"sessionId": admin, "instanceId": instance_id, "definition": bad2}),
     );
     assert_eq!(code, "VALIDATION_FAILED", "{msg}");
-    assert!(msg.contains("S-03") || msg.contains("never inbound"), "{msg}");
+    assert!(
+        msg.contains("S-03") || msg.contains("never inbound"),
+        "{msg}"
+    );
     // Un-namespaced extension key refused.
     let mut bad3 = incident_mapping();
     bad3["fields"].as_array_mut().unwrap().push(json!({
@@ -632,7 +674,10 @@ fn generic_openapi_import_rules() {
         json!({"sessionId": admin, "instanceId": id}),
     );
     assert_eq!(run["status"], "failed");
-    assert!(run["errorMessage"].as_str().unwrap().contains("connector definition"));
+    assert!(run["errorMessage"]
+        .as_str()
+        .unwrap()
+        .contains("connector definition"));
 }
 
 #[test]
@@ -689,7 +734,10 @@ fn sync_untrusted_held_for_review_then_trusted_imports_mirror() {
     assert_eq!(run["counts"]["imported"], 2);
     let incidents = list_incidents(&mut rpc, &admin);
     assert_eq!(incidents.len(), 2);
-    let mirror = incidents.iter().find(|i| i["externalId"] == "EXT-1").expect("EXT-1 mirror");
+    let mirror = incidents
+        .iter()
+        .find(|i| i["externalId"] == "EXT-1")
+        .expect("EXT-1 mirror");
     assert_eq!(mirror["ownership"], "external");
     assert_eq!(mirror["originSystem"], "generic-rest");
     assert_eq!(mirror["originInstance"], instance_id);
@@ -728,7 +776,10 @@ fn sync_untrusted_held_for_review_then_trusted_imports_mirror() {
     );
     assert_eq!(run["counts"]["updated"], 1);
     let incidents = list_incidents(&mut rpc, &admin);
-    let mirror = incidents.iter().find(|i| i["externalId"] == "EXT-1").unwrap();
+    let mirror = incidents
+        .iter()
+        .find(|i| i["externalId"] == "EXT-1")
+        .unwrap();
     assert_eq!(mirror["title"], "Core switch down — confirmed");
     // The definition id is still usable for dry-run previews.
     let dry = rpc.ok(
@@ -736,7 +787,10 @@ fn sync_untrusted_held_for_review_then_trusted_imports_mirror() {
         json!({"sessionId": op, "definitionId": def_id, "operationId": "listIncidents", "sampleResponse": {"id": "EXT-9", "short_description": "Dry run incident", "description": "d", "priority_label": "Low", "category": "network.dns-dhcp", "state": "New", "updatedAt": "2026-12-01T03:00:00Z"}}),
     );
     assert_eq!(dry["wouldProduce"]["outcome"], "fully_normalized");
-    assert_eq!(dry["wouldProduce"]["canonical"]["title"], "Dry run incident");
+    assert_eq!(
+        dry["wouldProduce"]["canonical"]["title"],
+        "Dry run incident"
+    );
     assert!(dry["request"]["headers"][0]["value"] == "<redacted>");
 }
 
@@ -919,7 +973,10 @@ fn capabilities_discover_and_snapshot_admin_only() {
         "integration.review.list",
         json!({"sessionId": admin, "instanceId": instance_id}),
     );
-    let snapshot_id = reviews["reviews"][0]["snapshotId"].as_str().unwrap().to_string();
+    let snapshot_id = reviews["reviews"][0]["snapshotId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (code, _) = rpc.err(
         "integration.snapshot.get",
         json!({"sessionId": op, "snapshotId": snapshot_id}),

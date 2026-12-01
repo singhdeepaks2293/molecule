@@ -2283,7 +2283,9 @@ mod tests {
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(registry, 141);
+        // 141 Step 5 types + 3 Step 7 additions (connection_tested,
+        // mapping_changed, review_required).
+        assert_eq!(registry, 144);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -2469,7 +2471,9 @@ mod tests {
             assert!(table_exists(&conn, t).unwrap(), "missing {t}");
         }
         let adapters: i64 = conn
-            .query_row("SELECT COUNT(*) FROM integration_adapters", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM integration_adapters", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(adapters, 10);
         let implemented: i64 = conn
@@ -2541,14 +2545,14 @@ mod tests {
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 9, not 8 — v8 is the real
-        // Step 6 search migration (MIGRATIONS[7]), so reusing 8 would
+        // NOTE: the throwaway version here is 10, not 9 — v9 is the real
+        // Step 7 adapter migration (MIGRATIONS[8]), so reusing 9 would
         // collide with its recorded checksum instead of exercising the
         // abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 9,
+            version: 10,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -2561,24 +2565,25 @@ mod tests {
             MIGRATIONS[5],
             MIGRATIONS[6],
             MIGRATIONS[7],
+            MIGRATIONS[8],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v9") && msg.contains("rolled back"),
+            msg.contains("migration v10") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v9, no partial objects, v1-v8 untouched.
+        // Clean abort: no record for v10, no partial objects, v1-v9 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 9,
+            version: 10,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -2593,11 +2598,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![9]);
+        assert_eq!(applied, vec![10]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
     }
 

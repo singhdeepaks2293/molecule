@@ -140,6 +140,23 @@ import {
   type SearchRecordType,
   type SearchReindexResult,
   type SearchStatus,
+  type IntegrationAdapter,
+  type IntegrationCapability,
+  type IntegrationConnectionTest,
+  type IntegrationCorrelation,
+  type IntegrationDryRun,
+  type IntegrationGenericDefinition,
+  type IntegrationHealth,
+  type IntegrationInstance,
+  type IntegrationMapping,
+  type IntegrationMappingDefinition,
+  type IntegrationReviewItem,
+  type IntegrationSelectedEndpoint,
+  type IntegrationSnapshot,
+  type IntegrationSyncRun,
+  type IntegrationSyncRunResult,
+  type CreateIntegrationInstanceRequest,
+  type UpdateIntegrationInstanceRequest,
   type SecretRef,
   type ServerGroup,
   type SessionInfo,
@@ -428,6 +445,40 @@ export interface RendererApi {
   reindexSearch(recordType?: SearchRecordType): Promise<ApiResult<SearchReindexResult>>;
   reconcileSearch(): Promise<ApiResult<SearchReconcileResult>>;
   listSearchMappings(): Promise<ApiResult<SearchMapping[]>>;
+  // ----- ITSM Step 7: adapter framework. Engine is the authority
+  // (rust/src/itsm_step7.rs); `integration:admin` administers
+  // instances/credentials/trusted auto-import and reads snapshots;
+  // `itsm.sync:manage` configures mappings, runs sync, and resolves
+  // review items. The poller is inbound-only; no outbound send path
+  // and no webhook listener ship in Step 7. -----
+  listAdapters(): Promise<ApiResult<IntegrationAdapter[]>>;
+  createIntegrationInstance(req: Omit<CreateIntegrationInstanceRequest, "sessionId">): Promise<ApiResult<IntegrationInstance>>;
+  listIntegrationInstances(includeDeleted?: boolean): Promise<ApiResult<IntegrationInstance[]>>;
+  getIntegrationInstance(instanceId: string): Promise<ApiResult<IntegrationInstance>>;
+  updateIntegrationInstance(req: Omit<UpdateIntegrationInstanceRequest, "sessionId">): Promise<ApiResult<IntegrationInstance>>;
+  deleteIntegrationInstance(instanceId: string): Promise<ApiResult<{ deleted: boolean; instanceId: string }>>;
+  testIntegrationConnection(instanceId: string, testPath?: string): Promise<ApiResult<IntegrationConnectionTest>>;
+  listCapabilities(instanceId: string): Promise<ApiResult<IntegrationCapability[]>>;
+  discoverCapabilities(instanceId: string): Promise<ApiResult<IntegrationCapability[]>>;
+  createMapping(instanceId: string, definition: IntegrationMappingDefinition): Promise<ApiResult<IntegrationMapping>>;
+  listMappings(instanceId: string, aggregate?: string): Promise<ApiResult<IntegrationMapping[]>>;
+  getMapping(mappingId: string): Promise<ApiResult<IntegrationMapping>>;
+  activateMapping(mappingId: string, reason: string): Promise<ApiResult<IntegrationMapping>>;
+  validateMapping(instanceId: string, definition: IntegrationMappingDefinition): Promise<ApiResult<{ valid: boolean; errors: string[] }>>;
+  runSync(instanceId: string, aggregate?: string): Promise<ApiResult<IntegrationSyncRunResult>>;
+  listSyncRuns(instanceId: string, limit?: number, offset?: number): Promise<ApiResult<IntegrationSyncRun[]>>;
+  getSyncRun(runId: string): Promise<ApiResult<IntegrationSyncRun>>;
+  listReviews(instanceId?: string, status?: string, limit?: number, offset?: number): Promise<ApiResult<IntegrationReviewItem[]>>;
+  resolveReview(reviewId: string, resolution: string, reason: string, value?: unknown): Promise<ApiResult<IntegrationReviewItem>>;
+  listCorrelations(instanceId?: string, recordType?: string, limit?: number, offset?: number): Promise<ApiResult<IntegrationCorrelation[]>>;
+  linkCorrelation(instanceId: string, recordType: string, moleculeId: string, externalId: string, externalUrl?: string): Promise<ApiResult<IntegrationCorrelation>>;
+  getSnapshot(snapshotId: string): Promise<ApiResult<IntegrationSnapshot>>;
+  importOpenApi(instanceId: string, document: string, selectedEndpoints?: IntegrationSelectedEndpoint[], allowWrite?: boolean, allowDelete?: boolean, pagination?: Record<string, unknown>, rateLimit?: Record<string, unknown>): Promise<ApiResult<IntegrationGenericDefinition>>;
+  listGenericDefinitions(instanceId: string): Promise<ApiResult<IntegrationGenericDefinition[]>>;
+  getGenericDefinition(definitionId: string): Promise<ApiResult<IntegrationGenericDefinition>>;
+  testGenericConnection(definitionId: string, operationId: string, activate?: boolean): Promise<ApiResult<IntegrationConnectionTest>>;
+  dryRunGeneric(definitionId: string, operationId: string, sampleResponse?: Record<string, unknown>): Promise<ApiResult<IntegrationDryRun>>;
+  listIntegrationHealth(): Promise<ApiResult<IntegrationHealth[]>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -1918,6 +1969,188 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
           );
         },
       ),
+    // ----- ITSM Step 7: adapter framework (pass-throughs; the engine
+    // returns camelCase shapes verified by the Step 7 stdio tests). -----
+    listAdapters: () =>
+      authed<IntegrationAdapter[]>([], async (s) => {
+        const res = await bridge!.listAdapters({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.adapters);
+      }),
+    createIntegrationInstance: (req) =>
+      authed<IntegrationInstance>(null as unknown as IntegrationInstance, async (s) => {
+        const res = await bridge!.createIntegrationInstance({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntegrationInstances: (includeDeleted) =>
+      authed<IntegrationInstance[]>([], async (s) => {
+        const res = await bridge!.listIntegrationInstances({ sessionId: s, includeDeleted });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.instances);
+      }),
+    getIntegrationInstance: (instanceId) =>
+      authed<IntegrationInstance>(null as unknown as IntegrationInstance, async (s) => {
+        const res = await bridge!.getIntegrationInstance({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    updateIntegrationInstance: (req) =>
+      authed<IntegrationInstance>(null as unknown as IntegrationInstance, async (s) => {
+        const res = await bridge!.updateIntegrationInstance({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    deleteIntegrationInstance: (instanceId) =>
+      authed<{ deleted: boolean; instanceId: string }>({ deleted: false, instanceId }, async (s) => {
+        const res = await bridge!.deleteIntegrationInstance({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    testIntegrationConnection: (instanceId, testPath) =>
+      authed<IntegrationConnectionTest>(
+        { outcome: "failed", reachable: false, authOk: false, versionOk: false, versionReported: null, latencyMs: 0 },
+        async (s) => {
+          const res = await bridge!.testIntegrationConnection({ sessionId: s, instanceId, testPath });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    listCapabilities: (instanceId) =>
+      authed<IntegrationCapability[]>([], async (s) => {
+        const res = await bridge!.listCapabilities({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.capabilities);
+      }),
+    discoverCapabilities: (instanceId) =>
+      authed<IntegrationCapability[]>([], async (s) => {
+        const res = await bridge!.discoverCapabilities({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.capabilities);
+      }),
+    createMapping: (instanceId, definition) =>
+      authed<IntegrationMapping>(null as unknown as IntegrationMapping, async (s) => {
+        const res = await bridge!.createMapping({ sessionId: s, instanceId, definition });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listMappings: (instanceId, aggregate) =>
+      authed<IntegrationMapping[]>([], async (s) => {
+        const res = await bridge!.listMappings({ sessionId: s, instanceId, aggregate });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.mappings);
+      }),
+    getMapping: (mappingId) =>
+      authed<IntegrationMapping>(null as unknown as IntegrationMapping, async (s) => {
+        const res = await bridge!.getMapping({ sessionId: s, mappingId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    activateMapping: (mappingId, reason) =>
+      authed<IntegrationMapping>(null as unknown as IntegrationMapping, async (s) => {
+        const res = await bridge!.activateMapping({ sessionId: s, mappingId, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    validateMapping: (instanceId, definition) =>
+      authed<{ valid: boolean; errors: string[] }>({ valid: false, errors: ["Validation did not run."] }, async (s) => {
+        const res = await bridge!.validateMapping({ sessionId: s, instanceId, definition });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    runSync: (instanceId, aggregate) =>
+      authed<IntegrationSyncRunResult>(
+        { runId: "", instanceId, status: "failed", counts: { imported: 0, updated: 0, skipped: 0, conflicts: 0, needsReview: 0, blocked: 0, rejected: 0, quarantinedFields: 0 } },
+        async (s) => {
+          const res = await bridge!.runSync({ sessionId: s, instanceId, aggregate });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    listSyncRuns: (instanceId, limit, offset) =>
+      authed<IntegrationSyncRun[]>([], async (s) => {
+        const res = await bridge!.listSyncRuns({ sessionId: s, instanceId, limit, offset });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.runs);
+      }),
+    getSyncRun: (runId) =>
+      authed<IntegrationSyncRun>(null as unknown as IntegrationSyncRun, async (s) => {
+        const res = await bridge!.getSyncRun({ sessionId: s, runId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listReviews: (instanceId, status, limit, offset) =>
+      authed<IntegrationReviewItem[]>([], async (s) => {
+        const res = await bridge!.listReviews({ sessionId: s, instanceId, status, limit, offset });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.reviews);
+      }),
+    resolveReview: (reviewId, resolution, reason, value) =>
+      authed<IntegrationReviewItem>(null as unknown as IntegrationReviewItem, async (s) => {
+        const res = await bridge!.resolveReview({ sessionId: s, reviewId, resolution, reason, value });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listCorrelations: (instanceId, recordType, limit, offset) =>
+      authed<IntegrationCorrelation[]>([], async (s) => {
+        const res = await bridge!.listCorrelations({ sessionId: s, instanceId, recordType, limit, offset });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.correlations);
+      }),
+    linkCorrelation: (instanceId, recordType, moleculeId, externalId, externalUrl) =>
+      authed<IntegrationCorrelation>(null as unknown as IntegrationCorrelation, async (s) => {
+        const res = await bridge!.linkCorrelation({ sessionId: s, instanceId, recordType, moleculeId, externalId, externalUrl });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getSnapshot: (snapshotId) =>
+      authed<IntegrationSnapshot>(null as unknown as IntegrationSnapshot, async (s) => {
+        const res = await bridge!.getSnapshot({ sessionId: s, snapshotId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    importOpenApi: (instanceId, document, selectedEndpoints, allowWrite, allowDelete, pagination, rateLimit) =>
+      authed<IntegrationGenericDefinition>(null as unknown as IntegrationGenericDefinition, async (s) => {
+        const res = await bridge!.importOpenApi({ sessionId: s, instanceId, document, selectedEndpoints, allowWrite, allowDelete, pagination, rateLimit });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listGenericDefinitions: (instanceId) =>
+      authed<IntegrationGenericDefinition[]>([], async (s) => {
+        const res = await bridge!.listGenericDefinitions({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.definitions);
+      }),
+    getGenericDefinition: (definitionId) =>
+      authed<IntegrationGenericDefinition>(null as unknown as IntegrationGenericDefinition, async (s) => {
+        const res = await bridge!.getGenericDefinition({ sessionId: s, definitionId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    testGenericConnection: (definitionId, operationId, activate) =>
+      authed<IntegrationConnectionTest>(
+        { outcome: "failed", reachable: false, authOk: false, versionOk: false, versionReported: null, latencyMs: 0 },
+        async (s) => {
+          const res = await bridge!.testGenericConnection({ sessionId: s, definitionId, operationId, activate });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    dryRunGeneric: (definitionId, operationId, sampleResponse) =>
+      authed<IntegrationDryRun>(
+        { definitionId, operationId, request: { method: "", url: "", headers: [], body: null }, wouldProduce: {}, note: "Dry run did not run." },
+        async (s) => {
+          const res = await bridge!.dryRunGeneric({ sessionId: s, definitionId, operationId, sampleResponse });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    listIntegrationHealth: () =>
+      authed<IntegrationHealth[]>([], async (s) => {
+        const res = await bridge!.listIntegrationHealth({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.health);
+      }),
     // ----- ITSM Step 3 -----
     listChanges: (filters) =>
       authed<ListChangesResponse>(

@@ -775,9 +775,13 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "integration.instance.get" => crate::itsm_step7::instance_get(engine, params),
         "integration.instance.update" => crate::itsm_step7::instance_update(engine, params),
         "integration.instance.delete" => crate::itsm_step7::instance_delete(engine, params),
-        "integration.instance.testConnection" => crate::itsm_step7::instance_test_connection(engine, params),
+        "integration.instance.testConnection" => {
+            crate::itsm_step7::instance_test_connection(engine, params)
+        }
         "integration.capabilities.list" => crate::itsm_step7::capabilities_list(engine, params),
-        "integration.capabilities.discover" => crate::itsm_step7::capabilities_discover(engine, params),
+        "integration.capabilities.discover" => {
+            crate::itsm_step7::capabilities_discover(engine, params)
+        }
         "integration.mapping.create" => crate::itsm_step7::mapping_create(engine, params),
         "integration.mapping.list" => crate::itsm_step7::mapping_list(engine, params),
         "integration.mapping.get" => crate::itsm_step7::mapping_get(engine, params),
@@ -791,10 +795,18 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "integration.correlation.list" => crate::itsm_step7::correlation_list(engine, params),
         "integration.correlation.link" => crate::itsm_step7::correlation_link(engine, params),
         "integration.snapshot.get" => crate::itsm_step7::snapshot_get(engine, params),
-        "integration.generic.importOpenApi" => crate::itsm_step7::generic_import_openapi(engine, params),
-        "integration.generic.listDefinitions" => crate::itsm_step7::generic_list_definitions(engine, params),
-        "integration.generic.getDefinition" => crate::itsm_step7::generic_get_definition(engine, params),
-        "integration.generic.testConnection" => crate::itsm_step7::generic_test_connection(engine, params),
+        "integration.generic.importOpenApi" => {
+            crate::itsm_step7::generic_import_openapi(engine, params)
+        }
+        "integration.generic.listDefinitions" => {
+            crate::itsm_step7::generic_list_definitions(engine, params)
+        }
+        "integration.generic.getDefinition" => {
+            crate::itsm_step7::generic_get_definition(engine, params)
+        }
+        "integration.generic.testConnection" => {
+            crate::itsm_step7::generic_test_connection(engine, params)
+        }
         "integration.generic.dryRun" => crate::itsm_step7::generic_dry_run(engine, params),
         "integration.health.list" => crate::itsm_step7::health_list(engine, params),
 

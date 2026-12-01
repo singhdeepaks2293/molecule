@@ -125,7 +125,12 @@ pub const CAPABILITY_STATES: &[&str] = &[
 
 /// Aggregates the mapping/normalization model covers.
 pub const AGGREGATES: &[&str] = &[
-    "incident", "change", "problem", "request", "ci", "knowledge",
+    "incident",
+    "change",
+    "problem",
+    "request",
+    "ci",
+    "knowledge",
 ];
 
 /// Canonical fields that may be mapped, per aggregate (normalization
@@ -135,23 +140,52 @@ pub const AGGREGATES: &[&str] = &[
 fn canonical_fields(aggregate: &str) -> &'static [&'static str] {
     match aggregate {
         "incident" => &[
-            "title", "description", "priority", "urgency", "impact", "category",
-            "lifecycleState", "assignee", "reporter", "ciIds", "createdAt",
+            "title",
+            "description",
+            "priority",
+            "urgency",
+            "impact",
+            "category",
+            "lifecycleState",
+            "assignee",
+            "reporter",
+            "ciIds",
+            "createdAt",
             "updatedAt",
         ],
         "change" => &[
-            "title", "description", "type", "risk", "lifecycleState", "createdAt",
+            "title",
+            "description",
+            "type",
+            "risk",
+            "lifecycleState",
+            "createdAt",
             "updatedAt",
         ],
         "problem" => &[
-            "title", "description", "category", "lifecycleState", "createdAt",
+            "title",
+            "description",
+            "category",
+            "lifecycleState",
+            "createdAt",
             "updatedAt",
         ],
         "request" => &[
-            "title", "description", "priority", "lifecycleState", "createdAt",
+            "title",
+            "description",
+            "priority",
+            "lifecycleState",
+            "createdAt",
             "updatedAt",
         ],
-        "ci" => &["name", "ciType", "status", "owner", "createdAt", "updatedAt"],
+        "ci" => &[
+            "name",
+            "ciType",
+            "status",
+            "owner",
+            "createdAt",
+            "updatedAt",
+        ],
         "knowledge" => &["title", "body", "category", "createdAt", "updatedAt"],
         _ => &[],
     }
@@ -210,7 +244,10 @@ pub enum AdapterError {
     Auth(String),
     Version(String),
     Validation(String),
-    RateLimited { retry_after_secs: u64, message: String },
+    RateLimited {
+        retry_after_secs: u64,
+        message: String,
+    },
     NotFound(String),
     Conflict(String),
     UnsupportedCapability(String),
@@ -263,9 +300,7 @@ impl AdapterError {
             AdapterError::UnsupportedCapability(_) => {
                 ApiError::new(ErrorCode::UnsupportedCapability, self.message())
             }
-            AdapterError::Conflict(_) => {
-                ApiError::new(ErrorCode::Conflict, self.message())
-            }
+            AdapterError::Conflict(_) => ApiError::new(ErrorCode::Conflict, self.message()),
             AdapterError::Validation(_) => ApiError::validation(self.message()),
             _ => ApiError::unknown(format!("{}: {}", self.code(), self.message())),
         }
@@ -388,7 +423,7 @@ fn version_gte(candidate: &str, floor: &str) -> bool {
         return c.split('.').next() == Some(major);
     }
     let parse = |v: &str| -> Vec<u64> {
-        v.split(|ch: char| ch == '.' || ch == '-' || ch == '_')
+        v.split(['.', '-', '_'])
             .filter_map(|p| p.parse::<u64>().ok())
             .collect()
     };
@@ -475,8 +510,7 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, AdapterError> {
         })?;
     if rest.contains('@') {
         return Err(AdapterError::Validation(
-            "Credentials in URLs are forbidden; use the engine secret store"
-                .to_string(),
+            "Credentials in URLs are forbidden; use the engine secret store".to_string(),
         ));
     }
     let (authority, path) = match rest.find('/') {
@@ -484,13 +518,12 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, AdapterError> {
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() {
-        return Err(AdapterError::Validation(
-            "URL has no host".to_string(),
-        ));
+        return Err(AdapterError::Validation("URL has no host".to_string()));
     }
     let (host, port) = match authority.rfind(':') {
-        Some(i) if !authority[i + 1..].is_empty()
-            && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) =>
+        Some(i)
+            if !authority[i + 1..].is_empty()
+                && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) =>
         {
             (
                 authority[..i].to_string(),
@@ -528,7 +561,9 @@ fn http_request(
     // Resolve and validate BEFORE connecting (DNS rebinding defence).
     let addrs: Vec<std::net::SocketAddr> = format!("{}:{}", parsed.host, parsed.port)
         .to_socket_addrs()
-        .map_err(|e| AdapterError::Connection(format!("DNS resolution failed for '{}': {e}", parsed.host)))?
+        .map_err(|e| {
+            AdapterError::Connection(format!("DNS resolution failed for '{}': {e}", parsed.host))
+        })?
         .collect();
     let addr = addrs.into_iter().next().ok_or_else(|| {
         AdapterError::Connection(format!("No address resolved for '{}'", parsed.host))
@@ -547,8 +582,9 @@ fn http_request(
         )));
     }
     let connect_timeout = Duration::from_millis(HTTP_CONNECT_TIMEOUT_MS);
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
-        .map_err(|e| AdapterError::Connection(format!("Connection to {} failed: {e}", parsed.host)))?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| {
+        AdapterError::Connection(format!("Connection to {} failed: {e}", parsed.host))
+    })?;
     stream
         .set_read_timeout(Some(Duration::from_millis(HTTP_READ_TIMEOUT_MS)))
         .map_err(|e| AdapterError::Unknown(format!("Failed to set read timeout: {e}")))?;
@@ -588,7 +624,9 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, AdapterError> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| AdapterError::Validation("Malformed HTTP response (no header terminator)".to_string()))?;
+        .ok_or_else(|| {
+            AdapterError::Validation("Malformed HTTP response (no header terminator)".to_string())
+        })?;
     let (head, body) = raw.split_at(split);
     let body = &body[4..];
     let head_text = String::from_utf8_lossy(head).into_owned();
@@ -670,21 +708,21 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AdapterError> {
 /// by callers: the code is the contract).
 fn http_status_error(status: u16, body_excerpt: &str) -> AdapterError {
     match status {
-        401 | 403 => AdapterError::Auth(format!(
-            "Platform rejected the credentials (HTTP {status})"
-        )),
+        401 | 403 => {
+            AdapterError::Auth(format!("Platform rejected the credentials (HTTP {status})"))
+        }
         404 => AdapterError::NotFound(format!("Platform returned 404: {body_excerpt}")),
         409 => AdapterError::Conflict(format!("Platform returned 409: {body_excerpt}")),
         429 => AdapterError::RateLimited {
             retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
-            message: format!("Platform rate-limited the request (HTTP 429)"),
+            message: "Platform rate-limited the request (HTTP 429)".to_string(),
         },
-        400..=499 => AdapterError::Validation(format!(
-            "Platform returned HTTP {status}: {body_excerpt}"
-        )),
-        500..=599 => AdapterError::Connection(format!(
-            "Platform returned HTTP {status}: {body_excerpt}"
-        )),
+        400..=499 => {
+            AdapterError::Validation(format!("Platform returned HTTP {status}: {body_excerpt}"))
+        }
+        500..=599 => {
+            AdapterError::Connection(format!("Platform returned HTTP {status}: {body_excerpt}"))
+        }
         _ => AdapterError::Unknown(format!("Platform returned HTTP {status}")),
     }
 }
@@ -851,11 +889,17 @@ fn instance_row_to_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
         "trustedAutoImport".to_string(),
         json!(get("trusted_auto_import").as_i64().unwrap_or(0) != 0),
     );
-    out.insert("directionDefaults".to_string(), parse_json("direction_defaults_json"));
+    out.insert(
+        "directionDefaults".to_string(),
+        parse_json("direction_defaults_json"),
+    );
     out.insert("ownership".to_string(), parse_json("ownership_json"));
     out.insert("healthState".to_string(), get("health_state"));
     out.insert("lastTestedAt".to_string(), get("last_tested_at"));
-    out.insert("lastTestResult".to_string(), parse_json("last_test_result_json"));
+    out.insert(
+        "lastTestResult".to_string(),
+        parse_json("last_test_result_json"),
+    );
     out.insert("rateLimitUntil".to_string(), get("rate_limit_until"));
     out.insert("consecutive429".to_string(), get("consecutive_429"));
     out.insert("createdBy".to_string(), get("created_by"));
@@ -907,9 +951,8 @@ fn read_auth_secret(engine: &Engine, secret_id: &str) -> Result<String, ApiError
             ))
         })?;
     let bytes = engine.decrypt_value(&enc).map_err(ApiError::from)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
-        ApiError::validation("Auth secret is not valid UTF-8 text".to_string())
-    })
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| ApiError::validation("Auth secret is not valid UTF-8 text".to_string()))
 }
 
 /// Build the auth header for an instance. `auth_method` is one of
@@ -958,7 +1001,11 @@ fn auth_header(engine: &Engine, inst: &Value) -> Result<(String, String), ApiErr
 /// passes. `baseUrl` must be an `http://` loopback URL in this build
 /// (https refused — OPEN-7-1); non-loopback plaintext is refused.
 pub fn instance_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.instance.create", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.instance.create",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let adapter_key = itsm::p_str(params, "adapterKey")?.to_string();
     let adapter = get_adapter(&engine.conn, &adapter_key)?;
     require_implemented(&adapter)?;
@@ -1087,7 +1134,8 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Missing permission: {PERM_INTEGRATION_ADMIN} (required to change the plaintext-loopback setting, trusted auto-import, or the auth secret reference)"
         )));
     }
-    if !wants_admin && !has_perm(&ctx, PERM_INTEGRATION_ADMIN) && !has_perm(&ctx, PERM_SYNC_MANAGE) {
+    if !wants_admin && !has_perm(&ctx, PERM_INTEGRATION_ADMIN) && !has_perm(&ctx, PERM_SYNC_MANAGE)
+    {
         return Err(ApiError::denied(format!(
             "Missing permission: {PERM_INTEGRATION_ADMIN} or {PERM_SYNC_MANAGE}"
         )));
@@ -1106,9 +1154,16 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "UPDATE integration_instances SET enabled = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
             params![enabled as i64, ctx.username, now_str(), id],
         ).map_err(ApiError::from)?;
-        changes.push(if enabled { "enabled".to_string() } else { "disabled".to_string() });
+        changes.push(if enabled {
+            "enabled".to_string()
+        } else {
+            "disabled".to_string()
+        });
     }
-    if let Some(v) = params.get("allowPlaintextLoopback").and_then(|v| v.as_bool()) {
+    if let Some(v) = params
+        .get("allowPlaintextLoopback")
+        .and_then(|v| v.as_bool())
+    {
         engine.conn.execute(
             "UPDATE integration_instances SET allow_plaintext_loopback = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
             params![v as i64, ctx.username, now_str(), id],
@@ -1138,7 +1193,8 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             ).map_err(ApiError::from)?;
             if mapping == 0 {
                 return Err(ApiError::validation(
-                    "Trusted auto-import requires an approved, active mapping version first (S-02)".to_string(),
+                    "Trusted auto-import requires an approved, active mapping version first (S-02)"
+                        .to_string(),
                 ));
             }
         }
@@ -1149,11 +1205,14 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         changes.push(format!("trustedAutoImport={v}"));
     }
     if let Some(secret_id) = params.get("authSecretId").and_then(|v| v.as_str()) {
-        let exists: i64 = engine.conn.query_row(
-            "SELECT COUNT(*) FROM secrets WHERE id = ?1",
-            params![secret_id],
-            |r| r.get(0),
-        ).map_err(ApiError::from)?;
+        let exists: i64 = engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM secrets WHERE id = ?1",
+                params![secret_id],
+                |r| r.get(0),
+            )
+            .map_err(ApiError::from)?;
         if exists == 0 {
             return Err(ApiError::validation(format!(
                 "Auth secret '{secret_id}' does not exist"
@@ -1188,7 +1247,11 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
 /// secrets management so a shared secret is never destroyed under
 /// another instance).
 pub fn instance_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.instance.delete", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.instance.delete",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let id = itsm::p_str(params, "instanceId")?.to_string();
     let _inst = get_live_instance(&engine.conn, &id)?;
     let now = now_str();
@@ -1211,7 +1274,14 @@ pub fn instance_delete(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )?;
         Ok(())
     })?;
-    audit_integration(engine, &ctx, "integration.instance.delete", &id, "success", "tombstoned; correlations disabled");
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.instance.delete",
+        &id,
+        "success",
+        "tombstoned; correlations disabled",
+    );
     Ok(json!({ "deleted": true, "instanceId": id }))
 }
 
@@ -1246,7 +1316,10 @@ fn connection_test_report(
         report["errorCode"] = json!(e.code());
         report["errorMessage"] = json!(e.message());
         report["retryable"] = json!(e.retryable());
-        if let AdapterError::RateLimited { retry_after_secs, .. } = e {
+        if let AdapterError::RateLimited {
+            retry_after_secs, ..
+        } = e
+        {
             report["retryAfterSeconds"] = json!(retry_after_secs);
         }
     }
@@ -1259,17 +1332,30 @@ fn connection_test_report(
 /// No network call is ever reported as verified without a real
 /// response.
 pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.instance.testConnection", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.instance.testConnection",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let id = itsm::p_str(params, "instanceId")?.to_string();
     let inst = get_live_instance(&engine.conn, &id)?;
-    let adapter = get_adapter(&engine.conn, inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let adapter = get_adapter(
+        &engine.conn,
+        inst.get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )?;
     require_implemented(&adapter)?;
     if inst.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
         return Err(ApiError::validation(
             "Instance is disabled; enable it before testing the connection".to_string(),
         ));
     }
-    let base_url = inst.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let base_url = inst
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let test_path = itsm::p_opt_str(params, "testPath").unwrap_or("/health");
     let url = format!("{}{}", base_url.trim_end_matches('/'), test_path);
     let allow_plaintext = inst
@@ -1291,37 +1377,48 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let declared_version = inst.get("apiVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let declared_version = inst
+        .get("apiVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let (report, health_state): (Value, &str) = match &result {
         Ok(resp) => {
             if resp.status == 401 || resp.status == 403 {
                 let e = AdapterError::Auth(format!(
-                    "Platform rejected the credentials (HTTP {})", resp.status
+                    "Platform rejected the credentials (HTTP {})",
+                    resp.status
                 ));
-                (connection_test_report(true, false, false, None, latency_ms, Some(&e)), "auth_failed")
+                (
+                    connection_test_report(true, false, false, None, latency_ms, Some(&e)),
+                    "auth_failed",
+                )
             } else if resp.status == 429 {
                 let retry = resp.retry_after_secs().unwrap_or(DEFAULT_RETRY_AFTER_SECS);
                 let e = AdapterError::RateLimited {
                     retry_after_secs: retry,
                     message: "Platform rate-limited the connection test (HTTP 429)".to_string(),
                 };
-                (connection_test_report(true, true, false, None, latency_ms, Some(&e)), "rate_limited")
+                (
+                    connection_test_report(true, true, false, None, latency_ms, Some(&e)),
+                    "rate_limited",
+                )
             } else if !(200..300).contains(&resp.status) {
                 let e = http_status_error(resp.status, &body_excerpt(resp));
-                (connection_test_report(true, false, false, None, latency_ms, Some(&e)), "unreachable")
+                (
+                    connection_test_report(true, false, false, None, latency_ms, Some(&e)),
+                    "unreachable",
+                )
             } else {
                 // 2xx: version check. Prefer the reported version; fall
                 // back to the declared instance version (already
                 // floor-checked at create time).
-                let body: Value =
-                    serde_json::from_str(&resp.body_text()).unwrap_or(Value::Null);
+                let body: Value = serde_json::from_str(&resp.body_text()).unwrap_or(Value::Null);
                 let reported = body
                     .get("version")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
-                    .or_else(|| {
-                        resp.header("x-api-version").map(|s| s.to_string())
-                    });
+                    .or_else(|| resp.header("x-api-version").map(|s| s.to_string()));
                 let version_ok = match &reported {
                     Some(v) => version_gte(v, &min_version),
                     None => version_gte(&declared_version, &min_version),
@@ -1331,9 +1428,15 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
                         "Platform reported version '{}' which is below the reviewed floor '{}' (S-08); refused",
                         reported.clone().unwrap_or_default(), min_version
                     ));
-                    (connection_test_report(true, true, false, reported, latency_ms, Some(&e)), "version_unsupported")
+                    (
+                        connection_test_report(true, true, false, reported, latency_ms, Some(&e)),
+                        "version_unsupported",
+                    )
                 } else {
-                    (connection_test_report(true, true, true, reported, latency_ms, None), "healthy")
+                    (
+                        connection_test_report(true, true, true, reported, latency_ms, None),
+                        "healthy",
+                    )
                 }
             }
         }
@@ -1342,7 +1445,11 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
             "unreachable",
         ),
     };
-    let outcome = report.get("outcome").and_then(|v| v.as_str()).unwrap_or("failed").to_string();
+    let outcome = report
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or("failed")
+        .to_string();
     let now = now_str();
     let test_id = format!("test_{}", crypto::new_uuid());
     itsm::in_tx(engine, |engine| {
@@ -1370,7 +1477,10 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
         "integration.instance.testConnection",
         &id,
         &outcome,
-        report.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""),
+        report
+            .get("errorMessage")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
     );
     let mut out = report;
     out["instanceId"] = json!(id);
@@ -1388,22 +1498,30 @@ pub fn capabilities_list(engine: &Engine, params: &Value) -> Result<Value, ApiEr
     let mut stmt = engine.conn.prepare(
         "SELECT instance_id, capability, state, limits_json, verified_at, basis, updated_at FROM integration_capabilities WHERE instance_id = ?1 ORDER BY capability ASC",
     ).map_err(ApiError::from)?;
-    let rows = stmt.query_map(params![id], |r| {
-        let limits: String = r.get(3)?;
-        Ok(json!({
-            "instanceId": r.get::<_, String>(0)?,
-            "capability": r.get::<_, String>(1)?,
-            "state": r.get::<_, String>(2)?,
-            "limits": serde_json::from_str::<Value>(&limits).unwrap_or(json!([])),
-            "verifiedAt": r.get::<_, Option<String>>(4)?,
-            "basis": r.get::<_, String>(5)?,
-            "updatedAt": r.get::<_, String>(6)?,
-        }))
-    }).map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![id], |r| {
+            let limits: String = r.get(3)?;
+            Ok(json!({
+                "instanceId": r.get::<_, String>(0)?,
+                "capability": r.get::<_, String>(1)?,
+                "state": r.get::<_, String>(2)?,
+                "limits": serde_json::from_str::<Value>(&limits).unwrap_or(json!([])),
+                "verifiedAt": r.get::<_, Option<String>>(4)?,
+                "basis": r.get::<_, String>(5)?,
+                "updatedAt": r.get::<_, String>(6)?,
+            }))
+        })
+        .map_err(ApiError::from)?;
     let mut stored: HashMap<String, Value> = HashMap::new();
     for row in rows {
         let v = row.map_err(ApiError::from)?;
-        stored.insert(v.get("capability").and_then(|c| c.as_str()).unwrap_or("").to_string(), v);
+        stored.insert(
+            v.get("capability")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string(),
+            v,
+        );
     }
     // Capabilities never discovered report `unknown` — never `supported`.
     let mut out = Vec::new();
@@ -1432,58 +1550,127 @@ pub fn capabilities_list(engine: &Engine, params: &Value) -> Result<Value, ApiEr
 /// `supported_untested` until a first successful use or an explicit
 /// test promotes them. Platform adapters refuse: not implemented.
 pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.capabilities.discover", Some(PERM_SYNC_MANAGE))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.capabilities.discover",
+        Some(PERM_SYNC_MANAGE),
+    )?;
     let id = itsm::p_str(params, "instanceId")?.to_string();
     let inst = get_live_instance(&engine.conn, &id)?;
-    let adapter = get_adapter(&engine.conn, inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let adapter = get_adapter(
+        &engine.conn,
+        inst.get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )?;
     require_implemented(&adapter)?;
     // The probe is the generic definition's list operation when one is
     // active; otherwise the /health endpoint proves reachability only.
     let def = active_generic_definition(&engine.conn, &id)?;
     let mut discovered: Vec<(String, String, String)> = Vec::new(); // (capability, state, basis)
-    let base_url = inst.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let allow_plaintext = inst.get("allowPlaintextLoopback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let base_url = inst
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let allow_plaintext = inst
+        .get("allowPlaintextLoopback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let (auth_name, auth_value) = auth_header(engine, &inst)?;
     let mut probe_url = format!("{}{}", base_url.trim_end_matches('/'), "/health");
     let mut probe_cap = "incidents.read".to_string();
     if let Some(d) = &def {
         if let Some(op) = list_operation(d) {
-            probe_url = format!("{}{}", base_url.trim_end_matches('/'), op.get("path").and_then(|v| v.as_str()).unwrap_or("/incidents"));
-            probe_cap = op.get("capability").and_then(|v| v.as_str()).unwrap_or("incidents.read").to_string();
+            probe_url = format!(
+                "{}{}",
+                base_url.trim_end_matches('/'),
+                op.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/incidents")
+            );
+            probe_cap = op
+                .get("capability")
+                .and_then(|v| v.as_str())
+                .unwrap_or("incidents.read")
+                .to_string();
         }
     }
-    let resp = http_request("GET", &probe_url, &[(auth_name, auth_value)], None, allow_plaintext);
+    let resp = http_request(
+        "GET",
+        &probe_url,
+        &[(auth_name, auth_value)],
+        None,
+        allow_plaintext,
+    );
     let now = now_str();
     match &resp {
         Ok(r) if (200..300).contains(&r.status) => {
-            discovered.push((probe_cap.clone(), "supported_verified".to_string(), "live probe against this instance".to_string()));
+            discovered.push((
+                probe_cap.clone(),
+                "supported_verified".to_string(),
+                "live probe against this instance".to_string(),
+            ));
         }
         Ok(r) if r.status == 401 || r.status == 403 => {
-            discovered.push((probe_cap.clone(), "permission_denied".to_string(), format!("probe returned HTTP {}", r.status)));
+            discovered.push((
+                probe_cap.clone(),
+                "permission_denied".to_string(),
+                format!("probe returned HTTP {}", r.status),
+            ));
         }
         Ok(r) if r.status == 429 => {
-            discovered.push((probe_cap.clone(), "temporarily_unavailable".to_string(), "probe rate-limited (HTTP 429)".to_string()));
+            discovered.push((
+                probe_cap.clone(),
+                "temporarily_unavailable".to_string(),
+                "probe rate-limited (HTTP 429)".to_string(),
+            ));
         }
         Ok(r) => {
-            discovered.push((probe_cap.clone(), "temporarily_unavailable".to_string(), format!("probe returned HTTP {}", r.status)));
+            discovered.push((
+                probe_cap.clone(),
+                "temporarily_unavailable".to_string(),
+                format!("probe returned HTTP {}", r.status),
+            ));
         }
         Err(e) => {
-            discovered.push((probe_cap.clone(), "temporarily_unavailable".to_string(), e.message()));
+            discovered.push((
+                probe_cap.clone(),
+                "temporarily_unavailable".to_string(),
+                e.message(),
+            ));
         }
     }
     // Declared-but-unprobed capabilities from the definition: the
     // adapter implements them, the platform documents them, this
     // instance has not verified them.
     if let Some(d) = &def {
-        let allow_write = d.get("allowWrite").and_then(|v| v.as_bool()).unwrap_or(false);
-        for ep in d.get("selectedEndpoints").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
-            let cap = ep.get("capability").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let allow_write = d
+            .get("allowWrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        for ep in d
+            .get("selectedEndpoints")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let cap = ep
+                .get("capability")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if cap.is_empty() || cap == probe_cap {
                 continue;
             }
             let is_write = cap.ends_with(".write");
             if is_write && !allow_write {
-                discovered.push((cap, "not_configured".to_string(), "write capability selected but allowWrite is off in the connector definition".to_string()));
+                discovered.push((
+                    cap,
+                    "not_configured".to_string(),
+                    "write capability selected but allowWrite is off in the connector definition"
+                        .to_string(),
+                ));
             } else {
                 discovered.push((cap, "supported_untested".to_string(), "declared by the adapter and selected in the connector definition; not probed on this instance".to_string()));
             }
@@ -1525,8 +1712,18 @@ pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, A
         )?;
         Ok(())
     })?;
-    audit_integration(engine, &ctx, "integration.capabilities.discover", &id, "success", &format!("{} capabilities discovered", discovered.len()));
-    capabilities_list(engine, &json!({"sessionId": params.get("sessionId"), "instanceId": id}))
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.capabilities.discover",
+        &id,
+        "success",
+        &format!("{} capabilities discovered", discovered.len()),
+    );
+    capabilities_list(
+        engine,
+        &json!({"sessionId": params.get("sessionId"), "instanceId": id}),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1553,26 +1750,38 @@ fn validate_mapping_definition(def: &Value, platform: &str) -> Result<(), ApiErr
     let fields = obj
         .get("fields")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| ApiError::validation("Mapping must declare a non-empty 'fields' array".to_string()))?;
+        .ok_or_else(|| {
+            ApiError::validation("Mapping must declare a non-empty 'fields' array".to_string())
+        })?;
     if fields.is_empty() {
-        return Err(ApiError::validation("Mapping must declare at least one field".to_string()));
+        return Err(ApiError::validation(
+            "Mapping must declare at least one field".to_string(),
+        ));
     }
     let allowed = canonical_fields(aggregate);
     let mut seen_canonical: Vec<String> = Vec::new();
     for (i, f) in fields.iter().enumerate() {
-        let fo = f.as_object().ok_or_else(|| {
-            ApiError::validation(format!("Mapping field {i} must be an object"))
-        })?;
+        let fo = f
+            .as_object()
+            .ok_or_else(|| ApiError::validation(format!("Mapping field {i} must be an object")))?;
         let source = fo
             .get("source")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::validation(format!("Mapping field {i} must declare a non-empty 'source' path")))?;
+            .ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Mapping field {i} must declare a non-empty 'source' path"
+                ))
+            })?;
         let canonical = fo
             .get("canonical")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::validation(format!("Mapping field {i} must declare a non-empty 'canonical' field")))?;
+            .ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Mapping field {i} must declare a non-empty 'canonical' field"
+                ))
+            })?;
         let transform = fo
             .get("transform")
             .and_then(|v| v.as_str())
@@ -1696,16 +1905,25 @@ fn validate_mapping_definition(def: &Value, platform: &str) -> Result<(), ApiErr
 /// `integration.mapping.create` — creates a new draft mapping version.
 /// A mapping change is a versioned operation, never silent.
 pub fn mapping_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.mapping.create", Some(PERM_SYNC_MANAGE))?;
+    let ctx =
+        engine.require_session(params, "integration.mapping.create", Some(PERM_SYNC_MANAGE))?;
     let instance_id = itsm::p_str(params, "instanceId")?.to_string();
     let inst = get_live_instance(&engine.conn, &instance_id)?;
-    let platform = inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let platform = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let definition = params
         .get("definition")
         .cloned()
         .ok_or_else(|| ApiError::validation("Missing parameter: definition".to_string()))?;
     validate_mapping_definition(&definition, &platform)?;
-    let aggregate = definition.get("aggregate").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let aggregate = definition
+        .get("aggregate")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let next_version: i64 = engine.conn.query_row(
         "SELECT COALESCE(MAX(version), 0) + 1 FROM integration_mappings WHERE instance_id = ?1 AND aggregate = ?2",
         params![instance_id, aggregate],
@@ -1717,7 +1935,14 @@ pub fn mapping_create(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "INSERT INTO integration_mappings(id, instance_id, aggregate, version, status, definition_json, created_by, created_at) VALUES (?1, ?2, ?3, ?4, 'draft', ?5, ?6, ?7)",
         params![id, instance_id, aggregate, next_version, definition.to_string(), ctx.username, now],
     ).map_err(ApiError::from)?;
-    audit_integration(engine, &ctx, "integration.mapping.create", &id, "success", &format!("instance {instance_id} aggregate {aggregate} version {next_version} (draft)"));
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.mapping.create",
+        &id,
+        "success",
+        &format!("instance {instance_id} aggregate {aggregate} version {next_version} (draft)"),
+    );
     mapping_get_by_id(engine, &id)
 }
 
@@ -1777,18 +2002,33 @@ pub fn mapping_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 /// active version is superseded (kept, still attached to the sync runs
 /// that used it), the new version becomes active. Requires a reason.
 pub fn mapping_activate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.mapping.activate", Some(PERM_SYNC_MANAGE))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.mapping.activate",
+        Some(PERM_SYNC_MANAGE),
+    )?;
     let id = itsm::p_str(params, "mappingId")?.to_string();
     let reason = itsm::valid_text(itsm::p_str(params, "reason")?, "reason", 500)?;
     let mapping = mapping_get_by_id(engine, &id)?;
     if mapping.get("status").and_then(|v| v.as_str()) != Some("draft") {
         return Err(ApiError::validation(format!(
             "Only a draft mapping can be activated (status is '{}')",
-            mapping.get("status").and_then(|v| v.as_str()).unwrap_or("?")
+            mapping
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
         )));
     }
-    let instance_id = mapping.get("instanceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let aggregate = mapping.get("aggregate").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let instance_id = mapping
+        .get("instanceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let aggregate = mapping
+        .get("aggregate")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let version = mapping.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
     let now = now_str();
     itsm::in_tx(engine, |engine| {
@@ -1810,7 +2050,14 @@ pub fn mapping_activate(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         )?;
         Ok(())
     })?;
-    audit_integration(engine, &ctx, "integration.mapping.activate", &id, "success", &format!("instance {instance_id} aggregate {aggregate} version {version}: {reason}"));
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.mapping.activate",
+        &id,
+        "success",
+        &format!("instance {instance_id} aggregate {aggregate} version {version}: {reason}"),
+    );
     mapping_get_by_id(engine, &id)
 }
 
@@ -1820,7 +2067,11 @@ pub fn mapping_validate(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     let _ctx = require_integration_read(engine, params, "integration.mapping.validate")?;
     let instance_id = itsm::p_str(params, "instanceId")?;
     let inst = get_live_instance(&engine.conn, instance_id)?;
-    let platform = inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let platform = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let definition = params
         .get("definition")
         .cloned()
@@ -1831,7 +2082,11 @@ pub fn mapping_validate(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     }
 }
 
-fn active_mapping(conn: &Connection, instance_id: &str, aggregate: &str) -> Result<Option<Value>, ApiError> {
+fn active_mapping(
+    conn: &Connection,
+    instance_id: &str,
+    aggregate: &str,
+) -> Result<Option<Value>, ApiError> {
     conn.query_row(
         "SELECT id, instance_id, aggregate, version, status, definition_json, created_by, created_at, approved_by, approved_at, superseded_at FROM integration_mappings WHERE instance_id = ?1 AND aggregate = ?2 AND status = 'active' ORDER BY version DESC LIMIT 1",
         params![instance_id, aggregate],
@@ -1855,11 +2110,7 @@ pub struct NormalizedRecord {
 /// Apply a versioned mapping to one raw external record. Unknown
 /// fields are returned (quarantined), never silently dropped and never
 /// auto-imported.
-fn normalize_record(
-    mapping_def: &Value,
-    aggregate: &str,
-    raw: &Value,
-) -> NormalizedRecord {
+fn normalize_record(mapping_def: &Value, aggregate: &str, raw: &Value) -> NormalizedRecord {
     let mut canonical = Map::new();
     let mut extensions = Map::new();
     let mut flags: Vec<String> = Vec::new();
@@ -1875,8 +2126,14 @@ fn normalize_record(
     for f in &fields {
         let source = f.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let target = f.get("canonical").and_then(|v| v.as_str()).unwrap_or("");
-        let transform = f.get("transform").and_then(|v| v.as_str()).unwrap_or("copy");
-        let direction = f.get("direction").and_then(|v| v.as_str()).unwrap_or("inbound");
+        let transform = f
+            .get("transform")
+            .and_then(|v| v.as_str())
+            .unwrap_or("copy");
+        let direction = f
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inbound");
         if transform == "ignore" || direction == "disabled" {
             continue;
         }
@@ -1888,7 +2145,10 @@ fn normalize_record(
         match transform {
             "copy" => {
                 if target == "extensions" {
-                    let key = f.get("extensionKey").and_then(|v| v.as_str()).unwrap_or(source);
+                    let key = f
+                        .get("extensionKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(source);
                     extensions.insert(key.to_string(), raw_value);
                 } else {
                     canonical.insert(target.to_string(), raw_value);
@@ -1897,7 +2157,10 @@ fn normalize_record(
             "constant" => {
                 let c = f.get("constant").cloned().unwrap_or(Value::Null);
                 if target == "extensions" {
-                    let key = f.get("extensionKey").and_then(|v| v.as_str()).unwrap_or(source);
+                    let key = f
+                        .get("extensionKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(source);
                     extensions.insert(key.to_string(), c);
                 } else {
                     canonical.insert(target.to_string(), c);
@@ -1906,7 +2169,11 @@ fn normalize_record(
                 }
             }
             "enum" => {
-                let map = f.get("enumMap").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let map = f
+                    .get("enumMap")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
                 let key = match &raw_value {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -1930,7 +2197,16 @@ fn normalize_record(
     // silently dropped, never auto-imported (S-02).
     for key in raw_obj.keys() {
         if !mapped_sources.contains(key)
-            && !["id", "number", "externalId", "updatedAt", "updated_at", "version", "attachments"].contains(&key.as_str())
+            && ![
+                "id",
+                "number",
+                "externalId",
+                "updatedAt",
+                "updated_at",
+                "version",
+                "attachments",
+            ]
+            .contains(&key.as_str())
         {
             unmapped_fields.push(key.clone());
         }
@@ -1958,12 +2234,31 @@ fn normalize_record(
     }
     if let Some(l) = canonical.get("lifecycleState").and_then(|v| v.as_str()) {
         let legal: &[&str] = match aggregate {
-            "incident" => &["new", "triaged", "in-progress", "pending", "resolved", "closed", "cancelled"],
-            "change" => &["draft", "submitted", "scheduled", "in-progress", "executed", "verified", "closed", "cancelled"],
+            "incident" => &[
+                "new",
+                "triaged",
+                "in-progress",
+                "pending",
+                "resolved",
+                "closed",
+                "cancelled",
+            ],
+            "change" => &[
+                "draft",
+                "submitted",
+                "scheduled",
+                "in-progress",
+                "executed",
+                "verified",
+                "closed",
+                "cancelled",
+            ],
             _ => &["new", "in-progress", "resolved", "closed", "cancelled"],
         };
         if !legal.contains(&l) {
-            flags.push(format!("lifecycle state '{l}' is not a canonical value for {aggregate}"));
+            flags.push(format!(
+                "lifecycle state '{l}' is not a canonical value for {aggregate}"
+            ));
             outcome = "needs_review".to_string();
         }
     }
@@ -2000,7 +2295,12 @@ fn normalize_record(
 /// only in Step 7. Builds the outbound payload from canonical +
 /// extensions + last known external state, validated before any send.
 /// There is no send path in Step 7 (OPEN-7-4).
-fn reverse_transform(mapping_def: &Value, canonical: &Map<String, Value>, extensions: &Map<String, Value>, last_external: &Value) -> Value {
+fn reverse_transform(
+    mapping_def: &Value,
+    canonical: &Map<String, Value>,
+    extensions: &Map<String, Value>,
+    last_external: &Value,
+) -> Value {
     let mut out = Map::new();
     // Fields the external platform owns are sent from Layer 3 (last
     // known external value), not re-derived from Layer 1.
@@ -2017,8 +2317,14 @@ fn reverse_transform(mapping_def: &Value, canonical: &Map<String, Value>, extens
     for f in &fields {
         let source = f.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let target = f.get("canonical").and_then(|v| v.as_str()).unwrap_or("");
-        let direction = f.get("direction").and_then(|v| v.as_str()).unwrap_or("inbound");
-        let owner = f.get("owner").and_then(|v| v.as_str()).unwrap_or("external");
+        let direction = f
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inbound");
+        let owner = f
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .unwrap_or("external");
         // Only Molecule-owned, outbound-eligible fields are written out.
         if direction != "outbound" && direction != "bidirectional" {
             continue;
@@ -2028,20 +2334,27 @@ fn reverse_transform(mapping_def: &Value, canonical: &Map<String, Value>, extens
         }
         if target == "extensions" {
             continue; // Extensions are data, never logic inputs; a field
-            // with no reverse mapping is omitted outbound (declared).
+                      // with no reverse mapping is omitted outbound (declared).
         }
         if let Some(v) = canonical.get(target) {
             // Reverse enum maps are part of the same versioned mapping.
-            let transform = f.get("transform").and_then(|v| v.as_str()).unwrap_or("copy");
+            let transform = f
+                .get("transform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("copy");
             if transform == "enum" {
-                let map = f.get("enumMap").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let map = f
+                    .get("enumMap")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
                 let want = match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let reversed = map.iter().find(|(_, mv)| {
-                    mv.as_str().map(|s| s == want).unwrap_or(false)
-                });
+                let reversed = map
+                    .iter()
+                    .find(|(_, mv)| mv.as_str().map(|s| s == want).unwrap_or(false));
                 if let Some((src, _)) = reversed {
                     out.insert(source.to_string(), Value::String(src.clone()));
                 }
@@ -2108,7 +2421,10 @@ pub fn correlation_list(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
     let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(args.iter()), correlation_row_to_json)
+        .query_map(
+            rusqlite::params_from_iter(args.iter()),
+            correlation_row_to_json,
+        )
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2123,7 +2439,11 @@ pub fn correlation_list(engine: &Engine, params: &Value) -> Result<Value, ApiErr
 /// The linked Molecule record keeps its ownership; direction defaults
 /// to `inbound` with per-field direction from the active mapping.
 pub fn correlation_link(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.correlation.link", Some(PERM_SYNC_MANAGE))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.correlation.link",
+        Some(PERM_SYNC_MANAGE),
+    )?;
     let instance_id = itsm::p_str(params, "instanceId")?.to_string();
     let record_type = itsm::p_str(params, "recordType")?.to_string();
     let molecule_id = itsm::p_str(params, "moleculeId")?.to_string();
@@ -2135,11 +2455,14 @@ pub fn correlation_link(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     }
     let _inst = get_live_instance(&engine.conn, &instance_id)?;
     // The Molecule record must exist.
-    let exists: i64 = engine.conn.query_row(
-        "SELECT COUNT(*) FROM itsm_incidents WHERE id = ?1 AND deleted_at IS NULL",
-        params![molecule_id],
-        |r| r.get(0),
-    ).map_err(ApiError::from)?;
+    let exists: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM itsm_incidents WHERE id = ?1 AND deleted_at IS NULL",
+            params![molecule_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
     if exists == 0 {
         return Err(ApiError::validation(format!(
             "No live incident '{molecule_id}' to link"
@@ -2159,16 +2482,21 @@ pub fn correlation_link(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     }
     let id = format!("corr_{}", crypto::new_uuid());
     let now = now_str();
-    let external_url = itsm::p_opt_str(params, "externalUrl").unwrap_or("").to_string();
+    let external_url = itsm::p_opt_str(params, "externalUrl")
+        .unwrap_or("")
+        .to_string();
     // Seed the common ancestor from the current Molecule record: a
     // manual link starts from what Molecule holds now, so only changes
     // after the link count as changes on either side (otherwise every
     // field would look contested on the first poll).
-    let (title, priority_code, category): (String, String, String) = engine.conn.query_row(
-        "SELECT title, priority, category FROM itsm_incidents WHERE id = ?1",
-        params![molecule_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).map_err(ApiError::from)?;
+    let (title, priority_code, category): (String, String, String) = engine
+        .conn
+        .query_row(
+            "SELECT title, priority, category FROM itsm_incidents WHERE id = ?1",
+            params![molecule_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(ApiError::from)?;
     let ancestor = json!({
         "title": title,
         "priority": pcode_to_canonical_priority(&priority_code),
@@ -2182,19 +2510,33 @@ pub fn correlation_link(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         ).map_err(ApiError::from)?;
         Ok(())
     })?;
-    audit_integration(engine, &ctx, "integration.correlation.link", &id, "success", &format!("instance {instance_id} incident {molecule_id} <-> external {external_id}"));
-    engine.conn.query_row(
-        &format!("{CORR_SQL} WHERE id = ?1"),
-        params![id],
-        correlation_row_to_json,
-    ).map_err(ApiError::from)
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.correlation.link",
+        &id,
+        "success",
+        &format!("instance {instance_id} incident {molecule_id} <-> external {external_id}"),
+    );
+    engine
+        .conn
+        .query_row(
+            &format!("{CORR_SQL} WHERE id = ?1"),
+            params![id],
+            correlation_row_to_json,
+        )
+        .map_err(ApiError::from)
 }
 
 /// `integration.snapshot.get` — Layer-3 source snapshots are
 /// access-controlled like secrets (normalization doc §2): Admin only,
 /// never in events or logs, never in list responses.
 pub fn snapshot_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.snapshot.get", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.snapshot.get",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let id = itsm::p_str(params, "snapshotId")?;
     let row = engine.conn.query_row(
         "SELECT id, correlation_id, instance_id, external_id, record_type, fetched_at, fetch_method, payload_json, payload_bytes, created_at FROM integration_snapshots WHERE id = ?1",
@@ -2215,14 +2557,22 @@ pub fn snapshot_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         },
     ).optional().map_err(ApiError::from)?
     .ok_or_else(|| ApiError::validation(format!("Unknown snapshot '{id}'")))?;
-    audit_integration(engine, &ctx, "integration.snapshot.get", id, "success", "Layer-3 snapshot read (Admin only)");
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.snapshot.get",
+        id,
+        "success",
+        "Layer-3 snapshot read (Admin only)",
+    );
     Ok(row)
 }
 
 fn review_row_to_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
     let parse = |i: usize| -> Value {
         let s: Option<String> = row.get(i).unwrap_or(None);
-        s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+        s.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null)
     };
     Ok(json!({
         "id": row.get::<_, String>(0)?,
@@ -2251,6 +2601,10 @@ fn review_row_to_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 const REVIEW_SQL: &str = "SELECT id, instance_id, record_type, molecule_id, external_id, kind, field_name, old_value_json, incoming_value_json, current_value_json, ownership, proposed_resolution, reason, status, sync_run_id, snapshot_id, created_at, resolved_by, resolved_at, resolution, resolution_note FROM integration_review_queue";
 
+// 15 arguments: one per review-queue column. A parameter struct
+// would just rename the columns; the call sites pass literals, so
+// keep the flat signature and silence the lint explicitly.
+#[allow(clippy::too_many_arguments)]
 fn insert_review(
     conn: &Connection,
     instance_id: &str,
@@ -2385,13 +2739,18 @@ fn create_mirror_incident(
     let priority = itsm::derive_priority(impact, urgency)?;
     let lifecycle = canonical_lifecycle(
         "incident",
-        norm.canonical.get("lifecycleState").and_then(|v| v.as_str()),
+        norm.canonical
+            .get("lifecycleState")
+            .and_then(|v| v.as_str()),
     );
     let id = format!("inc_{}", crypto::new_uuid());
     let number = itsm::next_incident_number(&engine.conn)?;
     let now = now_str();
     let instance_id = inst.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let platform = inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or("");
+    let platform = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let sync_state = json!({
         "syncState": "in_sync",
         "instanceId": instance_id,
@@ -2500,13 +2859,24 @@ fn refresh_mirror_incident(
             applied.push("priority".to_string());
         }
     }
-    if let Some(l) = norm.canonical.get("lifecycleState").and_then(|v| v.as_str()) {
+    if let Some(l) = norm
+        .canonical
+        .get("lifecycleState")
+        .and_then(|v| v.as_str())
+    {
         let target = canonical_lifecycle("incident", Some(l));
         if target != current.3 {
-            let from = itsm::IncidentState::from_str(&current.3)
-                .ok_or_else(|| ApiError::validation(format!("Stored lifecycle state '{}' is not a known state", current.3)))?;
-            let to = itsm::IncidentState::from_str(target)
-                .ok_or_else(|| ApiError::validation(format!("Incoming lifecycle state '{target}' is not a known state")))?;
+            let from = itsm::IncidentState::from_str(&current.3).ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Stored lifecycle state '{}' is not a known state",
+                    current.3
+                ))
+            })?;
+            let to = itsm::IncidentState::from_str(target).ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Incoming lifecycle state '{target}' is not a known state"
+                ))
+            })?;
             if from.allowed_next().contains(&to) {
                 push_change("lifecycleState", json!(current.3), json!(target));
                 sets.push("lifecycle_state = ?".to_string());
@@ -2539,16 +2909,13 @@ fn refresh_mirror_incident(
         sets.push("version = version + 1".to_string());
         sets.push("updated_at = ?".to_string());
         args.push(now_str());
-        let sql = format!(
-            "UPDATE itsm_incidents SET {} WHERE id = ?",
-            sets.join(", ")
-        );
+        let sql = format!("UPDATE itsm_incidents SET {} WHERE id = ?", sets.join(", "));
         let mut stmt_args: Vec<String> = args.clone();
         stmt_args.push(molecule_id.to_string());
-        engine.conn.execute(
-            &sql,
-            rusqlite::params_from_iter(stmt_args.iter()),
-        ).map_err(ApiError::from)?;
+        engine
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(stmt_args.iter()))
+            .map_err(ApiError::from)?;
     }
     if !changes.is_empty() {
         itsm::enqueue_event_for(
@@ -2595,13 +2962,18 @@ fn extract_records(body: &Value) -> Result<Vec<Value>, AdapterError> {
         }
     }
     Err(AdapterError::Validation(
-        "List response is neither an array nor an object with a records/items/value/result array".to_string(),
+        "List response is neither an array nor an object with a records/items/value/result array"
+            .to_string(),
     ))
 }
 
 fn next_link(body: &Value) -> Option<String> {
     body.as_object()
-        .and_then(|o| o.get("next").or_else(|| o.get("nextLink")).or_else(|| o.get("next_link")))
+        .and_then(|o| {
+            o.get("next")
+                .or_else(|| o.get("nextLink"))
+                .or_else(|| o.get("next_link"))
+        })
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
 }
@@ -2615,9 +2987,16 @@ fn next_link(body: &Value) -> Option<String> {
 pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "integration.sync.run", Some(PERM_SYNC_MANAGE))?;
     let instance_id = itsm::p_str(params, "instanceId")?.to_string();
-    let aggregate = itsm::p_opt_str(params, "aggregate").unwrap_or("incident").to_string();
+    let aggregate = itsm::p_opt_str(params, "aggregate")
+        .unwrap_or("incident")
+        .to_string();
     let inst = get_live_instance(&engine.conn, &instance_id)?;
-    let adapter = get_adapter(&engine.conn, inst.get("adapterKey").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let adapter = get_adapter(
+        &engine.conn,
+        inst.get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )?;
     let run_id = format!("run_{}", crypto::new_uuid());
     let started_at = now_str();
     let started_instant = Instant::now();
@@ -2626,7 +3005,11 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "INSERT INTO integration_sync_runs(id, instance_id, kind, direction, status, started_at, started_by) VALUES (?1, ?2, 'poll', 'inbound', 'running', ?3, ?4)",
         params![run_id, instance_id, started_at, ctx.username],
     ).map_err(ApiError::from)?;
-    let finish = |engine: &Engine, status: &str, counts: &Value, err: Option<&AdapterError>| -> Result<(), ApiError> {
+    let finish = |engine: &Engine,
+                  status: &str,
+                  counts: &Value,
+                  err: Option<&AdapterError>|
+     -> Result<(), ApiError> {
         engine.conn.execute(
             "UPDATE integration_sync_runs SET status = ?1, finished_at = ?2, counts_json = ?3, error_code = ?4, error_message = ?5, duration_ms = ?6 WHERE id = ?7",
             params![status, now_str(), counts.to_string(), err.map(|e| e.code()), err.map(|e| e.message()), started_instant.elapsed().as_millis() as i64, run_id],
@@ -2637,14 +3020,29 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let fail_with = |engine: &Engine, e: AdapterError| -> Result<Value, ApiError> {
         let counts = json!({"imported": 0, "updated": 0, "skipped": 0, "conflicts": 0, "needsReview": 0, "blocked": 0, "rejected": 0, "quarantinedFields": 0});
         finish(engine, "failed", &counts, Some(&e))?;
-        audit_integration(engine, &ctx, "integration.sync.run", &run_id, "failed", &e.message());
-        Ok(json!({"runId": run_id, "instanceId": instance_id, "status": "failed", "errorCode": e.code(), "errorMessage": e.message(), "counts": counts}))
+        audit_integration(
+            engine,
+            &ctx,
+            "integration.sync.run",
+            &run_id,
+            "failed",
+            &e.message(),
+        );
+        Ok(
+            json!({"runId": run_id, "instanceId": instance_id, "status": "failed", "errorCode": e.code(), "errorMessage": e.message(), "counts": counts}),
+        )
     };
     if inst.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
-        return fail_with(engine, AdapterError::Validation("Instance is disabled; sync refuses to run".to_string()));
+        return fail_with(
+            engine,
+            AdapterError::Validation("Instance is disabled; sync refuses to run".to_string()),
+        );
     }
     if let Err(e) = require_implemented(&adapter) {
-        return fail_with(engine, AdapterError::UnsupportedCapability(e.message.clone()));
+        return fail_with(
+            engine,
+            AdapterError::UnsupportedCapability(e.message.clone()),
+        );
     }
     if aggregate != "incident" {
         return fail_with(engine, AdapterError::UnsupportedCapability(format!(
@@ -2653,11 +3051,19 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     // Rate-limit gate: the sender backs off the instance, never hammers it.
     if let Some(until) = inst.get("rateLimitUntil").and_then(|v| v.as_str()) {
-        if parse_ts(until).map(|t| t > chrono::Utc::now()).unwrap_or(false) {
-            return fail_with(engine, AdapterError::RateLimited {
-                retry_after_secs: 0,
-                message: format!("Instance is in rate-limit backoff until {until}; sync refused until then"),
-            });
+        if parse_ts(until)
+            .map(|t| t > chrono::Utc::now())
+            .unwrap_or(false)
+        {
+            return fail_with(
+                engine,
+                AdapterError::RateLimited {
+                    retry_after_secs: 0,
+                    message: format!(
+                        "Instance is in rate-limit backoff until {until}; sync refused until then"
+                    ),
+                },
+            );
         }
     }
     let mapping = match active_mapping(&engine.conn, &instance_id, &aggregate)? {
@@ -2686,8 +3092,15 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             ));
         }
     };
-    let base_url = inst.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let allow_plaintext = inst.get("allowPlaintextLoopback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let base_url = inst
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let allow_plaintext = inst
+        .get("allowPlaintextLoopback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let (auth_name, auth_value) = match auth_header(engine, &inst) {
         Ok(h) => h,
         Err(e) => return fail_with(engine, AdapterError::Validation(e.message.clone())),
@@ -2710,13 +3123,26 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             json!({"instanceId": instance_id, "syncRunId": run_id, "direction": "inbound", "scope": aggregate}),
         );
     }
-    let mut url = format!("{}{}", base_url.trim_end_matches('/'), list_op.get("path").and_then(|v| v.as_str()).unwrap_or("/incidents"));
+    let mut url = format!(
+        "{}{}",
+        base_url.trim_end_matches('/'),
+        list_op
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/incidents")
+    );
     let mut pages = 0usize;
     let mut total_records = 0usize;
     let mut run_error: Option<AdapterError> = None;
     'pages: while pages < MAX_PAGES_PER_RUN && total_records < MAX_RECORDS_PER_RUN {
         pages += 1;
-        let resp = match http_request("GET", &url, &[(auth_name.clone(), auth_value.clone())], None, allow_plaintext) {
+        let resp = match http_request(
+            "GET",
+            &url,
+            &[(auth_name.clone(), auth_value.clone())],
+            None,
+            allow_plaintext,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 run_error = Some(e);
@@ -2732,7 +3158,10 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             );
             run_error = Some(AdapterError::RateLimited {
                 retry_after_secs: retry,
-                message: format!("Platform rate-limited the poll (HTTP 429); backing off until {}", until.to_rfc3339()),
+                message: format!(
+                    "Platform rate-limited the poll (HTTP 429); backing off until {}",
+                    until.to_rfc3339()
+                ),
             });
             break 'pages;
         }
@@ -2748,7 +3177,9 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         let body: Value = match serde_json::from_str(&resp.body_text()) {
             Ok(v) => v,
             Err(_) => {
-                run_error = Some(AdapterError::Validation("List response is not valid JSON".to_string()));
+                run_error = Some(AdapterError::Validation(
+                    "List response is not valid JSON".to_string(),
+                ));
                 break 'pages;
             }
         };
@@ -2820,38 +3251,83 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 let _ = e;
                 continue;
             }
-            bump(&mut counts, "quarantinedFields", norm.unmapped_fields.len() as i64);
+            bump(
+                &mut counts,
+                "quarantinedFields",
+                norm.unmapped_fields.len() as i64,
+            );
             match norm.outcome.as_str() {
                 "blocked" => {
                     bump(&mut counts, "blocked", 1);
                     let _ = insert_review(
-                        &engine.conn, &instance_id, "incident", None, Some(&external_id),
-                        "blocked", None, None, None, None, None, Some("manual"),
+                        &engine.conn,
+                        &instance_id,
+                        "incident",
+                        None,
+                        Some(&external_id),
+                        "blocked",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("manual"),
                         &format!("Import blocked: {}", norm.flags.join("; ")),
-                        Some(&run_id), Some(&snapshot_id),
+                        Some(&run_id),
+                        Some(&snapshot_id),
                     );
                 }
                 "needs_review" => {
                     bump(&mut counts, "needsReview", 1);
                     let review_id = insert_review(
-                        &engine.conn, &instance_id, "incident", None, Some(&external_id),
-                        "needs_review", None, None, None, None, None, Some("manual"),
+                        &engine.conn,
+                        &instance_id,
+                        "incident",
+                        None,
+                        Some(&external_id),
+                        "needs_review",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("manual"),
                         &format!("Needs review: {}", norm.flags.join("; ")),
-                        Some(&run_id), Some(&snapshot_id),
-                    ).unwrap_or_default();
-                    let _ = emit_integration(engine, "itsm.integration.review_required", "integration_instance", &instance_id, &ctx,
-                        json!({"instanceId": instance_id, "reviewId": review_id, "externalId": external_id, "kind": "needs_review", "syncRunId": run_id}));
+                        Some(&run_id),
+                        Some(&snapshot_id),
+                    )
+                    .unwrap_or_default();
+                    let _ = emit_integration(
+                        engine,
+                        "itsm.integration.review_required",
+                        "integration_instance",
+                        &instance_id,
+                        &ctx,
+                        json!({"instanceId": instance_id, "reviewId": review_id, "externalId": external_id, "kind": "needs_review", "syncRunId": run_id}),
+                    );
                 }
                 "fully_normalized" | "partially_normalized" => {
                     // Trusted auto-import (S-02) — only fully normalized
                     // records from trusted instances auto-import.
-                    let trusted = inst.get("trustedAutoImport").and_then(|v| v.as_bool()).unwrap_or(false)
+                    let trusted = inst
+                        .get("trustedAutoImport")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
                         && norm.outcome == "fully_normalized";
                     match corr_molecule {
                         None => {
                             if trusted {
                                 match itsm::in_tx(engine, |engine| {
-                                    create_mirror_incident(engine, &ctx, &inst, mapping_version, &external_id, &norm, &snapshot_id, &run_id)
+                                    create_mirror_incident(
+                                        engine,
+                                        &ctx,
+                                        &inst,
+                                        mapping_version,
+                                        &external_id,
+                                        &norm,
+                                        &snapshot_id,
+                                        &run_id,
+                                    )
                                 }) {
                                     Ok(_) => bump(&mut counts, "imported", 1),
                                     Err(_) => bump(&mut counts, "blocked", 1),
@@ -2864,8 +3340,14 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     "Fully normalized record held for manual review: instance is not trusted for auto-import (S-02)",
                                     Some(&run_id), Some(&snapshot_id),
                                 ).unwrap_or_default();
-                                let _ = emit_integration(engine, "itsm.integration.review_required", "integration_instance", &instance_id, &ctx,
-                                    json!({"instanceId": instance_id, "reviewId": review_id, "externalId": external_id, "kind": "import", "syncRunId": run_id}));
+                                let _ = emit_integration(
+                                    engine,
+                                    "itsm.integration.review_required",
+                                    "integration_instance",
+                                    &instance_id,
+                                    &ctx,
+                                    json!({"instanceId": instance_id, "reviewId": review_id, "externalId": external_id, "kind": "import", "syncRunId": run_id}),
+                                );
                             }
                         }
                         Some((molecule_id, sync_state, last_version)) => {
@@ -2914,8 +3396,14 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                         &format!("Loop suspected: the same external version arrived {loop_count} times with different content; automatic sync stopped for this record (sync §6 circuit breaker)"),
                                         Some(&run_id), Some(&snapshot_id),
                                     );
-                                    let _ = emit_integration(engine, "itsm.sync.quarantined", "integration_instance", &instance_id, &ctx,
-                                        json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "reason": "loop_suspected", "syncRunId": run_id}));
+                                    let _ = emit_integration(
+                                        engine,
+                                        "itsm.sync.quarantined",
+                                        "integration_instance",
+                                        &instance_id,
+                                        &ctx,
+                                        json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "reason": "loop_suspected", "syncRunId": run_id}),
+                                    );
                                     bump(&mut counts, "conflicts", 1);
                                 } else {
                                     bump(&mut counts, "skipped", 1);
@@ -2949,7 +3437,11 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                             }
                             let local_priority = pcode_to_canonical_priority(&local.1).to_string();
                             let local_map = json!({"title": local.0, "priority": local_priority, "category": local.2});
-                            for (k, v) in [("title", local.0.clone()), ("priority", local_priority.clone()), ("category", local.2.clone())] {
+                            for (k, v) in [
+                                ("title", local.0.clone()),
+                                ("priority", local_priority.clone()),
+                                ("category", local.2.clone()),
+                            ] {
                                 let old = last_map.get(k).and_then(|x| x.as_str()).unwrap_or("");
                                 if old != v {
                                     local_changed.push(k.to_string());
@@ -2959,12 +3451,19 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                             // Ownership for this correlation: mirrors are
                             // external-owned; linked Molecule-owned
                             // records keep their ownership.
-                            let ownership: String = engine.conn.query_row(
-                                "SELECT ownership FROM itsm_incidents WHERE id = ?1",
-                                params![molecule_id],
-                                |r| r.get(0),
-                            ).map_err(ApiError::from)?;
-                            let contested: Vec<String> = incoming_changed.iter().filter(|f| local_changed.contains(f)).cloned().collect();
+                            let ownership: String = engine
+                                .conn
+                                .query_row(
+                                    "SELECT ownership FROM itsm_incidents WHERE id = ?1",
+                                    params![molecule_id],
+                                    |r| r.get(0),
+                                )
+                                .map_err(ApiError::from)?;
+                            let contested: Vec<String> = incoming_changed
+                                .iter()
+                                .filter(|f| local_changed.contains(f))
+                                .cloned()
+                                .collect();
                             if ownership == "external" {
                                 // S-01: inbound refresh overwrites
                                 // mirror values (a mirror is a cache).
@@ -2975,7 +3474,15 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     continue;
                                 }
                                 match itsm::in_tx(engine, |engine| {
-                                    let applied = refresh_mirror_incident(engine, &ctx, &molecule_id, &norm, &run_id, &instance_id, &external_id)?;
+                                    let applied = refresh_mirror_incident(
+                                        engine,
+                                        &ctx,
+                                        &molecule_id,
+                                        &norm,
+                                        &run_id,
+                                        &instance_id,
+                                        &external_id,
+                                    )?;
                                     engine.conn.execute(
                                         "UPDATE integration_correlations SET sync_state = 'in_sync', last_sync_at = ?1, last_external_version = ?2, last_synced_json = ?3, loop_count = 0, updated_at = ?1 WHERE instance_id = ?4 AND record_type = 'incident' AND external_id = ?5",
                                         params![now_str(), norm.external_version, serde_json::to_string(&norm.canonical).unwrap_or_else(|_| "{}".to_string()), instance_id, external_id],
@@ -2983,14 +3490,26 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     Ok(applied)
                                 }) {
                                     Ok(applied) => {
-                                        if applied.is_empty() { bump(&mut counts, "skipped", 1); } else { bump(&mut counts, "updated", 1); }
+                                        if applied.is_empty() {
+                                            bump(&mut counts, "skipped", 1);
+                                        } else {
+                                            bump(&mut counts, "updated", 1);
+                                        }
                                     }
                                     Err(_) => bump(&mut counts, "blocked", 1),
                                 }
                             } else if contested.is_empty() {
                                 // Safe merge: disjoint fields apply.
                                 match itsm::in_tx(engine, |engine| {
-                                    let applied = refresh_mirror_incident(engine, &ctx, &molecule_id, &norm, &run_id, &instance_id, &external_id)?;
+                                    let applied = refresh_mirror_incident(
+                                        engine,
+                                        &ctx,
+                                        &molecule_id,
+                                        &norm,
+                                        &run_id,
+                                        &instance_id,
+                                        &external_id,
+                                    )?;
                                     engine.conn.execute(
                                         "UPDATE integration_correlations SET sync_state = 'in_sync', last_sync_at = ?1, last_external_version = ?2, last_synced_json = ?3, updated_at = ?1 WHERE instance_id = ?4 AND record_type = 'incident' AND external_id = ?5",
                                         params![now_str(), norm.external_version, serde_json::to_string(&norm.canonical).unwrap_or_else(|_| "{}".to_string()), instance_id, external_id],
@@ -2998,7 +3517,11 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     Ok(applied)
                                 }) {
                                     Ok(applied) => {
-                                        if applied.is_empty() { bump(&mut counts, "skipped", 1); } else { bump(&mut counts, "updated", 1); }
+                                        if applied.is_empty() {
+                                            bump(&mut counts, "skipped", 1);
+                                        } else {
+                                            bump(&mut counts, "updated", 1);
+                                        }
                                     }
                                     Err(_) => bump(&mut counts, "blocked", 1),
                                 }
@@ -3009,7 +3532,8 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                 bump(&mut counts, "conflicts", 1);
                                 for field in &contested {
                                     let old = last_map.get(field).cloned().unwrap_or(Value::Null);
-                                    let incoming = norm.canonical.get(field).cloned().unwrap_or(Value::Null);
+                                    let incoming =
+                                        norm.canonical.get(field).cloned().unwrap_or(Value::Null);
                                     let current = match field.as_str() {
                                         "title" => json!(local.0),
                                         "priority" => json!(pcode_to_canonical_priority(&local.1)),
@@ -3027,8 +3551,14 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     "UPDATE integration_correlations SET sync_state = 'conflict', updated_at = ?1 WHERE instance_id = ?2 AND record_type = 'incident' AND external_id = ?3",
                                     params![now_str(), instance_id, external_id],
                                 );
-                                let _ = emit_integration(engine, "itsm.integration.sync_conflict", "integration_instance", &instance_id, &ctx,
-                                    json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "field": contested.join(","), "ownership": Value::Null, "proposedResolution": "manual", "syncRunId": run_id}));
+                                let _ = emit_integration(
+                                    engine,
+                                    "itsm.integration.sync_conflict",
+                                    "integration_instance",
+                                    &instance_id,
+                                    &ctx,
+                                    json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "field": contested.join(","), "ownership": Value::Null, "proposedResolution": "manual", "syncRunId": run_id}),
+                                );
                             }
                         }
                     }
@@ -3068,7 +3598,17 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     finish(engine, status, &counts, run_error.as_ref())?;
     let _ = engine.conn.execute(
         "UPDATE integration_instances SET health_state = ?1, updated_at = ?2 WHERE id = ?3",
-        params![if status == "completed" { "healthy" } else if status == "rate_limited" { "rate_limited" } else { "degraded" }, now_str(), instance_id],
+        params![
+            if status == "completed" {
+                "healthy"
+            } else if status == "rate_limited" {
+                "rate_limited"
+            } else {
+                "degraded"
+            },
+            now_str(),
+            instance_id
+        ],
     );
     let event = match status {
         "completed" => "itsm.integration.sync_completed",
@@ -3080,8 +3620,22 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         payload["errorMessage"] = json!(e.message());
         payload["retryable"] = json!(e.retryable());
     }
-    let _ = emit_integration(engine, event, "integration_instance", &instance_id, &ctx, payload);
-    audit_integration(engine, &ctx, "integration.sync.run", &run_id, status, &format!("instance {instance_id} aggregate {aggregate}"));
+    let _ = emit_integration(
+        engine,
+        event,
+        "integration_instance",
+        &instance_id,
+        &ctx,
+        payload,
+    );
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.sync.run",
+        &run_id,
+        status,
+        &format!("instance {instance_id} aggregate {aggregate}"),
+    );
     Ok(json!({
         "runId": run_id,
         "instanceId": instance_id,
@@ -3159,67 +3713,124 @@ pub fn sync_get_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
 /// resolution writes a new common ancestor, so resolving a conflict
 /// does not re-trigger the same conflict (sync doc §5).
 pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.review.resolve", Some(PERM_SYNC_MANAGE))?;
+    let ctx =
+        engine.require_session(params, "integration.review.resolve", Some(PERM_SYNC_MANAGE))?;
     let id = itsm::p_str(params, "reviewId")?.to_string();
     let resolution = itsm::p_str(params, "resolution")?.to_string();
     let note = itsm::valid_text(itsm::p_str(params, "reason")?, "reason", 500)?;
-    if !["keep-local", "take-incoming", "merged", "import", "discard"].contains(&resolution.as_str()) {
+    if !["keep-local", "take-incoming", "merged", "import", "discard"]
+        .contains(&resolution.as_str())
+    {
         return Err(ApiError::validation(format!(
             "Unknown resolution '{resolution}' (expected keep-local, take-incoming, merged, import, or discard)"
         )));
     }
-    let item: Value = engine.conn.query_row(
-        &format!("{REVIEW_SQL} WHERE id = ?1"),
-        params![id],
-        review_row_to_json,
-    ).optional().map_err(ApiError::from)?
-    .ok_or_else(|| ApiError::validation(format!("Unknown review item '{id}'")))?;
+    let item: Value = engine
+        .conn
+        .query_row(
+            &format!("{REVIEW_SQL} WHERE id = ?1"),
+            params![id],
+            review_row_to_json,
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Unknown review item '{id}'")))?;
     if item.get("status").and_then(|v| v.as_str()) != Some("open") {
         return Err(ApiError::validation(format!(
             "Review item '{id}' is already '{}'",
             item.get("status").and_then(|v| v.as_str()).unwrap_or("?")
         )));
     }
-    let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let instance_id = item.get("instanceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let kind = item
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let instance_id = item
+        .get("instanceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     match (kind.as_str(), resolution.as_str()) {
         ("import", "import") => {
             // Re-normalize the snapshot under the current active mapping
             // and create the mirror.
-            let snapshot_id = item.get("snapshotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let payload: Value = engine.conn.query_row(
-                "SELECT payload_json FROM integration_snapshots WHERE id = ?1",
-                params![snapshot_id],
-                |r| r.get::<_, String>(0),
-            ).optional().map_err(ApiError::from)?
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .ok_or_else(|| ApiError::validation("The import snapshot is gone; the record cannot be imported".to_string()))?;
-            let mapping = active_mapping(&engine.conn, &instance_id, "incident")?
-                .ok_or_else(|| ApiError::validation("No active incident mapping on this instance".to_string()))?;
+            let snapshot_id = item
+                .get("snapshotId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload: Value = engine
+                .conn
+                .query_row(
+                    "SELECT payload_json FROM integration_snapshots WHERE id = ?1",
+                    params![snapshot_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        "The import snapshot is gone; the record cannot be imported".to_string(),
+                    )
+                })?;
+            let mapping =
+                active_mapping(&engine.conn, &instance_id, "incident")?.ok_or_else(|| {
+                    ApiError::validation("No active incident mapping on this instance".to_string())
+                })?;
             let mapping_def = mapping.get("definition").cloned().unwrap_or(Value::Null);
             let mapping_version = mapping.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
             let norm = normalize_record(&mapping_def, "incident", &payload);
             if norm.outcome == "blocked" {
                 return Err(ApiError::validation(format!(
-                    "Still blocked under the current mapping: {}", norm.flags.join("; ")
+                    "Still blocked under the current mapping: {}",
+                    norm.flags.join("; ")
                 )));
             }
-            let external_id = item.get("externalId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let external_id = item
+                .get("externalId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let inst = get_live_instance(&engine.conn, &instance_id)?;
             let molecule_id = itsm::in_tx(engine, |engine| {
-                create_mirror_incident(engine, &ctx, &inst, mapping_version, &external_id, &norm, &snapshot_id, "manual-review")
+                create_mirror_incident(
+                    engine,
+                    &ctx,
+                    &inst,
+                    mapping_version,
+                    &external_id,
+                    &norm,
+                    &snapshot_id,
+                    "manual-review",
+                )
             })?;
             let _ = molecule_id;
         }
         ("conflict", "keep-local") | ("conflict", "take-incoming") | ("conflict", "merged") => {
-            let molecule_id = item.get("moleculeId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let external_id = item.get("externalId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let field = item.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let molecule_id = item
+                .get("moleculeId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let external_id = item
+                .get("externalId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let field = item
+                .get("field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let chosen: Value = match resolution.as_str() {
                 "keep-local" => item.get("currentValue").cloned().unwrap_or(Value::Null),
                 "take-incoming" => item.get("incomingValue").cloned().unwrap_or(Value::Null),
                 "merged" => params.get("value").cloned().ok_or_else(|| {
-                    ApiError::validation("resolution 'merged' requires a 'value' parameter".to_string())
+                    ApiError::validation(
+                        "resolution 'merged' requires a 'value' parameter".to_string(),
+                    )
                 })?,
                 _ => unreachable!(),
             };
@@ -3256,7 +3867,15 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
                         .unwrap_or_default(),
                 };
                 let _ = itsm::in_tx(engine, |engine| {
-                    refresh_mirror_incident(engine, &ctx, &molecule_id, &norm, "manual-review", &instance_id, &external_id)
+                    refresh_mirror_incident(
+                        engine,
+                        &ctx,
+                        &molecule_id,
+                        &norm,
+                        "manual-review",
+                        &instance_id,
+                        &external_id,
+                    )
                 })?;
             }
             // New common ancestor: record the resolved values as synced
@@ -3274,23 +3893,30 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
             .unwrap_or(json!({}));
             let mut ancestor = last_synced.as_object().cloned().unwrap_or_default();
             ancestor.insert(field.clone(), chosen);
-            let snapshot_id = item.get("snapshotId").and_then(|v| v.as_str()).unwrap_or("");
-            let resolved_version: Option<String> = engine.conn.query_row(
-                "SELECT payload_json FROM integration_snapshots WHERE id = ?1",
-                params![snapshot_id],
-                |r| r.get::<_, String>(0),
-            ).optional().map_err(ApiError::from)?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|raw| {
-                raw.get("updatedAt")
-                    .or_else(|| raw.get("updated_at"))
-                    .or_else(|| raw.get("version"))
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_else(|| crypto::sha256_hex(&raw.to_string()))
-            });
+            let snapshot_id = item
+                .get("snapshotId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let resolved_version: Option<String> = engine
+                .conn
+                .query_row(
+                    "SELECT payload_json FROM integration_snapshots WHERE id = ?1",
+                    params![snapshot_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .map(|raw| {
+                    raw.get("updatedAt")
+                        .or_else(|| raw.get("updated_at"))
+                        .or_else(|| raw.get("version"))
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_else(|| crypto::sha256_hex(&raw.to_string()))
+                });
             match resolved_version {
                 Some(token) => {
                     engine.conn.execute(
@@ -3305,8 +3931,14 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
                     ).map_err(ApiError::from)?;
                 }
             }
-            let _ = emit_integration(engine, "itsm.sync.conflict_resolved", "integration_instance", &instance_id, &ctx,
-                json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "field": field, "resolution": resolution, "resolvedBy": ctx.username}));
+            let _ = emit_integration(
+                engine,
+                "itsm.sync.conflict_resolved",
+                "integration_instance",
+                &instance_id,
+                &ctx,
+                json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "field": field, "resolution": resolution, "resolvedBy": ctx.username}),
+            );
         }
         ("needs_review", "discard") | ("blocked", "discard") | ("import", "discard") => {
             // Discard: the external record is not imported; the decision
@@ -3324,12 +3956,22 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "UPDATE integration_review_queue SET status = 'resolved', resolved_by = ?1, resolved_at = ?2, resolution = ?3, resolution_note = ?4 WHERE id = ?5",
         params![ctx.username, now, resolution, note, id],
     ).map_err(ApiError::from)?;
-    audit_integration(engine, &ctx, "integration.review.resolve", &id, "success", &format!("{kind} resolved as {resolution}: {note}"));
-    engine.conn.query_row(
-        &format!("{REVIEW_SQL} WHERE id = ?1"),
-        params![id],
-        review_row_to_json,
-    ).map_err(ApiError::from)
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.review.resolve",
+        &id,
+        "success",
+        &format!("{kind} resolved as {resolution}: {note}"),
+    );
+    engine
+        .conn
+        .query_row(
+            &format!("{REVIEW_SQL} WHERE id = ?1"),
+            params![id],
+            review_row_to_json,
+        )
+        .map_err(ApiError::from)
 }
 
 /// `integration.health.list` — per-instance health (connection, last
@@ -3339,11 +3981,14 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
 /// to one instance (OPEN-7-3).
 pub fn health_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = require_integration_read(engine, params, "integration.health.list")?;
-    let dlq_total: i64 = engine.conn.query_row(
-        "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'dead_letter'",
-        [],
-        |r| r.get(0),
-    ).unwrap_or(0);
+    let dlq_total: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'dead_letter'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let instances: Vec<Value> = {
         let mut stmt = engine.conn.prepare(
             "SELECT id, adapter_key, display_name, health_state, last_tested_at, last_test_result_json, rate_limit_until, consecutive_429 FROM integration_instances WHERE deleted_at IS NULL ORDER BY created_at ASC",
@@ -3368,7 +4013,10 @@ pub fn health_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     };
     let mut out = Vec::new();
     for inst in instances {
-        let id = inst.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+        let id = inst
+            .get("instanceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let last_sync: Option<String> = engine.conn.query_row(
             "SELECT MAX(started_at) FROM integration_sync_runs WHERE instance_id = ?1 AND status = 'completed'",
             params![id],
@@ -3433,7 +4081,10 @@ fn generic_def_row_to_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 const GENERIC_SQL: &str = "SELECT id, instance_id, version, status, openapi_hash, openapi_version, document_json, selected_endpoints_json, allowlist_json, allow_write, allow_delete, pagination_json, rate_limit_json, created_by, created_at, tested_at, tested_by, superseded_at FROM integration_generic_definitions";
 
-fn active_generic_definition(conn: &Connection, instance_id: &str) -> Result<Option<Value>, ApiError> {
+fn active_generic_definition(
+    conn: &Connection,
+    instance_id: &str,
+) -> Result<Option<Value>, ApiError> {
     conn.query_row(
         &format!("{GENERIC_SQL} WHERE instance_id = ?1 AND status IN ('active', 'tested') ORDER BY version DESC LIMIT 1"),
         params![instance_id],
@@ -3446,7 +4097,9 @@ fn generic_definition_by_id(conn: &Connection, id: &str) -> Result<Value, ApiErr
         &format!("{GENERIC_SQL} WHERE id = ?1"),
         params![id],
         generic_def_row_to_json,
-    ).optional().map_err(ApiError::from)?
+    )
+    .optional()
+    .map_err(ApiError::from)?
     .ok_or_else(|| ApiError::validation(format!("Unknown connector definition '{id}'")))
 }
 
@@ -3456,9 +4109,7 @@ fn list_operation(def: &Value) -> Option<Value> {
     let endpoints = def.get("selectedEndpoints").and_then(|v| v.as_array())?;
     endpoints
         .iter()
-        .find(|e| {
-            e.get("capability").and_then(|v| v.as_str()) == Some("incidents.read")
-        })
+        .find(|e| e.get("capability").and_then(|v| v.as_str()) == Some("incidents.read"))
         .cloned()
         .or_else(|| {
             endpoints
@@ -3548,14 +4199,9 @@ fn validate_openapi_document(document_str: &str) -> Result<Value, AdapterError> 
         AdapterError::Validation(format!("OpenAPI document is not valid JSON: {e}"))
     })?;
     count_json_nodes(&doc, 0)?;
-    let version = doc
-        .get("openapi")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AdapterError::Validation(
-                "OpenAPI document has no 'openapi' version field".to_string(),
-            )
-        })?;
+    let version = doc.get("openapi").and_then(|v| v.as_str()).ok_or_else(|| {
+        AdapterError::Validation("OpenAPI document has no 'openapi' version field".to_string())
+    })?;
     if version.starts_with("2.") || doc.get("swagger").is_some() {
         return Err(AdapterError::Validation(
             "OpenAPI 2.0 / Swagger documents are refused in Step 7 (3.x only)".to_string(),
@@ -3596,7 +4242,8 @@ fn openapi_operations(doc: &Value) -> Vec<Value> {
         for (path, item) in paths {
             if let Some(methods) = item.as_object() {
                 for (method, op) in methods {
-                    if !["get", "post", "put", "patch", "delete", "head"].contains(&method.as_str()) {
+                    if !["get", "post", "put", "patch", "delete", "head"].contains(&method.as_str())
+                    {
                         continue;
                     }
                     if let Some(op_obj) = op.as_object() {
@@ -3632,11 +4279,7 @@ fn openapi_allowlist(doc: &Value) -> Result<Vec<String>, AdapterError> {
                     .strip_prefix("https://")
                     .or_else(|| url.strip_prefix("http://"));
                 if let Some(rest) = after_scheme {
-                    let host = rest
-                        .split(['/', ':', '?'])
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_string();
                     if !host.is_empty() && !hosts.contains(&host) {
                         hosts.push(host);
                     }
@@ -3656,7 +4299,11 @@ fn openapi_allowlist(doc: &Value) -> Result<Vec<String>, AdapterError> {
 /// Endpoint selection defaults to none: there is no "import all
 /// endpoints" button.
 pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.generic.importOpenApi", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.generic.importOpenApi",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let instance_id = itsm::p_str(params, "instanceId")?.to_string();
     let inst = get_live_instance(&engine.conn, &instance_id)?;
     if inst.get("adapterKey").and_then(|v| v.as_str()) != Some("generic-rest") {
@@ -3671,7 +4318,11 @@ pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, 
     }
     let document_str = itsm::p_str(params, "document")?.to_string();
     let doc = validate_openapi_document(&document_str).map_err(|e| e.to_api_error())?;
-    let openapi_version = doc.get("openapi").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let openapi_version = doc
+        .get("openapi")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let operations = openapi_operations(&doc);
     // Selected endpoints: explicit, per operation, default none.
     let selected_raw = params
@@ -3681,7 +4332,11 @@ pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, 
         .unwrap_or_default();
     let mut selected: Vec<Value> = Vec::new();
     for sel in &selected_raw {
-        let method = sel.get("method").and_then(|v| v.as_str()).unwrap_or("").to_uppercase();
+        let method = sel
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_uppercase();
         let path = sel.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let capability = sel.get("capability").and_then(|v| v.as_str()).unwrap_or("");
         if method.is_empty() || path.is_empty() || capability.is_empty() {
@@ -3702,7 +4357,12 @@ pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, 
                 "Unknown capability '{capability}' for selected endpoint {method} {path}"
             )));
         }
-        if method != "GET" && !params.get("allowWrite").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if method != "GET"
+            && !params
+                .get("allowWrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
             return Err(ApiError::validation(format!(
                 "Selected endpoint {method} {path} is mutating but allowWrite is off; a connector without allowWrite cannot send a mutating request"
             )));
@@ -3735,8 +4395,14 @@ pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, 
     let id = format!("gendef_{}", crypto::new_uuid());
     let now = now_str();
     let hash = crypto::sha256_hex(&document_str);
-    let pagination = params.get("pagination").cloned().unwrap_or(json!({"type": "next-link", "maxPages": 100}));
-    let rate_limit = params.get("rateLimit").cloned().unwrap_or(json!({"requestsPerMinute": 60}));
+    let pagination = params
+        .get("pagination")
+        .cloned()
+        .unwrap_or(json!({"type": "next-link", "maxPages": 100}));
+    let rate_limit = params
+        .get("rateLimit")
+        .cloned()
+        .unwrap_or(json!({"requestsPerMinute": 60}));
     engine.conn.execute(
         "INSERT INTO integration_generic_definitions(id, instance_id, version, status, openapi_hash, openapi_version, document_json, selected_endpoints_json, allowlist_json, allow_write, allow_delete, pagination_json, rate_limit_json, created_by, created_at) VALUES (?1, ?2, ?3, 'draft', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![id, instance_id, next_version, hash, openapi_version, document_str, serde_json::to_string(&selected).unwrap(), serde_json::to_string(&allowlist).unwrap(), allow_write as i64, allow_delete as i64, pagination.to_string(), rate_limit.to_string(), ctx.username, now],
@@ -3751,9 +4417,12 @@ pub fn generic_import_openapi(engine: &Engine, params: &Value) -> Result<Value, 
 pub fn generic_list_definitions(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = require_integration_read(engine, params, "integration.generic.listDefinitions")?;
     let instance_id = itsm::p_str(params, "instanceId")?;
-    let mut stmt = engine.conn.prepare(
-        &format!("{GENERIC_SQL} WHERE instance_id = ?1 ORDER BY version DESC"),
-    ).map_err(ApiError::from)?;
+    let mut stmt = engine
+        .conn
+        .prepare(&format!(
+            "{GENERIC_SQL} WHERE instance_id = ?1 ORDER BY version DESC"
+        ))
+        .map_err(ApiError::from)?;
     let rows = stmt
         .query_map(params![instance_id], generic_def_row_to_json)
         .map_err(ApiError::from)?;
@@ -3770,11 +4439,14 @@ pub fn generic_get_definition(engine: &Engine, params: &Value) -> Result<Value, 
     let _ctx = require_integration_read(engine, params, "integration.generic.getDefinition")?;
     let id = itsm::p_str(params, "definitionId")?;
     let mut def = generic_definition_by_id(&engine.conn, id)?;
-    let document: String = engine.conn.query_row(
-        "SELECT document_json FROM integration_generic_definitions WHERE id = ?1",
-        params![id],
-        |r| r.get(0),
-    ).map_err(ApiError::from)?;
+    let document: String = engine
+        .conn
+        .query_row(
+            "SELECT document_json FROM integration_generic_definitions WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
     def["document"] = serde_json::from_str::<Value>(&document).unwrap_or(Value::Null);
     Ok(def)
 }
@@ -3783,11 +4455,19 @@ pub fn generic_get_definition(engine: &Engine, params: &Value) -> Result<Value, 
 /// user-chosen selected endpoint. A definition that has never passed
 /// a connection test cannot sync; passing promotes `draft` -> `tested`.
 pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "integration.generic.testConnection", Some(PERM_INTEGRATION_ADMIN))?;
+    let ctx = engine.require_session(
+        params,
+        "integration.generic.testConnection",
+        Some(PERM_INTEGRATION_ADMIN),
+    )?;
     let definition_id = itsm::p_str(params, "definitionId")?.to_string();
     let operation_id = itsm::p_str(params, "operationId")?.to_string();
     let def = generic_definition_by_id(&engine.conn, &definition_id)?;
-    let instance_id = def.get("instanceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let instance_id = def
+        .get("instanceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let inst = get_live_instance(&engine.conn, &instance_id)?;
     let endpoint = def
         .get("selectedEndpoints")
@@ -3801,13 +4481,20 @@ pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value,
         .ok_or_else(|| ApiError::validation(format!(
             "Operation '{operation_id}' is not a selected endpoint of this definition; only selected endpoints are callable"
         )))?;
-    let method = endpoint.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let method = endpoint
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET");
     if method != "GET" {
         return Err(ApiError::validation(
             "Connection tests are read-only: only GET endpoints may be probed".to_string(),
         ));
     }
-    let base_url = inst.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let base_url = inst
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let path = endpoint.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
     // Allowlist check: the call must stay on an allowlisted host.
@@ -3815,17 +4502,30 @@ pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value,
     let allowlist: Vec<String> = def
         .get("allowlist")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     if !allowlist.iter().any(|h| h == &host) {
         return Err(ApiError::validation(format!(
             "Host '{host}' is not in the connector definition's allowlist; refusing the call"
         )));
     }
-    let allow_plaintext = inst.get("allowPlaintextLoopback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let allow_plaintext = inst
+        .get("allowPlaintextLoopback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let (auth_name, auth_value) = auth_header(engine, &inst)?;
     let started = Instant::now();
-    let result = http_request("GET", &url, &[(auth_name, auth_value)], None, allow_plaintext);
+    let result = http_request(
+        "GET",
+        &url,
+        &[(auth_name, auth_value)],
+        None,
+        allow_plaintext,
+    );
     let latency_ms = started.elapsed().as_millis();
     let (outcome, error): (String, Option<AdapterError>) = match &result {
         Ok(resp) if (200..300).contains(&resp.status) => ("success".to_string(), None),
@@ -3891,7 +4591,14 @@ pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value,
             })?;
         }
     }
-    audit_integration(engine, &ctx, "integration.generic.testConnection", &definition_id, &outcome, &format!("operation {operation_id}"));
+    audit_integration(
+        engine,
+        &ctx,
+        "integration.generic.testConnection",
+        &definition_id,
+        &outcome,
+        &format!("operation {operation_id}"),
+    );
     let mut out = report;
     out["definitionId"] = json!(definition_id);
     out["operationId"] = json!(operation_id);
@@ -3909,27 +4616,36 @@ pub fn generic_dry_run(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let definition_id = itsm::p_str(params, "definitionId")?;
     let operation_id = itsm::p_str(params, "operationId")?;
     let def = generic_definition_by_id(&engine.conn, definition_id)?;
-    let instance_id = def.get("instanceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let instance_id = def
+        .get("instanceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let inst = get_live_instance(&engine.conn, &instance_id)?;
     let endpoint = def
         .get("selectedEndpoints")
         .and_then(|v| v.as_array())
         .and_then(|eps| {
-            eps.iter().find(|e| {
-                e.get("operationId").and_then(|v| v.as_str()) == Some(operation_id)
-            })
+            eps.iter()
+                .find(|e| e.get("operationId").and_then(|v| v.as_str()) == Some(operation_id))
         })
         .cloned()
-        .ok_or_else(|| ApiError::validation(format!(
-            "Operation '{operation_id}' is not a selected endpoint of this definition"
-        )))?;
-    let sample = params
-        .get("sampleResponse")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let base_url = inst.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "Operation '{operation_id}' is not a selected endpoint of this definition"
+            ))
+        })?;
+    let sample = params.get("sampleResponse").cloned().unwrap_or(Value::Null);
+    let base_url = inst
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let path = endpoint.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let method = endpoint.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let method = endpoint
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET");
     // The request preview never includes the credential value: the
     // header is shown redacted.
     let request = json!({
@@ -3940,7 +4656,10 @@ pub fn generic_dry_run(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     });
     // The canonical record the response would produce, via the active
     // mapping for the endpoint's capability aggregate.
-    let capability = endpoint.get("capability").and_then(|v| v.as_str()).unwrap_or("");
+    let capability = endpoint
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let aggregate = capability.split('.').next().unwrap_or("incident");
     let aggregate = match aggregate {
         "incidents" => "incident",

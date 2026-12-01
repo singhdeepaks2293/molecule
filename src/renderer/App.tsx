@@ -59,6 +59,7 @@ import { ChangeTemplatesPage } from "./pages/ChangeTemplates";
 import { CustomFieldsPage } from "./pages/CustomFields";
 import { OutboxPage } from "./pages/Outbox";
 import { EventsPage } from "./pages/Events";
+import { IntegrationsPage } from "./pages/Integrations";
 import { EcaRulesPage } from "./pages/EcaRules";
 import { SearchPage } from "./pages/Search";
 import { SearchStatusPage } from "./pages/SearchStatus";
@@ -125,6 +126,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/custom-fields": () => <CustomFieldsPage />,
   "/app/outbox": () => <OutboxPage />,
   "/app/events": () => <EventsPage />,
+  "/app/integrations": () => <IntegrationsPage />,
   "/app/eca-rules": () => <EcaRulesPage />,
 };
 
