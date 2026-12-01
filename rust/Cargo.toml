@@ -35,6 +35,20 @@ base32 = "0.5"
 zeroize = "1.8"
 data-encoding = "2.9"
 libc = "0.2"
+# ITSM Step 11: Elasticsearch provider HTTP client — ureq + rustls,
+# CONDITIONALLY approved by the user 2026-12-01 on dependency
+# verification with proper cert validation. Verified 2026-12-01 in a
+# throwaway crate outside this repo (see
+# docs/itsm/MOLECULE_ITSM_ELASTICSEARCH_PROVIDER_STEP11.md §2):
+# ureq 3.5.2 (MIT OR Apache-2.0), rustls 0.23.46 (Apache-2.0 OR ISC
+# OR MIT), rustls-webpki 0.103.17 (ISC), webpki-roots 1.0.12
+# (CDLA-Permissive-2.0), ring 0.17.14 (Apache-2.0 AND ISC) — all
+# permissive, no copyleft. Cert validation is the rustls default
+# (webpki roots, standard CA validation): a self-signed cert is
+# refused, an HTTPS handshake to a plain-HTTP endpoint is refused,
+# no insecure defaults, no TLS pinning (D-14). Pinned exactly to the
+# verified version; do not float without re-running the verification.
+ureq = { version = "=3.5.2", features = ["rustls"] }
 
 [profile.release]
 opt-level = 2

@@ -286,6 +286,12 @@ pub fn is_known_method(method: &str) -> bool {
             | "search.reconcile"
             | "search.mappings.list"
             | "search.mappings.update"
+            | "search.elasticsearch.configure"
+            | "search.elasticsearch.getConfig"
+            | "search.elasticsearch.disable"
+            | "search.elasticsearch.probe"
+            | "search.elasticsearch.rebuild"
+            | "search.elasticsearch.reconcile"
             | "itsm.change.list"
             | "itsm.change.get"
             | "itsm.change.create"
@@ -519,6 +525,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             let kafka = crate::events::kafka_health(&engine.conn);
             let outbox_detail = crate::events::outbox_health_detail(&engine.conn);
             let search = crate::search::search_health_entry(&engine.conn);
+            let es_search = crate::elasticsearch::health_entry(&engine.conn);
             Ok(json!([
                 {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
                 {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
@@ -529,6 +536,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 {"service": "event-dispatcher", "state": dispatcher["state"], "detail": dispatcher["detail"], "lastCheckedAt": now_str()},
                 {"service": "kafka-producer", "state": kafka["state"], "detail": kafka["detail"], "lastCheckedAt": now_str()},
                 {"service": "search-index", "state": search["state"], "detail": search["detail"], "lastCheckedAt": now_str()},
+                {"service": "search-elasticsearch", "state": es_search["state"], "detail": es_search["detail"], "lastCheckedAt": now_str()},
             ]))
         }
 
@@ -807,6 +815,24 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "search.reconcile" => crate::search::search_reconcile(engine, params),
         "search.mappings.list" => crate::search::search_mappings_list(engine, params),
         "search.mappings.update" => crate::search::search_mappings_update(engine, params),
+
+        // ----- ITSM Step 11: Elasticsearch provider -----
+        "search.elasticsearch.configure" => {
+            crate::elasticsearch::elasticsearch_configure(engine, params)
+        }
+        "search.elasticsearch.getConfig" => {
+            crate::elasticsearch::elasticsearch_get_config(engine, params)
+        }
+        "search.elasticsearch.disable" => {
+            crate::elasticsearch::elasticsearch_disable(engine, params)
+        }
+        "search.elasticsearch.probe" => crate::elasticsearch::elasticsearch_probe(engine, params),
+        "search.elasticsearch.rebuild" => {
+            crate::elasticsearch::elasticsearch_rebuild(engine, params)
+        }
+        "search.elasticsearch.reconcile" => {
+            crate::elasticsearch::elasticsearch_reconcile(engine, params)
+        }
         // ----- ITSM Step 7: adapter framework -----
         "integration.adapters.list" => crate::itsm_step7::adapters_list(engine, params),
         "integration.adapter.profile" => crate::itsm_step8::adapter_profile(engine, params),

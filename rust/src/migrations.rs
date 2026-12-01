@@ -1948,6 +1948,88 @@ CREATE INDEX IF NOT EXISTS idx_prototype_runs_dataset ON intel_prototype_runs(da
 CREATE INDEX IF NOT EXISTS idx_prototype_checkpoints_status ON intel_prototype_checkpoints(status);
 "#;
 
+/// Migration v13: ITSM Step 11 — Elasticsearch provider (Model B
+/// first, Model A supported).
+///
+/// Tables:
+/// * `search_elasticsearch_config` — one row (id = 1): whether the
+///   ES provider is enabled, deployment model (`a` = operator-managed
+///   external, `b` = one-command local Docker), base URL, the API-key
+///   credential as a SECRET REFERENCE (`api_key_secret_id` — the value
+///   lives in the engine secret store, AES-256-GCM, never here), and
+///   the versioned index name (`molecule_itsm_v1`). Disabled by
+///   default; enabling is explicit, audited, `search:admin`-gated.
+///   No credential value is ever stored in this table.
+/// * `search_elasticsearch_state` — one row (id = 1): the last-known
+///   ES state (`not-configured` | `available` | `degraded` |
+///   `unavailable`), last probe time/error, consecutive failures,
+///   the last event id whose effect reached ES, and cached per-type
+///   document counts (from the last live `_count` — never invented).
+///   `search.status` reads this cached state (fast, no network); a
+///   live probe is an explicit `search.elasticsearch.probe` call.
+/// * `search_es_pending` — the ES dual-write queue: documents whose
+///   ES write failed (cluster down, timeout) wait here with a
+///   retry/backoff schedule instead of failing the FTS5 write or
+///   poisoning the Step 5 `search-indexer` delivery queue. Drained
+///   (bounded) by `search.query`'s catch-up; visible in
+///   `search.status` as `pendingDocuments`. Rows are never silently
+///   dropped: after 10 attempts they stay pending with the last
+///   error, for reconcile/rebuild to repair.
+/// * `search_es_doc_versions` — per-document ES mirror state
+///   (molecule id, record version last applied to ES, deleted flag):
+///   the version guard that makes ES application idempotent and
+///   makes deletes win over earlier upserts even when outbox
+///   delivery is at-least-once and out of order.
+/// * `search_schema_versions` gains the `elasticsearch` provider
+///   row (schema version 1: index `molecule_itsm_v1`, mapping
+///   `dynamic: strict`, the Step 6 v1 allow-list field mappings
+///   extended to ES — see
+///   docs/itsm/MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md §7).
+pub const MIGRATION_V13_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS search_elasticsearch_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT 'b',
+    base_url TEXT NOT NULL DEFAULT '',
+    api_key_secret_id TEXT,
+    index_name TEXT NOT NULL DEFAULT 'molecule_itsm_v1',
+    created_by TEXT NOT NULL DEFAULT 'system',
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO search_elasticsearch_config(id, enabled, model, base_url, api_key_secret_id, index_name, created_by, updated_by, updated_at) VALUES (1, 0, 'b', '', NULL, 'molecule_itsm_v1', 'system', 'system', '2026-12-01T00:00:00Z');
+CREATE TABLE IF NOT EXISTS search_elasticsearch_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL DEFAULT 'not-configured',
+    last_probe_at TEXT,
+    last_error TEXT,
+    last_indexed_event_id TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    counts_json TEXT,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO search_elasticsearch_state(id, state, last_probe_at, last_error, last_indexed_event_id, consecutive_failures, counts_json, updated_at) VALUES (1, 'not-configured', NULL, NULL, NULL, 0, NULL, '2026-12-01T00:00:00Z');
+CREATE TABLE IF NOT EXISTS search_es_pending (
+    molecule_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    op TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_retry_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (molecule_id, record_type)
+);
+CREATE INDEX IF NOT EXISTS idx_search_es_pending_retry ON search_es_pending(next_retry_at);
+CREATE TABLE IF NOT EXISTS search_es_doc_versions (
+    molecule_id TEXT PRIMARY KEY,
+    record_type TEXT NOT NULL,
+    record_version INTEGER,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO search_schema_versions(provider, schema_version, tokenizer, prefix, bm25_title_weight, bm25_body_weight, updated_at) VALUES ('elasticsearch', 1, 'standard', '', 10.0, 1.0, '2026-12-01T00:00:00Z');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2010,6 +2092,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 12,
         description: "ITSM Step 10: Laya prototype (evaluation-only) — prototype checkpoint identity registry (classic checkpoints only, opset 18, no artifact bundled) and prototype harness runs (rules-baseline metrics + calibration/abstention analysis vs the Step 9 baseline; runs against a not-configured provider recorded as blocked with the reason, never faked).",
         sql: MIGRATION_V12_SQL,
+    },
+    Migration {
+        version: 13,
+        description: "ITSM Step 11: Elasticsearch provider — search_elasticsearch_config (disabled by default; API key by secret reference only, never a value), search_elasticsearch_state (cached last-known state + last indexed event id + counts), search_es_pending (dual-write retry queue, never silently dropped), search_es_doc_versions (idempotent version guard; deletes win over earlier upserts), search_schema_versions gains the elasticsearch provider row (v1, index molecule_itsm_v1).",
+        sql: MIGRATION_V13_SQL,
     },
 ];
 
@@ -2172,12 +2259,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
-        assert_eq!(latest_version(), 12);
+        assert_eq!(latest_version(), 13);
         for t in [
             "users",
             "roles",
@@ -2239,6 +2326,10 @@ mod tests {
             "itsm_knowledge_revisions",
             "itsm_knowledge_links",
             "itsm_knowledge_feedback",
+            "search_elasticsearch_config",
+            "search_elasticsearch_state",
+            "search_es_pending",
+            "search_es_doc_versions",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -2341,7 +2432,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -2393,10 +2484,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let title: String = conn
             .query_row(
@@ -2424,10 +2515,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let title: String = conn
             .query_row(
@@ -2463,10 +2554,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2517,10 +2608,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let title: String = conn
             .query_row(
@@ -2570,10 +2661,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2652,10 +2743,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         for t in [
             "search_documents",
@@ -2771,10 +2862,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         for t in [
             "integration_adapters",
@@ -2871,10 +2962,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12]);
+        assert_eq!(applied, vec![10, 11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         for key in [
             "servicenow",
@@ -2935,12 +3026,14 @@ mod tests {
     }
 
     #[test]
-    fn v10_db_upgrades_to_v12_with_intel_and_prototype_tables() {
+    fn v10_db_upgrades_to_v13_with_es_tables() {
         // Simulate a Step 8 (v10) database: one incident + one adapter
-        // instance. After the v11 run the rows survive, the intel
+        // instance. After the v11+v12+v13 run the rows survive, the intel
         // tables exist with the seeded providers / use cases / rule-pack
         // cards, and the laya-onnx + onnx-local providers are honest
-        // not-configured stubs (never implemented).
+        // not-configured stubs (never implemented). The v13 ES tables
+        // exist with the provider DISABLED by default (never default-on)
+        // and no credential value stored anywhere.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations_with(
             &mut conn,
@@ -2964,10 +3057,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12]);
+        assert_eq!(applied, vec![11, 12, 13]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3041,15 +3134,54 @@ mod tests {
             })
             .unwrap();
         assert_eq!(proto, 0);
-        // Re-running v11+v12 is a no-op (seeds are INSERT OR IGNORE).
+        // Step 11 (v13) ES tables exist; the provider is DISABLED by
+        // default (explicit enable only, never default-on); the state
+        // is not-configured; the pending queue and version table start
+        // empty; the elasticsearch schema row is v1.
+        assert!(table_exists(&conn, "search_elasticsearch_config").unwrap());
+        assert!(table_exists(&conn, "search_elasticsearch_state").unwrap());
+        assert!(table_exists(&conn, "search_es_pending").unwrap());
+        assert!(table_exists(&conn, "search_es_doc_versions").unwrap());
+        let (enabled, model, base_url, secret_id): (i64, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT enabled, model, base_url, api_key_secret_id FROM search_elasticsearch_config WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0, "ES must be disabled by default");
+        assert_eq!(model, "b", "Model B is the default deployment model");
+        assert_eq!(base_url, "");
+        assert_eq!(secret_id, None, "no credential value is ever seeded");
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM search_elasticsearch_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "not-configured");
+        let es_schema: i64 = conn
+            .query_row(
+                "SELECT schema_version FROM search_schema_versions WHERE provider = 'elasticsearch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(es_schema, 1);
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM search_es_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+        // Re-running v11+v12+v13 is a no-op (seeds are INSERT OR IGNORE).
         assert!(run_migrations(&mut conn).unwrap().is_empty());
     }
 
     #[test]
-    fn fresh_db_migrates_to_v12_with_intel_and_prototype_tables() {
+    fn fresh_db_migrates_to_v13_with_es_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=12).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=13).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -3071,6 +3203,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(checkpoints, 0);
+        // Step 11 (v13) ES tables exist on a fresh DB, disabled by
+        // default, with the elasticsearch schema row at v1.
+        assert!(table_exists(&conn, "search_elasticsearch_config").unwrap());
+        assert!(table_exists(&conn, "search_elasticsearch_state").unwrap());
+        assert!(table_exists(&conn, "search_es_pending").unwrap());
+        assert!(table_exists(&conn, "search_es_doc_versions").unwrap());
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM search_elasticsearch_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0, "ES must be disabled by default");
     }
 
     #[test]
@@ -3096,20 +3242,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 13, not 12 — v12 is the
-        // real Step 10 prototype migration (MIGRATIONS[11]), so
-        // reusing 12 would collide with its recorded checksum instead
+        // NOTE: the throwaway version here is 14, not 13 — v13 is the
+        // real Step 11 Elasticsearch migration (MIGRATIONS[12]), so
+        // reusing 13 would collide with its recorded checksum instead
         // of exercising the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 13,
+            version: 14,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3126,24 +3272,25 @@ mod tests {
             MIGRATIONS[9],
             MIGRATIONS[10],
             MIGRATIONS[11],
+            MIGRATIONS[12],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v13") && msg.contains("rolled back"),
+            msg.contains("migration v14") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v13, no partial objects, v1-v12 untouched.
+        // Clean abort: no record for v14, no partial objects, v1-v13 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 13,
+            version: 14,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3158,11 +3305,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![13]);
+        assert_eq!(applied, vec![14]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
     }
 
@@ -3183,7 +3330,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 

@@ -1,0 +1,51 @@
+# Molecule ITSM — OpenSearch alternative (evaluated, NOT the pinned default)
+#
+# OpenSearch 3.10.1 (released 2026-11-24), Apache License 2.0
+# throughout — the licence-clean alternative to Elasticsearch 9.5.7
+# under the Elastic License 2.0. See
+# docs/itsm/MOLECULE_OPENSEARCH_EVALUATION.md for the full comparison
+# and OPEN-11-1 (the user still has to sign off on which distribution
+# Model B ships with).
+#
+# Compatibility note: the Molecule ES provider speaks only the
+# index/search/mappings/health subset of the REST API, which
+# OpenSearch 3.x implements compatibly for the calls Molecule makes
+# (index, bulk, search, mappings, cluster health, delete-by-query).
+# It was NOT verified against a live OpenSearch node in the sandbox
+# (no Docker here) — live verification is a host step.
+#
+# Same rules as the Elasticsearch compose: single node, loopback-only,
+# dedicated volume, 4 GiB budget, never default-on (explicit enable
+# in Molecule is still required).
+
+services:
+  opensearch:
+    image: opensearchproject/opensearch:3.10.1
+    container_name: molecule-opensearch
+    restart: "no"
+    environment:
+      - cluster.name=molecule-itsm
+      - node.name=molecule-os-01
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms2g -Xmx2g
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD:-Molecule-OS-local-1}
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - molecule-opensearch-data:/usr/share/opensearch/data
+    mem_limit: 4g
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sk -u admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD:-Molecule-OS-local-1} https://127.0.0.1:9200/_cluster/health || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  molecule-opensearch-data:
+    name: molecule-opensearch-data

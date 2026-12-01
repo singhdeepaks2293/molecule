@@ -9,6 +9,7 @@
 //! ever contains a secret, token, password, TOTP code, or recovery code.
 
 mod crypto;
+mod elasticsearch;
 mod engine;
 mod error;
 mod events;

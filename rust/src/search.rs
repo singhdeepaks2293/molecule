@@ -46,18 +46,15 @@
 //!   A redaction failure dead-letters the event. Indexing errors log
 //!   record ID + type + reason only — never record content.
 //! * Provider interface: the FTS5 provider implements
-//!   [`SearchProvider`]; the Elasticsearch provider is a STUB that
-//!   honestly reports `not-configured` (state + note, never faked as
-//!   available). Step 6 always serves FTS5; ES wiring is Step 11.
-//!   D-10 fallback (ES primary when configured, FTS5 fallback with
-//!   a visible "search degraded — Elasticsearch unavailable" notice,
-//!   never serve stale ES results as current, both indexes
-//!   maintained while ES is configured) is documented in the
-//!   consumer contract, not implemented here — there is no ES to
-//!   fall back from in this step.
+//!   [`SearchProvider`]; the Elasticsearch provider is implemented
+//!   in Step 11 (`crate::elasticsearch`) behind the same interface:
+//!   ES primary when configured, FTS5 fallback with the D-10
+//!   visible "search degraded — Elasticsearch unavailable" notice,
+//!   never stale ES results as current, both indexes maintained
+//!   while ES is configured. See `MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`
+//!   §7 and `docs/itsm/MOLECULE_ITSM_ELASTICSEARCH_PROVIDER_STEP11.md`.
 //!
-//! No new crates (FTS5 comes with rusqlite bundled); no
-//! Elasticsearch, no Laya/ML, no external services; no fake
+//! No new crates (FTS5 comes with rusqlite bundled); the Step 11 ES
 //! results/freshness/availability; no secrets in the DB or index
 //! (metadata only); no tokens/secrets in renderer state, logs, or
 //! events.
@@ -570,6 +567,9 @@ fn redact_codes_in_line(line: &str) -> String {
 pub struct ParsedQuery {
     pub match_expr: String,
     pub terms: Vec<String>,
+    /// The user's quoted phrases, in order (kept separate so the
+    /// Elasticsearch provider can serve them as `match_phrase`).
+    pub phrases: Vec<String>,
 }
 
 /// FTS5 operator words: emitted quoted so they match literally
@@ -621,6 +621,7 @@ fn split_query_word(word: &str) -> Vec<String> {
 pub fn build_match_query(input: &str) -> ParsedQuery {
     let mut parts: Vec<String> = Vec::new();
     let mut terms: Vec<String> = Vec::new();
+    let mut phrases: Vec<String> = Vec::new();
     let mut chars = input.chars().peekable();
     let mut bare = String::new();
     let flush_bare = |bare: &mut String, parts: &mut Vec<String>, terms: &mut Vec<String>| {
@@ -651,6 +652,10 @@ pub fn build_match_query(input: &str) -> ParsedQuery {
                     .flat_map(split_query_word)
                     .collect();
                 if !words.is_empty() && terms.len() < MAX_QUERY_TERMS {
+                    // The normalised phrase (same tokens as the FTS5
+                    // phrase) is what the ES provider matches with
+                    // `match_phrase`.
+                    phrases.push(words.join(" "));
                     for w in &words {
                         if terms.len() < MAX_QUERY_TERMS {
                             terms.push(w.to_lowercase());
@@ -674,6 +679,7 @@ pub fn build_match_query(input: &str) -> ParsedQuery {
     ParsedQuery {
         match_expr: parts.join(" "),
         terms,
+        phrases,
     }
 }
 
@@ -693,20 +699,27 @@ pub struct Candidate {
 
 /// The provider interface every search provider implements, in Rust,
 /// behind the engine's JSON-RPC boundary. FTS5 is the default; the
-/// Elasticsearch provider is a stub until Step 11.
+/// Elasticsearch provider is implemented in Step 11
+/// (`crate::elasticsearch`). Methods take the Engine (not a bare
+/// Connection) because the ES provider needs it to read its API key
+/// from the secret store; the FTS5 provider uses `engine.conn`.
 pub trait SearchProvider {
     fn provider_id(&self) -> &'static str;
     fn capabilities(&self) -> Value;
     fn index_document(
         &self,
-        conn: &Connection,
+        engine: &Engine,
         doc: &SearchDocument,
     ) -> Result<bool, SearchIndexError>;
-    fn delete_document(&self, conn: &Connection, molecule_id: &str)
-        -> Result<(), SearchIndexError>;
+    fn delete_document(
+        &self,
+        engine: &Engine,
+        molecule_id: &str,
+        record_version: Option<i64>,
+    ) -> Result<(), SearchIndexError>;
     fn search_candidates(
         &self,
-        conn: &Connection,
+        engine: &Engine,
         parsed: &ParsedQuery,
         record_types: &[String],
         filters: &SearchFilters,
@@ -750,28 +763,29 @@ impl SearchProvider for Fts5Provider {
 
     fn index_document(
         &self,
-        conn: &Connection,
+        engine: &Engine,
         doc: &SearchDocument,
     ) -> Result<bool, SearchIndexError> {
-        upsert_document(conn, doc)
+        upsert_document(&engine.conn, doc)
     }
 
     fn delete_document(
         &self,
-        conn: &Connection,
+        engine: &Engine,
         molecule_id: &str,
+        _record_version: Option<i64>,
     ) -> Result<(), SearchIndexError> {
-        delete_document(conn, molecule_id)
+        delete_document(&engine.conn, molecule_id)
     }
 
     fn search_candidates(
         &self,
-        conn: &Connection,
+        engine: &Engine,
         parsed: &ParsedQuery,
         record_types: &[String],
         filters: &SearchFilters,
     ) -> Result<Vec<Candidate>, SearchIndexError> {
-        search_candidates(conn, parsed, record_types, filters)
+        search_candidates(&engine.conn, parsed, record_types, filters)
     }
 
     fn health(&self, conn: &Connection) -> Value {
@@ -779,9 +793,14 @@ impl SearchProvider for Fts5Provider {
     }
 }
 
-/// The Elasticsearch provider — STUB (Step 11). It honestly reports
-/// `not-configured` and refuses every operation; it is never faked
-/// as available and the engine never routes a query to it in Step 6.
+/// The Elasticsearch provider (Step 11, `crate::elasticsearch`).
+/// It is a real provider behind the same interface: when ES is not
+/// configured every operation is an honest no-op / refusal (the
+/// indexer never fails for want of ES); when configured, indexing
+/// and search go to the cluster with the D-10 dual-write and
+/// fallback rules. The provider never fakes availability: `health`
+/// reports the cached last-known state, and a live failure surfaces
+/// through the query fallback, never as a served stale result.
 pub struct ElasticsearchProvider;
 
 impl SearchProvider for ElasticsearchProvider {
@@ -792,55 +811,89 @@ impl SearchProvider for ElasticsearchProvider {
     fn capabilities(&self) -> Value {
         json!({
             "providerId": "elasticsearch",
-            "state": "not-configured",
-            "note": "Elasticsearch is not configured in this build (Step 11). Search is served by the SQLite FTS5 provider.",
+            "prefixSearch": false,
+            "phraseSearch": true,
+            "faceting": true,
+            "rankingModel": "elasticsearch-bm25",
+            "bm25TitleWeight": 10.0,
+            "bm25BodyWeight": 1.0,
+            "fuzzyMatching": true,
+            "languages": ["en"],
+            "indexName": crate::elasticsearch::ES_INDEX_NAME,
+            "schemaVersion": crate::elasticsearch::ES_SCHEMA_VERSION,
+            "pinnedVersion": crate::elasticsearch::ES_PINNED_VERSION,
         })
     }
 
     fn index_document(
         &self,
-        _conn: &Connection,
-        _doc: &SearchDocument,
+        engine: &Engine,
+        doc: &SearchDocument,
     ) -> Result<bool, SearchIndexError> {
-        Err(SearchIndexError::Terminal(
-            "Elasticsearch is not configured (Step 11); refusing to index".to_string(),
-        ))
+        // `true` = the document reached ES; `false` = queued (ES
+        // down), skipped by the version guard, or not configured.
+        // A queued document never fails the caller's FTS5 write.
+        match crate::elasticsearch::mirror_upsert(engine, doc)? {
+            crate::elasticsearch::EsMirror::Applied => Ok(true),
+            _ => Ok(false),
+        }
     }
 
     fn delete_document(
         &self,
-        _conn: &Connection,
-        _molecule_id: &str,
+        engine: &Engine,
+        molecule_id: &str,
+        record_version: Option<i64>,
     ) -> Result<(), SearchIndexError> {
-        Err(SearchIndexError::Terminal(
-            "Elasticsearch is not configured (Step 11); refusing to delete".to_string(),
-        ))
+        // The record type is needed for the ES document id; it is
+        // read from the version table when the caller does not know
+        // it (the apply_record path passes it explicitly via
+        // mirror_delete instead).
+        let record_type: Option<String> = engine
+            .conn
+            .query_row(
+                "SELECT record_type FROM search_es_doc_versions WHERE molecule_id = ?1",
+                params![molecule_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(record_type) = record_type {
+            crate::elasticsearch::mirror_delete(engine, molecule_id, &record_type, record_version)?;
+        }
+        Ok(())
     }
 
     fn search_candidates(
         &self,
-        _conn: &Connection,
-        _parsed: &ParsedQuery,
-        _record_types: &[String],
-        _filters: &SearchFilters,
+        engine: &Engine,
+        parsed: &ParsedQuery,
+        record_types: &[String],
+        filters: &SearchFilters,
     ) -> Result<Vec<Candidate>, SearchIndexError> {
-        Err(SearchIndexError::Terminal(
-            "Elasticsearch is not configured (Step 11); no search served from it".to_string(),
-        ))
+        let cfg = crate::elasticsearch::load_config(&engine.conn);
+        let client = crate::elasticsearch::EsClient::from_config(engine, &cfg)
+            .map_err(SearchIndexError::from)?;
+        let Some(client) = client else {
+            return Err(SearchIndexError::Terminal(
+                "Elasticsearch is not configured".to_string(),
+            ));
+        };
+        let size = MAX_CANDIDATES as usize;
+        client
+            .search(parsed, record_types, filters, size)
+            .map_err(SearchIndexError::from)
     }
 
-    fn health(&self, _conn: &Connection) -> Value {
-        json!({
-            "state": "not-configured",
-            "note": "Elasticsearch is not configured in this build (Step 11). Search is served by the local SQLite FTS5 provider; nothing is sent to an external cluster.",
-        })
+    fn health(&self, conn: &Connection) -> Value {
+        crate::elasticsearch::health_json(conn)
     }
 }
 
-/// The active provider in Step 6: always FTS5. (Step 11 wires
-/// provider selection; until then there is no configuration that
-/// could select Elasticsearch, so no fallback path is needed and
-/// none is faked.)
+/// The local provider: always FTS5. Elasticsearch is selected
+/// per-query in `search_query` (primary when configured, with the
+/// D-10 fallback) and mirrored per-write in `apply_record` — it is
+/// never the "active provider" that replaces FTS5, because FTS5 is
+/// always maintained alongside it.
 pub fn active_provider() -> Fts5Provider {
     Fts5Provider
 }
@@ -2016,50 +2069,75 @@ fn route_event(row: &OutboxRow) -> Option<(&'static str, String)> {
 /// record (never trusts the payload); a missing or soft-deleted
 /// record removes the index row. Redaction failure is terminal;
 /// database errors are retryable. Called by the dispatcher's
-/// `search-indexer` delivery arm.
+/// `search-indexer` delivery arm. Step 11: the FTS5 write is
+/// mirrored to ES (dual-write); the ES last-indexed event id is
+/// advanced only when the mirror effect is provably in place.
 pub fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), SearchIndexError> {
     let Some((record_type, source_id)) = route_event(row) else {
         return Ok(());
     };
-    apply_record(&engine.conn, record_type, &source_id)?;
+    apply_record(engine, record_type, &source_id)?;
     set_last_indexed_event(&engine.conn, &row.event_id)?;
+    let _ = crate::elasticsearch::sync_event_indexed(
+        &engine.conn,
+        &row.event_id,
+        record_type,
+        &source_id,
+    );
     Ok(())
 }
 
 /// Index (or de-index) one record by re-fetching it. Shared by the
 /// event path, the audit sweep, the backfill, reindex, and
-/// reconcile — there is exactly one indexing path.
+/// reconcile — there is exactly one indexing path. Step 11: every
+/// FTS5 write is mirrored to ES when configured (dual-write, D-10);
+/// an ES failure queues the document for the bounded drain and
+/// never fails this call.
 pub fn apply_record(
-    conn: &Connection,
+    engine: &Engine,
     record_type: &str,
     source_id: &str,
 ) -> Result<bool, SearchIndexError> {
+    let conn = &engine.conn;
     match build_document(conn, record_type, source_id)? {
         Some(doc) => {
-            let molecule_id = doc.molecule_id.clone();
-            let written = active_provider().index_document(conn, &doc)?;
-            let _ = molecule_id;
+            let written = active_provider().index_document(engine, &doc)?;
+            if crate::elasticsearch::es_configured(conn) {
+                let _ = ElasticsearchProvider.index_document(engine, &doc)?;
+            }
             Ok(written)
         }
         None => {
             // Gone or soft-deleted: remove whatever the index holds.
             // The molecule_id for a gone record is derived from the
             // source id where they coincide, else looked up by
-            // source_id in the companion table.
-            let molecule_ids: Vec<String> = {
+            // source_id in the companion table. The record version
+            // is read BEFORE the FTS5 delete — the ES mirror needs
+            // it for the version guard (a stale delete must not
+            // remove a newer indexed version).
+            let molecule_ids: Vec<(String, Option<i64>)> = {
                 let mut stmt = conn.prepare(
-                    "SELECT molecule_id FROM search_documents WHERE source_id = ?1 AND record_type = ?2",
+                    "SELECT molecule_id, record_version FROM search_documents WHERE source_id = ?1 AND record_type = ?2",
                 )?;
-                let rows =
-                    stmt.query_map(params![source_id, record_type], |r| r.get::<_, String>(0))?;
+                let rows = stmt.query_map(params![source_id, record_type], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })?;
                 let mut out = Vec::new();
                 for r in rows {
                     out.push(r?);
                 }
                 out
             };
-            for molecule_id in molecule_ids {
-                active_provider().delete_document(conn, &molecule_id)?;
+            for (molecule_id, version) in molecule_ids {
+                active_provider().delete_document(engine, &molecule_id, version)?;
+                if crate::elasticsearch::es_configured(conn) {
+                    let _ = crate::elasticsearch::mirror_delete(
+                        engine,
+                        &molecule_id,
+                        record_type,
+                        version,
+                    )?;
+                }
             }
             Ok(false)
         }
@@ -2126,18 +2204,24 @@ fn get_index_state(
 /// must not flood the audit log); (2) sweep new audit rows into
 /// the index (audit has no events — documented deviation); (3)
 /// backfill unindexed domain records in ID order, one batch per
-/// call, until complete. Returns the remaining lag afterwards.
+/// call, until complete; (4) Step 11: drain the ES pending queue
+/// (bounded, [`ES_DRAIN_CAP`]) so a recovered cluster catches up
+/// on the next query. Returns the remaining FTS5 lag afterwards.
 pub fn catch_up(engine: &Engine) -> Result<i64, ApiError> {
     crate::events::dispatch_for_consumer(engine, SEARCH_CATCHUP_CAP, CONSUMER_SEARCH_INDEXER)?;
-    sweep_audit(&engine.conn, SEARCH_AUDIT_SWEEP_CAP)?;
-    backfill_batch(&engine.conn, SEARCH_BACKFILL_BATCH)?;
+    sweep_audit(engine, SEARCH_AUDIT_SWEEP_CAP)?;
+    backfill_batch(engine, SEARCH_BACKFILL_BATCH)?;
+    if crate::elasticsearch::es_configured(&engine.conn) {
+        let _ = crate::elasticsearch::drain_pending(engine, crate::elasticsearch::ES_DRAIN_CAP);
+    }
     Ok(pending_search_events(&engine.conn))
 }
 
 /// Index audit rows with `rowid` greater than the last swept rowid.
 /// Audit is append-only, so a high-water mark is exact. Only
 /// action/actor/record reference are indexed (see `build_audit`).
-fn sweep_audit(conn: &Connection, cap: i64) -> Result<i64, SearchIndexError> {
+fn sweep_audit(engine: &Engine, cap: i64) -> Result<i64, SearchIndexError> {
+    let conn = &engine.conn;
     let (_, last_rowid, _, _, _, _) = get_index_state(conn)?;
     let ids: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(&format!(
@@ -2156,7 +2240,7 @@ fn sweep_audit(conn: &Connection, cap: i64) -> Result<i64, SearchIndexError> {
     for (rowid, id) in &ids {
         // Audit text is engine-generated (action/actor/resource);
         // redaction still runs inside build_document.
-        let _ = apply_record(conn, "audit", id)?;
+        let _ = apply_record(engine, "audit", id)?;
         last = *rowid;
     }
     if last != last_rowid {
@@ -2195,7 +2279,8 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
 /// resumes where this one stopped. The backfill is idempotent (it
 /// re-indexes through `apply_record`, which is version-aware), so
 /// re-running it after an interruption is safe.
-fn backfill_batch(conn: &Connection, batch: i64) -> Result<i64, SearchIndexError> {
+fn backfill_batch(engine: &Engine, batch: i64) -> Result<i64, SearchIndexError> {
+    let conn = &engine.conn;
     let (_, _, done, total, _, _) = get_index_state(conn)?;
     if done != 0 {
         return Ok(0);
@@ -2226,7 +2311,7 @@ fn backfill_batch(conn: &Connection, batch: i64) -> Result<i64, SearchIndexError
         // the whole backfill: skip it (it stays unindexed and visible
         // as drift in reconcile) and continue. The failure is
         // recorded only as a count — never with record content.
-        if let Err(e) = apply_record(conn, record_type, source_id) {
+        if let Err(e) = apply_record(engine, record_type, source_id) {
             let _ = e;
             continue;
         }
@@ -2409,18 +2494,56 @@ pub fn search_query(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
     let lag = catch_up(engine)?;
 
     let parsed = build_match_query(&query_raw);
+    // Step 11 provider routing (D-10): ES primary when configured;
+    // on ANY ES failure fall back to FTS5 with the visible notice —
+    // never serve stale ES results as current (there is no ES
+    // result cache anywhere, and every candidate is re-fetched +
+    // permission-revalidated below either way). When ES is not
+    // configured, FTS5 is simply the provider, not a fallback.
+    let mut provider = "fts5";
+    let mut degraded = false;
+    let mut degradation_notice: Option<String> = None;
+    let mut es_candidates: Option<Vec<Candidate>> = None;
+    match crate::elasticsearch::client_for_query(engine) {
+        crate::elasticsearch::EsQueryState::NotConfigured => {}
+        crate::elasticsearch::EsQueryState::Unavailable(reason) => {
+            degraded = true;
+            degradation_notice = Some(crate::elasticsearch::ES_DEGRADED_NOTICE.to_string());
+            let _ = reason;
+        }
+        crate::elasticsearch::EsQueryState::Available(client) => {
+            let readable_probe = read_types_for(&ctx, requested.clone());
+            match client.search(&parsed, &readable_probe, &filters, MAX_CANDIDATES as usize) {
+                Ok(candidates) => {
+                    crate::elasticsearch::note_query_success(&engine.conn);
+                    provider = "elasticsearch";
+                    es_candidates = Some(candidates);
+                }
+                Err(e) => {
+                    degradation_notice = Some(crate::elasticsearch::note_query_failure(
+                        &engine.conn,
+                        &e.message(),
+                    ));
+                    degraded = true;
+                }
+            }
+        }
+    }
     if parsed.match_expr.is_empty() {
         return Ok(json!({
             "results": [],
             "total": 0,
             "lag": lag,
-            "provider": "fts5",
-            "degraded": false,
+            "provider": provider,
+            "degraded": degraded,
+            "degradationNotice": degradation_notice,
         }));
     }
     let readable = read_types_for(&ctx, requested);
-    let candidates =
-        active_provider().search_candidates(&engine.conn, &parsed, &readable, &filters)?;
+    let candidates = match es_candidates {
+        Some(candidates) => candidates,
+        None => active_provider().search_candidates(engine, &parsed, &readable, &filters)?,
+    };
     // Layer 2 (re-fetch) + layer 3 (permission revalidation):
     // rebuild each candidate from the authoritative record and
     // re-check the caller's permission with the same check as a
@@ -2484,8 +2607,9 @@ pub fn search_query(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         "results": page,
         "total": total,
         "lag": lag,
-        "provider": "fts5",
-        "degraded": false,
+        "provider": provider,
+        "degraded": degraded,
+        "degradationNotice": degradation_notice,
     }))
 }
 
@@ -2562,10 +2686,15 @@ pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError>
             |r| r.get(0),
         )
         .map_err(ApiError::from)?;
+    // Step 11 (D-10): searches degrade to FTS5 exactly when ES is
+    // configured but unavailable. `search.query` reports the same
+    // flag per call; this is the standing state.
+    let es_health = elasticsearch_health(&engine.conn);
+    let es_degraded = es_health["state"].as_str() == Some("unavailable");
     Ok(json!({
         "provider": active_provider().provider_id(),
         "capabilities": active_provider().capabilities(),
-        "elasticsearch": elasticsearch_health(&engine.conn),
+        "elasticsearch": es_health,
         "counts": counts,
         "lastIndexedEventId": last_event,
         "pendingEvents": lag,
@@ -2578,13 +2707,16 @@ pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         "mappingVersions": mapping_versions,
         "backfill": {"done": backfill_done != 0, "indexed": backfill_indexed, "total": backfill_total},
         "staleMappingRows": stale_mappings,
-        "degraded": false,
+        "degraded": es_degraded,
+        "degradationNotice": if es_degraded { Some(crate::elasticsearch::ES_DEGRADED_NOTICE) } else { None },
     }))
 }
 
 /// All authoritative records of one type (source ids, in ID order)
 /// — the reindex / reconcile enumeration. `None` = every type.
-fn authoritative_ids(
+/// Shared with the Step 11 ES rebuild/reconcile (same enumeration,
+/// same source of truth).
+pub(crate) fn authoritative_ids(
     conn: &Connection,
     record_type: Option<&str>,
 ) -> Result<Vec<(String, String)>, SearchIndexError> {
@@ -2768,7 +2900,7 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
                 continue;
             }
         }
-        match apply_record(&engine.conn, rt, source_id) {
+        match apply_record(engine, rt, source_id) {
             Ok(_) => indexed += 1,
             Err(e) => {
                 // A redaction failure (terminal) or persistent DB
@@ -2806,6 +2938,23 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
     } else {
         ("completed-with-drift", "failure")
     };
+    // Step 11 (D-10): while ES is configured, the FTS5 rebuild is
+    // mirrored by an ES rebuild of the same scope, so both indexes
+    // stay in step. An unreachable cluster is reported honestly in
+    // the result (never as a silent success) and the ES documents
+    // are queued for the bounded drain via the normal mirror path.
+    let mut es_rebuild: Value = Value::Null;
+    if crate::elasticsearch::es_configured(&engine.conn) {
+        match crate::elasticsearch::rebuild_es(engine, record_type.as_deref()) {
+            Ok(v) => es_rebuild = v,
+            Err(e) => {
+                es_rebuild = json!({
+                    "status": "deferred",
+                    "note": format!("Elasticsearch rebuild deferred: {}", e.message),
+                });
+            }
+        }
+    }
     let _ = engine.conn.execute(
         "UPDATE search_index_state SET reindex_state_json = ?1, updated_at = ?2 WHERE id = 'search-indexer'",
         params![
@@ -2835,6 +2984,7 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "skipped": skipped,
         "drift": drift,
         "status": status,
+        "elasticsearch": es_rebuild,
     }))
 }
 
@@ -2882,7 +3032,7 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
         match (indexed, current) {
             (None, Some(_)) => {
                 missing += 1;
-                let _ = apply_record(&engine.conn, rt, source_id);
+                let _ = apply_record(engine, rt, source_id);
             }
             (Some((indexed_version, indexed_schema)), Some(doc)) => {
                 let current_mapping = mapping_version(&engine.conn, rt).map_err(ApiError::from)?;
@@ -2892,7 +3042,7 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
                 };
                 if version_stale || indexed_schema != current_mapping {
                     stale += 1;
-                    let _ = apply_record(&engine.conn, rt, source_id);
+                    let _ = apply_record(engine, rt, source_id);
                 }
             }
             (_, None) => {
@@ -2935,7 +3085,7 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
         out
     };
     let authoritative: std::collections::HashSet<(String, String)> = ids.into_iter().collect();
-    for (molecule_id, rt, source_id) in &indexed_rows {
+    for (_molecule_id, rt, source_id) in &indexed_rows {
         if !authoritative.contains(&(rt.clone(), source_id.clone())) {
             // Confirm the record is really gone / soft-deleted
             // (not an enumeration miss): re-fetch decides. A build
@@ -2947,7 +3097,9 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
             };
             if gone {
                 removed += 1;
-                let _ = active_provider().delete_document(&engine.conn, molecule_id);
+                // One path: apply_record deletes from FTS5 and
+                // mirrors the delete to ES when configured.
+                let _ = apply_record(engine, rt, source_id);
             }
         }
     }

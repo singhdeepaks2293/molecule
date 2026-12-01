@@ -1,0 +1,76 @@
+# Molecule ITSM — Elasticsearch Model B (one-command local setup)
+#
+# Step 11, Model B: a single-node Elasticsearch on the same host as
+# Molecule, loopback-only, dedicated volume, explicit enable.
+#
+# PINNED IMAGE: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+# (Elasticsearch 9.5.7, released 2026-11-23 — current at Step 11
+# research, 2026-12-01). The default distribution is licensed under
+# the Elastic License 2.0 (NOT an OSI licence). See
+# docs/itsm/MOLECULE_ELASTICSEARCH_LICENCE_ANALYSIS.md and the
+# bundling gate OPEN-11-1: Model B does NOT ship until the user signs
+# off on the licence. The OpenSearch 3.10.1 (Apache 2.0) alternative
+# is docker-compose.opensearch.yml in this directory.
+#
+# NEVER DEFAULT-ON: starting this container does NOT enable search
+# in Molecule. An admin must still explicitly configure the provider
+# in the app (Search Index page, or `search.elasticsearch.configure`)
+# with this base URL and an API-key secret. Molecule works fully on
+# SQLite FTS5 with the container stopped.
+#
+# LOOPBACK-ONLY: the HTTP port is bound to 127.0.0.1. The cluster is
+# not reachable from the LAN. Do not change the bind address without
+# re-reading the security doc (field/document-level security and
+# audit logging are paid tiers; permissions are enforced in Rust).
+#
+# MEMORY BUDGET (S-18, provisional): 4 GiB container limit, 2 GiB
+# JVM heap. The S-18 ceilings are RESOLVED–CONDITIONAL on cold-start
+# / RSS / index-size measurements — those measurements are UNMEASURED
+# in the sandbox (no Docker here); measure on the host before
+# publishing any figure as fact.
+#
+# USAGE (on the host — Docker is NOT available in the sandbox, so
+# this was never run here; see README.md in this directory):
+#   cd deploy/elasticsearch
+#   docker compose up -d
+#   curl -k -u elastic:<password> https://127.0.0.1:9200/   # must answer
+#   # then create an API key + secret in Molecule and configure ES.
+#
+# The default `elastic` password is set from the environment below.
+# Change ELASTIC_PASSWORD before first start and keep it out of git.
+# A generated password file is deliberately NOT committed.
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+    container_name: molecule-elasticsearch
+    restart: "no"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.enrollment.enabled=false
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-molecule-es-local-only}
+      - ES_JAVA_OPTS=-Xms2g -Xmx2g
+      - cluster.name=molecule-itsm
+      - node.name=molecule-es-01
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - molecule-elasticsearch-data:/usr/share/elasticsearch/data
+    mem_limit: 4g
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sk -u elastic:${ELASTIC_PASSWORD:-molecule-es-local-only} https://127.0.0.1:9200/_cluster/health || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  molecule-elasticsearch-data:
+    name: molecule-elasticsearch-data
