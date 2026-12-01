@@ -2405,16 +2405,14 @@ mod tests {
         // needs the registry row).
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
-        for col in ["must_change_password"] {
-            let n: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = ?1",
-                    params![col],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 1, "missing users.{col}");
-        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'must_change_password'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "missing users.must_change_password");
         for col in ["acknowledged_by", "acknowledged_at"] {
             let n: i64 = conn
                 .query_row(
