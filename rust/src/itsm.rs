@@ -11118,6 +11118,28 @@ mod tests {
         assert_eq!(err_code(&e), "\"VALIDATION_FAILED\"");
         assert_eq!(f.incident_count(), 0);
         assert_eq!(f.outbox_count("pending"), 0);
+        // Step 5: a successful commit carries the v7 envelope columns —
+        // state + event commit together, with source/workspace/schema_id.
+        let inc = f
+            .call(
+                "itsm.incident.create",
+                json!({"sessionId": f.operator, "title": "envelope", "category": "other", "impact": 1, "urgency": 1}),
+            )
+            .unwrap();
+        assert_eq!(f.incident_count(), 1);
+        assert_eq!(f.outbox_count("pending"), 1);
+        let (source, workspace, schema_id): (String, String, String) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT source, workspace, schema_id FROM itsm_outbox WHERE entity_id = ?1",
+                sqlparams![inc["id"].as_str().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(source, "molecule");
+        assert_eq!(workspace, "default");
+        assert_eq!(schema_id, "itsm.incident.created/v1");
     }
 
     #[test]

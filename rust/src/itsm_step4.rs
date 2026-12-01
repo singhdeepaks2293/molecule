@@ -256,6 +256,36 @@ fn enqueue(
     )
 }
 
+/// Like `enqueue`, but with explicit correlation + causation instead of
+/// reading them from IPC params. Used only by `evaluate_sla_internal`,
+/// so SLA events emitted by an ECA `sla.evaluate` action carry
+/// causation_id = the triggering event (Step 5 contract); direct
+/// `itsm.sla.evaluate` calls pass `causation: None`.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_caused(
+    conn: &Connection,
+    entity_type: &str,
+    event_type: &str,
+    entity_id: &str,
+    actor: &SessionCtx,
+    correlation: Option<&str>,
+    causation: Option<&str>,
+    payload: Value,
+) -> Result<String, ApiError> {
+    enqueue_event_for(
+        conn,
+        "",
+        entity_type,
+        event_type,
+        entity_id,
+        entity_id,
+        actor,
+        correlation,
+        causation,
+        payload,
+    )
+}
+
 fn audit(engine: &Engine, actor: &str, action: &str, resource: &str, result: &str, detail: &str) {
     let _ = engine.audit(actor, action, resource, result, detail);
 }
@@ -2562,7 +2592,12 @@ pub fn link_problem_incident(engine: &Engine, params: &Value) -> Result<Value, A
     let row_id = row.id.clone();
     let ctx_username = ctx.username.clone();
     in_tx(engine, |engine| {
-        link_incidents_to_problem(&engine.conn, &row_id, &[incident_id.clone()], &ctx_username)?;
+        link_incidents_to_problem(
+            &engine.conn,
+            &row_id,
+            std::slice::from_ref(&incident_id),
+            &ctx_username,
+        )?;
         engine
             .conn
             .execute(
@@ -7206,8 +7241,9 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
         .get("value")
         .cloned()
         .ok_or_else(|| ApiError::validation("Missing parameter: value"))?;
-    let (table, write_perm, label, event_type): (&str, &str, &str, &str) =
-        match record_type.as_str() {
+    let (table, write_perm, label, event_type): (&str, &str, &str, &str) = match record_type
+        .as_str()
+    {
         "problem" => (
             "itsm_problems",
             PERM_PROBLEM_WRITE,
@@ -7220,7 +7256,12 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
             "Request",
             "itsm.request.updated",
         ),
-        "ci" => ("itsm_cmdb_cis", PERM_CMDB_WRITE, "CI", "itsm.cmdb.ci.updated"),
+        "ci" => (
+            "itsm_cmdb_cis",
+            PERM_CMDB_WRITE,
+            "CI",
+            "itsm.cmdb.ci.updated",
+        ),
         "catalog" => (
             "itsm_catalog_items",
             PERM_CATALOG_WRITE,
@@ -8316,6 +8357,7 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         as_of,
         &ctx,
         correlation_from(params).as_deref(),
+        None,
     )
 }
 
@@ -8323,7 +8365,10 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
 /// engine (`system:eca`): the public `evaluate_sla` wrapper above
 /// does the permission check for human callers; a rule action runs
 /// with the service identity instead. `correlation` is carried onto
-/// any warning/breach/met event the evaluation emits.
+/// any warning/breach/met event the evaluation emits, and `causation`
+/// (the triggering event id when run as an ECA action) becomes the
+/// emitted event's causation_id, per the Step 5 rule that each action
+/// emits its own event with causation_id = triggering event.
 pub fn evaluate_sla_internal(
     engine: &Engine,
     entity_type: &str,
@@ -8331,14 +8376,12 @@ pub fn evaluate_sla_internal(
     as_of: chrono::DateTime<chrono::Utc>,
     ctx: &SessionCtx,
     correlation: Option<&str>,
+    causation: Option<&str>,
 ) -> Result<Value, ApiError> {
     // The body below was `evaluate_sla`; it takes the caller-supplied
-    // actor + correlation instead of reading them from IPC params.
-    let params = match correlation {
-        Some(c) => json!({"correlationId": c}),
-        None => json!({}),
-    };
-    let params = &params;
+    // actor + correlation/causation instead of reading them from IPC params.
+    // (No `params` value is built: the emit site below passes both
+    // through explicitly via `enqueue_caused`.)
     // Load the record: priority, created time, lifecycle, SLA fields.
     let (
         priority,
@@ -8352,7 +8395,7 @@ pub fn evaluate_sla_internal(
         record_assignment_group,
         record_manager_id,
     ) = if entity_type == "incident" {
-        let row = itsm::load_incident(&engine.conn, &entity_id, false)?;
+        let row = itsm::load_incident(&engine.conn, entity_id, false)?;
         let terminal_success = matches!(row.lifecycle_state.as_str(), "resolved" | "closed");
         (
             row.priority.clone(),
@@ -8367,7 +8410,7 @@ pub fn evaluate_sla_internal(
             row.major_incident_manager_id.clone(),
         )
     } else {
-        let row = load_request(&engine.conn, &entity_id, false)?;
+        let row = load_request(&engine.conn, entity_id, false)?;
         let terminal_success = matches!(row.lifecycle_state.as_str(), "fulfilled" | "closed");
         (
             "P3".to_string(),
@@ -8384,7 +8427,7 @@ pub fn evaluate_sla_internal(
     };
     let policy = applicable_policy(
         &engine.conn,
-        &entity_type,
+        entity_type,
         sla_policy_id.as_deref(),
         category.as_deref(),
         catalog_item_id.as_deref(),
@@ -8492,8 +8535,8 @@ pub fn evaluate_sla_internal(
                 .flatten();
             upsert_evaluation(
                 conn,
-                &entity_type,
-                &entity_id,
+                entity_type,
+                entity_id,
                 &pol.id,
                 target,
                 Some(due.to_rfc3339()),
@@ -8526,7 +8569,16 @@ pub fn evaluate_sla_internal(
                 if let Some(mgr) = &record_manager_id {
                     payload["managerId"] = json!(mgr);
                 }
-                enqueue(conn, &entity_type, ev, &entity_id, &ctx, params, payload)?;
+                enqueue_caused(
+                    conn,
+                    entity_type,
+                    ev,
+                    entity_id,
+                    ctx,
+                    correlation,
+                    causation,
+                    payload,
+                )?;
             }
             // Store due dates on the record itself.
             if entity_type == "incident" {
@@ -8588,7 +8640,7 @@ pub fn evaluate_sla_internal(
         engine,
         &ctx.username,
         "itsm.sla.evaluate",
-        &entity_id,
+        entity_id,
         "success",
         &pol.id,
     );

@@ -192,74 +192,311 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
     // COMMON_KEYS (checked by validate_payload alongside the family
     // list); these slices hold the family-specific declarations.
     const INCIDENT: &[&str] = &[
-        "title", "category", "subcategory", "impact", "urgency", "priority", "reporterId",
-        "reportedForId", "assigneeId", "assignmentGroup", "fromAssigneeId", "assignedBy",
-        "fromPriority", "toPriority", "escalatedBy", "declaredBy", "managerId", "clearedBy",
-        "commentId", "authorId", "visibility", "kind", "linkType", "fromIncidentId",
-        "toIncidentId", "targetIncidentId", "targetIncidentNumber", "fromIncidentNumber",
-        "toIncidentNumber", "incidentId", "incidentNumber", "added", "removed", "watchers",
-        "links", "attachments", "fileName", "sizeBytes", "contentHash", "externalRef",
-        "uploadedBy", "uploadedAt", "duplicateOfId", "changeId", "resolutionCode",
-        "pendingReason", "slaPolicyId", "configurationItemId", "assignmentGroup",
+        "title",
+        "category",
+        "subcategory",
+        "impact",
+        "urgency",
+        "priority",
+        "reporterId",
+        "reportedForId",
+        "assigneeId",
+        "assignmentGroup",
+        "fromAssigneeId",
+        "assignedBy",
+        "fromPriority",
+        "toPriority",
+        "escalatedBy",
+        "declaredBy",
+        "managerId",
+        "clearedBy",
+        "commentId",
+        "authorId",
+        "visibility",
+        "kind",
+        "linkType",
+        "fromIncidentId",
+        "toIncidentId",
+        "targetIncidentId",
+        "targetIncidentNumber",
+        "fromIncidentNumber",
+        "toIncidentNumber",
+        "incidentId",
+        "incidentNumber",
+        "added",
+        "removed",
+        "watchers",
+        "links",
+        "attachments",
+        "fileName",
+        "sizeBytes",
+        "contentHash",
+        "externalRef",
+        "uploadedBy",
+        "uploadedAt",
+        "duplicateOfId",
+        "changeId",
+        "resolutionCode",
+        "pendingReason",
+        "slaPolicyId",
+        "configurationItemId",
+        "assignmentGroup",
     ];
     const CHANGE: &[&str] = &[
-        "title", "changeType", "type", "origin", "templateId", "templateVersion",
-        "deviationFromTemplate", "linkedIncidentIds", "linkedProblemIds", "linkedRequestIds",
-        "preApprovedBy", "approvalPolicyId", "riskLevel", "riskAssessment", "impactAssessment",
-        "implementationPlan", "verificationPlan", "backoutPlan", "configurationItemIds",
-        "scheduledStart", "scheduledEnd", "windowTimezone", "requesterId", "approvalId",
-        "approvers", "assessedBy", "decidedBy", "revokedBy", "expiredAt", "conflicts",
-        "conflictsOverridden", "cancelledBy", "reasonCode", "closedBy", "closureCode",
-        "revalidationRequired", "approvalStep", "checks", "name", "passed", "failedChecks", "verifiedBy",
-        "executedBy", "failureKind", "executor", "retrospective", "policyViolation", "kind",
-        "runAt", "runBy", "notSupported", "diff", "backupRef", "completedBy", "startedBy",
-        "targetId", "targetType", "linkId", "executionId", "precheckId", "verificationId",
-        "rollbackReason", "summary", "stepPosition", "stepTitle", "outcome",
+        "title",
+        "changeType",
+        "type",
+        "origin",
+        "templateId",
+        "templateVersion",
+        "deviationFromTemplate",
+        "linkedIncidentIds",
+        "linkedProblemIds",
+        "linkedRequestIds",
+        "preApprovedBy",
+        "approvalPolicyId",
+        "riskLevel",
+        "riskAssessment",
+        "impactAssessment",
+        "implementationPlan",
+        "verificationPlan",
+        "backoutPlan",
+        "configurationItemIds",
+        "scheduledStart",
+        "scheduledEnd",
+        "windowTimezone",
+        "requesterId",
+        "approvalId",
+        "approvers",
+        "assessedBy",
+        "decidedBy",
+        "revokedBy",
+        "expiredAt",
+        "conflicts",
+        "conflictsOverridden",
+        "cancelledBy",
+        "reasonCode",
+        "closedBy",
+        "closureCode",
+        "revalidationRequired",
+        "approvalStep",
+        "checks",
+        "name",
+        "passed",
+        "failedChecks",
+        "verifiedBy",
+        "executedBy",
+        "failureKind",
+        "executor",
+        "retrospective",
+        "policyViolation",
+        "kind",
+        "runAt",
+        "runBy",
+        "notSupported",
+        "diff",
+        "backupRef",
+        "completedBy",
+        "startedBy",
+        "targetId",
+        "targetType",
+        "linkId",
+        "executionId",
+        "precheckId",
+        "verificationId",
+        "rollbackReason",
+        "summary",
+        "stepPosition",
+        "stepTitle",
+        "outcome",
     ];
     const PROBLEM_REQUEST: &[&str] = &[
-        "title", "lifecycleState", "linkedIncidentIds", "assigneeId", "causeCategory",
-        "knownErrorId", "workaround", "catalogItemId", "catalogItemVersion", "requesterId",
-        "requestedForId", "approvalId", "taskIds", "evidence", "fulfilmentEvidence",
-        "fulfilledBy", "fulfilmentNote", "taskId", "taskTitle", "taskState", "dependsOn",
-        "skippedReason", "commentId", "authorId", "visibility", "fileName", "sizeBytes",
-        "contentHash", "externalRef", "uploadedBy", "attachmentId", "actionItemId",
-        "actionItemTitle", "actionItemState", "evidenceKind", "evidenceRef", "linkedChangeId",
-        "linkedProblemId", "linkedIncidentId", "linkedRequestId", "rootCause", "analysis",
-        "identifiedBy", "resolution", "resolvedBy", "verifiedBy", "fromState", "toState",
+        "title",
+        "lifecycleState",
+        "linkedIncidentIds",
+        "assigneeId",
+        "causeCategory",
+        "knownErrorId",
+        "workaround",
+        "catalogItemId",
+        "catalogItemVersion",
+        "requesterId",
+        "requestedForId",
+        "approvalId",
+        "taskIds",
+        "evidence",
+        "fulfilmentEvidence",
+        "fulfilledBy",
+        "fulfilmentNote",
+        "taskId",
+        "taskTitle",
+        "taskState",
+        "dependsOn",
+        "skippedReason",
+        "commentId",
+        "authorId",
+        "visibility",
+        "fileName",
+        "sizeBytes",
+        "contentHash",
+        "externalRef",
+        "uploadedBy",
+        "attachmentId",
+        "actionItemId",
+        "actionItemTitle",
+        "actionItemState",
+        "evidenceKind",
+        "evidenceRef",
+        "linkedChangeId",
+        "linkedProblemId",
+        "linkedIncidentId",
+        "linkedRequestId",
+        "rootCause",
+        "analysis",
+        "identifiedBy",
+        "resolution",
+        "resolvedBy",
+        "verifiedBy",
+        "fromState",
+        "toState",
     ];
     const CMDB_CATALOG: &[&str] = &[
-        "ciClass", "ciId", "fromCiId", "toCiId", "type", "attributes", "matchRule",
-        "agreements", "conflicts", "conflictsCreated", "discoverySource", "incoming",
-        "incomingSource", "local", "outcome", "serialNumber", "assetTag", "site", "ci",
-        "chosenSource", "chosenValue", "conflictId", "resolution", "attribute", "itemId",
-        "dependsOn", "name", "field", "localValue", "externalValue", "ownership", "fromStatus",
-        "toStatus", "retiredBy", "retiredAt", "discoverySource", "confidence", "ownerId",
+        "ciClass",
+        "ciId",
+        "fromCiId",
+        "toCiId",
+        "type",
+        "attributes",
+        "matchRule",
+        "agreements",
+        "conflicts",
+        "conflictsCreated",
+        "discoverySource",
+        "incoming",
+        "incomingSource",
+        "local",
+        "outcome",
+        "serialNumber",
+        "assetTag",
+        "site",
+        "ci",
+        "chosenSource",
+        "chosenValue",
+        "conflictId",
+        "resolution",
+        "attribute",
+        "itemId",
+        "dependsOn",
+        "name",
+        "field",
+        "localValue",
+        "externalValue",
+        "ownership",
+        "fromStatus",
+        "toStatus",
+        "retiredBy",
+        "retiredAt",
+        "discoverySource",
+        "confidence",
+        "ownerId",
         "supersededBy",
-        "ownerGroup", "criticality", "className", "parentClass", "version",
+        "ownerGroup",
+        "criticality",
+        "className",
+        "parentClass",
+        "version",
     ];
     const SLA_APPROVAL_KNOWLEDGE: &[&str] = &[
-        "policyId", "target", "dueAt", "elapsedMinutes", "targetMinutes", "warnedAt",
-        "breachedAt", "calendarId", "calendarTimezone", "evaluatedAt", "note", "slaPolicyId",
-        "policyName", "targets", "approvalId", "approvers", "cabRequired", "quorumMet",
-        "expiredAt", "revokedBy", "publishedBy", "authorId", "linkedRecordIds", "reviewerId", "category",
-        "reviewDueAt", "feedbackId", "helpful", "assignmentGroup", "managerId", "warningPercent",
-        "warningThresholdPercent", "riskThresholdPercent", "pausedMinutes", "pauseStartedAt",
+        "policyId",
+        "target",
+        "dueAt",
+        "elapsedMinutes",
+        "targetMinutes",
+        "warnedAt",
+        "breachedAt",
+        "calendarId",
+        "calendarTimezone",
+        "evaluatedAt",
+        "note",
+        "slaPolicyId",
+        "policyName",
+        "targets",
+        "approvalId",
+        "approvers",
+        "cabRequired",
+        "quorumMet",
+        "expiredAt",
+        "revokedBy",
+        "publishedBy",
+        "authorId",
+        "linkedRecordIds",
+        "reviewerId",
+        "category",
+        "reviewDueAt",
+        "feedbackId",
+        "helpful",
+        "assignmentGroup",
+        "managerId",
+        "warningPercent",
+        "warningThresholdPercent",
+        "riskThresholdPercent",
+        "pausedMinutes",
+        "pauseStartedAt",
         "slaPaused",
-        "resumeAt", "entityId", "entityType",
+        "resumeAt",
+        "entityId",
+        "entityType",
     ];
     const SECURITY_NETWORK: &[&str] = &[
-        "username", "roles", "displayName", "service", "name", "address", "enabled",
-        "clientId", "secretId", "secretName", "rotatedAt", "kind", "reference", "groupId",
-        "members", "reasonCode", "sessionId", "actorId", "policyKind", "policyId", "policyName",
-        "mfaMethod", "lockoutMinutes", "failedAttempts", "threshold", "permissions",
+        "username",
+        "roles",
+        "displayName",
+        "service",
+        "name",
+        "address",
+        "enabled",
+        "clientId",
+        "secretId",
+        "secretName",
+        "rotatedAt",
+        "kind",
+        "reference",
+        "groupId",
+        "members",
+        "reasonCode",
+        "sessionId",
+        "actorId",
+        "policyKind",
+        "policyId",
+        "policyName",
+        "mfaMethod",
+        "lockoutMinutes",
+        "failedAttempts",
+        "threshold",
+        "permissions",
     ];
     const NOTIFICATION: &[&str] = &[
-        "recipientType", "recipientId", "subjectRef", "triggerEventType", "triggerEventId",
+        "recipientType",
+        "recipientId",
+        "subjectRef",
+        "triggerEventType",
+        "triggerEventId",
         "channel",
     ];
     const CUSTOMFIELD: &[&str] = &[
-        "definitionId", "fieldKey", "label", "fieldType", "recordType", "definitionVersion",
-        "checked", "valid", "invalidCount", "required", "options", "minValue", "maxValue",
+        "definitionId",
+        "fieldKey",
+        "label",
+        "fieldType",
+        "recordType",
+        "definitionVersion",
+        "checked",
+        "valid",
+        "invalidCount",
+        "required",
+        "options",
+        "minValue",
+        "maxValue",
         "deprecatedBy",
     ];
     // Per-type additions are folded into the family list; the match
@@ -348,9 +585,9 @@ fn scan_for_secrets(value: &Value) -> Result<(), ApiError> {
 /// insert, inside the domain transaction — a refusal rolls the whole
 /// transaction back.
 pub fn validate_payload(event_type: &str, payload: &Value) -> Result<(), ApiError> {
-    let obj = payload.as_object().ok_or_else(|| {
-        ApiError::validation("Event payload must be a JSON object")
-    })?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ApiError::validation("Event payload must be a JSON object"))?;
     let allowed = allowed_fields(event_type);
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) && !COMMON_KEYS.contains(&key.as_str()) {
@@ -371,13 +608,49 @@ pub fn validate_payload(event_type: &str, payload: &Value) -> Result<(), ApiErro
 
 /// Fields allowed on every event type, in addition to the family list.
 const COMMON_KEYS: &[&str] = &[
-    "id", "number", "version", "reason", "updatedBy", "recordId", "recordType", "entityId",
-    "entityType", "changes", "changedFields", "from", "to", "at", "state", "fromState",
-    "toState", "fromLifecycle", "toLifecycle", "fromLifecycleState", "toLifecycleState",
-    "deleted", "deletedBy", "createdBy", "createdAt", "updatedAt", "action", "operation",
-    "status", "result", "resolvedBy", "closedBy", "cancelledBy", "reopenedBy", "requestedBy",
-    "changeId", "changeNumber", "reopenCount", "resolutionCode", "decidedBy", "fieldKey",
-    "definitionId", "definitionVersion",
+    "id",
+    "number",
+    "version",
+    "reason",
+    "updatedBy",
+    "recordId",
+    "recordType",
+    "entityId",
+    "entityType",
+    "changes",
+    "changedFields",
+    "from",
+    "to",
+    "at",
+    "state",
+    "fromState",
+    "toState",
+    "fromLifecycle",
+    "toLifecycle",
+    "fromLifecycleState",
+    "toLifecycleState",
+    "deleted",
+    "deletedBy",
+    "createdBy",
+    "createdAt",
+    "updatedAt",
+    "action",
+    "operation",
+    "status",
+    "result",
+    "resolvedBy",
+    "closedBy",
+    "cancelledBy",
+    "reopenedBy",
+    "requestedBy",
+    "changeId",
+    "changeNumber",
+    "reopenCount",
+    "resolutionCode",
+    "decidedBy",
+    "fieldKey",
+    "definitionId",
+    "definitionVersion",
 ];
 
 // ---------------------------------------------------------------------------
@@ -385,7 +658,7 @@ const COMMON_KEYS: &[&str] = &[
 // ---------------------------------------------------------------------------
 
 /// Actor JSON for an attempted username (login success/failure/
- /// lockout happen before any session exists).
+/// lockout happen before any session exists).
 pub fn actor_for_username(username: &str) -> Value {
     json!({"type": "user", "id": username, "roles": []})
 }
@@ -501,7 +774,9 @@ pub fn list_events(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     let limit = p_opt_i64(params, "limit").unwrap_or(50).clamp(1, 200);
     let offset = p_opt_i64(params, "offset").unwrap_or(0).max(0);
-    sql.push_str(&format!(" ORDER BY created_at DESC, aggregate_sequence DESC LIMIT {limit} OFFSET {offset}"));
+    sql.push_str(&format!(
+        " ORDER BY created_at DESC, aggregate_sequence DESC LIMIT {limit} OFFSET {offset}"
+    ));
     let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
     let arg_refs: Vec<&dyn rusqlite::types::ToSql> = args
         .iter()
@@ -512,7 +787,10 @@ pub fn list_events(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(outbox_envelope(&r.map_err(ApiError::from)?, &engine.instance_id));
+        out.push(outbox_envelope(
+            &r.map_err(ApiError::from)?,
+            &engine.instance_id,
+        ));
     }
     Ok(json!({"events": out, "limit": limit, "offset": offset}))
 }
@@ -574,6 +852,22 @@ pub fn list_schemas(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
 /// `events.schema.get` — one schema by event type (+ optional
 /// version, default 1). An unregistered type/version is a
 /// `NOT_FOUND`-style validation refusal, never a synthesized schema.
+/// Declared payload fields for an event type: the family slice plus
+/// the cross-family COMMON_KEYS, i.e. exactly the set
+/// `validate_payload` accepts. Returning only the family slice would
+/// under-declare the schema (e.g. `number` is a COMMON_KEY, so
+/// `itsm.incident.created` accepts it but the family slice omits it).
+fn declared_fields(event_type: &str) -> Vec<String> {
+    let mut out: Vec<String> = allowed_fields(event_type)
+        .iter()
+        .chain(COMMON_KEYS.iter())
+        .map(|s| s.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn get_schema(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(params, "events.schema.get", Some(PERM_EVENTS_READ))?;
     let event_type = p_str(params, "eventType")?.to_string();
@@ -605,7 +899,7 @@ pub fn get_schema(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     Ok(json!({
         "eventType": event_type, "version": version, "schemaId": schema_id,
         "compatibility": compatibility, "createdAt": created_at, "supersededBy": superseded_by,
-        "fields": allowed_fields(&event_type),
+        "fields": declared_fields(&event_type),
     }))
 }
 
@@ -614,8 +908,11 @@ pub fn get_schema(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 // ---------------------------------------------------------------------------
 
 /// Counts + lag for the outbox, shared by `itsm.outbox.status` and
-/// `health.list`.
-pub fn outbox_stats(conn: &Connection) -> (i64, i64, i64, i64, Option<(String, String, String)>) {
+/// `health.list`. The tuple is (pending, dispatched, failed,
+/// dead_letter, oldest-pending (event_id, event_type, occurred_at)).
+type OutboxCounts = (i64, i64, i64, i64, Option<(String, String, String)>);
+
+pub fn outbox_stats(conn: &Connection) -> OutboxCounts {
     let count = |status: &str| -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM itsm_outbox WHERE status = ?1",
@@ -743,7 +1040,10 @@ pub fn outbox_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(outbox_envelope(&r.map_err(ApiError::from)?, &engine.instance_id));
+        out.push(outbox_envelope(
+            &r.map_err(ApiError::from)?,
+            &engine.instance_id,
+        ));
     }
     // Shape preserved from Step 2 (bare array) so existing callers
     // and tests keep working; limit/offset are applied server-side.
@@ -755,11 +1055,9 @@ pub fn outbox_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 // ---------------------------------------------------------------------------
 
 fn kafka_configured(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM kafka_config",
-        [],
-        |r| r.get::<_, i64>(0),
-    )
+    conn.query_row("SELECT COUNT(*) FROM kafka_config", [], |r| {
+        r.get::<_, i64>(0)
+    })
     .unwrap_or(0)
         > 0
 }
@@ -790,10 +1088,7 @@ fn ensure_deliveries(conn: &Connection, event_id: &str) -> Result<(), ApiError> 
 fn backoff_delay_secs(event_id: &str, attempts: i64) -> i64 {
     let base = 1i64 << attempts.saturating_sub(1).min(6);
     let base = base.min(BACKOFF_CAP_SECS);
-    let hash: i64 = event_id
-        .bytes()
-        .fold(0i64, |a, b| a.wrapping_add(b as i64))
-        + attempts;
+    let hash: i64 = event_id.bytes().fold(0i64, |a, b| a.wrapping_add(b as i64)) + attempts;
     base + (hash.rem_euclid(3))
 }
 
@@ -828,9 +1123,8 @@ fn process_delivery(engine: &Engine, row: &OutboxRow, consumer: &str) -> Deliver
                     ))
                 }
             };
-            let envelope =
-                serde_json::to_string(&outbox_envelope(row, &engine.instance_id))
-                    .unwrap_or_default();
+            let envelope = serde_json::to_string(&outbox_envelope(row, &engine.instance_id))
+                .unwrap_or_default();
             match NoopProducer.publish(topic, &row.aggregate_id, &envelope) {
                 Ok(()) => DeliveryOutcome::Ok,
                 Err(e) => DeliveryOutcome::Retryable(e.to_string()),
@@ -975,9 +1269,7 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                             params![now2, event_id, consumer],
                         )
                         .map_err(ApiError::from)?;
-                    let entry = per_consumer
-                        .entry(consumer.to_string())
-                        .or_insert(json!(0));
+                    let entry = per_consumer.entry(consumer.to_string()).or_insert(json!(0));
                     let n = entry.as_i64().unwrap_or(0) + 1;
                     *entry = json!(n);
                 }
@@ -1150,7 +1442,9 @@ pub fn outbox_replay(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let limit = p_opt_i64(params, "limit")
         .unwrap_or(MAX_REPLAY_BATCH)
         .clamp(1, MAX_REPLAY_BATCH);
-    let mut sql = "SELECT event_id FROM itsm_outbox WHERE status IN ('dispatched', 'failed', 'dead_letter')".to_string();
+    let mut sql =
+        "SELECT event_id FROM itsm_outbox WHERE status IN ('dispatched', 'failed', 'dead_letter')"
+            .to_string();
     let mut args: Vec<String> = Vec::new();
     if let Some(a) = p_opt_str(params, "aggregateId") {
         sql.push_str(" AND aggregate_id = ?");
@@ -1204,7 +1498,9 @@ pub fn outbox_replay(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         "success",
         &format!("replayed {} events: {reason}", ids.len()),
     );
-    Ok(json!({"replayed": ids, "replayedCount": ids.len(), "note": "Same event_ids re-emitted; idempotent consumers dedupe naturally."}))
+    Ok(
+        json!({"replayed": ids, "replayedCount": ids.len(), "note": "Same event_ids re-emitted; idempotent consumers dedupe naturally."}),
+    )
 }
 
 /// `events.dlq.list` — dead-letter deliveries, filterable by
@@ -1350,9 +1646,9 @@ fn validate_condition(cond: &Value) -> Result<(), ApiError> {
             "Time-window / correlation conditions (e.g. 'N events of type T within W', 'event B within W after event A') are not supported by the Step 5 in-engine ECA rules engine: it evaluates one event at a time with no windowed state. They are a later shared-phase capability; use a single-event condition instead.",
         ));
     }
-    let obj = cond.as_object().ok_or_else(|| {
-        ApiError::validation("ECA condition must be a JSON object")
-    })?;
+    let obj = cond
+        .as_object()
+        .ok_or_else(|| ApiError::validation("ECA condition must be a JSON object"))?;
     if let Some(all) = obj.get("all") {
         let arr = all.as_array().ok_or_else(|| {
             ApiError::validation("ECA condition 'all' must be an array of conditions")
@@ -1376,12 +1672,11 @@ fn validate_condition(cond: &Value) -> Result<(), ApiError> {
         return Ok(());
     }
     // Leaf clause: {field, op, value?}
-    let field = obj
-        .get("field")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            ApiError::validation("ECA condition clause needs a 'field' (dot path over event fields or payload.*)")
-        })?;
+    let field = obj.get("field").and_then(|v| v.as_str()).ok_or_else(|| {
+        ApiError::validation(
+            "ECA condition clause needs a 'field' (dot path over event fields or payload.*)",
+        )
+    })?;
     let ok_field = field.starts_with("payload.")
         || matches!(
             field,
@@ -1445,9 +1740,11 @@ fn resolve_field(event: &Value, field: &str) -> Value {
 
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            x.as_f64().zip(y.as_f64()).map(|(x, y)| x == y).unwrap_or(false)
-        }
+        (Value::Number(x), Value::Number(y)) => x
+            .as_f64()
+            .zip(y.as_f64())
+            .map(|(x, y)| x == y)
+            .unwrap_or(false),
         _ => a == b,
     }
 }
@@ -1502,28 +1799,28 @@ fn eval_condition(cond: &Value, event: &Value) -> bool {
                 (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
                 _ => None,
             };
-            match (ord, op) {
-                (Some(std::cmp::Ordering::Less), "<" | "<=") => true,
-                (Some(std::cmp::Ordering::Equal), "<=" | ">=") => true,
-                (Some(std::cmp::Ordering::Greater), ">" | ">=") => true,
-                _ => false,
-            }
+            matches!(
+                (ord, op),
+                (Some(std::cmp::Ordering::Less), "<" | "<=")
+                    | (Some(std::cmp::Ordering::Equal), "<=" | ">=")
+                    | (Some(std::cmp::Ordering::Greater), ">" | ">=")
+            )
         }
         _ => false,
     }
 }
 
 fn validate_actions(actions: &Value) -> Result<(), ApiError> {
-    let arr = actions.as_array().ok_or_else(|| {
-        ApiError::validation("ECA actions must be a JSON array")
-    })?;
+    let arr = actions
+        .as_array()
+        .ok_or_else(|| ApiError::validation("ECA actions must be a JSON array"))?;
     if arr.is_empty() {
         return Err(ApiError::validation("ECA rule needs at least one action"));
     }
     for a in arr {
-        let obj = a.as_object().ok_or_else(|| {
-            ApiError::validation("ECA action must be a JSON object")
-        })?;
+        let obj = a
+            .as_object()
+            .ok_or_else(|| ApiError::validation("ECA action must be a JSON object"))?;
         match obj.get("type").and_then(|v| v.as_str()) {
             Some("sla.evaluate") => {}
             Some("notification.send") => {
@@ -1666,6 +1963,7 @@ fn execute_action(
                 chrono::Utc::now(),
                 &eca_session_ctx(),
                 row.correlation_id.as_deref(),
+                Some(&row.event_id),
             ) {
                 Ok(v) => (
                     true,
@@ -1685,7 +1983,8 @@ fn execute_action(
             if recipients.is_empty() {
                 return (
                     false,
-                    "notification.send: no recipients resolved from the triggering event payload".to_string(),
+                    "notification.send: no recipients resolved from the triggering event payload"
+                        .to_string(),
                 );
             }
             let subject_ref = match action.get("subjectRef") {
@@ -1723,9 +2022,15 @@ fn execute_action(
                     }
                 }
             }
-            (true, format!("notification.send: {sent} notification event(s)"))
+            (
+                true,
+                format!("notification.send: {sent} notification event(s)"),
+            )
         }
-        _ => (false, "unknown action type (rejected at rule-save time)".to_string()),
+        _ => (
+            false,
+            "unknown action type (rejected at rule-save time)".to_string(),
+        ),
     }
 }
 
@@ -1761,13 +2066,11 @@ pub fn run_eca_rules(engine: &Engine, row: &OutboxRow) -> Result<(), ApiError> {
             continue;
         }
         let started = std::time::Instant::now();
-        let condition: Value =
-            serde_json::from_str(&rule.condition_json).unwrap_or(json!({}));
+        let condition: Value = serde_json::from_str(&rule.condition_json).unwrap_or(json!({}));
         let matched = eval_condition(&condition, &event);
         let mut outcomes: Vec<Value> = Vec::new();
         if matched {
-            let actions: Value =
-                serde_json::from_str(&rule.actions_json).unwrap_or(json!([]));
+            let actions: Value = serde_json::from_str(&rule.actions_json).unwrap_or(json!([]));
             if let Some(arr) = actions.as_array() {
                 for action in arr {
                     let (ok, detail) = execute_action(engine, action, row, &event);
@@ -1863,11 +2166,25 @@ pub fn create_rule(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .unwrap_or(true);
     let now = now_str();
     let r = engine.conn.execute(
-        &format!("INSERT INTO eca_rules({ECA_RULE_COLS}) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
-        params![id, name, trigger, condition.to_string(), actions.to_string(), if enabled { 1 } else { 0 }, ctx.username, now, now],
+        &format!(
+            "INSERT INTO eca_rules({ECA_RULE_COLS}) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+        ),
+        params![
+            id,
+            name,
+            trigger,
+            condition.to_string(),
+            actions.to_string(),
+            if enabled { 1 } else { 0 },
+            ctx.username,
+            now,
+            now
+        ],
     );
     if r.is_err() {
-        return Err(ApiError::validation(format!("ECA rule already exists: {id}")));
+        return Err(ApiError::validation(format!(
+            "ECA rule already exists: {id}"
+        )));
     }
     engine
         .conn
@@ -1969,9 +2286,7 @@ pub fn test_rule(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         let trigger = inline
             .get("triggerEventType")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ApiError::validation("Inline rule needs triggerEventType")
-            })?;
+            .ok_or_else(|| ApiError::validation("Inline rule needs triggerEventType"))?;
         if trigger != row.event_type {
             return Ok(json!({
                 "ruleId": Value::Null, "eventId": event_id,
@@ -2039,11 +2354,11 @@ pub fn kafka_status(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         .map_err(ApiError::from)?;
     match row {
         None => Ok(json!({
-            "state": "not-configured", "configured": false,
+            "state": crate::kafka::KafkaHealth::NotConfigured.as_str(), "configured": false,
             "note": "No Kafka broker is configured. Local operation is unaffected; events accumulate in the outbox.",
         })),
         Some((broker, tls, mechanism, username, secret_ref)) => Ok(json!({
-            "state": "configured-no-client", "configured": true,
+            "state": crate::kafka::NoopProducer.health().as_str(), "configured": true,
             "broker": broker, "tls": tls != 0,
             "saslMechanism": mechanism, "saslUsername": username,
             "passwordSecretRef": secret_ref,
@@ -2063,15 +2378,15 @@ pub fn kafka_configure(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "broker must be host:port (no URL scheme)",
         ));
     }
-    let (host, port) = broker.split_once(':').ok_or_else(|| {
-        ApiError::validation("broker must be host:port")
-    })?;
+    let (host, port) = broker
+        .split_once(':')
+        .ok_or_else(|| ApiError::validation("broker must be host:port"))?;
     if host.trim().is_empty() {
         return Err(ApiError::validation("broker host must not be empty"));
     }
-    let port: u16 = port.parse().map_err(|_| {
-        ApiError::validation("broker port must be a number 1-65535")
-    })?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| ApiError::validation("broker port must be a number 1-65535"))?;
     if port == 0 {
         return Err(ApiError::validation("broker port must be 1-65535"));
     }

@@ -1106,7 +1106,6 @@ pub const MIGRATION_V6_SQL: &str = r#"
 ALTER TABLE itsm_request_tasks ADD COLUMN skipped_reason TEXT;
 "#;
 
-
 /// ITSM Step 5 — universal event envelope + schema registry, dispatcher
 /// / DLQ, ECA rules, Kafka config (Track A).
 ///
@@ -1906,7 +1905,11 @@ mod tests {
         run_migrations_with(
             &mut conn,
             &[
-                MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], MIGRATIONS[4],
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
                 MIGRATIONS[5],
             ],
         )
@@ -2043,7 +2046,10 @@ mod tests {
         .unwrap();
         assert_eq!(applied, vec![8]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@ use std::fmt;
 /// dispatcher: [`KafkaError::NotConfigured`] and
 /// [`KafkaError::Unsupported`] are terminal (no retry storm), network /
 /// broker errors are retryable.
+// The variants a real producer will construct are part of the
+// producer contract (see the trait below); the NoopProducer only ever
+// yields NoClient, so dead-code is expected for the rest in this phase.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KafkaError {
     /// No broker is configured.
@@ -54,6 +58,7 @@ impl std::error::Error for KafkaError {}
 /// Health of a Kafka producer, in the vocabulary `events.kafka.status`
 /// reports. `Connected` is unreachable in this phase (no client crate);
 /// it exists so a future real producer can report it honestly.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KafkaHealth {
     NotConfigured,

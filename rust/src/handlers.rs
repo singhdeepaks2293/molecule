@@ -1595,8 +1595,8 @@ fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     // Role change or deactivation revokes the user's sessions
     // (contract) — read the ids first so each gets its own event.
-    let must_revoke = new_roles.is_some()
-        || matches!(new_status.as_deref(), Some(s) if s != "active");
+    let must_revoke =
+        new_roles.is_some() || matches!(new_status.as_deref(), Some(s) if s != "active");
     let revoked = if must_revoke {
         active_session_ids(engine, &username, None)?
     } else {
@@ -2111,7 +2111,9 @@ fn sessions_revoke_all(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             let revoked: Vec<(String, String)> = {
                 let mut stmt = engine
                     .conn
-                    .prepare("SELECT id, username FROM sessions WHERE id != ?1 AND state = 'active'")
+                    .prepare(
+                        "SELECT id, username FROM sessions WHERE id != ?1 AND state = 'active'",
+                    )
                     .map_err(ApiError::from)?;
                 let rows = stmt
                     .query_map(params![ctx.id], |r| {
@@ -2326,9 +2328,7 @@ fn aaa_policy_create(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         )?;
         Ok(())
     });
-    if let Err(e) = r {
-        return Err(e);
-    }
+    r?;
     let _ = engine.audit(&ctx.username, "aaa.policies.create", &name, "success", "");
     Ok(
         json!({"id": id, "name": name, "description": description, "rules": rules, "createdBy": ctx.username}),
@@ -3365,9 +3365,7 @@ fn secrets_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         )?;
         Ok(())
     });
-    if let Err(e) = r {
-        return Err(e);
-    }
+    r?;
     let _ = engine.audit(&ctx.username, "aaa.secrets.create", &name, "success", "");
     Ok(
         json!({"id": id, "name": name, "kind": kind, "reference": reference, "createdBy": ctx.username}),
@@ -3387,11 +3385,9 @@ fn secrets_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .map_err(ApiError::from)?;
     let secret_name: Option<String> = engine
         .conn
-        .query_row(
-            "SELECT name FROM secrets WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT name FROM secrets WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(ApiError::from)?;
     let rotated_at = now_str();
@@ -3432,11 +3428,9 @@ fn secrets_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let id = p_str(params, "id")?.to_string();
     let secret_name: Option<String> = engine
         .conn
-        .query_row(
-            "SELECT name FROM secrets WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT name FROM secrets WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(ApiError::from)?;
     let changed = in_tx(engine, |engine| {
