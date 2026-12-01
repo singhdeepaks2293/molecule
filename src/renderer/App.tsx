@@ -58,6 +58,8 @@ import { ChangeCalendarPage } from "./pages/ChangeCalendar";
 import { ChangeTemplatesPage } from "./pages/ChangeTemplates";
 import { CustomFieldsPage } from "./pages/CustomFields";
 import { OutboxPage } from "./pages/Outbox";
+import { EventsPage } from "./pages/Events";
+import { EcaRulesPage } from "./pages/EcaRules";
 
 /** Authenticated session, held in memory only — never persisted to
  *  localStorage or any other insecure browser storage (spec §27).
@@ -120,6 +122,8 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/change-templates": () => <ChangeTemplatesPage />,
   "/app/custom-fields": () => <CustomFieldsPage />,
   "/app/outbox": () => <OutboxPage />,
+  "/app/events": () => <EventsPage />,
+  "/app/eca-rules": () => <EcaRulesPage />,
 };
 
 /** Honest state for an unknown shell route: never silently render

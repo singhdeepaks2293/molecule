@@ -80,6 +80,8 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/change-templates", label: "Change Templates", icon: "▤" },
       { path: "/app/custom-fields", label: "Custom Fields", icon: "✎" },
       { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
+      { path: "/app/events", label: "Event Stream", icon: "◫" },
+      { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
     ],
   },
 ];
