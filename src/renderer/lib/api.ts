@@ -62,6 +62,7 @@ import {
   type AddChangeWorkNoteRequest,
   type CancelChangeRequest,
   type ChangeCalendarResult,
+  type ChangePasswordResponse,
   type CloseChangeRequest,
   type DeleteChangeRequest,
   type DryRunChangeRequest,
@@ -260,6 +261,7 @@ export interface CurrentSession {
 let currentSession: CurrentSession | null = null;
 let pendingSessionId: string | null = null;
 let sessionExpiredHandler: (() => void) | null = null;
+let passwordChangeRequiredHandler: (() => void) | null = null;
 
 export function setSession(session: CurrentSession): void {
   currentSession = session;
@@ -299,9 +301,23 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
   sessionExpiredHandler = handler;
 }
 
+/**
+ * Step 13: fired when any engine call fails with
+ * PASSWORD_CHANGE_REQUIRED — the user's account was flagged (admin
+ * password reset or temporary password) after the session was
+ * created. The handler routes to the change-password page; the
+ * session itself stays valid for exactly that call.
+ */
+export function setPasswordChangeRequiredHandler(handler: (() => void) | null): void {
+  passwordChangeRequiredHandler = handler;
+}
+
 function noteSessionExpired<T>(res: ApiResult<T>): ApiResult<T> {
   if (!res.ok && res.error.code === "SESSION_EXPIRED") {
     sessionExpiredHandler?.();
+  }
+  if (!res.ok && res.error.code === "PASSWORD_CHANGE_REQUIRED") {
+    passwordChangeRequiredHandler?.();
   }
   return res;
 }
@@ -320,15 +336,32 @@ export interface RendererApi {
   mfaChallenge(req: Omit<MfaChallengeRequest, "sessionId"> & { sessionId?: string }): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
   logout(): Promise<ApiResult<null>>;
-  changePassword(req: { currentPassword: string; newPassword: string }): Promise<ApiResult<null>>;
+  /** Step 13: `{"changed": true}` is normalised to `null` by the
+   *  bridge on the full-session path; a LoginResponse is impossible
+   *  here because the caller already holds a full session. */
+  changePassword(req: { currentPassword: string; newPassword: string }): Promise<ApiResult<ChangePasswordResponse | null>>;
+  /**
+   * Step 13: the pending password-change path (login returned
+   * `passwordChangeRequired`). The pending session id comes from the
+   * login response (memory only); no current password is needed —
+   * the pending token proves the password was verified at login.
+   * Returns a LoginResponse (new session, or a fresh MFA pending
+   * session) or `{"changed": true}`.
+   */
+  changePasswordWithPending(req: { sessionId: string; newPassword: string }): Promise<ApiResult<ChangePasswordResponse>>;
   setupMfa(): Promise<ApiResult<MfaSetupResponse>>;
   verifyMfaSetup(req: { code: string }): Promise<ApiResult<VerifyMfaSetupResponse>>;
   regenerateRecoveryCodes(password: string): Promise<ApiResult<RegenerateRecoveryCodesResponse>>;
-  /** Best-effort re-fetch of the session's roles/permissions from the engine. */
+  /** Re-fetch of the session's roles/permissions from the engine (Step 13: implemented as `auth.me`, no longer best-effort). */
   refreshSession(): Promise<boolean>;
   listUsers(): Promise<ApiResult<UserSummary[]>>;
   createUser(req: Omit<CreateUserRequest, "sessionId">): Promise<ApiResult<UserSummary>>;
   updateUser(req: Omit<UpdateUserRequest, "sessionId">): Promise<ApiResult<UserSummary>>;
+  /** Step 13: hard delete (another admin must do it; self-delete and last-admin delete are refused by the engine). */
+  deleteUser(username: string): Promise<ApiResult<null>>;
+  /** Step 13: admin password reset (temporary password + forced change) and admin MFA reset (clears enrolment). Both are for OTHER users. */
+  adminResetPassword(req: { username: string; newPassword: string; mustChangePassword?: boolean }): Promise<ApiResult<null>>;
+  adminResetMfa(username: string): Promise<ApiResult<null>>;
   suspendUser(username: string): Promise<ApiResult<UserSummary>>;
   reactivateUser(username: string): Promise<ApiResult<UserSummary>>;
   revokeUserSessions(username: string): Promise<ApiResult<null>>;
@@ -374,6 +407,8 @@ export interface RendererApi {
   listAccounting(): Promise<ApiResult<AccountingRecord[]>>;
   listAccessDecisions(): Promise<ApiResult<AccessDecision[]>>;
   listSecurityEvents(): Promise<ApiResult<import("../../shared/ipc").SecurityEvent[]>>;
+  /** Step 13: acknowledge one security event (triage marker). */
+  acknowledgeSecurityEvent(id: string): Promise<ApiResult<import("../../shared/ipc").SecurityEvent>>;
   listSecrets(): Promise<ApiResult<SecretRef[]>>;
   createSecret(req: Omit<CreateSecretRequest, "sessionId">): Promise<ApiResult<SecretRef>>;
   rotateSecret(req: { id: string; value: string }): Promise<ApiResult<null>>;
@@ -1376,6 +1411,20 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     },
     changePassword: (req) =>
       authed(null, (s) => bridge!.changePassword({ sessionId: s, ...req })),
+    changePasswordWithPending: (req) => {
+      if (!bridge) {
+        return Promise.resolve(fail("AUTH_SERVICE_UNAVAILABLE", UNAVAILABLE));
+      }
+      if (!req.sessionId) {
+        return Promise.resolve(
+          fail<ChangePasswordResponse>(
+            "SESSION_EXPIRED",
+            "No pending password-change session. Please sign in again.",
+          ),
+        );
+      }
+      return bridge.changePassword(req).then(noteSessionExpired);
+    },
     setupMfa: () =>
       authed(
         { totpUri: "", totpSecret: "" },
@@ -1395,7 +1444,9 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       const res = await bridge.me({ sessionId: currentSession.sessionId });
       if (!res.ok) {
         if (res.error.code === "SESSION_EXPIRED") sessionExpiredHandler?.();
-        // auth.me is best-effort: the engine may not implement it yet.
+        if (res.error.code === "PASSWORD_CHANGE_REQUIRED") passwordChangeRequiredHandler?.();
+        // Step 13: auth.me is implemented in the engine, so a
+        // failure here is a real session problem, not a missing method.
         return false;
       }
       currentSession = {
@@ -1426,6 +1477,12 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     revokeUserSessions: (username) =>
       authed(null, (s) => bridge!.revokeUserSessions({ sessionId: s, username })),
+    deleteUser: (username) =>
+      authed(null, (s) => bridge!.deleteUser({ sessionId: s, username })),
+    adminResetPassword: (req) =>
+      authed(null, (s) => bridge!.adminResetPassword({ sessionId: s, ...req })),
+    adminResetMfa: (username) =>
+      authed(null, (s) => bridge!.adminResetMfa({ sessionId: s, username })),
     listRoles: () => authed<Role[]>([], (s) => bridge!.listRoles({ sessionId: s })),
     createRole: (req) =>
       authed({ name: req.name, description: req.description ?? "", permissions: req.permissions, builtin: false }, (s) =>
@@ -1543,6 +1600,11 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     listSecurityEvents: () =>
       authed<import("../../shared/ipc").SecurityEvent[]>([], (s) =>
         bridge!.listSecurityEvents({ sessionId: s }),
+      ),
+    acknowledgeSecurityEvent: (id) =>
+      authed<import("../../shared/ipc").SecurityEvent>(
+        { id, eventType: "", severity: "info", actor: "", detail: "", timestamp: "" },
+        (s) => bridge!.acknowledgeSecurityEvent({ sessionId: s, id }),
       ),
     listSecrets: () => authed<SecretRef[]>([], (s) => bridge!.listSecrets({ sessionId: s })),
     createSecret: (req) =>

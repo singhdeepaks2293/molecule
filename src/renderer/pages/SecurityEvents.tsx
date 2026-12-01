@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Badge,
+  Button,
   Card,
   FilterBar,
   FilterSelect,
@@ -13,11 +14,14 @@ import {
 } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
+import { useToast } from "../lib/toast";
 import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../shared/ipc";
 
 /** Engine events map onto the display shape. The engine classifies
  *  severity as info/warning/critical; `eventType` is the category and
- *  `detail` is the human-readable summary. */
+ *  `detail` is the human-readable summary. Step 13: an acknowledged
+ *  event carries `acknowledgedBy`/`acknowledgedAt` and shows as
+ *  Acknowledged. */
 function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
   return {
     id: e.id,
@@ -25,7 +29,9 @@ function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
     title: e.detail,
     source: e.actor ? `${e.eventType} · ${e.actor}` : e.eventType,
     timestamp: e.timestamp,
-    status: "Open",
+    status: e.acknowledgedBy ? "Acknowledged" : "Open",
+    acknowledgedBy: e.acknowledgedBy ?? null,
+    acknowledgedAt: e.acknowledgedAt ?? null,
   };
 }
 
@@ -38,6 +44,9 @@ interface SecurityEvent {
   source: string;
   timestamp: string;
   status: string;
+  /** Step 13: who acknowledged the event and when (null while Open). */
+  acknowledgedBy?: string | null;
+  acknowledgedAt?: string | null;
 }
 
 const SEVERITY_RANK: Record<Severity, number> = {
@@ -124,7 +133,8 @@ function formatDate(value: string): string {
 }
 
 export function SecurityEventsPage() {
-  const [previewRows] = useState<SecurityEvent[]>(
+  const { notify } = useToast();
+  const [previewRows, setPreviewRows] = useState<SecurityEvent[]>(
     isDesignPreview ? PREVIEW_EVENTS : [],
   );
   const [loading, setLoading] = useState(true);
@@ -163,6 +173,34 @@ export function SecurityEventsPage() {
       : sourceRows.filter((r) => r.severity === severityFilter);
   }, [sourceRows, severityFilter]);
 
+  /** Step 13: acknowledge is a triage marker, not a resolution —
+   *  the event stays in the record, with who/when recorded. */
+  const acknowledge = async (event: SecurityEvent) => {
+    if (isDesignPreview) {
+      setPreviewRows((prev) =>
+        prev.map((r) =>
+          r.id === event.id
+            ? {
+                ...r,
+                status: "Acknowledged",
+                acknowledgedBy: "preview-admin",
+                acknowledgedAt: new Date().toISOString(),
+              }
+            : r,
+        ),
+      );
+      notify("success", "Preview only — no backend change was made");
+      return;
+    }
+    const res = await getApi().acknowledgeSecurityEvent(event.id);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    setRealRows((prev) => prev.map((r) => (r.id === event.id ? engineEventToRow(res.data) : r)));
+    notify("success", `Event ${event.id} acknowledged.`);
+  };
+
   const columns: Column<SecurityEvent>[] = [
     {
       key: "severity",
@@ -188,17 +226,38 @@ export function SecurityEventsPage() {
       key: "status",
       header: "Status",
       render: (r) => (
-        <Badge
-          tone={
-            r.status === "Open"
-              ? "danger"
-              : r.status === "Acknowledged"
-                ? "warning"
-                : "ok"
-          }
+        <>
+          <Badge
+            tone={
+              r.status === "Open"
+                ? "danger"
+                : r.status === "Acknowledged"
+                  ? "warning"
+                  : "ok"
+            }
+          >
+            {r.status}
+          </Badge>
+          {r.acknowledgedBy ? (
+            <span className="form-note" style={{ display: "block" }}>
+              by {r.acknowledgedBy}
+              {r.acknowledgedAt ? ` · ${formatDate(r.acknowledgedAt)}` : ""}
+            </span>
+          ) : null}
+        </>
+      ),
+    },
+    {
+      key: "actions",
+      header: "Actions",
+      render: (r) => (
+        <Button
+          disabled={r.status !== "Open"}
+          title={r.status !== "Open" ? "This event is already acknowledged." : undefined}
+          onClick={() => void acknowledge(r)}
         >
-          {r.status}
-        </Badge>
+          Acknowledge
+        </Button>
       ),
     },
   ];
@@ -234,8 +293,8 @@ export function SecurityEventsPage() {
             Security events are classified by severity, stored by the backend,
             and written to the audit log. Critical events require review;
             nothing here auto-resolves an event or hides it from the record.
-            Acknowledging events is not available in this phase — the engine
-            has no method for it, so events are read-only here.
+            Acknowledging an event is a triage marker — the event stays in
+            the record with who acknowledged it and when.
           </p>
         </Card>
       </div>

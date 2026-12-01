@@ -17,18 +17,16 @@
  *   `AUTH_SERVICE_UNAVAILABLE` and offers a restart (one automatic
  *   restart attempt, then a manual restart via `app.restartEngine`).
  *   It never fakes a successful auth or any data.
+ * - Step 13 (A-D5): a heartbeat watchdog pings the engine every 30 s
+ *   while it is ready; a missed heartbeat is treated like a crash
+ *   (the wedged child is killed before the one automatic restart).
  * - Design-preview mode (`VITE_DESIGN_PREVIEW=1`) does NOT spawn the
  *   engine: the bridge answers with the old honest stub behaviour so
  *   the screens can be visually reviewed without a backend.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  type WriteStream,
-} from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { app } from "electron";
 import {
@@ -43,6 +41,7 @@ import {
   type SessionInfo,
   type UserSummary,
 } from "../shared/ipc";
+import { RotatingLog } from "./log-rotation";
 
 export const INSTANCE_ID = `local-${randomUUID().slice(0, 8)}`;
 export const APP_VERSION = "0.2.0-phase-c";
@@ -93,27 +92,101 @@ let stopping = false;
  * silently discarded. Lines are appended to
  * `<userData>/logs/engine.log` (created on first use); a failure to
  * open the log never breaks the engine.
+ *
+ * Step 13 (D-20): the log rotates at 10 MiB and keeps 5 files
+ * (`engine.log.1` … `engine.log.5`) via RotatingLog. Rotation never
+ * touches the audit chain — audit lives in SQLite, not in this log.
  */
-let engineLogStream: WriteStream | null = null;
-let engineLogFailed = false;
+let engineLog: RotatingLog | null = null;
 
 function engineLogLine(line: string): void {
-  if (engineLogFailed) return;
   try {
-    if (!engineLogStream) {
-      const dir = path.join(dataDir(), "logs");
-      mkdirSync(dir, { recursive: true });
-      engineLogStream = createWriteStream(path.join(dir, "engine.log"), {
-        flags: "a",
-      });
-      engineLogStream.on("error", () => {
-        engineLogFailed = true;
-      });
+    if (!engineLog) {
+      engineLog = new RotatingLog(path.join(dataDir(), "logs"), "engine.log");
     }
-    engineLogStream.write(line.endsWith("\n") ? line : `${line}\n`);
+    engineLog.write(line);
   } catch {
-    engineLogFailed = true;
+    // Logging must never break the engine.
   }
+}
+
+/**
+ * Step 13 — A-D5 heartbeat/watchdog. Track A observed the engine
+ * alive but not answering exactly once, never reproduced; the decided
+ * mechanism is a main-process heartbeat: while the engine is ready,
+ * `app.ping` is sent every HEARTBEAT_MS (default 30 s; the
+ * `MOLECULE_HEARTBEAT_MS` env override exists for tests) with a 5 s
+ * timeout. A missed heartbeat is treated exactly like a crash — one
+ * automatic restart (which kills the wedged child first), then the
+ * honest down state with a manual restart. A single wedged engine
+ * can therefore never leave the UI showing stale "ready" state for
+ * longer than one heartbeat interval plus the timeout.
+ */
+const HEARTBEAT_TIMEOUT_MS = 5000;
+const HEARTBEAT_INTERVAL_MS = (() => {
+  const raw = Number(process.env.MOLECULE_HEARTBEAT_MS);
+  if (Number.isFinite(raw) && raw >= 1000) return Math.floor(raw);
+  return 30000;
+})();
+
+let heartbeatTimer: NodeJS.Timeout | null = null;
+let heartbeatInFlight = false;
+
+function startHeartbeat(): void {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    if (heartbeatInFlight || engineState.status !== "ready" || !child) return;
+    heartbeatInFlight = true;
+    void callEngineRaw("app.ping", undefined, HEARTBEAT_TIMEOUT_MS).then((res) => {
+      heartbeatInFlight = false;
+      if (!res.ok) {
+        void handleCrash(
+          "The AAA engine stopped answering its health check (heartbeat timeout).",
+        );
+      }
+    });
+  }, HEARTBEAT_INTERVAL_MS);
+  // The interval must not keep the app alive on its own.
+  heartbeatTimer.unref?.();
+}
+
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  heartbeatInFlight = false;
+}
+
+/**
+ * Forcibly stop the current engine child (SIGTERM, then SIGKILL
+ * after a grace period). Used by the crash path, where the child may
+ * be wedged rather than dead — a clean stdin-EOF shutdown cannot be
+ * relied on there. `stopEngine` keeps its own gentler shutdown.
+ */
+async function terminateChild(): Promise<void> {
+  const proc = child;
+  child = null;
+  failPendingCalls();
+  if (!proc) return;
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    proc.once("exit", done);
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // Already gone.
+    }
+    setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Already gone.
+      }
+      // Give SIGKILL a moment, then resolve regardless.
+      setTimeout(done, 500);
+    }, 1000);
+  });
 }
 
 export function onEngineStatusChange(
@@ -249,7 +322,7 @@ function spawnEngine(): ChildProcessWithoutNullStreams | null {
     if (child !== proc) return;
     child = null;
     failPendingCalls();
-    handleCrash("The AAA engine failed to start.");
+    void handleCrash("The AAA engine failed to start.");
   });
   proc.on("exit", (code) => {
     if (child !== proc) return;
@@ -259,27 +332,33 @@ function spawnEngine(): ChildProcessWithoutNullStreams | null {
       setState("down", "Engine stopped.");
       return;
     }
-    handleCrash(
+    void handleCrash(
       `The AAA engine stopped unexpectedly${typeof code === "number" ? ` (exit code ${code})` : ""}.`,
     );
   });
   return proc;
 }
 
-function handleCrash(detail: string): void {
+async function handleCrash(detail: string): Promise<void> {
+  // A crash (or a wedged engine found by the heartbeat) stops the
+  // heartbeat first: the restart below re-arms it on success.
+  stopHeartbeat();
   if (!autoRestartAttempted) {
     autoRestartAttempted = true;
     setState("down", `${detail} Restarting the engine…`);
-    void startEngine().then((started) => {
-      if (!started) {
-        setState(
-          "down",
-          `${detail} Automatic restart failed. ${ENGINE_DOWN_MESSAGE}`,
-        );
-      }
-    });
+    // The child may be wedged rather than dead — kill it before
+    // spawning a replacement, or the new engine can never start.
+    await terminateChild();
+    const started = await startEngine();
+    if (!started) {
+      setState(
+        "down",
+        `${detail} Automatic restart failed. ${ENGINE_DOWN_MESSAGE}`,
+      );
+    }
     return;
   }
+  await terminateChild();
   setState("down", `${detail} ${ENGINE_DOWN_MESSAGE}`);
 }
 
@@ -294,22 +373,21 @@ export async function startEngine(): Promise<boolean> {
   // Health check: app.ping within the 5 s startup budget.
   const ping = await callEngineRaw("app.ping", undefined, ENGINE_START_TIMEOUT_MS);
   if (!ping.ok) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Already gone; the exit handler reports it.
-    }
-    child = null;
+    // The child may be wedged rather than dead — terminate it
+    // before reporting down, so no stray process is left behind.
+    await terminateChild();
     setState("down", `The AAA engine did not answer its health check. ${ENGINE_DOWN_MESSAGE}`);
     return false;
   }
   setState("ready", "Engine running.");
+  startHeartbeat();
   return true;
 }
 
 /** Stop the engine cleanly (stdin EOF, then SIGTERM). */
 export async function stopEngine(): Promise<void> {
   stopping = true;
+  stopHeartbeat();
   const proc = child;
   child = null;
   failPendingCalls();
@@ -412,9 +490,17 @@ function previewResult(method: string): ApiResult<unknown> {
     case "auth.verifyMfaSetup":
     case "auth.regenerateRecoveryCodes":
     case "auth.me":
+    case "auth.adminResetPassword":
+    case "auth.adminResetMfa":
       return fail(
         "AUTH_SERVICE_UNAVAILABLE",
         "Authentication service unavailable — design preview has no backend.",
+      );
+    case "users.delete":
+    case "aaa.securityEvents.acknowledge":
+      return fail(
+        "AUTH_SERVICE_UNAVAILABLE",
+        "Service unavailable — design preview has no backend.",
       );
     case "auth.logout":
       return ok(null);
@@ -590,7 +676,9 @@ async function setAppSettings(
  *  that the renderer contract models as `null`. Normalised here so
  *  the preload/api `null` types are truthful. */
 const NULL_RESULT_METHODS = new Set([
-  "auth.changePassword",
+  "auth.adminResetPassword",
+  "auth.adminResetMfa",
+  "users.delete",
   "users.revokeSessions",
   "roles.delete",
   "sessions.revoke",
@@ -682,6 +770,20 @@ export async function handleMethod(
         ...rest,
         ...(sharedSecret !== undefined ? { secret: sharedSecret } : {}),
       });
+    }
+    case "auth.changePassword": {
+      if (DESIGN_PREVIEW) return previewResult(method);
+      // Step 13: two shapes — `{"changed": true}` on the full-session
+      // path (normalised to null, as the renderer contract models
+      // it), and a LoginResponse on the pending password-change path
+      // (new session or fresh MFA pending session), which must pass
+      // through untouched so the login flow can complete.
+      const res = await callEngine(method, params);
+      if (res.ok && res.data && typeof res.data === "object") {
+        const data = res.data as Record<string, unknown>;
+        if (data.changed === true) return ok(null);
+      }
+      return res;
     }
     case "auth.logout": {
       // Logout must succeed locally even if the engine is down: the

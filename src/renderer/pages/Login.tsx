@@ -92,7 +92,7 @@ export function mapAuthError(code: ErrorCode): {
       return {
         state: "password-change-required",
         message:
-          "Your password must be changed before you can sign in. Use account recovery to set a new password.",
+          "Your password must be changed before you can sign in. You will be asked to choose a new password now.",
       };
     case "MFA_REQUIRED":
       return {
@@ -252,6 +252,21 @@ export function LoginPage({
         return;
       }
       if (res.ok) {
+        if (res.data.passwordChangeRequired) {
+          // Step 13: the account must change its password first
+          // (temporary password, or an admin reset). The pending
+          // session id is the single-use token for the change —
+          // stored in memory only, never "".
+          if (res.data.pendingSessionId) {
+            setPendingSessionId(res.data.pendingSessionId);
+            navigate("/change-password");
+            return;
+          }
+          setFormError(
+            "Your password must be changed, but the server did not return a pending session. Please try signing in again.",
+          );
+          return;
+        }
         if (res.data.mfaRequired) {
           // Phase C fix: the login response carries the pending session
           // id for the MFA challenge — stored in memory only, never "".

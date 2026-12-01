@@ -3,6 +3,7 @@ import {
   clearSession,
   getApi,
   isDesignPreview,
+  setPasswordChangeRequiredHandler,
   setSession as setApiSession,
   setSessionExpiredHandler,
   type CurrentSession,
@@ -14,6 +15,7 @@ import { Button } from "./components/primitives";
 import { ConfirmDialog, EmptyState } from "./components/feedback";
 import { LoginPage } from "./pages/Login";
 import { MfaPage } from "./pages/Mfa";
+import { ChangePasswordPage } from "./pages/ChangePassword";
 import { FirstAdminPage } from "./pages/FirstAdmin";
 import { RecoveryPage } from "./pages/Recovery";
 import { Shell } from "./pages/Shell";
@@ -185,6 +187,17 @@ export function App() {
     return () => setSessionExpiredHandler(null);
   }, []);
 
+  // Step 13: a mid-session password-change flag (an admin reset the
+  // password after this session was created) routes to the change
+  // page instead of signing the user out — the session stays valid
+  // for exactly the change-password call.
+  useEffect(() => {
+    setPasswordChangeRequiredHandler(() => {
+      navigate("/change-password");
+    });
+    return () => setPasswordChangeRequiredHandler(null);
+  }, []);
+
   // A-D2: a dirty page form holds sidebar navigation; show the
   // discard dialog here (App level, above every page).
   useEffect(() => {
@@ -333,6 +346,8 @@ export function App() {
         <LoginPage onLogin={handleLogin} theme={theme} onThemeChange={changeTheme} notice={loginNotice} />
       ) : route === "/mfa" ? (
         <MfaPage onLogin={handleLogin} />
+      ) : route === "/change-password" ? (
+        <ChangePasswordPage onLogin={handleLogin} />
       ) : route === "/first-admin" ? (
         <FirstAdminPage onDone={() => navigate("/login")} />
       ) : route === "/recovery" ? (

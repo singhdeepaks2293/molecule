@@ -107,6 +107,9 @@ type UserFormValues = {
   password: string;
   role: string;
   status: string;
+  // NOTE: `mustChangePassword` is NOT a form field (useForm values
+  // are strings only) — it is local state in UserForm and appended
+  // to the submit payload. See the onSubmit wrapper below.
 };
 
 function UserForm({
@@ -118,8 +121,9 @@ function UserForm({
   initial: UserFormValues;
   editing: boolean;
   onClose: () => void;
-  onSubmit: (values: UserFormValues) => void;
+  onSubmit: (values: UserFormValues & { mustChangePassword: boolean }) => void;
 }) {
+  const [mustChangePassword, setMustChangePassword] = useState(true);
   const form = useForm<UserFormValues>({
     initialValues: initial,
     fields: {
@@ -146,7 +150,7 @@ function UserForm({
             minLength(12, "Initial password must be at least 12 characters."),
           ),
     },
-    onSubmit,
+    onSubmit: (values) => onSubmit({ ...values, mustChangePassword }),
   });
   const unsaved = useUnsavedChanges(form.dirty);
   const requestClose = () => unsaved.requestLeave(onClose);
@@ -164,14 +168,30 @@ function UserForm({
         />
         <TextField label="Display name" required {...form.fieldProps("displayName")} />
         {!editing ? (
-          <TextField
-            label="Initial password"
-            type="password"
-            allowShowHide
-            hint="At least 12 characters. The user changes it after first sign-in."
-            required
-            {...form.fieldProps("password")}
-          />
+          <>
+            <TextField
+              label="Initial password"
+              type="password"
+              allowShowHide
+              hint="At least 12 characters. The user changes it after first sign-in."
+              required
+              {...form.fieldProps("password")}
+            />
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={mustChangePassword}
+                onChange={(e) => setMustChangePassword(e.target.checked)}
+              />
+              <span>
+                Require a password change at next sign-in
+                <span className="form-note" style={{ display: "block" }}>
+                  On by default: a new account cannot be used until
+                  its password has been changed.
+                </span>
+              </span>
+            </label>
+          </>
         ) : null}
         <Select
           label="Role"
@@ -236,10 +256,18 @@ export function UsersPage() {
     | { kind: "suspend"; user: UserSummary }
     | { kind: "reactivate"; user: UserSummary }
     | { kind: "revoke-sessions"; user: UserSummary }
+    | { kind: "delete"; user: UserSummary }
+    | { kind: "reset-mfa"; user: UserSummary }
     | { kind: "suspend-selected"; usernames: string[] }
     | { kind: "revoke-selected"; usernames: string[] }
     | null
   >(null);
+  /** Step 13: admin password reset — a small dialog of its own,
+   *  because it needs a new temporary password. */
+  const [resetPasswordUser, setResetPasswordUser] = useState<UserSummary | null>(null);
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetMustChange, setResetMustChange] = useState(true);
+  const [resetPasswordError, setResetPasswordError] = useState("");
   /** Backend-driven permission: the engine enforces `user:admin`; the
    *  UI only disables the buttons (presentation, never authorization). */
   const canManageUsers = isDesignPreview || hasPermission("user:admin");
@@ -298,7 +326,7 @@ export function UsersPage() {
     setDialogOpen(true);
   };
 
-  const submitUser = async (values: UserFormValues) => {
+  const submitUser = async (values: UserFormValues & { mustChangePassword: boolean }) => {
     if (isDesignPreview) {
       const now = new Date().toISOString();
       if (editingUser) {
@@ -355,6 +383,7 @@ export function UsersPage() {
           password: values.password,
           displayName: values.displayName,
           roles: [values.role],
+          mustChangePassword: values.mustChangePassword,
         });
     if (!res.ok) {
       notify("error", res.error.message);
@@ -365,6 +394,36 @@ export function UsersPage() {
     await api.refreshSession();
     notify("success", editingUser ? `User ${res.data.username} updated.` : `User ${res.data.username} created.`);
     setDialogOpen(false);
+    await load();
+  };
+
+  const submitResetPassword = async () => {
+    if (!resetPasswordUser) return;
+    if (resetPassword.length < 12) {
+      setResetPasswordError("The temporary password must be at least 12 characters.");
+      return;
+    }
+    if (isDesignPreview) {
+      notify("success", "Preview only — no backend change was made");
+      setResetPasswordUser(null);
+      setResetPassword("");
+      return;
+    }
+    const res = await getApi().adminResetPassword({
+      username: resetPasswordUser.username,
+      newPassword: resetPassword,
+      mustChangePassword: resetMustChange,
+    });
+    if (!res.ok) {
+      setResetPasswordError(res.error.message);
+      return;
+    }
+    notify(
+      "success",
+      `Password reset for ${resetPasswordUser.username}. Give them the temporary password out of band — it is not shown again.`,
+    );
+    setResetPasswordUser(null);
+    setResetPassword("");
     await load();
   };
 
@@ -404,6 +463,20 @@ export function UsersPage() {
         case "revoke-selected":
           // No session data changes on this page; the action itself is preview-only.
           break;
+        case "delete":
+          setPreviewRows((prev) =>
+            prev.filter((u) => u.username !== confirmAction.user.username),
+          );
+          break;
+        case "reset-mfa":
+          setPreviewRows((prev) =>
+            prev.map((u) =>
+              u.username === confirmAction.user.username
+                ? { ...u, mfaEnabled: false }
+                : u,
+            ),
+          );
+          break;
       }
       notify("success", "Preview only — no backend change was made");
       setConfirmAction(null);
@@ -422,6 +495,12 @@ export function UsersPage() {
         break;
       case "revoke-sessions":
         res = await api.revokeUserSessions(action.user.username);
+        break;
+      case "delete":
+        res = await api.deleteUser(action.user.username);
+        break;
+      case "reset-mfa":
+        res = await api.adminResetMfa(action.user.username);
         break;
       case "suspend-selected":
         for (const username of action.usernames) {
@@ -457,6 +536,10 @@ export function UsersPage() {
         return `Reactivate user ${confirmAction.user.username}? They will be able to sign in again.`;
       case "revoke-sessions":
         return `Revoke all sessions for ${confirmAction.user.username}? They will have to sign in again.`;
+      case "delete":
+        return `Permanently delete user ${confirmAction.user.username}? Their account is removed; the audit trail keeps their username on past actions. This cannot be undone.`;
+      case "reset-mfa":
+        return `Reset MFA for ${confirmAction.user.username}? Their authenticator enrolment and recovery codes are cleared, and their sessions are revoked. They must enrol MFA again at next sign-in.`;
       case "suspend-selected":
         return `Suspend ${confirmAction.usernames.length} selected user(s)? They will not be able to sign in until reactivated.`;
       case "revoke-selected":
@@ -488,17 +571,22 @@ export function UsersPage() {
       key: "status",
       header: "Status",
       render: (r) => (
-        <Badge
-          tone={
-            r.status === "active"
-              ? "ok"
-              : r.status === "suspended"
-                ? "warning"
-                : "muted"
-          }
-        >
-          {r.status}
-        </Badge>
+        <>
+          <Badge
+            tone={
+              r.status === "active"
+                ? "ok"
+                : r.status === "suspended"
+                  ? "warning"
+                  : "muted"
+            }
+          >
+            {r.status}
+          </Badge>{" "}
+          {r.mustChangePassword ? (
+            <Badge tone="warning">Must change password</Badge>
+          ) : null}
+        </>
       ),
     },
     {
@@ -563,6 +651,59 @@ export function UsersPage() {
             }
           >
             Revoke sessions
+          </Button>{" "}
+          <Button
+            disabled={!canManageUsers || r.username === currentUsername}
+            title={
+              !canManageUsers
+                ? "Requires the user:admin permission."
+                : r.username === currentUsername
+                  ? "You cannot reset your own password here — use Change password in your account menu."
+                  : undefined
+            }
+            onClick={() => {
+              setResetPassword("");
+              setResetMustChange(true);
+              setResetPasswordError("");
+              setResetPasswordUser(r);
+            }}
+          >
+            Reset password
+          </Button>{" "}
+          <Button
+            disabled={!canManageUsers || r.username === currentUsername || !r.mfaEnabled}
+            title={
+              !canManageUsers
+                ? "Requires the user:admin permission."
+                : r.username === currentUsername
+                  ? "You cannot reset your own MFA here — use the MFA management page."
+                  : !r.mfaEnabled
+                    ? "MFA is not enabled for this user."
+                    : undefined
+            }
+            onClick={() => setConfirmAction({ kind: "reset-mfa", user: r })}
+          >
+            Reset MFA
+          </Button>{" "}
+          <Button
+            variant="danger"
+            disabled={
+              !canManageUsers ||
+              r.username === currentUsername ||
+              isLastActiveAdmin(r)
+            }
+            title={
+              !canManageUsers
+                ? "Requires the user:admin permission."
+                : r.username === currentUsername
+                  ? "You cannot delete your own account."
+                  : isLastActiveAdmin(r)
+                    ? lastAdminTitle(r)
+                    : undefined
+            }
+            onClick={() => setConfirmAction({ kind: "delete", user: r })}
+          >
+            Delete
           </Button>
         </>
       ),
@@ -728,7 +869,11 @@ export function UsersPage() {
             ? "Suspend user?"
             : confirmAction?.kind === "reactivate"
               ? "Reactivate user?"
-              : "Revoke sessions?"
+              : confirmAction?.kind === "delete"
+                ? "Delete user?"
+                : confirmAction?.kind === "reset-mfa"
+                  ? "Reset MFA?"
+                  : "Revoke sessions?"
         }
         description={confirmDescription()}
         confirmLabel={
@@ -737,11 +882,58 @@ export function UsersPage() {
             ? "Suspend"
             : confirmAction?.kind === "reactivate"
               ? "Reactivate"
-              : "Revoke sessions"
+              : confirmAction?.kind === "delete"
+                ? "Delete"
+                : confirmAction?.kind === "reset-mfa"
+                  ? "Reset MFA"
+                  : "Revoke sessions"
         }
         onConfirm={() => void runConfirmedAction()}
         onCancel={() => setConfirmAction(null)}
       />
+      {resetPasswordUser ? (
+        <Dialog
+          title={`Reset password for ${resetPasswordUser.username}`}
+          onClose={() => setResetPasswordUser(null)}
+        >
+          <p className="form-note">
+            Sets a temporary password and revokes all of the user&apos;s
+            sessions. Give the temporary password to the user out of
+            band — it is never shown again and never logged. With
+            &ldquo;require a password change&rdquo; on (default), they
+            must choose a new password at next sign-in.
+          </p>
+          <TextField
+            label="Temporary password"
+            type="password"
+            allowShowHide
+            hint="At least 12 characters."
+            value={resetPassword}
+            onChange={(e) => setResetPassword(e.target.value)}
+          />
+          {resetPasswordError ? (
+            <p className="form-error" role="alert">
+              {resetPasswordError}
+            </p>
+          ) : null}
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={resetMustChange}
+              onChange={(e) => setResetMustChange(e.target.checked)}
+            />
+            <span>Require a password change at next sign-in</span>
+          </label>
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <Button type="button" onClick={() => setResetPasswordUser(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" type="button" onClick={() => void submitResetPassword()}>
+              Reset password
+            </Button>
+          </div>
+        </Dialog>
+      ) : null}
     </div>
   );
 }
