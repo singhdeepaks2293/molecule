@@ -598,6 +598,492 @@ CREATE TABLE IF NOT EXISTS itsm_change_attachments (
 CREATE INDEX IF NOT EXISTS idx_itsm_change_attachments_change ON itsm_change_attachments(change_id);
 "#;
 
+/// Migration v4: ITSM Step 4 — problems, service requests, CMDB,
+/// service catalog, SLA evaluation, knowledge (Track A).
+///
+/// New tables only; no Step 2/3 table is altered, so a v3 database
+/// migrates forward with all incident/change data intact. Seeds:
+/// CMDB class definitions (D-04 bounded set + children), the 10
+/// network catalog items (domain model §3.3), two SLA calendars and
+/// two SLA policies. Never edit this string: its SHA-256 is recorded
+/// in `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V4_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS itsm_problems (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    lifecycle_state TEXT NOT NULL DEFAULT 'new',
+    approval_state TEXT NOT NULL DEFAULT 'not-required',
+    execution_state TEXT NOT NULL DEFAULT 'not-applicable',
+    verification_state TEXT NOT NULL DEFAULT 'not-verified',
+    owner_id TEXT,
+    assignment_group TEXT,
+    investigation_team_json TEXT NOT NULL DEFAULT '[]',
+    cause_category TEXT,
+    root_cause TEXT,
+    workaround TEXT,
+    known_error INTEGER NOT NULL DEFAULT 0,
+    impact_assessment TEXT,
+    trend_notes TEXT,
+    fix_change_id TEXT,
+    resolution_code TEXT,
+    resolution_notes TEXT,
+    resolved_at TEXT,
+    closed_at TEXT,
+    cancelled_reason TEXT,
+    reopen_count INTEGER NOT NULL DEFAULT 0,
+    review_cadence_days INTEGER NOT NULL DEFAULT 30,
+    next_review_at TEXT,
+    ci_ids_json TEXT NOT NULL DEFAULT '[]',
+    affected_services_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'api',
+    external_id TEXT,
+    origin_system TEXT NOT NULL DEFAULT 'molecule',
+    origin_instance TEXT NOT NULL DEFAULT '',
+    ownership TEXT NOT NULL DEFAULT 'molecule',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_problems_state ON itsm_problems(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_itsm_problems_owner ON itsm_problems(owner_id);
+CREATE TABLE IF NOT EXISTS itsm_problem_incidents (
+    id TEXT PRIMARY KEY,
+    problem_id TEXT NOT NULL REFERENCES itsm_problems(id),
+    incident_id TEXT NOT NULL REFERENCES itsm_incidents(id),
+    linked_by TEXT NOT NULL,
+    linked_at TEXT NOT NULL,
+    UNIQUE (problem_id, incident_id)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_problem_incidents_problem ON itsm_problem_incidents(problem_id);
+CREATE INDEX IF NOT EXISTS idx_itsm_problem_incidents_incident ON itsm_problem_incidents(incident_id);
+CREATE TABLE IF NOT EXISTS itsm_problem_action_items (
+    id TEXT PRIMARY KEY,
+    problem_id TEXT NOT NULL REFERENCES itsm_problems(id),
+    title TEXT NOT NULL,
+    owner_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    due_date TEXT,
+    evidence TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_problem_actions_problem ON itsm_problem_action_items(problem_id);
+CREATE TABLE IF NOT EXISTS itsm_problem_evidence (
+    id TEXT PRIMARY KEY,
+    problem_id TEXT NOT NULL REFERENCES itsm_problems(id),
+    kind TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_problem_evidence_problem ON itsm_problem_evidence(problem_id);
+CREATE TABLE IF NOT EXISTS itsm_problem_activities (
+    id TEXT PRIMARY KEY,
+    problem_id TEXT NOT NULL REFERENCES itsm_problems(id),
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_problem_activities_problem ON itsm_problem_activities(problem_id, created_at);
+CREATE TABLE IF NOT EXISTS itsm_problem_attachments (
+    id TEXT PRIMARY KEY,
+    problem_id TEXT NOT NULL REFERENCES itsm_problems(id),
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    external_ref TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itsm_requests (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    catalog_item_id TEXT,
+    catalog_item_version INTEGER,
+    request_type TEXT NOT NULL DEFAULT 'uncatalogued',
+    requester_id TEXT NOT NULL,
+    requested_for_id TEXT,
+    assignee_id TEXT,
+    assignment_group TEXT,
+    lifecycle_state TEXT NOT NULL DEFAULT 'submitted',
+    approval_state TEXT NOT NULL DEFAULT 'not-required',
+    execution_state TEXT NOT NULL DEFAULT 'not-executed',
+    verification_state TEXT NOT NULL DEFAULT 'not-verified',
+    approval_instance_id TEXT,
+    requested_fields_json TEXT NOT NULL DEFAULT '{}',
+    fulfilment_evidence TEXT,
+    cost REAL,
+    cost_currency TEXT,
+    due_date TEXT,
+    response_due_at TEXT,
+    fulfilment_due_at TEXT,
+    response_breached INTEGER NOT NULL DEFAULT 0,
+    fulfilment_breached INTEGER NOT NULL DEFAULT 0,
+    sla_paused INTEGER NOT NULL DEFAULT 0,
+    total_paused_minutes INTEGER NOT NULL DEFAULT 0,
+    sla_policy_id TEXT,
+    ci_ids_json TEXT NOT NULL DEFAULT '[]',
+    linked_change_id TEXT,
+    linked_incident_id TEXT,
+    cancelled_reason TEXT,
+    rejected_reason TEXT,
+    closed_reason TEXT,
+    reopen_count INTEGER NOT NULL DEFAULT 0,
+    fulfilled_at TEXT,
+    closed_at TEXT,
+    source TEXT NOT NULL DEFAULT 'api',
+    external_id TEXT,
+    origin_system TEXT NOT NULL DEFAULT 'molecule',
+    origin_instance TEXT NOT NULL DEFAULT '',
+    ownership TEXT NOT NULL DEFAULT 'molecule',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_requests_state ON itsm_requests(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_itsm_requests_requester ON itsm_requests(requester_id);
+CREATE INDEX IF NOT EXISTS idx_itsm_requests_catalog ON itsm_requests(catalog_item_id);
+CREATE TABLE IF NOT EXISTS itsm_request_tasks (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES itsm_requests(id),
+    position INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    owner_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    evidence TEXT,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (request_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_request_tasks_request ON itsm_request_tasks(request_id, position);
+CREATE TABLE IF NOT EXISTS itsm_request_activities (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES itsm_requests(id),
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_request_activities_request ON itsm_request_activities(request_id, created_at);
+CREATE TABLE IF NOT EXISTS itsm_request_attachments (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES itsm_requests(id),
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    external_ref TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itsm_approvals (
+    id TEXT PRIMARY KEY,
+    record_type TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    record_number TEXT,
+    policy_type TEXT NOT NULL,
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'pending',
+    current_step INTEGER NOT NULL DEFAULT 0,
+    deciders_json TEXT NOT NULL DEFAULT '[]',
+    delegations_json TEXT NOT NULL DEFAULT '[]',
+    expires_at TEXT,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT,
+    revoked_by TEXT,
+    revoked_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_approvals_record ON itsm_approvals(record_type, record_id, requested_at);
+CREATE TABLE IF NOT EXISTS itsm_approval_decisions (
+    id TEXT PRIMARY KEY,
+    approval_id TEXT NOT NULL REFERENCES itsm_approvals(id),
+    step_index INTEGER NOT NULL DEFAULT 0,
+    decider TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    delegated_from TEXT,
+    decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_approval_decisions_approval ON itsm_approval_decisions(approval_id, decided_at);
+CREATE TABLE IF NOT EXISTS itsm_cmdb_classes (
+    class_name TEXT PRIMARY KEY,
+    parent_class TEXT,
+    display_name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '[]',
+    allowed_relationships_json TEXT NOT NULL DEFAULT '[]',
+    lifecycle_states_json TEXT NOT NULL DEFAULT '["proposed","active","maintenance","decommissioned","superseded","cancelled"]',
+    abstract INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL DEFAULT 'system',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itsm_cmdb_cis (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 1,
+    ci_class TEXT NOT NULL,
+    ci_class_version INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    display_name TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'unknown',
+    operational_state TEXT NOT NULL DEFAULT 'in-service',
+    criticality TEXT NOT NULL DEFAULT 'medium',
+    owner_id TEXT,
+    owner_group TEXT,
+    site TEXT,
+    serial_number TEXT,
+    asset_tag TEXT,
+    discovery_source TEXT,
+    last_verified_at TEXT,
+    confidence TEXT NOT NULL DEFAULT 'unverified',
+    lifecycle_state TEXT NOT NULL DEFAULT 'proposed',
+    superseded_by_id TEXT,
+    source TEXT NOT NULL DEFAULT 'api',
+    external_id TEXT,
+    origin_system TEXT NOT NULL DEFAULT 'molecule',
+    origin_instance TEXT NOT NULL DEFAULT '',
+    ownership TEXT NOT NULL DEFAULT 'molecule',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_cis_class ON itsm_cmdb_cis(ci_class, name);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_cis_serial ON itsm_cmdb_cis(ci_class, serial_number);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_cis_asset ON itsm_cmdb_cis(asset_tag);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_cis_state ON itsm_cmdb_cis(lifecycle_state, status);
+CREATE TABLE IF NOT EXISTS itsm_cmdb_rels (
+    id TEXT PRIMARY KEY,
+    rel_type TEXT NOT NULL,
+    from_ci_id TEXT NOT NULL REFERENCES itsm_cmdb_cis(id),
+    to_ci_id TEXT NOT NULL REFERENCES itsm_cmdb_cis(id),
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (rel_type, from_ci_id, to_ci_id)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_rels_from ON itsm_cmdb_rels(from_ci_id, rel_type);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_rels_to ON itsm_cmdb_rels(to_ci_id, rel_type);
+CREATE TABLE IF NOT EXISTS itsm_cmdb_recon_conflicts (
+    id TEXT PRIMARY KEY,
+    ci_id TEXT NOT NULL REFERENCES itsm_cmdb_cis(id),
+    attribute TEXT NOT NULL,
+    values_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'open',
+    resolution_json TEXT,
+    source TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_by TEXT,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_cmdb_recon_ci ON itsm_cmdb_recon_conflicts(ci_id, state);
+CREATE TABLE IF NOT EXISTS itsm_catalog_items (
+    id TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    subcategory TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    owner_group TEXT,
+    support_group TEXT,
+    form_fields_json TEXT NOT NULL DEFAULT '[]',
+    approval_required INTEGER NOT NULL DEFAULT 0,
+    approval_policy_json TEXT NOT NULL DEFAULT '{}',
+    auto_approve_when_json TEXT,
+    fulfilment_type TEXT NOT NULL DEFAULT 'manual',
+    fulfilment_tasks_json TEXT NOT NULL DEFAULT '[]',
+    expected_duration_minutes INTEGER,
+    fulfilment_group TEXT,
+    cost REAL,
+    cost_currency TEXT,
+    sla_policy_id TEXT,
+    visible_to_roles_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deactivated_at TEXT,
+    deactivated_by TEXT,
+    PRIMARY KEY (id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_catalog_category ON itsm_catalog_items(category, active);
+CREATE TABLE IF NOT EXISTS itsm_sla_calendars (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    offset_minutes INTEGER NOT NULL DEFAULT 0,
+    dst_transitions_json TEXT NOT NULL DEFAULT '[]',
+    working_hours_json TEXT NOT NULL DEFAULT '{}',
+    holidays_json TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itsm_sla_policies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    response_minutes_json TEXT NOT NULL DEFAULT '{}',
+    resolution_minutes_json TEXT NOT NULL DEFAULT '{}',
+    fulfilment_minutes_json TEXT NOT NULL DEFAULT '{}',
+    calendar_id TEXT NOT NULL,
+    warning_percent INTEGER NOT NULL DEFAULT 75,
+    pause_on_pending_requester INTEGER NOT NULL DEFAULT 1,
+    escalation_json TEXT NOT NULL DEFAULT '{}',
+    active INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS itsm_sla_evaluations (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    due_at TEXT,
+    state TEXT NOT NULL DEFAULT 'active',
+    warned_at TEXT,
+    breached_at TEXT,
+    paused_total_minutes INTEGER NOT NULL DEFAULT 0,
+    pause_started_at TEXT,
+    evaluated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (entity_type, entity_id, target)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_sla_eval_entity ON itsm_sla_evaluations(entity_type, entity_id);
+CREATE TABLE IF NOT EXISTS itsm_knowledge_articles (
+    id TEXT PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    current_version INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'draft',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE TABLE IF NOT EXISTS itsm_knowledge_revisions (
+    id TEXT PRIMARY KEY,
+    article_id TEXT NOT NULL REFERENCES itsm_knowledge_articles(id),
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'general',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    visibility TEXT NOT NULL DEFAULT 'internal',
+    state TEXT NOT NULL DEFAULT 'draft',
+    author_id TEXT NOT NULL,
+    reviewer_id TEXT,
+    review_due_at TEXT,
+    published_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (article_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_kb_revisions_article ON itsm_knowledge_revisions(article_id, version);
+CREATE TABLE IF NOT EXISTS itsm_knowledge_links (
+    id TEXT PRIMARY KEY,
+    article_id TEXT NOT NULL REFERENCES itsm_knowledge_articles(id),
+    article_version INTEGER NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (article_id, target_type, target_id)
+);
+CREATE TABLE IF NOT EXISTS itsm_knowledge_feedback (
+    id TEXT PRIMARY KEY,
+    article_id TEXT NOT NULL REFERENCES itsm_knowledge_articles(id),
+    article_version INTEGER NOT NULL,
+    helpful INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_itsm_kb_feedback_article ON itsm_knowledge_feedback(article_id, article_version);
+INSERT OR IGNORE INTO itsm_cmdb_classes(class_name, parent_class, display_name, description, attributes_json, allowed_relationships_json, lifecycle_states_json, abstract, active, version, created_by, created_at, updated_at) VALUES
+('configuration-item', NULL, 'Configuration Item', 'Abstract root of all CI classes.', '[]', '[]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 1, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('hardware', 'configuration-item', 'Hardware', 'Abstract hardware parent.', '[]', '[]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 1, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('network-device', 'hardware', 'Network Device', 'Abstract network-device parent.', '[{"key":"managementIp","label":"Management IP","type":"ip-address","required":false},{"key":"model","label":"Model","type":"text","required":false},{"key":"osVersion","label":"OS version","type":"text","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 1, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('device', 'network-device', 'Device', 'D-04 class: a physical or logical network device.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('switch', 'device', 'Switch', 'Network switch.', '[{"key":"portCount","label":"Port count","type":"integer","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('router', 'device', 'Router', 'Network router.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('firewall', 'device', 'Firewall', 'Network firewall.', '[{"key":"policyVersion","label":"Policy version","type":"text","required":false},{"key":"haPeerId","label":"HA peer CI","type":"ci-reference","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('wireless-controller', 'device', 'Wireless Controller', 'Wireless LAN controller.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('access-point', 'device', 'Access Point', 'Wireless access point.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('server', 'hardware', 'Server', 'D-04 class: a physical or virtual compute host.', '[{"key":"managementIp","label":"Management IP","type":"ip-address","required":false},{"key":"osVersion","label":"OS version","type":"text","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('physical-server', 'server', 'Physical Server', 'Physical compute host.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('virtual-machine', 'server', 'Virtual Machine', 'Virtual compute host.', '[{"key":"hostId","label":"Host CI","type":"ci-reference","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('logical', 'configuration-item', 'Logical', 'Abstract logical parent.', '[]', '[]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 1, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('service', 'logical', 'Service', 'D-04 class: a logical business or IT service.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('network-service', 'service', 'Network Service', 'A technical service running on infrastructure (DNS, VPN, AAA).', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('service-offering', 'service', 'Service Offering', 'A catalog-backed service offering.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('network', 'configuration-item', 'Network', 'Abstract network-construct parent.', '[]', '[]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 1, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('link', 'network', 'Link', 'A circuit / interconnect.', '[{"key":"circuitId","label":"Circuit ID","type":"text","required":false},{"key":"bandwidthMbps","label":"Bandwidth (Mbps)","type":"integer","required":false},{"key":"carrier","label":"Carrier","type":"text","required":false},{"key":"endpointAId","label":"Endpoint A CI","type":"ci-reference","required":false},{"key":"endpointBId","label":"Endpoint B CI","type":"ci-reference","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('vlan', 'network', 'VLAN', 'A VLAN id at a site.', '[{"key":"vlanId","label":"VLAN ID","type":"integer","required":true,"minValue":1,"maxValue":4094},{"key":"siteId","label":"Site CI","type":"ci-reference","required":false},{"key":"subnetIds","label":"Subnet CIs","type":"text","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('subnet', 'network', 'Subnet', 'An IP subnet.', '[{"key":"cidr","label":"CIDR","type":"subnet","required":true},{"key":"gateway","label":"Gateway","type":"ip-address","required":false},{"key":"dhcpScope","label":"DHCP scope","type":"boolean","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('ip-address', 'network', 'IP Address', 'An allocated IP address.', '[{"key":"address","label":"Address","type":"ip-address","required":true},{"key":"expiry","label":"Expiry","type":"date","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('vpn-tunnel', 'network', 'VPN Tunnel', 'A VPN tunnel.', '[{"key":"peerAddress","label":"Peer address","type":"ip-address","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('application', 'logical', 'Application', 'D-04 class: a software application.', '[{"key":"version","label":"Version","type":"text","required":false}]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('business-application', 'application', 'Business Application', 'A business-facing application.', '[]', '["depends-on","hosted-on","connected-to","member-of"]', '["proposed","active","maintenance","decommissioned","superseded","cancelled"]', 0, 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO itsm_sla_calendars(id, name, timezone, offset_minutes, dst_transitions_json, working_hours_json, holidays_json, active, version, created_by, created_at, updated_at) VALUES
+('cal-24x7', '24x7', 'UTC', 0, '[]', '{}', '[]', 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('cal-business', 'Business hours (Asia/Kolkata)', 'Asia/Kolkata', 330, '[]', '{"1":[540,1020],"2":[540,1020],"3":[540,1020],"4":[540,1020],"5":[540,1020]}', '[]', 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO itsm_sla_policies(id, name, record_type, scope_json, response_minutes_json, resolution_minutes_json, fulfilment_minutes_json, calendar_id, warning_percent, pause_on_pending_requester, escalation_json, active, version, created_by, created_at, updated_at) VALUES
+('sla-incident-default', 'Default incident SLA', 'incident', '{}', '{"P1":15,"P2":30,"P3":60,"P4":240,"P5":480}', '{"P1":240,"P2":480,"P3":1440,"P4":4320,"P5":10080}', '{}', 'cal-24x7', 75, 1, '{"warningNotify":["assignment-group"],"breachNotify":["assignment-group","manager"]}', 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('sla-request-standard', 'Standard request SLA', 'request', '{}', '{"P1":60,"P2":120,"P3":240,"P4":480,"P5":1440}', '{}', '{"P1":240,"P2":480,"P3":1440,"P4":4320,"P5":10080}', 'cal-business', 75, 1, '{"warningNotify":["assignment-group"],"breachNotify":["assignment-group","manager"]}', 1, 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO itsm_catalog_items(id, version, name, description, category, subcategory, active, owner_group, support_group, form_fields_json, approval_required, approval_policy_json, auto_approve_when_json, fulfilment_type, fulfilment_tasks_json, expected_duration_minutes, fulfilment_group, cost, cost_currency, sla_policy_id, visible_to_roles_json, created_by, created_at, updated_at, deactivated_at, deactivated_by) VALUES
+('cat-vlan', 1, 'VLAN creation', 'Provision a VLAN id at a site, on the named switches.', 'network', 'vlan', 1, 'network-operations', 'network-operations', '[{"key":"vlan_id","label":"VLAN ID","type":"integer","required":true,"minValue":1,"maxValue":4094},{"key":"vlan_name","label":"VLAN name","type":"text","required":true},{"key":"sites","label":"Sites / switches","type":"text","required":true},{"key":"svi","label":"Create SVI","type":"boolean","required":false}]', 0, '{}', NULL, 'manual', '[{"title":"Verify no VLAN id collision in CMDB for the site"},{"title":"Create the VLAN on the named switches"},{"title":"Verify the VLAN is present on the named devices"}]', 120, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-firewall-rule', 1, 'Firewall rule', 'Add a firewall rule (source / destination / service / action). Temporary rules carry a real expiry date.', 'network', 'firewall', 1, 'network-operations', 'network-operations', '[{"key":"source","label":"Source","type":"text","required":true},{"key":"destination","label":"Destination","type":"text","required":true},{"key":"service","label":"Service / port","type":"text","required":true},{"key":"action","label":"Action","type":"enum","required":true,"options":["allow","deny"]},{"key":"expiry_date","label":"Expiry date (temporary rules)","type":"date","required":false},{"key":"justification","label":"Business justification","type":"text","required":true}]', 1, '{"type":"single","steps":[{"deciders":{"roles":["Approver"]}}],"expiryMinutes":4320}', NULL, 'manual', '[{"title":"Review business justification"},{"title":"Add the rule to the firewall policy"},{"title":"Verify the rule is present and note the hit-count baseline"},{"title":"Schedule expiry review when an expiry date is set"}]', 240, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-vpn-access', 1, 'VPN access', 'Grant VPN access to a user/device. MFA status is inherited from the auth policy.', 'network', 'vpn', 1, 'network-operations', 'network-operations', '[{"key":"user_id","label":"User","type":"user-reference","required":true},{"key":"device","label":"Device","type":"text","required":true},{"key":"expiry_date","label":"Expiry date","type":"date","required":false}]', 0, '{}', NULL, 'manual', '[{"title":"Confirm MFA status for the user"},{"title":"Add the user to the VPN group"},{"title":"Verify group membership"}]', 60, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-dns-dhcp', 1, 'DNS / DHCP change', 'Change a DNS record or DHCP scope value. Production-scope changes route via change management.', 'network', 'dns-dhcp', 1, 'network-operations', 'network-operations', '[{"key":"record","label":"Record or scope","type":"text","required":true},{"key":"old_value","label":"Old value","type":"text","required":true},{"key":"new_value","label":"New value","type":"text","required":true}]', 1, '{"type":"single","steps":[{"deciders":{"roles":["Approver"]}}],"expiryMinutes":4320}', NULL, 'manual', '[{"title":"Validate old and new values"},{"title":"Apply the DNS/DHCP change"},{"title":"Verify by forward/reverse lookup or observed lease"}]', 120, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-port-activation', 1, 'Port activation', 'Activate a switch port on a VLAN with 802.1X posture.', 'network', 'port', 1, 'network-operations', 'network-operations', '[{"key":"switch_ci_id","label":"Switch CI","type":"ci-reference","required":true},{"key":"port","label":"Port","type":"text","required":true},{"key":"vlan_id","label":"VLAN ID","type":"integer","required":true,"minValue":1,"maxValue":4094},{"key":"speed","label":"Speed / duplex","type":"enum","required":false,"options":["auto","10M","100M","1G","10G"]},{"key":"dot1x","label":"802.1X enabled","type":"boolean","required":false}]', 0, '{}', NULL, 'manual', '[{"title":"Verify the port and target VLAN"},{"title":"Configure the port"},{"title":"Verify the port is up, on the correct VLAN, with the expected auth state"}]', 60, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-ip-allocation', 1, 'IP allocation', 'Allocate an IP address from a subnet. Overlap with an existing allocation is a hard refusal.', 'network', 'ipam', 1, 'network-operations', 'network-operations', '[{"key":"subnet","label":"Subnet","type":"subnet","required":true},{"key":"address","label":"Requested address","type":"ip-address","required":true},{"key":"purpose","label":"Purpose","type":"text","required":true},{"key":"expiry_date","label":"Expiry date","type":"date","required":false}]', 0, '{}', NULL, 'manual', '[{"title":"Check for overlap with existing allocations in CMDB"},{"title":"Create the IpAddress CI for the allocation"},{"title":"Record the allocation against the subnet"}]', 60, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-wireless-access', 1, 'Wireless access', 'Grant wireless access (SSID, user/device, location, expiry).', 'network', 'wireless', 1, 'network-operations', 'network-operations', '[{"key":"ssid","label":"SSID","type":"text","required":true},{"key":"user_id","label":"User","type":"user-reference","required":true},{"key":"location","label":"Location","type":"text","required":true},{"key":"expiry_date","label":"Expiry date","type":"date","required":false}]', 0, '{}', NULL, 'manual', '[{"title":"Confirm the user and SSID"},{"title":"Add the user/device to the wireless access list"},{"title":"Verify association or controller record"}]', 60, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-circuit', 1, 'Circuit provisioning', 'Provision or change a carrier circuit (long-lead item).', 'network', 'circuit', 1, 'network-operations', 'network-operations', '[{"key":"carrier","label":"Carrier","type":"text","required":true},{"key":"circuit_id","label":"Circuit ID","type":"text","required":true},{"key":"bandwidth_mbps","label":"Bandwidth (Mbps)","type":"integer","required":true,"minValue":1},{"key":"endpoints","label":"Endpoints","type":"text","required":true},{"key":"required_date","label":"Required date","type":"date","required":false}]', 1, '{"type":"single","steps":[{"deciders":{"roles":["Approver"]}}],"expiryMinutes":10080}', NULL, 'manual', '[{"title":"Place the carrier order"},{"title":"Record the carrier order reference"},{"title":"Verify link state when the circuit is delivered"}]', 10080, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-device-onboarding', 1, 'Device onboarding', 'Onboard a device: inventory it in the CMDB and take a backup. Credentials are secret references only, never plaintext.', 'network', 'onboarding', 1, 'network-operations', 'network-operations', '[{"key":"device_type","label":"Device type","type":"enum","required":true,"options":["switch","router","firewall","wireless-controller","access-point","server"]},{"key":"serial","label":"Serial number","type":"text","required":true},{"key":"site","label":"Site","type":"text","required":true},{"key":"management_ip","label":"Management IP","type":"ip-address","required":true}]', 0, '{}', NULL, 'manual', '[{"title":"Verify the device is reachable"},{"title":"Create the CI in the CMDB"},{"title":"Take a backup of the device"}]', 240, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL),
+('cat-network-maintenance', 1, 'Network maintenance', 'Request network maintenance in a window (routes to a controlled change).', 'network', 'maintenance', 1, 'network-operations', 'network-operations', '[{"key":"window","label":"Maintenance window","type":"text","required":true},{"key":"affected_cis","label":"Affected CIs","type":"text","required":true},{"key":"work_description","label":"Work description","type":"text","required":true}]', 1, '{"type":"single","steps":[{"deciders":{"roles":["Approver"]}}],"expiryMinutes":4320}', NULL, 'manual', '[{"title":"Create a controlled change for the maintenance"},{"title":"Notify affected users"},{"title":"Verify services after the window"}]', 480, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -615,6 +1101,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 3,
         description: "ITSM Step 3: change management (changes, steps, checks, approvals, templates, execution log, links, calendar, conflicts, activities, attachments)",
         sql: MIGRATION_V3_SQL,
+    },
+    Migration {
+        version: 4,
+        description: "ITSM Step 4: problems, service requests, CMDB, service catalog, SLA evaluation, knowledge (problems, requests, generic approvals, CMDB classes/CIs/relationships/reconciliation, catalog items, SLA policies/calendars/evaluations, knowledge articles/revisions)",
+        sql: MIGRATION_V4_SQL,
     },
 ];
 
@@ -777,9 +1268,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
-        assert_eq!(latest_version(), 3);
+        assert_eq!(applied, vec![1, 2, 3, 4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(latest_version(), 4);
         for t in [
             "users",
             "roles",
@@ -817,6 +1308,30 @@ mod tests {
             "itsm_change_conflicts",
             "itsm_change_activities",
             "itsm_change_attachments",
+            "itsm_problems",
+            "itsm_problem_incidents",
+            "itsm_problem_action_items",
+            "itsm_problem_evidence",
+            "itsm_problem_activities",
+            "itsm_problem_attachments",
+            "itsm_requests",
+            "itsm_request_tasks",
+            "itsm_request_activities",
+            "itsm_request_attachments",
+            "itsm_approvals",
+            "itsm_approval_decisions",
+            "itsm_cmdb_classes",
+            "itsm_cmdb_cis",
+            "itsm_cmdb_rels",
+            "itsm_cmdb_recon_conflicts",
+            "itsm_catalog_items",
+            "itsm_sla_calendars",
+            "itsm_sla_policies",
+            "itsm_sla_evaluations",
+            "itsm_knowledge_articles",
+            "itsm_knowledge_revisions",
+            "itsm_knowledge_links",
+            "itsm_knowledge_feedback",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -847,6 +1362,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recorded_v3, checksum(&MIGRATIONS[2]));
+        // And for v4.
+        let recorded_v4: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 4",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v4, checksum(&MIGRATIONS[3]));
+        // v4 seeds: CMDB classes, 10 catalog items, 2 calendars, 2 policies.
+        let class_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_cmdb_classes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(class_count, 24);
+        let cat_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_catalog_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cat_count, 10);
+        let cal_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_sla_calendars", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cal_count, 2);
+        let pol_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_sla_policies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pol_count, 2);
     }
 
     #[test]
@@ -875,8 +1416,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3],
-            "v1 should be recorded as baseline-adopted and v2/v3 applied on top"
+            vec![1, 2, 3, 4],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -927,8 +1468,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        assert_eq!(applied, vec![3, 4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
@@ -940,6 +1481,41 @@ mod tests {
         assert!(table_exists(&conn, "itsm_changes").unwrap());
         assert!(table_exists(&conn, "itsm_change_approvals").unwrap());
         assert!(table_exists(&conn, "itsm_change_templates").unwrap());
+    }
+
+    #[test]
+    fn v3_db_upgrades_to_v4_with_change_data_intact() {
+        // Simulate a Step 3 database: v1-v3 applied, with a real change
+        // row, then run the real migration list: only v4 is newly
+        // applied and the change survives untouched.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(&mut conn, &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2]]).unwrap();
+        conn.execute(
+            "INSERT INTO itsm_changes(id, number, title, description, change_type, origin, requester_id, created_by, created_at, updated_by, updated_at) VALUES ('chg-1', 'CHG-000001', 'Core upgrade', '', 'normal', 'standalone', 'admin', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM itsm_changes WHERE number = 'CHG-000001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "Core upgrade");
+        assert!(table_exists(&conn, "itsm_problems").unwrap());
+        assert!(table_exists(&conn, "itsm_cmdb_cis").unwrap());
+        assert!(table_exists(&conn, "itsm_catalog_items").unwrap());
+        assert!(table_exists(&conn, "itsm_sla_evaluations").unwrap());
+        assert!(table_exists(&conn, "itsm_knowledge_articles").unwrap());
+        // Seeds present on the upgraded database too.
+        let cats: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_catalog_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cats, 10);
     }
 
     #[test]
@@ -963,7 +1539,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -971,35 +1547,35 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 4,
+            version: 5,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
-        let list = [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], bad];
+        let list = [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], bad];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v4") && msg.contains("rolled back"),
+            msg.contains("migration v5") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v4, no partial objects, v1/v2/v3 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        // Clean abort: no record for v5, no partial objects, v1/v2/v3/v4 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 4,
+            version: 5,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
         let applied = run_migrations_with(
             &mut conn,
-            &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], good],
+            &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], good],
         )
         .unwrap();
-        assert_eq!(applied, vec![4]);
+        assert_eq!(applied, vec![5]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1017,7 +1593,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
     }
 
     #[test]
