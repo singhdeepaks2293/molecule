@@ -210,13 +210,35 @@ completes is a bug.
 | `molecule.network.events.v1` | §10 network: `molecule.network.*` | Device/client documents (hostname, address, client name — S-19) |
 | `molecule.security.events.v1` | §10 security: `molecule.security.*` | Audit metadata (action/actor/record reference only, never payloads — S-19); secret *metadata* only (name, description, references — never values) |
 
-**Classes not yet subscribable:** users (display name, username)
-have no user-record events in the catalogue today. The S-19 update
-makes users searchable, so user-record events must be added by the
-module that owns users (per the Kafka mandate, every module emits)
-before the indexer can subscribe to them. The indexer must not
-invent user events, and must not index users from any other source.
-This is a known gap, recorded here rather than papered over.
+**Classes not yet subscribable — user gap CLOSED (Step 6,
+2026-12-01, verified in code):** `molecule.security.user_created`
+and `molecule.security.user_updated` **do** exist in the Step 5
+schema registry and **are** emitted (`users_create` in
+`rust/src/handlers.rs`); the FTS5 search-indexer subscribes to
+them and indexes display name + username only. The gap note below
+predated Step 5. What remains open: there is **no**
+`molecule.security.user_deleted` event, because no `users.delete`
+method exists — a deleted user leaves the index only via
+reconcile/backfill, not via an event. **Client gap CLOSED too:**
+`molecule.network.aaa_client_changed` exists and is emitted by
+client add/update/disable/rotate, so clients index from events
+(no sweep gap). **Alias closed:** `itsm.incident.sla_breached`
+was marked SUPERSEDED by `itsm.sla.breached` in migration v8
+(Step 6), closing the Step 5 registered-but-never-emitted alias.
+
+**Step 6 implementation note (FTS5, not ES):** the §5.1 indexer is
+implemented in Step 6 as the FTS5 provider (`rust/src/search.rs`,
+consumer name `search-indexer` — see §7.4), not as an ES indexer.
+It subscribes to the same families, re-fetches the authoritative
+record on every event (never trusts the outbox payload), applies
+only newer versions, deletes on `*.deleted` / soft-delete, and
+dead-letters immediately on redaction failure. The ES provider is
+a stub honestly reporting `not-configured` until Step 11; the D-10
+fallback (ES primary when configured, FTS5 fallback with a visible
+degraded notice, never serve stale ES results as current, both
+indexes maintained while ES is configured) is documented above
+and implemented when ES lands. The versioned allow-list mappings
+are in `MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`.
 
 **Idempotency:** ES document ids are deterministic
 (`<entity-type>:<record-id>`, with the record version in the
@@ -449,6 +471,50 @@ consumer of the outbox in exactly the sense of this contract:
   `not-implemented` is never used for the producer.
 - The transport never filters by content, never redacts (emission
   already redacted — §4), and never decides what an event *means*.
+
+### 7.4 Search indexer — FTS5 (`search-indexer`, Step 6)
+
+The Step 6 implementation of §5.1 for the FTS5 provider
+(`rust/src/search.rs`, migration v8). It is a registered local
+consumer of the Step 5 dispatcher named `search-indexer`
+(`consumers_for`, a `process_delivery` arm, `only_consumer`
+validation in `outbox.dispatch`). Registration record (§8):
+
+- `name`: `search-indexer` (compiled in; registers at startup —
+  a build-time consumer, which is the Step 6 data point for the
+  §8 [OPEN] on runtime vs build-time registration).
+- `topics` / `event_types`: the §5.1 families — `itsm.incident.*`,
+  `itsm.change.*`, `itsm.problem.*`, `itsm.request.*`,
+  `itsm.cmdb.ci.*`, `itsm.cmdb.relationship.*`,
+  `itsm.knowledge.*`, `molecule.security.user_created/updated`,
+  `molecule.security.role_created/updated/deleted`,
+  `molecule.security.secret_created/deleted`,
+  `molecule.network.aaa_client_changed`. Audit rows have no events
+  and are indexed by a sweep (documented deviation, §5.1 note).
+- `idempotency`: `event_id` + version-aware apply — the indexer
+  re-fetches the authoritative record on every event and applies
+  only if its version is newer than the indexed version; deletes
+  win over earlier upserts.
+- `ordering`: per-aggregate (via the dispatcher's per-consumer
+  delivery tracking).
+- `delivery`: at-least-once, max 10 attempts, exponential backoff
+  + jitter (60 s cap), DLQ.
+- `dlq`: yes. Redaction failure is TERMINAL (dead-letter
+  immediately, never index unredacted); database errors are
+  retryable.
+- `permissions`: system indexer identity — it acts under no user's
+  session. Query-time permission-awareness is separate: every hit
+  is re-fetched and revalidated against the *caller's* `:read`
+  permission (§5.1), so the index never leaks across roles.
+- `redaction`: versioned allow-list field mappings v1 + redaction
+  pattern list v1 (`MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`).
+
+Freshness: `search.query` performs a bounded synchronous catch-up
+(pending search-consumer deliveries, cap 200/call; audit sweep,
+cap 200; backfill batch, cap 500) and returns the remaining `lag`
+in the response — staleness is always visible, never hidden.
+`lag` counts outbox rows with no `dispatched` search-indexer
+delivery.
 
 ## 8. Registration contract — how a consumer declares itself
 

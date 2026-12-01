@@ -325,9 +325,29 @@ a dedicated `itsm.approval:manage`.
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
 | Search ITSM records | The `:read` permission of each class searched (permission-aware queries; S-19) | ● | ● | ● (changes) | ● |
+| View search status / list field mappings | Any valid session; counts are `null` for types the caller cannot read (no permission of their own) | ● | ● | ● | ● |
 | Rebuild index / run reconciliation | `search:admin` | ● | — | — | — |
 | Change search provider (FTS5 ↔ ES) | `search:admin` | ● | — | — | — |
 | Edit indexed-field mappings | `search:admin` | ● | — | — | — |
+
+**Step 6 decision (implemented 2026-12-01, commits `662a43f` /
+`97694fa`):** there is deliberately **NO `search:read` permission**.
+Search is gated by each record class's existing `:read` permission
+(`read_permission` / `can_read` in `rust/src/search.rs`; user/device/
+role use any-of gates — `user:admin` / `service:admin` / `role:admin`
+or `aaa.intent:read`). `search:admin` (Admin only, seeded in
+`ALL_PERMISSIONS`, picked up by existing databases at startup via
+the idempotent seeding) gates `search.reindex`, `search.reconcile`
+and `search.mappings.update` only. `search.status` and
+`search.mappings.list` are session-readable: a caller with no
+per-class `:read` sees `null` counts and no results, never an
+error. Approver still has no `itsm.incident:read` (OPEN-8, open
+since Step 3/4) — search inherits this: an Approver sees no
+incident titles, snippets, or counts. The "Change search provider"
+row is a Step 11 operation (ES is a stub reporting
+`not-configured` in Step 6); there is no provider-switch method in
+this step. Full mappings + redaction list:
+`docs/itsm/MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`.
 
 ### 3.11 ML / decision intelligence (Steps 9–10)
 

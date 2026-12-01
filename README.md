@@ -684,8 +684,10 @@ search normalizers/labels).
   `service:admin` / `role:admin` or `aaa.intent:read`), so a
   result set never contains a record the caller cannot read.
   `search:admin` (Admin only, seeded onto existing Admin roles
-  on upgrade) gates `search.reindex`, `search.reconcile`,
-  `search.mappings.list` and `search.mappings.update`.
+  on upgrade) gates `search.reindex`, `search.reconcile` and
+  `search.mappings.update`; `search.status` and
+  `search.mappings.list` are session-readable by any signed-in
+  user (counts are null for types the caller cannot read).
 - **UI (Track B, verified headless against the real engine):**
   global search box in the shell header (`/app/search?q=…` on
   submit) — plain submit-on-Enter, NO as-you-type suggestions
@@ -753,16 +755,20 @@ search normalizers/labels).
   `flex: 1 1 0; width: auto`); (2) the results page showed "0
   results match" alongside an engine-error state (count line
   now hidden when an error is set).
-- **Engine behaviour observed (Track A, not a UI defect):** an
-  early (04:12) dev binary failed `search.reindex` and
-  `search.reconcile` with "database error: Invalid column type
+- **Engine behaviour observed (Track A, fixed in commit
+  `97694fa`):** an early (04:12) dev binary failed `search.reindex`
+  and `search.reconcile` with "database error: Invalid column type
   Integer at index: 4, name: known_error" and its backfill
-  stalled at 13/32 with the problem unindexed; the committed
-  binary (rebuilt 04:20) succeeds on both and the backfill
-  completes (32/32). Reconcile consistently reports
-  `missing: 1` (drift 0) — one record missing from the index;
-  the UI reports it verbatim and it is an open item for the
-  coordinator/Track A.
+  stalled at 13/32 with the problem unindexed — `build_problem`
+  read `known_error` as TEXT, but it is an INTEGER flag in
+  `itsm_problems`. The committed engine indexes `root_cause` /
+  `workaround` text instead; the backfill completes (32/32) and
+  problems are covered by the integration suite.
+  Reconcile consistently reports `missing: 1` (drift 0) — that is
+  reconcile doing its job, not a defect: `missing` counts records
+  found missing and re-indexed, `drift` is the *remaining* drift
+  after repair, so `missing: 1, drift: 0` means the index is
+  consistent after repair. The UI reports the numbers verbatim.
 - **Not verified / open items:** the `search.query`
   permission-denied state cannot be triggered until a user with
   no per-class `:read` exists (all seeded roles hold reads);

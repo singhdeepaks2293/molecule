@@ -1267,16 +1267,18 @@ redaction, versioned per-type field mappings) and `rust/src/migrations.rs`
 seeds `search:admin` in `ALL_PERMISSIONS`. No new crates (FTS5 comes with
 rusqlite bundled); no Elasticsearch (Step 11), no Laya/ML.
 
-**Reconciliation status (Track B, 2026-12-01 — read before trusting the
-method list below):** at reconciliation time the engine code had landed
-in the working tree but was NOT yet wired — no `mod search` in
-`rust/src/main.rs`, no dispatch entries, and no JSON-RPC handler
-functions for the five methods. The Track B UI codes against the brief
-contract below and adapts to the engine when the handlers land; the
-renderer normalizers (`src/renderer/lib/search.ts`) accept both
-snake_case and camelCase wire shapes plus the engine's `molecule_id` /
-`source_id` / `status` field names. What IS verified against
-`rust/src/search.rs` (engine is the authority):
+**Landed state (Track A, 2026-12-01):** commits `662a43f` (engine +
+migration v8 + wiring) and `97694fa` (integration tests + defects
+found by them + IPC reconciliation). `mod search` is in
+`rust/src/main.rs`, all six methods are dispatched in
+`rust/src/handlers.rs`, and the wire shapes below are VERIFIED
+against the live handlers by 11 stdio integration tests in
+`rust/tests/itsm_step6_tests.rs` (plus 53 unit tests in
+`rust/src/search.rs`). The renderer normalizers
+(`src/renderer/lib/search.ts`) accept both snake_case and camelCase
+wire shapes plus the engine's `molecule_id` / `source_id` / `status`
+field names. What is verified against `rust/src/search.rs` (engine
+is the authority):
 
 - **11 record types, not 10:** `RECORD_TYPES` is incident, change,
   problem, request, cmdb, knowledge, audit, user, device, secret,
@@ -1297,9 +1299,14 @@ snake_case and camelCase wire shapes plus the engine's `molecule_id` /
 - **`search.query` freshness:** bounded synchronous catch-up (cap 200
   search-consumer deliveries + audit sweep + backfill batch) before the
   FTS5 query; the response returns the remaining `lag` (pending
-  search-consumer events) so staleness is always visible. Audit rows
-  have no events and are indexed by a sweep in the same catch-up (a
-  documented deviation from pure event-driven indexing).
+  search-consumer events) so staleness is always visible. `lag`
+  counts outbox rows with no `dispatched` search-indexer delivery
+  (deliveries are created lazily, so counting deliveries alone reads
+  0 for emitted-but-undispatched events); dead-lettered events stay
+  counted. Audit rows have no events and are indexed by a sweep in
+  the same catch-up (a documented deviation from pure event-driven
+  indexing). An empty/missing query is valid and returns empty
+  results (the catch-up still runs, so lag stays fresh).
 - **Query path:** provider pre-filter → engine re-fetch by Molecule ID
   → permission revalidation with the same check as a direct read.
   Candidates failing re-fetch/revalidation are dropped SILENTLY (no
@@ -1309,39 +1316,91 @@ snake_case and camelCase wire shapes plus the engine's `molecule_id` /
   BM25 ranking, title weight 10.0 / body 1.0, tokenizer `unicode61
   remove_diacritics 2`, `prefix='2 3 4'`; unquoted multi-word input is
   an implicit AND, quoted input is a phrase query; max 10 query terms.
+  Query words split on non-alphanumeric boundaries, mirroring FTS5
+  tokenisation (`quokka-secret` → `quokka* secret*`); FTS5 operator
+  words (`OR`/`AND`/`NOT`/`NEAR`) are emitted quoted so they match
+  literally instead of acting as operators.
 - **Redaction is fail-closed** (versioned pattern list, redaction
   failure dead-letters the event immediately, never indexes
   unredacted). No secrets in the DB or index (metadata only).
 
-The five methods (brief contract — handler wire shapes still to be
-verified once Track A wires dispatch):
+The six methods (verified live-handler shapes; engine extras are
+optional fields the UI may ignore):
 
 - `search.query` {query, recordTypes?, state?, assignee?, owner?,
   category?, dateFrom?, dateTo?, limit?, offset?} →
   {results: [{recordType, recordId, number, title, snippet, state,
   rank, updatedAt}], total, lag, provider: "fts5", degraded: false}
-- `search.status` → {provider: "fts5", elasticsearch: {state:
-  "not-configured", note}, counts: {incident, change, problem,
-  request, cmdb, knowledge, audit, user, device, secret, role},
-  lastIndexedEventId, pendingEvents, lag, integrity, schemaVersion,
-  mappingVersions}
-- `search.reindex` {recordType?} (`search:admin`) → progress/result
-- `search.reconcile` (`search:admin`) → {checked, missing, stale,
-  removed, drift}
-- `search.mappings.list` → [{recordType, mappingVersion, textFields,
-  filterFields, neverIndexed}]
+- `search.status` → {provider: "fts5", capabilities, elasticsearch:
+  {state: "not-configured", note}, counts: {incident, change,
+  problem, request, cmdb, knowledge, audit, user, device, secret,
+  role}, lastIndexedEventId, pendingEvents, lag, integrity,
+  schemaVersion, schemaCurrent, redactionVersion, sqliteVersion,
+  mappingVersions, backfill: {done, indexed, total},
+  staleMappingRows, degraded: false}
+- `search.reindex` {recordType?} (`search:admin`, audited) →
+  {recordType, indexed, durationMs, total, skipped, drift, status:
+  "completed" | "completed-with-drift"} — in-place rebuild in v1
+  (delete scope + re-insert), verified by a post-rebuild
+  reconciliation that must report zero remaining drift.
+- `search.reconcile` (`search:admin`, audited) → {checked, missing,
+  stale, removed, drift} — `missing`/`stale`/`removed` count records
+  found and repaired; `drift` is the *remaining* drift after repair.
+- `search.mappings.list` (session-readable) → [{recordType,
+  mappingVersion, textFields, filterFields, neverIndexed}]
+- `search.mappings.update` {recordType, textFields?, filterFields?,
+  neverIndexed?} (`search:admin`, audited; bumps the mapping
+  version; rows on the old version become stale drift) → the updated
+  mapping
+
+`search.status` and `search.mappings.list` are session-readable by
+any signed-in user; counts are `null` for types the caller cannot
+read (no `search:read` permission exists). `search.query` is
+permission-aware per record class.
 
 TypeScript types live in `src/shared/ipc.ts` (`SearchRecordType`,
 `SearchResult`, `SearchQueryRequest/Response`, `SearchStatus`,
 `SearchReindexResult`, `SearchReconcileResult`, `SearchMapping`); the
 preload bridge exposes them as pass-throughs (`searchQuery`,
 `getSearchStatus`, `reindexSearch`, `reconcileSearch`,
-`listSearchMappings`). Renderer wrappers are Track B's
-(`src/renderer/lib/api.ts` Step 6 section + `src/renderer/lib/search.ts`,
-pages `Search.tsx` / `SearchStatus.tsx`, header box
-`src/renderer/components/GlobalSearchBox.tsx`). The UI gates the status
-page on `search:admin` (Admin-visible) and never gates the search box
-on a `search:read` permission, which does not exist.
+`listSearchMappings`, `updateSearchMapping`). Renderer wrappers are
+Track B's (`src/renderer/lib/api.ts` Step 6 section +
+`src/renderer/lib/search.ts`, pages `Search.tsx` /
+`SearchStatus.tsx`, header box
+`src/renderer/components/GlobalSearchBox.tsx`). The UI treats the
+status page as Admin-visible; the engine actually serves
+`search.status` / `search.mappings.list` to any signed-in user
+(counts null for unreadable types), so that gate can be loosened.
+The UI never gates the search box on a `search:read` permission,
+which does not exist. The brief specifies a read-only mappings view,
+so the UI deliberately does not call `search.mappings.update` — the
+method exists in the engine, `ipc.ts`, and preload for Admin use.
+
+**Defects found by the Step 6 integration tests and fixed in the
+engine (commit `97694fa`):** (1) `build_problem` read `known_error`
+as TEXT — it is an INTEGER flag in `itsm_problems` — so no problem
+was ever indexed (every problem delivery failed with `Invalid column
+type Integer at index: 4, name: known_error`; the backfill stalled
+with the problem unindexed). Fixed to index `root_cause` /
+`workaround` text. (2) Lag counted dispatcher deliveries (created
+lazily) and read 0 for emitted-but-undispatched events; it now
+counts outbox rows with no `dispatched` search-indexer delivery.
+(3) Backfill progress undercounted records indexed via the event
+path in the same catch-up, so backfill never reported done; progress
+is now measured against rows remaining. (4) The query builder
+joined hyphenated words (`quokka-secret` → `quokkasecret`,
+matching nothing); words now split on non-alphanumeric boundaries.
+(5) Empty queries were rejected; they now return empty results.
+
+**Open items carried from Step 6 (not decided here):** audit-sweep
+failures advance the high-water mark (failed audit rows stay
+unindexed until reconcile flags them); no
+`molecule.security.user_deleted` event exists (no `users.delete`
+method), so a deleted user leaves the index only via
+reconcile/backfill; reindex is in-place, not a shadow-table swap
+(future optimisation for large corpora). Full list + the versioned
+allow-list mappings and redaction pattern list v1:
+`docs/itsm/MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`.
 
 ## TACACS+/RADIUS scope (C3, honest)
 
