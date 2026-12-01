@@ -160,10 +160,15 @@ import type {
   IntelFeedbackRequest,
   IntelModel,
   IntelModelRegisterRequest,
+  IntelCalibration,
+  IntelComparison,
+  IntelFeedbackSummary,
+  IntelGateVerdict,
   IntelPrototypeCheckpoint,
   IntelPrototypeCheckpointRegisterRequest,
   IntelPrototypeRun,
   IntelPrototypeStatus,
+  IntelUseCaseThresholds,
   IntelProvider,
   IntelStatus,
   CreateIntegrationInstanceRequest,
@@ -606,6 +611,31 @@ const api: MoleculeApi = {
     invoke<{ runs: IntelPrototypeRun[]; total: number }>("intel.prototype.run.list", { ...req }),
   getIntelPrototypeRun: (req: { sessionId: string; runId: string }) =>
     invoke<IntelPrototypeRun>("intel.prototype.run.get", { ...req }),
+  // ----- ITSM Step 12: advanced intelligence
+  getIntelUseCaseThresholds: (req: { sessionId: string; useCase: string }) =>
+    invoke<IntelUseCaseThresholds>("intel.usecase.thresholds.get", { ...req }),
+  setIntelUseCaseThresholds: (req: { sessionId: string; useCase: string; thresholds: Record<string, number> }) =>
+    invoke<IntelUseCaseThresholds>("intel.usecase.thresholds.set", { ...req }),
+  getIntelFeedbackSummary: (req: { sessionId: string }) =>
+    invoke<IntelFeedbackSummary>("intel.feedback.summary", { ...req }),
+  runIntelComparison: (req: { sessionId: string; useCase: string; datasetId: string; providers?: string[]; thresholds?: Record<string, number>; notes?: string }) =>
+    invoke<IntelComparison>("intel.compare.run", { ...req }),
+  listIntelComparisons: (req: { sessionId: string; useCase?: string }) =>
+    invoke<{ comparisons: IntelComparison[]; total: number }>("intel.compare.list", { ...req }),
+  getIntelComparison: (req: { sessionId: string; comparisonId: string }) =>
+    invoke<IntelComparison>("intel.compare.get", { ...req }),
+  fitIntelCalibration: (req: { sessionId: string; useCase: string; datasetId: string; providerId?: string; notes?: string }) =>
+    invoke<IntelCalibration>("intel.calibration.fit", { ...req }),
+  listIntelCalibrations: (req: { sessionId: string; useCase?: string; providerId?: string }) =>
+    invoke<{ calibrations: IntelCalibration[]; total: number }>("intel.calibration.list", { ...req }),
+  getIntelCalibration: (req: { sessionId: string; calibrationId: string }) =>
+    invoke<IntelCalibration>("intel.calibration.get", { ...req }),
+  runIntelChangeRiskGate: (req: { sessionId: string; useCase?: string }) =>
+    invoke<IntelGateVerdict>("intel.changerisk.gate", { ...req }),
+  listIntelChangeRiskGateVerdicts: (req: { sessionId: string }) =>
+    invoke<{ verdicts: IntelGateVerdict[]; total: number }>("intel.changerisk.gate.list", { ...req }),
+  getIntelChangeRiskGateVerdict: (req: { sessionId: string; verdictId: string }) =>
+    invoke<IntelGateVerdict>("intel.changerisk.gate.get", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

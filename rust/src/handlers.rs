@@ -499,6 +499,20 @@ pub fn is_known_method(method: &str) -> bool {
             | "intel.prototype.run"
             | "intel.prototype.run.list"
             | "intel.prototype.run.get"
+            // ----- ITSM Step 12: advanced intelligence
+            // (rust/src/itsm_step12.rs) -----
+            | "intel.usecase.thresholds.get"
+            | "intel.usecase.thresholds.set"
+            | "intel.feedback.summary"
+            | "intel.compare.run"
+            | "intel.compare.list"
+            | "intel.compare.get"
+            | "intel.calibration.fit"
+            | "intel.calibration.list"
+            | "intel.calibration.get"
+            | "intel.changerisk.gate"
+            | "intel.changerisk.gate.list"
+            | "intel.changerisk.gate.get"
     )
 }
 
@@ -915,6 +929,22 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "intel.prototype.run" => crate::itsm_step10::prototype_run(engine, params),
         "intel.prototype.run.list" => crate::itsm_step10::prototype_run_list(engine, params),
         "intel.prototype.run.get" => crate::itsm_step10::prototype_run_get(engine, params),
+        "intel.usecase.thresholds.get" => {
+            crate::itsm_step12::usecase_thresholds_get(engine, params)
+        }
+        "intel.usecase.thresholds.set" => {
+            crate::itsm_step12::usecase_thresholds_set(engine, params)
+        }
+        "intel.feedback.summary" => crate::itsm_step12::feedback_summary(engine, params),
+        "intel.compare.run" => crate::itsm_step12::compare_run(engine, params),
+        "intel.compare.list" => crate::itsm_step12::compare_list(engine, params),
+        "intel.compare.get" => crate::itsm_step12::compare_get(engine, params),
+        "intel.calibration.fit" => crate::itsm_step12::calibration_fit(engine, params),
+        "intel.calibration.list" => crate::itsm_step12::calibration_list(engine, params),
+        "intel.calibration.get" => crate::itsm_step12::calibration_get(engine, params),
+        "intel.changerisk.gate" => crate::itsm_step12::changerisk_gate(engine, params),
+        "intel.changerisk.gate.list" => crate::itsm_step12::changerisk_gate_list(engine, params),
+        "intel.changerisk.gate.get" => crate::itsm_step12::changerisk_gate_get(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

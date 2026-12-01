@@ -74,7 +74,10 @@
 //!   duplicate detection on `itsm.incident.created` and stores a
 //!   `proposed` decision only when candidates exist (idempotent
 //!   by `trigger_event_id`); suggestions only, never auto-merge,
-//!   never auto-apply. Events already fully dispatched before the
+//!   never auto-apply. Step 12 extends the consumer to triage
+//!   classification on the same event (a `proposed` decision only
+//!   when the rules provider makes a choice; abstentions store
+//!   nothing), idempotent per (event, use case). Events already fully dispatched before the
 //!   Step 9 upgrade have no `intel` delivery (their deliveries were
 //!   created by the pre-Step-9 consumer set); still-pending events
 //!   pick the `intel` delivery up at dispatch time via
@@ -979,16 +982,41 @@ impl IntelProvider for RulesProvider {
                 })
             }
             USE_CASE_CLASSIFICATION => match classify_tokens(&source.tokens) {
-                Some((choice, alternatives, matched)) => Ok(ProviderOutcome::Decision {
-                    result: json!({
-                        "choice": choice,
-                        "alternatives": alternatives.iter().map(|(o, s)| json!({"option": o, "score": s})).collect::<Vec<_>>(),
-                    }),
-                    evidence: json!({
-                        "ruleId": "class-keywords-v1",
-                        "matchedStems": matched,
-                    }),
-                }),
+                Some((choice, alternatives, matched)) => {
+                    // Per-use-case threshold (Step 12): the winning
+                    // category must clear minKeywordHits (default 1)
+                    // or the provider abstains rather than guessing
+                    // on weak evidence. The threshold lives on the
+                    // use-case row; `intel.usecase.thresholds.set`
+                    // changes it, never a code edit.
+                    let hits = matched.len() as i64;
+                    let uc = load_use_case(conn, USE_CASE_CLASSIFICATION)?;
+                    let min_hits = serde_json::from_str::<Value>(&uc.thresholds_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("minKeywordHits").and_then(|x| x.as_i64())
+                        })
+                        .unwrap_or(1);
+                    if hits < min_hits {
+                        Ok(ProviderOutcome::Abstention {
+                            reason: ABSTAIN_INSUFFICIENT_DATA.to_string(),
+                            detail: format!(
+                                "Best category matched {hits} keyword stem(s), below the use-case minKeywordHits threshold of {min_hits}; the provider declines to guess."
+                            ),
+                        })
+                    } else {
+                        Ok(ProviderOutcome::Decision {
+                            result: json!({
+                                "choice": choice,
+                                "alternatives": alternatives.iter().map(|(o, s)| json!({"option": o, "score": s})).collect::<Vec<_>>(),
+                            }),
+                            evidence: json!({
+                                "ruleId": "class-keywords-v1",
+                                "matchedStems": matched,
+                            }),
+                        })
+                    }
+                }
                 None => Ok(ProviderOutcome::Abstention {
                     reason: ABSTAIN_INSUFFICIENT_DATA.to_string(),
                     detail: "No classification keyword rule matched the title/description; the provider declines to guess.".to_string(),
@@ -1032,7 +1060,7 @@ impl IntelProvider for StubProvider {
     }
 }
 
-fn stub_reason(provider_id: &str) -> &'static str {
+pub(crate) fn stub_reason(provider_id: &str) -> &'static str {
     match provider_id {
         PROVIDER_LAYA => "Not configured: no Laya runtime is wired in Step 9 (Step 10 prototype concern; needs ort/laya-onnx crate approval + the second production approval).",
         PROVIDER_ONNX => "Not configured: no ONNX Runtime is bundled in Step 9 (no ort crate; see OPEN-9-1).",
@@ -1068,18 +1096,18 @@ fn live_health(provider_id: &str) -> Option<(String, String)> {
 // Registry reads
 // ---------------------------------------------------------------------------
 
-struct UseCaseRow {
-    use_case: String,
-    decision_type: String,
-    provider_id: Option<String>,
-    status: String,
-    schema_version: i64,
-    option_set_json: Option<String>,
-    thresholds_json: String,
-    gate_reason: String,
+pub(crate) struct UseCaseRow {
+    pub(crate) use_case: String,
+    pub(crate) decision_type: String,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) status: String,
+    pub(crate) schema_version: i64,
+    pub(crate) option_set_json: Option<String>,
+    pub(crate) thresholds_json: String,
+    pub(crate) gate_reason: String,
 }
 
-fn load_use_case(conn: &Connection, use_case: &str) -> Result<UseCaseRow, ApiError> {
+pub(crate) fn load_use_case(conn: &Connection, use_case: &str) -> Result<UseCaseRow, ApiError> {
     conn.query_row(
         "SELECT use_case, decision_type, provider_id, status, schema_version, option_set_json, thresholds_json, gate_reason FROM intel_use_cases WHERE use_case = ?1",
         params![use_case],
@@ -1101,7 +1129,10 @@ fn load_use_case(conn: &Connection, use_case: &str) -> Result<UseCaseRow, ApiErr
     .ok_or_else(|| ApiError::validation(format!("Unknown use case: {use_case}")))
 }
 
-fn load_provider(conn: &Connection, provider_id: &str) -> Result<(String, String, i64), ApiError> {
+pub(crate) fn load_provider(
+    conn: &Connection,
+    provider_id: &str,
+) -> Result<(String, String, i64), ApiError> {
     // (status, version, enabled)
     conn.query_row(
         "SELECT status, version, enabled FROM intel_providers WHERE provider_id = ?1",
@@ -1113,7 +1144,10 @@ fn load_provider(conn: &Connection, provider_id: &str) -> Result<(String, String
     .ok_or_else(|| ApiError::validation(format!("Unknown provider: {provider_id}")))
 }
 
-fn active_rules_model_exists(conn: &Connection, use_case: &str) -> Result<bool, ApiError> {
+pub(crate) fn active_rules_model_exists(
+    conn: &Connection,
+    use_case: &str,
+) -> Result<bool, ApiError> {
     let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM intel_models WHERE use_case = ?1 AND runtime = 'rules' AND status = 'active'",
@@ -2059,6 +2093,10 @@ pub fn status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             // database — `counts` swallows a missing table as 0).
             "prototypeCheckpoints": counts("intel_prototype_checkpoints"),
             "prototypeRuns": counts("intel_prototype_runs"),
+            // Step 12 counts (migration v14; 0 on a pre-v14 database).
+            "comparisons": counts("intel_comparisons"),
+            "calibrations": counts("intel_calibrations"),
+            "gateVerdicts": counts("intel_gate_verdicts"),
         },
         "cloudInference": {
             "allowed": false,
@@ -2977,9 +3015,19 @@ pub fn dataset_unquarantine(engine: &Engine, params: &Value) -> Result<Value, Ap
 // Evaluation harness (evaluation doc §3–§5, §8)
 // ---------------------------------------------------------------------------
 
-fn eval_thresholds(params: &Value) -> Value {
+/// Evaluation thresholds for a run: the use case's stored thresholds
+/// (set by `intel.usecase.thresholds.set`, Step 12) are the defaults;
+/// per-run params override them; the Step 9 constants are the final
+/// fallback. `pub(crate)` so the Step 12 comparison harness judges
+/// every provider against the same stored thresholds.
+pub(crate) fn eval_thresholds_with_defaults(params: &Value, stored: &Value) -> Value {
     let t = params.get("thresholds").cloned().unwrap_or(json!({}));
-    let get = |k: &str, d: f64| -> f64 { t.get(k).and_then(|v| v.as_f64()).unwrap_or(d) };
+    let get = |k: &str, d: f64| -> f64 {
+        t.get(k)
+            .and_then(|v| v.as_f64())
+            .or_else(|| stored.get(k).and_then(|v| v.as_f64()))
+            .unwrap_or(d)
+    };
     json!({
         "minPrecision": get("minPrecision", EVAL_DEFAULT_MIN_PRECISION),
         "minRecall": get("minRecall", EVAL_DEFAULT_MIN_RECALL),
@@ -3008,107 +3056,33 @@ pub(crate) fn percentile(mut values: Vec<f64>, p: f64) -> f64 {
     values[idx.min(values.len() - 1)]
 }
 
-/// `intel.evaluation.run` — run a provider over a held-out dataset and
-/// record the metrics against thresholds fixed *before* the run. The
-/// evaluated provider in Step 9 is the rules provider; the baseline is
-/// the same rules provider (no ML model exists to beat it), so the
-/// baseline margin is recorded as 0 with that note — never invented.
-pub fn evaluation_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = require_admin(engine, params, "intel.evaluation.run")?;
-    let use_case_name = itsm::p_str(params, "useCase")?.to_string();
-    let use_case = load_use_case(&engine.conn, &use_case_name)?;
-    let model_id = itsm::p_str(params, "modelId")?.to_string();
-    let model_version = itsm::p_str(params, "version")?.to_string();
-    let model = load_model(&engine.conn, &model_id, &model_version)?;
-    if model["useCase"] != use_case_name {
-        return Err(ApiError::validation(
-            "Model serves a different use case than the one being evaluated",
-        ));
-    }
-    if model["status"] == "retired" || model["status"] == "quarantined" {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            format!(
-                "Model {} v{} is '{}' and cannot be evaluated",
-                model_id, model_version, model["status"]
-            ),
-        ));
-    }
-    let dataset_ref = itsm::p_str(params, "datasetId")?.to_string();
-    let (ds_id, ds_use_case, ds_split, ds_version, ds_status) = engine
-        .conn
-        .query_row(
-            "SELECT id, use_case, split, version, status FROM intel_datasets WHERE dataset_id = ?1 OR id = ?1",
-            params![dataset_ref],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::validation(format!("Dataset not found: {dataset_ref}")))?;
-    if ds_use_case != use_case_name {
-        return Err(ApiError::validation(
-            "Dataset belongs to a different use case",
-        ));
-    }
-    if ds_split != "held-out" {
-        return Err(ApiError::validation(
-            "Performance is reported on a held-out set only (evaluation doc §3); this dataset is not held-out",
-        ));
-    }
-    if ds_status != "active" {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            format!("Dataset {dataset_ref} is '{ds_status}' and cannot be evaluated"),
-        ));
-    }
-    // The Step 9 harness can only run the rules provider. A stub or
-    // gated use case has no runnable provider: refuse, don't fake.
-    if use_case.status != "active" || use_case.provider_id.as_deref() != Some(PROVIDER_RULES) {
-        return Err(ApiError::validation(format!(
-            "Use case '{}' has no runnable provider in Step 9 (status: {}); evaluation cannot run",
-            use_case_name, use_case.status
-        )));
-    }
-    if !active_rules_model_exists(&engine.conn, &use_case_name)? {
-        return Err(ApiError::validation(
-            "No active rule-pack card for this use case; evaluation cannot run",
-        ));
-    }
-    let thresholds = eval_thresholds(params);
-    let notes = itsm::p_opt_str(params, "notes").unwrap_or("").to_string();
+/// Outcome of running one provider over one dataset's rows: the
+/// Step 9 harness metrics plus the run counts. `pub(crate)` so the
+/// Step 12 model-comparison harness reports identical metrics for
+/// every provider instead of re-implementing the harness.
+pub(crate) struct EvalOutcome {
+    pub metrics: Value,
+    pub macro_precision: f64,
+    pub macro_recall: f64,
+    pub macro_f1: f64,
+    pub fpr: f64,
+    pub evaluated: i64,
+    pub skipped: i64,
+    pub abstention_rate: f64,
+}
 
-    let mut stmt = engine
-        .conn
-        .prepare("SELECT record_id, record_type, label_json FROM intel_dataset_rows WHERE dataset_id = ?1 ORDER BY added_at ASC, id ASC")
-        .map_err(ApiError::from)?;
-    let rows = stmt
-        .query_map(params![ds_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(ApiError::from)?;
-    let mut dataset_rows: Vec<(String, String, String)> = Vec::new();
-    for row in rows {
-        dataset_rows.push(row.map_err(ApiError::from)?);
-    }
-    if dataset_rows.is_empty() {
-        return Err(ApiError::validation(
-            "Dataset has no rows; an evaluation on zero rows proves nothing",
-        ));
-    }
-
-    let rules = RulesProvider;
+/// Run one provider over held-out (or calibration) dataset rows and
+/// compute the Step 9 harness metrics — the shared core of
+/// `intel.evaluation.run` and the Step 12 `intel.compare.run`.
+/// Rows whose record is gone or unredactable are skipped and counted,
+/// never guessed. Extracted verbatim from `evaluation_run` (Step 12);
+/// behaviour is unchanged, only the call site moved.
+pub(crate) fn run_provider_over_rows(
+    conn: &Connection,
+    use_case_name: &str,
+    provider: &dyn IntelProvider,
+    dataset_rows: &[(String, String, String)],
+) -> Result<EvalOutcome, ApiError> {
     let mut evaluated = 0i64;
     let mut skipped = 0i64;
     let mut abstained = 0i64;
@@ -3123,22 +3097,22 @@ pub fn evaluation_run(engine: &Engine, params: &Value) -> Result<Value, ApiError
     let mut dup_tn = 0i64;
     let mut mrr_sum = 0.0f64;
 
-    for (record_id, record_type, label_str) in &dataset_rows {
+    for (record_id, record_type, label_str) in dataset_rows.iter() {
         let label: Value = serde_json::from_str(label_str).unwrap_or(json!({}));
-        let Ok(features) = extract_features(&engine.conn, record_type, record_id) else {
+        let Ok(features) = extract_features(conn, record_type, record_id) else {
             // Record gone or unredactable now: skip, count, never guess.
             skipped += 1;
             continue;
         };
         let started = Instant::now();
-        let outcome = rules.infer(&engine.conn, &use_case_name, &features);
+        let outcome = provider.infer(conn, use_case_name, &features);
         latencies.push(started.elapsed().as_secs_f64() * 1000.0);
         let Ok(outcome) = outcome else {
             skipped += 1;
             continue;
         };
         evaluated += 1;
-        match use_case_name.as_str() {
+        match use_case_name {
             USE_CASE_CLASSIFICATION => {
                 let actual = label
                     .get("category")
@@ -3214,7 +3188,7 @@ pub fn evaluation_run(engine: &Engine, params: &Value) -> Result<Value, ApiError
 
     let total = evaluated.max(1) as f64;
     let abstention_rate = abstained as f64 / total;
-    let (metrics, macro_precision, macro_recall, macro_f1, fpr) = match use_case_name.as_str() {
+    let (metrics, macro_precision, macro_recall, macro_f1, fpr) = match use_case_name {
         USE_CASE_CLASSIFICATION => {
             let mut per: Value = json!({});
             let mut p_sum = 0.0;
@@ -3325,6 +3299,133 @@ pub fn evaluation_run(engine: &Engine, params: &Value) -> Result<Value, ApiError
         }
         _ => (json!({}), 0.0, 0.0, 0.0, 0.0),
     };
+
+    Ok(EvalOutcome {
+        metrics,
+        macro_precision,
+        macro_recall,
+        macro_f1,
+        fpr,
+        evaluated,
+        skipped,
+        abstention_rate,
+    })
+}
+
+/// `intel.evaluation.run` — run a provider over a held-out dataset and
+/// record the metrics against thresholds fixed *before* the run. The
+/// evaluated provider in Step 9 is the rules provider; the baseline is
+/// the same rules provider (no ML model exists to beat it), so the
+/// baseline margin is recorded as 0 with that note — never invented.
+pub fn evaluation_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = require_admin(engine, params, "intel.evaluation.run")?;
+    let use_case_name = itsm::p_str(params, "useCase")?.to_string();
+    let use_case = load_use_case(&engine.conn, &use_case_name)?;
+    let model_id = itsm::p_str(params, "modelId")?.to_string();
+    let model_version = itsm::p_str(params, "version")?.to_string();
+    let model = load_model(&engine.conn, &model_id, &model_version)?;
+    if model["useCase"] != use_case_name {
+        return Err(ApiError::validation(
+            "Model serves a different use case than the one being evaluated",
+        ));
+    }
+    if model["status"] == "retired" || model["status"] == "quarantined" {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Model {} v{} is '{}' and cannot be evaluated",
+                model_id, model_version, model["status"]
+            ),
+        ));
+    }
+    let dataset_ref = itsm::p_str(params, "datasetId")?.to_string();
+    let (ds_id, ds_use_case, ds_split, ds_version, ds_status) = engine
+        .conn
+        .query_row(
+            "SELECT id, use_case, split, version, status FROM intel_datasets WHERE dataset_id = ?1 OR id = ?1",
+            params![dataset_ref],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Dataset not found: {dataset_ref}")))?;
+    if ds_use_case != use_case_name {
+        return Err(ApiError::validation(
+            "Dataset belongs to a different use case",
+        ));
+    }
+    if ds_split != "held-out" {
+        return Err(ApiError::validation(
+            "Performance is reported on a held-out set only (evaluation doc §3); this dataset is not held-out",
+        ));
+    }
+    if ds_status != "active" {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!("Dataset {dataset_ref} is '{ds_status}' and cannot be evaluated"),
+        ));
+    }
+    // The Step 9 harness can only run the rules provider. A stub or
+    // gated use case has no runnable provider: refuse, don't fake.
+    if use_case.status != "active" || use_case.provider_id.as_deref() != Some(PROVIDER_RULES) {
+        return Err(ApiError::validation(format!(
+            "Use case '{}' has no runnable provider in Step 9 (status: {}); evaluation cannot run",
+            use_case_name, use_case.status
+        )));
+    }
+    if !active_rules_model_exists(&engine.conn, &use_case_name)? {
+        return Err(ApiError::validation(
+            "No active rule-pack card for this use case; evaluation cannot run",
+        ));
+    }
+    let stored_thresholds: Value =
+        serde_json::from_str(&use_case.thresholds_json).unwrap_or(json!({}));
+    let thresholds = eval_thresholds_with_defaults(params, &stored_thresholds);
+    let notes = itsm::p_opt_str(params, "notes").unwrap_or("").to_string();
+
+    let mut stmt = engine
+        .conn
+        .prepare("SELECT record_id, record_type, label_json FROM intel_dataset_rows WHERE dataset_id = ?1 ORDER BY added_at ASC, id ASC")
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![ds_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut dataset_rows: Vec<(String, String, String)> = Vec::new();
+    for row in rows {
+        dataset_rows.push(row.map_err(ApiError::from)?);
+    }
+    if dataset_rows.is_empty() {
+        return Err(ApiError::validation(
+            "Dataset has no rows; an evaluation on zero rows proves nothing",
+        ));
+    }
+
+    let rules = RulesProvider;
+    let EvalOutcome {
+        metrics,
+        macro_precision,
+        macro_recall,
+        macro_f1,
+        fpr,
+        evaluated,
+        skipped,
+        abstention_rate,
+        ..
+    } = run_provider_over_rows(&engine.conn, &use_case_name, &rules, &dataset_rows)?;
     let passed = macro_precision >= thresholds["minPrecision"].as_f64().unwrap_or(0.0)
         && macro_recall >= thresholds["minRecall"].as_f64().unwrap_or(0.0)
         && macro_f1 >= thresholds["minF1"].as_f64().unwrap_or(0.0)
@@ -3497,19 +3598,22 @@ pub enum IntelConsumerError {
 /// other types, and incidents that are gone by dispatch time, are
 /// no-ops. A record whose text cannot be redacted is a Terminal
 /// failure (dead-letter, like the search consumer's poison record).
+/// Apply one outbox event for the `intel` consumer. Only
+/// `itsm.incident.created` generates suggestions (S-13/S-14): since
+/// Step 12, both active use cases — duplicate detection AND triage
+/// classification — run over the new incident, each stored as a
+/// `proposed` decision only when it surfaces a recommendation
+/// (duplicate: candidates exist; classification: a choice was made).
+/// Abstentions store nothing (consistent with the duplicate
+/// no-candidate rule): an abstention is not review work. Idempotent
+/// per (trigger_event_id, use case): a re-delivered event finds the
+/// existing decision and skips. Suggestions only — never auto-merge,
+/// never auto-apply, never auto-classify a record. Events for other
+/// types, and incidents that are gone by dispatch time, are no-ops.
+/// A record whose text cannot be redacted is a Terminal failure
+/// (dead-letter, like the search consumer's poison record).
 pub(crate) fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), IntelConsumerError> {
     if row.event_type != "itsm.incident.created" {
-        return Ok(());
-    }
-    let already: i64 = engine
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM intel_decisions WHERE trigger_event_id = ?1 AND use_case = ?2",
-            params![row.event_id, USE_CASE_DUPLICATE],
-            |r| r.get(0),
-        )
-        .map_err(|e| IntelConsumerError::Retryable(e.to_string()))?;
-    if already > 0 {
         return Ok(());
     }
     // The record must still exist and be readable at dispatch time.
@@ -3534,7 +3638,37 @@ pub(crate) fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), IntelC
         }
         Err(e) => return Err(IntelConsumerError::Retryable(e.message)),
     };
-    let use_case = match load_use_case(&engine.conn, USE_CASE_DUPLICATE) {
+    // One suggestion set per use case per triggering event (consumer
+    // contract §5.2 idempotency, per use case since Step 12).
+    for use_case_name in [USE_CASE_DUPLICATE, USE_CASE_CLASSIFICATION] {
+        generate_event_suggestion(engine, row, use_case_name, &source)?;
+    }
+    Ok(())
+}
+
+/// Generate one use case's suggestion for a new-incident event and
+/// store it as a `proposed` decision when it surfaces a
+/// recommendation. Shared by the duplicate and classification arms
+/// of `apply_event` (Step 12): the only difference between the arms
+/// is what counts as "surfaced".
+fn generate_event_suggestion(
+    engine: &Engine,
+    row: &OutboxRow,
+    use_case_name: &str,
+    source: &ExtractedFeatures,
+) -> Result<(), IntelConsumerError> {
+    let already: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM intel_decisions WHERE trigger_event_id = ?1 AND use_case = ?2",
+            params![row.event_id, use_case_name],
+            |r| r.get(0),
+        )
+        .map_err(|e| IntelConsumerError::Retryable(e.to_string()))?;
+    if already > 0 {
+        return Ok(());
+    }
+    let use_case = match load_use_case(&engine.conn, use_case_name) {
         Ok(u) => u,
         Err(e) => return Err(IntelConsumerError::Retryable(e.message)),
     };
@@ -3542,30 +3676,35 @@ pub(crate) fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), IntelC
         return Ok(());
     }
     let rules = RulesProvider;
-    let outcome = match rules.infer(&engine.conn, USE_CASE_DUPLICATE, &source) {
+    let outcome = match rules.infer(&engine.conn, use_case_name, source) {
         Ok(o) => o,
         Err(e) => return Err(IntelConsumerError::Retryable(e.message)),
     };
     if let Err(reason) = validate_provider_output(&engine.conn, &use_case, &outcome) {
         return Err(IntelConsumerError::Terminal(format!(
-            "Duplicate-detection output failed validation: {reason}"
+            "{use_case_name} output failed validation: {reason}"
         )));
     }
     let ProviderOutcome::Decision { result, evidence } = outcome else {
+        // Abstention (e.g. classification with no keyword match):
+        // nothing is stored — an abstention is not review work.
         return Ok(());
     };
-    let candidates = result
-        .get("candidates")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if candidates.is_empty() {
-        // No similar incidents: no decision is stored (a no-candidate
-        // result is not review work). On-demand request still returns
-        // the empty result for the same record.
-        return Ok(());
+    if use_case_name == USE_CASE_DUPLICATE {
+        let candidates = result
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            // No similar incidents: no decision is stored (a
+            // no-candidate result is not review work). On-demand
+            // request still returns the empty result for the same
+            // record.
+            return Ok(());
+        }
     }
-    let model = rules_model_row(&engine.conn, USE_CASE_DUPLICATE)
+    let model = rules_model_row(&engine.conn, use_case_name)
         .map_err(|e| IntelConsumerError::Retryable(e.message))?;
     let (_, rules_version, _) = load_provider(&engine.conn, PROVIDER_RULES)
         .map_err(|e| IntelConsumerError::Retryable(e.message))?;
@@ -3589,7 +3728,7 @@ pub(crate) fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), IntelC
             Some(&rules_version),
             Some(&model.0),
             Some(&model.1),
-            &source,
+            source,
             &request_json,
             &result,
             &evidence,
@@ -3606,7 +3745,7 @@ pub(crate) fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), IntelC
             STATE_PROPOSED,
             &format!(
                 "use case '{}' for incident {} (triggered by event {})",
-                USE_CASE_DUPLICATE, source.record_id, row.event_id
+                use_case_name, source.record_id, row.event_id
             ),
         );
         Ok(())

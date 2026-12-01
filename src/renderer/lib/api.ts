@@ -172,10 +172,15 @@ import {
   type IntelFeedbackRequest,
   type IntelModel,
   type IntelModelRegisterRequest,
+  type IntelCalibration,
+  type IntelComparison,
+  type IntelFeedbackSummary,
+  type IntelGateVerdict,
   type IntelPrototypeCheckpoint,
   type IntelPrototypeCheckpointRegisterRequest,
   type IntelPrototypeRun,
   type IntelPrototypeStatus,
+  type IntelUseCaseThresholds,
   type IntelProvider,
   type IntelStatus,
   type CreateIntegrationInstanceRequest,
@@ -560,6 +565,18 @@ export interface RendererApi {
   runIntelPrototype(req: Omit<Parameters<MoleculeApi["runIntelPrototype"]>[0], "sessionId">): Promise<ApiResult<IntelPrototypeRun>>;
   listIntelPrototypeRuns(filters?: { useCase?: string; providerId?: string; status?: string }): Promise<ApiResult<IntelPrototypeRun[]>>;
   getIntelPrototypeRun(runId: string): Promise<ApiResult<IntelPrototypeRun>>;
+  getIntelUseCaseThresholds(useCase: string): Promise<ApiResult<IntelUseCaseThresholds>>;
+  setIntelUseCaseThresholds(req: { useCase: string; thresholds: Record<string, number> }): Promise<ApiResult<IntelUseCaseThresholds>>;
+  getIntelFeedbackSummary(): Promise<ApiResult<IntelFeedbackSummary>>;
+  runIntelComparison(req: { useCase: string; datasetId: string; providers?: string[]; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelComparison>>;
+  listIntelComparisons(filters?: { useCase?: string }): Promise<ApiResult<IntelComparison[]>>;
+  getIntelComparison(comparisonId: string): Promise<ApiResult<IntelComparison>>;
+  fitIntelCalibration(req: { useCase: string; datasetId: string; providerId?: string; notes?: string }): Promise<ApiResult<IntelCalibration>>;
+  listIntelCalibrations(filters?: { useCase?: string; providerId?: string }): Promise<ApiResult<IntelCalibration[]>>;
+  getIntelCalibration(calibrationId: string): Promise<ApiResult<IntelCalibration>>;
+  runIntelChangeRiskGate(): Promise<ApiResult<IntelGateVerdict>>;
+  listIntelChangeRiskGateVerdicts(): Promise<ApiResult<IntelGateVerdict[]>>;
+  getIntelChangeRiskGateVerdict(verdictId: string): Promise<ApiResult<IntelGateVerdict>>;
   listIntelEvaluations(filters?: { useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<IntelEvaluation[]>>;
   getIntelEvaluation(evaluationId: string): Promise<ApiResult<IntelEvaluation>>;
   // ----- ITSM Step 3: native change management -----
@@ -2412,7 +2429,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
           harnessVersion: "unknown",
           providers: [],
           useCases: [],
-          counts: { decisionsByState: {}, models: 0, datasets: 0, datasetRows: 0, evaluations: 0, feedback: 0, prototypeCheckpoints: 0, prototypeRuns: 0 },
+          counts: { decisionsByState: {}, models: 0, datasets: 0, datasetRows: 0, evaluations: 0, feedback: 0, prototypeCheckpoints: 0, prototypeRuns: 0, comparisons: 0, calibrations: 0, gateVerdicts: 0 },
           cloudInference: { allowed: false, activeProviders: [], note: "Cloud inference is not configured." },
           autoAcceptance: { enabledUseCases: [], note: "Every decision requires human review." },
         },
@@ -2603,6 +2620,79 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     getIntelPrototypeRun: (runId) =>
       authed<IntelPrototypeRun>(null as unknown as IntelPrototypeRun, async (s) => {
         const res = await bridge!.getIntelPrototypeRun({ sessionId: s, runId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- ITSM Step 12: advanced intelligence
+    getIntelUseCaseThresholds: (useCase) =>
+      authed<IntelUseCaseThresholds>(null as unknown as IntelUseCaseThresholds, async (s) => {
+        const res = await bridge!.getIntelUseCaseThresholds({ sessionId: s, useCase });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    setIntelUseCaseThresholds: (req) =>
+      authed<IntelUseCaseThresholds>(null as unknown as IntelUseCaseThresholds, async (s) => {
+        const res = await bridge!.setIntelUseCaseThresholds({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getIntelFeedbackSummary: () =>
+      authed<IntelFeedbackSummary>(null as unknown as IntelFeedbackSummary, async (s) => {
+        const res = await bridge!.getIntelFeedbackSummary({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    runIntelComparison: (req) =>
+      authed<IntelComparison>(null as unknown as IntelComparison, async (s) => {
+        const res = await bridge!.runIntelComparison({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelComparisons: (filters) =>
+      authed<IntelComparison[]>([], async (s) => {
+        const res = await bridge!.listIntelComparisons({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.comparisons);
+      }),
+    getIntelComparison: (comparisonId) =>
+      authed<IntelComparison>(null as unknown as IntelComparison, async (s) => {
+        const res = await bridge!.getIntelComparison({ sessionId: s, comparisonId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    fitIntelCalibration: (req) =>
+      authed<IntelCalibration>(null as unknown as IntelCalibration, async (s) => {
+        const res = await bridge!.fitIntelCalibration({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelCalibrations: (filters) =>
+      authed<IntelCalibration[]>([], async (s) => {
+        const res = await bridge!.listIntelCalibrations({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.calibrations);
+      }),
+    getIntelCalibration: (calibrationId) =>
+      authed<IntelCalibration>(null as unknown as IntelCalibration, async (s) => {
+        const res = await bridge!.getIntelCalibration({ sessionId: s, calibrationId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    runIntelChangeRiskGate: () =>
+      authed<IntelGateVerdict>(null as unknown as IntelGateVerdict, async (s) => {
+        const res = await bridge!.runIntelChangeRiskGate({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelChangeRiskGateVerdicts: () =>
+      authed<IntelGateVerdict[]>([], async (s) => {
+        const res = await bridge!.listIntelChangeRiskGateVerdicts({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.verdicts);
+      }),
+    getIntelChangeRiskGateVerdict: (verdictId) =>
+      authed<IntelGateVerdict>(null as unknown as IntelGateVerdict, async (s) => {
+        const res = await bridge!.getIntelChangeRiskGateVerdict({ sessionId: s, verdictId });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

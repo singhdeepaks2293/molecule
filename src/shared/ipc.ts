@@ -934,7 +934,24 @@ export type MoleculeMethod =
   | "intel.prototype.checkpoint.get"
   | "intel.prototype.run"
   | "intel.prototype.run.list"
-  | "intel.prototype.run.get";
+  | "intel.prototype.run.get"
+  // ITSM Step 12 — advanced intelligence (migration v14,
+  // rust/src/itsm_step12.rs). 12 methods, additive under apiVersion
+  // "1". `intel:admin` (Admin only) administers thresholds,
+  // feedback summary, comparisons, calibrations and the gate run;
+  // threshold reads and gate-verdict reads need only a valid session.
+  | "intel.usecase.thresholds.get"
+  | "intel.usecase.thresholds.set"
+  | "intel.feedback.summary"
+  | "intel.compare.run"
+  | "intel.compare.list"
+  | "intel.compare.get"
+  | "intel.calibration.fit"
+  | "intel.calibration.list"
+  | "intel.calibration.get"
+  | "intel.changerisk.gate"
+  | "intel.changerisk.gate.list"
+  | "intel.changerisk.gate.get";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -1169,6 +1186,18 @@ export interface MoleculeApi {
   runIntelPrototype(req: { sessionId: string; useCase: string; providerId: string; datasetId: string; checkpointId?: string; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelPrototypeRun>>;
   listIntelPrototypeRuns(req: { sessionId: string; useCase?: string; providerId?: string; status?: string }): Promise<ApiResult<{ runs: IntelPrototypeRun[]; total: number }>>;
   getIntelPrototypeRun(req: { sessionId: string; runId: string }): Promise<ApiResult<IntelPrototypeRun>>;
+  getIntelUseCaseThresholds(req: { sessionId: string; useCase: string }): Promise<ApiResult<IntelUseCaseThresholds>>;
+  setIntelUseCaseThresholds(req: { sessionId: string; useCase: string; thresholds: Record<string, number> }): Promise<ApiResult<IntelUseCaseThresholds>>;
+  getIntelFeedbackSummary(req: { sessionId: string }): Promise<ApiResult<IntelFeedbackSummary>>;
+  runIntelComparison(req: { sessionId: string; useCase: string; datasetId: string; providers?: string[]; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelComparison>>;
+  listIntelComparisons(req: { sessionId: string; useCase?: string }): Promise<ApiResult<{ comparisons: IntelComparison[]; total: number }>>;
+  getIntelComparison(req: { sessionId: string; comparisonId: string }): Promise<ApiResult<IntelComparison>>;
+  fitIntelCalibration(req: { sessionId: string; useCase: string; datasetId: string; providerId?: string; notes?: string }): Promise<ApiResult<IntelCalibration>>;
+  listIntelCalibrations(req: { sessionId: string; useCase?: string; providerId?: string }): Promise<ApiResult<{ calibrations: IntelCalibration[]; total: number }>>;
+  getIntelCalibration(req: { sessionId: string; calibrationId: string }): Promise<ApiResult<IntelCalibration>>;
+  runIntelChangeRiskGate(req: { sessionId: string; useCase?: string }): Promise<ApiResult<IntelGateVerdict>>;
+  listIntelChangeRiskGateVerdicts(req: { sessionId: string }): Promise<ApiResult<{ verdicts: IntelGateVerdict[]; total: number }>>;
+  getIntelChangeRiskGateVerdict(req: { sessionId: string; verdictId: string }): Promise<ApiResult<IntelGateVerdict>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -2531,6 +2560,10 @@ export interface IntelStatus {
     // Step 10 prototype counts (migration v12).
     prototypeCheckpoints: number;
     prototypeRuns: number;
+    // Step 12 counts (migration v14).
+    comparisons: number;
+    calibrations: number;
+    gateVerdicts: number;
   };
   cloudInference: { allowed: boolean; activeProviders: string[]; note: string };
   autoAcceptance: { enabledUseCases: string[]; note: string };
@@ -2833,6 +2866,114 @@ export interface IntelPrototypeStatus {
   counts: { checkpoints: number; runs: number; completedRuns: number; blockedRuns: number };
   productionWiring: { allowed: boolean; note: string };
   cloudInference: { allowed: boolean; note: string };
+}
+
+/** Stored per-use-case thresholds (`intel.usecase.thresholds.*`, Step 12). `thresholds` is the use-case row's stored JSON: the source of truth evaluation, comparison and the rules provider read. */
+export interface IntelUseCaseThresholds {
+  useCase: string;
+  decisionType: string;
+  providerId: string | null;
+  status: string;
+  schemaVersion: number;
+  thresholds: Record<string, number>;
+  gateReason: string;
+  previousThresholds?: Record<string, number | null>;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+/** One use case's feedback aggregates (`intel.feedback.summary`, Step 12). `acceptanceRate` is null until feedback exists; `recommendation` is advisory text only — the report changes nothing. */
+export interface IntelFeedbackSummaryUseCase {
+  useCase: string;
+  decisions: number;
+  feedback: number;
+  accepted: number;
+  edited: number;
+  rejected: number;
+  acceptanceRate: number | null;
+  awaitingReview: number;
+  topCorrectionReasons: { reason: string; count: number }[];
+  lastEvaluationAt: string | null;
+  newFeedbackSinceLastEvaluation: number;
+  recommendation: string;
+}
+
+/** Feedback aggregates (`intel.feedback.summary`, Step 12). */
+export interface IntelFeedbackSummary {
+  perUseCase: IntelFeedbackSummaryUseCase[];
+  perModel: { modelId: string; version: string; useCase: string; feedback: number; accepted: number; edited: number; rejected: number }[];
+  totalFeedback: number;
+  note: string;
+}
+
+/** One provider's entry in a model comparison (`intel.compare.*`, Step 12). `metrics` / `headlineF1` / `passed` / `marginVsBaseline` are null on a `blocked` entry — a blocked provider was not evaluated, never faked. */
+export interface IntelComparisonProviderResult {
+  providerId: string;
+  status: "completed" | "blocked" | string;
+  metrics: Record<string, unknown> | null;
+  headlineF1: number | null;
+  passed: boolean | null;
+  marginVsBaseline: number | null;
+  rowsEvaluated: number;
+  rowsSkipped: number;
+  blockedReason: string | null;
+  marginNote?: string;
+}
+
+/** One model-comparison run (`intel.compare.*`, Step 12). The rules baseline margin is 0 by construction (Step 9). */
+export interface IntelComparison {
+  comparisonId: string;
+  useCase: string;
+  datasetId: string;
+  datasetVersion: number;
+  harnessVersion: string;
+  thresholds: Record<string, number>;
+  results: { providers: IntelComparisonProviderResult[] };
+  baselineProvider: string;
+  evaluatedBy: string;
+  evaluatedAt: string;
+  notes: string;
+}
+
+/** One calibration fit (`intel.calibration.*`, Step 12). `temperature` / `eceBefore` / `eceAfter` are null unless `status` is `fitted`; `blockedReason` is set only when `status` is `blocked`. A fitted temperature is a recorded analysis artifact — it is NOT applied to live decisions. */
+export interface IntelCalibration {
+  calibrationId: string;
+  useCase: string;
+  providerId: string;
+  datasetId: string;
+  datasetVersion: number;
+  method: string;
+  status: "fitted" | "not-applicable" | "blocked" | "insufficient_data" | string;
+  temperature: number | null;
+  eceBefore: number | null;
+  eceAfter: number | null;
+  bins: { bin: string; n: number; meanScore: number | null; observedPrecision: number | null }[];
+  blockedReason: string | null;
+  rowsEvaluated: number;
+  rowsSkipped: number;
+  fittedBy: string;
+  fittedAt: string;
+  notes: string;
+}
+
+/** One change-risk gate condition (`intel.changerisk.gate*`, Step 12). */
+export interface IntelGateCondition {
+  id: string;
+  label: string;
+  met: boolean;
+  detail: string;
+}
+
+/** One change-risk gate verdict (`intel.changerisk.gate*`, Step 12). `verdict` is `refused` unless every condition is met; recording a `met` verdict does not itself un-gate the use case. */
+export interface IntelGateVerdict {
+  verdictId: string;
+  useCase: string;
+  verdict: "refused" | "met" | string;
+  conditions: IntelGateCondition[];
+  evidence: Record<string, unknown>;
+  evaluatedBy: string;
+  evaluatedAt: string;
+  notes: string;
 }
 
 export interface OutboxRetryResult {
