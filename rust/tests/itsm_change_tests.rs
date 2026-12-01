@@ -361,14 +361,25 @@ fn create_from_incident_prefills_and_links() {
 }
 
 #[test]
-fn problem_reference_stored_never_resolved() {
+fn problem_reference_resolves_to_real_problem() {
     let mut rpc = Rpc::new();
     let (_admin, op, _appr, _ro) = rpc.users();
+    // Step 4: a problem reference must resolve to a real problem.
+    let prb = rpc.ok(
+        "itsm.problem.create",
+        json!({"sessionId": op, "title": "Core link flapping recurs", "description": "Uplink drops every few minutes."}),
+    );
     let mut params = full_change_params(&op);
-    params["problemId"] = json!("PRB-000042");
+    params["problemId"] = json!(prb["number"]);
     let ch = rpc.ok("itsm.change.create", params);
     assert_eq!(ch["origin"], "problem");
-    assert_eq!(ch["linkedProblemIds"], json!(["PRB-000042"]));
+    assert_eq!(ch["linkedProblemIds"], json!([prb["id"]]));
+    // A reference to a nonexistent problem is refused, never stored.
+    let mut dangling = full_change_params(&op);
+    dangling["problemId"] = json!("PRB-000042");
+    let (code, msg) = rpc.err("itsm.change.create", dangling);
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("PRB-000042"), "unexpected message: {msg}");
     // A problem reference that is not PRB-###### or a UUID is refused.
     let mut bad = full_change_params(&op);
     bad["problemId"] = json!("not-a-problem");
@@ -1051,13 +1062,18 @@ fn comments_work_notes_and_links() {
         json!({"sessionId": op, "id": ch["id"]}),
     );
     assert!(acts.as_array().unwrap().len() >= 3);
-    // Add + remove a request link (stored reference; requests do not
-    // exist yet, so the reference is format-validated only).
+    // Add + remove a request link: the request must exist (Step 4
+    // resolves the reference) and the stored link carries the
+    // request's canonical id.
+    let req = rpc.ok(
+        "itsm.request.create",
+        json!({"sessionId": op, "title": "Need a firewall rule", "description": "Allow the new service through."}),
+    );
     let link = rpc.ok(
         "itsm.change.addLink",
-        json!({"sessionId": op, "id": ch["id"], "targetType": "request", "targetId": "REQ-000007", "linkType": "relates-to"}),
+        json!({"sessionId": op, "id": ch["id"], "targetType": "request", "targetId": req["number"], "linkType": "relates-to"}),
     );
-    assert_eq!(link["targetId"], "REQ-000007");
+    assert_eq!(link["targetId"], req["id"]);
     let ch = rpc.ok(
         "itsm.change.removeLink",
         json!({"sessionId": op, "id": ch["id"], "linkId": link["id"]}),

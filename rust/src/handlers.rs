@@ -251,6 +251,110 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.change.getTemplate"
             | "itsm.change.deactivateTemplate"
             | "itsm.change.delete"
+            // ----- ITSM Step 4: problems, requests, CMDB, catalog, SLA,
+            // knowledge (rust/src/itsm_step4.rs) -----
+            | "itsm.approval.list"
+            | "itsm.approval.get"
+            | "itsm.approval.decide"
+            | "itsm.approval.revoke"
+            | "itsm.problem.list"
+            | "itsm.problem.get"
+            | "itsm.problem.create"
+            | "itsm.problem.createFromIncidents"
+            | "itsm.problem.update"
+            | "itsm.problem.transition"
+            | "itsm.problem.resolve"
+            | "itsm.problem.close"
+            | "itsm.problem.reopen"
+            | "itsm.problem.cancel"
+            | "itsm.problem.assign"
+            | "itsm.problem.recordRootCause"
+            | "itsm.problem.markKnownError"
+            | "itsm.problem.addWorkaround"
+            | "itsm.problem.linkIncident"
+            | "itsm.problem.unlinkIncident"
+            | "itsm.problem.recurrence"
+            | "itsm.problem.addActionItem"
+            | "itsm.problem.updateActionItem"
+            | "itsm.problem.addEvidence"
+            | "itsm.problem.linkChange"
+            | "itsm.problem.addComment"
+            | "itsm.problem.listActivities"
+            | "itsm.problem.delete"
+            | "itsm.problem.createKnowledgeDraft"
+            | "itsm.request.list"
+            | "itsm.request.get"
+            | "itsm.request.create"
+            | "itsm.request.transition"
+            | "itsm.request.triage"
+            | "itsm.request.requestApproval"
+            | "itsm.request.decideApproval"
+            | "itsm.request.startFulfilment"
+            | "itsm.request.updateTask"
+            | "itsm.request.fulfil"
+            | "itsm.request.close"
+            | "itsm.request.reopen"
+            | "itsm.request.cancel"
+            | "itsm.request.addComment"
+            | "itsm.request.addAttachment"
+            | "itsm.request.listAttachments"
+            | "itsm.request.listActivities"
+            | "itsm.request.delete"
+            | "itsm.request.createChange"
+            | "itsm.catalog.list"
+            | "itsm.catalog.get"
+            | "itsm.catalog.listCategories"
+            | "itsm.catalog.create"
+            | "itsm.catalog.update"
+            | "itsm.catalog.deactivate"
+            | "itsm.catalog.activate"
+            | "itsm.catalog.order"
+            | "itsm.cmdb.listClasses"
+            | "itsm.cmdb.getClass"
+            | "itsm.cmdb.createClass"
+            | "itsm.cmdb.listCis"
+            | "itsm.cmdb.getCi"
+            | "itsm.cmdb.createCi"
+            | "itsm.cmdb.updateCi"
+            | "itsm.cmdb.transitionCi"
+            | "itsm.cmdb.deleteCi"
+            | "itsm.cmdb.addRelationship"
+            | "itsm.cmdb.removeRelationship"
+            | "itsm.cmdb.listRelationships"
+            | "itsm.cmdb.topology"
+            | "itsm.cmdb.blastRadius"
+            | "itsm.cmdb.findDuplicates"
+            | "itsm.cmdb.mergeCis"
+            | "itsm.cmdb.reconcileCandidate"
+            | "itsm.cmdb.listReconConflicts"
+            | "itsm.cmdb.resolveReconConflict"
+            | "itsm.cmdb.setCustomFieldValue"
+            | "itsm.sla.listPolicies"
+            | "itsm.sla.getPolicy"
+            | "itsm.sla.createPolicy"
+            | "itsm.sla.updatePolicy"
+            | "itsm.sla.deactivatePolicy"
+            | "itsm.sla.listCalendars"
+            | "itsm.sla.getCalendar"
+            | "itsm.sla.createCalendar"
+            | "itsm.sla.updateCalendar"
+            | "itsm.sla.evaluate"
+            | "itsm.sla.pause"
+            | "itsm.sla.resume"
+            | "itsm.sla.listEvaluations"
+            | "itsm.knowledge.list"
+            | "itsm.knowledge.get"
+            | "itsm.knowledge.create"
+            | "itsm.knowledge.update"
+            | "itsm.knowledge.submitForReview"
+            | "itsm.knowledge.publish"
+            | "itsm.knowledge.requestApproval"
+            | "itsm.knowledge.archive"
+            | "itsm.knowledge.expire"
+            | "itsm.knowledge.addFeedback"
+            | "itsm.knowledge.linkRecord"
+            | "itsm.knowledge.listRevisions"
+            | "itsm.knowledge.delete"
     )
 }
 
@@ -561,6 +665,131 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.change.getTemplate" => crate::itsm::get_change_template(engine, params),
         "itsm.change.deactivateTemplate" => crate::itsm::deactivate_change_template(engine, params),
         "itsm.change.delete" => crate::itsm::delete_change(engine, params),
+
+        // ----- ITSM Step 4: problems, requests, CMDB, catalog, SLA,
+        // knowledge (rust/src/itsm_step4.rs; apiVersion stays "1") -----
+        "itsm.approval.list" => crate::itsm_step4::list_approvals(engine, params),
+        "itsm.approval.get" => crate::itsm_step4::get_approval(engine, params),
+        "itsm.approval.decide" => crate::itsm_step4::decide_approval(engine, params),
+        "itsm.approval.revoke" => crate::itsm_step4::revoke_approval(engine, params),
+        "itsm.problem.list" => crate::itsm_step4::list_problems(engine, params),
+        "itsm.problem.get" => crate::itsm_step4::get_problem(engine, params),
+        "itsm.problem.create" => crate::itsm_step4::create_problem(engine, params),
+        "itsm.problem.createFromIncidents" => {
+            crate::itsm_step4::create_problem_from_incidents(engine, params)
+        }
+        "itsm.problem.update" => crate::itsm_step4::update_problem(engine, params),
+        "itsm.problem.transition" => crate::itsm_step4::transition_problem(engine, params),
+        "itsm.problem.resolve" => crate::itsm_step4::resolve_problem(engine, params),
+        "itsm.problem.close" => crate::itsm_step4::close_problem(engine, params),
+        "itsm.problem.reopen" => crate::itsm_step4::reopen_problem(engine, params),
+        "itsm.problem.cancel" => crate::itsm_step4::cancel_problem(engine, params),
+        "itsm.problem.assign" => crate::itsm_step4::assign_problem(engine, params),
+        "itsm.problem.recordRootCause" => crate::itsm_step4::record_root_cause(engine, params),
+        "itsm.problem.markKnownError" => crate::itsm_step4::mark_known_error(engine, params),
+        "itsm.problem.addWorkaround" => crate::itsm_step4::add_workaround(engine, params),
+        "itsm.problem.linkIncident" => crate::itsm_step4::link_problem_incident(engine, params),
+        "itsm.problem.unlinkIncident" => crate::itsm_step4::unlink_problem_incident(engine, params),
+        "itsm.problem.recurrence" => crate::itsm_step4::problem_recurrence(engine, params),
+        "itsm.problem.addActionItem" => crate::itsm_step4::add_problem_action_item(engine, params),
+        "itsm.problem.updateActionItem" => {
+            crate::itsm_step4::update_problem_action_item(engine, params)
+        }
+        "itsm.problem.addEvidence" => crate::itsm_step4::add_problem_evidence(engine, params),
+        "itsm.problem.linkChange" => crate::itsm_step4::link_problem_change(engine, params),
+        "itsm.problem.addComment" => crate::itsm_step4::add_problem_comment(engine, params),
+        "itsm.problem.listActivities" => crate::itsm_step4::list_problem_activities(engine, params),
+        "itsm.problem.delete" => crate::itsm_step4::delete_problem(engine, params),
+        "itsm.problem.createKnowledgeDraft" => {
+            crate::itsm_step4::create_knowledge_draft_from_problem(engine, params)
+        }
+        "itsm.request.list" => crate::itsm_step4::list_requests(engine, params),
+        "itsm.request.get" => crate::itsm_step4::get_request(engine, params),
+        "itsm.request.create" => crate::itsm_step4::create_request(engine, params),
+        "itsm.request.transition" => crate::itsm_step4::transition_request(engine, params),
+        "itsm.request.triage" => crate::itsm_step4::triage_request(engine, params),
+        "itsm.request.requestApproval" => crate::itsm_step4::request_approval(engine, params),
+        "itsm.request.decideApproval" => crate::itsm_step4::decide_request_approval(engine, params),
+        "itsm.request.startFulfilment" => crate::itsm_step4::start_fulfilment(engine, params),
+        "itsm.request.updateTask" => crate::itsm_step4::update_request_task(engine, params),
+        "itsm.request.fulfil" => crate::itsm_step4::fulfil_request(engine, params),
+        "itsm.request.close" => crate::itsm_step4::close_request(engine, params),
+        "itsm.request.reopen" => crate::itsm_step4::reopen_request(engine, params),
+        "itsm.request.cancel" => crate::itsm_step4::cancel_request(engine, params),
+        "itsm.request.addComment" => crate::itsm_step4::add_request_comment(engine, params),
+        "itsm.request.addAttachment" => crate::itsm_step4::add_request_attachment(engine, params),
+        "itsm.request.listAttachments" => {
+            crate::itsm_step4::list_request_attachments(engine, params)
+        }
+        "itsm.request.listActivities" => crate::itsm_step4::list_request_activities(engine, params),
+        "itsm.request.delete" => crate::itsm_step4::delete_request(engine, params),
+        "itsm.request.createChange" => {
+            crate::itsm_step4::create_change_from_request(engine, params)
+        }
+        "itsm.catalog.list" => crate::itsm_step4::list_catalog(engine, params),
+        "itsm.catalog.get" => crate::itsm_step4::get_catalog_item(engine, params),
+        "itsm.catalog.listCategories" => crate::itsm_step4::list_catalog_categories(engine, params),
+        "itsm.catalog.create" => crate::itsm_step4::create_catalog_item(engine, params),
+        "itsm.catalog.update" => crate::itsm_step4::update_catalog_item(engine, params),
+        "itsm.catalog.deactivate" => crate::itsm_step4::deactivate_catalog_item(engine, params),
+        "itsm.catalog.activate" => crate::itsm_step4::activate_catalog_item(engine, params),
+        "itsm.catalog.order" => crate::itsm_step4::order_catalog_item(engine, params),
+        "itsm.cmdb.listClasses" => crate::itsm_step4::list_cmdb_classes(engine, params),
+        "itsm.cmdb.getClass" => crate::itsm_step4::get_cmdb_class(engine, params),
+        "itsm.cmdb.createClass" => crate::itsm_step4::create_cmdb_class(engine, params),
+        "itsm.cmdb.listCis" => crate::itsm_step4::list_cis(engine, params),
+        "itsm.cmdb.getCi" => crate::itsm_step4::get_ci(engine, params),
+        "itsm.cmdb.createCi" => crate::itsm_step4::create_ci(engine, params),
+        "itsm.cmdb.updateCi" => crate::itsm_step4::update_ci(engine, params),
+        "itsm.cmdb.transitionCi" => crate::itsm_step4::transition_ci(engine, params),
+        "itsm.cmdb.deleteCi" => crate::itsm_step4::delete_ci(engine, params),
+        "itsm.cmdb.addRelationship" => crate::itsm_step4::add_relationship(engine, params),
+        "itsm.cmdb.removeRelationship" => crate::itsm_step4::remove_relationship(engine, params),
+        "itsm.cmdb.listRelationships" => crate::itsm_step4::list_relationships(engine, params),
+        "itsm.cmdb.topology" => crate::itsm_step4::cmdb_topology(engine, params),
+        "itsm.cmdb.blastRadius" => crate::itsm_step4::cmdb_blast_radius(engine, params),
+        "itsm.cmdb.findDuplicates" => crate::itsm_step4::find_cmdb_duplicates(engine, params),
+        "itsm.cmdb.mergeCis" => crate::itsm_step4::merge_cis(engine, params),
+        "itsm.cmdb.reconcileCandidate" => crate::itsm_step4::reconcile_ci_candidate(engine, params),
+        "itsm.cmdb.listReconConflicts" => crate::itsm_step4::list_recon_conflicts(engine, params),
+        "itsm.cmdb.resolveReconConflict" => {
+            crate::itsm_step4::resolve_recon_conflict(engine, params)
+        }
+        "itsm.cmdb.setCustomFieldValue" => {
+            crate::itsm_step4::set_custom_field_value(engine, params)
+        }
+        "itsm.sla.listPolicies" => crate::itsm_step4::list_sla_policies(engine, params),
+        "itsm.sla.getPolicy" => crate::itsm_step4::get_sla_policy(engine, params),
+        "itsm.sla.createPolicy" => crate::itsm_step4::create_sla_policy(engine, params),
+        "itsm.sla.updatePolicy" => crate::itsm_step4::update_sla_policy(engine, params),
+        "itsm.sla.deactivatePolicy" => crate::itsm_step4::deactivate_sla_policy(engine, params),
+        "itsm.sla.listCalendars" => crate::itsm_step4::list_sla_calendars(engine, params),
+        "itsm.sla.getCalendar" => crate::itsm_step4::get_sla_calendar(engine, params),
+        "itsm.sla.createCalendar" => crate::itsm_step4::create_sla_calendar(engine, params),
+        "itsm.sla.updateCalendar" => crate::itsm_step4::update_sla_calendar(engine, params),
+        "itsm.sla.evaluate" => crate::itsm_step4::evaluate_sla(engine, params),
+        "itsm.sla.pause" => crate::itsm_step4::pause_sla(engine, params),
+        "itsm.sla.resume" => crate::itsm_step4::resume_sla(engine, params),
+        "itsm.sla.listEvaluations" => crate::itsm_step4::list_sla_evaluations(engine, params),
+        "itsm.knowledge.list" => crate::itsm_step4::list_knowledge(engine, params),
+        "itsm.knowledge.get" => crate::itsm_step4::get_knowledge(engine, params),
+        "itsm.knowledge.create" => crate::itsm_step4::create_knowledge(engine, params),
+        "itsm.knowledge.update" => crate::itsm_step4::update_knowledge(engine, params),
+        "itsm.knowledge.submitForReview" => {
+            crate::itsm_step4::submit_knowledge_for_review(engine, params)
+        }
+        "itsm.knowledge.publish" => crate::itsm_step4::publish_knowledge(engine, params),
+        "itsm.knowledge.requestApproval" => {
+            crate::itsm_step4::request_knowledge_approval(engine, params)
+        }
+        "itsm.knowledge.archive" => crate::itsm_step4::archive_knowledge(engine, params),
+        "itsm.knowledge.expire" => crate::itsm_step4::expire_knowledge(engine, params),
+        "itsm.knowledge.addFeedback" => crate::itsm_step4::add_knowledge_feedback(engine, params),
+        "itsm.knowledge.linkRecord" => crate::itsm_step4::link_knowledge_record(engine, params),
+        "itsm.knowledge.listRevisions" => {
+            crate::itsm_step4::list_knowledge_revisions(engine, params)
+        }
+        "itsm.knowledge.delete" => crate::itsm_step4::delete_knowledge(engine, params),
 
         _ => Err(ApiError::new(
             ErrorCode::Unknown,

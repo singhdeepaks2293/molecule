@@ -1551,7 +1551,13 @@ mod tests {
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
-        let list = [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], bad];
+        let list = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            MIGRATIONS[2],
+            MIGRATIONS[3],
+            bad,
+        ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -1570,7 +1576,13 @@ mod tests {
         };
         let applied = run_migrations_with(
             &mut conn,
-            &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], good],
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                good,
+            ],
         )
         .unwrap();
         assert_eq!(applied, vec![5]);

@@ -114,9 +114,46 @@ pub const EARLY_RESOLUTION_CODES: &[&str] =
 /// `parentIncidentId` column, not by a link row.
 pub const LINK_TYPES: &[&str] = &["duplicate-of", "related-to"];
 
-/// Custom-field types (D-06, binding decision). Exactly these five in
-/// Step 2; the wider type list in the custom-fields doc is deferred.
-pub const CUSTOM_FIELD_TYPES: &[&str] = &["text", "number", "date", "enum", "boolean"];
+/// Record types that may carry custom-field definitions (Step 4).
+pub const CUSTOM_FIELD_RECORD_TYPES: &[&str] = &[
+    "incident",
+    "change",
+    "problem",
+    "request",
+    "ci",
+    "catalog",
+    "knowledge",
+];
+
+/// Custom-field types (D-06). Step 2 shipped five; Step 4 adds the
+/// network types the CMDB genuinely needs (ip-address, subnet,
+/// mac-address, hostname, ci-reference) plus user-reference,
+/// record-reference, duration, url, email, textarea, multi-choice,
+/// decimal, integer, datetime. Still deferred: computed (no formula
+/// language agreed), attachment (metadata store exists per record),
+/// secret-reference (needs secret-store read integration).
+pub const CUSTOM_FIELD_TYPES: &[&str] = &[
+    "text",
+    "textarea",
+    "number",
+    "integer",
+    "decimal",
+    "date",
+    "datetime",
+    "enum",
+    "multi-choice",
+    "boolean",
+    "duration",
+    "url",
+    "email",
+    "ip-address",
+    "subnet",
+    "mac-address",
+    "hostname",
+    "ci-reference",
+    "user-reference",
+    "record-reference",
+];
 
 /// Incident event types emitted to the outbox (event catalogue §3).
 /// `itsm.incident.cancelled`, `itsm.incident.major_cleared`,
@@ -146,6 +183,21 @@ pub const EVENT_DELETED: &str = "itsm.incident.deleted";
 /// in Step 2 (it cannot read or write incidents).
 pub const PERM_INCIDENT_READ: &str = "itsm.incident:read";
 pub const PERM_INCIDENT_WRITE: &str = "itsm.incident:write";
+/// Step 4 permissions (D-01 minimal additive set; assignment in the
+/// permission matrix note, Step 4 section).
+pub const PERM_PROBLEM_READ: &str = "itsm.problem:read";
+pub const PERM_PROBLEM_WRITE: &str = "itsm.problem:write";
+pub const PERM_REQUEST_READ: &str = "itsm.request:read";
+pub const PERM_REQUEST_WRITE: &str = "itsm.request:write";
+pub const PERM_CMDB_READ: &str = "itsm.cmdb:read";
+pub const PERM_CMDB_WRITE: &str = "itsm.cmdb:write";
+pub const PERM_CATALOG_READ: &str = "itsm.catalog:read";
+pub const PERM_CATALOG_WRITE: &str = "itsm.catalog:write";
+pub const PERM_SLA_READ: &str = "itsm.sla:read";
+pub const PERM_SLA_MANAGE: &str = "itsm.sla:manage";
+pub const PERM_KNOWLEDGE_READ: &str = "itsm.knowledge:read";
+pub const PERM_KNOWLEDGE_WRITE: &str = "itsm.knowledge:write";
+pub const PERM_APPROVAL_DECIDE: &str = "itsm.approval:decide";
 pub const PERM_CUSTOM_FIELDS_MANAGE: &str = "itsm.custom-fields:manage";
 pub const PERM_RECORD_DELETE: &str = "itsm.record:delete";
 
@@ -342,7 +394,7 @@ pub fn priority_rank(p: &str) -> Option<u8> {
 // Small parameter / validation helpers (mirrors handlers.rs conventions)
 // ---------------------------------------------------------------------------
 
-fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+pub(crate) fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
     params
         .get(key)
         .and_then(|v| v.as_str())
@@ -350,21 +402,24 @@ fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| ApiError::validation(format!("Missing or empty parameter: {key}")))
 }
 
-fn p_opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn p_opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params.get(key).and_then(|v| v.as_str())
 }
 
-fn p_opt_i64(params: &Value, key: &str) -> Option<i64> {
+pub(crate) fn p_opt_i64(params: &Value, key: &str) -> Option<i64> {
     params.get(key).and_then(|v| v.as_i64())
 }
 
-fn p_bool(params: &Value, key: &str, default: bool) -> bool {
+pub(crate) fn p_bool(params: &Value, key: &str, default: bool) -> bool {
     params.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
 /// A nullable-string parameter: absent = unchanged, null = clear,
 /// string = set. Returns `Ok(None)` only when the key is absent.
-fn p_nullable_str(params: &Value, key: &str) -> Result<Option<Option<String>>, ApiError> {
+pub(crate) fn p_nullable_str(
+    params: &Value,
+    key: &str,
+) -> Result<Option<Option<String>>, ApiError> {
     match params.get(key) {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
@@ -375,7 +430,7 @@ fn p_nullable_str(params: &Value, key: &str) -> Result<Option<Option<String>>, A
     }
 }
 
-fn valid_text(s: &str, field: &str, max_len: usize) -> Result<String, ApiError> {
+pub(crate) fn valid_text(s: &str, field: &str, max_len: usize) -> Result<String, ApiError> {
     let t = s.trim();
     if t.is_empty() {
         return Err(ApiError::validation(format!("{field} must not be empty")));
@@ -393,14 +448,14 @@ fn valid_text(s: &str, field: &str, max_len: usize) -> Result<String, ApiError> 
     Ok(t.to_string())
 }
 
-fn is_valid_date(s: &str) -> bool {
+pub(crate) fn is_valid_date(s: &str) -> bool {
     if s.len() != 10 {
         return false;
     }
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-fn is_sha256_hex(s: &str) -> bool {
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -423,7 +478,7 @@ fn tx_rollback(conn: &Connection) {
 }
 
 /// Run `f` inside a savepoint; on error everything rolls back.
-fn in_tx<T, F: FnOnce(&Engine) -> Result<T, ApiError>>(
+pub(crate) fn in_tx<T, F: FnOnce(&Engine) -> Result<T, ApiError>>(
     engine: &Engine,
     f: F,
 ) -> Result<T, ApiError> {
@@ -452,7 +507,7 @@ fn in_tx<T, F: FnOnce(&Engine) -> Result<T, ApiError>>(
 /// the aggregate family (`incident` for Step 2, `change` for Step 3);
 /// the Step 2 wrapper below keeps the incident call sites unchanged.
 #[allow(clippy::too_many_arguments)]
-fn enqueue_event_for(
+pub(crate) fn enqueue_event_for(
     conn: &Connection,
     instance_id: &str,
     entity_type: &str,
@@ -553,7 +608,7 @@ fn enqueue_change_event(
     )
 }
 
-fn correlation_from(params: &Value) -> Option<String> {
+pub(crate) fn correlation_from(params: &Value) -> Option<String> {
     p_opt_str(params, "correlationId").map(|s| s.to_string())
 }
 
@@ -752,7 +807,7 @@ impl IncidentRow {
 
 /// Load an incident by id or by number. `include_deleted` controls
 /// whether soft-deleted rows are visible at all.
-fn load_incident(
+pub(crate) fn load_incident(
     conn: &Connection,
     id_or_number: &str,
     include_deleted: bool,
@@ -807,7 +862,7 @@ fn check_version(row: &IncidentRow, params: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn user_exists(conn: &Connection, username: &str) -> Result<bool, ApiError> {
+pub(crate) fn user_exists(conn: &Connection, username: &str) -> Result<bool, ApiError> {
     let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM users WHERE username = ?1",
@@ -898,7 +953,7 @@ fn parse_tags(params: &Value) -> Result<Vec<String>, ApiError> {
 /// Next human-readable incident number, from a per-type sequence that
 /// is never reused (domain model common rule 1). Called inside the
 /// caller's transaction so the number and the row commit together.
-fn next_incident_number(conn: &Connection) -> Result<String, ApiError> {
+pub(crate) fn next_incident_number(conn: &Connection) -> Result<String, ApiError> {
     let cur: Option<String> =
         Engine::get_setting(conn, "itsm_seq_incident").map_err(ApiError::from)?;
     let next = cur
@@ -1459,7 +1514,7 @@ pub fn create_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                         "Custom field {key} is deprecated and accepts no new values"
                     )));
                 }
-                let normalized = validate_custom_value(&def, value)?;
+                let normalized = validate_custom_value(&engine.conn, &def, value)?;
                 out.push((def, normalized));
             }
             out
@@ -2079,9 +2134,29 @@ fn apply_transition(
             duplicate_of_id = Some(target.id.clone());
         }
         if code == "known-error" {
-            return Err(ApiError::validation(
-                "resolutionCode 'known-error' requires a linked problem record, and no problem records exist in Step 2 (problems are Step 4)",
-            ));
+            // Step 4: problems exist. The code requires a linked
+            // problem that is itself a known error.
+            let pid = row.linked_problem_id.clone().ok_or_else(|| {
+                ApiError::validation(
+                    "resolutionCode 'known-error' requires a linked problem record: link the incident to a problem first (itsm.incident.addLink)",
+                )
+            })?;
+            let is_ke: bool = engine
+                .conn
+                .query_row(
+                    "SELECT known_error FROM itsm_problems WHERE (id = ?1 OR number = ?1) AND deleted_at IS NULL",
+                    params![pid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if !is_ke {
+                return Err(ApiError::validation(format!(
+                    "resolutionCode 'known-error' requires the linked problem to be a known error; problem '{pid}' is not one (or does not exist)"
+                )));
+            }
         }
         if code == "fixed-by-change" {
             // Changes exist since Step 3: the code now requires the
@@ -3290,7 +3365,7 @@ fn custom_field_def_json(def: &CustomFieldDef) -> Value {
     })
 }
 
-fn load_custom_field_def_by_key(
+pub(crate) fn load_custom_field_def_by_key(
     conn: &Connection,
     record_type: &str,
     key: &str,
@@ -3303,7 +3378,10 @@ fn load_custom_field_def_by_key(
         .map_err(ApiError::from)
 }
 
-fn load_custom_field_def_by_id(conn: &Connection, id: &str) -> Result<CustomFieldDef, ApiError> {
+pub(crate) fn load_custom_field_def_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<CustomFieldDef, ApiError> {
     let sql = format!("SELECT {CUSTOM_FIELD_DEF_COLS} FROM itsm_custom_field_defs WHERE id = ?1");
     conn.query_row(&sql, params![id], CustomFieldDef::from_row)
         .optional()
@@ -3311,7 +3389,7 @@ fn load_custom_field_def_by_id(conn: &Connection, id: &str) -> Result<CustomFiel
         .ok_or_else(|| ApiError::validation(format!("Custom-field definition not found: {id}")))
 }
 
-fn list_custom_field_defs_rows(
+pub(crate) fn list_custom_field_defs_rows(
     conn: &Connection,
     record_type: &str,
     include_deprecated: bool,
@@ -3362,10 +3440,134 @@ fn valid_custom_key(key: &str) -> Result<String, ApiError> {
     Ok(k)
 }
 
+/// Numeric min/max bounds shared by number/integer/decimal/duration.
+fn check_num_bounds(
+    def: &CustomFieldDef,
+    n: f64,
+    fail: &dyn Fn(String) -> ApiError,
+) -> Result<(), ApiError> {
+    if let Some(min) = &def.min_value {
+        if let Ok(min_n) = min.parse::<f64>() {
+            if n < min_n {
+                return Err(fail(format!("must be >= {min}")));
+            }
+        }
+    }
+    if let Some(max) = &def.max_value {
+        if let Ok(max_n) = max.parse::<f64>() {
+            if n > max_n {
+                return Err(fail(format!("must be <= {max}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate + normalize an IP address (custom-fields doc §2.1):
+/// real parser, IPv4 leading zeros refused (ambiguous octal), IPv6
+/// zone ids refused, stored canonical form. Returns the canonical
+/// string, or None when invalid.
+pub(crate) fn validate_ip_address(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.contains('%') {
+        return None;
+    }
+    // Reject IPv4 leading zeros (e.g. 010.0.0.1).
+    if t.contains('.') && !t.contains(':') {
+        for octet in t.split('.') {
+            if octet.len() > 1 && octet.starts_with('0') {
+                return None;
+            }
+        }
+    }
+    t.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+/// Validate + normalize a CIDR subnet (custom-fields doc §2.1): the
+/// stored value is the network address with host bits cleared, and
+/// the caller sees the normalised value in the response.
+pub(crate) fn validate_subnet(s: &str) -> Option<String> {
+    let t = s.trim();
+    let (addr_s, prefix_s) = t.split_once('/')?;
+    let prefix: u32 = prefix_s.parse().ok()?;
+    let ip: std::net::IpAddr = addr_s.parse().ok()?;
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return None;
+            }
+            let bits = u32::from(v4);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            let net = std::net::Ipv4Addr::from(bits & mask);
+            Some(format!("{net}/{prefix}"))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return None;
+            }
+            let bits = u128::from(v6);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            let net = std::net::Ipv6Addr::from(bits & mask);
+            Some(format!("{net}/{prefix}"))
+        }
+    }
+}
+
+/// Validate + normalize a MAC address: colon, hyphen, or dot-separated
+/// input accepted; stored lowercase colon-separated.
+pub(crate) fn validate_mac_address(s: &str) -> Option<String> {
+    let t = s.trim().to_lowercase();
+    let hex: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 12
+        || t.chars()
+            .any(|c| !(c.is_ascii_hexdigit() || c == ':' || c == '-' || c == '.'))
+    {
+        return None;
+    }
+    let parts: Vec<String> = (0..6).map(|i| hex[i * 2..i * 2 + 2].to_string()).collect();
+    Some(parts.join(":"))
+}
+
+/// Validate + normalize a DNS hostname (RFC 1034/1035 LDH): labels
+/// 1-63 chars, total <= 253, not an IP; a trailing dot is stripped.
+pub(crate) fn validate_hostname(s: &str) -> Option<String> {
+    let t = s.trim().trim_end_matches('.');
+    if t.is_empty() || t.chars().count() > 253 {
+        return None;
+    }
+    if t.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    for label in t.split('.') {
+        if label.is_empty() || label.chars().count() > 63 {
+            return None;
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return None;
+        }
+    }
+    Some(t.to_string())
+}
+
 /// Validate + normalize a value against a definition. Returns the
 /// stored (normalized) JSON value, or a validation error naming the
 /// field and the rule.
-fn validate_custom_value(def: &CustomFieldDef, value: &Value) -> Result<Value, ApiError> {
+pub(crate) fn validate_custom_value(
+    conn: &Connection,
+    def: &CustomFieldDef,
+    value: &Value,
+) -> Result<Value, ApiError> {
     let fail = |msg: String| ApiError::validation(format!("Custom field '{}': {msg}", def.key));
     match def.field_type.as_str() {
         "text" => {
@@ -3442,13 +3644,207 @@ fn validate_custom_value(def: &CustomFieldDef, value: &Value) -> Result<Value, A
                 .ok_or_else(|| fail("must be a real boolean (true/false), not a string".into()))?;
             Ok(json!(b))
         }
+        "textarea" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            let max = def.max_length.unwrap_or(16_384);
+            Ok(json!(valid_text(
+                s,
+                &format!("custom field '{}'", def.key),
+                max as usize
+            )?))
+        }
+        "integer" => {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| fail("must be an integer".into()))?;
+            check_num_bounds(def, n as f64, &fail)?;
+            Ok(json!(n))
+        }
+        "decimal" => {
+            let n = value
+                .as_f64()
+                .filter(|_| value.is_number())
+                .ok_or_else(|| fail("must be a number".into()))?;
+            check_num_bounds(def, n, &fail)?;
+            Ok(value.clone())
+        }
+        "datetime" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be an RFC 3339 instant string".into()))?;
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|_| fail(format!("'{s}' is not a valid RFC 3339 instant")))?;
+            Ok(json!(s))
+        }
+        "multi-choice" => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| fail("must be an array of strings".into()))?;
+            if arr.len() > 50 {
+                return Err(fail("at most 50 selections".into()));
+            }
+            let mut out: Vec<String> = Vec::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| fail("selections must be strings".into()))?;
+                if !def.options.iter().any(|o| o == s) {
+                    return Err(fail(format!(
+                        "'{s}' is not one of the allowed options: {}",
+                        def.options.join(", ")
+                    )));
+                }
+                if !out.contains(&s.to_string()) {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(json!(out))
+        }
+        "duration" => {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| fail("must be an integer (minutes)".into()))?;
+            if n < 0 {
+                return Err(fail("must be >= 0 minutes".into()));
+            }
+            check_num_bounds(def, n as f64, &fail)?;
+            Ok(json!(n))
+        }
+        "url" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            if s.chars().count() > 2000
+                || !s.starts_with("https://")
+                || s.contains(char::is_whitespace)
+            {
+                return Err(fail(
+                    "must be an absolute https:// URL (max 2000 chars)".into(),
+                ));
+            }
+            Ok(json!(s))
+        }
+        "email" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            if s.chars().count() > 254
+                || s.split('@').count() != 2
+                || s.contains(char::is_whitespace)
+            {
+                return Err(fail(
+                    "must be an email address (local@domain, max 254 chars)".into(),
+                ));
+            }
+            let mut parts = s.split('@');
+            let (local, domain) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+                return Err(fail("must be an email address (local@domain)".into()));
+            }
+            Ok(json!(s))
+        }
+        "ip-address" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            let canon = validate_ip_address(s)
+                .ok_or_else(|| fail(format!("'{s}' is not a valid IPv4/IPv6 address")))?;
+            Ok(json!(canon))
+        }
+        "subnet" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            let canon = validate_subnet(s).ok_or_else(|| {
+                fail(format!("'{s}' is not valid CIDR notation (address/prefix)"))
+            })?;
+            Ok(json!(canon))
+        }
+        "mac-address" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            let canon = validate_mac_address(s)
+                .ok_or_else(|| fail(format!("'{s}' is not a valid MAC address (6 octets)")))?;
+            Ok(json!(canon))
+        }
+        "hostname" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a string".into()))?;
+            let canon = validate_hostname(s)
+                .ok_or_else(|| fail(format!("'{s}' is not a valid DNS hostname")))?;
+            Ok(json!(canon))
+        }
+        "ci-reference" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a CI id (UUID) string".into()))?;
+            if uuid::Uuid::parse_str(s).is_err() {
+                return Err(fail("must be a CI id (UUID)".into()));
+            }
+            // The CMDB exists from Step 4 (migration v4 runs at
+            // startup); a reference to a missing/deleted CI is refused.
+            // A database without the table (pre-v4 fixture) skips the
+            // check rather than failing the write.
+            if crate::itsm_step4::ci_exists_count(conn, s)? == 0 {
+                return Err(fail(format!("references a CI that does not exist: {s}")));
+            }
+            Ok(json!(s))
+        }
+        "user-reference" => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| fail("must be a username string".into()))?;
+            let user = crate::itsm_step4::user_lookup(conn, s)?;
+            if user.is_none() {
+                return Err(fail(format!("references a user that does not exist: {s}")));
+            }
+            if user.as_deref() == Some("suspended") {
+                return Err(fail(format!("references a suspended user: {s}")));
+            }
+            Ok(json!(s))
+        }
+        "record-reference" => {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| fail("must be an object {recordType, recordId}".into()))?;
+            let rt = obj
+                .get("recordType")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| fail("recordType is required".into()))?;
+            let rid = obj
+                .get("recordId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| fail("recordId is required".into()))?;
+            if ![
+                "incident",
+                "change",
+                "problem",
+                "request",
+                "ci",
+                "knowledge",
+            ]
+            .contains(&rt)
+            {
+                return Err(fail(format!("unknown recordType '{rt}'")));
+            }
+            if !crate::itsm_step4::record_reference_exists(conn, rt, rid)? {
+                return Err(fail(format!(
+                    "references a {rt} record that does not exist: {rid}"
+                )));
+            }
+            Ok(json!({"recordType": rt, "recordId": rid}))
+        }
         other => Err(ApiError::validation(format!(
             "Unknown custom-field type in definition: {other}"
         ))),
     }
 }
 
-fn store_custom_field_value(
+pub(crate) fn store_custom_field_value(
     conn: &Connection,
     record_type: &str,
     record_id: &str,
@@ -3517,9 +3913,9 @@ pub fn list_custom_field_defs(engine: &Engine, params: &Value) -> Result<Value, 
         ],
     )?;
     let record_type = p_opt_str(params, "recordType").unwrap_or("incident");
-    if record_type != "incident" && record_type != "change" {
+    if !CUSTOM_FIELD_RECORD_TYPES.contains(&record_type) {
         return Err(ApiError::validation(
-            "Only recordType 'incident' and 'change' exist (problems/requests/CMDB are later steps)",
+            "Unknown recordType for custom-field definitions (incident, change, problem, request, ci, catalog, knowledge)",
         ));
     }
     let include_deprecated = p_bool(params, "includeDeprecated", false);
@@ -3536,9 +3932,9 @@ pub fn create_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
         Some(PERM_CUSTOM_FIELDS_MANAGE),
     )?;
     let record_type = p_opt_str(params, "recordType").unwrap_or("incident");
-    if record_type != "incident" && record_type != "change" {
+    if !CUSTOM_FIELD_RECORD_TYPES.contains(&record_type) {
         return Err(ApiError::validation(
-            "Only recordType 'incident' and 'change' exist in Step 3 (problems/requests/CMDB are later steps)",
+            "Unknown recordType for custom-field definitions (incident, change, problem, request, ci, catalog, knowledge)",
         ));
     }
     let key = valid_custom_key(p_str(params, "key")?)?;
@@ -3546,30 +3942,36 @@ pub fn create_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
     let field_type = p_str(params, "fieldType")?.to_string();
     if !CUSTOM_FIELD_TYPES.contains(&field_type.as_str()) {
         return Err(ApiError::validation(format!(
-            "Unknown fieldType: {field_type} (text, number, date, enum, boolean — D-06)"
+            "Unknown fieldType: {field_type} (D-06 Step 4 list: {})",
+            CUSTOM_FIELD_TYPES.join(", ")
         )));
     }
     let required = p_bool(params, "required", false);
     let options = parse_options(params)?;
-    if field_type == "enum" && options.is_empty() {
+    if (field_type == "enum" || field_type == "multi-choice") && options.is_empty() {
         return Err(ApiError::validation(
-            "enum fields require a non-empty options list",
+            "enum / multi-choice fields require a non-empty options list",
         ));
     }
-    if field_type != "enum" && !options.is_empty() {
+    if field_type != "enum" && field_type != "multi-choice" && !options.is_empty() {
         return Err(ApiError::validation(
-            "options are only allowed for enum fields",
+            "options are only allowed for enum / multi-choice fields",
         ));
     }
     let max_length = match p_opt_i64(params, "maxLength") {
         Some(m) => {
-            if field_type != "text" {
+            if field_type != "text" && field_type != "textarea" {
                 return Err(ApiError::validation(
-                    "maxLength is only allowed for text fields",
+                    "maxLength is only allowed for text / textarea fields",
                 ));
             }
-            if !(1..=4000).contains(&m) {
-                return Err(ApiError::validation("maxLength must be 1-4000"));
+            let cap = if field_type == "textarea" {
+                65_536
+            } else {
+                4000
+            };
+            if !(1..=cap).contains(&m) {
+                return Err(ApiError::validation(format!("maxLength must be 1-{cap}")));
             }
             Some(m)
         }
@@ -3578,7 +3980,7 @@ pub fn create_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
     // Bounds are type-specific: numbers take numeric min/max, dates
     // take YYYY-MM-DD strings, other types take none.
     let (min_value, max_value) = match field_type.as_str() {
-        "number" => (
+        "number" | "integer" | "decimal" | "duration" => (
             parse_optional_number_param(params, "minValue")?,
             parse_optional_number_param(params, "maxValue")?,
         ),
@@ -3597,7 +3999,7 @@ pub fn create_custom_field_def(engine: &Engine, params: &Value) -> Result<Value,
         _ => {
             if params.get("minValue").is_some() || params.get("maxValue").is_some() {
                 return Err(ApiError::validation(
-                    "minValue/maxValue are only allowed for number and date fields",
+                    "minValue/maxValue are only allowed for number/integer/decimal/duration and date fields",
                 ));
             }
             (None, None)
@@ -3862,7 +4264,7 @@ pub fn migrate_custom_field_values(engine: &Engine, params: &Value) -> Result<Va
         let (record_id, value_json, def_version) = r.map_err(ApiError::from)?;
         checked += 1;
         let value: Value = serde_json::from_str(&value_json).unwrap_or(Value::Null);
-        match validate_custom_value(&def, &value) {
+        match validate_custom_value(&engine.conn, &def, &value) {
             Ok(_) => {
                 // Valid under the current version — but still flag a
                 // retired enum option separately (kept, never coerced).
@@ -3926,7 +4328,7 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
             "Custom field {key} is deprecated and accepts no new values"
         )));
     }
-    let normalized = validate_custom_value(&def, &value)?;
+    let normalized = validate_custom_value(&engine.conn, &def, &value)?;
     let old_value: Option<Value> = engine
         .conn
         .query_row(
@@ -4331,13 +4733,13 @@ pub fn is_high_risk(level: Option<&str>) -> bool {
     matches!(level, Some("high") | Some("critical"))
 }
 
-fn parse_instant(s: &str) -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
+pub(crate) fn parse_instant(s: &str) -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&chrono::Utc))
         .map_err(|_| ApiError::validation(format!("Invalid RFC 3339 instant: {s}")))
 }
 
-fn valid_timezone(tz: &str) -> Result<String, ApiError> {
+pub(crate) fn valid_timezone(tz: &str) -> Result<String, ApiError> {
     let t = tz.trim();
     if t.is_empty() || t.chars().count() > 64 {
         return Err(ApiError::validation(
@@ -4356,7 +4758,7 @@ fn valid_timezone(tz: &str) -> Result<String, ApiError> {
 }
 
 /// Parse a string array parameter (max 100 items, each 1–200 chars).
-fn parse_str_array(params: &Value, key: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) fn parse_str_array(params: &Value, key: &str) -> Result<Vec<String>, ApiError> {
     let Some(v) = params.get(key) else {
         return Ok(Vec::new());
     };
@@ -4376,18 +4778,63 @@ fn parse_str_array(params: &Value, key: &str) -> Result<Vec<String>, ApiError> {
     Ok(out)
 }
 
-fn parse_str_array_json(s: &str) -> Vec<String> {
+pub(crate) fn parse_str_array_json(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
 
-fn to_json_array(items: &[String]) -> String {
+pub(crate) fn to_json_array(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Resolve a problem reference (PRB- number or UUID) to the real
+/// problem id. Step 4: problems exist, so a reference to a
+/// nonexistent problem is refused, never stored dangling. On a
+/// database without the v4 table (pre-v4 fixture) the format check
+/// is the only gate.
+pub(crate) fn resolve_problem_ref(conn: &Connection, s: &str) -> Result<String, ApiError> {
+    if !valid_problem_ref(s) {
+        return Err(ApiError::validation(format!(
+            "Problem reference '{s}' is not valid (expected PRB-000001 or a UUID)"
+        )));
+    }
+    if !crate::itsm_step4::table_exists(conn, "itsm_problems") {
+        return Ok(s.to_string());
+    }
+    conn.query_row(
+        "SELECT id FROM itsm_problems WHERE (id = ?1 OR number = ?1) AND deleted_at IS NULL",
+        params![s],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::validation(format!("Problem not found: {s}")))
+}
+
+/// Resolve a request reference (REQ- number or UUID) to the real
+/// request id. Same rule as problems (Step 4: requests exist).
+pub(crate) fn resolve_request_ref(conn: &Connection, s: &str) -> Result<String, ApiError> {
+    if !valid_request_ref(s) {
+        return Err(ApiError::validation(format!(
+            "Request reference '{s}' is not valid (expected REQ-000001 or a UUID)"
+        )));
+    }
+    if !crate::itsm_step4::table_exists(conn, "itsm_requests") {
+        return Ok(s.to_string());
+    }
+    conn.query_row(
+        "SELECT id FROM itsm_requests WHERE (id = ?1 OR number = ?1) AND deleted_at IS NULL",
+        params![s],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::validation(format!("Request not found: {s}")))
 }
 
 /// Problem references (problems do not exist until Step 4): accept
 /// `PRB-000001` numbers or UUIDs only; anything else is refused, and
 /// the reference is stored, never resolved to a real record.
-fn valid_problem_ref(s: &str) -> bool {
+pub(crate) fn valid_problem_ref(s: &str) -> bool {
     let t = s.trim();
     if t.len() == 10 && t.starts_with("PRB-") && t[4..].chars().all(|c| c.is_ascii_digit()) {
         return true;
@@ -4397,7 +4844,7 @@ fn valid_problem_ref(s: &str) -> bool {
 
 /// Request references (requests do not exist until Step 4): same
 /// honest-reference rule as problems.
-fn valid_request_ref(s: &str) -> bool {
+pub(crate) fn valid_request_ref(s: &str) -> bool {
     let t = s.trim();
     if t.len() == 10 && t.starts_with("REQ-") && t[4..].chars().all(|c| c.is_ascii_digit()) {
         return true;
@@ -4406,7 +4853,7 @@ fn valid_request_ref(s: &str) -> bool {
 }
 
 /// Active users holding a permission (SoD eligibility sets). Sorted.
-fn users_with_permission(engine: &Engine, perm: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) fn users_with_permission(engine: &Engine, perm: &str) -> Result<Vec<String>, ApiError> {
     let mut stmt = engine
         .conn
         .prepare("SELECT username, roles_json, status FROM users ORDER BY username ASC")
@@ -5600,6 +6047,65 @@ fn compute_conflicts(
             kind: "ci-overlap".to_string(),
         });
     }
+    // CI-dependency conflicts (Step 4): an overlapping change on a CI
+    // that transitively depends-on / is hosted-on one of this change's
+    // CIs (or vice versa) conflicts even with no shared CI. The
+    // closure is bounded (depth 10); a change with no CIs, or a
+    // database without the CMDB, yields no dependency conflicts.
+    if !cis.is_empty() && crate::itsm_step4::table_exists(conn, "itsm_cmdb_rels") {
+        let my_closure = crate::itsm_step4::ci_dependency_closure(conn, &cis, 10)?;
+        let mut stmt2 = conn
+            .prepare(
+                "SELECT id, number, scheduled_start, scheduled_end, configuration_item_ids_json, lifecycle_state FROM itsm_changes WHERE id != ?1 AND deleted_at IS NULL AND scheduled_start IS NOT NULL AND scheduled_end IS NOT NULL",
+            )
+            .map_err(ApiError::from)?;
+        let rows2 = stmt2
+            .query_map(params![change.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(ApiError::from)?;
+        for row in rows2 {
+            let (id, number, o_start, o_end, o_cis_json, state) = row.map_err(ApiError::from)?;
+            if matches!(state.as_str(), "closed" | "cancelled" | "rejected") {
+                continue;
+            }
+            if !windows_overlap(start, end, &o_start, &o_end) {
+                continue;
+            }
+            let o_cis: Vec<String> = parse_str_array_json(&o_cis_json);
+            if o_cis.is_empty() {
+                continue;
+            }
+            // Direct overlap already reported above; skip it here.
+            if cis.iter().any(|c| o_cis.contains(c)) {
+                continue;
+            }
+            let other_closure = crate::itsm_step4::ci_dependency_closure(conn, &o_cis, 10)?;
+            let mut related: Vec<String> =
+                my_closure.intersection(&other_closure).cloned().collect();
+            related.sort();
+            if related.is_empty() {
+                continue;
+            }
+            let (os, oe) = overlap_bounds(start, end, &o_start, &o_end);
+            out.push(ConflictInfo {
+                other_type: "change".to_string(),
+                other_id: id,
+                other_number: Some(number),
+                shared_ci: related,
+                overlap_start: os,
+                overlap_end: oe,
+                kind: "ci-dependency-overlap".to_string(),
+            });
+        }
+    }
     // Calendar entries (maintenance / blackout / freeze).
     let mut stmt = conn
         .prepare(
@@ -5966,8 +6472,9 @@ fn create_change_inner(
             "unscheduled changes must not carry a scheduled window",
         ));
     }
-    // Linked records. Incidents must exist; problems/requests are
-    // honest references only (Step 4 owns those record types).
+    // Linked records. Incidents must exist; problems and requests are
+    // resolved to real records in Step 4 (a dangling reference is
+    // refused, never stored).
     let mut linked_incidents = parse_str_array(params, "linkedIncidentIds")?;
     if let Some(inc) = incident_prefill {
         if !linked_incidents.contains(&inc.id) {
@@ -5980,29 +6487,20 @@ fn create_change_inner(
     }
     let mut linked_problems = parse_str_array(params, "linkedProblemIds")?;
     if let Some(pid) = p_opt_str(params, "problemId") {
-        if !valid_problem_ref(pid) {
-            return Err(ApiError::validation(format!(
-                "problemId '{pid}' is not a valid problem reference (expected PRB-000001 or a UUID); problems do not exist yet (Step 4), so the reference is stored, never resolved"
-            )));
-        }
-        if !linked_problems.contains(&pid.to_string()) {
-            linked_problems.push(pid.to_string());
+        let resolved = resolve_problem_ref(&engine.conn, pid)?;
+        if !linked_problems.contains(&resolved) {
+            linked_problems.push(resolved);
         }
     }
+    let mut linked_problems_resolved: Vec<String> = Vec::new();
     for pr in &linked_problems {
-        if !valid_problem_ref(pr) {
-            return Err(ApiError::validation(format!(
-                "linkedProblemIds entry '{pr}' is not a valid problem reference (expected PRB-000001 or a UUID); problems do not exist yet (Step 4)"
-            )));
-        }
+        linked_problems_resolved.push(resolve_problem_ref(&engine.conn, pr)?);
     }
-    let linked_requests = parse_str_array(params, "linkedRequestIds")?;
-    for rq in &linked_requests {
-        if !valid_request_ref(rq) {
-            return Err(ApiError::validation(format!(
-                "linkedRequestIds entry '{rq}' is not a valid request reference (expected REQ-000001 or a UUID); requests do not exist yet (Step 4)"
-            )));
-        }
+    let linked_problems = linked_problems_resolved;
+    let linked_requests_raw = parse_str_array(params, "linkedRequestIds")?;
+    let mut linked_requests: Vec<String> = Vec::new();
+    for rq in &linked_requests_raw {
+        linked_requests.push(resolve_request_ref(&engine.conn, rq)?);
     }
     let mut steps = parse_steps(params)?;
     // Approval policy, if supplied at creation (inline policy object).
@@ -6062,8 +6560,9 @@ fn create_change_inner(
     let origin_final = if template_id.is_some() && origin == "standalone" {
         "standard-template".to_string()
     } else if !linked_problems.is_empty() && origin == "standalone" {
-        // Problem-driven creation (problems do not exist yet — the
-        // reference is stored, never resolved).
+        // Problem-driven creation: the problem reference was resolved
+        // to a real problem record above (Step 4); a dangling
+        // reference is refused, never stored.
         "problem".to_string()
     } else {
         origin.to_string()
@@ -6221,7 +6720,22 @@ fn create_change_inner(
 
 pub fn create_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.create", Some(PERM_CHANGE_WRITE))?;
-    create_change_inner(engine, params, &ctx, "standalone", None)
+    // Origin is engine-assigned: the only caller-supplied origin the
+    // public create accepts is "request", from
+    // `itsm.request.createChange`, which builds its params on top of
+    // the caller's session and routes through this same path (normal
+    // approval path, never bypassed). Any other supplied origin is
+    // refused rather than stored.
+    let origin = match p_opt_str(params, "origin") {
+        Some("request") => "request",
+        Some(other) => {
+            return Err(ApiError::validation(format!(
+                "origin is engine-assigned and cannot be set to '{other}' by a caller"
+            )))
+        }
+        None => "standalone",
+    };
+    create_change_inner(engine, params, &ctx, origin, None)
 }
 
 pub fn create_change_from_incident(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -8017,6 +8531,7 @@ pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let blocked = conflicts.iter().any(|c| c.kind == "freeze-overlap")
         || conflicts.iter().any(|c| {
             c.kind == "ci-overlap"
+                || c.kind == "ci-dependency-overlap"
                 || c.kind == "maintenance-overlap"
                 || c.kind == "approval-deadline"
         });
@@ -9234,24 +9749,42 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Unknown linkType: {link_type}"
         )));
     }
-    match target_type.as_str() {
+    // Resolve the reference to the record's canonical id first: a
+    // dangling reference is refused, never stored — and the stored
+    // id is always the UUID, matching the create path (which resolves
+    // problem/request references the same way).
+    let resolved_id = match target_type.as_str() {
         "incident" => {
-            load_incident(&engine.conn, &target_id, false).map_err(|_| {
+            let inc = load_incident(&engine.conn, &target_id, false).map_err(|_| {
                 ApiError::validation(format!("Linked incident not found: {target_id}"))
             })?;
+            inc.id
         }
-        "problem" if !valid_problem_ref(&target_id) => {
-            return Err(ApiError::validation(format!(
-                "Problem reference '{target_id}' is not valid (PRB-000001 or UUID); problems do not exist yet (Step 4), so the reference is stored, never resolved"
-            )));
+        "problem" => resolve_problem_ref(&engine.conn, &target_id)?,
+        "request" => resolve_request_ref(&engine.conn, &target_id)?,
+        "ci" => {
+            // Step 4: the CMDB exists; a CI link must name a real CI
+            // (id or CI- number). The CI id is resolved here so the
+            // stored link is the canonical id.
+            if crate::itsm_step4::table_exists(&engine.conn, "itsm_cmdb_cis") {
+                let row: Option<String> = engine
+                    .conn
+                    .query_row(
+                        "SELECT id FROM itsm_cmdb_cis WHERE (id = ?1 OR number = ?1) AND deleted_at IS NULL",
+                        params![target_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(ApiError::from)?;
+                row.ok_or_else(|| {
+                    ApiError::validation(format!("Linked CI not found: {target_id}"))
+                })?
+            } else {
+                target_id.clone()
+            }
         }
-        "request" if !valid_request_ref(&target_id) => {
-            return Err(ApiError::validation(format!(
-                "Request reference '{target_id}' is not valid (REQ-000001 or UUID); requests do not exist yet (Step 4)"
-            )));
-        }
-        _ => {} // CI: opaque reference; no CMDB until Step 4.
-    }
+        _ => target_id.clone(),
+    };
     let corr = correlation_from(params);
     let row_id = row.id.clone();
     let row_number = row.number.clone();
@@ -9262,7 +9795,7 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         let id = crypto::new_uuid();
         conn.execute(
             "INSERT INTO itsm_change_links(id, change_id, target_type, target_id, link_type, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, row_id, target_type, target_id, link_type, ctx_username, now_str()],
+            params![id, row_id, target_type, resolved_id, link_type, ctx_username, now_str()],
         )
         .map_err(ApiError::from)?;
         link_id.set(id);
@@ -9283,9 +9816,9 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             ),
             _ => ("", Vec::new()),
         };
-        if !col.is_empty() && !arr.contains(&target_id) {
+        if !col.is_empty() && !arr.contains(&resolved_id) {
             let mut next = arr.clone();
-            next.push(target_id.clone());
+            next.push(resolved_id.clone());
             conn.execute(
                 &format!("UPDATE itsm_changes SET {col} = ?1 WHERE id = ?2"),
                 params![to_json_array(&next), row_id],
@@ -9312,7 +9845,7 @@ pub fn add_change_link(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         &format!("{target_type}:{target_id}"),
     );
     Ok(json!({
-        "id": link_id.take(), "targetType": target_type, "targetId": target_id,
+        "id": link_id.take(), "targetType": target_type, "targetId": resolved_id,
         "linkType": link_type, "createdBy": ctx.username, "createdAt": now_str(),
     }))
 }
@@ -9527,7 +10060,7 @@ pub fn set_change_custom_field_value(engine: &Engine, params: &Value) -> Result<
             "Custom field {key} is deprecated and accepts no new values"
         )));
     }
-    let normalized = validate_custom_value(&def, &value)?;
+    let normalized = validate_custom_value(&engine.conn, &def, &value)?;
     let row_id = row.id.clone();
     let row_number = row.number.clone();
     let def_version = def.version;
@@ -10257,16 +10790,16 @@ mod tests {
             )
             .unwrap_err();
         assert!(e.message.contains("resolutionNotes"));
-        // known-error is refused (no problems); fixed-by-change
-        // without a linked change is refused (Step 3: the code now
-        // requires an existing change record).
+        // known-error is refused without a linked known-error
+        // problem (Step 4: problems exist; the code now resolves the
+        // link instead of refusing outright).
         let e = f
             .call(
                 "itsm.incident.resolve",
                 json!({"sessionId": op, "id": id, "version": v(&inc), "resolutionCode": "known-error", "resolutionNotes": "n"}),
             )
             .unwrap_err();
-        assert!(e.message.contains("no problem records exist"));
+        assert!(e.message.contains("requires a linked problem record"));
         let e = f
             .call(
                 "itsm.incident.resolve",
