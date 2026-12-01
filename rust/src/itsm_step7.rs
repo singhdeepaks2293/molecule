@@ -1612,6 +1612,16 @@ fn validate_mapping_definition(def: &Value, platform: &str) -> Result<(), ApiErr
                 )));
             }
         } else {
+            // S-03 first: approval/execution/verification state is never
+            // inbound-updatable, and naming it must say so (rather than
+            // reporting it as an unknown field).
+            if NEVER_INBOUND.contains(&canonical)
+                && (direction == "inbound" || direction == "bidirectional")
+            {
+                return Err(ApiError::validation(format!(
+                    "Mapping field {i}: canonical field '{canonical}' is never inbound-updatable (S-03)"
+                )));
+            }
             if !allowed.contains(&canonical) {
                 return Err(ApiError::validation(format!(
                     "Mapping field {i}: canonical field '{canonical}' is not a canonical field of aggregate '{aggregate}'"
@@ -1623,15 +1633,6 @@ fn validate_mapping_definition(def: &Value, platform: &str) -> Result<(), ApiErr
                 )));
             }
             seen_canonical.push(canonical.to_string());
-            // S-03: approval/execution/verification state is never
-            // inbound-updatable.
-            if NEVER_INBOUND.contains(&canonical)
-                && (direction == "inbound" || direction == "bidirectional")
-            {
-                return Err(ApiError::validation(format!(
-                    "Mapping field {i}: canonical field '{canonical}' is never inbound-updatable (S-03)"
-                )));
-            }
             // S-01: writes may only be routed into a field the target
             // owns. Outbound/bidirectional writes target Molecule-owned
             // fields; inbound writes target external-owned fields.
@@ -2159,10 +2160,25 @@ pub fn correlation_link(engine: &Engine, params: &Value) -> Result<Value, ApiErr
     let id = format!("corr_{}", crypto::new_uuid());
     let now = now_str();
     let external_url = itsm::p_opt_str(params, "externalUrl").unwrap_or("").to_string();
+    // Seed the common ancestor from the current Molecule record: a
+    // manual link starts from what Molecule holds now, so only changes
+    // after the link count as changes on either side (otherwise every
+    // field would look contested on the first poll).
+    let (title, priority_code, category): (String, String, String) = engine.conn.query_row(
+        "SELECT title, priority, category FROM itsm_incidents WHERE id = ?1",
+        params![molecule_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).map_err(ApiError::from)?;
+    let ancestor = json!({
+        "title": title,
+        "priority": pcode_to_canonical_priority(&priority_code),
+        "category": category,
+    })
+    .to_string();
     itsm::in_tx(engine, |engine| {
         engine.conn.execute(
-            "INSERT INTO integration_correlations(id, instance_id, record_type, molecule_id, external_id, external_url, direction, field_direction_json, ownership_json, sync_state, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'inbound', '{}', '{}', 'in_sync', ?7, ?8, ?8)",
-            params![id, instance_id, record_type, molecule_id, external_id, external_url, ctx.username, now],
+            "INSERT INTO integration_correlations(id, instance_id, record_type, molecule_id, external_id, external_url, direction, field_direction_json, ownership_json, sync_state, last_synced_json, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'inbound', '{}', '{}', 'in_sync', ?7, ?8, ?9, ?8)",
+            params![id, instance_id, record_type, molecule_id, external_id, external_url, ancestor, ctx.username, now],
         ).map_err(ApiError::from)?;
         Ok(())
     })?;
@@ -2291,6 +2307,19 @@ pub fn review_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 // ---------------------------------------------------------------------------
 // Sync engine: polling / inbound-only (D-13)
 // ---------------------------------------------------------------------------
+
+/// P-code -> canonical priority name (domain model §1.4 matrix,
+/// reversed). The sync engine compares local values against the last
+/// synced ancestor in canonical vocabulary; comparing a P-code
+/// against a canonical name would report every field as changed.
+fn pcode_to_canonical_priority(p: &str) -> &'static str {
+    match p {
+        "P1" => "critical",
+        "P2" => "high",
+        "P3" => "medium",
+        _ => "low",
+    }
+}
 
 /// Canonical priority -> impact/urgency for the derived P1-P5 priority
 /// (domain model §1.4 matrix).
@@ -2918,8 +2947,9 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     incoming_changed.push(k.clone());
                                 }
                             }
-                            let local_map = json!({"title": local.0, "priority": local.1, "category": local.2});
-                            for (k, v) in [("title", local.0.clone()), ("priority", local.1.clone()), ("category", local.2.clone())] {
+                            let local_priority = pcode_to_canonical_priority(&local.1).to_string();
+                            let local_map = json!({"title": local.0, "priority": local_priority, "category": local.2});
+                            for (k, v) in [("title", local.0.clone()), ("priority", local_priority.clone()), ("category", local.2.clone())] {
                                 let old = last_map.get(k).and_then(|x| x.as_str()).unwrap_or("");
                                 if old != v {
                                     local_changed.push(k.to_string());
@@ -2982,7 +3012,7 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                                     let incoming = norm.canonical.get(field).cloned().unwrap_or(Value::Null);
                                     let current = match field.as_str() {
                                         "title" => json!(local.0),
-                                        "priority" => json!(local.1),
+                                        "priority" => json!(pcode_to_canonical_priority(&local.1)),
                                         "category" => json!(local.2),
                                         _ => Value::Null,
                                     };
@@ -3229,7 +3259,12 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
                     refresh_mirror_incident(engine, &ctx, &molecule_id, &norm, "manual-review", &instance_id, &external_id)
                 })?;
             }
-            // New common ancestor: record the resolved values as synced.
+            // New common ancestor: record the resolved values as synced
+            // AND the incoming external version as seen (sync doc §5:
+            // resolving a conflict must not re-trigger the same
+            // conflict — the next comparison starts from the resolved
+            // state). The version token comes from the review item's
+            // snapshot, the same way the poller computes it.
             let last_synced: Value = engine.conn.query_row(
                 "SELECT last_synced_json FROM integration_correlations WHERE instance_id = ?1 AND record_type = 'incident' AND external_id = ?2",
                 params![instance_id, external_id],
@@ -3239,10 +3274,37 @@ pub fn review_resolve(engine: &Engine, params: &Value) -> Result<Value, ApiError
             .unwrap_or(json!({}));
             let mut ancestor = last_synced.as_object().cloned().unwrap_or_default();
             ancestor.insert(field.clone(), chosen);
-            engine.conn.execute(
-                "UPDATE integration_correlations SET sync_state = 'in_sync', last_synced_json = ?1, last_sync_at = ?2, updated_at = ?2 WHERE instance_id = ?3 AND record_type = 'incident' AND external_id = ?4",
-                params![Value::Object(ancestor.clone()).to_string(), now_str(), instance_id, external_id],
-            ).map_err(ApiError::from)?;
+            let snapshot_id = item.get("snapshotId").and_then(|v| v.as_str()).unwrap_or("");
+            let resolved_version: Option<String> = engine.conn.query_row(
+                "SELECT payload_json FROM integration_snapshots WHERE id = ?1",
+                params![snapshot_id],
+                |r| r.get::<_, String>(0),
+            ).optional().map_err(ApiError::from)?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|raw| {
+                raw.get("updatedAt")
+                    .or_else(|| raw.get("updated_at"))
+                    .or_else(|| raw.get("version"))
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| crypto::sha256_hex(&raw.to_string()))
+            });
+            match resolved_version {
+                Some(token) => {
+                    engine.conn.execute(
+                        "UPDATE integration_correlations SET sync_state = 'in_sync', last_synced_json = ?1, last_external_version = ?2, last_sync_at = ?3, updated_at = ?3 WHERE instance_id = ?4 AND record_type = 'incident' AND external_id = ?5",
+                        params![Value::Object(ancestor.clone()).to_string(), token, now_str(), instance_id, external_id],
+                    ).map_err(ApiError::from)?;
+                }
+                None => {
+                    engine.conn.execute(
+                        "UPDATE integration_correlations SET sync_state = 'in_sync', last_synced_json = ?1, last_sync_at = ?2, updated_at = ?2 WHERE instance_id = ?3 AND record_type = 'incident' AND external_id = ?4",
+                        params![Value::Object(ancestor.clone()).to_string(), now_str(), instance_id, external_id],
+                    ).map_err(ApiError::from)?;
+                }
+            }
             let _ = emit_integration(engine, "itsm.sync.conflict_resolved", "integration_instance", &instance_id, &ctx,
                 json!({"instanceId": instance_id, "recordId": molecule_id, "externalId": external_id, "field": field, "resolution": resolution, "resolvedBy": ctx.username}));
         }
@@ -3774,7 +3836,39 @@ pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value,
         Err(e) => ("failed".to_string(), Some(e.clone())),
     };
     let now = now_str();
+    let report = connection_test_report(
+        result.is_ok(),
+        !matches!(&error, Some(AdapterError::Auth(_))),
+        true,
+        None,
+        latency_ms,
+        error.as_ref(),
+    );
     if outcome == "success" {
+        // A successful generic test is a tenant verification of the
+        // instance itself (S-02 trust criteria): record it on the
+        // instance row and emit the connection-tested event, exactly
+        // as integration.instance.testConnection does.
+        let test_id = format!("test_{}", crypto::new_uuid());
+        itsm::in_tx(engine, |engine| {
+            engine.conn.execute(
+                "INSERT INTO integration_connection_tests(id, instance_id, tested_at, tested_by, outcome, checks_json, error_code, error_message, latency_ms) VALUES (?1, ?2, ?3, ?4, 'success', ?5, NULL, NULL, ?6)",
+                params![test_id, instance_id, now, ctx.username, report.to_string(), latency_ms as i64],
+            ).map_err(ApiError::from)?;
+            engine.conn.execute(
+                "UPDATE integration_instances SET last_tested_at = ?1, last_test_result_json = ?2, health_state = 'healthy', updated_at = ?1 WHERE id = ?3",
+                params![now, report.to_string(), instance_id],
+            ).map_err(ApiError::from)?;
+            emit_integration(
+                engine,
+                "itsm.integration.connection_tested",
+                "integration_instance",
+                &instance_id,
+                &ctx,
+                json!({"instanceId": instance_id, "outcome": "success", "reachable": true, "authOk": true, "versionOk": true, "versionReported": Value::Null, "latencyMs": latency_ms as i64}),
+            )?;
+            Ok(())
+        })?;
         let status = def.get("status").and_then(|v| v.as_str()).unwrap_or("");
         if status == "draft" {
             engine.conn.execute(
@@ -3797,14 +3891,6 @@ pub fn generic_test_connection(engine: &Engine, params: &Value) -> Result<Value,
             })?;
         }
     }
-    let report = connection_test_report(
-        result.is_ok(),
-        !matches!(&error, Some(AdapterError::Auth(_))),
-        true,
-        None,
-        latency_ms,
-        error.as_ref(),
-    );
     audit_integration(engine, &ctx, "integration.generic.testConnection", &definition_id, &outcome, &format!("operation {operation_id}"));
     let mut out = report;
     out["definitionId"] = json!(definition_id);
