@@ -32,7 +32,23 @@ import {
   type AaaPolicy,
   type AccessDecision,
   type AccountingRecord,
+  type AddChangeAttachmentRequest,
+  type AddChangeCalendarEntryRequest,
+  type AddChangeCommentRequest,
   type AddChangeLinkRequest,
+  type AddChangeWorkNoteRequest,
+  type CancelChangeRequest,
+  type ChangeCalendarResult,
+  type CloseChangeRequest,
+  type DeleteChangeRequest,
+  type DryRunChangeRequest,
+  type ExecuteChangeRequest,
+  type ListChangeTemplatesResponse,
+  type RecordChangeBackupRequest,
+  type RemoveChangeLinkRequest,
+  type RollbackChangeRequest,
+  type SetChangeCustomFieldValueRequest,
+  type StartPrecheckRequest,
   type AddClientResponse,
   type ApiResult,
   type AppSettings,
@@ -300,29 +316,30 @@ export interface RendererApi {
   revokeChangeApproval(req: Omit<RevokeChangeApprovalRequest, "sessionId">): Promise<ApiResult<Change>>;
   scheduleChange(req: Omit<ScheduleChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
   checkChangeConflicts(req: Omit<CheckChangeConflictsRequest, "sessionId">): Promise<ApiResult<CheckChangeConflictsResponse>>;
-  startChangePrecheck(req: Omit<Parameters<MoleculeApi["startChangePrecheck"]>[0], "sessionId">): Promise<ApiResult<Change>>;
+  startChangePrecheck(req: Omit<StartPrecheckRequest, "sessionId">): Promise<ApiResult<Change>>;
   completeChangePrecheck(req: Omit<CompleteChangePrecheckRequest, "sessionId">): Promise<ApiResult<Change>>;
-  recordChangeBackup(req: Omit<Parameters<MoleculeApi["recordChangeBackup"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  dryRunChange(req: Omit<Parameters<MoleculeApi["dryRunChange"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  executeChange(req: Omit<Parameters<MoleculeApi["executeChange"]>[0], "sessionId">): Promise<ApiResult<Change>>;
+  recordChangeBackup(req: Omit<RecordChangeBackupRequest, "sessionId">): Promise<ApiResult<Change>>;
+  dryRunChange(req: Omit<DryRunChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
+  executeChange(req: Omit<ExecuteChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
   recordChangeExecution(req: Omit<RecordChangeExecutionRequest, "sessionId">): Promise<ApiResult<Change>>;
-  rollbackChange(req: Omit<Parameters<MoleculeApi["rollbackChange"]>[0], "sessionId">): Promise<ApiResult<Change>>;
+  rollbackChange(req: Omit<RollbackChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
   verifyChange(req: Omit<VerifyChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
-  closeChange(req: Omit<Parameters<MoleculeApi["closeChange"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  cancelChange(req: Omit<Parameters<MoleculeApi["cancelChange"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  addChangeComment(req: Omit<Parameters<MoleculeApi["addChangeComment"]>[0], "sessionId">): Promise<ApiResult<ChangeActivity>>;
-  addChangeWorkNote(req: Omit<Parameters<MoleculeApi["addChangeWorkNote"]>[0], "sessionId">): Promise<ApiResult<ChangeActivity>>;
+  closeChange(req: Omit<CloseChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
+  cancelChange(req: Omit<CancelChangeRequest, "sessionId">): Promise<ApiResult<Change>>;
+  addChangeComment(req: Omit<AddChangeCommentRequest, "sessionId">): Promise<ApiResult<ChangeActivity>>;
+  addChangeWorkNote(req: Omit<AddChangeWorkNoteRequest, "sessionId">): Promise<ApiResult<ChangeActivity>>;
   addChangeLink(req: Omit<AddChangeLinkRequest, "sessionId">): Promise<ApiResult<ChangeLink>>;
-  removeChangeLink(req: Omit<Parameters<MoleculeApi["removeChangeLink"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  addChangeAttachment(req: Omit<Parameters<MoleculeApi["addChangeAttachment"]>[0], "sessionId">): Promise<ApiResult<ChangeAttachment>>;
+  removeChangeLink(req: Omit<RemoveChangeLinkRequest, "sessionId">): Promise<ApiResult<Change>>;
+  addChangeAttachment(req: Omit<AddChangeAttachmentRequest, "sessionId">): Promise<ApiResult<ChangeAttachment>>;
   listChangeActivities(number: string): Promise<ApiResult<ChangeActivity[]>>;
-  setChangeCustomFieldValue(req: Omit<Parameters<MoleculeApi["setChangeCustomFieldValue"]>[0], "sessionId">): Promise<ApiResult<Change>>;
-  listChangeCalendar(from: string, to: string): Promise<ApiResult<ChangeCalendarEntry[]>>;
+  setChangeCustomFieldValue(req: Omit<SetChangeCustomFieldValueRequest, "sessionId">): Promise<ApiResult<Change>>;
+  listChangeCalendar(from?: string, to?: string): Promise<ApiResult<ChangeCalendarResult>>;
+  addChangeCalendarEntry(req: Omit<AddChangeCalendarEntryRequest, "sessionId">): Promise<ApiResult<ChangeCalendarEntry>>;
   createChangeTemplate(req: Omit<CreateChangeTemplateRequest, "sessionId">): Promise<ApiResult<ChangeTemplate>>;
-  listChangeTemplates(includeInactive?: boolean): Promise<ApiResult<ChangeTemplate[]>>;
+  listChangeTemplates(includeInactive?: boolean): Promise<ApiResult<ListChangeTemplatesResponse>>;
   getChangeTemplate(id: string): Promise<ApiResult<ChangeTemplate>>;
-  deactivateChangeTemplate(id: string, reason?: string): Promise<ApiResult<ChangeTemplate>>;
-  deleteChange(req: Omit<Parameters<MoleculeApi["deleteChange"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  deactivateChangeTemplate(id: string): Promise<ApiResult<ChangeTemplate>>;
+  deleteChange(req: Omit<DeleteChangeRequest, "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
   onEngineStatus?: (cb: (event: EngineStatusEvent) => void) => () => void;
 }
 
@@ -445,12 +462,12 @@ export const PREVIEW_CHANGE: Change = {
   origin: "standalone",
   templateId: null,
   templateVersion: null,
-  linkedIncidentIds: [],
-  linkedProblemIds: [],
-  linkedRequestIds: [],
-  configurationItemIds: ["preview-switch-01"],
-  noCi: false,
-  noCiReason: null,
+  requesterId: "preview-neteng-1",
+  lifecycleState: "approved",
+  approvalState: "approved",
+  executionState: "not-executed",
+  verificationState: "not-verified",
+  rollbackState: "not-required",
   riskLevel: "high",
   riskAssessment:
     "Preview risk assessment: a bad authorization set could lock operators out of the switch; mitigation is a second operator on standby and console access.",
@@ -464,79 +481,124 @@ export const PREVIEW_CHANGE: Change = {
     "Restore the backed-up running config and re-test admin access.",
   backoutNotApplicable: false,
   backoutNotApplicableReason: null,
+  configurationItemIds: ["preview-switch-01"],
+  noCi: false,
+  noCiReason: null,
   scheduledStart: "2026-12-02T02:00:00Z",
   scheduledEnd: "2026-12-02T03:00:00Z",
   windowTimezone: "UTC",
-  lifecycleState: "approved",
-  approvalState: "approved",
-  executionState: "not-executed",
-  verificationState: "not-verified",
-  rollbackState: "not-required",
-  approvalPolicyId: "preview-policy-sequential",
-  approvalInstanceId: "preview-appr-1",
-  approvalInstance: {
-    id: "preview-appr-1",
-    changeId: "preview-chg-1",
-    changeNumber: "CHG-000001",
-    policyId: "preview-policy-sequential",
-    policyName: "Sequential — two approvers",
-    kind: "policy",
-    state: "approved",
-    requestedBy: "preview-neteng-1",
-    requestedAt: "2026-11-30T11:00:00Z",
-    expiresAt: "2026-12-01T11:00:00Z",
-    deciders: ["preview-approver-1", "preview-approver-2"],
-    decisions: [
-      {
-        id: "preview-dec-1",
-        deciderId: "preview-approver-1",
-        decision: "approved",
-        reason: "Backout plan covers the lockout risk.",
-        decidedAt: "2026-11-30T12:00:00Z",
-        delegatedFrom: null,
-      },
-      {
-        id: "preview-dec-2",
-        deciderId: "preview-approver-2",
-        decision: "approved",
-        reason: "Window is outside business hours.",
-        decidedAt: "2026-11-30T13:30:00Z",
-        delegatedFrom: null,
-      },
-    ],
-    delegations: [],
-    preApprovedTemplate: null,
-    revokedBy: null,
-    revokedAt: null,
-    revokeReason: null,
-  },
-  requesterId: "preview-neteng-1",
-  assigneeId: "preview-neteng-1",
-  assignmentGroup: "Network Operations",
+  unscheduled: false,
   executedAt: null,
   executedBy: null,
   verifiedAt: null,
   verifiedBy: null,
-  executionLog: [],
+  approvalPolicy: {
+    type: "sequential",
+    steps: [["preview-approver-1"], ["preview-approver-2"]],
+    expiryMinutes: 1440,
+  },
+  approvalInstanceId: "preview-appr-1",
+  approval: {
+    id: "preview-appr-1",
+    changeId: "preview-chg-1",
+    policyType: "sequential",
+    policy: {
+      type: "sequential",
+      steps: [["preview-approver-1"], ["preview-approver-2"]],
+      expiryMinutes: 1440,
+    },
+    state: "approved",
+    currentStep: 1,
+    deciders: ["preview-approver-2"],
+    decisions: [
+      {
+        id: "preview-dec-1",
+        stepIndex: 0,
+        decider: "preview-approver-1",
+        decision: "approve",
+        reason: "Backout plan covers the lockout risk.",
+        delegatedFrom: null,
+        decidedAt: "2026-11-30T12:00:00Z",
+      },
+      {
+        id: "preview-dec-2",
+        stepIndex: 1,
+        decider: "preview-approver-2",
+        decision: "approve",
+        reason: "Window is outside business hours.",
+        delegatedFrom: null,
+        decidedAt: "2026-11-30T13:30:00Z",
+      },
+    ],
+    delegations: [],
+    expiresAt: "2026-12-01T11:00:00Z",
+    requestedBy: "preview-neteng-1",
+    requestedAt: "2026-11-30T11:00:00Z",
+    decidedAt: "2026-11-30T13:30:00Z",
+    decidedBy: "preview-approver-2",
+    revokedBy: null,
+    revokedReason: null,
+    preApprovedTemplate: false,
+    templateId: null,
+    templateVersion: null,
+    revalidationReason: null,
+  },
+  conflictCheckedAt: "2026-11-30T14:00:00Z",
   dryRunResult: null,
   backupRef: null,
-  precheck: null,
-  verificationChecks: [],
-  verificationEvidence: null,
-  conflictCheckedAt: "2026-11-30T14:00:00Z",
-  conflicts: [],
-  links: [],
-  customFields: {},
-  closureNotes: null,
+  policyViolation: null,
   cancelledReason: null,
-  rejectedReason: null,
+  closedReason: null,
+  closureNotes: null,
+  failureKind: null,
   failureNote: null,
+  linkedIncidentIds: [],
+  linkedProblemIds: [],
+  linkedRequestIds: [],
+  deviationFromTemplate: null,
+  source: "api",
+  externalId: null,
+  originSystem: "molecule",
+  originInstance: "molecule",
+  ownership: "molecule",
   createdBy: "preview-neteng-1",
   createdAt: "2026-11-30T10:30:00Z",
   updatedBy: "preview-approver-2",
   updatedAt: "2026-11-30T13:30:00Z",
   deletedAt: null,
   deletedBy: null,
+  steps: [
+    {
+      id: "preview-step-1",
+      position: 1,
+      title: "Back up the running config",
+      ciId: "preview-switch-01",
+      action: "copy running-config backup",
+      expectedOutcome: "Backup file exists and is readable",
+      state: "pending",
+      dryRunSupported: true,
+      backupSupported: true,
+      lockoutRisk: false,
+      detail: "",
+    },
+    {
+      id: "preview-step-2",
+      position: 2,
+      title: "Apply the authorization set",
+      ciId: "preview-switch-01",
+      action: "apply aaa authorization commands",
+      expectedOutcome: "Authorization set applied without error",
+      state: "pending",
+      dryRunSupported: true,
+      backupSupported: true,
+      lockoutRisk: true,
+      detail: "",
+    },
+  ],
+  checks: [],
+  links: [],
+  executionLog: [],
+  customFields: {},
 };
 
 export const PREVIEW_CHANGES: Change[] = [
@@ -551,15 +613,25 @@ export const PREVIEW_CHANGES: Change[] = [
     changeType: "emergency",
     origin: "incident",
     linkedIncidentIds: ["preview-inc-1"],
+    links: [
+      {
+        id: "preview-link-2",
+        targetType: "incident",
+        targetId: "preview-inc-1",
+        linkType: "fixed-by-change",
+        createdBy: "preview-neteng-1",
+        createdAt: "2026-11-30T15:00:00Z",
+      },
+    ],
     configurationItemIds: ["preview-edge-fw-01"],
     riskLevel: "critical",
     lifecycleState: "draft",
     approvalState: "not-required",
     executionState: "not-executed",
     verificationState: "not-verified",
-    approvalInstance: null,
+    approval: null,
     approvalInstanceId: null,
-    approvalPolicyId: null,
+    approvalPolicy: { type: "single", deciders: ["preview-approver-1"], expiryMinutes: 1440 },
     scheduledStart: null,
     scheduledEnd: null,
     windowTimezone: null,
@@ -584,24 +656,40 @@ export const PREVIEW_CHANGES: Change[] = [
     approvalState: "approved",
     executionState: "not-executed",
     verificationState: "not-verified",
-    approvalInstance: {
-      ...PREVIEW_CHANGE.approvalInstance!,
+    approvalPolicy: {
+      type: "single",
+      deciders: ["preview-approver-1"],
+      expiryMinutes: 1440,
+      templateId: "preview-tpl-1",
+      templateVersion: 3,
+      preApprovedBy: "preview-admin",
+      approvalPolicyId: null,
+    },
+    approval: {
+      ...PREVIEW_CHANGE.approval!,
       id: "preview-appr-3",
       changeId: "preview-chg-3",
-      changeNumber: "CHG-000003",
-      policyId: null,
-      policyName: null,
-      kind: "pre-approved-template",
+      policyType: "single",
+      policy: {
+        type: "single",
+        deciders: ["preview-approver-1"],
+        expiryMinutes: 1440,
+        templateId: "preview-tpl-1",
+        templateVersion: 3,
+        preApprovedBy: "preview-admin",
+        approvalPolicyId: null,
+      },
       state: "approved",
-      requestedBy: "preview-neteng-1",
-      requestedAt: "2026-11-30T09:00:00Z",
-      expiresAt: null,
+      currentStep: 0,
       deciders: [],
       decisions: [],
-      preApprovedTemplate: { templateId: "preview-tpl-1", templateVersion: 3 },
+      expiresAt: null,
+      decidedBy: "preview-admin",
+      preApprovedTemplate: true,
+      templateId: "preview-tpl-1",
+      templateVersion: 3,
     },
     approvalInstanceId: "preview-appr-3",
-    approvalPolicyId: null,
     scheduledStart: "2026-12-03T02:00:00Z",
     scheduledEnd: "2026-12-03T02:30:00Z",
     createdAt: "2026-11-30T09:00:00Z",
@@ -618,22 +706,37 @@ export const PREVIEW_TEMPLATES: ChangeTemplate[] = [
     version: 3,
     active: true,
     steps: [
-      "Generate new passwords per device.",
-      "Apply the new password to each device.",
-      "Update the secret references.",
-      "Verify login with the new password on one device.",
+      {
+        title: "Generate new passwords per device.",
+        dryRunSupported: true,
+        backupSupported: true,
+      },
+      {
+        title: "Apply the new password to each device.",
+        dryRunSupported: true,
+        backupSupported: true,
+      },
+      {
+        title: "Update the secret references.",
+        dryRunSupported: true,
+        backupSupported: true,
+      },
+      {
+        title: "Verify login with the new password on one device.",
+        dryRunSupported: false,
+        backupSupported: false,
+      },
     ],
     verificationPlan: "Log in to one rotated device with the new password.",
     backoutPlan: "Restore the previous passwords from the secret references.",
     riskLevel: "low",
-    allowedWindows: ["02:00–04:00 UTC, any day"],
-    allowedCiScope: "Managed network devices",
+    allowedWindows: [
+      { start: "2026-12-01T02:00:00Z", end: "2026-12-31T04:00:00Z" },
+    ],
+    allowedCiScope: ["preview-switch-01", "preview-switch-02"],
     approvalPolicyId: null,
-    preApprovedBy: "CAB decision 2026-11-15 (preview)",
-    preApprovedAt: "2026-11-15T10:00:00Z",
     createdBy: "preview-admin",
     createdAt: "2026-11-01T09:00:00Z",
-    updatedAt: "2026-11-28T09:00:00Z",
   },
   {
     id: "preview-tpl-2",
@@ -643,78 +746,65 @@ export const PREVIEW_TEMPLATES: ChangeTemplate[] = [
     version: 1,
     active: true,
     steps: [
-      "Create the VLAN on the distribution switch.",
-      "Assign the access ports.",
-      "Verify end-to-end connectivity from a test host.",
+      { title: "Create the VLAN on the distribution switch." },
+      { title: "Assign the access ports." },
+      {
+        title: "Verify end-to-end connectivity from a test host.",
+        dryRunSupported: false,
+        backupSupported: false,
+      },
     ],
     verificationPlan: "Ping the gateway from a host on the new VLAN.",
     backoutPlan: "Remove the VLAN and restore the previous port assignments.",
     riskLevel: "low",
-    allowedWindows: ["Any maintenance window"],
-    allowedCiScope: "Access switches",
+    allowedWindows: [],
+    allowedCiScope: [],
     approvalPolicyId: null,
-    preApprovedBy: "CAB decision 2026-11-20 (preview)",
-    preApprovedAt: "2026-11-20T10:00:00Z",
     createdBy: "preview-admin",
     createdAt: "2026-11-10T09:00:00Z",
-    updatedAt: "2026-11-20T10:00:00Z",
   },
 ];
 
-export const PREVIEW_CALENDAR_ENTRIES: ChangeCalendarEntry[] = [
-  {
-    id: "preview-cal-1",
-    kind: "change",
-    title: "CHG-000001 — Apply TACACS+ command authorization (preview)",
-    start: "2026-12-02T02:00:00Z",
-    end: "2026-12-02T03:00:00Z",
-    timezone: "UTC",
-    changeNumber: "CHG-000001",
-    riskLevel: "high",
-    lifecycleState: "approved",
-    hasConflict: false,
-    detail: "Approved · High risk · preview-switch-01",
-  },
-  {
-    id: "preview-cal-2",
-    kind: "change",
-    title: "CHG-000003 — Rotate device admin passwords (preview)",
-    start: "2026-12-03T02:00:00Z",
-    end: "2026-12-03T02:30:00Z",
-    timezone: "UTC",
-    changeNumber: "CHG-000003",
-    riskLevel: "low",
-    lifecycleState: "scheduled",
-    hasConflict: false,
-    detail: "Scheduled · Low risk · standard template v3",
-  },
-  {
-    id: "preview-cal-3",
-    kind: "maintenance-window",
-    title: "Weekly maintenance window (preview)",
-    start: "2026-12-05T02:00:00Z",
-    end: "2026-12-05T05:00:00Z",
-    timezone: "UTC",
-    changeNumber: null,
-    riskLevel: null,
-    lifecycleState: null,
-    hasConflict: false,
-    detail: "Recurring Saturday window",
-  },
-  {
-    id: "preview-cal-4",
-    kind: "freeze",
-    title: "Year-end change freeze (preview)",
-    start: "2026-12-20T00:00:00Z",
-    end: "2027-01-05T00:00:00Z",
-    timezone: "UTC",
-    changeNumber: null,
-    riskLevel: null,
-    lifecycleState: null,
-    hasConflict: false,
-    detail: "No changes permitted for any CI in scope",
-  },
-];
+export const PREVIEW_CALENDAR: ChangeCalendarResult = {
+  from: "2026-12-01T00:00:00Z",
+  to: "2026-12-31T00:00:00Z",
+  changes: [PREVIEW_CHANGE, PREVIEW_CHANGES[2]],
+  maintenanceWindows: [
+    {
+      id: "preview-cal-3",
+      kind: "maintenance",
+      name: "Weekly maintenance window (preview)",
+      ciScope: [],
+      start: "2026-12-05T02:00:00Z",
+      end: "2026-12-05T05:00:00Z",
+      timezone: "UTC",
+      owner: "preview-admin",
+      reason: "Recurring Saturday window",
+      active: true,
+      createdBy: "preview-admin",
+      createdAt: "2026-11-20T09:00:00Z",
+    },
+  ],
+  blackoutPeriods: [],
+  freezePeriods: [
+    {
+      id: "preview-cal-4",
+      kind: "freeze",
+      name: "Year-end change freeze (preview)",
+      ciScope: [],
+      start: "2026-12-20T00:00:00Z",
+      end: "2027-01-05T00:00:00Z",
+      timezone: "UTC",
+      owner: "preview-admin",
+      reason: "No changes permitted for any CI in scope",
+      active: true,
+      createdBy: "preview-admin",
+      createdAt: "2026-11-20T09:00:00Z",
+    },
+  ],
+  conflicts: [],
+};
+
 
 export const PREVIEW_OUTBOX_STATUS: OutboxStatus = {
   pending: 0,
@@ -1164,7 +1254,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     checkChangeConflicts: (req) =>
       authed<CheckChangeConflictsResponse>(
-        { conflicts: [], checkedAt: new Date().toISOString() },
+        { changeId: "", number: "", windowStart: "", windowEnd: "", conflicts: [], blocked: false, checkedAt: new Date().toISOString() },
         (s) => bridge!.checkChangeConflicts({ sessionId: s, ...req }),
       ),
     startChangePrecheck: (req) =>
@@ -1219,7 +1309,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     addChangeLink: (req) =>
       authed<ChangeLink>(
-        { id: "", targetType: req.targetType, targetId: req.toChangeNumber ?? req.toIncidentNumber ?? req.toProblemRef ?? "", targetNumber: req.toChangeNumber ?? req.toIncidentNumber ?? req.toProblemRef ?? null, linkType: req.linkType, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString() },
+        { id: "", targetType: req.targetType, targetId: req.targetId, linkType: req.linkType, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString() },
         (s) => bridge!.addChangeLink({ sessionId: s, ...req }),
       ),
     removeChangeLink: (req) =>
@@ -1240,26 +1330,31 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         bridge!.setChangeCustomFieldValue({ sessionId: s, ...req }),
       ),
     listChangeCalendar: (from, to) =>
-      authed<ChangeCalendarEntry[]>(PREVIEW_CALENDAR_ENTRIES, (s) =>
+      authed<ChangeCalendarResult>(PREVIEW_CALENDAR, (s) =>
         bridge!.listChangeCalendar({ sessionId: s, from, to }),
+      ),
+    addChangeCalendarEntry: (req) =>
+      authed<ChangeCalendarEntry>(
+        { id: "", kind: req.kind, name: req.name, ciScope: req.ciScope ?? [], start: req.start, end: req.end, timezone: req.timezone ?? "UTC", owner: req.owner ?? "", reason: req.reason ?? "", active: true, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString() },
+        (s) => bridge!.addChangeCalendarEntry({ sessionId: s, ...req }),
       ),
     createChangeTemplate: (req) =>
       authed<ChangeTemplate>(
-        { id: "", name: req.name, description: req.description ?? "", version: 1, active: true, steps: req.steps, verificationPlan: req.verificationPlan ?? "", backoutPlan: req.backoutPlan ?? "", riskLevel: req.riskLevel, allowedWindows: req.allowedWindows, allowedCiScope: req.allowedCiScope ?? null, approvalPolicyId: req.approvalPolicyId ?? null, preApprovedBy: req.preApprovedBy ?? null, preApprovedAt: null, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+        { id: "", name: req.name, description: req.description ?? "", version: 1, active: true, steps: req.steps, verificationPlan: req.verificationPlan ?? "", backoutPlan: req.backoutPlan ?? "", riskLevel: req.riskLevel ?? "medium", allowedWindows: req.allowedWindows ?? [], allowedCiScope: req.allowedCiScope ?? [], approvalPolicyId: req.approvalPolicyId ?? null, createdBy: currentSession?.username ?? "", createdAt: new Date().toISOString() },
         (s) => bridge!.createChangeTemplate({ sessionId: s, ...req }),
       ),
     listChangeTemplates: (includeInactive) =>
-      authed<ChangeTemplate[]>(PREVIEW_TEMPLATES, (s) =>
+      authed<ListChangeTemplatesResponse>({ templates: PREVIEW_TEMPLATES, total: PREVIEW_TEMPLATES.length }, (s) =>
         bridge!.listChangeTemplates({ sessionId: s, includeInactive }),
       ),
     getChangeTemplate: (id) =>
       authed(PREVIEW_TEMPLATES[0], (s) =>
         bridge!.getChangeTemplate({ sessionId: s, id }),
       ),
-    deactivateChangeTemplate: (id, reason) =>
+    deactivateChangeTemplate: (id) =>
       authed<ChangeTemplate>(
-        { ...PREVIEW_TEMPLATES[0], id, active: false, updatedAt: new Date().toISOString() },
-        (s) => bridge!.deactivateChangeTemplate({ sessionId: s, id, reason }),
+        { ...PREVIEW_TEMPLATES[0], id, active: false },
+        (s) => bridge!.deactivateChangeTemplate({ sessionId: s, id }),
       ),
     deleteChange: (req) =>
       authed({ id: "", number: req.number ?? "", deleted: true }, (s) =>

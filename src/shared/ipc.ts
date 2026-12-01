@@ -703,6 +703,7 @@ export type MoleculeMethod =
   | "itsm.change.setCustomFieldValue"
   | "itsm.change.listActivities"
   | "itsm.change.listCalendar"
+  | "itsm.change.addCalendarEntry"
   | "itsm.change.createTemplate"
   | "itsm.change.listTemplates"
   | "itsm.change.getTemplate"
@@ -814,13 +815,12 @@ export interface MoleculeApi {
   listOutboxEvents(req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; limit?: number }): Promise<ApiResult<OutboxEvent[]>>;
   dispatchOutbox(req: { sessionId: string; limit?: number }): Promise<ApiResult<OutboxDispatchResult>>;
   // ----- ITSM Step 3: native change management -----
-  // Contract assumption (Track B, 2026-12-01): approval / execution /
-  // verification methods return the updated Change record, with the
-  // approval instance embedded (`change.approvalInstance`) — there is
-  // no separate getApproval method in the Step 3 contract, so the
-  // instance can only reach the UI embedded in the record. Track A
-  // to confirm or correct when the engine lands; see the Step 3
-  // section below for the other shape assumptions.
+  // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
+  // / execution / verification methods return the updated Change
+  // record, with the latest approval instance embedded as
+  // `change.approval` — there is no separate getApproval method.
+  // `addCalendarEntry` is engine method 37, beyond the 33 contracted
+  // names (it creates maintenance / blackout / freeze entries).
   listChanges(req: ListChangesRequest): Promise<ApiResult<ListChangesResponse>>;
   getChange(req: { sessionId: string; id?: string; number?: string; includeDeleted?: boolean }): Promise<ApiResult<Change>>;
   createChange(req: CreateChangeRequest): Promise<ApiResult<Change>>;
@@ -832,29 +832,30 @@ export interface MoleculeApi {
   revokeChangeApproval(req: RevokeChangeApprovalRequest): Promise<ApiResult<Change>>;
   scheduleChange(req: ScheduleChangeRequest): Promise<ApiResult<Change>>;
   checkChangeConflicts(req: CheckChangeConflictsRequest): Promise<ApiResult<CheckChangeConflictsResponse>>;
-  startChangePrecheck(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<Change>>;
+  startChangePrecheck(req: StartPrecheckRequest): Promise<ApiResult<Change>>;
   completeChangePrecheck(req: CompleteChangePrecheckRequest): Promise<ApiResult<Change>>;
-  recordChangeBackup(req: { sessionId: string; id?: string; number?: string; version: number; backupRef: string }): Promise<ApiResult<Change>>;
-  dryRunChange(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<Change>>;
-  executeChange(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string }): Promise<ApiResult<Change>>;
+  recordChangeBackup(req: RecordChangeBackupRequest): Promise<ApiResult<Change>>;
+  dryRunChange(req: DryRunChangeRequest): Promise<ApiResult<Change>>;
+  executeChange(req: ExecuteChangeRequest): Promise<ApiResult<Change>>;
   recordChangeExecution(req: RecordChangeExecutionRequest): Promise<ApiResult<Change>>;
-  rollbackChange(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Change>>;
+  rollbackChange(req: RollbackChangeRequest): Promise<ApiResult<Change>>;
   verifyChange(req: VerifyChangeRequest): Promise<ApiResult<Change>>;
-  closeChange(req: { sessionId: string; id?: string; number?: string; version: number; reason: string; notes?: string }): Promise<ApiResult<Change>>;
-  cancelChange(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Change>>;
-  addChangeComment(req: { sessionId: string; id?: string; number?: string; body: string; visibility?: "internal" | "requester-visible" }): Promise<ApiResult<ChangeActivity>>;
-  addChangeWorkNote(req: { sessionId: string; id?: string; number?: string; body: string }): Promise<ApiResult<ChangeActivity>>;
+  closeChange(req: CloseChangeRequest): Promise<ApiResult<Change>>;
+  cancelChange(req: CancelChangeRequest): Promise<ApiResult<Change>>;
+  addChangeComment(req: AddChangeCommentRequest): Promise<ApiResult<ChangeActivity>>;
+  addChangeWorkNote(req: AddChangeWorkNoteRequest): Promise<ApiResult<ChangeActivity>>;
   addChangeLink(req: AddChangeLinkRequest): Promise<ApiResult<ChangeLink>>;
-  removeChangeLink(req: { sessionId: string; id?: string; number?: string; linkId: string }): Promise<ApiResult<Change>>;
-  addChangeAttachment(req: { sessionId: string; id?: string; number?: string; fileName: string; sizeBytes?: number; contentHash?: string; externalRef: string }): Promise<ApiResult<ChangeAttachment>>;
-  setChangeCustomFieldValue(req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }): Promise<ApiResult<Change>>;
-  listChangeActivities(req: { sessionId: string; id?: string; number?: string; limit?: number; offset?: number }): Promise<ApiResult<ChangeActivity[]>>;
-  listChangeCalendar(req: ListChangeCalendarRequest): Promise<ApiResult<ChangeCalendarEntry[]>>;
+  removeChangeLink(req: RemoveChangeLinkRequest): Promise<ApiResult<Change>>;
+  addChangeAttachment(req: AddChangeAttachmentRequest): Promise<ApiResult<ChangeAttachment>>;
+  setChangeCustomFieldValue(req: SetChangeCustomFieldValueRequest): Promise<ApiResult<Change>>;
+  listChangeActivities(req: ListChangeActivitiesRequest): Promise<ApiResult<ChangeActivity[]>>;
+  listChangeCalendar(req: ListChangeCalendarRequest): Promise<ApiResult<ChangeCalendarResult>>;
+  addChangeCalendarEntry(req: AddChangeCalendarEntryRequest): Promise<ApiResult<ChangeCalendarEntry>>;
   createChangeTemplate(req: CreateChangeTemplateRequest): Promise<ApiResult<ChangeTemplate>>;
-  listChangeTemplates(req: { sessionId: string; includeInactive?: boolean }): Promise<ApiResult<ChangeTemplate[]>>;
-  getChangeTemplate(req: { sessionId: string; id?: string; version?: number }): Promise<ApiResult<ChangeTemplate>>;
-  deactivateChangeTemplate(req: { sessionId: string; id: string; reason?: string }): Promise<ApiResult<ChangeTemplate>>;
-  deleteChange(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
+  listChangeTemplates(req: ListChangeTemplatesRequest): Promise<ApiResult<ListChangeTemplatesResponse>>;
+  getChangeTemplate(req: GetChangeTemplateRequest): Promise<ApiResult<ChangeTemplate>>;
+  deactivateChangeTemplate(req: DeactivateChangeTemplateRequest): Promise<ApiResult<ChangeTemplate>>;
+  deleteChange(req: DeleteChangeRequest): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
   /** Subscribe to engine lifecycle events pushed from main. Optional: absent in a plain browser. */
   onEngineStatus?: (
     cb: (event: EngineStatusEvent) => void,
@@ -1213,49 +1214,118 @@ export interface OutboxDispatchResult {
  * MOLECULE_ITSM_CHANGE_MANAGEMENT.md §§1–9; permission matrix §3.2;
  * SoD note). All methods are additive under apiVersion "1".
  *
- * CONTRACT ASSUMPTIONS (Track B, 2026-12-01 — Track A had not
- * landed when this UI was built; reconcile against the engine's
- * Step 3 section in docs/phase-c-contract.md when it lands):
- * - Numbering `CHG-000001`, sequential per type, never reused;
- *   optimistic concurrency via `version` (starts at 1), CONFLICT on
- *   stale version — mirroring incidents.
+ * ENGINE-VERIFIED SHAPES (Track B, 2026-12-01 — reconciled against
+ * rust/src/itsm.rs as landed by Track A, commits e854df0 + f30a282).
+ * Every field below mirrors `change_json` / `load_approval` /
+ * `TemplateRow::json` / the handler params in the engine; the
+ * engine is the authority and this file must match it exactly.
+ *
+ * - Numbering `CHG-000001`, sequential, never reused; optimistic
+ *   concurrency via `version` (starts at 1), CONFLICT on stale
+ *   version — `version` is REQUIRED by update / transition /
+ *   requestApproval / schedule / close / cancel / delete, and NOT
+ *   checked by the other mutating methods (precheck, backup,
+ *   dry-run, execute, recordExecution, rollback, verify, comments,
+ *   links, attachments, custom fields, revoke).
  * - Four states stay separate and are never collapsed into one
  *   "status": `lifecycleState`, `approvalState`, `executionState`,
  *   `verificationState`, plus `rollbackState` (incl. `not-supported`
  *   where rollback is unavailable — never `completed` without a
- *   rollback having run).
+ *   rollback having run). Execution states include the precheck
+ *   states (`precheck-in-progress` / `precheck-passed` /
+ *   `precheck-failed`); there is no `in-progress` execution state
+ *   and no `not-applicable` execution/verification state.
  * - Approval / execution / verification methods return the updated
- *   `Change`, with the approval instance embedded as
- *   `approvalInstance` (no separate getApproval method exists in
- *   the Step 3 contract). `requestApproval` moves draft →
- *   pending-approval; `decideApproval` drives pending → approved /
- *   rejected via the instance; direct `transition` covers the other
- *   lifecycle moves (approved → scheduled, scheduled →
- *   in-execution, in-execution → executed/failed, executed →
- *   verified via `verify` only, verified → closed via `close`
- *   only — see `ALLOWED_NEXT_CHANGE` in src/renderer/lib/itsm.ts).
+ *   `Change`, with the latest approval instance embedded as
+ *   `approval` (no separate getApproval method exists). The
+ *   approval policy is an inline object (`approvalPolicy`), never
+ *   a policy id: `{ type: single|sequential|parallel,
+ *   deciders|steps, expiryMinutes?, allowsRetrospective? }`;
+ *   `quorum` is refused by the engine (SoD R7 deferred).
+ *   `requestApproval` moves draft → pending-approval and returns
+ *   the change; `decideApproval` drives pending → approved /
+ *   rejected (or advances a sequential step, or records a
+ *   delegation via `delegateTo`) and returns the change.
+ * - `transition` covers ONLY: executed → in-execution (rework,
+ *   requires `reason`), failed → draft (re-plan, requires
+ *   `reason`), approved → scheduled (delegates to the schedule
+ *   rules), verified → closed (delegates to the close rules), any
+ *   non-terminal → cancelled (delegates to the cancel rules), and
+ *   draft → pending-approval as a no-op confirmation. Everything
+ *   else is illegal — scheduled → in-execution, in-execution →
+ *   executed/failed and executed → verified go through `execute` /
+ *   `recordExecution` / `verify` instead.
+ * - Execution gate (engine §6.1, checked at execute time): the
+ *   executor needs BOTH `itsm.change:execute` AND
+ *   `aaa.apply:request`; the approval must still be valid; the
+ *   scheduled window must be open (unless `unscheduled`); no
+ *   conflicts may be open at the gate; a dry-run must have passed
+ *   (or been recorded not-supported) where any step supports it;
+ *   a backup must be recorded where any step supports it; a
+ *   failed / in-progress precheck blocks execution. Emergency
+ *   retrospective execution needs `allowsRetrospective: true` on
+ *   the policy plus `retrospectiveReason`; without it the engine
+ *   still executes but records a `policyViolation` (never
+ *   pretends the change was approved).
  * - `dryRun` / `startPrecheck` / `completePrecheck` /
- *   `recordBackup` / `recordExecution` record their reports on the
- *   change (`dryRunResult`, `precheck`, `backupRef`,
- *   `executionLog`) and return the updated record; a failed
- *   dry-run / precheck blocks execution at the engine gate.
- * - Links are generic (`ChangeLink`): a change may link to another
- *   change, an incident, or a problem reference. Problems are
- *   Step 4, so a problem reference is stored unresolved — the UI
- *   labels it as such and never renders a fake problem.
+ *   `recordBackup` / `recordExecution` record their reports on
+ *   the change (`dryRunResult`, `checks` with kind `precheck`,
+ *   `backupRef`, `executionLog`) and return the updated record.
+ *   Precheck checks are started with `startPrecheck` (`checks:
+ *   [{name, required?}]`) and completed with `completePrecheck`
+ *   (`results: [{name, result, evidence?}]`); verification checks
+ *   are recorded with `verify` (`checks: [{name, result,
+ *   evidence?, reason?}]` — a `not-applicable` check requires a
+ *   reason). `recordExecution` takes `steps: [{position, outcome,
+ *   detail?, failureKind?}]` and only the executor who started
+ *   the execution may record outcomes; any failed step moves the
+ *   change to `failed`.
+ * - Links are generic (`ChangeLink`): targetType incident /
+ *   problem / request / ci, targetId is the id or number the
+ *   caller supplied (no `targetNumber` field exists). Problems
+ *   are Step 4, so a problem reference is stored unresolved — the
+ *   UI labels it as such and never renders a fake problem. The
+ *   `fixed-by-change` link created by `createFromIncident` is
+ *   provenance and cannot be removed.
  * - `configurationItemIds` are free-text CI references in Step 3
  *   (no CMDB until Step 4); the engine validates format only.
- * - `listCalendar` returns calendar entries derived from scheduled
- *   changes plus any maintenance windows / blackout / freeze /
- *   CAB / approval-deadline entries the engine knows about; the UI
- *   renders only what the engine returns and says so when a kind
- *   has no entries.
- * - Templates: editing creates a new version (there is no
- *   updateTemplate method); `deactivateTemplate` retires a
- *   template without deleting in-flight instances.
+ * - Conflicts live in `checkConflicts` / `listCalendar` results,
+ *   NOT on the change record: kinds are `ci-overlap`,
+ *   `maintenance-overlap`, `freeze-overlap` (blackout and freeze
+ *   both map here), `calendar-overlap`, `approval-deadline`.
+ *   Freeze/blackout overlap is a hard refusal at schedule time;
+ *   other conflicts need `overrideConflicts=true` plus
+ *   `overrideReason`.
+ * - `listCalendar` returns `{ from, to, changes,
+ *   maintenanceWindows, blackoutPeriods, freezePeriods,
+ *   conflicts }`, not a flat entry list. `addCalendarEntry`
+ *   (engine method 37, beyond the 33 contracted names) creates
+ *   maintenance / blackout / freeze entries.
+ * - Templates: `createTemplate` always creates a NEW template id
+ *   at version 1 — there is no updateTemplate and no way to mint
+ *   version 2 of an existing id, so the UI's "new version" is a
+ *   duplicate-as-new-template. Steps are structured objects, not
+ *   strings; `allowedCiScope` is an array; `allowedWindows` are
+ *   `{start, end}` instants; there is no `updatedAt` /
+ *   `preApprovedBy` / `preApprovedAt` on a template.
+ * - Changes have NO assignee (no `assigneeId` /
+ *   `assignmentGroup` anywhere in the engine, and `list` accepts
+ *   no assignee filter). `origin` is engine-derived
+ *   (standard-template / problem / standalone / incident) and is
+ *   not an input to `create`.
+ * - Attachments are metadata-only references (`externalRef`
+ *   required); there is no `listAttachments` method and
+ *   `change_json` carries no attachments array, so attachments
+ *   are write-only from the UI's point of view — record as a gap
+ *   for Track A / the coordinator.
+ * - `delete` soft-deletes and requires `version` + `reason`.
  */
 export type ChangeType = "standard" | "normal" | "emergency";
 
+/** Engine-derived origin (create passes "standalone"; the engine
+ *  rewrites to "standard-template" for template instances and to
+ *  "problem" for problem-driven creation; createFromIncident
+ *  passes "incident"). Never an input to create. */
 export type ChangeOrigin =
   | "incident"
   | "problem"
@@ -1286,42 +1356,88 @@ export type ChangeApprovalState =
   | "rejected"
   | "expired"
   | "revoked"
-  | "revalidation-required";
+  | "revalidation-required"
+  | "retrospective-pending";
 
+/** Engine execution states: precheck runs through its own states;
+ *  there is no "in-progress" and no "not-applicable". */
 export type ChangeExecutionState =
   | "not-executed"
-  | "in-progress"
+  | "precheck-in-progress"
+  | "precheck-passed"
+  | "precheck-failed"
+  | "in-execution"
   | "executed"
-  | "failed"
-  | "not-applicable";
+  | "failed";
 
+/** Engine verification states: "not-verified" from creation; a
+ *  failed verification sends the change back to in-execution with
+ *  "verification-failed". No "not-applicable" state exists. */
 export type ChangeVerificationState =
   | "not-verified"
   | "verified"
-  | "verification-failed"
-  | "not-applicable";
+  | "verification-failed";
 
 export type ChangeRiskLevel = "low" | "medium" | "high" | "critical";
 
 /** `not-supported` is the honest value where rollback is unavailable
- *  (change doc §6.5) — the UI must never show a "Roll back" button
- *  for such a change. */
+ *  (backout declared not-applicable) — the UI must never show a
+ *  "Roll back" button for such a change. */
 export type RollbackState =
   | "not-required"
-  | "pending"
   | "in-progress"
   | "completed"
   | "failed"
   | "not-supported";
 
+export type ChangeApprovalPolicyType =
+  | "single"
+  | "sequential"
+  | "parallel"
+  | "pre-approved-template";
+
+/** Inline approval policy object (engine `parse_policy`). `quorum`
+ *  is refused. Sequential policies use `steps` (array of decider
+ *  arrays, 1–10 steps); single/parallel use `deciders` (1–50).
+ *  `expiryMinutes` defaults to 1440; `allowsRetrospective` gates
+ *  the emergency retrospective path. */
+/** A stored approval policy on a change record: the inline policy
+ *  object, or the empty object when none was supplied (the engine's
+ *  `change_json` emits `{}` for a missing policy). Request payloads
+ *  still use `ChangeApprovalPolicy` with a required `type`. */
+export type StoredChangeApprovalPolicy =
+  | ChangeApprovalPolicy
+  | Record<string, never>;
+
+export interface ChangeApprovalPolicy {
+  type: ChangeApprovalPolicyType;
+  deciders?: string[];
+  steps?: string[][];
+  expiryMinutes?: number;
+  allowsRetrospective?: boolean;
+  materialFields?: string[];
+  /** Pre-approved-template instances only (engine-recorded). */
+  templateId?: string;
+  templateVersion?: number;
+  preApprovedBy?: string;
+  approvalPolicyId?: string | null;
+}
+
+export interface ChangeApprovalDelegation {
+  from: string;
+  to: string;
+  at: string;
+}
+
 export interface ChangeApprovalDecision {
   id: string;
-  deciderId: string;
-  decision: "approved" | "rejected";
+  stepIndex: number;
+  decider: string;
+  decision: "approve" | "reject";
   reason: string;
-  decidedAt: string;
   /** When the decision was recorded via a delegation. */
   delegatedFrom?: string | null;
+  decidedAt: string;
 }
 
 export type ChangeApprovalInstanceState =
@@ -1330,144 +1446,237 @@ export type ChangeApprovalInstanceState =
   | "rejected"
   | "expired"
   | "revoked"
+  | "superseded"
   | "revalidation-required";
 
-/** One approval instance for a change (shared approval service,
- *  domain model §7, as applied by the change doc §5). Standard
- *  changes instantiated from a pre-approved template carry a
- *  `pre-approved-template` instance so the audit trail shows why no
- *  human approved the instance. */
+/** One approval instance for a change (engine `load_approval`).
+ *  `deciders` is the CURRENT step's decider list; `decisions`
+ *  holds every decision recorded so far. Standard changes
+ *  instantiated from a pre-approved template carry a
+ *  `pre-approved-template` instance so the audit trail shows why
+ *  no human approved the instance. */
 export interface ChangeApprovalInstance {
   id: string;
   changeId: string;
-  changeNumber: string;
-  /** "pre-approved-template" for template pre-approval, else the policy id/name. */
-  policyId?: string | null;
-  policyName?: string | null;
-  kind: "policy" | "pre-approved-template";
+  policyType: ChangeApprovalPolicyType;
+  policy: ChangeApprovalPolicy;
   state: ChangeApprovalInstanceState;
-  requestedBy: string;
-  requestedAt: string;
-  expiresAt?: string | null;
-  /** Usernames eligible to decide this instance. */
+  currentStep: number;
+  /** Usernames eligible to decide the current step. */
   deciders: string[];
   decisions: ChangeApprovalDecision[];
-  delegations: Array<{ from: string; to: string; at: string }>;
-  /** Pinned template + version for a pre-approved-template instance. */
-  preApprovedTemplate?: { templateId: string; templateVersion: number } | null;
+  delegations: ChangeApprovalDelegation[];
+  expiresAt?: string | null;
+  requestedBy: string;
+  requestedAt: string;
+  decidedAt?: string | null;
+  decidedBy?: string | null;
   revokedBy?: string | null;
-  revokedAt?: string | null;
-  revokeReason?: string | null;
+  revokedReason?: string | null;
+  /** True for a pre-approved-template instance. */
+  preApprovedTemplate: boolean;
+  templateId?: string | null;
+  templateVersion?: number | null;
+  revalidationReason?: string | null;
+}
+
+export type ChangeStepState = "pending" | "done" | "failed" | "skipped";
+
+export interface ChangeStep {
+  id: string;
+  position: number;
+  title: string;
+  ciId?: string | null;
+  action: string;
+  expectedOutcome: string;
+  state: ChangeStepState;
+  dryRunSupported: boolean;
+  backupSupported: boolean;
+  lockoutRisk: boolean;
+  detail: string;
+}
+
+/** A step as supplied at creation / in a template (engine
+ *  `parse_steps`): title required; the rest default
+ *  (dryRunSupported / backupSupported default true, lockoutRisk
+ *  defaults false). At most 200 steps. */
+export interface ChangeStepDraft {
+  title: string;
+  ciId?: string;
+  action?: string;
+  expectedOutcome?: string;
+  dryRunSupported?: boolean;
+  backupSupported?: boolean;
+  lockoutRisk?: boolean;
+}
+
+export type ChangeCheckKind = "precheck" | "verification";
+
+export type ChangeCheckResult =
+  | "pending"
+  | "passed"
+  | "failed"
+  | "not-applicable";
+
+export interface ChangeCheck {
+  id: string;
+  kind: ChangeCheckKind;
+  name: string;
+  required: boolean;
+  result: ChangeCheckResult;
+  evidence: string;
+  checkedBy?: string | null;
+  checkedAt?: string | null;
 }
 
 export interface ChangeExecutionLogEntry {
-  step: string;
+  id: string;
+  stepPosition?: number | null;
+  stepTitle?: string | null;
   startedAt: string;
   finishedAt?: string | null;
   outcome: "success" | "failed" | "skipped-with-reason";
+  failureKind?: string | null;
   detail: string;
   actor: string;
+  createdAt: string;
 }
 
-export interface DryRunResult {
+export type ChangeFailureKind =
+  | "connectivity"
+  | "protocol-response"
+  | "authentication"
+  | "authorization"
+  | "command-acceptance"
+  | "resulting-state";
+
+export interface ChangeDryRunResult {
   passed: boolean;
+  notSupported: boolean;
+  reasonCode?: string | null;
+  reason?: string | null;
   /** Human-readable diff / preview of what would change. */
   diff?: string | null;
   runAt: string;
   runBy: string;
-  detail?: string | null;
 }
 
-export interface ChangePrecheckCheck {
-  name: string;
-  outcome: "passed" | "failed" | "not-applicable" | "not-supported";
-  detail: string;
-}
-
-export interface ChangePrecheck {
-  status: "not-started" | "in-progress" | "passed" | "failed";
-  startedAt?: string | null;
-  completedAt?: string | null;
-  startedBy?: string | null;
-  checks: ChangePrecheckCheck[];
-}
-
-export interface ChangeVerificationCheck {
-  name: string;
-  outcome: "passed" | "failed" | "not-applicable";
-  evidence?: string | null;
+/** Recorded when an emergency change executes without approval
+ *  and without a covering retrospective policy (engine §6.1). */
+export interface ChangePolicyViolation {
+  kind: string;
+  reasonCode: string;
+  recordedAt: string;
+  recordedBy: string;
 }
 
 export type ChangeConflictKind =
   | "ci-overlap"
-  | "freeze"
-  | "blackout"
-  | "maintenance-window";
+  | "maintenance-overlap"
+  | "freeze-overlap"
+  | "calendar-overlap"
+  | "approval-deadline";
 
+/** One stored open conflict (engine `store_conflicts` /
+ *  `open_conflicts_of`). `otherNumber` is the other change's
+ *  number for ci-overlap, or the calendar entry's name. */
 export interface ChangeConflict {
   id: string;
   kind: ChangeConflictKind;
-  /** The other change this one overlaps (ci-overlap only). */
-  otherChangeNumber?: string | null;
-  otherChangeTitle?: string | null;
+  otherType: string;
+  otherId: string;
+  otherNumber?: string | null;
   sharedCiIds: string[];
   overlapStart: string;
   overlapEnd: string;
-  state: "open" | "resolved" | "overridden-with-reason";
-  detail: string;
-  resolvedBy?: string | null;
-  resolvedAt?: string | null;
-  overrideReason?: string | null;
+  state: "open" | "overridden-with-reason";
 }
 
-export type ChangeCalendarEntryKind =
-  | "change"
-  | "maintenance-window"
-  | "blackout"
-  | "freeze"
-  | "cab-meeting"
-  | "approval-deadline";
+export interface CheckChangeConflictsResponse {
+  changeId: string;
+  number: string;
+  windowStart: string;
+  windowEnd: string;
+  conflicts: ChangeConflict[];
+  /** True when a freeze/blackout overlap or any other conflict is
+   *  present (the schedule gate treats freeze as a hard refusal). */
+  blocked: boolean;
+  checkedAt: string;
+}
+
+export type ChangeCalendarEntryKind = "maintenance" | "blackout" | "freeze";
 
 export interface ChangeCalendarEntry {
   id: string;
   kind: ChangeCalendarEntryKind;
-  title: string;
+  name: string;
+  ciScope: string[];
   start: string;
   end: string;
-  timezone?: string | null;
-  changeNumber?: string | null;
-  riskLevel?: ChangeRiskLevel | null;
-  lifecycleState?: ChangeLifecycleState | null;
-  hasConflict: boolean;
-  detail?: string | null;
-}
-
-export interface ChangeLink {
-  id: string;
-  targetType: "change" | "incident" | "problem" | "request";
-  targetId: string;
-  /** Human-readable number/reference where one exists. For a
-   *  problem target this is the stored-unresolved reference
-   *  (problems are Step 4). */
-  targetNumber?: string | null;
-  linkType: "related-to" | "caused-by" | "fixes" | "duplicate-of";
+  timezone: string;
+  owner: string;
+  reason: string;
+  active: boolean;
   createdBy: string;
   createdAt: string;
 }
+
+export interface ChangeCalendarResult {
+  from: string;
+  to: string;
+  changes: Change[];
+  maintenanceWindows: ChangeCalendarEntry[];
+  blackoutPeriods: ChangeCalendarEntry[];
+  freezePeriods: ChangeCalendarEntry[];
+  conflicts: ChangeConflict[];
+}
+
+export type ChangeLinkTargetType = "incident" | "problem" | "request" | "ci";
+
+export type ChangeLinkType =
+  | "relates-to"
+  | "fixed-by-change"
+  | "caused-by"
+  | "blocks"
+  | "depends-on";
+
+/** A link (engine `itsm_change_links`). `targetId` is the id or
+ *  number the caller supplied — there is no separate number field.
+ *  For a problem target this is the stored-unresolved reference
+ *  (problems are Step 4). */
+export interface ChangeLink {
+  id: string;
+  targetType: ChangeLinkTargetType;
+  targetId: string;
+  linkType: ChangeLinkType;
+  createdBy: string;
+  createdAt: string;
+}
+
+export type ChangeActivityKind =
+  | "created"
+  | "approval-requested"
+  | "approval-decision"
+  | "approval-delegated"
+  | "approval-revoked"
+  | "scheduled"
+  | "execution-started"
+  | "rework"
+  | "replan"
+  | "rollback"
+  | "verification"
+  | "cancelled"
+  | "closed"
+  | "comment"
+  | "work-note"
+  | "deviation"
+  | "revalidation-required";
 
 export interface ChangeActivity {
   id: string;
   changeId: string;
   changeNumber: string;
-  kind:
-    | "comment"
-    | "work-note"
-    | "state-change"
-    | "assignment"
-    | "approval"
-    | "execution"
-    | "verification"
-    | "system";
+  kind: ChangeActivityKind;
   actor: string;
   body: string;
   visibility: "internal" | "requester-visible";
@@ -1487,6 +1696,11 @@ export interface ChangeAttachment {
   uploadedAt: string;
 }
 
+/** A change record (engine `change_json`, exact field set). No
+ *  assignee exists in the engine. Nullable text fields are null
+ *  until filled — the engine allows a draft with no assessed risk
+ *  (`riskLevel: null`); the approval requirements (§4) are enforced
+ *  at `requestApproval` time, not at creation. */
 export interface Change {
   id: string;
   /** Human-readable number, e.g. CHG-000001. Never reused. */
@@ -1499,63 +1713,70 @@ export interface Change {
   origin: ChangeOrigin;
   templateId?: string | null;
   templateVersion?: number | null;
-  linkedIncidentIds: string[];
-  /** Stored-unresolved problem references (problems are Step 4). */
-  linkedProblemIds: string[];
-  linkedRequestIds: string[];
-  /** Free-text CI references in Step 3 (no CMDB until Step 4). */
-  configurationItemIds: string[];
-  noCi: boolean;
-  noCiReason?: string | null;
-  riskLevel: ChangeRiskLevel;
-  riskAssessment: string;
-  impactAssessment: string;
-  implementationPlan: string;
-  verificationPlan: string;
-  backoutPlan?: string | null;
-  backoutNotApplicable: boolean;
-  backoutNotApplicableReason?: string | null;
-  scheduledStart?: string | null;
-  scheduledEnd?: string | null;
-  windowTimezone?: string | null;
+  requesterId: string;
   lifecycleState: ChangeLifecycleState;
   approvalState: ChangeApprovalState;
   executionState: ChangeExecutionState;
   verificationState: ChangeVerificationState;
   rollbackState: RollbackState;
-  approvalPolicyId?: string | null;
-  approvalInstanceId?: string | null;
-  /** Embedded approval instance (see the contract-assumption note
-   *  above) — null when no approval has been requested. */
-  approvalInstance?: ChangeApprovalInstance | null;
-  requesterId: string;
-  assigneeId?: string | null;
-  assignmentGroup?: string | null;
+  riskLevel: ChangeRiskLevel | null;
+  riskAssessment: string | null;
+  impactAssessment: string | null;
+  implementationPlan: string | null;
+  verificationPlan: string | null;
+  backoutPlan: string | null;
+  backoutNotApplicable: boolean;
+  backoutNotApplicableReason?: string | null;
+  /** Free-text CI references in Step 3 (no CMDB until Step 4). */
+  configurationItemIds: string[];
+  noCi: boolean;
+  noCiReason?: string | null;
+  scheduledStart?: string | null;
+  scheduledEnd?: string | null;
+  windowTimezone?: string | null;
+  /** Standard on-demand: skips scheduling, executes directly. */
+  unscheduled: boolean;
   executedAt?: string | null;
   executedBy?: string | null;
   verifiedAt?: string | null;
   verifiedBy?: string | null;
-  executionLog: ChangeExecutionLogEntry[];
-  dryRunResult?: DryRunResult | null;
-  backupRef?: string | null;
-  precheck?: ChangePrecheck | null;
-  verificationChecks: ChangeVerificationCheck[];
-  verificationEvidence?: string | null;
+  /** Inline approval policy object ({} when none supplied). */
+  approvalPolicy: StoredChangeApprovalPolicy;
+  approvalInstanceId?: string | null;
+  /** Latest approval instance, or null when none exists. */
+  approval: ChangeApprovalInstance | null;
   conflictCheckedAt?: string | null;
-  /** Last conflict check result (empty when no check has run). */
-  conflicts: ChangeConflict[];
-  links: ChangeLink[];
-  customFields: Record<string, IncidentCustomFieldValue>;
-  closureNotes?: string | null;
+  dryRunResult?: ChangeDryRunResult | null;
+  backupRef?: string | null;
+  policyViolation?: ChangePolicyViolation | null;
   cancelledReason?: string | null;
-  rejectedReason?: string | null;
+  closedReason?: string | null;
+  closureNotes?: string | null;
+  failureKind?: string | null;
   failureNote?: string | null;
+  linkedIncidentIds: string[];
+  /** Stored-unresolved problem references (problems are Step 4). */
+  linkedProblemIds: string[];
+  linkedRequestIds: string[];
+  /** Deviation description when a standard instance deviates
+   *  from its template (routes as Normal); null otherwise. */
+  deviationFromTemplate?: string | null;
+  source: string;
+  externalId?: string | null;
+  originSystem: string;
+  originInstance: string;
+  ownership: string;
   createdBy: string;
   createdAt: string;
   updatedBy: string;
   updatedAt: string;
   deletedAt?: string | null;
   deletedBy?: string | null;
+  steps: ChangeStep[];
+  checks: ChangeCheck[];
+  links: ChangeLink[];
+  executionLog: ChangeExecutionLogEntry[];
+  customFields: Record<string, IncidentCustomFieldValue>;
 }
 
 export interface CreateChangeRequest {
@@ -1563,9 +1784,10 @@ export interface CreateChangeRequest {
   title: string;
   description?: string;
   changeType: ChangeType;
-  origin?: ChangeOrigin;
   templateId?: string;
   templateVersion?: number;
+  /** Single problem reference, stored unresolved (Step 4). */
+  problemId?: string;
   linkedIncidentIds?: string[];
   /** Problem reference(s), stored unresolved (problems are Step 4). */
   linkedProblemIds?: string[];
@@ -1584,11 +1806,10 @@ export interface CreateChangeRequest {
   scheduledStart?: string;
   scheduledEnd?: string;
   windowTimezone?: string;
-  approvalPolicyId?: string;
-  assigneeId?: string;
-  assignmentGroup?: string;
-  /** Custom-field values, keyed by field key. */
-  customFields?: Record<string, unknown>;
+  unscheduled?: boolean;
+  /** Inline approval policy object (single/sequential/parallel). */
+  policy?: ChangeApprovalPolicy;
+  steps?: ChangeStepDraft[];
 }
 
 export interface CreateChangeFromIncidentRequest {
@@ -1596,10 +1817,41 @@ export interface CreateChangeFromIncidentRequest {
   incidentId?: string;
   incidentNumber?: string;
   /** Overrides for the pre-filled values taken from the incident.
-   *  Any field not supplied here is pre-filled from the incident
-   *  (title, description, affected CIs, urgency/impact context) or
-   *  left at the engine default; the change still needs its own
-   *  approval for its type. */
+   *  Title/description are pre-filled from the incident when not
+   *  supplied here; the affected CI is merged in; the change still
+   *  needs its own approval for its type. */
+  title?: string;
+  description?: string;
+  changeType?: ChangeType;
+  templateId?: string;
+  templateVersion?: number;
+  riskLevel?: ChangeRiskLevel;
+  riskAssessment?: string;
+  impactAssessment?: string;
+  implementationPlan?: string;
+  verificationPlan?: string;
+  backoutPlan?: string;
+  backoutNotApplicable?: boolean;
+  backoutNotApplicableReason?: string;
+  configurationItemIds?: string[];
+  noCi?: boolean;
+  noCiReason?: string;
+  scheduledStart?: string;
+  scheduledEnd?: string;
+  windowTimezone?: string;
+  unscheduled?: boolean;
+  policy?: ChangeApprovalPolicy;
+  steps?: ChangeStepDraft[];
+  linkedProblemIds?: string[];
+  linkedRequestIds?: string[];
+}
+
+export interface UpdateChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
+  version: number;
   title?: string;
   description?: string;
   changeType?: ChangeType;
@@ -1617,39 +1869,11 @@ export interface CreateChangeFromIncidentRequest {
   scheduledStart?: string;
   scheduledEnd?: string;
   windowTimezone?: string;
-  approvalPolicyId?: string;
-  assigneeId?: string;
-  assignmentGroup?: string;
-}
-
-export interface UpdateChangeRequest {
-  sessionId: string;
-  id?: string;
-  number?: string;
-  /** Required (optimistic concurrency). */
-  version: number;
-  title?: string;
-  description?: string;
-  changeType?: ChangeType;
-  templateId?: string | null;
-  templateVersion?: number | null;
-  riskLevel?: ChangeRiskLevel;
-  riskAssessment?: string;
-  impactAssessment?: string;
-  implementationPlan?: string;
-  verificationPlan?: string;
-  backoutPlan?: string | null;
-  backoutNotApplicable?: boolean;
-  backoutNotApplicableReason?: string | null;
-  configurationItemIds?: string[];
-  noCi?: boolean;
-  noCiReason?: string | null;
-  scheduledStart?: string | null;
-  scheduledEnd?: string | null;
-  windowTimezone?: string | null;
-  approvalPolicyId?: string | null;
-  assigneeId?: string | null;
-  assignmentGroup?: string | null;
+  unscheduled?: boolean;
+  /** Steps may only be replaced while the change is in draft. */
+  steps?: ChangeStepDraft[];
+  /** Replacement inline approval policy object. */
+  policy?: ChangeApprovalPolicy;
 }
 
 export interface TransitionChangeRequest {
@@ -1659,6 +1883,8 @@ export interface TransitionChangeRequest {
   /** Required (optimistic concurrency). */
   version: number;
   toState: ChangeLifecycleState;
+  /** Required for rework (executed → in-execution) and re-plan
+   *  (failed → draft). */
   reason?: string;
 }
 
@@ -1666,37 +1892,52 @@ export interface RequestChangeApprovalRequest {
   sessionId: string;
   id?: string;
   number?: string;
+  /** Required (optimistic concurrency). */
   version: number;
-  approvalPolicyId?: string;
+  /** Inline approval policy object; when omitted the policy
+   *  stored on the change (from creation) is used, and the call
+   *  is refused when no policy is stored. */
+  policy?: ChangeApprovalPolicy;
 }
 
 export interface DecideChangeApprovalRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  approvalInstanceId?: string;
-  decision: "approve" | "reject";
-  /** A reason is required for both approve and reject. */
-  reason: string;
+  approvalId?: string;
+  /** Optional: required for approve/reject, but must be omitted
+   *  for a pure delegation call (delegateTo only) — the engine
+   *  returns before reading decision/reason when delegateTo is
+   *  present. */
+  decision?: "approve" | "reject";
+  /** A reason is required for both approve and reject; omitted
+   *  for a pure delegation call. */
+  reason?: string;
+  /** Delegation (SoD R5): records that the caller delegates their
+   *  decider slot to another user; decides nothing. */
+  delegateTo?: string;
 }
 
 export interface RevokeChangeApprovalRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  version?: number;
+  approvalId?: string;
   reason: string;
+  returnTo?: "draft" | "pending-approval";
 }
 
 export interface ScheduleChangeRequest {
   sessionId: string;
   id?: string;
   number?: string;
+  /** Required (optimistic concurrency). */
   version: number;
-  scheduledStart: string;
-  scheduledEnd: string;
-  windowTimezone: string;
-  /** Override an overridable (CI-overlap) conflict, with a reason. */
+  /** Optional window to set before scheduling (both or neither). */
+  scheduledStart?: string;
+  scheduledEnd?: string;
+  windowTimezone?: string;
+  /** Override non-freeze conflicts, with a reason (audited). */
   overrideConflicts?: boolean;
   overrideReason?: string;
 }
@@ -1705,57 +1946,176 @@ export interface CheckChangeConflictsRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  scheduledStart: string;
-  scheduledEnd: string;
-  windowTimezone?: string;
-  configurationItemIds?: string[];
+  /** Window to check; when omitted the change's stored window
+   *  is used (and the call is refused when it has none). */
+  scheduledStart?: string;
+  scheduledEnd?: string;
 }
 
-export interface CheckChangeConflictsResponse {
-  conflicts: ChangeConflict[];
-  checkedAt: string;
+export interface StartPrecheckRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  checks: Array<{ name: string; required?: boolean }>;
 }
 
 export interface CompleteChangePrecheckRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  version: number;
-  outcome: "passed" | "failed";
-  checks?: ChangePrecheckCheck[];
-  detail?: string;
+  results: Array<{
+    name: string;
+    result: "passed" | "failed" | "not-applicable";
+    evidence?: string;
+  }>;
+}
+
+export interface RecordChangeBackupRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  backupRef: string;
+}
+
+export interface DryRunChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** One of: `passed` (boolean), or `notSupported: true` with
+   *  a `reason`. */
+  passed?: boolean;
+  notSupported?: boolean;
+  reason?: string;
+  diff?: string;
+}
+
+export interface ExecuteChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required for an emergency retrospective execution whose
+   *  policy allows it; recorded as the violation reason when the
+   *  policy does not. */
+  retrospectiveReason?: string;
 }
 
 export interface RecordChangeExecutionRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  step: string;
-  outcome: "success" | "failed" | "skipped-with-reason";
-  detail?: string;
+  steps: Array<{
+    position?: number;
+    outcome: "success" | "failed" | "skipped-with-reason";
+    detail?: string;
+    failureKind?: ChangeFailureKind;
+  }>;
+}
+
+export interface RollbackChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  reason: string;
+  outcome: "completed" | "failed";
 }
 
 export interface VerifyChangeRequest {
   sessionId: string;
   id?: string;
   number?: string;
+  checks: Array<{
+    name: string;
+    result: "passed" | "failed" | "not-applicable";
+    evidence?: string;
+    /** Required when result is "not-applicable". */
+    reason?: string;
+  }>;
+}
+
+export interface CloseChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
   version: number;
-  checks: ChangeVerificationCheck[];
-  evidence?: string;
-  reason?: string;
+  reason: string;
+  closureNotes?: string;
+}
+
+export interface CancelChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
+  version: number;
+  reason: string;
+}
+
+export interface AddChangeCommentRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  body: string;
+  visibility?: "internal" | "requester-visible";
+}
+
+export interface AddChangeWorkNoteRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  body: string;
 }
 
 export interface AddChangeLinkRequest {
   sessionId: string;
   id?: string;
   number?: string;
-  targetType: "change" | "incident" | "problem" | "request";
-  toChangeNumber?: string;
-  toIncidentNumber?: string;
-  /** Stored unresolved (problems are Step 4). */
-  toProblemRef?: string;
-  toRequestId?: string;
-  linkType: "related-to" | "caused-by" | "fixes" | "duplicate-of";
+  targetType: ChangeLinkTargetType;
+  /** Incident id or number; problem/request reference; CI id. */
+  targetId: string;
+  linkType: ChangeLinkType;
+}
+
+export interface RemoveChangeLinkRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  linkId: string;
+}
+
+export interface AddChangeAttachmentRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  fileName: string;
+  sizeBytes?: number;
+  contentHash?: string;
+  externalRef: string;
+}
+
+export interface SetChangeCustomFieldValueRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  key: string;
+  value: unknown;
+}
+
+export interface ListChangeActivitiesRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DeleteChangeRequest {
+  sessionId: string;
+  id?: string;
+  number?: string;
+  /** Required (optimistic concurrency). */
+  version: number;
+  reason: string;
 }
 
 export interface ListChangesRequest {
@@ -1766,7 +2126,7 @@ export interface ListChangesRequest {
   verificationState?: ChangeVerificationState;
   changeType?: ChangeType;
   riskLevel?: ChangeRiskLevel;
-  assigneeId?: string;
+  requesterId?: string;
   includeDeleted?: boolean;
   limit?: number;
   offset?: number;
@@ -1781,46 +2141,80 @@ export interface ListChangesResponse {
 
 export interface ListChangeCalendarRequest {
   sessionId: string;
-  from: string;
-  to: string;
+  from?: string;
+  to?: string;
 }
 
-/** A standard-change template (change doc §8). Editing creates a
- *  new version; in-flight instances keep theirs. */
+export interface AddChangeCalendarEntryRequest {
+  sessionId: string;
+  kind: ChangeCalendarEntryKind;
+  name: string;
+  start: string;
+  end: string;
+  timezone?: string;
+  ciScope?: string[];
+  owner?: string;
+  reason?: string;
+}
+
+/** A standard-change template (engine `TemplateRow::json`).
+ *  `createTemplate` always creates a NEW id at version 1 — there
+ *  is no updateTemplate and no way to mint version 2 of an
+ *  existing id. Steps are structured objects; `allowedCiScope` is
+ *  an array; `allowedWindows` are `{start, end}` instants. */
 export interface ChangeTemplate {
   id: string;
+  version: number;
   name: string;
   description: string;
-  version: number;
-  active: boolean;
-  steps: string[];
+  steps: ChangeStepDraft[];
   verificationPlan: string;
   backoutPlan: string;
   riskLevel: ChangeRiskLevel;
-  allowedWindows?: string[];
-  allowedCiScope?: string | null;
+  allowedCiScope: string[];
+  allowedWindows: Array<{ start: string; end: string }>;
   approvalPolicyId?: string | null;
-  /** Who/what pre-approved the template (CAB or policy decision). */
-  preApprovedBy?: string | null;
-  preApprovedAt?: string | null;
+  active: boolean;
   createdBy: string;
   createdAt: string;
-  updatedAt: string;
 }
 
 export interface CreateChangeTemplateRequest {
   sessionId: string;
   name: string;
   description?: string;
-  steps: string[];
+  /** At least one step is required (structured objects). */
+  steps: ChangeStepDraft[];
   verificationPlan?: string;
   backoutPlan?: string;
-  riskLevel: ChangeRiskLevel;
-  allowedWindows?: string[];
-  allowedCiScope?: string;
+  /** Defaults to "medium" in the engine. */
+  riskLevel?: ChangeRiskLevel;
+  allowedCiScope?: string[];
+  allowedWindows?: Array<{ start: string; end: string }>;
   approvalPolicyId?: string;
-  preApprovedBy?: string;
 }
+
+export interface ListChangeTemplatesRequest {
+  sessionId: string;
+  includeInactive?: boolean;
+}
+
+export interface ListChangeTemplatesResponse {
+  templates: ChangeTemplate[];
+  total: number;
+}
+
+export interface GetChangeTemplateRequest {
+  sessionId: string;
+  id: string;
+  version?: number;
+}
+
+export interface DeactivateChangeTemplateRequest {
+  sessionId: string;
+  id: string;
+}
+
 
 declare global {
   interface Window {

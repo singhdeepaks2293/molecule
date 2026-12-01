@@ -53,11 +53,31 @@ import type {
   ListChangeCalendarRequest,
   ListIncidentsRequest,
   ListIncidentsResponse,
+  AddChangeCalendarEntryRequest,
+  AddChangeCommentRequest,
   AddChangeLinkRequest,
+  AddChangeWorkNoteRequest,
+  CancelChangeRequest,
+  ChangeCalendarResult,
+  CloseChangeRequest,
+  DeactivateChangeTemplateRequest,
+  DeleteChangeRequest,
+  DryRunChangeRequest,
+  ExecuteChangeRequest,
+  GetChangeTemplateRequest,
+  ListChangeActivitiesRequest,
+  ListChangeTemplatesRequest,
+  ListChangeTemplatesResponse,
+  RecordChangeBackupRequest,
   RecordChangeExecutionRequest,
+  RemoveChangeLinkRequest,
+  AddChangeAttachmentRequest,
   RequestChangeApprovalRequest,
   RevokeChangeApprovalRequest,
+  RollbackChangeRequest,
   ScheduleChangeRequest,
+  SetChangeCustomFieldValueRequest,
+  StartPrecheckRequest,
   TransitionChangeRequest,
   UpdateChangeRequest,
   VerifyChangeRequest,
@@ -330,51 +350,53 @@ const api: MoleculeApi = {
     invoke<Change>("itsm.change.schedule", { ...req }),
   checkChangeConflicts: (req: CheckChangeConflictsRequest) =>
     invoke<CheckChangeConflictsResponse>("itsm.change.checkConflicts", { ...req }),
-  startChangePrecheck: (req: { sessionId: string; id?: string; number?: string; version: number }) =>
+  startChangePrecheck: (req: StartPrecheckRequest) =>
     invoke<Change>("itsm.change.startPrecheck", { ...req }),
   completeChangePrecheck: (req: CompleteChangePrecheckRequest) =>
     invoke<Change>("itsm.change.completePrecheck", { ...req }),
-  recordChangeBackup: (req: { sessionId: string; id?: string; number?: string; version: number; backupRef: string }) =>
+  recordChangeBackup: (req: RecordChangeBackupRequest) =>
     invoke<Change>("itsm.change.recordBackup", { ...req }),
-  dryRunChange: (req: { sessionId: string; id?: string; number?: string; version: number }) =>
+  dryRunChange: (req: DryRunChangeRequest) =>
     invoke<Change>("itsm.change.dryRun", { ...req }),
-  executeChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason?: string }) =>
+  executeChange: (req: ExecuteChangeRequest) =>
     invoke<Change>("itsm.change.execute", { ...req }),
   recordChangeExecution: (req: RecordChangeExecutionRequest) =>
     invoke<Change>("itsm.change.recordExecution", { ...req }),
-  rollbackChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+  rollbackChange: (req: RollbackChangeRequest) =>
     invoke<Change>("itsm.change.rollback", { ...req }),
   verifyChange: (req: VerifyChangeRequest) =>
     invoke<Change>("itsm.change.verify", { ...req }),
-  closeChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string; notes?: string }) =>
+  closeChange: (req: CloseChangeRequest) =>
     invoke<Change>("itsm.change.close", { ...req }),
-  cancelChange: (req: { sessionId: string; id?: string; number?: string; version: number; reason: string }) =>
+  cancelChange: (req: CancelChangeRequest) =>
     invoke<Change>("itsm.change.cancel", { ...req }),
-  addChangeComment: (req: { sessionId: string; id?: string; number?: string; body: string; visibility?: "internal" | "requester-visible" }) =>
+  addChangeComment: (req: AddChangeCommentRequest) =>
     invoke<ChangeActivity>("itsm.change.addComment", { ...req }),
-  addChangeWorkNote: (req: { sessionId: string; id?: string; number?: string; body: string }) =>
+  addChangeWorkNote: (req: AddChangeWorkNoteRequest) =>
     invoke<ChangeActivity>("itsm.change.addWorkNote", { ...req }),
   addChangeLink: (req: AddChangeLinkRequest) =>
     invoke<ChangeLink>("itsm.change.addLink", { ...req }),
-  removeChangeLink: (req: { sessionId: string; id?: string; number?: string; linkId: string }) =>
+  removeChangeLink: (req: RemoveChangeLinkRequest) =>
     invoke<Change>("itsm.change.removeLink", { ...req }),
-  addChangeAttachment: (req: { sessionId: string; id?: string; number?: string; fileName: string; sizeBytes?: number; contentHash?: string; externalRef: string }) =>
+  addChangeAttachment: (req: AddChangeAttachmentRequest) =>
     invoke<ChangeAttachment>("itsm.change.addAttachment", { ...req }),
-  setChangeCustomFieldValue: (req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }) =>
+  setChangeCustomFieldValue: (req: SetChangeCustomFieldValueRequest) =>
     invoke<Change>("itsm.change.setCustomFieldValue", { ...req }),
-  listChangeActivities: (req: { sessionId: string; id?: string; number?: string; limit?: number; offset?: number }) =>
+  listChangeActivities: (req: ListChangeActivitiesRequest) =>
     invoke<ChangeActivity[]>("itsm.change.listActivities", { ...req }),
   listChangeCalendar: (req: ListChangeCalendarRequest) =>
-    invoke<ChangeCalendarEntry[]>("itsm.change.listCalendar", { ...req }),
+    invoke<ChangeCalendarResult>("itsm.change.listCalendar", { ...req }),
+  addChangeCalendarEntry: (req: AddChangeCalendarEntryRequest) =>
+    invoke<ChangeCalendarEntry>("itsm.change.addCalendarEntry", { ...req }),
   createChangeTemplate: (req: CreateChangeTemplateRequest) =>
     invoke<ChangeTemplate>("itsm.change.createTemplate", { ...req }),
-  listChangeTemplates: (req: { sessionId: string; includeInactive?: boolean }) =>
-    invoke<ChangeTemplate[]>("itsm.change.listTemplates", { ...req }),
-  getChangeTemplate: (req: { sessionId: string; id?: string; version?: number }) =>
+  listChangeTemplates: (req: ListChangeTemplatesRequest) =>
+    invoke<ListChangeTemplatesResponse>("itsm.change.listTemplates", { ...req }),
+  getChangeTemplate: (req: GetChangeTemplateRequest) =>
     invoke<ChangeTemplate>("itsm.change.getTemplate", { ...req }),
-  deactivateChangeTemplate: (req: { sessionId: string; id: string; reason?: string }) =>
+  deactivateChangeTemplate: (req: DeactivateChangeTemplateRequest) =>
     invoke<ChangeTemplate>("itsm.change.deactivateTemplate", { ...req }),
-  deleteChange: (req: { sessionId: string; id?: string; number?: string; reason: string }) =>
+  deleteChange: (req: DeleteChangeRequest) =>
     invoke<{ id: string; number: string; deleted: boolean }>("itsm.change.delete", { ...req }),
   onEngineStatus: (cb: (event: EngineStatusEvent) => void) => {
     const listener = (_event: unknown, payload: EngineStatusEvent) => cb(payload);

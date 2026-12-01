@@ -9,12 +9,22 @@
  */
 import type {
   Change,
+  ChangeActivityKind,
+  ChangeApprovalPolicy,
+  ChangeApprovalPolicyType,
   ChangeApprovalState,
   ChangeCalendarEntryKind,
+  ChangeCheckResult,
+  ChangeConflictKind,
   ChangeExecutionState,
+  ChangeFailureKind,
   ChangeLifecycleState,
+  ChangeLinkTargetType,
+  ChangeLinkType,
   ChangeOrigin,
   ChangeRiskLevel,
+  ChangeStepState,
+  ChangeTemplate,
   ChangeType,
   ChangeVerificationState,
   IncidentCategory,
@@ -29,11 +39,20 @@ import { PREVIEW_INCIDENT } from "./api";
 
 /** Re-exported so pages import all ITSM preview rows from one place. */
 export {
-  PREVIEW_CALENDAR_ENTRIES,
+  PREVIEW_CALENDAR,
   PREVIEW_CHANGE,
   PREVIEW_CHANGES,
   PREVIEW_TEMPLATES,
 } from "./api";
+
+/** Split a comma-separated free-text list into trimmed ids
+ *  (CI references, CI scope, deciders). Empty entries are dropped. */
+export function parseIds(value: string): string[] {
+  return value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 /** Users who may be assigned an incident: active, and holding
  *  `itsm.incident:write` through one of their roles (the engine
@@ -305,12 +324,18 @@ export const PERM_CUSTOM_FIELDS = "itsm.custom-fields:manage";
 export const PERM_RECORD_DELETE = "itsm.record:delete";
 
 /* ---------- ITSM Step 3 — change management ---------- */
+/* Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs). The
+ * engine is the sole authority; these helpers only decide which
+ * buttons the UI disables and what reason it names. */
 
 export const PERM_CHANGE_READ = "itsm.change:read";
 export const PERM_CHANGE_WRITE = "itsm.change:write";
 export const PERM_CHANGE_APPROVE = "itsm.change:approve";
 export const PERM_CHANGE_EXECUTE = "itsm.change:execute";
 export const PERM_CHANGE_VERIFY = "itsm.change:verify";
+/** The execution gate also requires this AAA permission alongside
+ *  `itsm.change:execute` (engine §6.1). */
+export const PERM_APPLY_REQUEST = "aaa.apply:request";
 
 export const CHANGE_TYPES: ChangeType[] = ["standard", "normal", "emergency"];
 
@@ -343,43 +368,73 @@ export const CHANGE_APPROVAL_STATES: ChangeApprovalState[] = [
   "expired",
   "revoked",
   "revalidation-required",
+  "retrospective-pending",
 ];
 
-/** Direct lifecycle moves the UI may offer as buttons. Approval
- *  moves (draft → pending-approval, pending-approval → approved /
- *  rejected) go through requestApproval / decideApproval, not
- *  through the generic transition — the approval service is the
- *  authority there. Verified → closed goes through `close` only;
- *  executed → verified goes through `verify` only. */
-export const ALLOWED_NEXT_CHANGE: Record<
-  ChangeLifecycleState,
-  ChangeLifecycleState[]
-> = {
-  draft: ["pending-approval", "cancelled"],
-  "pending-approval": ["cancelled"],
-  approved: ["scheduled", "in-execution", "cancelled"],
-  scheduled: ["in-execution", "cancelled"],
-  "in-execution": ["executed", "failed", "cancelled"],
-  executed: ["in-execution", "cancelled"],
-  verified: ["in-execution", "cancelled"],
-  closed: [],
-  rejected: [],
-  failed: ["in-execution", "cancelled"],
-  cancelled: [],
-};
+export const CHANGE_EXECUTION_STATES: ChangeExecutionState[] = [
+  "not-executed",
+  "precheck-in-progress",
+  "precheck-passed",
+  "precheck-failed",
+  "in-execution",
+  "executed",
+  "failed",
+];
 
-/** Transitions the UI performs via the generic `transition` method
- *  (the rest have dedicated methods). */
-export const DIRECT_TRANSITIONS: Partial<
+export const CHANGE_VERIFICATION_STATES: ChangeVerificationState[] = [
+  "not-verified",
+  "verified",
+  "verification-failed",
+];
+
+export const CHANGE_FAILURE_KINDS: ChangeFailureKind[] = [
+  "connectivity",
+  "protocol-response",
+  "authentication",
+  "authorization",
+  "command-acceptance",
+  "resulting-state",
+];
+
+export const CHANGE_LINK_TYPES: ChangeLinkType[] = [
+  "relates-to",
+  "fixed-by-change",
+  "caused-by",
+  "blocks",
+  "depends-on",
+];
+
+export const CHANGE_LINK_TARGET_TYPES: ChangeLinkTargetType[] = [
+  "incident",
+  "problem",
+  "request",
+  "ci",
+];
+
+/** Lifecycle moves the UI performs via the generic `transition`
+ *  method. The engine allows ONLY these (plus the no-op
+ *  draft → pending-approval confirmation and the approved →
+ *  scheduled / verified → closed / any → cancelled moves, which
+ *  the UI performs through the dedicated `schedule` / `close` /
+ *  `cancel` methods instead). Approval moves go through
+ *  requestApproval / decideApproval; execution moves go through
+ *  execute / recordExecution; verification goes through verify. */
+export const TRANSITION_MOVES: Partial<
   Record<ChangeLifecycleState, ChangeLifecycleState[]>
 > = {
-  approved: ["scheduled", "cancelled"],
-  scheduled: ["in-execution", "cancelled"],
-  "in-execution": ["executed", "failed", "cancelled"],
-  executed: ["in-execution", "cancelled"],
-  verified: ["in-execution", "cancelled"],
-  failed: ["in-execution", "cancelled"],
+  executed: ["in-execution"],
+  failed: ["draft"],
 };
+
+/** Human label for a transition move. */
+export function transitionMoveLabel(
+  from: ChangeLifecycleState,
+  to: ChangeLifecycleState,
+): string {
+  if (from === "executed" && to === "in-execution") return "Rework";
+  if (from === "failed" && to === "draft") return "Re-plan";
+  return `${changeLifecycleLabel(from)} → ${changeLifecycleLabel(to)}`;
+}
 
 export function changeTypeLabel(t: ChangeType): string {
   switch (t) {
@@ -435,6 +490,8 @@ export function changeApprovalLabel(s: ChangeApprovalState): string {
       return "Revoked";
     case "revalidation-required":
       return "Revalidation required";
+    case "retrospective-pending":
+      return "Retrospective approval pending";
   }
 }
 
@@ -442,14 +499,18 @@ export function changeExecutionLabel(s: ChangeExecutionState): string {
   switch (s) {
     case "not-executed":
       return "Not executed";
-    case "in-progress":
-      return "In progress";
+    case "precheck-in-progress":
+      return "Precheck in progress";
+    case "precheck-passed":
+      return "Precheck passed";
+    case "precheck-failed":
+      return "Precheck failed";
+    case "in-execution":
+      return "In execution";
     case "executed":
       return "Executed";
     case "failed":
       return "Failed";
-    case "not-applicable":
-      return "Not applicable";
   }
 }
 
@@ -461,12 +522,11 @@ export function changeVerificationLabel(s: ChangeVerificationState): string {
       return "Verified";
     case "verification-failed":
       return "Verification failed";
-    case "not-applicable":
-      return "Not applicable";
   }
 }
 
-export function changeRiskLabel(r: ChangeRiskLevel): string {
+export function changeRiskLabel(r: ChangeRiskLevel | null): string {
+  if (!r) return "Not assessed";
   switch (r) {
     case "low":
       return "Low";
@@ -483,8 +543,6 @@ export function rollbackLabel(r: RollbackState): string {
   switch (r) {
     case "not-required":
       return "Not required";
-    case "pending":
-      return "Pending";
     case "in-progress":
       return "In progress";
     case "completed":
@@ -511,49 +569,221 @@ export function changeOriginLabel(o: ChangeOrigin): string {
   }
 }
 
-export function changeCalendarKindLabel(k: ChangeCalendarEntryKind): string {
+export function changeConflictKindLabel(k: ChangeConflictKind): string {
   switch (k) {
-    case "change":
-      return "Change";
-    case "maintenance-window":
-      return "Maintenance window";
-    case "blackout":
-      return "Blackout";
-    case "freeze":
-      return "Freeze";
-    case "cab-meeting":
-      return "CAB meeting";
+    case "ci-overlap":
+      return "CI overlap";
+    case "maintenance-overlap":
+      return "Maintenance overlap";
+    case "freeze-overlap":
+      return "Freeze / blackout overlap";
+    case "calendar-overlap":
+      return "Calendar overlap";
     case "approval-deadline":
       return "Approval deadline";
   }
 }
 
+export function changeCalendarKindLabel(k: ChangeCalendarEntryKind): string {
+  switch (k) {
+    case "maintenance":
+      return "Maintenance window";
+    case "blackout":
+      return "Blackout";
+    case "freeze":
+      return "Freeze";
+  }
+}
+
+export function changeCheckResultLabel(r: ChangeCheckResult): string {
+  switch (r) {
+    case "pending":
+      return "Pending";
+    case "passed":
+      return "Passed";
+    case "failed":
+      return "Failed";
+    case "not-applicable":
+      return "Not applicable";
+  }
+}
+
+export function changeStepStateLabel(s: ChangeStepState): string {
+  switch (s) {
+    case "pending":
+      return "Pending";
+    case "done":
+      return "Done";
+    case "failed":
+      return "Failed";
+    case "skipped":
+      return "Skipped";
+  }
+}
+
+export function changeActivityKindLabel(k: ChangeActivityKind): string {
+  switch (k) {
+    case "created":
+      return "Created";
+    case "approval-requested":
+      return "Approval requested";
+    case "approval-decision":
+      return "Approval decision";
+    case "approval-delegated":
+      return "Approval delegated";
+    case "approval-revoked":
+      return "Approval revoked";
+    case "scheduled":
+      return "Scheduled";
+    case "execution-started":
+      return "Execution started";
+    case "rework":
+      return "Rework";
+    case "replan":
+      return "Re-planned";
+    case "rollback":
+      return "Rollback";
+    case "verification":
+      return "Verification";
+    case "cancelled":
+      return "Cancelled";
+    case "closed":
+      return "Closed";
+    case "comment":
+      return "Comment";
+    case "work-note":
+      return "Work note";
+    case "deviation":
+      return "Template deviation";
+    case "revalidation-required":
+      return "Revalidation required";
+  }
+}
+
+export function changeLinkTypeLabel(t: ChangeLinkType): string {
+  switch (t) {
+    case "relates-to":
+      return "Relates to";
+    case "fixed-by-change":
+      return "Fixed by change";
+    case "caused-by":
+      return "Caused by";
+    case "blocks":
+      return "Blocks";
+    case "depends-on":
+      return "Depends on";
+  }
+}
+
+export function changeFailureKindLabel(k: ChangeFailureKind): string {
+  switch (k) {
+    case "connectivity":
+      return "Connectivity";
+    case "protocol-response":
+      return "Protocol response";
+    case "authentication":
+      return "Authentication";
+    case "authorization":
+      return "Authorization";
+    case "command-acceptance":
+      return "Command acceptance";
+    case "resulting-state":
+      return "Resulting state";
+  }
+}
+
+/** Approval policy type labels. `quorum` is refused by the engine
+ *  (SoD R7 deferred) and is never offered. */
+export function changePolicyTypeLabel(
+  t: ChangeApprovalPolicyType,
+): string {
+  switch (t) {
+    case "single":
+      return "Single approver";
+    case "sequential":
+      return "Sequential";
+    case "parallel":
+      return "Parallel (all must approve)";
+    case "pre-approved-template":
+      return "Pre-approved template";
+  }
+}
+
+/** Deciders for a given step of a policy (engine
+ *  `policy_step_deciders`). */
+export function policyStepDeciders(
+  policy: ChangeApprovalPolicy,
+  step: number,
+): string[] {
+  if (policy.type === "sequential") {
+    return policy.steps?.[step] ?? [];
+  }
+  return policy.deciders ?? [];
+}
+
+/** Build an inline approval policy object for create /
+ *  requestApproval / update (engine `parse_policy`). */
+export function buildChangePolicy(
+  type: "single" | "sequential" | "parallel",
+  deciders: string[],
+  steps: string[][],
+  expiryMinutes: number,
+  allowsRetrospective: boolean,
+): ChangeApprovalPolicy {
+  const policy: ChangeApprovalPolicy = { type, expiryMinutes };
+  if (type === "sequential") {
+    policy.steps = steps;
+  } else {
+    policy.deciders = deciders;
+  }
+  if (allowsRetrospective) policy.allowsRetrospective = true;
+  return policy;
+}
+
 /* ---------- Separation of duties (presentation only) ----------
- * The engine enforces R1–R5 (SoD note); these helpers only decide
- * which buttons the UI disables and what reason it names. If the
- * engine and this file ever disagree, the engine wins. */
+ * The engine enforces R1–R5; these helpers only decide which
+ * buttons the UI disables and what reason it names. If the engine
+ * and this file ever disagree, the engine wins. */
 export function isChangeRequester(change: Change, username: string): boolean {
   return change.requesterId === username || change.createdBy === username;
 }
 
+/** Deciders of the CURRENT approval step (the instance's deciders
+ *  list is refreshed by the engine as sequential steps advance). */
+export function currentStepDeciders(change: Change): string[] {
+  return change.approval?.deciders ?? [];
+}
+
+/** Whether the user has already recorded a decision on the current
+ *  approval instance (directly, or as a delegate of a decider). */
 export function hasDecidedApproval(
   change: Change,
   username: string,
 ): boolean {
   return (
-    change.approvalInstance?.decisions.some((d) => d.deciderId === username) ??
-    false
+    change.approval?.decisions.some(
+      (d) => d.decider === username || d.delegatedFrom === username,
+    ) ?? false
   );
 }
 
+/** Whether the user may decide the current step: a named decider,
+ *  or a recorded delegate of one. */
 export function isChangeDecider(change: Change, username: string): boolean {
-  return change.approvalInstance?.deciders.includes(username) ?? false;
+  const inst = change.approval;
+  if (!inst) return false;
+  if (inst.deciders.includes(username)) return true;
+  return inst.delegations.some(
+    (d) => d.to === username && inst.deciders.includes(d.from),
+  );
 }
 
+/** Whether the user approved this change (any decision of
+ *  "approve" on the current instance). */
 export function isChangeApprover(change: Change, username: string): boolean {
   return (
-    change.approvalInstance?.decisions.some(
-      (d) => d.deciderId === username && d.decision === "approved",
+    change.approval?.decisions.some(
+      (d) => d.decider === username && d.decision === "approve",
     ) ?? false
   );
 }
@@ -562,11 +792,29 @@ export function isChangeExecutor(change: Change, username: string): boolean {
   return change.executedBy === username;
 }
 
-/** "High-risk" for SoD R2 (proposed in the SoD note §1, OPEN-1):
- *  riskLevel high or critical. An approver of a high-risk change
- *  may not execute it. */
+/** "High-risk" for SoD R2 (engine `is_high_risk`): riskLevel high
+ *  or critical. An approver of a high-risk change may not execute
+ *  it. */
 export function isHighRiskChange(change: Change): boolean {
   return change.riskLevel === "high" || change.riskLevel === "critical";
+}
+
+/** Users who may be named as approval deciders: active, and
+ *  holding `itsm.change:approve` through one of their roles (the
+ *  engine validates the same rule at request time — this only
+ *  narrows the picker). */
+export function changeApproverUsers(
+  users: UserSummary[],
+  roles: Role[],
+): UserSummary[] {
+  const approveRoles = new Set(
+    roles
+      .filter((r) => r.permissions.includes("itsm.change:approve"))
+      .map((r) => r.name),
+  );
+  return users.filter(
+    (u) => u.status === "active" && u.roles.some((r) => approveRoles.has(r)),
+  );
 }
 
 /** Whether the signed-in user may decide this change's pending
@@ -578,15 +826,141 @@ export function approvalBlockReason(
   canApprove: boolean,
 ): string | null {
   if (!canApprove) return "Requires the itsm.change:approve permission.";
-  if (change.approvalState !== "pending" || !change.approvalInstance)
+  if (change.approvalState !== "pending" || !change.approval)
     return "This change has no pending approval to decide.";
+  if (change.approval.state !== "pending")
+    return `The approval instance is ${change.approval.state} — only a pending instance can be decided.`;
   if (isChangeRequester(change, username))
     return "You requested this change — the requester cannot approve their own change (separation of duties, rule R1).";
   if (!isChangeDecider(change, username))
-    return "You are not a decider on this change's approval policy.";
+    return "You are not a decider on this change's current approval step.";
   if (hasDecidedApproval(change, username))
     return "You have already recorded a decision on this approval.";
   return null;
+}
+
+/** One gate item for the execution readiness checklist (engine
+ *  §6.1). `ok` is false when the gate would refuse; the engine
+ *  re-checks everything at execute time, including conflicts. */
+export interface ExecutionGateItem {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export function executionGateChecklist(
+  change: Change,
+  now: Date = new Date(),
+): ExecutionGateItem[] {
+  const isEmergency = change.changeType === "emergency";
+  const retrospective = change.approvalState === "retrospective-pending";
+  const approvalOk =
+    change.approvalState === "approved" ||
+    retrospective ||
+    (isEmergency &&
+      (change.approvalPolicy.allowsRetrospective === true ||
+        change.lifecycleState === "draft" ||
+        change.lifecycleState === "pending-approval"));
+  const stateOk = [
+    "scheduled",
+    "approved",
+    "draft",
+    "pending-approval",
+  ].includes(change.lifecycleState);
+  const windowOk = change.unscheduled
+    ? true
+    : change.scheduledStart != null &&
+      change.scheduledEnd != null &&
+      now >= new Date(change.scheduledStart) &&
+      now <= new Date(change.scheduledEnd);
+  const dryApplies = change.steps.some((s) => s.dryRunSupported);
+  const dryOk =
+    !dryApplies ||
+    change.dryRunResult?.passed === true ||
+    change.dryRunResult?.notSupported === true;
+  const backupApplies = change.steps.some((s) => s.backupSupported);
+  const backupOk =
+    !backupApplies ||
+    (change.backupRef !== null &&
+      change.backupRef !== undefined &&
+      change.backupRef.trim() !== "");
+  const precheckOk =
+    change.executionState !== "precheck-failed" &&
+    change.executionState !== "precheck-in-progress";
+  return [
+    {
+      key: "approval",
+      label: "Approval",
+      ok: approvalOk,
+      detail: retrospective
+        ? "Retrospective approval is pending — execution already ran under the retrospective path."
+        : change.approvalState === "approved"
+          ? "Approval is valid."
+          : isEmergency && change.approvalPolicy.allowsRetrospective === true
+            ? "Emergency retrospective path: the policy allows execution before approval."
+            : isEmergency
+              ? "Emergency change with no covering retrospective policy — execution will be recorded as a policy violation."
+              : `Approval is ${changeApprovalLabel(change.approvalState)} — execution requires an approved approval.`,
+    },
+    {
+      key: "state",
+      label: "Lifecycle state",
+      ok: stateOk,
+      detail: stateOk
+        ? `Change is ${changeLifecycleLabel(change.lifecycleState)}.`
+        : `Execution runs from scheduled/approved, or draft/pending-approval for an emergency retrospective (this change is ${changeLifecycleLabel(change.lifecycleState)}).`,
+    },
+    {
+      key: "window",
+      label: "Scheduled window",
+      ok: windowOk,
+      detail: change.unscheduled
+        ? "Unscheduled (standard on-demand) — no window required."
+        : change.scheduledStart === null || change.scheduledEnd === null
+          ? "No scheduled window — schedule the change first, or mark it unscheduled."
+          : windowOk
+            ? "The scheduled window is open now."
+            : "The scheduled window is not open now — executing outside the window is refused.",
+    },
+    {
+      key: "dry-run",
+      label: "Dry-run",
+      ok: dryOk,
+      detail: !dryApplies
+        ? "No step declares dry-run support — no dry-run required."
+        : change.dryRunResult?.notSupported === true
+          ? `Dry-run recorded as not supported: ${change.dryRunResult.reason ?? "no reason recorded"}.`
+          : change.dryRunResult?.passed === true
+            ? `Dry-run passed (${change.dryRunResult.runBy}, ${formatDateTime(change.dryRunResult.runAt)}).`
+            : change.dryRunResult
+              ? "Dry-run failed — a failed dry-run blocks execution."
+              : "Dry-run has not been recorded — dry-run first is the default where it applies.",
+    },
+    {
+      key: "backup",
+      label: "Backup",
+      ok: backupOk,
+      detail: !backupApplies
+        ? "No step declares backup support — no backup required."
+        : backupOk
+          ? `Backup recorded: ${change.backupRef}.`
+          : "No backup recorded — backup before apply is the default where it applies.",
+    },
+    {
+      key: "precheck",
+      label: "Precheck",
+      ok: precheckOk,
+      detail:
+        change.executionState === "precheck-failed"
+          ? "Precheck failed — resolve the failing checks first."
+          : change.executionState === "precheck-in-progress"
+            ? "Precheck is still in progress — complete it first."
+            : change.executionState === "precheck-passed"
+              ? "Precheck passed."
+              : "No precheck has run (only required where it was started).",
+    },
+  ];
 }
 
 /** Whether the signed-in user may execute this change. Returns the
@@ -596,17 +970,42 @@ export function executionBlockReason(
   change: Change,
   username: string,
   canExecute: boolean,
+  canApply: boolean,
 ): string | null {
   if (!canExecute) return "Requires the itsm.change:execute permission.";
+  if (!canApply)
+    return "Requires the aaa.apply:request permission alongside itsm.change:execute (execution gate).";
   if (isChangeApprover(change, username) && isHighRiskChange(change))
     return "You approved this high-risk change — the approver cannot execute it (separation of duties, rule R2).";
   if (
     change.lifecycleState !== "approved" &&
-    change.lifecycleState !== "scheduled"
+    change.lifecycleState !== "scheduled" &&
+    !(change.changeType === "emergency" &&
+      (change.lifecycleState === "draft" ||
+        change.lifecycleState === "pending-approval"))
   )
-    return `Only an approved or scheduled change can be executed (this change is ${changeLifecycleLabel(change.lifecycleState)}).`;
-  if (change.approvalState !== "approved")
+    return `Execution runs from scheduled/approved, or draft/pending-approval for an emergency retrospective (this change is ${changeLifecycleLabel(change.lifecycleState)}).`;
+  if (
+    change.approvalState !== "approved" &&
+    change.approvalState !== "retrospective-pending" &&
+    !(change.changeType === "emergency")
+  )
     return `The approval is ${changeApprovalLabel(change.approvalState)} — execution requires an approved approval.`;
+  return null;
+}
+
+/** Whether the signed-in user may record execution outcomes:
+ *  only the executor who started the execution may (engine). */
+export function recordExecutionBlockReason(
+  change: Change,
+  username: string,
+  canExecute: boolean,
+): string | null {
+  if (!canExecute) return "Requires the itsm.change:execute permission.";
+  if (change.lifecycleState !== "in-execution")
+    return `Execution outcomes can only be recorded while in-execution (this change is ${changeLifecycleLabel(change.lifecycleState)}).`;
+  if (change.executedBy !== username)
+    return "Only the executor who started this execution may record its outcomes.";
   return null;
 }
 
@@ -628,9 +1027,28 @@ export function verificationBlockReason(
   return null;
 }
 
-/** Material fields (change doc §5.6): editing one after approval
- *  voids the approval (revalidation-required). Shown to the operator
- *  before they edit, so nobody is surprised. */
+/** Whether the signed-in user may roll this change back. */
+export function rollbackBlockReason(
+  change: Change,
+  username: string,
+  canExecute: boolean,
+): string | null {
+  if (!canExecute) return "Requires the itsm.change:execute permission.";
+  if (
+    change.lifecycleState !== "failed" &&
+    change.lifecycleState !== "executed"
+  )
+    return `Rollback can only run from failed or executed (this change is ${changeLifecycleLabel(change.lifecycleState)}).`;
+  if (change.rollbackState === "not-supported")
+    return "Rollback is not supported for this change — the backout plan declared no rollback and the approval accepted that; no rollback is promised.";
+  void username;
+  return null;
+}
+
+/** Material fields (engine MATERIAL_FIELDS, change doc §5.6): a
+ *  material edit after approval sets `revalidation-required`; a
+ *  material edit while approval is pending is refused outright.
+ *  Shown to the operator before they edit, so nobody is surprised. */
 export const MATERIAL_FIELDS = [
   "configurationItemIds",
   "scheduledStart",
@@ -639,6 +1057,67 @@ export const MATERIAL_FIELDS = [
   "riskLevel",
   "changeType",
 ] as const;
+
+/** Mirror of the engine's standard-template deviation check
+ *  (`template_deviation`): CI outside the allowed scope, risk
+ *  above the template ceiling, window outside the allowed windows
+ *  (instants, not clock times), or extra/different steps. Returns
+ *  the deviation description, or null when the instance matches
+ *  the template. */
+export function templateDeviation(
+  template: ChangeTemplate,
+  input: {
+    configurationItemIds: string[];
+    scheduledStart: string | null;
+    scheduledEnd: string | null;
+    steps: Array<{ title: string }>;
+    riskLevel: ChangeRiskLevel | null;
+  },
+): string | null {
+  const scope = template.allowedCiScope;
+  if (scope.length > 0) {
+    for (const ci of input.configurationItemIds) {
+      if (!scope.includes(ci)) {
+        return `configuration item '${ci}' is outside the template's allowed CI scope`;
+      }
+    }
+  }
+  if (input.riskLevel) {
+    const rank = (r: ChangeRiskLevel): number =>
+      r === "low" ? 1 : r === "medium" ? 2 : r === "high" ? 3 : 4;
+    if (rank(input.riskLevel) > rank(template.riskLevel)) {
+      return `risk level '${input.riskLevel}' exceeds the template ceiling '${template.riskLevel}'`;
+    }
+  }
+  if (template.allowedWindows.length > 0) {
+    if (input.scheduledStart && input.scheduledEnd) {
+      const s = Date.parse(input.scheduledStart);
+      const e = Date.parse(input.scheduledEnd);
+      if (Number.isNaN(s) || Number.isNaN(e)) {
+        return "scheduled window is not a valid instant";
+      }
+      const inside = template.allowedWindows.some((w) => {
+        const ws = Date.parse(w.start);
+        const we = Date.parse(w.end);
+        return !Number.isNaN(ws) && !Number.isNaN(we) && s >= ws && e <= we;
+      });
+      if (!inside) {
+        return "scheduled window is outside the template's allowed windows";
+      }
+    }
+  }
+  if (input.steps.length > template.steps.length) {
+    return `instance has ${input.steps.length} steps, template has ${template.steps.length} (extra steps void pre-approval)`;
+  }
+  for (let i = 0; i < input.steps.length; i += 1) {
+    const title = input.steps[i]?.title ?? "";
+    const tTitle = template.steps[i]?.title ?? "";
+    if (title !== tTitle) {
+      return `step ${i + 1} title '${title}' differs from the template step '${tTitle}'`;
+    }
+  }
+  return null;
+}
 
 /* ---------- Create-from-incident prefill (in-memory only) ----------
  * The Incident detail page sets this, then navigates to /app/changes;
