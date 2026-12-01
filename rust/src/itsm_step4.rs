@@ -8087,6 +8087,36 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         Some(s) => parse_instant(s)?,
         None => chrono::Utc::now(),
     };
+    evaluate_sla_internal(
+        engine,
+        &entity_type,
+        &entity_id,
+        as_of,
+        &ctx,
+        correlation_from(params).as_deref(),
+    )
+}
+
+/// SLA evaluation callable without a session, for the ECA rules
+/// engine (`system:eca`): the public `evaluate_sla` wrapper above
+/// does the permission check for human callers; a rule action runs
+/// with the service identity instead. `correlation` is carried onto
+/// any warning/breach/met event the evaluation emits.
+pub fn evaluate_sla_internal(
+    engine: &Engine,
+    entity_type: &str,
+    entity_id: &str,
+    as_of: chrono::DateTime<chrono::Utc>,
+    ctx: &SessionCtx,
+    correlation: Option<&str>,
+) -> Result<Value, ApiError> {
+    // The body below was `evaluate_sla`; it takes the caller-supplied
+    // actor + correlation instead of reading them from IPC params.
+    let params = match correlation {
+        Some(c) => json!({"correlationId": c}),
+        None => json!({}),
+    };
+    let params = &params;
     // Load the record: priority, created time, lifecycle, SLA fields.
     let (
         priority,

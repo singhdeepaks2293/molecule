@@ -682,6 +682,11 @@ export function OutboxPage() {
 
           <div style={{ marginTop: 20 }}>
             <h2>Dead-letter queue</h2>
+            <p style={{ color: "var(--text-muted)", marginTop: -6 }}>
+              One row per failed delivery (consumer), not per event. Discard is
+              terminal: it marks every delivery of the event dead-letter, so a
+              discarded entry stays listed as a record and is never re-dispatched.
+            </p>
             {!canReadEvents && !isDesignPreview ? (
               <ErrorState
                 title="You don't have permission to view the dead-letter queue"
@@ -804,6 +809,7 @@ export function OutboxPage() {
                     value={replayAggregate}
                     onChange={(e) => setReplayAggregate(e.target.value)}
                     autoComplete="off"
+                    hint="Internal aggregate ID (UUID) — not the record number. Only dispatched, failed, or dead-lettered events are replayed; pending events are not."
                   />
                 </div>
                 <div style={{ minWidth: 240, flex: "1 1 240px" }}>

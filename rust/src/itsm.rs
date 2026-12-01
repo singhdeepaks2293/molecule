@@ -513,6 +513,15 @@ pub(crate) fn in_tx<T, F: FnOnce(&Engine) -> Result<T, ApiError>>(
 /// inside the same transaction as the domain write. `entity_type` is
 /// the aggregate family (`incident` for Step 2, `change` for Step 3);
 /// the Step 2 wrapper below keeps the incident call sites unchanged.
+///
+/// Step 5 (fail-closed emission): the event type must be registered in
+/// `event_schemas` at v1 (an unknown/future version is refused, never
+/// silently accepted); the payload must pass the per-event-type
+/// allow-list in `crate::events` (only declared fields are emitted);
+/// any secret-named key in the payload is refused at emission time
+/// (never stripped silently); payloads are capped at 256 KiB. The
+/// envelope carries the stored `source` / `workspace` / `schema_id`
+/// (migration v7 backfills existing rows in place).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_event_for(
     conn: &Connection,
@@ -526,6 +535,59 @@ pub(crate) fn enqueue_event_for(
     causation_id: Option<&str>,
     payload: Value,
 ) -> Result<String, ApiError> {
+    let actor_json = json!({
+        "type": "user",
+        "id": actor.username,
+        "roles": actor.roles,
+    });
+    enqueue_event_for_actor(
+        conn,
+        instance_id,
+        entity_type,
+        event_type,
+        entity_id,
+        aggregate_id,
+        actor_json,
+        correlation_id,
+        causation_id,
+        payload,
+    )
+}
+
+/// Same as [`enqueue_event_for`] but with an explicit actor JSON
+/// object, for emitters that have no session: AAA login attempts (the
+/// actor is the attempted username), the ECA service identity
+/// (`system:eca`), and other service actors. `actor_json` must carry
+/// `type` / `id` (and `roles` when known); it is stored verbatim.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_event_for_actor(
+    conn: &Connection,
+    instance_id: &str,
+    entity_type: &str,
+    event_type: &str,
+    entity_id: &str,
+    aggregate_id: &str,
+    actor_json: Value,
+    correlation_id: Option<&str>,
+    causation_id: Option<&str>,
+    payload: Value,
+) -> Result<String, ApiError> {
+    // Registry lookup, fail-closed: an event type with no v1 row in
+    // `event_schemas` is refused. (Pre-v7 databases cannot reach this
+    // code — Engine::open runs migrations first.)
+    let registered: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
+            params![event_type],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if registered == 0 {
+        return Err(ApiError::validation(format!(
+            "Unknown event type '{event_type}': not registered in the event schema registry (refused, never silently accepted)"
+        )));
+    }
+    crate::events::validate_payload(event_type, &payload)?;
     let event_id = format!("evt_{}", crypto::new_uuid());
     let seq: i64 = conn
         .query_row(
@@ -538,18 +600,15 @@ pub(crate) fn enqueue_event_for(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("corr_{}", crypto::new_uuid()));
-    let actor_json = json!({
-        "type": "user",
-        "id": actor.username,
-        "roles": actor.roles,
-    });
+    let schema_id = format!("{event_type}/v1");
     let now = now_str();
     conn.execute(
-        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, ?2, 1, ?3, 'molecule-engine', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 0, ?3)",
+        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, ?2, 1, ?3, 'molecule-engine', 'molecule', 'default', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', 0, ?3)",
         params![
             event_id,
             event_type,
             now,
+            schema_id,
             entity_type,
             entity_id,
             aggregate_id,
@@ -617,55 +676,6 @@ fn enqueue_change_event(
 
 pub(crate) fn correlation_from(params: &Value) -> Option<String> {
     p_opt_str(params, "correlationId").map(|s| s.to_string())
-}
-
-/// Rebuild the full versioned envelope for an outbox row, for
-/// `itsm.outbox.list` responses.
-fn outbox_envelope(row: &OutboxRow, instance_id: &str) -> Value {
-    let actor: Value = serde_json::from_str(&row.actor_json).unwrap_or(json!({}));
-    let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(json!({}));
-    json!({
-        "event_id": row.event_id,
-        "event_type": row.event_type,
-        "event_version": row.event_version,
-        "occurred_at": row.occurred_at,
-        "producer": row.producer,
-        "source": "molecule",
-        "workspace": "default",
-        "entity": {"type": row.entity_type, "id": row.entity_id, "aggregate_id": row.aggregate_id},
-        "actor": actor,
-        "correlation_id": row.correlation_id,
-        "causation_id": row.causation_id,
-        "aggregate_sequence": row.aggregate_sequence,
-        "payload": payload,
-        "metadata": {
-            "schema_id": format!("{}/v{}", row.event_type, row.event_version),
-            "instance_id": instance_id,
-            "api_version": crate::engine::API_VERSION,
-        },
-        "status": row.status,
-        "attempts": row.attempts,
-        "dispatched_at": row.dispatched_at,
-    })
-}
-
-struct OutboxRow {
-    event_id: String,
-    event_type: String,
-    event_version: i64,
-    occurred_at: String,
-    producer: String,
-    entity_type: String,
-    entity_id: String,
-    aggregate_id: String,
-    actor_json: String,
-    correlation_id: Option<String>,
-    causation_id: Option<String>,
-    aggregate_sequence: i64,
-    payload_json: String,
-    status: String,
-    attempts: i64,
-    dispatched_at: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4394,167 +4404,6 @@ pub fn set_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, 
     );
     let row = load_incident(&engine.conn, &row_id, false)?;
     incident_json(engine, &row)
-}
-
-// ---------------------------------------------------------------------------
-// Outbox: status / list / local dispatcher
-// ---------------------------------------------------------------------------
-
-pub fn outbox_status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(params, "itsm.outbox.status", Some(PERM_INCIDENT_READ))?;
-    let count = |status: &str| -> Result<i64, ApiError> {
-        engine
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM itsm_outbox WHERE status = ?1",
-                params![status],
-                |r| r.get(0),
-            )
-            .map_err(ApiError::from)
-    };
-    let total: i64 = engine
-        .conn
-        .query_row("SELECT COUNT(*) FROM itsm_outbox", [], |r| r.get(0))
-        .map_err(ApiError::from)?;
-    let oldest: Option<(String, String, String)> = engine
-        .conn
-        .query_row(
-            "SELECT event_id, event_type, occurred_at FROM itsm_outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-        )
-        .optional()
-        .map_err(ApiError::from)?;
-    let oldest_age_seconds = oldest.as_ref().and_then(|(_, _, at)| {
-        chrono::DateTime::parse_from_rfc3339(at).ok().map(|d| {
-            (chrono::Utc::now() - d.with_timezone(&chrono::Utc))
-                .num_seconds()
-                .max(0)
-        })
-    });
-    Ok(json!({
-        "pending": count("pending")?,
-        "dispatched": count("dispatched")?,
-        "failed": count("failed")?,
-        "deadLetter": count("dead_letter")?,
-        "total": total,
-        "oldestPending": oldest.as_ref().map(|(id, t, at)| json!({"eventId": id, "eventType": t, "occurredAt": at})),
-        "oldestPendingAgeSeconds": oldest_age_seconds,
-    }))
-}
-
-pub fn outbox_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(params, "itsm.outbox.list", Some(PERM_INCIDENT_READ))?;
-    let status = p_opt_str(params, "status").map(|s| s.to_string());
-    if let Some(s) = &status {
-        if !matches!(
-            s.as_str(),
-            "pending" | "dispatched" | "failed" | "dead_letter"
-        ) {
-            return Err(ApiError::validation(format!("Unknown outbox status: {s}")));
-        }
-    }
-    let limit = p_opt_i64(params, "limit").unwrap_or(50).clamp(1, 200);
-    let sql = match &status {
-        Some(_) => format!(
-            "SELECT event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, dispatched_at FROM itsm_outbox WHERE status = ?1 ORDER BY created_at DESC LIMIT {limit}"
-        ),
-        None => format!(
-            "SELECT event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, dispatched_at FROM itsm_outbox ORDER BY created_at DESC LIMIT {limit}"
-        ),
-    };
-    let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
-    let rows = match &status {
-        Some(s) => stmt.query_map(params![s], outbox_row_from),
-        None => stmt.query_map([], outbox_row_from),
-    }
-    .map_err(ApiError::from)?;
-    let mut out = Vec::new();
-    for r in rows {
-        let row = r.map_err(ApiError::from)?;
-        out.push(outbox_envelope(&row, &engine.instance_id));
-    }
-    Ok(Value::Array(out))
-}
-
-fn outbox_row_from(r: &rusqlite::Row) -> rusqlite::Result<OutboxRow> {
-    Ok(OutboxRow {
-        event_id: r.get(0)?,
-        event_type: r.get(1)?,
-        event_version: r.get(2)?,
-        occurred_at: r.get(3)?,
-        producer: r.get(4)?,
-        entity_type: r.get(5)?,
-        entity_id: r.get(6)?,
-        aggregate_id: r.get(7)?,
-        actor_json: r.get(8)?,
-        correlation_id: r.get(9)?,
-        causation_id: r.get(10)?,
-        aggregate_sequence: r.get(11)?,
-        payload_json: r.get(12)?,
-        status: r.get(13)?,
-        attempts: r.get(14)?,
-        dispatched_at: r.get(15)?,
-    })
-}
-
-/// Local dispatcher (event architecture doc §3/§5): delivers pending
-/// outbox events to local consumers and marks them delivered
-/// (`dispatched_at` + `attempts`). No Kafka (Step 5 scope); works
-/// fully offline. Step 2 honesty note: no local consumers are
-/// registered yet (workflow/search/sync land in later steps), so the
-/// sweep marks events dispatched to an empty consumer set — the
-/// delivery bookkeeping is real, and outbox rows are never deleted,
-/// so a future consumer can replay from `itsm.outbox.list`.
-pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.outbox.dispatch", Some(PERM_INCIDENT_WRITE))?;
-    let limit = p_opt_i64(params, "limit").unwrap_or(100).clamp(1, 1000);
-    let pending_ids: Vec<String> = {
-        let sql = format!(
-            "SELECT event_id FROM itsm_outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT {limit}"
-        );
-        let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(ApiError::from)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(ApiError::from)?);
-        }
-        out
-    };
-    let now = now_str();
-    for id in &pending_ids {
-        engine
-            .conn
-            .execute(
-                "UPDATE itsm_outbox SET status = 'dispatched', attempts = attempts + 1, dispatched_at = ?1 WHERE event_id = ?2 AND status = 'pending'",
-                params![now, id],
-            )
-            .map_err(ApiError::from)?;
-    }
-    let remaining: i64 = engine
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM itsm_outbox WHERE status = 'pending'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(ApiError::from)?;
-    let _ = engine.audit(
-        &ctx.username,
-        "itsm.outbox.dispatch",
-        "itsm.outbox",
-        "success",
-        &format!("dispatched {} events", pending_ids.len()),
-    );
-    Ok(json!({
-        "dispatched": pending_ids,
-        "dispatchedCount": pending_ids.len(),
-        "remainingPending": remaining,
-        "consumers": [],
-        "note": "No local consumers are registered in Step 2; events were marked dispatched by the local sweep. Outbox rows are retained for replay by future consumers.",
-    }))
 }
 
 // ===========================================================================

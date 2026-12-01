@@ -9,6 +9,13 @@ license = "MIT"
 name = "molecule-engine"
 path = "src/main.rs"
 
+[features]
+# Step 5: Kafka producer is feature-flagged but ships with NO client crate
+# behind it — a real client (rdkafka or a pure-Rust client) is a separate,
+# separately approved decision. The flag exists so a future implementation
+# can compile the producer in without touching the default build.
+kafka = []
+
 [dependencies]
 argon2 = "0.6"
 totp-lite = "2.0"

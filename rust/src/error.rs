@@ -36,6 +36,8 @@ pub enum ErrorCode {
     ValidationFailed,
     #[serde(rename = "CONFLICT")]
     Conflict,
+    #[serde(rename = "UNSUPPORTED_CAPABILITY")]
+    UnsupportedCapability,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -60,6 +62,10 @@ impl ApiError {
 
     pub fn denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UnsupportedCapability, message)
     }
 
     pub fn unknown(message: impl Into<String>) -> Self {

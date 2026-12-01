@@ -1106,6 +1106,244 @@ pub const MIGRATION_V6_SQL: &str = r#"
 ALTER TABLE itsm_request_tasks ADD COLUMN skipped_reason TEXT;
 "#;
 
+
+/// ITSM Step 5 — universal event envelope + schema registry, dispatcher
+/// / DLQ, ECA rules, Kafka config (Track A).
+///
+/// Forward-only. Extends `itsm_outbox` with `source` / `workspace` /
+/// `schema_id` (existing rows are backfilled in place: source
+/// 'molecule', workspace 'default', schema_id
+/// `<event_type>/v<event_version>` — event_id, aggregate_sequence and
+/// all existing events are preserved). New tables: `event_schemas`
+/// (the registry; an event type/version not in it is refused at
+/// emission, never silently accepted), `event_deliveries` (per-consumer
+/// delivery tracking), `eca_rules` / `eca_rule_versions` /
+/// `eca_rule_runs`, `kafka_config` (broker + TLS/SASL shape; the
+/// password is a SECRET REFERENCE only — no password value is ever
+/// stored here). Seeds the registry with every catalogue §15 event
+/// plus the Step 5 additions, and exactly the four Step 5 seed ECA
+/// rules (enabled by default). Never edit this string: its SHA-256 is
+/// recorded in `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V7_SQL: &str = r#"
+ALTER TABLE itsm_outbox ADD COLUMN source TEXT NOT NULL DEFAULT 'molecule';
+ALTER TABLE itsm_outbox ADD COLUMN workspace TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE itsm_outbox ADD COLUMN schema_id TEXT NOT NULL DEFAULT '';
+UPDATE itsm_outbox SET schema_id = event_type || '/v' || event_version WHERE schema_id = '';
+CREATE INDEX IF NOT EXISTS idx_itsm_outbox_type ON itsm_outbox(event_type, created_at);
+CREATE TABLE IF NOT EXISTS event_schemas (
+    event_type TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    schema_id TEXT NOT NULL UNIQUE,
+    compatibility TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    superseded_by TEXT,
+    PRIMARY KEY (event_type, version)
+);
+CREATE TABLE IF NOT EXISTS event_deliveries (
+    event_id TEXT NOT NULL,
+    consumer TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (event_id, consumer)
+);
+CREATE INDEX IF NOT EXISTS idx_event_deliveries_status ON event_deliveries(status, next_attempt_at);
+CREATE TABLE IF NOT EXISTS eca_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    trigger_event_type TEXT NOT NULL,
+    condition_json TEXT NOT NULL DEFAULT '{}',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS eca_rule_versions (
+    id TEXT PRIMARY KEY,
+    rule_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    condition_json TEXT NOT NULL DEFAULT '{}',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eca_rule_versions_rule ON eca_rule_versions(rule_id, version);
+CREATE TABLE IF NOT EXISTS eca_rule_runs (
+    id TEXT PRIMARY KEY,
+    rule_id TEXT NOT NULL,
+    rule_version INTEGER NOT NULL,
+    triggering_event_id TEXT NOT NULL,
+    correlation_id TEXT,
+    condition_result INTEGER NOT NULL DEFAULT 0,
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eca_rule_runs_rule ON eca_rule_runs(rule_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_eca_rule_runs_event ON eca_rule_runs(triggering_event_id);
+CREATE TABLE IF NOT EXISTS kafka_config (
+    id TEXT PRIMARY KEY,
+    broker TEXT NOT NULL,
+    tls INTEGER NOT NULL DEFAULT 0,
+    sasl_mechanism TEXT NOT NULL DEFAULT 'none',
+    sasl_username TEXT NOT NULL DEFAULT '',
+    password_secret_ref TEXT,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.created', 1, 'itsm.incident.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.updated', 1, 'itsm.incident.updated/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.assigned', 1, 'itsm.incident.assigned/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.priority_changed', 1, 'itsm.incident.priority_changed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.escalated', 1, 'itsm.incident.escalated/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.major_declared', 1, 'itsm.incident.major_declared/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.major_cleared', 1, 'itsm.incident.major_cleared/v1', 'Step 2 addition: every mutation has an event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.resolved', 1, 'itsm.incident.resolved/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.closed', 1, 'itsm.incident.closed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.reopened', 1, 'itsm.incident.reopened/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.cancelled', 1, 'itsm.incident.cancelled/v1', 'Step 2 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.comment_added', 1, 'itsm.incident.comment_added/v1', 'catalogue §3', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.worklog_added', 1, 'itsm.incident.worklog_added/v1', 'catalogue §3 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.linked', 1, 'itsm.incident.linked/v1', 'Step 2 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.deleted', 1, 'itsm.incident.deleted/v1', 'Step 2 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.status_changed', 1, 'itsm.incident.status_changed/v1', 'catalogue §3 (lifecycle axis)', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.sla_breached', 1, 'itsm.incident.sla_breached/v1', 'catalogue §3 (SLA evaluator)', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.sla_at_risk', 1, 'itsm.incident.sla_at_risk/v1', 'catalogue §3 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.created', 1, 'itsm.change.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.imported', 1, 'itsm.change.imported/v1', 'catalogue §15 (adapter only; not emitted in Step 5)', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.updated', 1, 'itsm.change.updated/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.submitted', 1, 'itsm.change.submitted/v1', 'catalogue §4 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.assessment_completed', 1, 'itsm.change.assessment_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.approval_requested', 1, 'itsm.change.approval_requested/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.approved', 1, 'itsm.change.approved/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rejected', 1, 'itsm.change.rejected/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.approval_revoked', 1, 'itsm.change.approval_revoked/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.approval_expired', 1, 'itsm.change.approval_expired/v1', 'catalogue §4 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.scheduled', 1, 'itsm.change.scheduled/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.precheck_started', 1, 'itsm.change.precheck_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.precheck_completed', 1, 'itsm.change.precheck_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_started', 1, 'itsm.change.execution_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_completed', 1, 'itsm.change.execution_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_failed', 1, 'itsm.change.execution_failed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rollback_started', 1, 'itsm.change.rollback_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rollback_completed', 1, 'itsm.change.rollback_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.verification_passed', 1, 'itsm.change.verification_passed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.verification_failed', 1, 'itsm.change.verification_failed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.closed', 1, 'itsm.change.closed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.cancelled', 1, 'itsm.change.cancelled/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.deleted', 1, 'itsm.change.deleted/v1', 'Step 3 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.template_created', 1, 'itsm.change.template_created/v1', 'Step 5: change-template creation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.template_deactivated', 1, 'itsm.change.template_deactivated/v1', 'Step 5: template deactivation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.calendar_entry_created', 1, 'itsm.change.calendar_entry_created/v1', 'Step 5: calendar-entry creation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.customfield.created', 1, 'itsm.customfield.created/v1', 'Step 5: custom-field definition creation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.customfield.updated', 1, 'itsm.customfield.updated/v1', 'Step 5: custom-field definition update had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.customfield.deprecated', 1, 'itsm.customfield.deprecated/v1', 'Step 5: custom-field definition deprecation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.created', 1, 'itsm.problem.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.updated', 1, 'itsm.problem.updated/v1', 'catalogue §5', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.assigned', 1, 'itsm.problem.assigned/v1', 'catalogue §5', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.root_cause_identified', 1, 'itsm.problem.root_cause_identified/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.known_error_created', 1, 'itsm.problem.known_error_created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.workaround_added', 1, 'itsm.problem.workaround_added/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.resolved', 1, 'itsm.problem.resolved/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.closed', 1, 'itsm.problem.closed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.reopened', 1, 'itsm.problem.reopened/v1', 'catalogue §5 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.deleted', 1, 'itsm.problem.deleted/v1', 'Step 4 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.created', 1, 'itsm.request.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.updated', 1, 'itsm.request.updated/v1', 'catalogue §6', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.approval_requested', 1, 'itsm.request.approval_requested/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.approved', 1, 'itsm.request.approved/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.rejected', 1, 'itsm.request.rejected/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilment_started', 1, 'itsm.request.fulfilment_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilled', 1, 'itsm.request.fulfilled/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilment_failed', 1, 'itsm.request.fulfilment_failed/v1', 'catalogue §6 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.closed', 1, 'itsm.request.closed/v1', 'catalogue §6', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.cancelled', 1, 'itsm.request.cancelled/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.deleted', 1, 'itsm.request.deleted/v1', 'Step 4 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.created', 1, 'itsm.task.created/v1', 'catalogue §6 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.completed', 1, 'itsm.task.completed/v1', 'catalogue §6 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.created', 1, 'itsm.cmdb.ci.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.updated', 1, 'itsm.cmdb.ci.updated/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.retired', 1, 'itsm.cmdb.ci.retired/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci_deleted', 1, 'itsm.cmdb.ci_deleted/v1', 'catalogue §7 tombstone', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci_status_changed', 1, 'itsm.cmdb.ci_status_changed/v1', 'catalogue §7', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.relationship.created', 1, 'itsm.cmdb.relationship.created/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.relationship.updated', 1, 'itsm.cmdb.relationship.updated/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.relationship.deleted', 1, 'itsm.cmdb.relationship.deleted/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci_discovered', 1, 'itsm.cmdb.ci_discovered/v1', 'catalogue §7 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.reconciliation_completed', 1, 'itsm.cmdb.reconciliation_completed/v1', 'catalogue §7 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci_conflict_detected', 1, 'itsm.cmdb.ci_conflict_detected/v1', 'catalogue §7', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.class_created', 1, 'itsm.cmdb.class_created/v1', 'Step 5: CMDB class creation had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.catalog.created', 1, 'itsm.catalog.created/v1', 'Step 4: catalog item creation', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.catalog.updated', 1, 'itsm.catalog.updated/v1', 'Step 4: catalog item update/deactivate/activate', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.defined', 1, 'itsm.sla.defined/v1', 'catalogue §8 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.warning', 1, 'itsm.sla.warning/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.breached', 1, 'itsm.sla.breached/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.met', 1, 'itsm.sla.met/v1', 'catalogue §8 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.at_risk', 1, 'itsm.sla.at_risk/v1', 'catalogue §8 alias of warning', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.updated', 1, 'itsm.sla.updated/v1', 'Step 5: SLA policy/calendar/pause changes had no event', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.requested', 1, 'itsm.approval.requested/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.approved', 1, 'itsm.approval.approved/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.rejected', 1, 'itsm.approval.rejected/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.expired', 1, 'itsm.approval.expired/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.revoked', 1, 'itsm.approval.revoked/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.created', 1, 'itsm.knowledge.created/v1', 'catalogue §8 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.updated', 1, 'itsm.knowledge.updated/v1', 'catalogue §8 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.published', 1, 'itsm.knowledge.published/v1', 'catalogue §8 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.deleted', 1, 'itsm.knowledge.deleted/v1', 'Step 4 addition', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.sent', 1, 'itsm.notification.sent/v1', 'Step 5: ECA notification.send action; payload carries recipient type/id + subject reference, never secrets', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.connected', 1, 'itsm.integration.connected/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.disconnected', 1, 'itsm.integration.disconnected/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.capabilities_discovered', 1, 'itsm.integration.capabilities_discovered/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.capability_changed', 1, 'itsm.integration.capability_changed/v1', 'catalogue §9 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.health_changed', 1, 'itsm.integration.health_changed/v1', 'catalogue §9', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.import_started', 1, 'itsm.integration.import_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.import_completed', 1, 'itsm.integration.import_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.import_failed', 1, 'itsm.integration.import_failed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.sync_started', 1, 'itsm.integration.sync_started/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.sync_completed', 1, 'itsm.integration.sync_completed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.sync_failed', 1, 'itsm.integration.sync_failed/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.sync_conflict', 1, 'itsm.integration.sync_conflict/v1', 'catalogue §15', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.record_synchronized', 1, 'itsm.sync.record_synchronized/v1', 'catalogue §9', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.record_created', 1, 'itsm.sync.record_created/v1', 'catalogue §9 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.conflict_resolved', 1, 'itsm.sync.conflict_resolved/v1', 'catalogue §9', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.quarantined', 1, 'itsm.sync.quarantined/v1', 'catalogue §9 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.received', 1, 'itsm.webhook.received/v1', 'catalogue §9 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.rejected', 1, 'itsm.webhook.rejected/v1', 'catalogue §9 proposed', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.login_succeeded', 1, 'molecule.security.login_succeeded/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.login_failed', 1, 'molecule.security.login_failed/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.account_locked', 1, 'molecule.security.account_locked/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.session_revoked', 1, 'molecule.security.session_revoked/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.approval_requested', 1, 'molecule.security.approval_requested/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.approval_approved', 1, 'molecule.security.approval_approved/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.approval_rejected', 1, 'molecule.security.approval_rejected/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.policy_changed', 1, 'molecule.security.policy_changed/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_rotated', 1, 'molecule.security.secret_rotated/v1', 'catalogue §10 (metadata only)', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_created', 1, 'molecule.security.secret_created/v1', 'Step 5: secret creation had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_deleted', 1, 'molecule.security.secret_deleted/v1', 'Step 5: secret deletion had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.user_created', 1, 'molecule.security.user_created/v1', 'Step 5: user creation had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.user_updated', 1, 'molecule.security.user_updated/v1', 'Step 5: user update/status/role change had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.role_created', 1, 'molecule.security.role_created/v1', 'Step 5: role creation had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.role_updated', 1, 'molecule.security.role_updated/v1', 'Step 5: role update had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.role_deleted', 1, 'molecule.security.role_deleted/v1', 'Step 5: role deletion had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.password_changed', 1, 'molecule.security.password_changed/v1', 'Step 5: password change had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.mfa_changed', 1, 'molecule.security.mfa_changed/v1', 'Step 5: MFA setup/verify had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.recovery_codes_regenerated', 1, 'molecule.security.recovery_codes_regenerated/v1', 'Step 5: recovery-code regeneration had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.settings_changed', 1, 'molecule.security.settings_changed/v1', 'Step 5: settings.set had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_client_changed', 1, 'molecule.network.aaa_client_changed/v1', 'catalogue §10', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_changed', 1, 'molecule.network.aaa_config_changed/v1', 'Step 5: TACACS+/RADIUS config change had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.server_group_changed', 1, 'molecule.network.server_group_changed/v1', 'Step 5: server-group change had no §10 name', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO eca_rules(id, name, version, trigger_event_type, condition_json, actions_json, enabled, created_by, created_at, updated_at) VALUES
+('itsm.sla.evaluate-on-incident-created', 'itsm.sla.evaluate-on-incident-created', 1, 'itsm.incident.created', '{"all":[]}', '[{"type":"sla.evaluate"}]', 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('itsm.sla.breach-notify', 'itsm.sla.breach-notify', 1, 'itsm.sla.breached', '{"all":[]}', '[{"type":"notification.send","to":["payload.assignmentGroup","payload.managerId"],"subjectRef":"sla-breach"}]', 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('itsm.change.approved-reminder', 'itsm.change.approved-reminder', 1, 'itsm.change.approved', '{"field":"payload.scheduledStart","op":"exists","value":false}', '[{"type":"notification.send","to":["payload.requesterId"],"subjectRef":"change-approved-no-window"}]', 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+('itsm.knowledge.published-notify', 'itsm.knowledge.published-notify', 1, 'itsm.knowledge.published', '{"all":[]}', '[{"type":"notification.send","to":["payload.authorId","payload.linkedRecordIds"],"subjectRef":"knowledge-published"}]', 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1138,6 +1376,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 6,
         description: "ITSM Step 4 fix: add skipped_reason to itsm_request_tasks (updateTask required a reason when skipping, then discarded it — the reason was validated and never stored)",
         sql: MIGRATION_V6_SQL,
+    },
+    Migration {
+        version: 7,
+        description: "ITSM Step 5: universal event envelope + schema registry (141 event types at v1), per-consumer deliveries, ECA rules (4 seeded), Kafka config; outbox gains source/workspace/schema_id with in-place backfill",
+        sql: MIGRATION_V7_SQL,
     },
 ];
 
@@ -1300,9 +1543,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(latest_version(), 6);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(latest_version(), 7);
         for t in [
             "users",
             "roles",
@@ -1466,7 +1709,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6],
+            vec![1, 2, 3, 4, 5, 6, 7],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6 applied on top"
         );
         // Data intact.
@@ -1518,8 +1761,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
@@ -1546,8 +1789,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied, vec![4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_changes WHERE number = 'CHG-000001'",
@@ -1582,8 +1825,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied, vec![5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1633,8 +1876,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied, vec![6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_request_tasks WHERE id = 'task-1'",
@@ -1651,6 +1894,82 @@ mod tests {
             .map(|c| c.unwrap())
             .collect();
         assert!(cols.contains(&"skipped_reason".to_string()), "{cols:?}");
+    }
+
+    #[test]
+    fn v6_db_upgrades_to_v7_with_outbox_intact() {
+        // A Step 4 (v6) database: one incident + one pre-v7 outbox
+        // row (no source/workspace/schema_id columns yet). After the
+        // v7 run the event must survive with its id, sequence and
+        // payload intact and the envelope fields backfilled.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3], MIGRATIONS[4],
+                MIGRATIONS[5],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_incidents(id, number, version, title, description, category, impact, urgency, priority, reporter_id, lifecycle_state, approval_state, execution_state, verification_state, sync_state_json, reopen_count, major_incident, tags_json, source, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at) VALUES ('inc-1', 'INC-000001', 1, 'Old incident', '', 'other', 1, 1, 'P3', 'admin', 'new', 'not-required', 'not-applicable', 'not-applicable', '{}', 0, 0, '[]', 'api', 'molecule', '', 'molecule', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, entity_type, entity_id, aggregate_id, actor_json, aggregate_sequence, payload_json, status, attempts, created_at) VALUES ('evt-old-1', 'itsm.incident.created', 1, '2026-12-01T00:00:00Z', 'molecule-engine', 'incident', 'inc-1', 'inc-1', '{}', 1, '{\"number\":\"INC-000001\"}', 'pending', 0, '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        let (schema_id, source, workspace, seq, payload): (
+            String,
+            String,
+            String,
+            i64,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT schema_id, source, workspace, aggregate_sequence, payload_json FROM itsm_outbox WHERE event_id = 'evt-old-1'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(schema_id, "itsm.incident.created/v1");
+        assert_eq!(source, "molecule");
+        assert_eq!(workspace, "default");
+        assert_eq!(seq, 1);
+        assert_eq!(payload, "{\"number\":\"INC-000001\"}");
+        let registry: i64 = conn
+            .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(registry, 141);
+        let rules: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rules, 4);
+        let incident: String = conn
+            .query_row(
+                "SELECT title FROM itsm_incidents WHERE id = 'inc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(incident, "Old incident");
     }
 
     #[test]
@@ -1674,7 +1993,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -1682,7 +2001,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 7,
+            version: 8,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -1698,16 +2017,16 @@ mod tests {
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v7") && msg.contains("rolled back"),
+            msg.contains("migration v8") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v6, no partial objects, v1-v5 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 7,
+            version: 8,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -1722,9 +2041,9 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![7]);
+        assert_eq!(applied, vec![8]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -1742,7 +2061,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

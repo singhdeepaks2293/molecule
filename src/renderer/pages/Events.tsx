@@ -346,6 +346,7 @@ export function EventsPage() {
                   value={draftAggregate}
                   onChange={(e) => setDraftAggregate(e.target.value)}
                   autoComplete="off"
+                  hint="Internal aggregate ID (the UUID shown in the table) — not the record number such as INC-000001."
                 />
               </div>
               <div style={{ minWidth: 200, flex: "1 1 200px" }}>

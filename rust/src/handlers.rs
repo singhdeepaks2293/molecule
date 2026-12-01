@@ -215,6 +215,23 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.outbox.status"
             | "itsm.outbox.list"
             | "itsm.outbox.dispatch"
+            | "itsm.outbox.retry"
+            | "itsm.outbox.discard"
+            | "itsm.outbox.replay"
+            | "events.list"
+            | "events.get"
+            | "events.schema.list"
+            | "events.schema.get"
+            | "events.dlq.list"
+            | "events.rules.list"
+            | "events.rules.get"
+            | "events.rules.create"
+            | "events.rules.update"
+            | "events.rules.enable"
+            | "events.rules.disable"
+            | "events.rules.test"
+            | "events.kafka.status"
+            | "events.kafka.configure"
             | "itsm.change.list"
             | "itsm.change.get"
             | "itsm.change.create"
@@ -618,9 +635,26 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.customField.migrateValues" => {
             crate::itsm::migrate_custom_field_values(engine, params)
         }
-        "itsm.outbox.status" => crate::itsm::outbox_status(engine, params),
-        "itsm.outbox.list" => crate::itsm::outbox_list(engine, params),
-        "itsm.outbox.dispatch" => crate::itsm::outbox_dispatch(engine, params),
+        "itsm.outbox.status" => crate::events::outbox_status(engine, params),
+        "itsm.outbox.list" => crate::events::outbox_list(engine, params),
+        "itsm.outbox.dispatch" => crate::events::outbox_dispatch(engine, params),
+        "itsm.outbox.retry" => crate::events::outbox_retry(engine, params),
+        "itsm.outbox.discard" => crate::events::outbox_discard(engine, params),
+        "itsm.outbox.replay" => crate::events::outbox_replay(engine, params),
+        "events.list" => crate::events::list_events(engine, params),
+        "events.get" => crate::events::get_event(engine, params),
+        "events.schema.list" => crate::events::list_schemas(engine, params),
+        "events.schema.get" => crate::events::get_schema(engine, params),
+        "events.dlq.list" => crate::events::dlq_list(engine, params),
+        "events.rules.list" => crate::events::list_rules(engine, params),
+        "events.rules.get" => crate::events::get_rule(engine, params),
+        "events.rules.create" => crate::events::create_rule(engine, params),
+        "events.rules.update" => crate::events::update_rule(engine, params),
+        "events.rules.enable" => crate::events::enable_rule(engine, params),
+        "events.rules.disable" => crate::events::disable_rule(engine, params),
+        "events.rules.test" => crate::events::test_rule(engine, params),
+        "events.kafka.status" => crate::events::kafka_status(engine, params),
+        "events.kafka.configure" => crate::events::kafka_configure(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

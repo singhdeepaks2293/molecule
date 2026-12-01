@@ -11,9 +11,11 @@
 mod crypto;
 mod engine;
 mod error;
+mod events;
 mod handlers;
 mod itsm;
 mod itsm_step4;
+mod kafka;
 mod migrations;
 
 use std::{
