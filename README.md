@@ -505,6 +505,154 @@ upgrades to v5 alone, verified by
 `v4_db_upgrades_to_v5_with_sla_data_intact`, and a v5 database to
 v6, verified by `v5_db_upgrades_to_v6_with_task_data_intact`).
 
+## What ITSM Step 5 changed (Rust engine + UI)
+
+Step 5 adds shared events to the Rust engine (`rust/src/events.rs`
++ `rust/src/kafka.rs`, schema migration v7), still under
+`apiVersion: "1"` — the method count grows from 234 to 251 (17 new
+methods; the brief listed 20, but 3 were extensions of existing
+outbox methods, not new names) — and the renderer UI for them
+(Track C). The UI track builds screens against the contract in
+`docs/phase-c-contract.md` (Step 5 section) and the typed bridge
+in `src/shared/ipc.ts`; renderer wrappers live in
+`src/renderer/lib/step5.ts`.
+
+- **Universal event envelope + schema registry:** one versioned
+  envelope for every module's events — event type + schema
+  version, aggregate type/ID, actor, timestamp,
+  `causation_id`/`correlation_id`, redacted payload (ids/states/
+  codes only — never secrets, never Layer-3 snapshots,
+  attachments by reference only). Migration v7 seeds 141 event
+  types at v1 in `event_schemas` (additive changes only; unknown
+  or future schema versions are refused, never silently
+  accepted). Event types are namespaced per module (`molecule.*`
+  for AAA/security/network/secrets, `itsm.*` for ITSM).
+- **Mandatory emission for every module (the Kafka mandate):**
+  every domain operation writes a versioned event to the SQLite
+  outbox in the same transaction as the state change. AAA
+  operations (auth, users, roles, sessions, policies,
+  TACACS+/RADIUS config, secrets) were retrofitted to emit
+  through the universal envelope, and the Step 2–4 ITSM modules
+  emit through one shared enqueue path with a per-family
+  allow-list + substring secret scan (fail-closed, 256 KiB cap).
+  The per-module emission checklist is
+  `docs/itsm/MOLECULE_ITSM_EMISSION_CHECKLIST.md` (mechanical
+  audit of all 164 enqueue/emit call sites). Step 2–4 events
+  were migrated to the new envelope with the same semantics;
+  `itsm.sla.breached` is the emitted breach event and
+  `itsm.incident.sla_breached` is a registered-but-never-emitted
+  alias (mark it superseded in the registry/catalogue as a
+  follow-up).
+- **Transactional outbox as the single source:** the dispatcher
+  reads from the SQLite outbox only (never a second queue).
+  At-least-once delivery to consumers, dedupe by event id,
+  ordering per aggregate, per-consumer delivery tracking in
+  `event_deliveries` (`eca` / `local-sweep` / `kafka` only when
+  configured), exponential backoff with jitter (60 s cap, max
+  10 attempts), terminal errors dead-letter at once. The Step 2
+  "no dead-letter producer" open item is CLOSED: poison events
+  land in the DLQ with the failure recorded, and can be retried
+  or discarded only by an explicit, permission-gated (`events:
+  manage`), audited action with a required reason. Replay
+  re-emits dispatched/failed/dead-lettered events with the SAME
+  event ids, bounded to 100 per call.
+- **In-engine ECA rules engine:** stored, versioned condition
+  language over event type + aggregate + redacted payload fields
+  only (operators `== != < <= > >= in contains exists`, AND/OR/
+  NOT groups; time-window/correlation conditions refused with
+  `UNSUPPORTED_CAPABILITY`). Actions are separate engine domain
+  operations that emit their own events with `causation_id`
+  pointing at the triggering event. Only two action types exist:
+  `sla.evaluate` and `notification.send` (an outbox event per
+  recipient, never an in-app-only toast). Max chain depth 5 +
+  already-in-chain loop guard; service identity `system:eca`
+  (can never do device execution, approvals on its own authority,
+  or secrets access). The 4 shipped ITSM seed rules, all enabled
+  by default: incident created → SLA evaluation; SLA breach →
+  notify assignment group + manager; change approved without a
+  scheduled start → notify requester; knowledge published →
+  notify author + linked records. Cross-module rules, scheduled
+  triggers, multi-step human-task orchestration, and
+  device-change execution are NOT built here (later shared
+  phase). Kafka is NEVER the workflow engine.
+- **Optional Kafka transport (operator-managed broker only):**
+  in-engine producer behind a trait (`rust/src/kafka.rs`,
+  `KafkaProducer` + `NoopProducer`), feature-flagged, disabled
+  by default; no broker is ever bundled, installed, or operated
+  by Molecule. When configured (operator-supplied broker + TLS +
+  SASL/ACLs), the dispatcher publishes to topic families per
+  module, keyed by aggregate ID. The broker pick is evaluated in
+  `docs/itsm/MOLECULE_ITSM_KAFKA_EVALUATION.md` — rdkafka 0.39.0
+  is the RECOMMENDATION (only candidate with full SASL + TLS and
+  no tokio requirement), recorded as OPEN-13 for user approval;
+  no Kafka client crate has been added to Cargo.toml. With no
+  client crate, Kafka status is honestly `not-configured` or
+  `configured-no-client`, never faked as connected; connection
+  health, publish failures, and DLQ behaviour are observable
+  (health entries + audit).
+- **Consumer contract:** the Elasticsearch indexer (Steps 6/11)
+  and Laya suggestion consumer (Steps 9/10) do NOT exist yet;
+  their contract is defined in
+  `docs/itsm/MOLECULE_ITSM_CONSUMER_CONTRACT.md` (envelope
+  rules, at-least-once + `event_id` dedupe, per-aggregate
+  ordering with gap = pause, retry/DLQ taxonomy, redaction
+  table, replay rules). The ECA design note is
+  `docs/itsm/MOLECULE_ITSM_ECA_DESIGN_NOTE.md`. The local
+  consumers in this phase are the ECA engine, the outbox
+  dispatch sweep / bookkeeping, and health + audit.
+- **Permissions:** two new additive permissions, `events:read`
+  (all four roles) and `events:manage` (Admin only). Totals:
+  Admin 37, Operator 21, Read-Only 12, Approver 10. The choice
+  of `events:manage` over `integration:admin` / `service:admin`
+  is recorded as OPEN-9, needing user confirmation.
+- **UI (Track C, verified headless against the real engine):**
+  Event Stream (`/app/events`, ITSM nav) with module / event-type
+  / aggregate / actor / time-range filters, paginated table,
+  detail dialog with full envelope JSON; Outbox & DLQ (extended
+  `/app/outbox`) — status cards, per-consumer delivery card, DLQ
+  browser with type-to-confirm Retry/Discard (reason required,
+  audit-consequence notice, `events:manage`), replay with
+  filters + required reason + 100-event bounded-batch notice,
+  honest not-configured Kafka card (no configure form — out of
+  scope, open item); Automation Rules (`/app/eca-rules`, ITSM
+  nav) — list, detail (readable condition + actions + recent
+  runs), structured condition builder (AND/OR/NOT, depth 3, JSON
+  preview secondary), create/edit, enable/disable, Test
+  (matched/not-matched + actions that would fire, no execution).
+  Verified: engine stdio smoke ALL PASS, headless Electron CDP
+  driver 12/12 (real UI login, populated Event Stream / Rules /
+  Outbox, 0 console errors, 1440x872 viewport), 11 screenshots
+  in `docs/screenshots/step5/` (8 design-preview empty states +
+  3 populated-state captures). Accepted deviations from the
+  brief, recorded in `docs/phase-c-contract.md`: `events.rules.
+  test` gates on `events:read` (a dry run executes nothing);
+  `events.rules.update` takes no `version` and cannot rename
+  (the engine bumps the version); method total 251, not 255.
+  Known behaviours (not defects): with a Kafka broker configured
+  but no client crate, dispatch reports `dispatchedCount` 0 even
+  though local consumers succeeded (Kafka deliveries fail
+  retryably with NoClient and hold the event in `failed`);
+  `itsm.notification.*` has no Kafka topic, so notification
+  deliveries dead-letter terminally when Kafka is configured
+  (topic decision is an open item).
+
+How to verify (in `rust/`):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release        # 43 unit + 14 engine + 23 change + 22 step4 + 16 step5 integration tests = 118
+cargo clippy --release --all-targets
+cargo fmt --check
+cargo build --release       # binary: target/release/molecule-engine
+```
+
+A Step 4 database (v6 schema) upgrades in place at startup: v7
+applied, existing incident/change/problem/request/CMDB/SLA/
+knowledge data intact and existing events preserved under the new
+envelope (verified by the `v6_db_upgrades_to_v7_with_outbox_intact`
+test and by the real binary; a fresh DB migrates to v7, verified
+by the smoke test and by `fresh_db_migrates_to_latest`).
+
 ### ITSM Step 2 UI (renderer only)
 
 A new **ITSM** section appears in the sidebar (after Administration),
