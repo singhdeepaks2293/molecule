@@ -1191,6 +1191,164 @@ floors, SMAX gated. Full per-adapter detail lives in
   unverified in official docs. OPEN-7-1 (no TLS client crate)
   still stands — real platform connections cannot work yet.
 
+## What ITSM Step 9 changed (Rust engine + UI)
+
+Step 9 builds the intelligence foundation that Step 10's Laya
+prototype will plug into (new `rust/src/itsm_step9.rs`, ~3,700
+lines, schema migration v11, 26 new IPC methods, 1 new
+permission `intel:admin`) — decision-intelligence contracts,
+allow-list-only redacted feature extraction, the evaluation
+harness + model governance, feedback storage, and the provider
+interface with an honest `not-configured` stub. Still under
+`apiVersion: "1"`. Full detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP9_INTELLIGENCE.md`. No new crates;
+no new mandatory infrastructure; no Elasticsearch (Step 11,
+gated); no Laya runtime wiring (Step 10); no cloud inference
+path (D-08: local-only, allow-list starts empty).
+
+- **Providers (migration v11 seed):** `rules` is `implemented` /
+  `1.0.0` — in-process deterministic rules, no model, no network,
+  no confidence (evidence is rule id + matched facts).
+  `laya-onnx` and `onnx-local` are honest `not-configured` stubs
+  (`0.0.0`, disabled): no ONNX Runtime is bundled and no model
+  checkpoint is loaded in Step 9. Health is computed live from
+  the provider object, not the stored seed columns.
+- **Use cases:** `incident.duplicate_detection` and
+  `incident.classification` are `active` on the rules provider;
+  `change.risk` is `gated` (S-14) and never produces a score —
+  requesting it stores an abstention with the gate reason.
+  Thresholds set in Step 9 (S-14 deliverable, user confirmation
+  welcome — OPEN-9-2): duplicate minSimilarity 0.35,
+  maxCandidates 5; evaluation defaults minPrecision 0.70,
+  minRecall 0.60, minF1 0.65, maxFPR 0.25, maxAbstention 0.50.
+- **Feature extraction (v1):** allow-list-only per record type
+  (incidents/changes/problems/requests/knowledge + AAA display
+  fields), free text redacted fail-closed through Step 6's
+  redaction (an unredactable record fails the decision, never
+  leaks), identifiers SHA-256-hashed. Non-allow-listed fields
+  (resolution notes, sync state, plan texts, root cause,
+  passwords/MFA/recovery) never appear in features.
+- **Duplicate detection (rules):** token-overlap Jaccard × 0.7 +
+  0.2 same category + 0.1 same service, threshold 0.35, top 5,
+  deterministic tie-break by record number. **Classification
+  (rules):** keyword stems per category with a rule-priority
+  tie-break; abstains with `insufficient_data` when no stem
+  matches. Suggestions only — never auto-merge, never
+  auto-apply; the low-risk auto-acceptance list starts empty
+  (contracts §5.2), so every decision needs human review.
+- **Feedback loop:** one append-only record per decision
+  (accepted / edited / rejected + coded reason required on
+  edit/reject; second feedback is a CONFLICT). Feedback never
+  auto-applies — no code path exists from a decision to a record
+  mutation. The decision JSON carries the latest feedback and
+  the audit record id.
+- **Model governance:** register (`proposed`) → approve (needs a
+  passed evaluation for that exact version, passed in as
+  `evaluationId`, + separation of duties: approver ≠
+  owner/registrant) → activate (supersedes the current active
+  version) → deprecate / quarantine (reason required) → rollback
+  (re-activates an approved/deprecated version). Two seeded
+  rule-pack cards are active (`rules-duplicate-detection` and
+  `rules-classification`, v1.0.0, review due 2027-03-01).
+- **Datasets (S-20):** splits `train` / `calibration` /
+  `held-out`, disjoint per use case (a record lives in at most
+  one split; same-dataset dup is a CONFLICT). A secret-shaped
+  label is a data incident: the row is refused, the dataset is
+  quarantined, the quarantine is audited
+  (`intel.dataset.secret_found`). Label string values that
+  exactly equal an existing record id are foreign-key
+  references, not secrets, and are neutralised before the scan
+  (otherwise the high-entropy rule would flag every UUID); the
+  stored label keeps the real id.
+- **Evaluation harness (v1.0.0):** held-out datasets only (a
+  train split is refused); thresholds fixed before the run;
+  per-class precision/recall/F1 (macro over supported classes
+  only), confusion matrix, abstention rate, false-positive
+  rate, coverage, latency p50/p95; duplicate metrics add MRR.
+  Baseline is the rules provider itself — margin 0 by
+  construction, recorded with the note. The evaluation summary
+  is written back onto the model card.
+- **Events:** the `intel` consumer runs on the Step 5 outbox:
+  a new-incident event triggers duplicate detection and stores
+  a `proposed` decision only when candidates exist, idempotent
+  by `trigger_event_id`. A gone record is a no-op; an
+  unredactable record dead-letters (like Step 6's poison
+  record). Events already dispatched before the Step 9 upgrade
+  have no `intel` delivery; still-pending events pick it up.
+- **UI (`/app/intelligence`, new "Intelligence & Search" nav
+  section per D-07):** providers (rules available, Laya/ONNX
+  stubs not-configured), D-08 local-only indicator, use cases
+  with gate notes, review queue with a decision-detail dialog
+  (candidates with similarity + evidence, classification choice
+  + rule scores, abstention/failure reasons) and the feedback
+  form, request-a-suggestion (shows the extracted features
+  first, so the caller sees exactly what the provider sees),
+  and Admin-only model registry / datasets / evaluations
+  (`intel:admin`) with register/approve/activate/deprecate/
+  quarantine/rollback, dataset create + quarantine, and
+  held-out evaluation runs. Search and Search Index moved out
+  of the ITSM section into Intelligence & Search. The page
+  never shows a confidence score — the rules provider has none.
+- **Verified:** `cargo test --release` (76 unit incl. 8 new
+  Step 9 unit tests + 14 + 23 + 22 + 16 + 12 + 9 + 5 = 186
+  tests, all pass), `cargo clippy --release --all-targets`
+  clean, `cargo fmt --check` clean, `npm run typecheck` and
+  `npm run build` clean; `scripts/step9-verify.mjs` (48 engine
+  checks over stdio against the built binary + headless-
+  Electron CDP checks, 0 failures) — status honesty, feature
+  allow-list + redaction, duplicate suggestion + feedback
+  never auto-applying, classification abstention + version
+  conflict, change-risk gate, dataset disjointness + secret
+  quarantine, held-out evaluation (macroF1 ≈ 0.857,
+  abstention 1/7) + model lifecycle with SoD, event-consumer
+  idempotency, `intel:admin` gating, audit chain valid.
+  Screenshots in `docs/screenshots/step9/` (overview, review
+  dialog, model registry, request-a-suggestion — dark, 1440).
+  Migration tests cover fresh DB → v11 and Step 8 DB → v11
+  without data loss.
+- **Defects found by the Step 9 tests and fixed:** (1) the S-20
+  secret scan on dataset labels flagged UUID record references
+  as secret-shaped (the search high-entropy rule redacts any
+  ≥20-char mixed-class token) — a duplicate label legitimately
+  holds a record id, so the scan now neutralises string values
+  that exactly equal an existing record id, and a `duplicateOf`
+  that references no existing record is a validation error;
+  (2) the neutralised scan copy was stored as the label, so
+  the stored `duplicateOf` was `"RECORD_REF"` and evaluation
+  MRR could never match — the original label is now stored and
+  the scan copy is used only for the check; (3) the contract
+  for `intel.model.approve` had it backwards (reason required,
+  no `evaluationId`) — the engine requires `evaluationId` and
+  never reads a reason; the typed contract (ipc.ts, preload,
+  api.ts) and the approve dialog now take the evaluation id.
+  The verify script and the Rust tests each caught wrong
+  expectations of their own first (duplicate fixture tie:
+  two candidates scored 0.55 and the tie-break by record
+  number ranked the earlier incident first — the check now
+  asserts the twin is found, ranking is covered by the Rust
+  tests' MRR 1.0 on a tie-free fixture; the event consumer
+  evaluates the record's current state at dispatch time, so
+  both twins get a suggestion, not one; the built-in Admin
+  role is named `Admin`, not `Administrator`) — expectations
+  fixed, engine unchanged except for (1)–(3).
+- **Open items from Step 9:** OPEN-9-1 no `ort`/ONNX/tokenizer
+  crate added — Step 10 needs the exact crate + version
+  approved (as the Phase C crate list was) plus the
+  supply-chain choice (vendored load-dynamic vs
+  build-from-source; default CDN download-binaries NOT
+  acceptable); OPEN-9-2 per-use-case evaluation thresholds are
+  Step 9 defaults, user confirmation welcome; OPEN-9-3 model
+  approval reuses the approvals *pattern* (SoD, reason) via
+  dedicated `intel.model.approve`, not the `aaa.approvals.*`
+  table (which has no resource link) — full reuse is a possible
+  Step 10/12 refinement. Step 9 decision recorded in the
+  permission matrix (§3.11): the implemented admin permission
+  is `intel:admin`, not the design doc's `ml:configure`
+  (unseeded); whether to split provider configuration from
+  data governance later is still open. OPEN-7-1 (no TLS client
+  crate), OPEN-8-1 (Helix AR-JWT), OPEN-13 (Kafka client crate
+  pick) still stand.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

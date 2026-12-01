@@ -1647,6 +1647,83 @@ payload shape to confirm; Ivanti field names are a starting
 template (confirm against `$metadata`); SolarWinds pagination
 params unverified in official docs. OPEN-7-1 still open.
 
+## ITSM Step 9 — intelligence foundation: decision-intelligence contracts, features, evaluation, governance, feedback (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step9.rs` (~3,700 lines:
+feature extraction, rules provider, orchestrator, feedback,
+model governance, datasets, evaluation harness, `intel` event
+consumer, unit tests) on top of the Step 5 outbox and Step 6
+redaction, plus migration v11 in `rust/src/migrations.rs`
+(8 new tables, seeds: 3 providers, 3 use cases, 2 rule-pack
+model cards) and 26 new IPC methods in `rust/src/handlers.rs`.
+One new permission, `intel:admin` (Admin only; auto-seeded on
+startup via the engine's idempotent built-in role seeding, the
+Step 2 precedent) — decision reads and feedback reuse the
+source record's own read/write permission; provider
+list/health/status need only a valid session. No new crates; no
+new mandatory infrastructure; no Elasticsearch (Step 11, gated);
+no Laya runtime wiring (Step 10); no cloud inference path
+(D-08). Full detail: `docs/itsm/MOLECULE_ITSM_STEP9_INTELLIGENCE.md`.
+
+**Landed state (2026-12-01):** engine + IPC + UI + tests + docs
+in the working tree. `mod itsm_step9` is in `rust/src/main.rs`,
+all 26 methods are dispatched in `rust/src/handlers.rs`, and the
+wire shapes in `src/shared/ipc.ts` are VERIFIED against the live
+handlers by 9 stdio integration tests in
+`rust/tests/itsm_step9_tests.rs` (plus
+`scripts/step9-verify.mjs`: 48 engine checks against the built
+binary + headless-Electron CDP checks, 0 failures, 4 screenshots
+in `docs/screenshots/step9/`). UI: `/app/intelligence` in the new
+"Intelligence & Search" nav section (D-07) — Search and Search
+Index moved out of the ITSM section into it.
+
+Providers: `rules` `implemented`/`1.0.0` (in-process deterministic
+rules — no model, no network, no confidence); `laya-onnx` and
+`onnx-local` honest `not-configured` stubs (`0.0.0`, disabled).
+Use cases: `incident.duplicate_detection` + `incident.classification`
+`active` on rules; `change.risk` `gated` (S-14) and never
+produces a score. Thresholds set in Step 9 (S-14 deliverable):
+duplicate minSimilarity 0.35, maxCandidates 5; evaluation
+defaults minPrecision 0.70, minRecall 0.60, minF1 0.65, maxFPR
+0.25, maxAbstention 0.50. Feature extraction v1 is
+allow-list-only per record type, redacted fail-closed through
+Step 6 `search::redact_text`, identifiers SHA-256-hashed.
+Feedback never auto-applies. Datasets (S-20) are disjoint per
+use case; a secret-shaped label quarantines the dataset as a
+data incident (audited). Evaluation runs held-out only, with
+thresholds fixed before the run; baseline is the rules provider
+itself (margin 0). The `intel` consumer generates duplicate
+suggestions from new-incident events, idempotent by
+`trigger_event_id`. D-08: cloud inference local-only,
+allow-list empty. Contracts §5.2: auto-acceptance list empty.
+
+**Defects found by the Step 9 tests and fixed in the build:** (1)
+the S-20 secret scan flagged UUID record references as
+secret-shaped (the search high-entropy rule redacts any ≥20-char
+mixed-class token) — the scan now neutralises label string values
+that exactly equal an existing record id, and a `duplicateOf`
+referencing no existing record is a validation error; (2) the
+neutralised scan copy was stored as the label, so the stored
+`duplicateOf` was `"RECORD_REF"` and evaluation MRR could never
+match — the original label is now stored; (3) the `approve`
+contract had it backwards (reason required, no `evaluationId`) —
+the engine requires `evaluationId` and never reads a reason; the
+typed contract and the approve dialog now take the evaluation id.
+
+**Open items from Step 9 (not decided here):** OPEN-9-1 no
+`ort`/ONNX/tokenizer crate added — Step 10 needs the exact crate
++ version approved (as the Phase C crate list was) plus the
+supply-chain choice (vendored load-dynamic vs build-from-source;
+default CDN download-binaries NOT acceptable); OPEN-9-2
+per-use-case evaluation thresholds are Step 9 defaults, user
+confirmation welcome; OPEN-9-3 model approval reuses the
+approvals *pattern* via dedicated `intel.model.approve`, not the
+`aaa.approvals.*` table (no resource link) — full reuse is a
+possible Step 10/12 refinement. Step 9 decision recorded in the
+permission matrix (§3.11): the implemented admin permission is
+`intel:admin`, not the design doc's `ml:configure` (unseeded).
+OPEN-7-1, OPEN-8-1, OPEN-13 still open.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

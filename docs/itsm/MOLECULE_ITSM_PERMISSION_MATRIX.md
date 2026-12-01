@@ -94,6 +94,7 @@ names only `itsm.incident:write`, `itsm.change:approve`,
 | `integration:admin` | Administer integrations: connect/disconnect instances, manage credentials, approve mappings, grant trusted auto-import (S-02) | DECIDED (D-01) |
 | `search:admin` | Administer search: rebuild indexes, manage provider (FTS5/ES), run reconciliation, manage indexed-field mappings | DECIDED (D-01) |
 | `ml:configure` | Configure ML/Laya: enable/disable providers, approve datasets, set per-use-case thresholds | DECIDED (D-01) |
+| `intel:admin` | Administer decision intelligence: model governance (register/approve/activate/deprecate/quarantine/rollback), datasets (create/quarantine/unquarantine), evaluations, feedback curation | IMPLEMENTED (Step 9, 2026-12-01) — Step 9 decision: the implemented admin permission is `intel:admin`, not `ml:configure` (see §3.11) |
 
 Permissions **reused from the existing 13** (no new permission):
 
@@ -146,6 +147,7 @@ Permissions **reused from the existing 13** (no new permission):
 | `integration:admin` | ● DECIDED | — DECIDED | — | — |
 | `search:admin` | ● DECIDED | — | — | — |
 | `ml:configure` | ● DECIDED | — | — | — |
+| `intel:admin` | ● | — | — | — |
 | `aaa.apply:request` (existing) | ● | ● DECIDED | — | — |
 | `audit:read` (existing) | ● | — | ● (already held) | ● (already held) |
 
@@ -411,9 +413,29 @@ this step. Full mappings + redaction list:
 |---|---|---|---|---|---|
 | View a suggestion on a record | The record's `:read` permission | ● | ● | ● (changes) | ● |
 | Accept / reject / correct a suggestion | The record's `:write` permission | ● | ● | — | — |
-| Enable / disable an ML provider | `ml:configure` | ● | — | — | — |
-| Approve training/evaluation data (S-20) | `ml:configure` | ● | — | — | — |
-| Set per-use-case evaluation thresholds | `ml:configure` | ● | — | — | — |
+| Read intelligence status / providers / use cases | Any valid session | ● | ● | ● | ● |
+| Inspect a record's extracted features | The record's `:read` permission | ● | ● | ● (changes) | ● |
+| List / read decisions, feedback on a decision | The source record's `:read` permission | ● | ● | ● (changes) | ● |
+| Administer models (register / approve / activate / deprecate / quarantine / rollback) | `intel:admin` | ● | — | — | — |
+| Administer datasets (create / quarantine / unquarantine) and run evaluations | `intel:admin` | ● | — | — | — |
+| List feedback across decisions (curation input) | `intel:admin` | ● | — | — | — |
+| Enable / disable an ML provider | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
+| Approve training/evaluation data (S-20) | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
+| Set per-use-case evaluation thresholds | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
+
+**Step 9 decision (2026-12-01):** the implemented admin
+permission for the intelligence foundation is `intel:admin`
+(Admin only, seeded in `ALL_PERMISSIONS` in `engine.rs` and
+auto-seeded on startup), not the `ml:configure` permission the
+design docs proposed. Step 9 keeps one admin permission for
+model/dataset/evaluation administration (minimal additive
+change, D-01); provider enable/disable, training-data approval,
+and threshold-setting are governed through `intel:admin` in
+Step 9 because no separate provider-configuration or
+data-governance operation exists yet — the `ml:configure` rows
+above remain design-doc proposals, unseeded, until a step
+needs to split provider configuration from data governance.
+Whether to split them later (e.g. Step 10) is still open.
 
 No separate "view suggestions" permission is proposed: a
 suggestion is shown only on a record the caller may already read,
