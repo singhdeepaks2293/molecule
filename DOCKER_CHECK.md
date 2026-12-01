@@ -86,6 +86,13 @@ and treat that as the compose check):
 - Engine smoke + headless Electron start from a fresh extract of this
   zip (the same checks `docker compose up` runs) — see the delivery
   note for the exact results.
+- **Host result, 2026-12-01:** `docker compose up --build` on the
+  user's host built the image and the engine smoke test passed 7/7
+  (schema v15, all migrations applied). The Electron check failed
+  only because the image was missing `xauth`, which `xvfb-run`
+  requires — the Dockerfile installed `xvfb` with
+  `--no-install-recommends`, which skips `xauth`. Fixed by adding
+  `xauth` to the image; this zip contains the fix.
 
 ## Known limits of this snapshot
 
