@@ -666,7 +666,7 @@ table.data-table {
    * their fixed widths (~340px combined). Was 360px: the input was
    * the only shrinkable item, so it collapsed to ~27px and typed
    * text was invisible even though the value synced correctly. */
-  flex: 0 1 520px;
+  flex: 0 1 480px;
   min-width: 0;
 }
 .topbar-search-label {
