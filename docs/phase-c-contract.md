@@ -567,6 +567,342 @@ track, with ITSM pages under `src/renderer/pages/` (`Changes.tsx`,
 `PendingApprovals.tsx`) and shared rules in
 `src/renderer/lib/itsm.ts`.
 
+## ITSM Step 4 — problems, service requests, catalog, CMDB, SLA, knowledge, generic approvals (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step4.rs` (plus Step 4
+edits to `rust/src/itsm.rs`: custom-field types, problem/request
+reference resolution, CI-dependency conflicts), schema migration
+v4 (`rust/src/migrations.rs`). 102 new methods, all additive
+under v1; no new error codes (existing `CONFLICT`,
+`VALIDATION_FAILED`, `PERMISSION_DENIED`, `NOT_FOUND` cover
+Step 4). No new crates. Method count grows from 132 to 234.
+
+- **Permissions (D-01 minimal additive set, extended):** 13 new
+  engine-enforced permissions — `itsm.problem:read/write`,
+  `itsm.request:read/write`, `itsm.cmdb:read/write`,
+  `itsm.catalog:read/write`, `itsm.sla:read`,
+  `itsm.sla:manage`, `itsm.knowledge:read/write`,
+  `itsm.approval:decide`. Roles: Admin holds all 35
+  permissions; Network Engineer-Operator holds 20 (gains
+  `itsm.problem:write`, `itsm.request:write`,
+  `itsm.cmdb:write`, `itsm.knowledge:write` plus the `:read`s,
+  plus `itsm.catalog:read` and `itsm.sla:read`;
+  `itsm.catalog:write` and `itsm.sla:manage` stay Admin-only);
+  Approver holds 9 (gains `itsm.approval:decide` plus
+  `itsm.request:read` and `itsm.knowledge:read` as companions —
+  the same logic as the Step 3 `itsm.change:read` companion);
+  Read-Only holds 11 (all Step 4 `:read`s). **All three Step 4
+  grants are the permission matrix's recommendations (OPEN-2
+  option (a), OPEN-3) implemented as Step 4 decisions —
+  recorded in the matrix, NEEDS THE USER'S CONFIRMATION.**
+  Approver still holds NO `itsm.incident:read` (matrix OPEN-8,
+  still open). Existing databases pick the new built-in grants
+  up automatically at startup (idempotent `INSERT OR IGNORE`
+  seeding in `Engine::open`).
+- **Numbering:** `PRB-000001`, `REQ-000001`, `KB-000001`,
+  CI numbers `CI-…`, sequential per type, never reused.
+- **Optimistic concurrency:** every Step 4 record carries
+  `version` (starts at 1, +1 per mutation). Update/transition/
+  resolve/close/reopen/cancel (and `setCustomFieldValue`) must
+  pass the version read or receive `CONFLICT`. Catalog items
+  are versioned by `(id, version)` instead: an update creates a
+  new version; in-flight requests keep the version they were
+  ordered at.
+- **Generic approval service** (`itsm.approval.*`): a separate
+  implementation from the change approval service (change
+  tables are change-bound; D-02 keeps ITSM/AAA approval lists
+  separate). Policy types: single / sequential / parallel /
+  quorum (quorum takes `quorumThreshold`; a threshold that is
+  mathematically impossible to reach is refused). Default
+  policy when none is supplied: single step, deciders roles
+  `["Approver"]`. Expiry default 4320 minutes (3 days); an
+  expired instance is refused, never auto-decided. SoD:
+  requester can never approve (enforced, denials audited with
+  the rule named); one decision per decider per step;
+  delegation records the delegation, it does not decide;
+  `decideApproval` takes `stepIndex` (default 0) — for parallel
+  / quorum policies the caller must name the step it decides.
+  One pending instance per record. Outcome mirrors onto the
+  record lifecycle (request `approved` / `rejected`).
+- **Problems:** lifecycle `new → investigating →
+  root-cause-identified → known-error → fix-in-progress →
+  resolved → closed`; `cancelled` from any non-terminal state;
+  reopen from resolved/closed → `investigating`
+  (`reopenCount` +1). `recordRootCause` itself moves the
+  problem to `root-cause-identified` — there is no legal
+  transition call after it. Gates: `new → investigating`
+  requires an owner and ≥1 linked incident or
+  `proactiveTrigger: true`; root-cause-identified requires root
+  cause + category (categories: hardware / software-bug /
+  configuration / capacity / process / vendor / environmental /
+  unknown — `unknown` requires `unknownExplanation`);
+  known-error requires a workaround; fix-in-progress requires
+  `fixChangeId`; resolved → closed is a separate step; resolve
+  requires `verifiedBy` ≠ resolver. Known-error creation can
+  feed knowledge: `itsm.problem.createKnowledgeDraft` builds a
+  pre-filled draft from root cause + workaround and links
+  article ↔ problem; nothing auto-publishes. Creation paths:
+  manual, `createFromIncidents`, trend/monitoring (record
+  `source`). Recurrence: `itsm.problem.recurrence` returns the
+  linked-incident count + list. Evidence is references only
+  (never a file blob). `itsm.problem.linkChange` resolves the
+  change and links both ways.
+- **Service requests:** lifecycle `submitted → triaged →
+  awaiting-approval → approved → in-fulfilment → fulfilled →
+  closed`; `rejected` / `cancelled` terminal. NO generic
+  `update` method (deliberate — transitions and the named
+  actions cover it). Requests have NO priority field (the
+  domain model does not define one); SLA evaluation for
+  requests uses P3 as the documented default. `triage` takes
+  `uncatalogued` as a STRING description, not a boolean (a
+  JSON boolean is ignored by the engine's string-param parser
+  — a wart, recorded here, not a feature). Fulfilment tasks
+  have states pending / in-progress / done / blocked /
+  skipped; dependency order is enforced via `dependsOn`;
+  `skipped` needs a reason, `done` needs evidence; `fulfil`
+  refuses with blocked/unfinished tasks and requires
+  fulfilment evidence. `itsm.request.createChange` creates the
+  change through the normal change-create path (normal
+  approval path, never bypassed) and links request ↔ change
+  both ways; allowed from `approved` / `in-fulfilment`.
+  Attachments are metadata only (fileName, sizeBytes ≤ 25 MiB,
+  SHA-256 contentHash, externalRef).
+- **Catalog:** 10 network items seeded in migration v4 (VLAN
+  creation, firewall rule, VPN access, DNS/DHCP change, port
+  activation, IP allocation, wireless access, circuit
+  provisioning, device onboarding, network maintenance).
+  `itsm.catalog.order` creates a REQ through the normal
+  request path and links both ways. Visibility is role-gated:
+  an item whose `visibleToRoles` does not include the caller's
+  role cannot be ordered by guessing its id. Form fields are
+  validated through the custom-field engine (synthetic
+  definitions). `cat-firewall-rule` requires approval (single
+  step, deciders roles `["Approver"]`, 4 fulfilment tasks);
+  `cat-vlan` has 3 fulfilment tasks, no approval.
+- **CMDB:** 24 classes seeded (see the CMDB scope note §2.2
+  for the exact list); abstract classes (`configuration-item`,
+  `hardware`, `network-device`, `logical`, `network`) cannot be
+  instantiated. CI fields: ownership, support group, lifecycle
+  state, criticality, typed attributes (validated against the
+  inherited class schema, parent chain max depth 32), discovery
+  source, confidence. New CIs start `unknown` status —
+  `operational` is refused without confirmation. Hard
+  duplicates are refused with `CONFLICT`: same serial+class,
+  same assetTag globally, same managementIp+class. Stored
+  relationship types are exactly depends-on, hosted-on,
+  connected-to, member-of; `runs` is a derived inverse view of
+  hosted-on, never stored; `located-in`, `managed-by`,
+  `provides`, `uses`, `redundant-with` are deferred (scope
+  note §5.3, with reasons). `connected-to` is stored once in
+  canonical sorted order. Cycle check for depends-on/hosted-on
+  returns `VALIDATION_FAILED`. `itsm.cmdb.topology` (BFS,
+  direction upstream/downstream/both, depth default 3, max 10)
+  and `itsm.cmdb.blastRadius` (transitive downstream
+  depends-on/hosted-on only, depth default 10) report
+  `partial: true` only when a frontier node has a followable
+  relationship to a node NOT included. Duplicate detection is
+  exact rules only (serial+class, asset-tag, management-ip+class,
+  name+site+class — NO fuzzy matching). `mergeCis` moves
+  relationships and ITSM links (problems/requests `ci_ids_json`,
+  incidents' single-CI column, changes'
+  `configuration_item_ids_json`); the loser → superseded, history
+  preserved. Reconciliation: match order externalId,
+  serial+class, asset-tag, management-ip+class,
+  name+site+class (the last requires a site); no match → create
+  a single-source CI; a match raises confidence one step per
+  agreeing source along `single-source → multi-source` —
+  `verified` requires a human/operator confirmation,
+  reconciliation alone never grants it; disagreements/missing
+  attributes become open recon conflicts, NEVER silently
+  overwritten; resolving a conflict with `chosenSource:
+  incoming` applies the value as a human decision.
+  `itsm.cmdb.setCustomFieldValue` is the generic custom-field
+  setter for problem/request/ci/catalog/knowledge (incident and
+  change keep their own methods); it returns
+  `{recordType, recordId, key, value}` (normalised value) and
+  bumps the record version — pass the fresh version.
+- **SLA:** policies (response / resolution / fulfilment
+  targets per priority, scope by record type + categories /
+  catalog items, first matching active policy wins; a record's
+  own `slaPolicyId` wins; no matching policy → `slaPolicyId:
+  null`, no deadlines, honest "no SLA applies"), calendars
+  (working hours, holidays, time zone), pause/resume (paused
+  time excluded from elapsed; resume shifts due dates by the
+  pause duration). `itsm.sla.evaluate` computes due dates from
+  policy + calendar, stores them on the record and in
+  evaluations, and emits `itsm.sla.warning` /
+  `itsm.sla.breached` / `itsm.sla.met` on the outbox on
+  transition into the state; `asOf` (RFC 3339) defaults to now
+  for testability. A calendar change never silently rewrites
+  existing deadlines. **DST decision (honest, no chrono-tz):**
+  no new crate was added — chrono-tz is NOT in the approved
+  crate set and adding it silently is forbidden. A calendar
+  carries a fixed UTC offset plus an explicit admin-supplied
+  `dstTransitions` list (`{at, offsetMinutesAfter}`). When
+  transitions are supplied, business-hours arithmetic is
+  DST-correct across them; when none are supplied the calendar
+  is honestly fixed-offset and reports `dst: "fixed-offset"`.
+  Working hours are assumed to sit outside the 00:00–04:00
+  local window where spring-forward gaps and fall-back repeats
+  live; a transition inside working hours is handled by
+  wall-minute counting (the repeated hour counts twice, the
+  skipped hour never occurs). The chrono-tz need is recorded as
+  an open item (below) — if the user approves it, calendars can
+  take an IANA zone name instead of a fixed offset.
+- **Knowledge:** states draft → review → published → expired /
+  archived. Every edit creates a new revision (old revisions
+  retained, `itsm.knowledge.listRevisions`). Publish requires a
+  reviewer ≠ author (SoD, engine-enforced); the shared approval
+  service is available (`itsm.knowledge.requestApproval`) but no
+  approval-policy gate was wired into publish (matrix OPEN-7,
+  still open). Articles are plain-text columns (title/summary/
+  body) so Step 6 FTS5 can index them later; there is NO search
+  in Step 4. Visibility `internal` vs `requester-visible` is
+  stored; read is gated by `itsm.knowledge:read` (audience
+  enforcement for a future requester role is a documented
+  limitation). Feedback is helpful/not counts only, published
+  only. A published article past its review date is flagged
+  `reviewOverdue`, never silently unpublished.
+- **Custom fields (D-06, implemented):** the engine now ships
+  20 types — `text`, `textarea`, `number`, `integer`, `decimal`,
+  `date`, `datetime`, `enum`, `multi-choice`, `boolean`,
+  `duration`, `url` (https-only), `email`, `ip-address`
+  (rejects IPv4 leading zeros and IPv6 zone ids, canonical
+  form), `subnet` (clears host bits, returns the normalised
+  network), `mac-address` (lowercase colon-separated),
+  `hostname` (LDH, strips a trailing dot, refuses IPs),
+  `ci-reference`, `user-reference`, `record-reference`.
+  Still deferred: `computed` (no formula language agreed),
+  `attachment` (per-record metadata stores already exist),
+  `secret-reference` (needs secret-store read integration).
+  `createCustomFieldDef` accepts options for enum/multi-choice,
+  maxLength for text/textarea (cap 65,536 for textarea), min/max
+  for number/integer/decimal/duration/date. Record types:
+  incident, change, problem, request, ci, catalog, knowledge.
+- **Step 3 unblocks (verified):** a change created with a
+  problem reference now resolves it against `itsm_problems` —
+  a nonexistent problem is refused (`VALIDATION_FAILED`), a
+  malformed reference is refused, and the stored link carries
+  the problem's canonical id (the Step 3 "stored, never
+  resolved" behaviour is superseded). `itsm.change.checkConflicts`
+  now ALSO computes CI-dependency conflicts: overlapping
+  changes on CIs in the transitive depends-on/hosted-on closure
+  (both directions, depth 10) get kind
+  `ci-dependency-overlap` and block. Incident `known-error`
+  resolution, refused outright in Step 2, now requires a linked
+  problem that exists and has `known_error=1`.
+- **Outbox (Step 4 events):** problems
+  `itsm.problem.created/updated/assigned/root_cause_identified/
+  known_error_created/workaround_added/resolved/closed/reopened/
+  deleted`; requests `itsm.request.created/updated/
+  approval_requested/approved/rejected/fulfilment_started/
+  fulfilled/closed/cancelled/deleted`; CMDB
+  `itsm.cmdb.ci.created/updated/retired/ci_deleted`,
+  `itsm.cmdb.relationship.created/deleted`,
+  `itsm.cmdb.reconciliation_completed`,
+  `itsm.cmdb.ci_conflict_detected`; catalog
+  `itsm.catalog.created/updated`; approval
+  `itsm.approval.requested`; SLA `itsm.sla.defined/warning/
+  breached/met`; knowledge `itsm.knowledge.created/updated/
+  published/deleted`. Payloads carry ids/states/codes only —
+  no free text, no secrets (verified by test).
+- **Method list (102, with the permission each gates on):**
+  - Approvals (4): `itsm.approval.list`
+    (`itsm.approval:decide` — the queue is visible to deciders,
+    not to every reader; see matrix §3.8), `.get`
+    (`itsm.approval:decide`), `.decide`
+    (`itsm.approval:decide` AND step eligibility — the caller
+    must be a listed decider for the step it decides),
+    `.revoke` (`itsm.approval:decide`).
+  - Problems (25): `itsm.problem.list/get`
+    (`itsm.problem:read`); `.create/.createFromIncidents/
+    .update/.transition/.resolve/.close/.reopen/.cancel/
+    .assign/.recordRootCause/.markKnownError/.addWorkaround/
+    .linkIncident/.unlinkIncident/.addActionItem/
+    .updateActionItem/.addEvidence/.linkChange/.addComment/
+    .delete` (`itsm.problem:write`; `.delete` gates on
+    `itsm.record:delete` alone, like every Step 4 soft-delete);
+    `.recurrence`
+    (`itsm.problem:read`); `.listActivities`
+    (`itsm.problem:read`); `.createKnowledgeDraft`
+    (`itsm.problem:read` + `itsm.knowledge:write`).
+  - Requests (19): `itsm.request.list/get`
+    (`itsm.request:read`); `.create/.transition/.triage/
+    .requestApproval/.startFulfilment/.updateTask/.fulfil/
+    .close/.reopen/.cancel/.addComment/.addAttachment/
+    .createChange` (`itsm.request:write`; createChange
+    additionally requires `itsm.change:write` for the change
+    it creates); `.decideApproval`
+    (`itsm.approval:decide`); `.listAttachments/
+    .listActivities` (`itsm.request:read`); `.delete`
+    (`itsm.record:delete` alone).
+  - Catalog (8): `itsm.catalog.list/get/listCategories`
+    (`itsm.catalog:read`); `.create/.update/.deactivate/
+    .activate` (`itsm.catalog:write`); `.order`
+    (`itsm.request:write`, visibility-gated).
+  - CMDB (20): `itsm.cmdb.listClasses/getClass/listCis/getCi/
+    listRelationships/topology/blastRadius/findDuplicates/
+    listReconConflicts` (`itsm.cmdb:read`); `.createClass/
+    .createCi/.updateCi/.transitionCi/.addRelationship/
+    .removeRelationship/.mergeCis/.reconcileCandidate/
+    .resolveReconConflict` (`itsm.cmdb:write`); `.deleteCi`
+    (`itsm.record:delete` alone); `.setCustomFieldValue` (the
+    target record's `:write` permission).
+  - SLA (13): `itsm.sla.listPolicies/getPolicy/listCalendars/
+    getCalendar/evaluate/listEvaluations` (`itsm.sla:read`);
+    `.createPolicy/.updatePolicy/.deactivatePolicy/
+    .createCalendar/.updateCalendar` (`itsm.sla:manage`);
+    `.pause/.resume` (`itsm.sla:manage` — pausing stops the
+    clock; the pause is recorded on the record and in
+    evaluations, never silent).
+  - Knowledge (13): `itsm.knowledge.list/get/listRevisions`
+    (`itsm.knowledge:read`); `.create/.update/.submitForReview/
+    .publish/.requestApproval/.archive/.expire/.addFeedback/
+    .linkRecord` (`itsm.knowledge:write`; publish additionally
+    enforces reviewer ≠ author); `.delete`
+    (`itsm.record:delete` alone).
+- **Open items (Step 4, not guessed):**
+  - chrono-tz: if calendars should take an IANA zone name
+    instead of a fixed offset + explicit transitions, approve
+    adding `chrono-tz` to the crate set. Until then the
+    fixed-offset + explicit-transitions model above stands.
+  - Matrix OPEN-2 / OPEN-3 grants (above) — needs the user's
+    confirmation.
+  - Matrix OPEN-8 (Approver has no `itsm.incident:read`) —
+    still open.
+  - Matrix OPEN-7 — whether knowledge publish should REQUIRE
+    an approval instance; the service exists, the gate does
+    not.
+  - Matrix OPEN-1 (`:write` vs `:manage`) — still open;
+    `itsm.cmdb.createClass` currently gates on
+    `itsm.cmdb:write`, so class-definition management is
+    Operator-reachable.
+  - `change:approve` (AAA) vs `itsm.change:approve` distinct
+    (Step 3 decision, needs confirmation) — unchanged by Step 4.
+  - Closed-reopen semantics (reopen reopens the same record
+    vs a new linked incident) — still open from Step 2.
+  - `uncatalogued`-is-a-string wart in `triage` (above) —
+    changing it to accept a boolean is a contract change for
+    a later step.
+  - No generic request update method (deliberate) — if the UI
+    needs one, it is a new method, not a silent addition.
+  - Approval-expiry behaviour (expiry → refused, never
+    auto-decided) is implemented but not covered by a
+    wall-clock test (expiry is 3 days by default).
+
+TypeScript types for all of the above live in `src/shared/ipc.ts`
+(`Problem`, `ServiceRequest`, `CatalogItem`, `ConfigurationItem`,
+`CmdbClass`, `SlaPolicy`, `SlaCalendar`, `SlaEvaluation`,
+`KnowledgeArticle`, `GenericApproval`, …); the preload bridge
+(`src/preload/preload.ts`) exposes them as pass-throughs. Renderer
+wrappers in `src/renderer/lib/step4Api.ts` / `itsmStep4.ts` were
+added by the Step 4 UI track, with ITSM pages under
+`src/renderer/pages/` (`Problems.tsx`, `ProblemDetail.tsx`,
+`Requests.tsx`, `RequestDetail.tsx`, `Catalog.tsx`,
+`CatalogItemDetail.tsx`, `Cmdb.tsx`, `CiDetail.tsx`, `Sla.tsx`,
+`Knowledge.tsx`, `KnowledgeDetail.tsx`) and shared rules in
+`src/renderer/lib/itsm.ts`.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

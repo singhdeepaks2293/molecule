@@ -70,24 +70,24 @@ names only `itsm.incident:write`, `itsm.change:approve`,
 |---|---|---|
 | `itsm.incident:read` | Read incidents, incl. comments/work notes | PROPOSED (mirrors `aaa.intent:read`/`write` split) |
 | `itsm.incident:write` | Create/edit/transition incidents; write incident custom-field values | DECIDED (D-01 example) |
-| `itsm.problem:read` | Read problems | PROPOSED |
-| `itsm.problem:write` | Create/edit/transition problems | PROPOSED |
-| `itsm.request:read` | Read service requests | PROPOSED |
-| `itsm.request:write` | Create/edit/transition requests; submit fulfilment tasks | PROPOSED |
+| `itsm.problem:read` | Read problems | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.problem:write` | Create/edit/transition problems | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.request:read` | Read service requests | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.request:write` | Create/edit/transition requests; submit fulfilment tasks | IMPLEMENTED (Step 4, 2026-12-01) |
 | `itsm.change:read` | Read changes, incl. plans and evidence | PROPOSED |
 | `itsm.change:write` | Create/edit/schedule changes (not approve, execute, or verify) | DECIDED (D-01 example) |
 | `itsm.change:approve` | Record an approval decision on a change | DECIDED (D-01) |
 | `itsm.change:execute` | Run dry-run / execute / roll back a change | PROPOSED — name taken from Architecture §7, which states execution "requires a separate, explicit execution step (with its own permission, `itsm.change:execute`)" |
 | `itsm.change:verify` | Verify an executed change (verifier ≠ executor) | PROPOSED — name taken from Architecture §7 ("its own permission (`itsm.change:verify`)") |
-| `itsm.cmdb:read` | Read CIs and relationships | PROPOSED |
-| `itsm.cmdb:write` | Create/edit/transition CIs and relationships | DECIDED (D-01 example) — see §5 OPEN-1 on `:write` vs `:manage` |
-| `itsm.catalog:read` | Read catalog items | PROPOSED |
-| `itsm.catalog:write` | Create/edit/publish catalog items | PROPOSED |
-| `itsm.sla:read` | Read SLA policies, calendars, breach records | PROPOSED |
-| `itsm.sla:manage` | Create/edit SLA policies and calendars | PROPOSED — name taken from Field Dictionary §2, which assigns SLA-policy override to "an operator with `itsm.sla:manage`" |
-| `itsm.knowledge:read` | Read knowledge articles | PROPOSED |
-| `itsm.knowledge:write` | Create/edit/publish knowledge articles | PROPOSED |
-| `itsm.approval:decide` | Record an approval decision on a non-change record (problem, request, knowledge publish) | PROPOSED — see §5 OPEN-3 |
+| `itsm.cmdb:read` | Read CIs and relationships | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.cmdb:write` | Create/edit/transition CIs and relationships | IMPLEMENTED (Step 4, 2026-12-01) — see §5 OPEN-1 on `:write` vs `:manage` |
+| `itsm.catalog:read` | Read catalog items | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.catalog:write` | Create/edit/publish catalog items | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.sla:read` | Read SLA policies, calendars, breach records | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.sla:manage` | Create/edit SLA policies and calendars | IMPLEMENTED (Step 4, 2026-12-01) — name taken from Field Dictionary §2, which assigns SLA-policy override to "an operator with `itsm.sla:manage`" |
+| `itsm.knowledge:read` | Read knowledge articles | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.knowledge:write` | Create/edit/publish knowledge articles | IMPLEMENTED (Step 4, 2026-12-01) |
+| `itsm.approval:decide` | Record an approval decision on a non-change record (problem, request, knowledge publish) | IMPLEMENTED (Step 4, 2026-12-01) — see §5 OPEN-3 |
 | `itsm.custom-fields:manage` | Define/edit/deactivate custom-field definitions | PROPOSED — name taken from Custom Fields doc §3.2 ("dedicated permission, `itsm.custom-fields:manage`, held by Admin by default") |
 | `itsm.record:delete` | Soft-delete any ITSM record (see §4) | PROPOSED — see §5 OPEN-4 |
 | `itsm.sync:manage` | Configure instances/mappings, run import/sync, resolve conflicts | PROPOSED — name taken from Custom Fields doc §3.5/§5 context (`itsm.sync:manage` — Recommendation); D-01's `integration:admin` is the admin-level permission, this is the operator-level one |
@@ -123,23 +123,23 @@ Permissions **reused from the existing 13** (no new permission):
 | `itsm.incident:read` | ● | ● | — | ● |
 | `itsm.incident:write` | ● DECIDED | ● DECIDED | — | — |
 | `itsm.problem:read` | ● | ● | — | ● |
-| `itsm.problem:write` | ● | ○ OPEN-2 | — | — |
-| `itsm.request:read` | ● | ● | — | ● |
-| `itsm.request:write` | ● | ○ OPEN-2 | — | — |
+| `itsm.problem:write` | ● | ● (Step 4 decision — see note) | — | — |
+| `itsm.request:read` | ● | ● | ● (Step 4 decision — see note) | ● |
+| `itsm.request:write` | ● | ● (Step 4 decision — see note) | — | — |
 | `itsm.change:read` | ● | ● | ● (Step 3 decision — see note) | ● |
 | `itsm.change:write` | ● DECIDED | ● DECIDED | — | — |
 | `itsm.change:approve` | ● | — DECIDED | ● DECIDED | — |
 | `itsm.change:execute` | ● | ● (see §3.3) | — | — |
 | `itsm.change:verify` | ● | ● (see §3.3) | — | — |
 | `itsm.cmdb:read` | ● | ● | — | ● |
-| `itsm.cmdb:write` | ● | ○ OPEN-2 | — | — |
+| `itsm.cmdb:write` | ● | ● (Step 4 decision — see note) | — | — |
 | `itsm.catalog:read` | ● | ● | — | ● |
 | `itsm.catalog:write` | ● | — | — | — |
 | `itsm.sla:read` | ● | ● | — | ● |
 | `itsm.sla:manage` | ● | — | — | — |
-| `itsm.knowledge:read` | ● | ● | — | ● |
-| `itsm.knowledge:write` | ● | ○ OPEN-2 | — | — |
-| `itsm.approval:decide` | ● | — | ○ OPEN-3 | — |
+| `itsm.knowledge:read` | ● | ● | ● (Step 4 decision — see note) | ● |
+| `itsm.knowledge:write` | ● | ● (Step 4 decision — see note) | — | — |
+| `itsm.approval:decide` | ● | — | ● (Step 4 decision — see note) | — |
 | `itsm.custom-fields:manage` | ● | — | — | — |
 | `itsm.record:delete` | ● | — | — | — |
 | `itsm.sync:manage` | ● | ○ OPEN-5 | — | — |
@@ -166,6 +166,23 @@ Notes on the table:
   An Approver who must decide a change created from an incident
   cannot open the linked incident — recorded as OPEN-8 below,
   not granted silently.
+- **STEP 4 DECISION (implemented 2026-12-01, engine
+  `rust/src/engine.rs`, `rust/src/itsm_step4.rs`):** OPEN-2
+  option (a) — the matrix's recommendation — is implemented:
+  Operator holds `itsm.problem:write`, `itsm.request:write`,
+  `itsm.cmdb:write`, `itsm.knowledge:write` (plus the `:read`s,
+  plus `itsm.catalog:read` and `itsm.sla:read`); `itsm.catalog:write`
+  and `itsm.sla:manage` stay Admin-only. OPEN-3 is implemented as
+  one shared `itsm.approval:decide`, held by Approver alongside
+  `itsm.change:approve`. Approver also holds `itsm.request:read`
+  and `itsm.knowledge:read` as necessary companions — the same
+  logic as the Step 3 `itsm.change:read` companion, since an
+  approver cannot decide a request or knowledge-publish approval
+  it cannot read. Approver still holds NO `itsm.incident:read`
+  (OPEN-8, still open). **All of this needs the user's
+  confirmation**; if the user rejects any part, the grant is
+  removed from `BUILTIN_ROLES` (existing databases pick the change
+  up automatically at startup via idempotent seeding).
 - **Approver's existing `change:approve`:** see §5 OPEN-6 — the
   existing AAA permission and the new `itsm.change:approve` must
   be reconciled (alias, rename, or two distinct permissions).
@@ -184,7 +201,13 @@ Every operation lists its required permission(s) and the role(s)
 that hold them under §2. "—" means no built-in role holds it
 (Admin only, or OPEN). Change rows are **implemented in Step 3**
 (2026-12-01, engine `rust/src/itsm.rs`, migration v3); the §3.2
-rows below are the as-built matrix.
+rows below are the as-built matrix. Problem / request /
+catalog / CMDB / SLA / knowledge rows (§§3.3–3.8) are
+**implemented in Step 4** (2026-12-01, engine
+`rust/src/itsm_step4.rs`, migration v4) as the Step 4 decisions
+recorded in §2 / §5 — the matrix's OPEN-2 option (a) and
+OPEN-3 recommendations, implemented, **needing the user's
+confirmation**.
 
 ### 3.1 Incidents (Step 2)
 
@@ -197,7 +220,7 @@ rows below are the as-built matrix.
 | Link incident to problem / CI | `itsm.incident:write` (+ `itsm.cmdb:read` for the CI) | ● | ● | — | — |
 | Resolve / close incident | `itsm.incident:write` | ● | ● | — | — |
 | Reopen incident | `itsm.incident:write` | ● | ● | — | — |
-| Create knowledge draft from resolution | `itsm.incident:read` + `itsm.knowledge:write` | ● | ○ (OPEN-2) | — | — |
+| Create knowledge draft from resolution | `itsm.incident:read` + `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete incident | `itsm.record:delete` | ● | — | — | — |
 | Export incident (JSON/CSV) | `itsm.incident:read` | ● | ● | — | ● |
 
@@ -224,18 +247,19 @@ rows below are the as-built matrix.
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
 | List / view problem | `itsm.problem:read` | ● | ● | — | ● |
-| Create / edit / transition problem | `itsm.problem:write` | ● | ○ OPEN-2 | — | — |
-| Link incidents to problem | `itsm.problem:write` | ● | ○ OPEN-2 | — | — |
-| Record root cause / known error | `itsm.problem:write` | ● | ○ OPEN-2 | — | — |
+| Create / edit / transition problem | `itsm.problem:write` | ● | ● (Step 4 decision) | — | — |
+| Link incidents to problem | `itsm.problem:write` | ● | ● (Step 4 decision) | — | — |
+| Record root cause / known error | `itsm.problem:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete problem | `itsm.record:delete` | ● | — | — | — |
 
 ### 3.4 Service requests & catalog (Step 4; intake in Step 2)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
-| Browse catalog / view request | `itsm.catalog:read` / `itsm.request:read` | ● | ● | — | ● |
-| Submit a request | `itsm.request:write` | ● | ○ OPEN-2 | — | — |
-| Fulfil a request task | `itsm.request:write` | ● | ○ OPEN-2 | — | — |
+| Browse catalog | `itsm.catalog:read` | ● | ● | — | ● |
+| View request | `itsm.request:read` | ● | ● | ● (Step 4 decision) | ● |
+| Submit a request | `itsm.request:write` | ● | ● (Step 4 decision) | — | — |
+| Fulfil a request task | `itsm.request:write` | ● | ● (Step 4 decision) | — | — |
 | Create / edit / publish catalog item | `itsm.catalog:write` | ● | — | — | — |
 | Soft-delete request / catalog item | `itsm.record:delete` | ● | — | — | — |
 
@@ -244,11 +268,11 @@ rows below are the as-built matrix.
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
 | List / view CI or relationship | `itsm.cmdb:read` | ● | ● | — | ● |
-| Create / edit CI | `itsm.cmdb:write` | ● | ○ OPEN-2 | — | — |
-| Transition CI lifecycle | `itsm.cmdb:write` | ● | ○ OPEN-2 | — | — |
-| Create / delete relationship | `itsm.cmdb:write` | ● | ○ OPEN-2 | — | — |
+| Create / edit CI | `itsm.cmdb:write` | ● | ● (Step 4 decision) | — | — |
+| Transition CI lifecycle | `itsm.cmdb:write` | ● | ● (Step 4 decision) | — | — |
+| Create / delete relationship | `itsm.cmdb:write` | ● | ● (Step 4 decision) | — | — |
 | Add / edit CI class definition | `itsm.cmdb:write` | ● | — | — | — |
-| Reconcile / import CIs (manual) | `itsm.cmdb:write` | ● | ○ OPEN-2 | — | — |
+| Reconcile / import CIs (manual) | `itsm.cmdb:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete CI | `itsm.record:delete` | ● | — | — | — |
 
 ### 3.6 SLA (Step 4)
@@ -263,18 +287,19 @@ rows below are the as-built matrix.
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
-| Read knowledge article | `itsm.knowledge:read` | ● | ● | — | ● |
-| Create / edit draft article | `itsm.knowledge:write` | ● | ○ OPEN-2 | — | — |
-| Publish / retire article | `itsm.knowledge:write` | ● | ○ OPEN-2 | — | — |
+| Read knowledge article | `itsm.knowledge:read` | ● | ● | ● (Step 4 decision) | ● |
+| Create / edit draft article | `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
+| Publish / retire article | `itsm.knowledge:write` | ● | ● (Step 4 decision) | — | — |
 | Soft-delete article | `itsm.record:delete` | ● | — | — | — |
 
 ### 3.8 Approvals (shared service; ITSM list separate from AAA — D-02)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
-| View ITSM approval queue / instance | `itsm.change:read` (change) or `itsm.approval:decide` holder's record read | ● | ● (own changes) | ● | ● |
+| View change approval queue / instance | `itsm.change:read` | ● | ● (own changes) | ● | ● |
+| View non-change approval queue / instance | `itsm.approval:decide` (the queue is visible to deciders, not to every reader — engine `itsm.approval.list` gates on the decide permission) | ● | — | ● | — |
 | Decide (approve/reject) a change | `itsm.change:approve` | ● | — | ● | — |
-| Decide (approve/reject) a non-change record | `itsm.approval:decide` | ● | — | ○ OPEN-3 | — |
+| Decide (approve/reject) a non-change record | `itsm.approval:decide` | ● | — | ● (Step 4 decision) | — |
 | Delegate a pending decision | holder of the decide permission for that record | ● | — | ● | — |
 | Create / edit approval policy | `policy:admin` (existing) | ● | — | — | — |
 
@@ -396,7 +421,13 @@ hardening, not answered by inventing a permission here.
   narrow and require Admin for those writes; (c) add a new
   built-in role (e.g. "ITSM Operator"). Recommendation: (a) —
   Operator is the working role and the alternative strands Step 4
-  with no non-Admin writer. Needs a user decision.
+  with no non-Admin writer. **STEP 4 DECISION (implemented
+  2026-12-01, per this note's recommendation (a)):** Operator
+  holds all four writes (plus `itsm.catalog:read` and
+  `itsm.sla:read`); `itsm.catalog:write` and `itsm.sla:manage`
+  stay Admin-only. **Needs the user's confirmation**; if the
+  user rejects it, the four grants are removed from
+  `BUILTIN_ROLES` and Step 4 writes become Admin-only.
 - **OPEN-3 — Approval decisions on non-change records.** The
   approval service is shared (Domain Model §7), but D-01 names
   only `itsm.change:approve`. Is there one `itsm.approval:decide`
@@ -404,7 +435,11 @@ hardening, not answered by inventing a permission here.
   only approvable record in v1? Recommendation: one shared
   `itsm.approval:decide`, held by Approver alongside
   `itsm.change:approve`, so the shared service has one gate.
-  Needs a decision; the matrix marks it PROPOSED, not decided.
+  **STEP 4 DECISION (implemented 2026-12-01, per this note's
+  recommendation):** one shared `itsm.approval:decide`, held by
+  Approver; the generic approval service (`itsm.approval.*`,
+  `itsm.request.decideApproval`, `itsm.knowledge.requestApproval`)
+  gates on it. **Needs the user's confirmation**.
 - **OPEN-4 — Deletion permission shape.** D-21 requires deletion
   to be "explicit, permission-gated, audited" but names no
   permission. This note proposes a single `itsm.record:delete`
@@ -438,14 +473,23 @@ hardening, not answered by inventing a permission here.
   Options: (a) grant Approver `itsm.incident:read`; (b) keep
   Approver blind to incidents and show only the change's own
   pre-filled context; (c) a read-scoped incident view for
-  approvers. Needs a user decision before Step 4; not granted
-  silently in Step 3.
+  approvers. **STILL OPEN after Step 4 (2026-12-01):** Approver
+  gained `itsm.request:read` and `itsm.knowledge:read` as
+  companions for the records it decides (Step 4 decision), but
+  `itsm.incident:read` was deliberately NOT granted — the
+  incident-blindness for change approvals is unchanged and still
+  needs a user decision.
 - **OPEN-7 — Knowledge publish gate.** The Domain Model says
   "nothing auto-publishes" and a human reviews and publishes, but
   no permission is named for publishing. This note folds publish
   into `itsm.knowledge:write`; if publishing needs a separate
   gate (e.g. Approver review), that is a new permission and a new
-  SoD rule. Needs a decision at Step 4.
+  SoD rule. **PARTLY RESOLVED in Step 4 (2026-12-01):** publish
+  stays under `itsm.knowledge:write`, AND the engine enforces a
+  reviewer ≠ author SoD on publish. The shared approval service
+  is available for knowledge (`itsm.knowledge.requestApproval`)
+  but NO approval-policy gate was wired into publish — whether
+  publish should REQUIRE an approval instance remains open.
 
 ## 6. What this note does not decide
 

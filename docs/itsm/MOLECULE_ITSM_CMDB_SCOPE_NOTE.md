@@ -28,6 +28,28 @@ service, network, application. List-first browser; relationship
 graph deferred until list UX is proven. Minimal starting
 relationship set: depends-on, hosted-on, connected-to, member-of.
 
+**STEP 4 RESOLUTION (implemented 2026-12-01, migration v4,
+`rust/src/itsm_step4.rs`):** §2.2's PROPOSED reconciliation is
+implemented as written — the five D-04 labels are the phase-1
+concrete classes with the CMDB Model's children under them (24
+classes seeded: see §2.1); the Endpoint / OperatingSystem /
+Location / Organisation / Document-Policy branches are deferred
+(no CI of those classes exists, and none can be created — the
+class table can carry them later without a code change). Location
+is a plain-text `site` attribute; `located-in` is deferred with
+the Location classes. `member-of` targets in Step 4 are
+wireless-controller and service groups (Site membership deferred
+— §9 OPEN-6). Stored relationship types are the D-04 four only;
+`runs` is a derived inverse view of `hosted-on`;
+`managed-by`, `provides`, `uses`, `redundant-with` are deferred
+(no Step 4 consumer distinguishes them from `depends-on`;
+`managed-by` / `located-in` have no endpoint classes to anchor
+to). Duplicate identity is the exact rules in §7 (OPEN-5
+resolved). Traversal depth: topology default 3, max 10;
+blast-radius default 10 (OPEN-4 — implemented values, recorded
+as a Step 4 decision). OPEN-3 (who signs off "list UX is
+proven") is still open.
+
 ## 1. What the CMDB is (and is not)
 
 **VERIFIED** (CMDB Model §1; Domain Model §8): the CMDB is the
@@ -64,17 +86,28 @@ Building, Room, Rack), `Organisation` (Team, Vendor), and
 names none of these, and the two sources do not state how the
 five labels relate to the tree.
 
-**PROPOSED** reconciliation (needs a decision, OPEN-1):
-
-- The five D-04 classes are the **phase-1 concrete classes**:
-  only CIs of these five classes (and their children in the tree
-  above) may be created in phase 1.
-- The remaining tree branches (`Endpoint`, `OperatingSystem`,
-  `Location`, `Organisation`, `Document / Policy`) are
-  **deferred, not deleted**: the class-inheritance mechanism
-  (CMDB Model §2.2) is built so they can be added later as
-  managed, audited operations without a code change, but no CI
-  of those classes exists in phase 1.
+**STEP 4 DECISION (implemented 2026-12-01, migration v4):**
+the PROPOSED reconciliation below is implemented as written.
+The five D-04 classes are the phase-1 concrete classes, and
+the 24 seeded classes are exactly: `configuration-item`
+(abstract root), `hardware` (abstract), `network-device`
+(abstract), `device`, `switch`, `router`, `firewall`,
+`wireless-controller`, `access-point`, `server`,
+`physical-server`, `virtual-machine`, `logical` (abstract),
+`service`, `network-service`, `service-offering`, `network`
+(abstract), `link`, `vlan`, `subnet`, `ip-address`,
+`vpn-tunnel`, `application`, `business-application`. Abstract
+classes (`configuration-item`, `hardware`, `network-device`,
+`logical`, `network`) cannot be instantiated; `device`,
+`server`, `service`, `network`, `application` are concrete, as
+are all of their seeded children. `managementIp` is defined on
+`network-device` and inherited by `switch` / `router` / etc.
+The remaining tree branches (`Endpoint`, `OperatingSystem`,
+`Location`, `Organisation`, `Document / Policy`) are
+**deferred, not deleted**: the class-inheritance mechanism
+(CMDB Model §2.2) is built so they can be added later as
+managed, audited operations without a code change, but no CI
+of those classes exists in phase 1.
 - Two consequences that need explicit confirmation:
   - **Location:** CIs carry a `locationId` field and a
     `located-in` relationship in the CMDB Model (§3, §4.1), but
@@ -115,11 +148,20 @@ were validated against (`ciClassVersion`).
 - **Abstract classes** (`ConfigurationItem`, `Hardware`,
   `NetworkDevice`, `Network`, `Logical`, `Location`,
   `Organisation`) cannot be instantiated directly; they carry
-  shared attributes and rules.
+  shared attributes and rules. **Step 4 note (2026-12-01):** only
+  the first five of these exist in the seeded class table
+  (`Location` and `Organisation` are deferred with their
+  branches, §2.2); a class added later may declare itself
+  abstract the same way.
 - **Adding a class** is a managed, audited operation (permission
   `itsm.cmdb:manage` — CMDB Model §2.2 recommendation; see
   Permission Matrix OPEN-1 on `:write` vs `:manage`). It does not
-  require a code change.
+  require a code change. **Step 4 note (2026-12-01):** no
+  `itsm.cmdb:manage` permission exists yet — `itsm.cmdb.createClass`
+  gates on `itsm.cmdb:write` (Admin + Operator under the Step 4
+  OPEN-2 decision), so class-definition management is currently
+  Operator-reachable. Splitting it out as Admin-only
+  `itsm.cmdb:manage` is the OPEN-1 decision, still open.
 - **Removing a class with live CIs is refused** (deactivate it
   instead; existing CIs keep their class).
 
@@ -279,6 +321,21 @@ Deferral means: the type names are reserved, no relationship of
 those types may be created in phase 1, and adding one later is a
 managed, audited configuration change, not a code change.
 
+**STEP 4 DECISION (implemented 2026-12-01,
+`rust/src/itsm_step4.rs`):** the deferral stands. Only the four
+stored types (`depends-on`, `hosted-on`, `connected-to`,
+`member-of`) can be created; any other type is refused with
+`VALIDATION_FAILED`. `runs` is a derived inverse view: when
+topology traverses `hosted-on` backwards, the returned edges
+are labelled `runs` so the caller sees the direction it asked
+for. Reasons recorded: `managed-by` and `located-in` have no
+endpoint classes to anchor to in Step 4 (no Location or
+Organisation CIs); `provides` / `uses` / `redundant-with` have
+no Step 4 consumer that distinguishes them from `depends-on`
+(blast radius and conflict detection are defined over
+`depends-on` + `hosted-on` only), so storing them would add a
+type with no semantics.
+
 ## 6. List-first browser; graph deferred
 
 **DECIDED** (D-04): list-first browser; relationship graph
@@ -313,9 +370,13 @@ What is deferred, and why:
   returns the subgraph. The engine owns the traversal and the
   permission filtering (a user sees only CIs they have
   `cmdb:read` for, and relationships between visible CIs). The
-  traversal is built in Step 4 (bounded BFS, depth cap default
-  10 — **OPEN-4**: the depth cap is an unresolved decision in
-  CMDB Model §4.3); only the visual drawing is deferred.
+  traversal is built in Step 4 (`itsm.cmdb.topology`,
+  `itsm.cmdb.blastRadius`): bounded BFS, topology depth cap
+  default 3 / max 10, blast-radius default 10 — **OPEN-4
+  resolved as a Step 4 decision (implemented values, recorded
+  here; the cap exists because an unbounded traversal is a
+  denial-of-service shape)**; only the visual drawing is
+  deferred.
 - Blast-radius computation is a query with a stated depth and a
   stated rule (transitive `depends-on` only, or all types — the
   caller states it, the result states what was traversed), never
@@ -342,13 +403,22 @@ What is deferred, and why:
   at scale, the remedy is indexing/caching, not a new database
   without separate approval.
 - **Reconciliation and duplicate detection** (CMDB Model §6)
-  are Step 4 scope but are not expanded here: reconciliation
-  never silently overwrites a local value, and duplicate
-  detection is a proposal to the operator, never an automatic
-  merge. **OPEN-5:** the exact duplicate-detection rules (which
-  fields constitute identity per class) are a Step 4
-  implementation detail; the class definitions carry the
-  uniqueness scopes (§3).
+  are Step 4 scope. **STEP 4 DECISION (implemented 2026-12-01,
+  `rust/src/itsm_step4.rs`):** reconciliation never silently
+  overwrites a local value, and duplicate detection is a
+  proposal to the operator, never an automatic merge — both
+  verified in tests. **OPEN-5 resolved:** the exact identity
+  rules are: same serial number + same class; same asset tag
+  (globally); same management IP + same class; same name + site
+  + same class. No fuzzy matching. Match order for a
+  reconciliation candidate: externalId, then serial+class, then
+  asset tag, then management IP+class, then name+site+class
+  (the last requires a site). A match raises confidence one
+  step per agreeing source along `single-source →
+  multi-source`; `verified` requires a human/operator
+  confirmation — reconciliation alone never grants it.
+  Disagreements and missing attributes become open
+  `itsm_cmdb_recon_conflicts` rows for review.
 
 ## 8. CMDB and ITSM — how they connect
 
@@ -369,28 +439,44 @@ What is deferred, and why:
 
 - **OPEN-1 — Five labels vs the full class tree.** Are the five
   D-04 classes the only creatable classes in phase 1 (this
-  note's proposal), or groupings over the full tree? Blocks Step
-  4 class seeding.
+  note's proposal), or groupings over the full tree? **RESOLVED
+  as a Step 4 decision (2026-12-01):** the five labels are the
+  only creatable classes, with the CMDB Model's children under
+  them (24 classes seeded, §2.2); the other branches are
+  deferred, not deleted.
 - **OPEN-2 — Network custom-field types in Step 4.** CI
   attributes need `ip-address`, `subnet`, and `ci-reference`
-  (or plain `text` with deferred validation). Needs a decision;
-  see Data Model Note OPEN-1.
+  (or plain `text` with deferred validation). **RESOLVED as a
+  Step 4 decision (2026-12-01):** the custom-field engine now
+  ships 20 types, including `ip-address`, `subnet`,
+  `mac-address`, `hostname`, `ci-reference`, `user-reference`,
+  `record-reference`, `duration`, `url`, `email`
+  (`rust/src/itsm.rs`). Still deferred: `computed` (no formula
+  language agreed), `attachment` (per-record metadata stores
+  already exist), `secret-reference` (needs secret-store read
+  integration).
 - **OPEN-3 — Who signs off "list UX is proven"?** The trigger
   for un-deferring the graph needs an owner and a criterion.
+  **STILL OPEN after Step 4** — the engine traversal is built,
+  the visual graph is still deferred, and no sign-off has been
+  given.
 - **OPEN-4 — Traversal depth cap.** CMDB Model §4.3 proposes a
-  default BFS depth cap of 10, marked unresolved. Confirm or set
-  another number; the cap must exist (an unbounded traversal is
-  a denial-of-service shape).
+  default BFS depth cap of 10, marked unresolved. **RESOLVED as
+  a Step 4 decision (2026-12-01):** topology default 3, max 10;
+  blast-radius default 10. The cap exists (an unbounded
+  traversal is a denial-of-service shape).
 - **OPEN-5 — Duplicate-detection identity rules.** Which fields
   constitute identity per class (serial, asset tag, name+site)?
-  The class definitions carry the answer; the rules need to be
-  written at Step 4.
+  **RESOLVED as a Step 4 decision (2026-12-01):** the exact
+  rules are in §7 (serial+class, asset-tag, management-ip+class,
+  name+site+class; no fuzzy matching).
 - **OPEN-6 — `member-of` target in phase 1.** The CMDB Model's
   example has Switch → Site (membership), but Site is a Location
-  class deferred under §2.2. In phase 1, `member-of` targets are
-  WirelessController (for AccessPoints) and groups that exist as
-  CIs — Site membership arrives with the Location classes.
-  Confirm, or keep Site as a phase-1 exception.
+  class deferred under §2.2. **RESOLVED as a Step 4 decision
+  (2026-12-01):** `member-of` targets in Step 4 are
+  wireless-controller and service groups; Site membership arrives
+  with the Location classes. No phase-1 Site exception was
+  taken.
 
 ## 10. What this note does not decide
 

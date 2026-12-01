@@ -197,6 +197,10 @@ for it. The UI track builds screens against the contract in
   are `CHG-000001` sequential, never reused. Approval, execution,
   and verification are separate fields, each advanced only by its
   own operation; `executed` means "steps ran", not "it worked".
+  (Step 4 update: the problem-driven path now RESOLVES the
+  problem reference against a real problem — a nonexistent
+  problem is refused; the Step 3 "stored, never resolved"
+  behaviour is superseded.)
 - **Approval service:** inline policies (single / sequential /
   parallel; `quorum` refused with explanation), request / decide /
   revoke / expiry (expired → draft, not rejected), delegation on
@@ -251,17 +255,18 @@ for it. The UI track builds screens against the contract in
   deleted`. `itsm.change.imported` is NOT emitted — no adapter
   writes changes in Step 3. Custom-field definitions now accept
   recordType `incident` or `change`.
-- **Honest limits in Step 3:** no CMDB (CI ids are opaque strings;
-  no CI-dependency conflicts); no problems/requests (references
-  format-validated and stored, never resolved); no live-device
-  execution (execution/verification are interfaces recording real
-  reports only — never simulated success); rollback is honestly
+- **Honest limits in Step 3:** no live-device execution
+  (execution/verification are interfaces recording real reports
+  only — never simulated success); rollback is honestly
   `not-supported` where declared; no Kafka, no Elasticsearch, no
   Laya/ML; `windowTimezone` is shape-validated only, no DST math.
-  Unresolved decisions (open items, not guessed): emergency
-  freeze override; retrospective-approval deadline default
-  (24 h); ECAB expiry; Approver `itsm.change:read` companion
-  grant; high-risk definition; `change:approve` vs
+  (Step 4 update: CMDB, problems, and requests now exist — CI
+  ids are real CMDB records, CI-dependency conflicts are
+  computed, and problem references resolve; see the Step 4
+  section above.) Unresolved decisions (open items, not guessed):
+  emergency freeze override; retrospective-approval deadline
+  default (24 h); ECAB expiry; Approver `itsm.change:read`
+  companion grant; high-risk definition; `change:approve` vs
   `itsm.change:approve` distinct.
 
 How to verify (in `rust/`):
@@ -269,6 +274,7 @@ How to verify (in `rust/`):
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --release        # 32 unit + 14 engine + 23 change integration tests
+# (Step 4 totals: 38 unit + 14 engine + 23 change + 18 step4 = 93 — see the Step 4 section)
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine
@@ -277,6 +283,174 @@ cargo build --release       # binary: target/release/molecule-engine
 A Step 2 database (v2 schema) upgrades in place at startup: v3
 applied, existing incident data intact (verified by the
 `v2_db_upgrades_to_v3_with_incident_data_intact` test and by the
+real binary).
+
+## What ITSM Step 4 changed (Rust engine + UI)
+
+Step 4 adds the remaining native ITSM modules to the Rust engine
+(`rust/src/itsm_step4.rs` plus Step 4 edits to `rust/src/itsm.rs`,
+schema migration v4), still under `apiVersion: "1"` — the method
+count grows from 132 to 234 (102 new methods) — and the renderer
+UI for them (Track B). The UI track builds screens against the
+contract in `docs/phase-c-contract.md` (Step 4 section) and the
+typed bridge in `src/shared/ipc.ts`; renderer wrappers live in
+`src/renderer/lib/step4Api.ts` and `src/renderer/lib/itsmStep4.ts`.
+
+- **Problems:** full lifecycle (`new → investigating →
+  root-cause-identified → known-error → fix-in-progress →
+  resolved → closed`; `cancelled` from any non-terminal state;
+  reopen → `investigating`), root-cause categories, workaround,
+  known-error flag, affected services/CIs, linked incidents +
+  changes, investigation team, evidence (references only),
+  action items, review dates, resolution/closure codes.
+  Creation paths: manual, from incident(s), trend/monitoring
+  (record `source`). `recordRootCause` itself moves the problem
+  to `root-cause-identified`. Known-error creation can feed
+  knowledge (`itsm.problem.createKnowledgeDraft` builds a
+  pre-filled draft; nothing auto-publishes). Recurrence analysis
+  counts + lists repeated incidents linked to a problem.
+  Numbers are `PRB-000001` sequential, never reused.
+- **Service requests:** `REQ-` numbering, lifecycle
+  (`submitted → triaged → awaiting-approval → approved →
+  in-fulfilment → fulfilled → closed`; `rejected` / `cancelled`),
+  fulfilment tasks with dependencies (order enforced, `skipped`
+  needs a reason, `done` needs evidence), comments, attachments
+  (metadata only), cancellation/rejection/fulfilment/closure.
+  No generic update method (deliberate) and no priority field
+  (the domain model defines none; SLA evaluation for requests
+  uses P3). Request → change path: `itsm.request.createChange`
+  creates the change through the normal change-create path
+  (normal approval path, never bypassed) and links request ↔
+  change both ways.
+- **Service catalog:** categories, items, typed forms (field
+  definitions reusing the custom-field engine), approval rules,
+  fulfilment workflows, entitlements, audience visibility,
+  versioned items (in-flight requests keep their version),
+  ownership. The 10 network request types from Domain Model
+  §3.3 are seeded in migration v4 (VLAN creation, firewall
+  rule, VPN access, DNS/DHCP change, port activation, IP
+  allocation, wireless access, circuit provisioning, device
+  onboarding, network maintenance). `itsm.catalog.order`
+  creates a REQ through the normal request path, links both
+  ways; visibility is role-gated (an item cannot be ordered by
+  guessing its id).
+- **CMDB:** typed CIs with inheritance (24 classes seeded — the
+  five D-04 classes device / server / service / network /
+  application with the CMDB Model's children under them; the
+  Endpoint / OperatingSystem / Location / Organisation /
+  Document-Policy branches are deferred, recorded in the CMDB
+  scope note with the exact list and the reasons). CI fields:
+  ownership, support group, lifecycle state, criticality, typed
+  attributes, discovery source, confidence. Relationships:
+  depends-on, hosted-on, connected-to, member-of (the D-04 four
+  only; `runs` is a derived inverse view; `located-in`,
+  `managed-by`, `provides`, `uses`, `redundant-with` deferred).
+  Duplicate detection is exact rules only (serial+class,
+  asset-tag, management-ip+class, name+site+class — no fuzzy
+  matching); reconciliation never silently overwrites and never
+  auto-merges (disagreements become open conflicts for review;
+  `verified` confidence needs a human). Topology is bounded
+  BFS list data only (depth default 3, max 10; blast-radius
+  default 10) — no graph rendering, graph deferred.
+- **SLA:** policies (response / resolution / fulfilment targets
+  per priority, priority- and service-based scope), business
+  calendars + holidays + time zones + DST, pause/resume that
+  stops the clock honestly (paused time excluded from elapsed;
+  resume shifts due dates by the pause duration), breach
+  detection with `itsm.sla.warning` / `itsm.sla.breached`
+  events on the outbox, milestones, history. DST is honest
+  without a new crate: a calendar carries a fixed UTC offset
+  plus an explicit admin-supplied `dstTransitions` list; with
+  transitions the arithmetic is DST-correct across them,
+  without them the calendar is fixed-offset and says so
+  (`dst: "fixed-offset"`). Adding chrono-tz is an open item
+  for user approval, never a silent crate change.
+- **Knowledge:** `KB-` numbering, categories/templates/
+  revisions, states draft → review → published → expired /
+  archived, approvals (shared service), version history (every
+  edit creates a new revision, old revisions retained), tags,
+  linked records, internal/customer visibility, feedback
+  (helpful/not counts), attachments, permission-gated read.
+  Publish requires a reviewer ≠ author (SoD, engine-enforced);
+  nothing auto-publishes. Articles are plain-text columns so
+  Step 6 FTS5 can index them later; there is no search in
+  Step 4.
+- **Generic approval service:** one shared service for
+  non-change records (single / sequential / parallel / quorum;
+  delegation; expiry; requester-can-never-approve SoD), gated
+  by the single `itsm.approval:decide` permission. It is a
+  separate implementation from the change approval service
+  (D-02 keeps the ITSM/AAA approval lists separate).
+- **Permissions (D-01, extended):** 13 new engine-enforced
+  permissions — `itsm.problem:read/write`,
+  `itsm.request:read/write`, `itsm.cmdb:read/write`,
+  `itsm.catalog:read/write`, `itsm.sla:read`,
+  `itsm.sla:manage`, `itsm.knowledge:read/write`,
+  `itsm.approval:decide`. Admin holds all 35 permissions;
+  Operator holds 20 (gains problem / request / CMDB / knowledge
+  write; catalog write and SLA management stay Admin-only);
+  Approver holds 9 (gains `itsm.approval:decide` plus
+  `itsm.request:read` and `itsm.knowledge:read` as companions);
+  Read-Only holds 11 (all Step 4 `:read`s). These are the
+  permission matrix's recommendations (OPEN-2 option (a),
+  OPEN-3) implemented as Step 4 decisions — **needs the user's
+  confirmation**. Approver still holds NO `itsm.incident:read`
+  (matrix OPEN-8, still open).
+- **Custom fields (D-06, implemented):** the engine now ships
+  20 types, including `ip-address`, `subnet`, `mac-address`,
+  `hostname`, `ci-reference`, `user-reference`,
+  `record-reference`, `duration`, `url`, `email`. Still
+  deferred: `computed` (no formula language agreed),
+  `attachment` (per-record metadata stores already exist),
+  `secret-reference` (needs secret-store read integration).
+- **Step 3 unblocks (verified):** a change created with a
+  problem reference now resolves it against a real problem —
+  a nonexistent problem is refused, and the stored link carries
+  the problem's canonical id (supersedes the Step 3 "stored,
+  never resolved" behaviour). `itsm.change.checkConflicts` now
+  ALSO computes CI-dependency conflicts from real CMDB
+  relationships (transitive depends-on/hosted-on) — a change on
+  CI-A conflicts with an overlapping change on CI-B where B
+  depends-on A (verified by test). Incident `known-error`
+  resolution now requires a linked problem that exists and has
+  `known_error=1`.
+- **Outbox:** every mutation writes its versioned event in the
+  same SQLite transaction as the domain row and the audit row
+  (atomic — tested). Step 4 events: problems
+  `created/updated/assigned/root_cause_identified/
+  known_error_created/workaround_added/resolved/closed/
+  reopened/deleted`; requests `created/updated/
+  approval_requested/approved/rejected/fulfilment_started/
+  fulfilled/closed/cancelled/deleted`; CMDB `ci.created/updated/
+  retired/ci_deleted`, `relationship.created/deleted`,
+  `reconciliation_completed`, `ci_conflict_detected`; catalog
+  `created/updated`; approval `requested`; SLA
+  `defined/warning/breached/met`; knowledge
+  `created/updated/published/deleted`. Payloads carry
+  ids/states/codes only — no free text, no secrets (verified
+  by test).
+- **Honest limits in Step 4:** no Kafka, no Elasticsearch, no
+  Laya/ML (outbox only — Step 5+); no live-device execution;
+  no search (Step 6 FTS5); no chrono-tz (open item); knowledge
+  publish has no approval-policy gate wired (matrix OPEN-7,
+  still open); `triage` takes `uncatalogued` as a string
+  description, not a boolean (a wart, recorded in the
+  contract); approval-expiry behaviour is implemented but not
+  covered by a wall-clock test (3-day default expiry).
+
+How to verify (in `rust/`):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release        # 38 unit + 14 engine + 23 change + 18 step4 integration tests = 93
+cargo clippy --release --all-targets
+cargo fmt --check
+cargo build --release       # binary: target/release/molecule-engine
+```
+
+A Step 3 database (v3 schema) upgrades in place at startup: v4
+applied, existing incident/change data intact (verified by the
+`v3_db_upgrades_to_v4_with_change_data_intact` test and by the
 real binary).
 
 ### ITSM Step 2 UI (renderer only)
