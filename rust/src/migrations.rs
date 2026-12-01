@@ -2030,6 +2030,100 @@ CREATE TABLE IF NOT EXISTS search_es_doc_versions (
 INSERT OR IGNORE INTO search_schema_versions(provider, schema_version, tokenizer, prefix, bm25_title_weight, bm25_body_weight, updated_at) VALUES ('elasticsearch', 1, 'standard', '', 10.0, 1.0, '2026-12-01T00:00:00Z');
 "#;
 
+/// Migration v14: ITSM Step 12 — advanced intelligence.
+///
+/// Tables:
+/// * `intel_comparisons` — model-comparison runs: one row per run
+///   over a held-out dataset, comparing the rules baseline against
+///   every configured provider for the use case. A not-configured
+///   provider (`laya-onnx`, `onnx-local`) is recorded in
+///   `results_json` as `blocked` with its reason — metrics stay
+///   NULL, never invented — and its margin is NULL. The rules
+///   baseline margin is 0 by construction (Step 9). Pass/fail is
+///   per provider against the use case's thresholds (the stored
+///   per-use-case thresholds from Step 12, not invented
+///   per-run numbers).
+/// * `intel_calibrations` — calibration fits: one row per fit over a
+///   calibration-split dataset (S-20: fit on calibration, evaluate
+///   on held-out — never the reverse). Method
+///   `temperature-scaling-grid-v1` for duplicate detection
+///   (temperature grid-search minimising the ECE of Step 10's
+///   `calibration_bins`); classification is recorded
+///   `not-applicable` (the rules provider carries no confidence, so
+///   there is nothing to calibrate); a not-configured provider is
+///   recorded `blocked` (OPEN-9-1); fewer than 5 scored rows is
+///   recorded `insufficient_data`. A fitted calibration is a
+///   recorded analysis artifact only — it is NOT applied to live
+///   decisions by Step 12 (no code path changes a decision score
+///   from a calibration row).
+/// * `intel_gate_verdicts` — change-risk gate verdicts (S-14 /
+///   architecture section 7.4): the three gate conditions (sufficient
+///   historical data, a passed held-out evaluation, demonstrated
+///   calibration/abstention) evaluated against real data and
+///   recorded with their evidence. A verdict of `refused` is the
+///   honest outcome until all three are met; Step 12 records the
+///   verdict, it does not ship change-risk scoring and does not
+///   un-gate the use case.
+///
+/// Data: `change.risk` gains its Step 12 gate defaults —
+/// `minHistoryPerClass` 30 closed changes (Step 12 default;
+/// user confirmation welcome, OPEN-12-2) and the Step 9
+/// evaluation-threshold defaults — plus `min_data` 30. These are
+/// defaults for the gate evaluation, not tuned values.
+pub const MIGRATION_V14_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS intel_comparisons (
+    id TEXT PRIMARY KEY,
+    comparison_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    dataset_version INTEGER NOT NULL,
+    harness_version TEXT NOT NULL,
+    thresholds_json TEXT NOT NULL DEFAULT '{}',
+    results_json TEXT NOT NULL DEFAULT '{}',
+    baseline_provider TEXT NOT NULL DEFAULT 'rules',
+    evaluated_by TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_intel_comparisons_use_case ON intel_comparisons(use_case);
+CREATE INDEX IF NOT EXISTS idx_intel_comparisons_dataset ON intel_comparisons(dataset_id);
+CREATE TABLE IF NOT EXISTS intel_calibrations (
+    id TEXT PRIMARY KEY,
+    calibration_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    dataset_version INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    temperature REAL,
+    ece_before REAL,
+    ece_after REAL,
+    bins_json TEXT,
+    blocked_reason TEXT,
+    rows_evaluated INTEGER NOT NULL DEFAULT 0,
+    rows_skipped INTEGER NOT NULL DEFAULT 0,
+    fitted_by TEXT NOT NULL,
+    fitted_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_intel_calibrations_use_case ON intel_calibrations(use_case);
+CREATE TABLE IF NOT EXISTS intel_gate_verdicts (
+    id TEXT PRIMARY KEY,
+    verdict_id TEXT NOT NULL UNIQUE,
+    use_case TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    conditions_json TEXT NOT NULL DEFAULT '[]',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    evaluated_by TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_intel_gate_verdicts_use_case ON intel_gate_verdicts(use_case);
+UPDATE intel_use_cases SET thresholds_json = '{"minHistoryPerClass":30,"minPrecision":0.70,"minRecall":0.60,"minF1":0.65,"maxFalsePositiveRate":0.25,"maxAbstentionRate":0.50}', min_data = 30, updated_at = '2026-12-01T00:00:00Z' WHERE use_case = 'change.risk';
+"#;
+
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2097,6 +2191,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 13,
         description: "ITSM Step 11: Elasticsearch provider — search_elasticsearch_config (disabled by default; API key by secret reference only, never a value), search_elasticsearch_state (cached last-known state + last indexed event id + counts), search_es_pending (dual-write retry queue, never silently dropped), search_es_doc_versions (idempotent version guard; deletes win over earlier upserts), search_schema_versions gains the elasticsearch provider row (v1, index molecule_itsm_v1).",
         sql: MIGRATION_V13_SQL,
+    },
+    Migration {
+        version: 14,
+        description: "ITSM Step 12: advanced intelligence — intel_comparisons (rules-baseline vs configured providers on held-out data; not-configured providers recorded blocked, never faked), intel_calibrations (temperature-scaling fits on calibration-split data; classification not-applicable, blocked/insufficient-data recorded honestly; fitted values are analysis artifacts, never applied to live decisions), intel_gate_verdicts (S-14 change-risk gate verdicts with per-condition evidence), change.risk gains Step 12 gate defaults (minHistoryPerClass 30, evaluation thresholds, min_data 30).",
+        sql: MIGRATION_V14_SQL,
     },
 ];
 
@@ -2259,12 +2358,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
-        assert_eq!(latest_version(), 13);
+        assert_eq!(latest_version(), 14);
         for t in [
             "users",
             "roles",
@@ -2432,7 +2531,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -2484,10 +2583,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let title: String = conn
             .query_row(
@@ -2515,10 +2614,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let title: String = conn
             .query_row(
@@ -2554,10 +2653,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2608,10 +2707,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let title: String = conn
             .query_row(
@@ -2661,10 +2760,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2743,10 +2842,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         for t in [
             "search_documents",
@@ -2862,10 +2961,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         for t in [
             "integration_adapters",
@@ -2962,10 +3061,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         for key in [
             "servicenow",
@@ -3026,9 +3125,9 @@ mod tests {
     }
 
     #[test]
-    fn v10_db_upgrades_to_v13_with_es_tables() {
+    fn v10_db_upgrades_to_v14_with_es_and_step12_tables() {
         // Simulate a Step 8 (v10) database: one incident + one adapter
-        // instance. After the v11+v12+v13 run the rows survive, the intel
+        // instance. After the v11+v12+v13+v14 run the rows survive, the intel
         // tables exist with the seeded providers / use cases / rule-pack
         // cards, and the laya-onnx + onnx-local providers are honest
         // not-configured stubs (never implemented). The v13 ES tables
@@ -3057,10 +3156,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13]);
+        assert_eq!(applied, vec![11, 12, 13, 14]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3173,15 +3272,30 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM search_es_pending", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pending, 0);
-        // Re-running v11+v12+v13 is a no-op (seeds are INSERT OR IGNORE).
+        // Step 12 (v14) tables exist and start empty; change.risk
+        // gains its gate defaults (minHistoryPerClass 30, min_data 30)
+        // while staying gated with no provider.
+        assert!(table_exists(&conn, "intel_comparisons").unwrap());
+        assert!(table_exists(&conn, "intel_calibrations").unwrap());
+        assert!(table_exists(&conn, "intel_gate_verdicts").unwrap());
+        let (risk_thresholds, risk_min_data): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT thresholds_json, min_data FROM intel_use_cases WHERE use_case = 'change.risk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(risk_thresholds.contains("\"minHistoryPerClass\":30"), "{risk_thresholds}");
+        assert_eq!(risk_min_data, Some(30));
+        // Re-running v11+v12+v13+v14 is a no-op (seeds are INSERT OR IGNORE).
         assert!(run_migrations(&mut conn).unwrap().is_empty());
     }
 
     #[test]
-    fn fresh_db_migrates_to_v13_with_es_tables() {
+    fn fresh_db_migrates_to_v14_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=13).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=14).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -3217,6 +3331,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(enabled, 0, "ES must be disabled by default");
+        // Step 12 (v14) tables exist and start empty; change.risk
+        // gains its gate defaults (minHistoryPerClass 30, evaluation
+        // thresholds, min_data 30) while staying gated.
+        assert!(table_exists(&conn, "intel_comparisons").unwrap());
+        assert!(table_exists(&conn, "intel_calibrations").unwrap());
+        assert!(table_exists(&conn, "intel_gate_verdicts").unwrap());
+        let (thresholds, min_data): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT thresholds_json, min_data FROM intel_use_cases WHERE use_case = 'change.risk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(thresholds.contains("minHistoryPerClass"), "{thresholds}");
+        assert!(thresholds.contains("30"), "{thresholds}");
+        assert_eq!(min_data, Some(30));
     }
 
     #[test]
@@ -3242,20 +3372,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 14, not 13 — v13 is the
-        // real Step 11 Elasticsearch migration (MIGRATIONS[12]), so
-        // reusing 13 would collide with its recorded checksum instead
-        // of exercising the abort path.
+        // NOTE: the throwaway version here is 15, not 14 — v14 is the
+        // real Step 12 migration (MIGRATIONS[13]), so reusing 14 would
+        // collide with its recorded checksum instead of exercising
+        // the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 14,
+            version: 15,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3273,24 +3403,25 @@ mod tests {
             MIGRATIONS[10],
             MIGRATIONS[11],
             MIGRATIONS[12],
+            MIGRATIONS[13],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v14") && msg.contains("rolled back"),
+            msg.contains("migration v15") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v14, no partial objects, v1-v13 untouched.
+        // Clean abort: no record for v15, no partial objects, v1-v14 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 14,
+            version: 15,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3305,11 +3436,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![14]);
+        assert_eq!(applied, vec![15]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
     }
 
@@ -3330,7 +3461,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
     }
 
