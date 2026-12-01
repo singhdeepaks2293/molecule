@@ -263,7 +263,11 @@ for it. The UI track builds screens against the contract in
   (Step 4 update: CMDB, problems, and requests now exist — CI
   ids are real CMDB records, CI-dependency conflicts are
   computed, and problem references resolve; see the Step 4
-  section above.) Unresolved decisions (open items, not guessed):
+  section above.) Incident `configurationItemId` / `slaPolicyId`
+  also now resolve against real CMDB CIs / SLA policies (a
+  smoke-test fix — the Step 2 guards refused any value even
+  after Step 4 shipped both; dangling, inactive, or wrong-type
+  references are refused). Unresolved decisions (open items, not guessed):
   emergency freeze override; retrospective-approval deadline
   default (24 h); ECAB expiry; Approver `itsm.change:read`
   companion grant; high-risk definition; `change:approve` vs
@@ -289,7 +293,7 @@ real binary).
 
 Step 4 adds the remaining native ITSM modules to the Rust engine
 (`rust/src/itsm_step4.rs` plus Step 4 edits to `rust/src/itsm.rs`,
-schema migration v4), still under `apiVersion: "1"` — the method
+schema migrations v4–v6), still under `apiVersion: "1"` — the method
 count grows from 132 to 234 (102 new methods) — and the renderer
 UI for them (Track B). The UI track builds screens against the
 contract in `docs/phase-c-contract.md` (Step 4 section) and the
@@ -436,22 +440,41 @@ typed bridge in `src/shared/ipc.ts`; renderer wrappers live in
   still open); `triage` takes `uncatalogued` as a string
   description, not a boolean (a wart, recorded in the
   contract); approval-expiry behaviour is implemented but not
-  covered by a wall-clock test (3-day default expiry).
+  covered by a wall-clock test (3-day default expiry). SLA
+  pause accounting is whole-minute truncated per target and
+  the record's `totalPausedMinutes` sums across targets
+  (a 65 s pause shifts due dates by 60 s and adds 2 on a
+  two-target record — minute granularity by schema, recorded
+  in the contract; whether the total should be wall-clock
+  minutes is still open). Three
+  defects found AFTER the first Step 4 verification and fixed
+  in the same session: incident CI/SLA assignment (above) and
+  SLA policy/calendar update — both `updatePolicy` and
+  `updateCalendar` returned UNKNOWN on every call because the
+  v4 SLA tables lacked the `updated_by` column the UPDATEs
+  write; fixed by forward-only migration v5 (Track B found it
+  by probing the live binary) — and the fulfilment-task skip
+  reason, which `updateTask` required and then discarded;
+  fixed by migration v6. The same pass corrected `ipc.ts`
+  types that over-claimed against the engine serializers.
 
 How to verify (in `rust/`):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --release        # 38 unit + 14 engine + 23 change + 18 step4 integration tests = 93
+cargo test --release        # 40 unit + 14 engine + 23 change + 21 step4 integration tests = 98
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine
 ```
 
 A Step 3 database (v3 schema) upgrades in place at startup: v4
-applied, existing incident/change data intact (verified by the
-`v3_db_upgrades_to_v4_with_change_data_intact` test and by the
-real binary).
++ v5 + v6 applied, existing incident/change data intact (verified
+by the `v3_db_upgrades_to_v4_with_change_data_intact` test — which
+now also applies v5/v6 — and by the real binary; a v4 database
+upgrades to v5 alone, verified by
+`v4_db_upgrades_to_v5_with_sla_data_intact`, and a v5 database to
+v6, verified by `v5_db_upgrades_to_v6_with_task_data_intact`).
 
 ### ITSM Step 2 UI (renderer only)
 

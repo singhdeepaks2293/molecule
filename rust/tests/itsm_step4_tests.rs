@@ -1249,3 +1249,207 @@ fn outbox_step4_events_no_free_text() {
         }
     }
 }
+
+/// Regression test for the smoke-test finding (2026-12-01): the Step 2
+/// guards in `create_incident` / `update_incident` refused ANY
+/// `configurationItemId` / `slaPolicyId`, even after Step 4 shipped the
+/// CMDB and SLA policies. Both now resolve against real records.
+#[test]
+fn incident_ci_and_sla_policy_assignment() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let ci = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-core-01",
+        json!({"managementIp": "10.0.0.1"}),
+    );
+    // Create with both references: the CI by number, the seeded policy by id.
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Core switch down", "description": "Down.",
+               "category": "network.device-down", "impact": 4, "urgency": 4,
+               "configurationItemId": ci["number"], "slaPolicyId": "sla-incident-default"}),
+    );
+    assert_eq!(
+        inc["configurationItemId"], ci["id"],
+        "CI number must resolve to the canonical id"
+    );
+    assert_eq!(inc["slaPolicyId"], "sla-incident-default");
+    // Evaluate honours the explicitly assigned policy.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["slaPolicyId"], "sla-incident-default");
+    let response_target = eval["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["target"] == "response")
+        .expect("evaluate must return a response target");
+    assert!(response_target["dueAt"].as_str().is_some());
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert!(
+        inc["responseDueAt"].as_str().is_some(),
+        "due date must be stored on the incident"
+    );
+    // Dangling references are refused, never stored.
+    for (key, bad) in [
+        ("configurationItemId", "CI-999999"),
+        ("slaPolicyId", "sla-no-such-policy"),
+    ] {
+        let (code, _) = rpc.err(
+            "itsm.incident.create",
+            json!({"sessionId": op, "title": "t", "description": "d",
+                   "category": "other", "impact": 1, "urgency": 1, key: bad}),
+        );
+        assert_eq!(
+            code, "VALIDATION_FAILED",
+            "expected {key}={bad} to be refused"
+        );
+    }
+    // A request-type policy cannot be assigned to an incident.
+    rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-req-only", "name": "Request only",
+               "recordType": "request", "calendarId": "cal-24x7",
+               "responseMinutes": {"P3": 240}, "resolutionMinutes": {},
+               "fulfilmentMinutes": {"P3": 1440}, "warningPercent": 75}),
+    );
+    let (code, _) = rpc.err(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "t", "description": "d",
+               "category": "other", "impact": 1, "urgency": 1, "slaPolicyId": "sla-req-only"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // An inactive incident policy cannot be assigned either.
+    rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-off", "name": "Off",
+               "recordType": "incident", "calendarId": "cal-24x7",
+               "responseMinutes": {"P3": 240}, "resolutionMinutes": {"P3": 1440},
+               "fulfilmentMinutes": {}, "warningPercent": 75}),
+    );
+    rpc.ok(
+        "itsm.sla.deactivatePolicy",
+        json!({"sessionId": admin, "id": "sla-off"}),
+    );
+    let (code, _) = rpc.err(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "t", "description": "d",
+               "category": "other", "impact": 1, "urgency": 1, "slaPolicyId": "sla-off"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // Update: reassign the CI, then clear both fields with null.
+    let inc = rpc.ok(
+        "itsm.incident.update",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc),
+               "configurationItemId": ci["id"]}),
+    );
+    assert_eq!(inc["configurationItemId"], ci["id"]);
+    let inc = rpc.ok(
+        "itsm.incident.update",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc),
+               "configurationItemId": Value::Null, "slaPolicyId": Value::Null}),
+    );
+    assert_eq!(inc["configurationItemId"], Value::Null);
+    assert_eq!(inc["slaPolicyId"], Value::Null);
+}
+
+/// Regression test for the Track B live-probe finding (2026-12-01):
+/// `itsm.sla.updatePolicy` / `itsm.sla.updateCalendar` returned
+/// UNKNOWN "no such column: updated_by" on every call, because the v4
+/// SLA tables were created without the column the UPDATEs write.
+/// Migration v5 adds it; both updates must now succeed and stick.
+#[test]
+fn sla_update_policy_and_calendar() {
+    let mut rpc = Rpc::new();
+    let (admin, _op, _appr, _ro) = rpc.users();
+    let pol = rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-upd", "name": "Before",
+               "recordType": "incident", "calendarId": "cal-24x7",
+               "responseMinutes": {"P3": 240}, "resolutionMinutes": {"P3": 1440},
+               "fulfilmentMinutes": {}, "warningPercent": 75}),
+    );
+    let pol = rpc.ok(
+        "itsm.sla.updatePolicy",
+        json!({"sessionId": admin, "id": "sla-upd", "version": rpc.ver(&pol),
+               "name": "After", "warningPercent": 80, "responseMinutes": {"P3": 120}}),
+    );
+    assert_eq!(pol["name"], "After");
+    assert_eq!(pol["warningPercent"], 80);
+    assert_eq!(pol["responseMinutes"]["P3"], 120);
+    assert_eq!(pol["version"], 2);
+    let cal = rpc.ok(
+        "itsm.sla.createCalendar",
+        json!({"sessionId": admin, "id": "cal-upd", "name": "Before",
+               "timezone": "UTC", "offsetMinutes": 0,
+               "workingHours": {}, "holidays": []}),
+    );
+    let cal = rpc.ok(
+        "itsm.sla.updateCalendar",
+        json!({"sessionId": admin, "id": "cal-upd", "version": rpc.ver(&cal),
+               "workingHours": {"1": [540, 1020]},
+               "holidays": [{"date": "2027-01-01", "name": "New Year"}]}),
+    );
+    assert_eq!(cal["version"], 2);
+    assert_eq!(cal["workingHours"]["1"], json!([540, 1020]));
+    assert_eq!(cal["holidays"].as_array().unwrap().len(), 1);
+    // Stale version is still refused (optimistic concurrency intact).
+    let (code, _) = rpc.err(
+        "itsm.sla.updatePolicy",
+        json!({"sessionId": admin, "id": "sla-upd", "version": 1, "name": "Stale"}),
+    );
+    assert_eq!(code, "CONFLICT");
+}
+
+/// Regression test for the type-reconciliation finding (2026-12-01):
+/// `itsm.request.updateTask` REQUIRED a reason when skipping, then
+/// discarded it — the reason was validated and never stored. Migration
+/// v6 adds `skipped_reason`; the serializer now returns it.
+#[test]
+fn fulfilment_task_skip_reason_is_retained() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-vlan",
+               "requestedFields": {"vlan_id": 200, "vlan_name": "skip-vlan", "sites": "sw-01"}}),
+    );
+    let req = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    let req = rpc.ok(
+        "itsm.request.startFulfilment",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    let task = req["fulfilmentTasks"][0].clone();
+    // Skipping without a reason is refused.
+    let (code, _) = rpc.err(
+        "itsm.request.updateTask",
+        json!({"sessionId": op, "id": req["id"], "taskId": task["id"], "state": "skipped"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // Skipping with a reason stores it on the task.
+    let req = rpc.ok(
+        "itsm.request.updateTask",
+        json!({"sessionId": op, "id": req["id"], "taskId": task["id"],
+               "state": "skipped", "reason": "VLAN already exists on sw-01."}),
+    );
+    let task = req["fulfilmentTasks"][0].clone();
+    assert_eq!(task["state"], "skipped");
+    assert_eq!(task["skippedReason"], "VLAN already exists on sw-01.");
+    // Moving the task back to pending clears the stored reason.
+    let req = rpc.ok(
+        "itsm.request.updateTask",
+        json!({"sessionId": op, "id": req["id"], "taskId": task["id"], "state": "pending"}),
+    );
+    assert_eq!(req["fulfilmentTasks"][0]["skippedReason"], Value::Null);
+}

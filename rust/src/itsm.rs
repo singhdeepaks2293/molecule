@@ -1476,20 +1476,17 @@ pub fn create_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let service = p_opt_str(params, "service")
         .map(|s| valid_text(s, "service", 100))
         .transpose()?;
-    if let Some(ci) = p_opt_str(params, "configurationItemId") {
-        if !ci.is_empty() {
-            return Err(ApiError::validation(
-                "configurationItemId cannot be set in Step 2: no CMDB exists yet, so any CI reference would dangle (CMDB is Step 4)",
-            ));
-        }
-    }
-    if let Some(sla) = p_opt_str(params, "slaPolicyId") {
-        if !sla.is_empty() {
-            return Err(ApiError::validation(
-                "slaPolicyId cannot be set in Step 2: no SLA policies exist yet (SLA management is Step 4); leave it null for 'no SLA applies'",
-            ));
-        }
-    }
+    // Step 4: CIs and SLA policies exist, so the references resolve
+    // against real records (a dangling reference is refused and the
+    // canonical id is stored). The Step 2 refusal is superseded.
+    let configuration_item_id = match p_opt_str(params, "configurationItemId") {
+        Some(ci) if !ci.is_empty() => Some(resolve_ci_ref(&engine.conn, ci)?),
+        _ => None,
+    };
+    let sla_policy_id = match p_opt_str(params, "slaPolicyId") {
+        Some(sla) if !sla.is_empty() => Some(resolve_incident_sla_policy_ref(&engine.conn, sla)?),
+        _ => None,
+    };
     let source = p_opt_str(params, "source").unwrap_or("api");
     if !matches!(source, "ui" | "api" | "sdk") {
         return Err(ApiError::validation(
@@ -1548,7 +1545,7 @@ pub fn create_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         let id = crypto::new_uuid();
         let number = next_incident_number(conn)?;
         conn.execute(
-            "INSERT INTO itsm_incidents(id, number, version, title, description, category, subcategory, service, configuration_item_id, impact, urgency, priority, reporter_id, reported_for_id, assignee_id, assignment_group, lifecycle_state, approval_state, execution_state, verification_state, sync_state_json, reopen_count, major_incident, tags_json, source, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'new', 'not-required', 'not-applicable', 'not-applicable', '{}', 0, 0, ?15, ?16, 'molecule', ?17, 'molecule', ?11, ?18, ?11, ?18)",
+            "INSERT INTO itsm_incidents(id, number, version, title, description, category, subcategory, service, configuration_item_id, sla_policy_id, impact, urgency, priority, reporter_id, reported_for_id, assignee_id, assignment_group, lifecycle_state, approval_state, execution_state, verification_state, sync_state_json, reopen_count, major_incident, tags_json, source, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'new', 'not-required', 'not-applicable', 'not-applicable', '{}', 0, 0, ?17, ?18, 'molecule', ?19, 'molecule', ?13, ?20, ?13, ?20)",
             params![
                 id,
                 number,
@@ -1557,6 +1554,8 @@ pub fn create_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 category,
                 subcategory,
                 service,
+                configuration_item_id,
+                sla_policy_id,
                 impact,
                 urgency,
                 priority,
@@ -1805,17 +1804,35 @@ pub fn update_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             changes.push(("tags".into(), json!(old_tags), json!(new_tags.clone())));
         }
     }
-    if let Some(v) = p_opt_str(params, "configurationItemId") {
-        if !v.is_empty() {
-            return Err(ApiError::validation(
-                "configurationItemId cannot be set in Step 2: no CMDB exists yet (Step 4)",
+    // Step 4: CIs and SLA policies exist, so the references resolve
+    // against real records (a dangling reference is refused and the
+    // canonical id is stored); explicit null clears the field. The
+    // Step 2 refusal is superseded.
+    let mut new_ci = row.configuration_item_id.clone();
+    if let Some(v) = p_nullable_str(params, "configurationItemId")? {
+        new_ci = match v {
+            Some(s) if !s.is_empty() => Some(resolve_ci_ref(&engine.conn, &s)?),
+            _ => None,
+        };
+        if new_ci != row.configuration_item_id {
+            changes.push((
+                "configurationItemId".into(),
+                json!(row.configuration_item_id),
+                json!(new_ci.clone()),
             ));
         }
     }
-    if let Some(v) = p_opt_str(params, "slaPolicyId") {
-        if !v.is_empty() {
-            return Err(ApiError::validation(
-                "slaPolicyId cannot be set in Step 2: no SLA policies exist yet (Step 4)",
+    let mut new_sla = row.sla_policy_id.clone();
+    if let Some(v) = p_nullable_str(params, "slaPolicyId")? {
+        new_sla = match v {
+            Some(s) if !s.is_empty() => Some(resolve_incident_sla_policy_ref(&engine.conn, &s)?),
+            _ => None,
+        };
+        if new_sla != row.sla_policy_id {
+            changes.push((
+                "slaPolicyId".into(),
+                json!(row.sla_policy_id),
+                json!(new_sla.clone()),
             ));
         }
     }
@@ -1885,13 +1902,15 @@ pub fn update_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         let conn = &engine.conn;
         let now = now_str();
         conn.execute(
-            "UPDATE itsm_incidents SET title = ?1, description = ?2, category = ?3, subcategory = ?4, service = ?5, impact = ?6, urgency = ?7, priority = ?8, priority_override = ?9, priority_override_by = ?10, priority_override_reason = ?11, reported_for_id = ?12, assignee_id = ?13, assignment_group = ?14, parent_incident_id = ?15, tags_json = ?16, updated_by = ?17, updated_at = ?18 WHERE id = ?19",
+            "UPDATE itsm_incidents SET title = ?1, description = ?2, category = ?3, subcategory = ?4, service = ?5, configuration_item_id = ?6, sla_policy_id = ?7, impact = ?8, urgency = ?9, priority = ?10, priority_override = ?11, priority_override_by = ?12, priority_override_reason = ?13, reported_for_id = ?14, assignee_id = ?15, assignment_group = ?16, parent_incident_id = ?17, tags_json = ?18, updated_by = ?19, updated_at = ?20 WHERE id = ?21",
             params![
                 new_title,
                 new_description,
                 new_category,
                 new_subcategory,
                 new_service,
+                new_ci,
+                new_sla,
                 new_impact,
                 new_urgency,
                 derived,
@@ -4838,9 +4857,60 @@ pub(crate) fn resolve_request_ref(conn: &Connection, s: &str) -> Result<String, 
     .ok_or_else(|| ApiError::validation(format!("Request not found: {s}")))
 }
 
-/// Problem references (problems do not exist until Step 4): accept
-/// `PRB-000001` numbers or UUIDs only; anything else is refused, and
-/// the reference is stored, never resolved to a real record.
+/// CI reference (CIs do not exist until Step 4): accept a CI id or a
+/// `CI-…` number and resolve it to the canonical CI id. A reference to
+/// a nonexistent (or deleted) CI is refused. Pre-v4 fixtures (no CMDB
+/// table) skip the check, matching the problem/request resolvers.
+pub(crate) fn resolve_ci_ref(conn: &Connection, s: &str) -> Result<String, ApiError> {
+    if !crate::itsm_step4::table_exists(conn, "itsm_cmdb_cis") {
+        return Ok(s.to_string());
+    }
+    conn.query_row(
+        "SELECT id FROM itsm_cmdb_cis WHERE (id = ?1 OR number = ?1) AND deleted_at IS NULL",
+        params![s],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::validation(format!("Configuration item not found: {s}")))
+}
+
+/// SLA policy reference for an incident: the policy must exist, be an
+/// incident policy, and be active. (An inactive or wrong-type policy
+/// assigned to a record would silently fall back to scope matching in
+/// `applicable_policy`, so the assignment is refused here instead.)
+/// Pre-v4 fixtures (no SLA table) skip the check.
+pub(crate) fn resolve_incident_sla_policy_ref(
+    conn: &Connection,
+    s: &str,
+) -> Result<String, ApiError> {
+    if !crate::itsm_step4::table_exists(conn, "itsm_sla_policies") {
+        return Ok(s.to_string());
+    }
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT record_type, active FROM itsm_sla_policies WHERE id = ?1",
+            params![s],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    match row {
+        None => Err(ApiError::validation(format!("SLA policy not found: {s}"))),
+        Some((record_type, _active)) if record_type != "incident" => Err(ApiError::validation(
+            format!("SLA policy '{s}' is a '{record_type}' policy, not an incident policy"),
+        )),
+        Some((_, 0)) => Err(ApiError::validation(format!(
+            "SLA policy '{s}' is not active"
+        ))),
+        Some(_) => Ok(s.to_string()),
+    }
+}
+
+/// Problem references: accept `PRB-000001` numbers or UUIDs only;
+/// anything else is refused. Since Step 4 the reference is resolved
+/// to the canonical problem id (a nonexistent problem is refused);
+/// see `resolve_problem_ref`.
 pub(crate) fn valid_problem_ref(s: &str) -> bool {
     let t = s.trim();
     if t.len() == 10 && t.starts_with("PRB-") && t[4..].chars().all(|c| c.is_ascii_digit()) {

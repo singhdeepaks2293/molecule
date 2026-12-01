@@ -1084,6 +1084,28 @@ INSERT OR IGNORE INTO itsm_catalog_items(id, version, name, description, categor
 ('cat-network-maintenance', 1, 'Network maintenance', 'Request network maintenance in a window (routes to a controlled change).', 'network', 'maintenance', 1, 'network-operations', 'network-operations', '[{"key":"window","label":"Maintenance window","type":"text","required":true},{"key":"affected_cis","label":"Affected CIs","type":"text","required":true},{"key":"work_description","label":"Work description","type":"text","required":true}]', 1, '{"type":"single","steps":[{"deciders":{"roles":["Approver"]}}],"expiryMinutes":4320}', NULL, 'manual', '[{"title":"Create a controlled change for the maintenance"},{"title":"Notify affected users"},{"title":"Verify services after the window"}]', 480, 'network-operations', NULL, NULL, 'sla-request-standard', '["Admin","Network Engineer-Operator","Read-Only","Approver"]', 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL);
 "#;
 
+/// ITSM Step 4 fix (2026-12-01, found by Track B's live probe against
+/// the real binary): the v4 SLA tables were created WITHOUT an
+/// `updated_by` column, but `itsm.sla.updatePolicy` and
+/// `itsm.sla.updateCalendar` write it, so both methods failed with
+/// UNKNOWN "no such column: updated_by" on every call. The column is
+/// added here so the SLA records match every other Step 4 table
+/// (which all track `updated_by`); existing rows get ''.
+pub const MIGRATION_V5_SQL: &str = r#"
+ALTER TABLE itsm_sla_policies ADD COLUMN updated_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE itsm_sla_calendars ADD COLUMN updated_by TEXT NOT NULL DEFAULT '';
+"#;
+
+/// ITSM Step 4 fix (2026-12-01, found while reconciling the renderer
+/// types against the engine serializers): `itsm.request.updateTask`
+/// REQUIRED a reason when skipping a fulfilment task, then discarded
+/// it — the reason was validated and never stored, so no caller could
+/// ever see why a task was skipped. The column is added here and the
+/// UPDATE + serializer now carry it (`skippedReason`).
+pub const MIGRATION_V6_SQL: &str = r#"
+ALTER TABLE itsm_request_tasks ADD COLUMN skipped_reason TEXT;
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1106,6 +1128,16 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 4,
         description: "ITSM Step 4: problems, service requests, CMDB, service catalog, SLA evaluation, knowledge (problems, requests, generic approvals, CMDB classes/CIs/relationships/reconciliation, catalog items, SLA policies/calendars/evaluations, knowledge articles/revisions)",
         sql: MIGRATION_V4_SQL,
+    },
+    Migration {
+        version: 5,
+        description: "ITSM Step 4 fix: add updated_by to itsm_sla_policies and itsm_sla_calendars (v4 created the tables without it, but updatePolicy/updateCalendar write it — both methods failed with UNKNOWN until this migration)",
+        sql: MIGRATION_V5_SQL,
+    },
+    Migration {
+        version: 6,
+        description: "ITSM Step 4 fix: add skipped_reason to itsm_request_tasks (updateTask required a reason when skipping, then discarded it — the reason was validated and never stored)",
+        sql: MIGRATION_V6_SQL,
     },
 ];
 
@@ -1268,9 +1300,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(latest_version(), 4);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(latest_version(), 6);
         for t in [
             "users",
             "roles",
@@ -1371,6 +1403,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recorded_v4, checksum(&MIGRATIONS[3]));
+        // And for v5.
+        let recorded_v5: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v5, checksum(&MIGRATIONS[4]));
+        // And for v6.
+        let recorded_v6: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 6",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v6, checksum(&MIGRATIONS[5]));
         // v4 seeds: CMDB classes, 10 catalog items, 2 calendars, 2 policies.
         let class_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM itsm_cmdb_classes", [], |r| r.get(0))
@@ -1416,8 +1466,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4],
-            "v1 should be recorded as baseline-adopted and v2/v3/v4 applied on top"
+            vec![1, 2, 3, 4, 5, 6],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -1468,8 +1518,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(applied, vec![3, 4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
@@ -1496,8 +1546,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(applied, vec![4, 5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_changes WHERE number = 'CHG-000001'",
@@ -1516,6 +1566,91 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM itsm_catalog_items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cats, 10);
+    }
+
+    #[test]
+    fn v4_db_upgrades_to_v5_with_sla_data_intact() {
+        // Simulate a Step 4 database at v4 (before the updated_by fix):
+        // v1-v4 applied, with a real policy + calendar, then run the
+        // real migration list: v5 and v6 are newly applied, the SLA rows
+        // survive, and both tables gain the updated_by column that
+        // updatePolicy/updateCalendar write.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3]],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![5, 6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
+            let cols: Vec<String> = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|c| c.unwrap())
+                .collect();
+            assert!(
+                cols.contains(&"updated_by".to_string()),
+                "{table} is missing updated_by after v5: {cols:?}"
+            );
+        }
+        // Seeded v4 rows are intact.
+        let pols: i64 = conn
+            .query_row("SELECT COUNT(*) FROM itsm_sla_policies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pols, 2);
+    }
+
+    #[test]
+    fn v5_db_upgrades_to_v6_with_task_data_intact() {
+        // Simulate a Step 4 database at v5: v1-v5 applied, with a real
+        // fulfilment task, then run the real migration list: only v6 is
+        // newly applied, the task survives, and it gains the
+        // skipped_reason column.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_requests(id, number, title, requester_id, created_by, created_at, updated_by, updated_at) VALUES ('req-1', 'REQ-000001', 't', 'admin', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_request_tasks(id, request_id, position, title, state, created_by, created_at, updated_at) VALUES ('task-1', 'req-1', 0, 'Check VLAN', 'pending', 'admin', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![6]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM itsm_request_tasks WHERE id = 'task-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "Check VLAN");
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(itsm_request_tasks)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        assert!(cols.contains(&"skipped_reason".to_string()), "{cols:?}");
     }
 
     #[test]
@@ -1539,7 +1674,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -1547,7 +1682,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 5,
+            version: 7,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -1556,21 +1691,23 @@ mod tests {
             MIGRATIONS[1],
             MIGRATIONS[2],
             MIGRATIONS[3],
+            MIGRATIONS[4],
+            MIGRATIONS[5],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v5") && msg.contains("rolled back"),
+            msg.contains("migration v7") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v5, no partial objects, v1/v2/v3/v4 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        // Clean abort: no record for v6, no partial objects, v1-v5 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 5,
+            version: 7,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -1585,9 +1722,9 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![5]);
+        assert_eq!(applied, vec![7]);
         assert!(table_exists(&conn, "t2").unwrap());
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -1605,7 +1742,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

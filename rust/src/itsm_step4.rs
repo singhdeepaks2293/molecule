@@ -3124,7 +3124,7 @@ pub(crate) fn load_request(
 fn request_tasks(conn: &Connection, request_id: &str) -> Result<Vec<Value>, ApiError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, position, title, owner_id, state, evidence, depends_on_json, created_by, created_at, updated_at FROM itsm_request_tasks WHERE request_id = ?1 ORDER BY position ASC",
+            "SELECT id, position, title, owner_id, state, evidence, skipped_reason, depends_on_json, created_by, created_at, updated_at FROM itsm_request_tasks WHERE request_id = ?1 ORDER BY position ASC",
         )
         .map_err(ApiError::from)?;
     let rows = stmt
@@ -3136,20 +3136,21 @@ fn request_tasks(conn: &Connection, request_id: &str) -> Result<Vec<Value>, ApiE
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, position, title, owner, state, evidence, depends, by, at, updated) =
+        let (id, position, title, owner, state, evidence, skipped_reason, depends, by, at, updated) =
             row.map_err(ApiError::from)?;
         out.push(json!({
             "id": id, "position": position, "title": title, "ownerId": owner,
-            "state": state, "evidence": evidence,
+            "state": state, "evidence": evidence, "skippedReason": skipped_reason,
             "dependsOn": parse_str_array_json_value(&depends),
             "createdBy": by, "createdAt": at, "updatedAt": updated,
         }));
@@ -4522,8 +4523,8 @@ pub fn update_request_task(engine: &Engine, params: &Value) -> Result<Value, Api
         let changed = engine
             .conn
             .execute(
-                "UPDATE itsm_request_tasks SET state = ?1, evidence = COALESCE(?2, evidence), updated_at = ?3 WHERE id = ?4 AND request_id = ?5",
-                params![state, evidence, now_str(), task_id, row_id],
+                "UPDATE itsm_request_tasks SET state = ?1, evidence = COALESCE(?2, evidence), skipped_reason = CASE WHEN ?1 = 'skipped' THEN ?3 ELSE NULL END, updated_at = ?4 WHERE id = ?5 AND request_id = ?6",
+                params![state, evidence, reason, now_str(), task_id, row_id],
             )
             .map_err(ApiError::from)?;
         if changed == 0 {

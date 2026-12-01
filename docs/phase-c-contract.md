@@ -571,11 +571,15 @@ track, with ITSM pages under `src/renderer/pages/` (`Changes.tsx`,
 
 Engine implementation in `rust/src/itsm_step4.rs` (plus Step 4
 edits to `rust/src/itsm.rs`: custom-field types, problem/request
-reference resolution, CI-dependency conflicts), schema migration
-v4 (`rust/src/migrations.rs`). 102 new methods, all additive
-under v1; no new error codes (existing `CONFLICT`,
-`VALIDATION_FAILED`, `PERMISSION_DENIED`, `NOT_FOUND` cover
-Step 4). No new crates. Method count grows from 132 to 234.
+reference resolution, CI-dependency conflicts, incident CI/SLA
+assignment), schema migrations v4–v6 (`rust/src/migrations.rs`).
+102 new methods, all additive under v1; no new error codes
+(existing `CONFLICT`, `VALIDATION_FAILED`, `PERMISSION_DENIED`,
+`NOT_FOUND` cover Step 4). No new crates. Method count grows
+from 132 to 234. Migration v5 (2026-12-01, Track B probe fix)
+adds the `updated_by` column to the two v4 SLA tables; migration
+v6 (2026-12-01, type-reconciliation fix) adds `skipped_reason`
+to the fulfilment-task table — see the fix bullets below.
 
 - **Permissions (D-01 minimal additive set, extended):** 13 new
   engine-enforced permissions — `itsm.problem:read/write`,
@@ -734,7 +738,17 @@ Step 4). No new crates. Method count grows from 132 to 234.
   `itsm.sla.breached` / `itsm.sla.met` on the outbox on
   transition into the state; `asOf` (RFC 3339) defaults to now
   for testability. A calendar change never silently rewrites
-  existing deadlines. **DST decision (honest, no chrono-tz):**
+  existing deadlines. **Pause accounting (observed,
+  smoke-verified 2026-12-01):** resume computes the pause in
+  WHOLE minutes, truncated per target — a 65 s pause shifts
+  each target's due date by 60 s. The record's
+  `totalPausedMinutes` sums the per-target minutes, so one
+  pause counts once per target (a 65 s pause on a record with
+  response + resolution targets adds 2). The schema stores
+  minutes, so this is granularity, not a clock error — but
+  whether the record total should be wall-clock minutes is a
+  semantics decision, recorded as an open item, not changed
+  silently. **DST decision (honest, no chrono-tz):**
   no new crate was added — chrono-tz is NOT in the approved
   crate set and adding it silently is forbidden. A calendar
   carries a fixed UTC offset plus an explicit admin-supplied
@@ -791,6 +805,44 @@ Step 4). No new crates. Method count grows from 132 to 234.
   `ci-dependency-overlap` and block. Incident `known-error`
   resolution, refused outright in Step 2, now requires a linked
   problem that exists and has `known_error=1`.
+- **Incident CI / SLA assignment (smoke-test fix, 2026-12-01):**
+  the Step 2 guards in `itsm.incident.create` / `.update`
+  refused ANY `configurationItemId` / `slaPolicyId` ("no CMDB /
+  no SLA policies exist yet") even after Step 4 shipped both.
+  Both now resolve against real records: a CI id or `CI-…`
+  number resolves to the canonical CI id; an SLA policy id
+  must exist, be an incident policy, and be active (an inactive
+  or wrong-type policy is refused at write time, because
+  `evaluate` would otherwise silently fall back to scope
+  matching). Explicit null clears the field on update. Dangling
+  references are refused with `VALIDATION_FAILED`. Covered by
+  the `incident_ci_and_sla_policy_assignment` integration test.
+- **SLA update fix (Track B live-probe finding, 2026-12-01):**
+  `itsm.sla.updatePolicy` and `itsm.sla.updateCalendar`
+  returned UNKNOWN "no such column: updated_by" on EVERY call:
+  the v4 SLA tables were created without the `updated_by`
+  column the UPDATE statements write. Fixed with forward-only
+  migration v5 (`ALTER TABLE … ADD COLUMN updated_by`), which
+  also covers databases already at v4 (verified by the
+  `v4_db_upgrades_to_v5_with_sla_data_intact` migration test
+  and the `sla_update_policy_and_calendar` integration test).
+  No engine SQL was changed — the UPDATEs were correct, the
+  DDL was the bug.
+- **Fulfilment-task skip reason (type-reconciliation fix,
+  2026-12-01):** `itsm.request.updateTask` REQUIRED a reason
+  when skipping a task, then DISCARDED it — the reason was
+  validated and never stored, so no caller could ever see why
+  a task was skipped. Fixed with forward-only migration v6
+  (`skipped_reason` on `itsm_request_tasks`); the UPDATE stores
+  it when skipping and clears it when the task leaves
+  `skipped`, and the task serializer returns it
+  (`fulfilment_task_skip_reason_is_retained` integration test).
+  The same reconciliation pass corrected `src/shared/ipc.ts`
+  types that over-claimed against the serializers: task /
+  action-item / evidence / linked-incident shapes and the
+  evaluation `state` union (the engine writes only "active" |
+  "warning" | "breached" | "met" — there is no "on-track" or
+  "paused" state in the engine).
 - **Outbox (Step 4 events):** problems
   `itsm.problem.created/updated/assigned/root_cause_identified/
   known_error_created/workaround_added/resolved/closed/reopened/
