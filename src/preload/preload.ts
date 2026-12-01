@@ -111,8 +111,17 @@ import type {
   MoleculeApi,
   MoleculeMethod,
   OutboxDispatchResult,
+  OutboxDiscardResult,
   OutboxEvent,
+  OutboxReplayResult,
+  OutboxRetryResult,
   OutboxStatus,
+  DlqEntry,
+  EcaRule,
+  EcaRuleTestResult,
+  EventSchema,
+  EventsListResponse,
+  KafkaStatus,
   RadiusConfig,
   RegenerateRecoveryCodesRequest,
   RegenerateRecoveryCodesResponse,
@@ -345,10 +354,46 @@ const api: MoleculeApi = {
     invoke<CustomFieldMigrationReport>("itsm.customField.migrateValues", { ...req }),
   getOutboxStatus: (req: { sessionId: string }) =>
     invoke<OutboxStatus>("itsm.outbox.status", { ...req }),
-  listOutboxEvents: (req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; limit?: number }) =>
+  listOutboxEvents: (req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; eventType?: string; entityId?: string; aggregateId?: string; limit?: number; offset?: number }) =>
     invoke<OutboxEvent[]>("itsm.outbox.list", { ...req }),
-  dispatchOutbox: (req: { sessionId: string; limit?: number }) =>
+  dispatchOutbox: (req: { sessionId: string; limit?: number; consumer?: string }) =>
     invoke<OutboxDispatchResult>("itsm.outbox.dispatch", { ...req }),
+  retryOutboxEvent: (req: { sessionId: string; eventId: string; reason: string }) =>
+    invoke<OutboxRetryResult>("itsm.outbox.retry", { ...req }),
+  discardOutboxEvent: (req: { sessionId: string; eventId: string; reason: string }) =>
+    invoke<OutboxDiscardResult>("itsm.outbox.discard", { ...req }),
+  replayOutbox: (req: { sessionId: string; reason: string; aggregateId?: string; eventType?: string; from?: string; to?: string; limit?: number }) =>
+    invoke<OutboxReplayResult>("itsm.outbox.replay", { ...req }),
+  // ----- ITSM Step 5: shared events (pass-throughs only; the Rust
+  // engine is the sole authority — see src/shared/ipc.ts). -----
+  listEvents: (req: { sessionId: string; module?: string; eventType?: string; aggregateId?: string; actorId?: string; from?: string; to?: string; limit?: number; offset?: number }) =>
+    invoke<EventsListResponse>("events.list", { ...req }),
+  getEvent: (req: { sessionId: string; eventId: string }) =>
+    invoke<OutboxEvent>("events.get", { ...req }),
+  listEventSchemas: (req: { sessionId: string; eventType?: string; prefix?: string }) =>
+    invoke<EventSchema[]>("events.schema.list", { ...req }),
+  getEventSchema: (req: { sessionId: string; eventType: string; version?: number }) =>
+    invoke<EventSchema>("events.schema.get", { ...req }),
+  listDlqEntries: (req: { sessionId: string; consumer?: string; eventType?: string; limit?: number }) =>
+    invoke<DlqEntry[]>("events.dlq.list", { ...req }),
+  listEcaRules: (req: { sessionId: string; triggerEventType?: string; enabled?: boolean }) =>
+    invoke<EcaRule[]>("events.rules.list", { ...req }),
+  getEcaRule: (req: { sessionId: string; ruleId: string }) =>
+    invoke<EcaRule>("events.rules.get", { ...req }),
+  createEcaRule: (req: { sessionId: string; id?: string; name: string; triggerEventType: string; condition: Record<string, unknown>; actions: Array<Record<string, unknown>> }) =>
+    invoke<EcaRule>("events.rules.create", { ...req }),
+  updateEcaRule: (req: { sessionId: string; ruleId: string; triggerEventType?: string; condition?: Record<string, unknown>; actions?: Array<Record<string, unknown>> }) =>
+    invoke<EcaRule>("events.rules.update", { ...req }),
+  enableEcaRule: (req: { sessionId: string; ruleId: string }) =>
+    invoke<EcaRule>("events.rules.enable", { ...req }),
+  disableEcaRule: (req: { sessionId: string; ruleId: string }) =>
+    invoke<EcaRule>("events.rules.disable", { ...req }),
+  testEcaRule: (req: { sessionId: string; eventId: string; ruleId?: string; rule?: { triggerEventType: string; condition?: Record<string, unknown>; actions?: Array<Record<string, unknown>> } }) =>
+    invoke<EcaRuleTestResult>("events.rules.test", { ...req }),
+  getKafkaStatus: (req: { sessionId: string }) =>
+    invoke<KafkaStatus>("events.kafka.status", { ...req }),
+  configureKafka: (req: { sessionId: string; broker: string; tls?: boolean; saslMechanism?: "none" | "plain" | "scram-sha-256" | "scram-sha-512"; saslUsername?: string; passwordSecretRef?: string }) =>
+    invoke<KafkaStatus>("events.kafka.configure", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

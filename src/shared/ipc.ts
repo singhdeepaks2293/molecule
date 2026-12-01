@@ -47,6 +47,7 @@ export type ErrorCode =
   | "NOT_CONFIGURED"
   | "PERMISSION_DENIED"
   | "VALIDATION_FAILED"
+  | "UNSUPPORTED_CAPABILITY"
   | "CONFLICT"
   | "UNKNOWN";
 
@@ -690,6 +691,23 @@ export type MoleculeMethod =
   | "itsm.outbox.status"
   | "itsm.outbox.list"
   | "itsm.outbox.dispatch"
+  | "itsm.outbox.retry"
+  | "itsm.outbox.discard"
+  | "itsm.outbox.replay"
+  | "events.list"
+  | "events.get"
+  | "events.schema.list"
+  | "events.schema.get"
+  | "events.dlq.list"
+  | "events.rules.list"
+  | "events.rules.get"
+  | "events.rules.create"
+  | "events.rules.update"
+  | "events.rules.enable"
+  | "events.rules.disable"
+  | "events.rules.test"
+  | "events.kafka.status"
+  | "events.kafka.configure"
   | "itsm.change.list"
   | "itsm.change.get"
   | "itsm.change.create"
@@ -934,8 +952,26 @@ export interface MoleculeApi {
   deprecateCustomFieldDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<CustomFieldDefinition>>;
   migrateCustomFieldValues(req: { sessionId: string; id: string }): Promise<ApiResult<CustomFieldMigrationReport>>;
   getOutboxStatus(req: { sessionId: string }): Promise<ApiResult<OutboxStatus>>;
-  listOutboxEvents(req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; limit?: number }): Promise<ApiResult<OutboxEvent[]>>;
-  dispatchOutbox(req: { sessionId: string; limit?: number }): Promise<ApiResult<OutboxDispatchResult>>;
+  listOutboxEvents(req: { sessionId: string; status?: "pending" | "dispatched" | "failed" | "dead_letter"; eventType?: string; entityId?: string; aggregateId?: string; limit?: number; offset?: number }): Promise<ApiResult<OutboxEvent[]>>;
+  dispatchOutbox(req: { sessionId: string; limit?: number; consumer?: string }): Promise<ApiResult<OutboxDispatchResult>>;
+  retryOutboxEvent(req: { sessionId: string; eventId: string; reason: string }): Promise<ApiResult<OutboxRetryResult>>;
+  discardOutboxEvent(req: { sessionId: string; eventId: string; reason: string }): Promise<ApiResult<OutboxDiscardResult>>;
+  replayOutbox(req: { sessionId: string; reason: string; aggregateId?: string; eventType?: string; from?: string; to?: string; limit?: number }): Promise<ApiResult<OutboxReplayResult>>;
+  // ----- ITSM Step 5: shared events (engine: rust/src/events.rs) -----
+  listEvents(req: { sessionId: string; module?: string; eventType?: string; aggregateId?: string; actorId?: string; from?: string; to?: string; limit?: number; offset?: number }): Promise<ApiResult<EventsListResponse>>;
+  getEvent(req: { sessionId: string; eventId: string }): Promise<ApiResult<OutboxEvent>>;
+  listEventSchemas(req: { sessionId: string; eventType?: string; prefix?: string }): Promise<ApiResult<EventSchema[]>>;
+  getEventSchema(req: { sessionId: string; eventType: string; version?: number }): Promise<ApiResult<EventSchema>>;
+  listDlqEntries(req: { sessionId: string; consumer?: string; eventType?: string; limit?: number }): Promise<ApiResult<DlqEntry[]>>;
+  listEcaRules(req: { sessionId: string; triggerEventType?: string; enabled?: boolean }): Promise<ApiResult<EcaRule[]>>;
+  getEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<EcaRule>>;
+  createEcaRule(req: { sessionId: string; id?: string; name: string; triggerEventType: string; condition: Record<string, unknown>; actions: Array<Record<string, unknown>> }): Promise<ApiResult<EcaRule>>;
+  updateEcaRule(req: { sessionId: string; ruleId: string; triggerEventType?: string; condition?: Record<string, unknown>; actions?: Array<Record<string, unknown>> }): Promise<ApiResult<EcaRule>>;
+  enableEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<EcaRule>>;
+  disableEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<EcaRule>>;
+  testEcaRule(req: { sessionId: string; eventId: string; ruleId?: string; rule?: { triggerEventType: string; condition?: Record<string, unknown>; actions?: Array<Record<string, unknown>> } }): Promise<ApiResult<EcaRuleTestResult>>;
+  getKafkaStatus(req: { sessionId: string }): Promise<ApiResult<KafkaStatus>>;
+  configureKafka(req: { sessionId: string; broker: string; tls?: boolean; saslMechanism?: "none" | "plain" | "scram-sha-256" | "scram-sha-512"; saslUsername?: string; passwordSecretRef?: string }): Promise<ApiResult<KafkaStatus>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -1441,14 +1477,107 @@ export interface OutboxStatus {
   total: number;
   oldestPending?: { eventId: string; eventType: string; occurredAt: string } | null;
   oldestPendingAgeSeconds?: number | null;
+  /** Step 5: pending deliveries per consumer (eca / local-sweep / kafka). */
+  perConsumerPending: Record<string, number>;
+  /** Step 5: dead-letter delivery rows (not just dead-letter events). */
+  deadLetterDeliveries: number;
 }
 
 export interface OutboxDispatchResult {
   dispatched: string[];
   dispatchedCount: number;
+  /** Step 5: events that exhausted retries (or hit a terminal error) in this sweep. */
+  deadLettered: string[];
   remainingPending: number;
-  /** Local consumers registered in this phase (none in Step 2). */
+  /** Step 5: consumers that received deliveries in this sweep. */
   consumers: string[];
+  /** Step 5: dispatched event ids per consumer. */
+  perConsumer: Record<string, string[]>;
+  note: string;
+}
+
+/**
+ * ITSM Step 5 — shared events (docs/itsm/MOLECULE_ITSM_EVENT_DRIVEN_ARCHITECTURE.md
+ * §§4–7, 9, 11; MOLECULE_ITSM_EVENT_CATALOGUE.md §§2, 10, 11, 15). All methods
+ * are additive under apiVersion "1". The Rust engine is the authority;
+ * every shape below mirrors rust/src/events.rs as landed by Track A.
+ */
+export interface EventSchema {
+  eventType: string;
+  version: number;
+  schemaId: string;
+  compatibility: string;
+  createdAt: string;
+  supersededBy?: string | null;
+  /** Declared payload fields (schema.get only). */
+  fields?: string[];
+}
+
+export interface EventsListResponse {
+  events: OutboxEvent[];
+  limit: number;
+  offset: number;
+}
+
+export interface DlqEntry {
+  eventId: string;
+  consumer: string;
+  status: "dead_letter";
+  attempts: number;
+  lastError?: string | null;
+  createdAt: string;
+  eventType: string;
+}
+
+export interface EcaRule {
+  id: string;
+  name: string;
+  version: number;
+  triggerEventType: string;
+  /** Condition tree: {all|any|not} groups, or a leaf {field, op, value}. */
+  condition: Record<string, unknown>;
+  /** Actions: only {type: "sla.evaluate"} and {type: "notification.send", to, subjectRef}. */
+  actions: Array<Record<string, unknown>>;
+  enabled: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EcaRuleTestResult {
+  ruleId?: string | null;
+  eventId: string;
+  matched: boolean;
+  actionsWouldFire: Array<Record<string, unknown>>;
+  note: string;
+}
+
+export interface KafkaStatus {
+  state: "not-configured" | "configured-no-client" | "connected" | "degraded" | "unavailable";
+  configured: boolean;
+  broker?: string;
+  tls?: boolean;
+  saslMechanism?: string;
+  saslUsername?: string;
+  passwordSecretRef?: string | null;
+  note: string;
+}
+
+export interface OutboxRetryResult {
+  eventId: string;
+  retried: boolean;
+  status: "pending";
+}
+
+export interface OutboxDiscardResult {
+  eventId: string;
+  discarded: boolean;
+  status: "dead_letter";
+}
+
+export interface OutboxReplayResult {
+  replayed: string[];
+  replayedCount: number;
   note: string;
 }
 
