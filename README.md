@@ -1765,6 +1765,175 @@ verified as honestly `blocked`, never faked.
   30, threshold defaults). OPEN-9-1, OPEN-9-2, OPEN-9-3,
   OPEN-11-1, OPEN-11-2 unchanged.
 
+## What ITSM Step 13 changed (hardening + packaging evaluation — FINAL step)
+
+Step 13 hardens the whole build (Phases A–D + Steps 2–12) and
+evaluates packaging (D-22). Schema migration v15, 5 new IPC
+methods (`auth.me`, `auth.adminResetPassword`,
+`auth.adminResetMfa`, `users.delete`,
+`aaa.securityEvents.acknowledge`), no new crates, no new
+permission — existing `user:admin` / `audit:read` /
+`aaa.intent:read` cover the new operations. Full detail lives
+in `docs/itsm/MOLECULE_ITSM_STEP13_HARDENING.md`; the
+packaging evaluation lives in
+`docs/itsm/MOLECULE_ITSM_PACKAGING_EVALUATION.md`.
+
+- **DEK fail-closed (D-17):** `load_dek` no longer silently
+  mints a fresh key when stored key material is corrupt or
+  unreadable — that destroyed access to every encrypted
+  secret. Startup now refuses with a clear error; a fresh key
+  is minted only when no key material exists anywhere. DEK
+  rotation itself stays deferred by user decision (D-17).
+- **Last-admin role-removal guard (A-D1-adjacent):**
+  `users.update` now refuses removing the Admin role from
+  the last active admin (status changes were already
+  guarded); the same guard covers suspend/disable and
+  delete.
+- **`auth.me` implemented:** session refresh is now a real
+  re-fetch (username/roles/permissions/MFA/status), not
+  best-effort.
+- **`users.delete` implemented:** self-delete and
+  last-admin delete refused; hard delete with sessions
+  revoked; audit rows survive (the deleted username stays
+  readable in the trail).
+- **Password-change-required + secure recovery:** login with
+  a temporary password returns `passwordChangeRequired`
+  with a single-use pending session (no session, no
+  `login_succeeded` event); the change completes sign-in,
+  or a fresh MFA pending session when MFA is enabled. A
+  flagged live session may only change its password or log
+  out. Admin-assisted reset IS the recovery flow (no mail
+  channel): `auth.adminResetPassword` (audited,
+  session-revoking, forces change on next login) and
+  `auth.adminResetMfa` (clears enrolment; the user
+  re-enrols). The Recovery page no longer simulates a
+  code-based reset that does not exist. New
+  Change Password page (`/change-password`).
+- **Security-event acknowledge:** triage marker with who /
+  when; the gate mirrors the list gate (`audit:read` or
+  `aaa.intent:read`), so a read-only user can acknowledge
+  and a user with neither permission cannot.
+- **Heartbeat / watchdog (A-D5):** `app.ping` every 30 s
+  while ready (5 s timeout); a missed heartbeat kills the
+  wedged child first, then one automatic restart, then the
+  honest down state.
+- **Log rotation (D-20):** engine log rotates at 10 MiB,
+  keep 5 files (`src/main/log-rotation.ts`); rotation never
+  touches the audit chain.
+- **Verified live:** lockout expiry wall-clock (1-minute
+  lockout, ~61 s wait); log-redaction adversarial test
+  (fake token / `Authorization:` header /
+  recovery-code-shaped string in an incident description
+  appears in no stderr line, outbox payload, or audit row);
+  1000-incident performance smoke (creates in 653 ms,
+  full list paged in 207 ms); deleted incident leaves the
+  search index; deleted user's audit rows retained.
+- **Packaging evaluation (D-22): RECOMMENDATION — adopt
+  electron-builder v26, Linux-first (`dir` + `AppImage`,
+  `rpm` secondary).** Trial `--linux dir` build succeeded
+  (305 MB unpacked; engine binary real +x at
+  `resources/engine/`, answers `app.ping`; packaged app
+  boots and renders the login page). Two follow-ups are
+  required before any release: a bridge change (engine
+  lookup in `process.resourcesPath` — the packaged app
+  currently starts with the engine down) and a config
+  refinement (stop duplicating the engine inside
+  `app.asar`). No packaging dependency was added and no
+  release was cut.
+- **Verification:** `cargo test --release` 240 passed, 0
+  failed; clippy / fmt / typecheck / build clean.
+  `node scripts/step13-verify.mjs` — 95 checks, 0 failures
+  (engine + log rotation + headless-Electron CDP + wedge
+  test), 3 screenshots in `docs/screenshots/step13/`, all
+  visually checked. Step 7–12 verify scripts re-run
+  engine-only with 0 failures (37 + 108 + 51 + 39 + 47 +
+  61).
+- **Open items from Step 13 (not decided here):**
+  OPEN-D22-1 release wiring (bridge `resourcesPath`
+  change + config + Fedora host trial); OPEN-D22-2
+  `AppImage`/`rpm` not trial-built on Fedora;
+  OPEN-D22-3 signing (unsigned initially);
+  OPEN-D22-4 builder dependency weight;
+  OPEN-D22-5 auto-update not enabled. Residual risks
+  R-13-1–R-13-5 (audit truncation undetectability,
+  audit-outside-transaction pattern, no DEK rotation,
+  no live-tenant/host verification, OPEN-12-1 un-gating).
+  See the consolidated register below.
+
+## Consolidated open-items register (end of the Steps 3–13 roadmap)
+
+Everything still open when the roadmap ends. Each item was
+checked against its source before being carried forward;
+nothing was closed without evidence. Phase C items that
+Step 13 closed are struck through in the "Known Phase C
+open items" section below, not deleted.
+
+- **OPEN-9-1** — no `ort`/ONNX/tokenizer crate; no live Laya
+  inference. Laya production wiring needs the second explicit
+  approval after prototype evaluation.
+- **OPEN-9-2** — per-use-case evaluation thresholds are Step 9
+  defaults; user confirmation welcome.
+- **OPEN-9-3** — model approval reuses the approvals *pattern*
+  via `intel.model.approve`, not the `aaa.approvals.*` table.
+- **OPEN-11-1** — ES licence sign-off: ship Model B with
+  Elasticsearch 9.5.7 under ELv2, or switch Model B to
+  OpenSearch 3.10.1 under Apache 2.0. Model B is not
+  shipped/approved.
+- **OPEN-11-2** — live-cluster verification pending on the
+  host (Model B `docker compose up`, real indexing, degrade
+  behaviour, S-18 measurements — no S-18 figure is published
+  as fact).
+- **OPEN-12-1** — un-gating is a separate future approved step
+  (a `met` verdict does not un-gate; the gate's evaluation
+  condition cannot currently be satisfied because evaluation
+  refuses gated use cases).
+- **OPEN-12-2** — Step 12 defaults await user confirmation
+  (`minHistoryPerClass` 30, eval/behavioural thresholds).
+- **OPEN-7-1** — no TLS client crate; `https:` refused; real
+  (non-loopback) platform connections need an approved
+  TLS-capable HTTP client crate (e.g. ureq + rustls).
+- **OPEN-7-2** — built-in role grants do not auto-seed on
+  upgrade.
+- **OPEN-7-3** — outbox DLQ has no per-instance column; health
+  reports DLQ as a global total with scope named.
+- **OPEN-7-4** — no outbound send path in Step 7 (inbound
+  poller only; reverse transformation exists as dry-run
+  preview).
+- **OPEN-7-5** — OpenAPI URL fetch not implemented
+  (paste-only).
+- **OPEN-8-1** — Helix AR-JWT in-engine login + refresh not
+  built (operator-obtained token stored as an engine secret);
+  SMAX version pin still gated (S-08); S-06/S-07 conditionals
+  await a tenant test; ManageEngine Cloud `authtoken`
+  acceptance unverified; Jira approvals decision payload
+  shape to confirm; Ivanti field names are a starting
+  template; SolarWinds pagination params unverified.
+- **OPEN-13** — Kafka client crate pick (rdkafka 0.39.0,
+  needs approval); Kafka producer is a separate scope.
+- **OPEN-9** — `events:manage` choice (separate if
+  implemented; replay/destructive never implicit).
+- **Step 2 / matrix items (direction resolved 2026-12-01,
+  implementation still open):** Approver has no
+  `itsm.incident:read` (matrix OPEN-8); Approver
+  `itsm.change:read` companion grant needs confirmation;
+  `change:approve` vs `itsm.change:approve` distinct;
+  high-risk for R2 = high/critical; emergency freeze
+  override; 24 h retrospective-approval default; ECA expiry;
+  closed-reopen semantics; chrono-tz approval; catalog
+  conditional fields do not round-trip; CMDB scope note;
+  pause accounting whole-minute truncation;
+  same-transaction kill-mid-write crash test not performed;
+  Kafka 10-attempt exhaustion not wall-clock driven;
+  notification Kafka topic decision.
+- **Phase D / Step 2–6 items still open:** policy/config
+  "proposed defaults" vs blank fields preference;
+  engine ignores per-user email and per-user MFA policy
+  (MFA by role via the auth policy); MFA-required roles are
+  flagged, not hard-blocked at login; client secret rotation
+  is engine-generated (secret returned/shown exactly once).
+- **Step 13 items:** OPEN-D22-1–OPEN-D22-5 and R-13-1–R-13-5
+  (above).
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with
@@ -2280,19 +2449,36 @@ fixed and re-verified by screenshot.
 - **No `users.delete` in the contract** — should user deletion exist?
   (Users page Delete action was removed; suspend/disable +
   revoke-sessions are the available lifecycle actions.)
+  **Step 13 (2026-12-01): CLOSED — `users.delete` implemented**
+  (self-delete and last-admin delete refused; audit rows survive).
 - **No per-user MFA enroll/reset and no security-event acknowledge
   methods** — accept as Phase C gaps? (MFA per-user actions removed;
   SecurityEvents is read-only.)
+  **Step 13 (2026-12-01): CLOSED — `auth.adminResetMfa` and
+  `aaa.securityEvents.acknowledge` implemented** (per-user enrolment
+  via `auth.setupMfa` already existed).
 - **No password-recovery endpoint in the engine** — the Recovery page
   stays as an honest "not configured" state in real mode (recovery
   codes work as an MFA method at sign-in, but cannot reset a
   password).
+  **Step 13 (2026-12-01): CLOSED as admin-assisted recovery —
+  `auth.adminResetPassword` is the recovery flow** (audited,
+  session-revoking, forces change on next login); the Recovery page
+  now says so honestly. No self-service email/SMS recovery exists
+  by design.
 - **`auth.me` not implemented in the engine** — accept best-effort
   permission refresh (cached permissions; role changes revoke
   sessions, which triggers `SESSION_EXPIRED` → sign-out)?
+  **Step 13 (2026-12-01): CLOSED — `auth.me` implemented**;
+  `refreshSession` is a real re-fetch.
 - **Policy/config "proposed defaults" vs blank fields** preference
   still open (from Phase B).
 - **Packaging tool** still unchosen (electron-builder or similar).
+  **Step 13 (2026-12-01): EVALUATED — recommendation is
+  electron-builder v26, Linux-first** (see
+  `docs/itsm/MOLECULE_ITSM_PACKAGING_EVALUATION.md`); adoption
+  (dependency + bridge `resourcesPath` change + Fedora host trial)
+  still needs a user-approved step before any release.
 - **Client secret rotation is engine-generated** — the UI no longer
   accepts a typed secret for rotation; the secret is returned exactly
   once and shown once.

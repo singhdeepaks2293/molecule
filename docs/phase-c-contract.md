@@ -1995,6 +1995,118 @@ defaults, behavioural threshold defaults), like OPEN-9-2.
 OPEN-9-1, OPEN-9-2, OPEN-9-3, OPEN-11-1, OPEN-11-2
 unchanged. No live Laya inference ran in Step 12.
 
+## ITSM Step 13 — Hardening + packaging evaluation (FINAL step, additive, apiVersion "1")
+
+Step 13 hardens the whole build (Phases A–D + Steps 2–12) per
+master spec §20 and evaluates packaging (D-22). Schema migration
+v15 (`users.must_change_password`;
+`security_events.acknowledged_by` / `acknowledged_at`;
+`event_schemas` rows for `molecule.security.user_deleted`,
+`password_reset`, `mfa_reset`, `security_event_acknowledged`).
+Fresh DB migrates to v15; a Step 12 DB migrates forward with user
++ security-event rows intact. Five new IPC methods, no new crates,
+no new permission: `auth.me` (no permission beyond a valid
+session); `auth.adminResetPassword` / `auth.adminResetMfa` /
+`users.delete` (`user:admin`); `aaa.securityEvents.acknowledge`
+(`audit:read` or `aaa.intent:read`, mirroring the list gate).
+Full detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP13_HARDENING.md`; the packaging
+evaluation lives in
+`docs/itsm/MOLECULE_ITSM_PACKAGING_EVALUATION.md`.
+
+`load_dek` is now fail-closed: a corrupt keyring value or a
+corrupt/unreadable `dek.key` aborts startup with a clear refusal
+instead of silently minting a replacement key (which destroyed
+access to every encrypted secret); a fresh key is minted only when
+no key material exists anywhere; a valid key file with drifted
+permissions is repaired to 0600 and reported in the health detail.
+DEK rotation stays deferred (D-17, user decision). `users.update`
+now refuses removing the Admin role from the last active admin
+(A-D1-adjacent; status changes were already guarded), and the same
+guard covers suspend/disable and delete. `auth.changePassword`
+gains a pending path following the MFA pattern: login with a
+temporary password returns `passwordChangeRequired` with a
+single-use pending session (no session, no `login_succeeded`
+event); the change returns a full session or a fresh MFA pending
+session; the pending token is revoked with all other sessions on
+success and is 8 h bound. A flagged live session may only call
+`auth.changePassword` or `auth.logout` (`require_session`
+enforcement). Admin-assisted reset is the secure recovery flow
+(no mail channel): `auth.adminResetPassword` (self refused,
+default `mustChangePassword: true`, revokes the target's sessions,
+clears lockout counters; the new password is never returned,
+logged, or emitted) and `auth.adminResetMfa` (self refused, clears
+TOTP secret/enabled flag/recovery codes, revokes sessions; no codes
+issued to the admin — the user re-enrols via `auth.setupMfa`).
+`users.create` accepts `mustChangePassword` (engine default false;
+UI defaults it on). `users.delete` is a hard delete (self-delete
+and last-admin delete refused; audit rows untouched).
+`aaa.securityEvents.acknowledge` sets `acknowledged_by/at`;
+re-acknowledge updates the marker (latest wins). The bridge drains
+engine stderr through a rotating log (D-20: 10 MiB, keep 5 files;
+rotation never touches the audit chain) and runs a heartbeat /
+watchdog (A-D5): `app.ping` every 30 s while ready (5 s timeout,
+`MOLECULE_HEARTBEAT_MS` override for tests); a missed heartbeat
+kills the wedged child first, then one automatic restart, then the
+honest down state. The Recovery page is rewritten as the honest
+admin-assisted flow (the simulated code-based reset is removed);
+a new Change Password page (`/change-password`) covers the pending
+and current-session modes; the Users page gains Delete / Reset
+password / Reset MFA actions and a must-change badge; the Security
+Events page gains per-event Acknowledge with who/when.
+
+**Defects found by the Step 13 work and fixed in the build:**
+(1) DEK silent re-key on corrupt key material (fail-closed now);
+(2) last-admin Admin-role removal unguarded in `users.update`;
+(3) bridge `auth.changePassword` routing — the pending path returns
+a `LoginResponse` that the old `NULL_RESULT_METHODS` entry would
+have swallowed (dedicated case now: normalise `{"changed": true}`
+to null, pass the `LoginResponse` through); (4) two migration-test
+expectations stale at v15 (`fresh_db_migrates_to_v14…` now v15,
+`event_schemas` count 144 → 148 with the 4 new Step 13 types) and
+one Step 5 integration-test expectation (`envelope_and_schema_registry`
+144 → 148, plus assertions that the new `user_deleted` /
+`password_reset` types are registered) — test expectations, not
+product behaviour.
+
+**Verification:** `cargo test --release` 240 passed, 0 failed;
+clippy / fmt / typecheck / build clean.
+`node scripts/step13-verify.mjs` — 95 checks, 0 failures (Part A
+engine: auth.me, role guard, users.delete + audit retention,
+password-change flow incl. single-use pending + admin-reset
+recovery, acknowledge incl. gate semantics, 61 s lockout-expiry
+wall-clock, log-redaction adversarial, 1000-incident perf smoke,
+search retention/deletion, DEK fail-closed, log rotation; Part B
+headless Electron: change-password page, Users admin actions,
+Security Events acknowledge, ARIA audits, read-only disabled
+actions; Part B2 wedge test: fake engine, exactly one automatic
+restart, no loop, app stays alive). 3 screenshots in
+`docs/screenshots/step13/`, all visually checked. Step 7–12 verify
+scripts re-run engine-only with 0 failures (37 + 108 + 51 + 39 +
+47 + 61). `rust/tests/itsm_step13_tests.rs` — 12 tests; the same
+file on the stashed Step 12 tree: 0 passed, 12 failed (regression
+property verified).
+
+**Open items from Step 13 (not decided here):** OPEN-D22-1 release
+wiring (bridge `resourcesPath` change + config refinement + Fedora
+host trial); OPEN-D22-2 `AppImage`/`rpm` not trial-built on Fedora;
+OPEN-D22-3 signing (unsigned initially); OPEN-D22-4 builder
+dependency weight (244 packages, deprecated transitives);
+OPEN-D22-5 auto-update not enabled. Residual risks R-13-1–R-13-5
+(audit truncation undetectability, audit-outside-transaction
+pattern, no DEK rotation, no live-tenant/host verification,
+OPEN-12-1 un-gating). **Packaging recommendation: adopt
+electron-builder v26, Linux-first (`dir` + `AppImage`, `rpm`
+secondary)** — trial `--linux dir` build succeeded (305 MB
+unpacked; engine binary real +x at `resources/engine/`, answers
+`app.ping`; packaged app boots and renders the login page). No
+packaging dependency was added and no release was cut. The
+consolidated open-items register for the end of the roadmap is in
+the README ("Consolidated open-items register"). OPEN-9-1,
+OPEN-9-2, OPEN-9-3, OPEN-11-1, OPEN-11-2, OPEN-12-1, OPEN-12-2,
+OPEN-7-1–OPEN-7-5, OPEN-8-1, OPEN-13, OPEN-9 unchanged. No live
+Laya inference ran in Step 13.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

@@ -337,7 +337,10 @@ Binding rules (from §18; all RECOMMENDATION until approved):
 | R5 | ML prompt/output injection via record content | Schema validation + no-execution-authority bounds blast radius; injection into *displayed text* remains possible |
 | R6 | Sync-loop / conflict edge cases in a new adapter | Only live-provider testing finds these; sandbox verification cannot cover them |
 | R7 | Attachment malware | No scanner approved; "not scanned" labelling is the honest interim control |
-| R8 | Single observation of an engine wedge (Phase D open item A-D5) | Trigger unknown; ITSM must not add long-running work to the JSON-RPC request path |
+| R8 | Single observation of an engine wedge (Phase D open item A-D5) | **Step 13 (2026-12-01): CLOSED as a detection gap** — a heartbeat/watchdog now pings the engine every 30 s (5 s timeout), kills a wedged child before the one automatic restart, then reports engine-down honestly. The original trigger is still unknown (one unreproduced observation), but a wedge can no longer leave the UI showing stale "ready" for longer than one interval plus timeout. Verified by the wedge test in `scripts/step13-verify.mjs` (Part B2). |
+| R9 | No DEK rotation or escrow (D-17) | **Step 13 (2026-12-01):** rotation stays deferred by user decision. The adjacent catastrophic failure is fixed — a corrupt key no longer silently mints a replacement (startup now refuses) — but DEKs are long-lived and a corrupt key is recovered only from backup, or secrets are lost. |
+| R10 | Audit-chain tail truncation is undetectable | **Step 13 (2026-12-01):** `verifyChain` detects modification, not deletion of rows from the end of the audit table. Deletion requires direct DB access and no method exists for it; file-level backups are the only control. |
+| R11 | Audit calls outside transactions are best-effort | **Step 13 (2026-12-01):** reviewed; low risk (a DB failure fails the operation too) and all new Step 13 methods emit inside the transaction, but the pattern persists in older code. |
 
 ## 13. What this document does not decide
 

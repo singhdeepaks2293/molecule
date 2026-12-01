@@ -1216,6 +1216,15 @@ D-09, and D-11 still resolve here.
 - **Decision (2026-12-01, user decision record):** Deferred — no DEK rotation in ITSM scope, recorded as a known limitation (verified engine gap, not a design choice). If ever wanted: dedicated design + user approval; never folded silently into a step. Logged in Step 13 hardening backlog.
 **Status:** RESOLVED (decided 2026-12-01).
 
+**Step 13 note (2026-12-01):** the catastrophic half of this item
+is fixed without implementing rotation: `load_dek` no longer mints
+a fresh key when stored key material is corrupt/unreadable — it
+fails startup with a clear refusal (see
+`MOLECULE_ITSM_STEP13_HARDENING.md` H2). Rotation itself stays
+deferred per the decision above: no rotation or escrow exists;
+recovery from a corrupt key is backup restore or accepting loss
+of encrypted secrets.
+
 ## D-18 — Plaintext HTTP to local loopback endpoints
 
 - **Question:** may the engine talk plaintext HTTP to
@@ -1267,6 +1276,13 @@ D-09, and D-11 still resolve here.
 - **Decision (2026-12-01, user decision record):** Rotate at 10 MiB, keep 5 files (starting numbers, not measured; revisit at Step 13). Rotation never touches the audit chain — audit lives in SQLite, not the log.
 **Status:** RESOLVED (decided 2026-12-01).
 
+**Step 13 note (2026-12-01):** implemented at the decided numbers
+(rotate at 10 MiB, keep 5 files) in `src/main/log-rotation.ts`,
+wired into `src/main/bridge.ts`; verified by
+`scripts/log-rotation-test.mjs` (13 checks, run inline by
+`scripts/step13-verify.mjs`). Rotation never touches the audit
+chain. The numbers remain the starting point, not measured values.
+
 ## D-21 — Retention / deletion policy defaults
 
 - **Question:** default retention for incidents/changes/audit
@@ -1306,6 +1322,19 @@ D-09, and D-11 still resolve here.
 - **Blocks:** Step 13 / any release.
 - **Decision (2026-12-01, user decision record):** No tool picked now — a Step 13 packaging evaluation is commissioned (electron-builder as leading candidate vs alternatives; signing/notarisation per OS). A pick is required before any release; this is a scheduled evaluation, not an open architecture question.
 **Status:** RESOLVED–PROCESS (decided 2026-12-01; packaging evaluation at Step 13 gates any release).
+
+**Step 13 note (2026-12-01):** evaluation complete — see
+`docs/itsm/MOLECULE_ITSM_PACKAGING_EVALUATION.md`. **Recommendation:
+adopt electron-builder v26, Linux-first (`dir` + `AppImage`,
+`rpm` secondary).** Evidence: a trial `--linux dir` build
+succeeded (305 MB unpacked; engine binary real +x at
+`resources/engine/`, answers `app.ping`; packaged app boots and
+renders the login page). Two follow-ups are required before any
+release: a bridge change (engine lookup in
+`process.resourcesPath` — the packaged app currently starts with
+the engine down) and a config refinement (stop duplicating the
+engine inside `app.asar`). No packaging dependency was added and
+no release was cut; adoption needs a user-approved step.
 
 ## Summary table — Part B (appendix, not §22)
 
