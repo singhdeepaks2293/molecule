@@ -173,7 +173,7 @@ select {
   /* The global search box shrinks to its input; the provider and
      degraded badges move to the results page at this width. */
   .topbar-search {
-    flex-basis: 180px;
+    flex-basis: 200px;
   }
   .topbar-search-provider,
   .topbar-search-degraded {

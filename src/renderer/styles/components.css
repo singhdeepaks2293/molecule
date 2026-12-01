@@ -662,7 +662,11 @@ table.data-table {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex: 0 1 360px;
+  /* Wide enough for the input after the badges + Search button take
+   * their fixed widths (~340px combined). Was 360px: the input was
+   * the only shrinkable item, so it collapsed to ~27px and typed
+   * text was invisible even though the value synced correctly. */
+  flex: 0 1 520px;
   min-width: 0;
 }
 .topbar-search-label {
@@ -674,7 +678,12 @@ table.data-table {
   white-space: nowrap;
 }
 .topbar-search-input {
-  flex: 1 1 auto;
+  /* Basis 0 + width auto: take the space left after the badges and
+   * button. `width: 100%` from .field-input must NOT apply here —
+   * as a flex-basis it made the input start at the full form width
+   * and then shrink to ~27px as the only shrinkable item. */
+  flex: 1 1 0;
+  width: auto;
   min-width: 0;
 }
 .topbar-search-provider,

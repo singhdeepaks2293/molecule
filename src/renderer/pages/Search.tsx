@@ -359,7 +359,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
           </Button>
           <Button onClick={clearFilters}>Clear</Button>
         </div>
-        {searched && !loading ? (
+        {searched && !loading && !error ? (
           <p className="form-note" style={{ marginBottom: 0 }}>
             {total} result{total === 1 ? "" : "s"} match
             {filtersActive ? " the current filters" : ""}.
