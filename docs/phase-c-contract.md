@@ -1075,7 +1075,13 @@ against exactly these names.
   `require_any([events:manage, itsm.incident:write])` — Operator keeps
   the Step 2 dispatch ability; retry/discard/replay are strictly
   `events:manage`. `outbox_list` keeps the Step 2 bare-array return
-  shape; `events.list` (new) returns `{events, limit, offset}`.
+  shape; `events.list` (new) returns `{events, total, limit, offset}`
+  where `total` is the filter-wide match count (added in the
+  verification pass, 2026-12-01); the `module` filter maps documented
+  module names to event-type prefixes (`itsm` → `itsm.%`, `security` →
+  `molecule.security.%`, `network` → `molecule.network.%`, `aaa` →
+  `molecule.security.%` OR `molecule.network.%`, `secrets` →
+  `molecule.security.secret_%`; unknown values keep prefix-match).
 - **ECA rules engine (in-engine, ITSM aggregates only).** Tables
   `eca_rules` (id, name, version, trigger_event_type, condition_json,
   actions_json, enabled, created_by, created_at, updated_at),
@@ -1164,24 +1170,28 @@ against exactly these names.
   `causation` parameter (see ECA above); `events.schema.get` returns
   the family ∪ `COMMON_KEYS` field union (`declared_fields`), not just
   the family slice.
-- **Verification (2026-12-01, Track A):** `cargo test --release` —
-  115 passed (43 unit + 14 engine + 23 change + 22 step4 + 13 new
-  Step 5 integration tests in `rust/tests/itsm_step5_tests.rs`:
+- **Verification (2026-12-01, Track A + coordinator pass):** `cargo test --release` —
+  117 passed (43 unit + 14 engine + 23 change + 22 step4 + 15 Step 5
+  integration tests in `rust/tests/itsm_step5_tests.rs`:
   envelope + registry, per-aggregate ordering, atomicity, AAA
   checklist, lockout, all 4 seed rules, negative firing, loop guard,
   rules CRUD/validation/dry-run, Kafka honesty, DLQ/retry/discard/
-  replay); `cargo clippy --release --all-targets` — zero warnings;
-  `cargo fmt --check` — clean; `npm run typecheck` — **fails ONLY on
-  two Track C preview literals in `src/renderer/lib/api.ts`
-  (`PREVIEW_OUTBOX_STATUS` line 1016, `dispatchOutbox` fallback line
-  1521) that lack the new required `OutboxStatus`/`OutboxDispatchResult`
-  fields (`perConsumerPending`, `deadLetterDeliveries`, `deadLettered`,
-  `perConsumer`) — Track C-owned file, one-line fix each, untouched by
-  Track A**; `npm run build` fails at the same `tsc` step for the same
-  reason. The Step 5 `events.*` / outbox / ECA / Kafka preload
+  replay, plus `events_list_total_and_module_mapping` and
+  `rules_get_returns_recent_runs`); `cargo clippy --release --all-targets` — zero warnings;
+  `cargo fmt --check` — clean; `npm run typecheck` and `npm run build` —
+  **pass** after the coordinator fixed the two Track C preview literals
+  (`PREVIEW_OUTBOX_STATUS`, `dispatchOutbox` fallback in
+  `src/renderer/lib/api.ts`). The Step 5 `events.*` / outbox / ECA / Kafka preload
   pass-throughs typecheck; Track C's `Step5Bridge` names were matched
   (`replayOutbox`, rule methods take `ruleId`, `updateEcaRule` does not
-  rename — the engine takes `ruleId`, not `id`).
+  rename — the engine takes `ruleId`, not `id`). Coordinator's own stdio
+  smoke test (fresh throwaway dir): admin 37 permissions, schema
+  registry 141 types, Kafka `not-configured`, 4 seed rules, login
+  success/failure events, incident → ECA rule 1 run recorded with
+  `sla.evaluate: 2 target(s)`, DLQ discard → retry → discard, audit
+  chain valid, clean exit 0; fresh DB migrates to v7 with
+  `event_deliveries` / `eca_rules` / `eca_rule_runs` / `kafka_config`
+  present.
 - **Open items / honest limits (Step 5):**
   - Chain-depth guard (max 5) is enforced in `run_eca_rules` but is NOT
     reachable with the two Step 5 action types (each rule fires at most
@@ -1200,6 +1210,35 @@ against exactly these names.
   - The `OutboxEvent` TypeScript type is camelCase while the engine
     envelope is snake_case (Step 2 heritage) — see envelope bullet.
   - Step 2 "no dead-letter producer" open item: **CLOSED** by this step.
+- **Verification reconciliation (2026-12-01, coordinator pass):** the
+  two Track C preview literals that blocked `npm run typecheck`/`build`
+  were fixed (`PREVIEW_OUTBOX_STATUS` gains `perConsumerPending: {}` +
+  `deadLetterDeliveries: 0`; `dispatchOutbox` preview gains
+  `deadLettered: []` + `perConsumer: {}`) — both gates now pass.
+  `events.list` gained the filter-wide `total` and the module-name →
+  prefix mapping above (regression tests
+  `events_list_total_and_module_mapping`,
+  `rules_get_returns_recent_runs` in `rust/tests/itsm_step5_tests.rs`;
+  115 → 117 tests). `events.rules.get` now returns `recentRuns`
+  (latest 10 from `eca_rule_runs`, newest first) as the brief specified.
+  `events.rules.test` gates on `events:read`, not the brief's
+  `events:manage` — the engine implements the read gate (a dry-run
+  executes nothing) and the UI was aligned to it; recorded here as an
+  accepted deviation. `events.rules.update` takes no `version` and
+  cannot rename (engine bumps the version) — accepted deviation,
+  recorded here. The ECA design note's "notification sink does not
+  exist" caveat was WRONG and corrected: `notification.send` emits
+  `itsm.notification.sent` into the outbox with `causation_id` (verified
+  in `rust/src/events.rs` and by a live DLQ probe); rules 2–4 execute.
+  Matrix OPEN-11/12/19 closed by implementation evidence (approved
+  payload carries `scheduledStart`, `exists` treats null as absent;
+  only `itsm.sla.breached` is emitted; `itsm.knowledge.publish` emits
+  `itsm.knowledge.published`); OPEN-10 narrowed to fan-out/inbox.
+  `itsm.notification.*` still has no Kafka topic (§11 assigns none) —
+  with a broker configured, notification deliveries dead-letter
+  terminally; needs a topic decision (add
+  `molecule.itsm.notifications.v1` vs exclude notification events from
+  Kafka) — open item, behaviour kept visible rather than silenced.
 
 TypeScript types for all of the above live in `src/shared/ipc.ts`
 (`EventSchema`, `EventsListResponse`, `DlqEntry`, `EcaRule`,

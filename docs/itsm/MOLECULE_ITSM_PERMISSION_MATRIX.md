@@ -674,23 +674,9 @@ not rewritten.
   replay under `service:admin`, Kafka configuration under
   `integration:admin`, rule administration under a to-be-named
   permission.
-- **OPEN-10 — Notification sink for ECA seed rules 2–4.** No
-  `notification.send` method, store, channel, or permission exists
-  (verified 2026-12-01). Track A to define the sink and the proposed
-  `itsm.notification:send` permission. Until defined, seed rules
-  2–4 record `skipped: notification-sink-unavailable`. Detail:
-  `MOLECULE_ITSM_ECA_DESIGN_NOTE.md` §§1.4, 5, 8.
-- **OPEN-11 — Rule 3's "no scheduled window" condition source.**
-  The `itsm.change.approved` payload carries no scheduling data.
-  Decide: (a) rule engine fetches the change record at fire time
-  (needs a scoped read for `system:eca`), or (b) extend the
-  `itsm.change.approved` payload with `scheduled_window`. Detail:
-  ECA note §§5 (rule 3), 8.
-- **OPEN-12 — `itsm.sla.breached` vs `itsm.incident.sla_breached`.**
-  Catalogue §3 and §8 name the same fact differently; the Step 4
-  contract says `itsm.sla.evaluate` emits `itsm.sla.breached`. Track
-  A to confirm exactly one is emitted. Detail: ECA note §§5
-  (rule 2), 8.
+- **OPEN-10 — Notification fan-out for ECA seed rules 2–4 (narrowed by verification, 2026-12-01).** `notification.send` exists as a Step 5 ECA action type emitting `itsm.notification.sent` into the outbox (event-only, per the Domain Model); rules 2–4 execute. Still undecided: whether group references (`payload.assignmentGroup`) should be expanded to individual members, whether an in-app inbox or delivery channel should consume `itsm.notification.sent`, and whether a standalone `itsm.notification:send` permission is needed (the action runs as `system:eca`, internal to the engine). Until decided, a notification names its recipient reference but fans out to nobody beyond the event stream. Detail: `MOLECULE_ITSM_ECA_DESIGN_NOTE.md` §§1.4, 5, 8.
+- **OPEN-11 — Rule 3's "no scheduled window" condition source — RESOLVED by implementation (verification, 2026-12-01).** The `itsm.change.approved` payload DOES carry `scheduledStart` (null when unscheduled; `rust/src/itsm.rs` decide-approval emission), and the ECA `exists` operator treats JSON null as absent, so seed rule 3 fires exactly for unscheduled approvals. No fetch-at-fire-time and no payload extension needed. Detail: ECA note §§5 (rule 3), 8.
+- **OPEN-12 — `itsm.sla.breached` vs `itsm.incident.sla_breached` — RESOLVED by implementation (verification, 2026-12-01).** The engine emits exactly one: `itsm.sla.breached` (`rust/src/itsm_step4.rs` SLA evaluation); no code path emits `itsm.incident.sla_breached` — the catalogue §3 name is a registered-but-never-emitted alias (it remains seeded in `event_schemas` but fires never; seed rule 2 triggers on `itsm.sla.breached`). Follow-up (not done here): mark the alias superseded in the registry / catalogue. Detail: ECA note §§5 (rule 2), 8.
 - **OPEN-13 — Kafka client crate pick.** **RECOMMENDATION (not a
   decision):** `rdkafka =0.39.0` behind the `kafka` feature flag.
   Needs the user's explicit approval under the "no dependency
@@ -716,11 +702,7 @@ not rewritten.
   soft-delete reuses `itsm.record:delete` or gates on
   `events:manage` (interim position: `events:manage`, §7.3).
   Detail: ECA note §§6.1, 8.
-- **OPEN-19 — `itsm.knowledge.published` emission.** Catalogue §8
-  marks the event "(proposed)"; the Step 4 `itsm.knowledge.publish`
-  method exists. Track A to confirm the method emits an event of
-  exactly this name (ECA seed rule 4's trigger depends on it).
-  Detail: ECA note §§5 (rule 4), 8, 9.
+- **OPEN-19 — `itsm.knowledge.published` emission — RESOLVED (verification, 2026-12-01).** `itsm.knowledge.publish` DOES emit `itsm.knowledge.published` (`rust/src/itsm_step4.rs`, payload carries `authorId` + `linkedRecordIds` — exactly what seed rule 4's recipients resolve from). Detail: ECA note §§5 (rule 4), 8, 9.
 - **OPEN-20 — `events:read` vs. record `:read` for payload
   inspection.** Recommendation: inspecting an outbox payload
   additionally requires the owning record's `:read` permission

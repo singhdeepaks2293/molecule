@@ -137,18 +137,28 @@ notification method exists in the engine today** — verified
 2026-12-01 by searching `rust/src/*.rs` and `docs/phase-c-contract.md`:
 the only notification mentions are the Architecture §7.2 worked
 example's `itsm.notification.sent` event name and the Catalogue's
-"notification service" as a typical consumer. There is no
-`itsm.notification.send` method, no notification store, no delivery
-channel, and no `itsm.notification:send` permission.
+"notification service" as a typical consumer.
 
-Consequence (§1.4): rules 2–4 are defined now so their trigger /
-condition / recipient semantics are settled, but they cannot execute
-until Track A defines the notification sink (in-app notification
-record vs. event-only emission, delivery channels, recipient
-resolution for "assignment group + manager refs"). Until then their
-runs record `skipped: notification-sink-unavailable` — never a
-silent success, never a faked delivery. Rule 1 is fully executable
-from Step 5 because `itsm.sla.evaluate` already exists.
+**Correction (verification, 2026-12-01):** Track A implemented
+`notification.send` as a Step 5 ECA action type: it resolves
+recipients from `payload.*` paths in the triggering event and emits
+one `itsm.notification.sent` event per recipient into the outbox,
+with `causation_id` set to the triggering event and the same
+`correlation_id` (verified in `rust/src/events.rs` and by a live
+DLQ probe: a `notification.send` rule produced `itsm.notification.sent`
+events). The sink is event-only emission, per the Domain Model
+("notification is an outbox event, not an in-app-only toast") — there
+is deliberately no separate notification store, no delivery channel,
+and no standalone `itsm.notification:send` permission; the action
+runs as the `system:eca` service identity, internal to the engine.
+**Rules 2–4 therefore execute in Step 5.** What remains open
+(OPEN-10, narrowed): group references are named, not expanded —
+`payload.assignmentGroup` names a group but nothing fans the
+notification out to individual members yet, and no in-app inbox or
+delivery channel consumes `itsm.notification.sent` yet; the event
+is the record, and future consumers (ES indexer, Laya) read it
+from the stream. Rule 1 is fully executable from Step 5 because
+`itsm.sla.evaluate` already exists.
 
 ## 2. Max chain depth = 5 (DECIDED by this note — S-11 deliverable)
 
@@ -335,10 +345,9 @@ read-or-notify only — no record writes, no approvals, no device
 actions, no state transitions. The blast radius of a seed rule firing
 is one SLA evaluation or one notification, both auditable (§6.3).
 Disabling is per-rule by an Admin (§6.2, §6.4); nothing about the defaults
-prevents that. **Caveat (§1.4):** rules 2–4 cannot execute until the
-notification sink exists; until then they are enabled but their runs
-record `skipped: notification-sink-unavailable`. Rule 1 is fully
-executable from Step 5.
+prevents that. All four rules execute in Step 5 (see the §1.4
+correction: `notification.send` emits `itsm.notification.sent`
+events; there is no separate sink to wait for).
 
 ### Rule 1 — `seed.sla-evaluate-on-incident-created`
 
@@ -443,7 +452,7 @@ record containing, at minimum:
 | `rule_id` / `rule_version` | Which definition ran |
 | `triggering_event_id` / `triggering_event_type` | The delivered event that caused the evaluation |
 | `condition_result` | `true` / `false` / `not-evaluated` (unconditional rule) / `unresolvable` (OPEN-11 case) + the clause that decided it, where applicable |
-| `action_outcomes` | Per action: `succeeded` / `failed` / `skipped` (+ reason code: `max-chain-depth`, `loop-guard`, `notification-sink-unavailable`, `permission-denied`, …) and the `event_id` of any event the action emitted |
+| `action_outcomes` | Per action: `succeeded` / `failed` / `skipped` (+ reason code: `max-chain-depth`, `loop-guard`, `no-recipients-resolved`, `permission-denied`, …) and the `event_id` of any event the action emitted |
 | `depth_at_fire` | Chain depth at which the rule fired (or would have fired) |
 | `duration_ms` | Evaluation + action time |
 | `actor` | Always `system:eca` for the actions; the triggering event's actor is recorded separately and never conflated with it |
@@ -492,15 +501,7 @@ action does not silently vanish — it retries per Consumer Contract
 
 ## 8. Open items (this note)
 
-- **OPEN-10 — Notification sink for seed rules 2–4.** No
-  `notification.send` method, store, channel, or permission exists
-  (verified §1.4). Track A to define: in-app notification record
-  vs. event-only emission; recipient resolution for groups/manager
-  refs; the proposed `itsm.notification:send` permission (name to
-  confirm); and whether notification delivery failures retry or
-  dead-letter. Until defined, rules 2–4 record
-  `skipped: notification-sink-unavailable`. (Also recorded in the
-  Permission Matrix, Step 5 section.)
+- **OPEN-10 — Notification fan-out for seed rules 2–4 (narrowed by verification, 2026-12-01).** `notification.send` exists as an ECA action type emitting `itsm.notification.sent` into the outbox (event-only, per the Domain Model); rules 2–4 execute. What is still undecided: whether group references (`payload.assignmentGroup`) should be expanded to individual members, whether an in-app inbox or delivery channel should consume `itsm.notification.sent`, and whether a standalone `itsm.notification:send` permission is needed (the action currently runs as `system:eca`, internal to the engine). Until decided, a notification names its recipient reference but fans out to nobody beyond the event stream. (Also recorded in the Permission Matrix, Step 5 section.)
 - **OPEN-11 — Rule 3's "no scheduled window" condition source.**
   The `itsm.change.approved` payload carries no scheduling data
   (Catalogue §4). Decide: (a) rule engine fetches the change record
