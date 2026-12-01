@@ -4,8 +4,12 @@ import {
   Button,
   PageHeader,
   Select,
+  TextField,
+  Textarea,
+  ValidationSummary,
 } from "../components/primitives";
 import {
+  Dialog,
   ErrorState,
   LoadingState,
   Skeleton,
@@ -15,25 +19,65 @@ import {
   hasPermission,
   isDesignPreview,
 } from "../lib/api";
+import { useToast } from "../lib/toast";
+import { required, useForm } from "../lib/forms";
 import { navigate } from "../lib/router";
-import type { ApiError, ChangeCalendarEntry, ChangeCalendarEntryKind } from "../../shared/ipc";
+import type {
+  ApiError,
+  Change,
+  ChangeCalendarEntry,
+  ChangeCalendarEntryKind,
+  ChangeCalendarResult,
+  ChangeConflict,
+} from "../../shared/ipc";
 import {
   PERM_CHANGE_READ,
+  PERM_CHANGE_WRITE,
   changeCalendarKindLabel,
+  changeConflictKindLabel,
   formatDateTime,
+  parseIds,
 } from "../lib/itsm";
 
 type View = "day" | "week" | "month";
 
-const KIND_FILTERS: Array<ChangeCalendarEntryKind | "all"> = [
+/** Display kinds: the engine's three calendar-entry kinds, plus
+ *  changes themselves, plus approval deadlines derived from pending
+ *  approvals (see buildDisplayEntries). There is no CAB schedule in
+ *  the engine — the UI never invents one. */
+type DisplayKind = "change" | "maintenance" | "blackout" | "freeze" | "approval-deadline";
+
+interface DisplayEntry {
+  id: string;
+  kind: DisplayKind;
+  title: string;
+  start: string;
+  end: string;
+  timezone?: string;
+  changeNumber?: string;
+  changeId?: string;
+  detail?: string;
+}
+
+const KIND_FILTERS: Array<DisplayKind | "all"> = [
   "all",
   "change",
-  "maintenance-window",
+  "maintenance",
   "blackout",
   "freeze",
-  "cab-meeting",
   "approval-deadline",
 ];
+
+function displayKindLabel(kind: DisplayKind): string {
+  switch (kind) {
+    case "change":
+      return "Change";
+    case "approval-deadline":
+      return "Approval deadline";
+    default:
+      return changeCalendarKindLabel(kind);
+  }
+}
 
 function startOfDay(d: Date): Date {
   const out = new Date(d);
@@ -97,18 +141,16 @@ function shiftAnchor(view: View, anchor: Date, delta: number): Date {
 }
 
 function kindTone(
-  kind: ChangeCalendarEntryKind,
+  kind: DisplayKind,
 ): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (kind) {
     case "change":
       return "info";
-    case "maintenance-window":
+    case "maintenance":
       return "ok";
     case "blackout":
     case "freeze":
       return "danger";
-    case "cab-meeting":
-      return "warning";
     case "approval-deadline":
       return "warning";
     default:
@@ -116,8 +158,82 @@ function kindTone(
   }
 }
 
-function EntryLink({ entry }: { entry: ChangeCalendarEntry }) {
-  const label = entry.changeNumber ?? entry.title;
+/** Flatten a ChangeCalendarResult into display entries. Approval
+ *  deadlines are derived, not invented: a pending approval's
+ *  expiresAt is a real deadline the engine recorded. CAB meetings
+ *  are not in the engine result, so none are shown. */
+function buildDisplayEntries(result: ChangeCalendarResult): DisplayEntry[] {
+  const out: DisplayEntry[] = [];
+  for (const change of result.changes) {
+    if (!change.scheduledStart || !change.scheduledEnd) continue;
+    out.push({
+      id: `change-${change.id}`,
+      kind: "change",
+      title: `${change.number} — ${change.title}`,
+      start: change.scheduledStart,
+      end: change.scheduledEnd,
+      timezone: change.windowTimezone ?? undefined,
+      changeNumber: change.number,
+      changeId: change.id,
+      detail: `${change.changeType} · ${change.lifecycleState}`,
+    });
+    const approval = change.approval;
+    if (
+      change.approvalState === "pending" &&
+      approval?.expiresAt
+    ) {
+      out.push({
+        id: `deadline-${change.id}`,
+        kind: "approval-deadline",
+        title: `Approval deadline — ${change.number}`,
+        start: approval.expiresAt,
+        end: approval.expiresAt,
+        timezone: change.windowTimezone ?? undefined,
+        changeNumber: change.number,
+        changeId: change.id,
+        detail: `${changePolicyType(change)} · deciders: ${approval.deciders.join(", ") || "none"}`,
+      });
+    }
+  }
+  const addEntry = (
+    entry: ChangeCalendarEntry,
+    kind: "maintenance" | "blackout" | "freeze",
+  ) => {
+    out.push({
+      id: `entry-${entry.id}`,
+      kind,
+      title: entry.name,
+      start: entry.start,
+      end: entry.end,
+      timezone: entry.timezone,
+      detail: [
+        entry.reason ? `Reason: ${entry.reason}` : "",
+        entry.ciScope.length > 0 ? `CI scope: ${entry.ciScope.join(", ")}` : "",
+        entry.owner ? `Owner: ${entry.owner}` : "",
+        entry.active ? "" : "Inactive",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    });
+  };
+  result.maintenanceWindows.forEach((e) => addEntry(e, "maintenance"));
+  result.blackoutPeriods.forEach((e) => addEntry(e, "blackout"));
+  result.freezePeriods.forEach((e) => addEntry(e, "freeze"));
+  return out;
+}
+
+function changePolicyType(change: Change): string {
+  const t = change.approval?.policyType;
+  return t === "single"
+    ? "Single approval"
+    : t === "sequential"
+      ? "Sequential approval"
+      : t === "parallel"
+        ? "Parallel approval"
+        : "Approval";
+}
+
+function EntryLink({ entry }: { entry: DisplayEntry }) {
   if (entry.changeNumber) {
     return (
       <button
@@ -125,7 +241,7 @@ function EntryLink({ entry }: { entry: ChangeCalendarEntry }) {
         className="link-button mono"
         onClick={() => navigate(`/app/changes/${entry.changeNumber}`)}
       >
-        {label}
+        {entry.title}
       </button>
     );
   }
@@ -134,22 +250,24 @@ function EntryLink({ entry }: { entry: ChangeCalendarEntry }) {
 
 /**
  * Change calendar (Step 3, change doc §7). A view over scheduled
- * changes (and maintenance windows), not a separate record type:
- * every change with a scheduled window appears on it. Maintenance
- * windows, blackout/freeze periods, CAB meetings and approval
- * deadlines appear only where the engine reports them — the UI never
- * invents one. CI/service overlays appear only where references
- * exist (no CMDB yet — none is invented).
+ * changes and the engine's maintenance/blackout/freeze entries, plus
+ * approval deadlines derived from pending approvals. The calendar is
+ * a view over what the engine reports — it never invents an entry.
+ * CI/service overlays appear only where references exist (no CMDB
+ * yet — none is invented).
  */
 export function ChangeCalendarPage() {
+  const { notify } = useToast();
   const [view, setView] = useState<View>("month");
   const [anchor, setAnchor] = useState<Date>(() => new Date());
-  const [entries, setEntries] = useState<ChangeCalendarEntry[]>([]);
+  const [result, setResult] = useState<ChangeCalendarResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [kindFilter, setKindFilter] = useState<string>("all");
+  const [showAddEntry, setShowAddEntry] = useState(false);
 
   const canRead = isDesignPreview || hasPermission(PERM_CHANGE_READ);
+  const canWrite = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
   const [from, to] = useMemo(() => rangeFor(view, anchor), [view, anchor]);
 
   const load = useCallback(async () => {
@@ -164,7 +282,7 @@ export function ChangeCalendarPage() {
       setLoading(false);
       return;
     }
-    setEntries(res.data);
+    setResult(res.data);
     setLoading(false);
   }, [from, to]);
 
@@ -172,10 +290,12 @@ export function ChangeCalendarPage() {
     void load();
   }, [load]);
 
-  // Design preview: the wrapper returns the labelled preview rows
-  // only when there is no session; in the app the preview session
-  // still goes through listChangeCalendar, whose preview value is
-  // PREVIEW_CALENDAR_ENTRIES. Filter them to the visible range.
+  const entries = useMemo(
+    () => (result ? buildDisplayEntries(result) : []),
+    [result],
+  );
+  const conflicts = useMemo(() => result?.conflicts ?? [], [result]);
+
   const visibleEntries = useMemo(() => {
     const inRange = entries.filter((e) => {
       const start = new Date(e.start);
@@ -196,14 +316,19 @@ export function ChangeCalendarPage() {
     [entries],
   );
   const missingKinds = (
-    [
-      "maintenance-window",
-      "blackout",
-      "freeze",
-      "cab-meeting",
-      "approval-deadline",
-    ] as ChangeCalendarEntryKind[]
+    ["maintenance", "blackout", "freeze"] as const
   ).filter((k) => !kindsPresent.has(k));
+
+  /** A conflict record names the *other* side; a change entry is
+   *  flagged when it is that other side (by id or number). The full
+   *  conflict list is shown above the grid, so nothing is hidden
+   *  when attribution is ambiguous. */
+  const hasConflict = (entry: DisplayEntry): boolean =>
+    conflicts.some(
+      (c) =>
+        (entry.changeId && c.otherId === entry.changeId) ||
+        (entry.changeNumber && c.otherNumber === entry.changeNumber),
+    );
 
   const days: Date[] = useMemo(() => {
     if (view === "day") return [startOfDay(anchor)];
@@ -217,7 +342,7 @@ export function ChangeCalendarPage() {
     return out;
   }, [view, anchor]);
 
-  const entriesForDay = (day: Date): ChangeCalendarEntry[] => {
+  const entriesForDay = (day: Date): DisplayEntry[] => {
     const dayStart = startOfDay(day);
     const dayEnd = addDays(dayStart, 1);
     return visibleEntries.filter((e) => {
@@ -236,13 +361,54 @@ export function ChangeCalendarPage() {
     );
   };
 
+  const addEntry = async (req: {
+    kind: ChangeCalendarEntryKind;
+    name: string;
+    start: string;
+    end: string;
+    timezone: string;
+    ciScope: string[];
+    owner: string;
+    reason: string;
+  }) => {
+    if (isDesignPreview) {
+      notify("success", "Preview only — no backend change was made");
+      setShowAddEntry(false);
+      return;
+    }
+    const res = await getApi().addChangeCalendarEntry({
+      kind: req.kind,
+      name: req.name,
+      start: req.start,
+      end: req.end,
+      timezone: req.timezone,
+      ciScope: req.ciScope,
+      owner: req.owner || undefined,
+      reason: req.reason || undefined,
+    });
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify("success", `Calendar entry “${req.name}” added.`);
+    setShowAddEntry(false);
+    await load();
+  };
+
   return (
     <div>
       <PageHeader
         title="Change calendar"
-        description="Scheduled changes, maintenance windows, blackout and freeze periods, CAB meetings and approval deadlines. The calendar is a view over what the engine reports — it never invents an entry."
+        description="Scheduled changes, maintenance windows, blackout and freeze periods, and approval deadlines. The calendar is a view over what the engine reports — it never invents an entry. The engine reports no CAB schedule, so none is shown."
         actions={
-          <Button onClick={() => setAnchor(new Date())}>Today</Button>
+          <>
+            <Button onClick={() => setAnchor(new Date())}>Today</Button>
+            {canWrite ? (
+              <Button variant="primary" onClick={() => setShowAddEntry(true)}>
+                Add calendar entry
+              </Button>
+            ) : null}
+          </>
         }
       />
       {isDesignPreview ? (
@@ -310,22 +476,51 @@ export function ChangeCalendarPage() {
               label="Show"
               options={KIND_FILTERS.map((k) => ({
                 value: k,
-                label: k === "all" ? "All kinds" : changeCalendarKindLabel(k),
+                label: k === "all" ? "All kinds" : displayKindLabel(k),
               }))}
               value={kindFilter}
               onChange={(e) => setKindFilter(e.target.value)}
             />
           </div>
 
+          {conflicts.length > 0 ? (
+            <div style={{ marginBottom: 12 }}>
+              <p className="field-error" role="alert">
+                {conflicts.length} conflict
+                {conflicts.length === 1 ? "" : "s"} reported in this range:
+              </p>
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {conflicts.map((c: ChangeConflict) => (
+                  <li key={c.id}>
+                    {changeConflictKindLabel(c.kind)}
+                    {c.otherNumber ? ` with ${c.otherNumber}` : ""} ·{" "}
+                    {formatDateTime(c.overlapStart)} →{" "}
+                    {formatDateTime(c.overlapEnd)} · {c.state}
+                    {c.sharedCiIds.length > 0 ? (
+                      <>
+                        <br />
+                        <span className="form-note">
+                          Shared CIs: {c.sharedCiIds.join(", ")}
+                        </span>
+                      </>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
           {visibleEntries.length === 0 ? (
             <p className="form-note">
               No calendar entries in this range. Changes with a scheduled
-              window appear here automatically.
+              window appear here automatically; unscheduled changes do
+              not.
             </p>
           ) : null}
           {missingKinds.length > 0 && visibleEntries.length > 0 ? (
             <p className="form-note" role="note">
-              No {missingKinds.map((k) => changeCalendarKindLabel(k)).join(", ")}{" "}
+              No{" "}
+              {missingKinds.map((k) => changeCalendarKindLabel(k)).join(", ")}{" "}
               registered in this range — the calendar shows only what the
               engine reports, and no CI/service overlay exists because
               there is no CMDB yet.
@@ -338,11 +533,12 @@ export function ChangeCalendarPage() {
                 <li key={e.id} style={{ marginBottom: 12 }}>
                   <p style={{ margin: "0 0 4px" }}>
                     <Badge tone={kindTone(e.kind)}>
-                      {changeCalendarKindLabel(e.kind)}
+                      {displayKindLabel(e.kind)}
                     </Badge>{" "}
-                    {e.hasConflict ? <Badge tone="danger">Conflict</Badge> : null}{" "}
+                    {hasConflict(e) ? <Badge tone="danger">Conflict</Badge> : null}{" "}
                     <span className="form-note">
-                      {formatDateTime(e.start)} → {formatDateTime(e.end)}
+                      {formatDateTime(e.start)}
+                      {e.end !== e.start ? ` → ${formatDateTime(e.end)}` : ""}
                       {e.timezone ? ` (${e.timezone})` : ""}
                     </span>
                   </p>
@@ -362,7 +558,7 @@ export function ChangeCalendarPage() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: `repeat(${view === "week" ? 7 : 7}, 1fr)`,
+                gridTemplateColumns: "repeat(7, 1fr)",
                 gap: 4,
               }}
             >
@@ -407,7 +603,7 @@ export function ChangeCalendarPage() {
                         }}
                         title={e.title}
                       >
-                        {e.hasConflict ? "⚠ " : ""}
+                        {hasConflict(e) ? "⚠ " : ""}
                         <EntryLink entry={e} />
                       </div>
                     ))}
@@ -424,10 +620,148 @@ export function ChangeCalendarPage() {
           <p className="form-note">
             Clicking a change entry opens the change. Conflict indicators
             (⚠) mark entries the engine reports a conflict for; the
-            conflict itself is shown on the change detail page.
+            full conflict list is shown above the grid.
           </p>
         </div>
       )}
+      {showAddEntry ? (
+        <AddCalendarEntryDialog
+          onClose={() => setShowAddEntry(false)}
+          onSubmit={addEntry}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function AddCalendarEntryDialog({
+  onClose,
+  onSubmit,
+}: {
+  onClose: () => void;
+  onSubmit: (req: {
+    kind: ChangeCalendarEntryKind;
+    name: string;
+    start: string;
+    end: string;
+    timezone: string;
+    ciScope: string[];
+    owner: string;
+    reason: string;
+  }) => void;
+}) {
+  const form = useForm<{
+    kind: string;
+    name: string;
+    start: string;
+    end: string;
+    timezone: string;
+    ciScope: string;
+    owner: string;
+    reason: string;
+  }>({
+    initialValues: {
+      kind: "maintenance",
+      name: "",
+      start: "",
+      end: "",
+      timezone: "UTC",
+      ciScope: "",
+      owner: "",
+      reason: "",
+    },
+    fields: {
+      kind: { label: "Kind", id: "cal-kind" },
+      name: { label: "Name", id: "cal-name" },
+      start: { label: "Start", id: "cal-start" },
+      end: { label: "End", id: "cal-end" },
+      timezone: { label: "Timezone", id: "cal-tz" },
+      ciScope: { label: "CI scope", id: "cal-ci" },
+      owner: { label: "Owner", id: "cal-owner" },
+      reason: { label: "Reason", id: "cal-reason" },
+    },
+    validators: {
+      name: required("A name is required."),
+      start: required("A start is required."),
+      end: required("An end is required."),
+      timezone: required("A timezone is required."),
+    },
+    onSubmit: (v) => {
+      const start = new Date(v.start);
+      const end = new Date(v.end);
+      if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end <= start) {
+        return;
+      }
+      onSubmit({
+        kind: v.kind as ChangeCalendarEntryKind,
+        name: v.name.trim(),
+        start: start.toISOString(),
+        end: end.toISOString(),
+        timezone: v.timezone.trim(),
+        ciScope: parseIds(v.ciScope),
+        owner: v.owner.trim(),
+        reason: v.reason.trim(),
+      });
+    },
+  });
+  const startMs = form.values.start ? new Date(form.values.start).getTime() : NaN;
+  const endMs = form.values.end ? new Date(form.values.end).getTime() : NaN;
+  const windowInvalid =
+    !Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs <= startMs;
+  return (
+    <Dialog title="Add calendar entry" onClose={onClose}>
+      <p className="form-note">
+        Maintenance windows, blackout and freeze periods are what
+        conflict checks refuse or override against. A freeze or
+        blackout overlap is a hard refusal for scheduling; a
+        maintenance overlap can be overridden with a reason.
+      </p>
+      <form onSubmit={form.handleSubmit} noValidate>
+        <ValidationSummary errors={form.errorList} />
+        <Select
+          label="Kind"
+          options={[
+            { value: "maintenance", label: "Maintenance window" },
+            { value: "blackout", label: "Blackout" },
+            { value: "freeze", label: "Freeze" },
+          ]}
+          {...form.fieldProps("kind")}
+        />
+        <TextField label="Name" required {...form.fieldProps("name")} />
+        <TextField label="Start" required type="datetime-local" {...form.fieldProps("start")} />
+        <TextField label="End" required type="datetime-local" {...form.fieldProps("end")} />
+        {windowInvalid ? (
+          <p className="field-error" role="alert">
+            The end must be after the start.
+          </p>
+        ) : null}
+        <TextField
+          label="Timezone"
+          required
+          hint="IANA timezone name, e.g. UTC or Asia/Kolkata."
+          {...form.fieldProps("timezone")}
+        />
+        <TextField
+          label="CI scope"
+          hint="Comma-separated free-text CI references this entry covers. Empty means all CIs."
+          {...form.fieldProps("ciScope")}
+        />
+        <TextField label="Owner" hint="Optional." {...form.fieldProps("owner")} />
+        <Textarea
+          label="Reason"
+          hint="Optional. Why this window exists."
+          rows={2}
+          {...form.fieldProps("reason")}
+        />
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <Button type="button" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" type="submit" loading={form.isSubmitting} disabled={windowInvalid}>
+            Add entry
+          </Button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

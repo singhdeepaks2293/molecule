@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   PageHeader,
+  Select,
   Textarea,
   ValidationSummary,
 } from "../components/primitives";
@@ -23,11 +24,14 @@ import { useToast } from "../lib/toast";
 import { required, useForm } from "../lib/forms";
 import { navigate } from "../lib/router";
 import type { ApiError, Change } from "../../shared/ipc";
+import type { Role, UserSummary } from "../../shared/ipc";
 import {
   PERM_CHANGE_APPROVE,
   PERM_CHANGE_READ,
   PREVIEW_CHANGES,
   approvalBlockReason,
+  changeApproverUsers,
+  changePolicyTypeLabel,
   changeRiskLabel,
   formatDateTime,
 } from "../lib/itsm";
@@ -53,6 +57,9 @@ export function PendingApprovalsPage() {
     change: Change;
     decision: "approve" | "reject";
   } | null>(null);
+  const [delegateTarget, setDelegateTarget] = useState<Change | null>(null);
+  const [users, setUsers] = useState<UserSummary[]>([]);
+  const [roles, setRoles] = useState<Role[]>([]);
   const [busy, setBusy] = useState(false);
 
   const username = getCurrentSession()?.username ?? "";
@@ -63,7 +70,10 @@ export function PendingApprovalsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const res = await getApi().listChanges({ limit: 100 });
+    // Server-side filter: the engine lists only changes whose
+    // approvalState is pending — no client-side scan of every
+    // change, and no stale pre-Step-3 records leaking in.
+    const res = await getApi().listChanges({ approvalState: "pending", limit: 100 });
     if (!res.ok) {
       setError(res.error);
       setLoading(false);
@@ -73,11 +83,35 @@ export function PendingApprovalsPage() {
     setLoading(false);
   }, []);
 
+  // Approvers are derived from the user/role lists (same as the
+  //  Changes page): active users holding itsm.change:approve.
+  //  A failure here must not fail the queue.
+  const loadApprovers = useCallback(async () => {
+    const api = getApi();
+    const [usersRes, rolesRes] = await Promise.all([
+      api.listUsers(),
+      api.listRoles(),
+    ]);
+    if (usersRes.ok) setUsers(usersRes.data);
+    if (rolesRes.ok) setRoles(rolesRes.data);
+  }, []);
+
+  useEffect(() => {
+    void loadApprovers();
+  }, [loadApprovers]);
+
+  const approvers = useMemo(
+    () => changeApproverUsers(users, roles),
+    [users, roles],
+  );
+
   useEffect(() => {
     void load();
   }, [load]);
 
   const pending = useMemo(
+    // Rows arrive already filtered by the server
+    // (approvalState = pending); filter defensively anyway.
     () => rows.filter((c) => c.approvalState === "pending"),
     [rows],
   );
@@ -100,7 +134,7 @@ export function PendingApprovalsPage() {
     setBusy(true);
     const res = await getApi().decideChangeApproval({
       number: change.number,
-      approvalInstanceId: change.approvalInstance?.id ?? undefined,
+      approvalId: change.approval?.id ?? undefined,
       decision,
       reason,
     });
@@ -114,6 +148,29 @@ export function PendingApprovalsPage() {
       `Change ${change.number} ${decision === "approve" ? "approved" : "rejected"}.`,
     );
     setDecideTarget(null);
+    await load();
+  };
+
+  const delegate = async (delegateTo: string) => {
+    if (!delegateTarget) return;
+    if (isDesignPreview) {
+      notify("success", "Preview only — no backend change was made");
+      setDelegateTarget(null);
+      return;
+    }
+    setBusy(true);
+    const res = await getApi().decideChangeApproval({
+      number: delegateTarget.number,
+      approvalId: delegateTarget.approval?.id ?? undefined,
+      delegateTo,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify("success", `Approval decision on ${delegateTarget.number} delegated to ${delegateTo}.`);
+    setDelegateTarget(null);
     await load();
   };
 
@@ -144,7 +201,7 @@ export function PendingApprovalsPage() {
       key: "risk",
       header: "Risk",
       sortable: true,
-      sortValue: (r) => r.riskLevel,
+      sortValue: (r) => r.riskLevel ?? "",
       render: (r) => (
         <Badge
           tone={
@@ -165,27 +222,24 @@ export function PendingApprovalsPage() {
       key: "policy",
       header: "Policy",
       sortable: true,
-      sortValue: (r) => r.approvalInstance?.policyName ?? r.approvalPolicyId ?? "",
+      sortValue: (r) => r.approval?.policyType ?? "",
       render: (r) =>
-        r.approvalInstance?.policyName ??
-        r.approvalInstance?.policyId ??
-        r.approvalPolicyId ??
-        "—",
+        r.approval ? changePolicyTypeLabel(r.approval.policyType) : "—",
     },
     {
       key: "requested-by",
       header: "Requested by",
       sortable: true,
-      sortValue: (r) => r.approvalInstance?.requestedBy ?? r.requesterId,
-      render: (r) => r.approvalInstance?.requestedBy ?? r.requesterId,
+      sortValue: (r) => r.approval?.requestedBy ?? r.requesterId,
+      render: (r) => r.approval?.requestedBy ?? r.requesterId,
     },
     {
       key: "deciders",
       header: "Deciders",
       hideable: true,
       render: (r) =>
-        r.approvalInstance && r.approvalInstance.deciders.length > 0
-          ? r.approvalInstance.deciders.join(", ")
+        r.approval && r.approval.deciders.length > 0
+          ? r.approval.deciders.join(", ")
           : "None recorded",
     },
     {
@@ -193,18 +247,23 @@ export function PendingApprovalsPage() {
       header: "Decisions",
       hideable: true,
       render: (r) => {
-        const decisions = r.approvalInstance?.decisions ?? [];
+        const decisions = r.approval?.decisions ?? [];
         return decisions.length === 0
           ? "None yet"
-          : decisions.map((d) => `${d.deciderId}: ${d.decision}`).join("; ");
+          : decisions
+              .map(
+                (d) =>
+                  `${d.decider}: ${d.decision}${d.delegatedFrom ? ` (delegated from ${d.delegatedFrom})` : ""}`,
+              )
+              .join("; ");
       },
     },
     {
       key: "expires",
       header: "Expires / deadline",
       sortable: true,
-      sortValue: (r) => r.approvalInstance?.expiresAt ?? "",
-      render: (r) => formatDateTime(r.approvalInstance?.expiresAt),
+      sortValue: (r) => r.approval?.expiresAt ?? "",
+      render: (r) => formatDateTime(r.approval?.expiresAt),
     },
     {
       key: "your-decision",
@@ -213,9 +272,7 @@ export function PendingApprovalsPage() {
         const block = approvalBlockReason(r, username, canApprove);
         if (block === null) return <Badge tone="warning">Awaiting you</Badge>;
         if (
-          r.approvalInstance?.decisions.some(
-            (d) => d.deciderId === username,
-          )
+          r.approval?.decisions.some((d) => d.decider === username)
         )
           return <Badge tone="info">Already decided</Badge>;
         if (r.requesterId === username || r.createdBy === username)
@@ -249,6 +306,13 @@ export function PendingApprovalsPage() {
               }
             >
               Reject
+            </Button>
+            <Button
+              disabled={block !== null || busy}
+              title={block ?? "Delegate your decider slot to another approver (SoD R5)"}
+              onClick={() => setDelegateTarget(r)}
+            >
+              Delegate
             </Button>
           </span>
         );
@@ -318,7 +382,7 @@ export function PendingApprovalsPage() {
             rowKey={(r) => r.number}
             searchPlaceholder="Search pending approvals"
             searchText={(r) =>
-              `${r.number} ${r.title} ${r.requesterId} ${r.approvalInstance?.policyName ?? ""}`
+              `${r.number} ${r.title} ${r.requesterId} ${r.approval?.policyType ?? ""}`
             }
             emptyTitle={
               onlyMine
@@ -339,6 +403,14 @@ export function PendingApprovalsPage() {
           decision={decideTarget.decision}
           onClose={() => setDecideTarget(null)}
           onSubmit={decide}
+        />
+      ) : null}
+      {delegateTarget ? (
+        <DelegateDialog
+          change={delegateTarget}
+          approvers={approvers}
+          onClose={() => setDelegateTarget(null)}
+          onSubmit={delegate}
         />
       ) : null}
     </div>
@@ -366,7 +438,7 @@ function DecideDialog({
     },
     onSubmit: (v) => onSubmit(v.reason.trim()),
   });
-  const instance = change.approvalInstance;
+  const instance = change.approval;
   return (
     <Dialog
       title={`${decision === "approve" ? "Approve" : "Reject"} change`}
@@ -379,7 +451,9 @@ function DecideDialog({
       </p>
       {instance ? (
         <p className="form-note">
-          Policy: {instance.policyName ?? instance.policyId ?? "—"} ·{" "}
+          Policy: {changePolicyTypeLabel(instance.policyType)} · step{" "}
+          {instance.currentStep + 1} · deciders:{" "}
+          {instance.deciders.join(", ") || "none"} ·{" "}
           {instance.decisions.length} decision
           {instance.decisions.length === 1 ? "" : "s"} recorded ·{" "}
           {instance.expiresAt
@@ -392,7 +466,7 @@ function DecideDialog({
         <Textarea
           label="Reason"
           required
-          hint="Required for both approve and reject. A rejection is terminal for this change — rework means a new change."
+          hint="Required for both approve and reject. A rejection is terminal for this change — rework means a new change (except a retrospective rejection, which leaves the executed change pending a follow-up)."
           rows={3}
           {...form.fieldProps("reason")}
         />
@@ -409,6 +483,75 @@ function DecideDialog({
           </Button>
         </div>
       </form>
+    </Dialog>
+  );
+}
+
+
+function DelegateDialog({
+  change,
+  approvers,
+  onClose,
+  onSubmit,
+}: {
+  change: Change;
+  approvers: UserSummary[];
+  onClose: () => void;
+  onSubmit: (delegateTo: string) => void;
+}) {
+  const username = getCurrentSession()?.username ?? "";
+  const candidates = approvers.filter(
+    (u) => u.username !== username && u.username !== change.requesterId,
+  );
+  const [delegateTo, setDelegateTo] = useState(candidates[0]?.username ?? "");
+  const [localError, setLocalError] = useState<string | null>(null);
+  return (
+    <Dialog title="Delegate approval decision" onClose={onClose}>
+      <p>
+        Delegate your decider slot on {change.number} to another
+        approver (SoD R5). Delegation decides nothing — the delegate
+        records the decision in your place. Delegation to the requester
+        is refused, and a delegate must hold itsm.change:approve.
+      </p>
+      {candidates.length === 0 ? (
+        <p className="field-error" role="alert">
+          No eligible delegate is available (active users holding
+          itsm.change:approve, other than you and the requester).
+        </p>
+      ) : null}
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
+      <Select
+        id="delegate-to"
+        label="Delegate to"
+        value={delegateTo}
+        onChange={(e) => setDelegateTo(e.target.value)}
+        options={candidates.map((u) => ({
+          value: u.username,
+          label: `${u.displayName} (${u.username})`,
+        }))}
+      />
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <Button type="button" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="primary"
+          disabled={candidates.length === 0}
+          onClick={() => {
+            if (!delegateTo) {
+              setLocalError("Choose a delegate.");
+              return;
+            }
+            onSubmit(delegateTo);
+          }}
+        >
+          Delegate decision
+        </Button>
+      </div>
     </Dialog>
   );
 }

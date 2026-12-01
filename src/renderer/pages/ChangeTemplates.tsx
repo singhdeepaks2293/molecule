@@ -49,7 +49,6 @@ type TemplateFormValues = {
   allowedWindows: string;
   allowedCiScope: string;
   approvalPolicyId: string;
-  preApprovedBy: string;
 };
 
 function TemplateForm({
@@ -57,7 +56,9 @@ function TemplateForm({
   onClose,
   onSubmit,
 }: {
-  /** Pre-fill for "new version" (name kept, version bumped by the engine). */
+  /** Pre-fill for "duplicate as new template" (values copied; the
+   *  engine always mints a NEW id at version 1 — there is no way to
+   *  mint version 2 of an existing id). */
   initial?: ChangeTemplate | null;
   onClose: () => void;
   onSubmit: (values: TemplateFormValues) => void;
@@ -66,14 +67,17 @@ function TemplateForm({
     initialValues: {
       name: initial?.name ?? "",
       description: initial?.description ?? "",
-      steps: initial ? initial.steps.join("\n") : "",
+      steps: initial ? initial.steps.map((s) => s.title).join("\n") : "",
       verificationPlan: initial?.verificationPlan ?? "",
       backoutPlan: initial?.backoutPlan ?? "",
-      riskLevel: initial?.riskLevel ?? "low",
-      allowedWindows: initial ? (initial.allowedWindows ?? []).join(", ") : "",
-      allowedCiScope: initial?.allowedCiScope ?? "",
+      riskLevel: initial?.riskLevel ?? "medium",
+      allowedWindows: initial
+        ? (initial.allowedWindows ?? [])
+            .map((w) => `${w.start.slice(0, 16)}, ${w.end.slice(0, 16)}`)
+            .join("\n")
+        : "",
+      allowedCiScope: initial ? (initial.allowedCiScope ?? []).join(", ") : "",
       approvalPolicyId: initial?.approvalPolicyId ?? "",
-      preApprovedBy: initial?.preApprovedBy ?? "",
     },
     fields: {
       name: { label: "Name", id: "template-name" },
@@ -84,8 +88,7 @@ function TemplateForm({
       riskLevel: { label: "Risk level (ceiling)", id: "template-risk" },
       allowedWindows: { label: "Allowed windows", id: "template-windows" },
       allowedCiScope: { label: "Allowed CI scope", id: "template-scope" },
-      approvalPolicyId: { label: "Approval policy", id: "template-policy" },
-      preApprovedBy: { label: "Pre-approved by", id: "template-preapproved-by" },
+      approvalPolicyId: { label: "Approval policy id", id: "template-policy" },
     },
     validators: {
       name: combineValidators(
@@ -105,9 +108,10 @@ function TemplateForm({
         <ValidationSummary errors={form.errorList} />
         {initial ? (
           <p className="form-note" role="note">
-            Creating a new version of “{initial.name}” (currently v
-            {initial.version}). Editing a template creates a new version;
-            in-flight instances keep theirs.
+            Duplicating “{initial.name}” (v{initial.version}) as a NEW
+            template — the engine always mints a new id at version 1;
+            there is no way to mint version 2 of an existing template id.
+            In-flight instances keep their pinned template and version.
           </p>
         ) : null}
         <TextField label="Name" required {...form.fieldProps("name")} />
@@ -145,32 +149,28 @@ function TemplateForm({
           hint="An instance may not exceed the template's risk ceiling."
           {...form.fieldProps("riskLevel")}
         />
-        <TextField
+        <Textarea
           label="Allowed windows"
-          hint="Comma-separated, e.g. '02:00–04:00 UTC, any day'. Instances may run only inside these windows."
+          hint="One window per line, as 'start, end' datetimes (e.g. 2026-12-05T02:00, 2026-12-05T04:00). Instances may run only inside these windows; a window outside them voids pre-approval."
+          rows={3}
           {...form.fieldProps("allowedWindows")}
         />
         <TextField
           label="Allowed CI scope"
-          hint="Which CIs instances of this template may touch, e.g. 'Managed network devices'."
+          hint="Comma-separated free-text CI references instances of this template may touch. A CI outside this scope voids pre-approval."
           {...form.fieldProps("allowedCiScope")}
         />
         <TextField
-          label="Approval policy"
-          hint="Usually the pre-approval — the template is approved once, by CAB or by policy, not per instance."
+          label="Approval policy id"
+          hint="Optional stored policy reference. Pre-approval itself is recorded on instances the engine creates from the template — there is no per-template pre-approved-by field."
           {...form.fieldProps("approvalPolicyId")}
-        />
-        <TextField
-          label="Pre-approved by"
-          hint="Who/what approved this template, e.g. 'CAB decision 2026-11-15'. Recorded so the audit trail shows why no human approves an instance."
-          {...form.fieldProps("preApprovedBy")}
         />
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <Button type="button" onClick={requestClose}>
             Cancel
           </Button>
           <Button variant="primary" type="submit" loading={form.isSubmitting}>
-            {initial ? "Create new version" : "Create template"}
+            {initial ? "Duplicate as new template" : "Create template"}
           </Button>
         </div>
       </form>
@@ -188,10 +188,12 @@ function TemplateForm({
 
 /**
  * Standard-change templates (Step 3, change doc §8). A template is a
- * managed record: name, version, steps, verification/backout plans,
- * risk ceiling, allowed windows/scope, approval policy and
- * pre-approval provenance. Instances pin templateId/templateVersion.
- * Editing creates a new version; deactivating retires a template
+ * managed record: name, version, structured steps, verification /
+ * backout plans, risk ceiling, allowed windows (instants) and CI
+ * scope (array), and an optional approval-policy id. Instances pin
+ * templateId/templateVersion. There is no updateTemplate: creating
+ * a template always mints a new id at version 1, so "new version"
+ * is a duplicate-as-new-template. Deactivating retires a template
  * without deleting in-flight instances.
  */
 export function ChangeTemplatesPage() {
@@ -221,7 +223,7 @@ export function ChangeTemplatesPage() {
       setLoading(false);
       return;
     }
-    setRealRows(res.data);
+    setRealRows(res.data.templates);
     setLoading(false);
   }, []);
 
@@ -233,6 +235,33 @@ export function ChangeTemplatesPage() {
     const steps = values.steps
       .split("\n")
       .map((s) => s.trim())
+      .filter(Boolean)
+      .map((title) => ({ title }));
+    const allowedWindows: Array<{ start: string; end: string }> = [];
+    for (const line of values.allowedWindows.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const [startRaw, endRaw] = trimmed.split(",").map((p) => p.trim());
+      const start = new Date(startRaw ?? "");
+      const end = new Date(endRaw ?? "");
+      if (
+        !startRaw ||
+        !endRaw ||
+        Number.isNaN(start.getTime()) ||
+        Number.isNaN(end.getTime()) ||
+        end <= start
+      ) {
+        notify(
+          "error",
+          `Allowed window “${trimmed}” is not a valid “start, end” pair with end after start.`,
+        );
+        return;
+      }
+      allowedWindows.push({ start: start.toISOString(), end: end.toISOString() });
+    }
+    const allowedCiScope = values.allowedCiScope
+      .split(",")
+      .map((s) => s.trim())
       .filter(Boolean);
     if (isDesignPreview) {
       const now = new Date().toISOString();
@@ -241,23 +270,17 @@ export function ChangeTemplatesPage() {
           id: `preview-tpl-${prev.length + 1}`,
           name: values.name.trim(),
           description: values.description.trim(),
-          version: selected ? selected.version + 1 : 1,
+          version: 1,
           active: true,
           steps,
           verificationPlan: values.verificationPlan.trim(),
           backoutPlan: values.backoutPlan.trim(),
           riskLevel: values.riskLevel as ChangeRiskLevel,
-          allowedWindows: values.allowedWindows
-            .split(",")
-            .map((w) => w.trim())
-            .filter(Boolean),
-          allowedCiScope: values.allowedCiScope.trim() || null,
+          allowedWindows,
+          allowedCiScope,
           approvalPolicyId: values.approvalPolicyId.trim() || null,
-          preApprovedBy: values.preApprovedBy.trim() || null,
-          preApprovedAt: null,
           createdBy: "preview-admin",
           createdAt: now,
-          updatedAt: now,
         },
         ...prev,
       ]);
@@ -273,13 +296,9 @@ export function ChangeTemplatesPage() {
       verificationPlan: values.verificationPlan.trim() || undefined,
       backoutPlan: values.backoutPlan.trim() || undefined,
       riskLevel: values.riskLevel as ChangeRiskLevel,
-      allowedWindows: values.allowedWindows
-        .split(",")
-        .map((w) => w.trim())
-        .filter(Boolean),
-      allowedCiScope: values.allowedCiScope.trim() || undefined,
+      allowedWindows,
+      allowedCiScope,
       approvalPolicyId: values.approvalPolicyId.trim() || undefined,
-      preApprovedBy: values.preApprovedBy.trim() || undefined,
     });
     if (!res.ok) {
       notify("error", res.error.message);
@@ -355,27 +374,26 @@ export function ChangeTemplatesPage() {
       header: "Allowed windows",
       hideable: true,
       render: (r) =>
-        r.allowedWindows?.length ? r.allowedWindows.join("; ") : "—",
+        r.allowedWindows?.length
+          ? r.allowedWindows
+              .map((w) => `${formatDateTime(w.start)} → ${formatDateTime(w.end)}`)
+              .join("; ")
+          : "—",
     },
     {
       key: "scope",
       header: "CI scope",
       hideable: true,
-      render: (r) => r.allowedCiScope ?? "—",
+      render: (r) =>
+        r.allowedCiScope?.length ? r.allowedCiScope.join(", ") : "—",
     },
     {
-      key: "preapproved",
-      header: "Pre-approved by",
-      hideable: true,
-      render: (r) => r.preApprovedBy ?? "—",
-    },
-    {
-      key: "updated",
-      header: "Updated",
+      key: "created",
+      header: "Created",
       sortable: true,
-      sortValue: (r) => r.updatedAt,
+      sortValue: (r) => r.createdAt,
       hideable: true,
-      render: (r) => formatDateTime(r.updatedAt),
+      render: (r) => formatDateTime(r.createdAt),
     },
     {
       key: "actions",
@@ -384,13 +402,13 @@ export function ChangeTemplatesPage() {
         <span style={{ display: "flex", gap: 8 }}>
           <Button
             disabled={!canWrite || busy}
-            title={!canWrite ? "Requires the itsm.change:write permission." : undefined}
+            title={!canWrite ? "Requires the itsm.change:write permission." : "Creates a new template (new id, version 1) with these values — the engine cannot mint version 2 of an existing id."}
             onClick={() => {
               setSelected(r);
               setDialog("version");
             }}
           >
-            New version…
+            Duplicate…
           </Button>
           <Button
             variant="danger"
@@ -415,7 +433,7 @@ export function ChangeTemplatesPage() {
     <div>
       <PageHeader
         title="Standard change templates"
-        description="Pre-approved, low-risk, repeatable procedures. A Standard change instantiates a template; a deviation voids the pre-approval and routes the instance as Normal. Editing creates a new version — in-flight instances keep theirs."
+        description="Pre-approved, low-risk, repeatable procedures. A Standard change instantiates a template; a deviation voids the pre-approval and routes the instance as Normal. There is no edit: duplicating creates a new template (new id, version 1) — in-flight instances keep their pinned template and version."
         actions={
           <Button
             variant="primary"
@@ -471,7 +489,7 @@ export function ChangeTemplatesPage() {
           rows={rows}
           rowKey={(r) => `${r.id}-v${r.version}`}
           searchPlaceholder="Search templates"
-          searchText={(r) => `${r.name} ${r.description} ${r.allowedCiScope ?? ""}`}
+          searchText={(r) => `${r.name} ${r.description} ${(r.allowedCiScope ?? []).join(" ")}`}
           emptyTitle="No templates yet"
           emptyDescription="No standard-change templates exist yet. Create the first one to make a repeatable procedure pre-approvable."
           emptyAction={
@@ -493,7 +511,7 @@ export function ChangeTemplatesPage() {
         <Dialog
           title={
             dialog === "version"
-              ? `New version of ${selected?.name ?? ""}`
+              ? `Duplicate ${selected?.name ?? ""} as new template`
               : "New template"
           }
           onClose={() => {
@@ -525,7 +543,11 @@ export function ChangeTemplatesPage() {
             <dd>
               <ol style={{ margin: 0, paddingLeft: 18 }}>
                 {viewing.steps.map((s, i) => (
-                  <li key={i}>{s}</li>
+                  <li key={i}>
+                    {s.title}
+                    {s.ciId ? ` (CI: ${s.ciId})` : ""}
+                    {s.action ? ` — ${s.action}` : ""}
+                  </li>
                 ))}
               </ol>
             </dd>
@@ -534,20 +556,21 @@ export function ChangeTemplatesPage() {
             <dt>Backout plan</dt>
             <dd style={{ whiteSpace: "pre-wrap" }}>{viewing.backoutPlan || "—"}</dd>
             <dt>Allowed windows</dt>
-            <dd>{viewing.allowedWindows?.length ? viewing.allowedWindows.join("; ") : "—"}</dd>
-            <dt>Allowed CI scope</dt>
-            <dd>{viewing.allowedCiScope ?? "—"}</dd>
-            <dt>Approval policy</dt>
-            <dd>{viewing.approvalPolicyId ?? "—"}</dd>
-            <dt>Pre-approved by</dt>
             <dd>
-              {viewing.preApprovedBy ?? "—"}
-              {viewing.preApprovedAt ? ` · ${formatDateTime(viewing.preApprovedAt)}` : ""}
+              {viewing.allowedWindows?.length
+                ? viewing.allowedWindows
+                    .map((w) => `${formatDateTime(w.start)} → ${formatDateTime(w.end)}`)
+                    .join("; ")
+                : "—"}
             </dd>
+            <dt>Allowed CI scope</dt>
+            <dd>
+              {viewing.allowedCiScope?.length ? viewing.allowedCiScope.join(", ") : "—"}
+            </dd>
+            <dt>Approval policy id</dt>
+            <dd>{viewing.approvalPolicyId ?? "—"}</dd>
             <dt>Created</dt>
             <dd>{formatDateTime(viewing.createdAt)} by {viewing.createdBy}</dd>
-            <dt>Updated</dt>
-            <dd>{formatDateTime(viewing.updatedAt)}</dd>
           </dl>
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
             <Button onClick={() => setViewing(null)}>Close</Button>
