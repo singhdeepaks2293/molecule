@@ -742,46 +742,72 @@ pub fn emit_aaa_actor(
 /// only; events are the audit-adjacent record of what happened.
 pub fn list_events(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(params, "events.list", Some(PERM_EVENTS_READ))?;
-    let mut sql = format!("SELECT {OUTBOX_COLS} FROM itsm_outbox WHERE 1=1");
+    // The WHERE clause is built once so the total count uses exactly
+    // the same filters as the page (verification fix, 2026-12-01).
+    let mut where_sql = " WHERE 1=1".to_string();
     let mut args: Vec<String> = Vec::new();
-    let push_eq = |sql: &mut String, args: &mut Vec<String>, col: &str, v: &str| {
-        sql.push_str(&format!(" AND {col} = ?"));
-        args.push(v.to_string());
-    };
     if let Some(m) = p_opt_str(params, "module") {
-        // Module filter: event types are `<module>.<aggregate>.<verb>`
-        // for itsm, or `molecule.<family>.*` for AAA/network.
-        sql.push_str(" AND event_type LIKE ?");
-        args.push(format!("{m}%"));
+        // Module filter: documented module names map to event-type
+        // prefixes. ITSM events are `itsm.*`; AAA/security/network
+        // events are `molecule.security.*` / `molecule.network.*`
+        // (there is no `aaa.*` or `secrets.*` namespace in the
+        // registry). Unknown values keep the historical prefix-match
+        // behaviour so arbitrary prefixes still work.
+        let patterns: Vec<String> = match m {
+            "itsm" => vec!["itsm.%".to_string()],
+            "molecule" => vec!["molecule.%".to_string()],
+            "security" => vec!["molecule.security.%".to_string()],
+            "network" => vec!["molecule.network.%".to_string()],
+            "aaa" => vec![
+                "molecule.security.%".to_string(),
+                "molecule.network.%".to_string(),
+            ],
+            "secrets" => vec!["molecule.security.secret_%".to_string()],
+            other => vec![format!("{other}%")],
+        };
+        let ors: Vec<String> = patterns
+            .iter()
+            .map(|_| "event_type LIKE ?".to_string())
+            .collect();
+        where_sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+        args.extend(patterns);
     }
     if let Some(t) = p_opt_str(params, "eventType") {
-        push_eq(&mut sql, &mut args, "event_type", t);
+        where_sql.push_str(" AND event_type = ?");
+        args.push(t.to_string());
     }
     if let Some(a) = p_opt_str(params, "aggregateId") {
-        push_eq(&mut sql, &mut args, "aggregate_id", a);
+        where_sql.push_str(" AND aggregate_id = ?");
+        args.push(a.to_string());
     }
     if let Some(a) = p_opt_str(params, "actorId") {
-        sql.push_str(" AND actor_json LIKE ?");
+        where_sql.push_str(" AND actor_json LIKE ?");
         args.push(format!("%\"id\":\"{a}\"%"));
     }
     if let Some(f) = p_opt_str(params, "from") {
-        sql.push_str(" AND occurred_at >= ?");
+        where_sql.push_str(" AND occurred_at >= ?");
         args.push(f.to_string());
     }
     if let Some(t) = p_opt_str(params, "to") {
-        sql.push_str(" AND occurred_at <= ?");
+        where_sql.push_str(" AND occurred_at <= ?");
         args.push(t.to_string());
     }
     let limit = p_opt_i64(params, "limit").unwrap_or(50).clamp(1, 200);
     let offset = p_opt_i64(params, "offset").unwrap_or(0).max(0);
-    sql.push_str(&format!(
-        " ORDER BY created_at DESC, aggregate_sequence DESC LIMIT {limit} OFFSET {offset}"
-    ));
-    let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
     let arg_refs: Vec<&dyn rusqlite::types::ToSql> = args
         .iter()
         .map(|a| a as &dyn rusqlite::types::ToSql)
         .collect();
+    let total: i64 = {
+        let count_sql = format!("SELECT COUNT(*) FROM itsm_outbox{where_sql}");
+        let mut stmt = engine.conn.prepare(&count_sql).map_err(ApiError::from)?;
+        stmt.query_row(&arg_refs[..], |r| r.get(0))
+            .map_err(ApiError::from)?
+    };
+    let sql = format!(
+        "SELECT {OUTBOX_COLS} FROM itsm_outbox{where_sql} ORDER BY created_at DESC, aggregate_sequence DESC LIMIT {limit} OFFSET {offset}"
+    );
+    let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
     let rows = stmt
         .query_map(&arg_refs[..], outbox_row_from)
         .map_err(ApiError::from)?;
@@ -792,7 +818,7 @@ pub fn list_events(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &engine.instance_id,
         ));
     }
-    Ok(json!({"events": out, "limit": limit, "offset": offset}))
+    Ok(json!({"events": out, "total": total, "limit": limit, "offset": offset}))
 }
 
 /// `events.get` — one event by event_id.
@@ -1398,6 +1424,12 @@ pub fn outbox_discard(engine: &Engine, params: &Value) -> Result<Value, ApiError
         )));
     }
     let note = format!("discarded by {}: {}", ctx.username, reason);
+    // Materialize delivery rows first: a never-dispatched event has
+    // none yet, and the DLQ browser reads deliveries — without this a
+    // discarded pending event would be invisible in the DLQ even
+    // though its outbox row is dead_letter (verification fix,
+    // 2026-12-01).
+    ensure_deliveries(&engine.conn, &event_id)?;
     engine
         .conn
         .execute(
@@ -2126,7 +2158,40 @@ pub fn list_rules(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 pub fn get_rule(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(params, "events.rules.get", Some(PERM_EVENTS_READ))?;
     let id = p_str(params, "ruleId")?;
-    Ok(eca_rule_json(&load_eca_rule(&engine.conn, id)?))
+    let rule = load_eca_rule(&engine.conn, id)?;
+    // Recent runs ride on the detail response (verification fix,
+    // 2026-12-01: the brief's `get` returns rule + recent runs).
+    // Latest 10, newest first.
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, rule_id, rule_version, triggering_event_id, correlation_id, condition_result, actions_json, duration_ms, created_at FROM eca_rule_runs WHERE rule_id = ?1 ORDER BY created_at DESC LIMIT 10",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![rule.id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "ruleId": r.get::<_, String>(1)?,
+                "ruleVersion": r.get::<_, i64>(2)?,
+                "triggeringEventId": r.get::<_, String>(3)?,
+                "correlationId": r.get::<_, Option<String>>(4)?,
+                "conditionResult": r.get::<_, i64>(5)? != 0,
+                "actions": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
+                "durationMs": r.get::<_, i64>(7)?,
+                "createdAt": r.get::<_, String>(8)?,
+            }))
+        })
+        .map_err(ApiError::from)?;
+    let mut runs = Vec::new();
+    for r in rows {
+        runs.push(r.map_err(ApiError::from)?);
+    }
+    let mut out = eca_rule_json(&rule);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("recentRuns".to_string(), Value::Array(runs));
+    }
+    Ok(out)
 }
 
 fn validate_trigger_registered(conn: &Connection, trigger: &str) -> Result<(), ApiError> {

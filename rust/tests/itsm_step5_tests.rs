@@ -1106,3 +1106,177 @@ fn dlq_retry_discard_replay() {
     let (code, _) = rpc.err("itsm.outbox.dispatch", json!({"sessionId": ro}));
     assert_eq!(code, "PERMISSION_DENIED");
 }
+
+// ---------------------------------------------------------------------------
+// Verification reconciliation (2026-12-01): events.list total + module
+// mapping, and rules.get recentRuns.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn events_list_total_and_module_mapping() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    // Seed one ITSM event so every module bucket is exercised.
+    let _inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "List probe", "description": "x", "category": "network.link-down", "impact": 2, "urgency": 2}),
+    );
+
+    let all = rpc.ok("events.list", json!({"sessionId": admin, "limit": 200}));
+    let total = all["total"].as_i64().expect("events.list returns total");
+    let events = all["events"].as_array().unwrap();
+    assert!(total as usize >= events.len(), "total >= page length");
+    assert!(
+        total >= 4,
+        "setup + logins + incident produce several events, got {total}"
+    );
+
+    // Pagination keeps the same total.
+    let page = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "limit": 1, "offset": 0}),
+    );
+    assert_eq!(
+        page["total"].as_i64().unwrap(),
+        total,
+        "total is filter-wide, not page-wide"
+    );
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+
+    // Module mapping: 'itsm' matches itsm.* only.
+    let itsm = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "module": "itsm", "limit": 200}),
+    );
+    assert!(itsm["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["event_type"].as_str().unwrap().starts_with("itsm.")));
+    assert!(
+        itsm["total"].as_i64().unwrap() >= 1,
+        "incident event present under module=itsm"
+    );
+
+    // 'aaa' matches the AAA surface (molecule.security.* + molecule.network.*).
+    let aaa = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "module": "aaa", "limit": 200}),
+    );
+    let aaa_types: Vec<String> = aaa["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event_type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        aaa_types.contains(&"molecule.security.login_succeeded".to_string()),
+        "module=aaa finds the login event: {aaa_types:?}"
+    );
+    assert!(
+        aaa_types
+            .iter()
+            .all(|t| t.starts_with("molecule.security.") || t.starts_with("molecule.network.")),
+        "module=aaa only returns molecule.security/network: {aaa_types:?}"
+    );
+
+    // 'security' is the molecule.security.* slice; 'network' the molecule.network.* slice.
+    let sec = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "module": "security", "limit": 200}),
+    );
+    assert!(sec["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["event_type"]
+            .as_str()
+            .unwrap()
+            .starts_with("molecule.security.")));
+    let net = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "module": "network", "limit": 200}),
+    );
+    assert!(net["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["event_type"]
+            .as_str()
+            .unwrap()
+            .starts_with("molecule.network.")));
+
+    // 'secrets' is the molecule.security.secret_* slice (empty here — no secret events yet).
+    let secr = rpc.ok(
+        "events.list",
+        json!({"sessionId": admin, "module": "secrets", "limit": 200}),
+    );
+    assert_eq!(secr["total"].as_i64().unwrap(), 0, "no secret events yet");
+}
+
+#[test]
+fn rules_get_returns_recent_runs() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    breaching_policy(&mut rpc, &admin);
+    let _inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Runs probe", "description": "Link down.", "category": "network.link-down", "impact": 1, "urgency": 1, "assignmentGroup": "netops", "slaPolicyId": "sla-breach-0"}),
+    );
+    let created = rpc
+        .find_event(&admin, "itsm.incident.created")
+        .expect("incident.created must exist");
+    rpc.dispatch(&admin);
+    let rule = rpc.ok(
+        "events.rules.get",
+        json!({"sessionId": admin, "ruleId": "itsm.sla.evaluate-on-incident-created"}),
+    );
+    let runs = rule["recentRuns"]
+        .as_array()
+        .expect("rules.get returns recentRuns");
+    assert!(!runs.is_empty(), "rule 1 ran on dispatch");
+    let run = &runs[0];
+    assert_eq!(
+        run["triggeringEventId"], created["event_id"],
+        "run names its triggering event"
+    );
+    assert_eq!(run["conditionResult"], true);
+}
+
+#[test]
+fn dlq_discard_of_never_dispatched_event_is_visible() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let _inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "DLQ probe", "description": "x", "category": "network.link-down", "impact": 2, "urgency": 2}),
+    );
+    let created = rpc
+        .find_event(&admin, "itsm.incident.created")
+        .expect("incident.created must exist");
+    let event_id = created["event_id"].as_str().unwrap();
+    // Never dispatched: no delivery rows exist yet. Discard must
+    // materialize them, or the event would be invisible in the DLQ
+    // browser even though its outbox row is dead_letter
+    // (verification fix, 2026-12-01).
+    let _ = rpc.ok(
+        "itsm.outbox.discard",
+        json!({"sessionId": admin, "eventId": event_id, "reason": "verification probe"}),
+    );
+    let dlq = rpc.ok("events.dlq.list", json!({"sessionId": admin}));
+    let rows = dlq.as_array().unwrap();
+    assert!(
+        !rows.is_empty(),
+        "discarded pending event must appear in the DLQ"
+    );
+    assert!(
+        rows.iter().any(|r| r["eventId"] == event_id),
+        "DLQ names the discarded event"
+    );
+    let status = rpc.outbox_status(&admin);
+    assert_eq!(
+        status["deadLetter"].as_i64().unwrap(),
+        1,
+        "outbox counts the discarded event as dead-letter"
+    );
+}
