@@ -1627,3 +1627,265 @@ override governance, ECAB expiry, notification-event constraints.
   recommendation. The user-deletion lifecycle event above is
   conditional on deletion support existing, which it does not for
   users today.
+
+## Part C — Step 15 open items (Relay, 2026-12-02)
+
+**Source:** the Step 15 design brief + the six Step 15 design
+docs (`MOLECULE_ITSM_STEP15_RELAY_DESIGN.md`,
+`MOLECULE_ITSM_RELAY_THREAT_MODEL.md`,
+`MOLECULE_ITSM_DEVICE_MODEL.md`,
+`MOLECULE_ITSM_STEP15_EVIDENCE_DESIGN.md`,
+`MOLECULE_ITSM_PYTHON_DEPENDENCY_REVIEW.md`,
+`MOLECULE_ITSM_STEP15_PACKAGING.md`).
+
+**Status discipline — read first.** Every item below carries
+status **OPEN**. None is decided by the Step 15 docs: the docs
+record the question, the options where known, and what would
+resolve it. Decisions already made and NOT re-opened here: P1
+(Python required for automation features only), A2 (renderers
+in Python, Core whitelist validation), W2 (delegated execution
+authorization), W1 (workflows from the outbox; Kafka mirrors
+outward only). An approved direction is not an implementation
+authorization (same discipline as the 2026-12-01 resolution).
+
+### W3 — Workflow scheduler
+
+- **Question:** how are scheduled / recurring workflows run?
+  (A workflow that must fire on a timetable, not on an event.)
+- **Status:** OPEN.
+- **What would resolve it:** a decision on the trigger
+  mechanism (an outbox-adjacent timer sweep in Core vs. a
+  workflow-owned timer table — `workflow_timers` already
+  exists from migration v16, but only for `wait.timer` /
+  `wait.window` inside a running instance, not for
+  schedule-driven starts) and on who may create a schedule
+  (permission + audit). The Step 14 seed
+  `wf-scheduled-config-backup` fires on `itsm.change.scheduled`
+  today; a true "every night at 02:00" trigger does not exist.
+- **Design doc:** Step 15 Relay Design §14 (OPEN-15 items
+  do not cover W3 — it is carried forward here).
+
+### W4 — Notification topic (workflow notifications)
+
+- **Question:** which Kafka topic (and which fan-out) do
+  workflow-emitted notifications use?
+- **Status:** OPEN.
+- **What would resolve it:** reconciling the workflow
+  notification path with the 2026-12-01 approved topic
+  `molecule.itsm.notifications.v1` (OPEN-10's fan-out/inbox
+  question is the same question from the notification side:
+  whether group references expand to individual members, and
+  whether an in-app inbox or a delivery channel consumes the
+  events). Until resolved, workflow `notification.send` steps
+  enqueue `itsm.notification.sent` through the existing
+  emitter (Step 14 §1) and the Kafka mapping stays
+  unreconciled (the same gate as the Kafka producer).
+- **Design doc:** Step 14 Workflow §12 (OPEN-14-1).
+
+### W5 — `sla_breached` alias
+
+- **Question:** is `itsm.incident.sla_breached` (marked
+  superseded in Step 6) aliased to the current SLA breach
+  event, or left superseded?
+- **Status:** OPEN.
+- **What would resolve it:** a decision on whether any
+  consumer still listens for the old name (Step 6 marked it
+  superseded; the Step 14 seed `wf-sla-breach-followup`
+  fires on `itsm.sla.breached`). If an alias is wanted, it is
+  a registry entry + a test, not a second event type.
+- **Design doc:** Step 6 (search foundation); carried
+  forward here so it is not lost.
+
+### A1 — First platform / first intent
+
+- **Question:** which vendor platform is the first Relay
+  platform, and which intent (which change type) is the
+  first end-to-end Relay execution?
+- **Status:** OPEN.
+- **What would resolve it:** the user's pick. Candidates are
+  the seven Molecule AAA vendors (IOS, IOS-XE, NX-OS, EOS,
+  Junos, Fortinet, Palo Alto). The pick should weigh: driver
+  maturity (Netmiko 4.8.0's regularly-tested tier is 8
+  platforms — the first platform must be one of them);
+  whether the platform's NAPALM driver is a core driver
+  (`eos`, `ios`, `iosxr`, `iosxr_netconf`, `junos`, `nxos`,
+  `nxos_ssh` ship with NAPALM 5.2.0) or a community driver
+  (out of scope until separately reviewed); and lab-device
+  availability for verification.
+- **Design doc:** Device Model §4; Dependency Review §2.2/§2.4.
+
+### A4 — Drift baseline
+
+- **Question:** what is "the device's baseline config", who
+  records it, and how is drift detected against it?
+- **Status:** OPEN.
+- **What would resolve it:** a decision on the baseline
+  record (a designated evidence record / config hash per CI,
+  in the evidence store) and the rule for when a collected
+  config becomes the new baseline vs. a drift alert (human
+  promotion vs. automatic after a verified change). The
+  evidence store holds configs (Evidence Design doc); the
+  baseline rule is not the store's to invent.
+- **Design doc:** Device Model §11; Evidence Design §2–§3.
+
+### R1 — Gateway shape
+
+- **Question:** what is the `molecule-gateway` binary's
+  shape (single binary vs. split; what it forwards vs. what
+  it decides)?
+- **Status:** OPEN.
+- **What would resolve it:** a design decision in the Step 16
+  / Step 17 brief: the gateway forwards and never decides
+  (Relay Design §1.2, Threat Model T10); the open details
+  are whether its forwarding log must be mirrored into
+  Core's hash-chained audit (OPEN-15-T10) and how it
+  reports Relay health.
+- **Design doc:** Relay Design §1.2; Threat Model §T10.
+
+### R2 — Where Core runs
+
+- **Question:** where does Core run relative to the gateway
+  (same host as the gateway, or a separate host reached over
+  local stdio)?
+- **Status:** OPEN.
+- **What would resolve it:** a deployment decision. The
+  design constraint is fixed: Core never gains a network
+  listener — the gateway speaks to Core over local stdio
+  NDJSON JSON-RPC, so Core and the gateway must share a host
+  (or a host-local channel). If Core and the gateway are ever
+  on different hosts, that constraint must be re-decided
+  explicitly; it is not assumed here.
+- **Design doc:** Relay Design §1.2.
+
+### R3 — Async stance for the gateway
+
+- **Question:** does the gateway use an async runtime (tokio)
+  or std threads / thread-per-connection?
+- **Status:** OPEN.
+- **What would resolve it:** a decision in the Step 17 brief.
+  The gateway will need concurrent connections (many Relays),
+  which is the one place an async runtime must be decided.
+  `tokio` was evaluated and NOT adopted for the engine in
+  Phase C; re-adoption (even for the gateway only) needs
+  explicit approval and a fresh crate review. The engine's
+  no-async stance is unchanged by this item.
+- **Design doc:** Threat Model §T10; Kafka Evaluation §3.1
+  (the same "tokio needs its own approval" rule).
+
+### R4 — Credential delivery (remote)
+
+- **Question:** how is a per-job credential delivered to a
+  remote Relay such that the gateway cannot read it?
+- **Status:** OPEN.
+- **What would resolve it:** a construction decision: the
+  credential travels inside a blob encrypted to the Relay
+  (Relay Design §3.5), but the exact construction (which key,
+  established at enrolment — ties to R6 — and which envelope
+  the blob uses) is undecided. Local mode is designed
+  (pipe-only from Core's secret store); remote mode needs
+  this decision before any remote job carries a credential.
+- **Design doc:** Relay Design §1.2, §3.5; Threat Model T1.
+
+### R6 — PKI / rotation / revocation
+
+- **Question:** how are Relay identities issued (internal CA
+  vs. operator-supplied CA), rotated, and revoked — and how
+  fast does revocation take effect?
+- **Status:** OPEN.
+- **What would resolve it:** a PKI decision (CA choice,
+  certificate lifetime, rotation procedure, revocation list
+  distribution + refresh interval, and the rule that
+  revocation takes effect without a Core restart and is
+  auditable). Enrolment is human-approved (Step 14 seed
+  `wf-relay-enrollment-approval`); the certificate mechanics
+  behind it are this item.
+- **Design doc:** Relay Design §1.2; Threat Model T1, T9.
+
+### R7 — Windows / gNMI / Redfish scope
+
+- **Question:** are Windows hosts, gNMI, and Redfish in
+  Relay scope, and if so, when?
+- **Status:** OPEN.
+- **What would resolve it:** a scope decision. The Step 15
+  design covers CLI (Netmiko), candidate-config (NAPALM),
+  and NETCONF (ncclient) only. Windows (WinRM), gNMI, and
+  Redfish are separate transports with separate libraries
+  and separate capability tables; adding any of them is a
+  new dependency review + a new capability declaration, not
+  an extension of the CLI path.
+- **Design doc:** (scope note — no transport design exists
+  for these in Step 15).
+
+### P2 — Python distribution
+
+- **Question:** how is the Python runtime + Relay venv
+  distributed — venv created on first run (system Python)
+  vs. bundled interpreter (`python-build-standalone`) vs.
+  system Python with distro packages?
+- **Status:** OPEN.
+- **Recommendation (not a decision):** bundled interpreter
+  (Option B) — pinned `python-build-standalone` release as
+  an `extraResources` artifact, venv pre-built at package
+  time from the pinned lockfile. Reasons: determinism (the
+  Relay's library versions are part of its safety case),
+  offline-first on first run, composes with the
+  electron-builder + `extraResources` decision (D-22), one
+  runtime for the Electron app and the Docker image. Cost:
+  ~150–250 MB added (PROPOSED estimate, to measure in Step 16).
+- **What would resolve it:** the user's pick of A, B, or C.
+- **Design doc:** `MOLECULE_ITSM_STEP15_PACKAGING.md`.
+
+### P3 — Per-package approvals (Relay shortlist)
+
+- **Question:** which Python packages is the Relay worker
+  allowed to use, at which exact pins?
+- **Status:** OPEN — nothing is approved by the Step 15
+  review.
+- **What would resolve it:** one approval per package from
+  the decision-record table in the Dependency Review doc §7:
+  `nornir==3.6.1` (Apache-2.0), `netmiko==4.8.0` (MIT),
+  `nornir-netmiko==1.0.1` (licence NOT VERIFIED; stale since
+  Dec 2023), `napalm==5.2.0` (Apache-2.0),
+  `nornir-napalm==0.6.0` (licence NOT VERIFIED),
+  `Jinja2==3.1.6` (BSD-3-Clause), `paramiko==5.1.0`
+  (LGPL-2.1 — needs the written LGPL record),
+  `ncclient==0.7.1` (Apache-2.0), `nornir-utils==0.3.0`
+  (licence NOT VERIFIED; low priority / deferrable).
+  Conditions at approval time: re-verify version + licence +
+  advisories for the exact pin; record the resolved
+  `pip freeze` + hashes; confirm the licence sign-off.
+- **Design doc:** `MOLECULE_ITSM_PYTHON_DEPENDENCY_REVIEW.md`.
+
+### P4 — Scrapli (deferred)
+
+- **Question:** is Scrapli (`scrapli` / `scrapli2` /
+  `nornir-scrapli`) adopted for the Relay?
+- **Status:** OPEN — recommendation is DEFER.
+- **What would resolve it:** a re-evaluation after the 2.0
+  transition stabilises: which `nornir-scrapli` release pairs
+  with which `scrapli2` version (NOT VERIFIED in this pass —
+  2025.1.30 failed on import with `scrapli` 2026.10.3), the
+  licences (NOT VERIFIED), and whether the speed/structured
+  output gain justifies a second driver family. The Netmiko
+  path covers the first platform; Scrapli is an optimisation,
+  not a blocker.
+- **Design doc:** Dependency Review §2.8.
+
+### Summary table — Part C (Step 15)
+
+| Item | Question | Status | Resolves when |
+|---|---|---|---|
+| W3 | Workflow scheduler mechanism | OPEN | Scheduler design + permission decided |
+| W4 | Workflow notification topic / fan-out | OPEN | Reconciled with `molecule.itsm.notifications.v1` + OPEN-10 |
+| W5 | `sla_breached` alias | OPEN | Alias-or-leave-superseded decided |
+| A1 | First platform / first intent | OPEN | User picks platform + intent |
+| A4 | Drift baseline rule | OPEN | Baseline record + promotion rule decided |
+| R1 | Gateway shape | OPEN | Step 17 brief decides |
+| R2 | Where Core runs | OPEN | Deployment decision (Core stays listener-free) |
+| R3 | Async stance for the gateway | OPEN | tokio-or-threads decided + crate review if tokio |
+| R4 | Credential delivery (remote) | OPEN | Encrypted-to-Relay construction decided |
+| R6 | PKI / rotation / revocation | OPEN | CA + rotation + revocation mechanics decided |
+| R7 | Windows / gNMI / Redfish scope | OPEN | Scope decision (separate review per transport) |
+| P2 | Python distribution | OPEN | User picks A, B (recommended), or C |
+| P3 | Per-package approvals (9 packages) | OPEN | One approval per package, conditions met |
+| P4 | Scrapli adoption | OPEN (defer recommended) | Re-evaluation after the 2.0 transition stabilises |

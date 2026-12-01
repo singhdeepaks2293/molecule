@@ -2083,6 +2083,30 @@ open items" section below, not deleted.
   engine change and a user decision. OPEN-14-6 — no logged-in
   Electron click-through of the new pages yet (typecheck + build +
   docker-check headless start + web-bridge smoke only).
+- **Step 15 items (design only, 2026-12-02 — no code, no
+  migration, no dependency, no worker):** the Relay design
+  (one agent contract, two deployments; signed job envelope;
+  11 capabilities; inventory-per-job; job lifecycle; offline
+  policy; redaction; failure mapping with Netmiko class names
+  NOT VERIFIED; render whitelist schema), the Relay threat
+  model (MUST-NOT list; credential-in-Python-memory is an
+  accepted residual risk, T5), the device model (OPEN-A3 —
+  verified against the actual schema; v17 tables PROPOSED),
+  the evidence design (OPEN-R5 — content-addressed,
+  hash-referenced, append-only; files under the data dir
+  recommended), the Python dependency review (versions checked
+  live 2026-12-02; nothing approved), and the Python
+  packaging analysis (OPEN-P2 — bundled interpreter
+  recommended, user decides). Open items: W3 (scheduler), W4
+  (notification topic), W5 (`sla_breached` alias), A1 (first
+  platform/intent), A4 (drift baseline), R1 (gateway shape),
+  R2 (where Core runs), R3 (async stance for the gateway), R4
+  (credential delivery), R6 (PKI/rotation/revocation), R7
+  (Windows/gNMI/Redfish), P2 (packaging), P3/P4 (per-package
+  approvals). Step 16 (local Relay implementation) is blocked
+  on P1/P2/P3 approvals + the A1 pick. The `relay.job.submit`
+  refusal (`RELAY_NOT_IMPLEMENTED`) still stands — there is
+  still no real Relay.
 
 ## What is implemented vs explicitly not-implemented
 
@@ -2100,7 +2124,13 @@ catalog, SLA, knowledge, approvals, shared events, search, adapters,
 intelligence, hardening) and Step 14 (workflow engine foundation:
 versioned definitions, outbox consumer, `system:workflow` identity,
 delegated execution, restart recovery, 9 seed workflows, plus the
-Workflows and Workflow Instances pages).
+Workflows and Workflow Instances pages). Step 15 (2026-12-02) is
+design docs only: the Relay design, Relay threat model, device
+model (OPEN-A3), evidence design (OPEN-R5), Python dependency
+review, and Python packaging analysis — no code, no migration,
+no dependency, no worker; see
+`docs/itsm/MOLECULE_ITSM_STEP15_RELAY_DESIGN.md` and the
+roadmap's Step 15 entry.
 
 Explicitly NOT implemented (shown disabled with an explanation, never
 simulated): the **TACACS+ and RADIUS protocol servers** — health

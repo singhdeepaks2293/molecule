@@ -83,6 +83,10 @@
 | 11 | Elasticsearch (optional) | 6, 9 |
 | 12 | Advanced intelligence | 10, 11 (if ES adopted) |
 | 13 | Hardening | 2–12 (runs last; findings feed back) |
+| 14 | Workflow engine foundation | 2, 5 (events feed workflows) — DONE 2026-12-02 |
+| 15 | Relay design (docs only) | 14 — DONE 2026-12-02 (design docs, no code) |
+| 16 | Relay implementation (local first) | 15 + P1/P2/P3 approvals + A1 first platform |
+| 17 | Renderers + remote Relay | 16 (local verified first); A2 renderers land here |
 
 Adapter order for Step 8 (ASSUMPTION from the brief — spec's
 recommended order): **1 ServiceNow, 2 BMC Helix, 3 Jira Service
@@ -306,6 +310,106 @@ preference alone.
   OPEN-14-4 (no `itsm.change.rollback` compensation action);
   live end-to-end relay execution awaits a real Relay
   (Step 15+).
+
+### Step 15 — Relay design (DONE 2026-12-02, design docs only)
+
+- **Scope:** design docs only — no code, no migration, no
+  dependency, no worker, no install. Six docs:
+  `MOLECULE_ITSM_STEP15_RELAY_DESIGN.md` (one agent contract,
+  two deployments; NDJSON stdio protocol; signed job envelope;
+  11 capabilities; inventory-per-job; job lifecycle; offline
+  policy; redaction; failure mapping — Netmiko class names
+  NOT VERIFIED; concurrency bounds; intent→render→apply
+  pipeline on the existing change methods; render whitelist
+  schema), `MOLECULE_ITSM_RELAY_THREAT_MODEL.md` (Relay as a
+  remote execution boundary; MUST-NOT list; T1–T11, including
+  credential-in-Python-memory as an accepted residual risk),
+  `MOLECULE_ITSM_DEVICE_MODEL.md` (OPEN-A3: device identity,
+  endpoints, platform facts, credential references,
+  per-platform capabilities, Relay Groups, scope resolution —
+  verified against the actual schema; v17 tables PROPOSED),
+  `MOLECULE_ITSM_STEP15_EVIDENCE_DESIGN.md` (OPEN-R5:
+  content-addressed, hash-referenced, append-only evidence;
+  files under the data dir recommended),
+  `MOLECULE_ITSM_PYTHON_DEPENDENCY_REVIEW.md` (shortlist
+  checked live 2026-12-02; per-package decision table
+  PROPOSED, nothing approved), `MOLECULE_ITSM_STEP15_PACKAGING.md`
+  (OPEN-P2: venv vs bundled interpreter vs system Python;
+  bundled interpreter recommended, user decides).
+- **Entry:** Step 14 done and verified. **Exit (met):** the
+  six docs + roadmap/open-decisions/README updates; `git
+  status` shows docs only; every factual claim about the tree
+  cites the file read; every version/licence claim cites a
+  2026-12-02 source or is marked NOT VERIFIED.
+- **Decisions recorded (already made, not re-asked):** P1
+  (Python required for automation only), A2 (renderers in
+  Python, Core whitelist validation), W2 (delegated
+  execution), W1 (workflows from the outbox; Kafka mirrors
+  outward only).
+- **Open items:** W3 (scheduler), W4 (notification topic),
+  W5 (`sla_breached` alias), A1 (first platform/intent), A4
+  (drift baseline), R1 (gateway shape), R2 (where Core runs),
+  R3 (async stance for the gateway), R4 (credential
+  delivery), R6 (PKI/rotation/revocation), R7
+  (Windows/gNMI/Redfish), P2 (packaging), P3/P4 (per-package
+  approvals) — all recorded in the open-decisions doc,
+  Part C, status OPEN.
+- **Risks:** the Relay is the first component that acts on
+  production devices — its compromise is bounded by design
+  (capability-restricted, Core-authorized, job-scoped
+  secrets) but not prevented; the Python-memory credential
+  risk is accepted explicitly (Threat Model T5).
+
+### Step 16 — Relay implementation (local first; prerequisites)
+
+- **Scope (proposed, needs the Step 16 brief):** migration
+  v17 (Device Model §9 tables); the Python worker (stdlib +
+  approved packages only) as a Core child over stdio NDJSON
+  with the HMAC per-launch key; `relay.job.submit` made real
+  (the Step 14 `RELAY_NOT_IMPLEMENTED` refusal replaced by
+  dispatch; the `#[cfg(test)]` simulated relay deleted);
+  `molecule.relay.*` events + the `relay` outbox consumer;
+  the secret scan + the secret-canary test (must pass before
+  any Relay ships); the failure-mapping table verified
+  against Netmiko 4.8.0's actual exception classes; host
+  verification of a real job against a lab device with Core
+  evaluation of the evidence. Remote Relay (gateway +
+  supervisor + mTLS) comes AFTER the local Relay is verified.
+- **Entry (all required):** Step 15 design accepted; P1
+  implementation approval (Python as a runtime for
+  automation); P2 packaging decision (bundled interpreter
+  recommended); P3 per-package approvals (each package
+  individually, with the licence re-checks and the LGPL-2.1
+  record for Paramiko); A1 first platform + first intent
+  decided; R4 credential-delivery shape decided for local
+  mode (pipe-only is designed; confirm it); the Step 16 brief
+  confirming the `relay.*` permission names and the timeout /
+  limit numbers (PROPOSED in the Step 15 design, §2.3–§2.4).
+- **Exit (proposed):** a real job runs end to end against a
+  lab device; evidence is evaluated by Core; the canary test
+  passes; `cargo test --release`, clippy, fmt, and the verify
+  script pass; no simulated success remains in production
+  code.
+- **Risks:** a first-platform driver gap; a supply-chain
+  issue in the pinned tree (advisory check before ship);
+  timeout/limit numbers proving wrong against real device
+  timings (confirm or revise with evidence).
+
+### Step 17 — Renderers + remote Relay (proposed)
+
+- **Scope (proposed):** `automation.render` made real
+  (Jinja2 sandboxed rendering + Core whitelist validation,
+  per A2 and the Step 15 render schema); the remote Relay
+  (Rust supervisor + `molecule-gateway` binary + outbound
+  mTLS) after R1/R2/R3/R6 are decided; Relay Group routing
+  end to end.
+- **Entry:** Step 16 local Relay verified; R1, R2, R3, R6
+  decided; P4 (Scrapli) re-evaluated if it is wanted.
+- **Exit (proposed):** a remote Relay runs a job through the
+  gateway with Core evaluation; a rendered plan passes the
+  whitelist and is applied by the Relay; offline-policy
+  behaviour (read-only after reconnect, execution never
+  auto-runs) verified.
 
 ## 3. Cross-cutting rules for every step
 
