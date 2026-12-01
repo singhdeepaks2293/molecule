@@ -653,6 +653,125 @@ envelope (verified by the `v6_db_upgrades_to_v7_with_outbox_intact`
 test and by the real binary; a fresh DB migrates to v7, verified
 by the smoke test and by `fresh_db_migrates_to_latest`).
 
+## What ITSM Step 6 changed (Rust engine + UI)
+
+Step 6 adds full-text search to the Rust engine (Track A, commit
+`662a43f`: `rust/src/search.rs`, schema migration v8, a
+search-indexer consumer on the Step 5 event stream) and the
+renderer UI for it (Track B), still under `apiVersion: "1"` — six
+new methods, 251 → 257. The UI track builds screens against the
+contract in `docs/phase-c-contract.md` (Step 6 section) and the
+typed bridge in `src/shared/ipc.ts`; renderer wrappers live in
+`src/renderer/lib/api.ts` (+ `src/renderer/lib/search.ts` for the
+search normalizers/labels).
+
+- **SQLite FTS5 provider, BM25 ranking:** one search index over
+  11 record types — incident, change, problem, request, CMDB,
+  knowledge, audit, user, device, secret, **role** (the brief
+  listed 10; the engine indexes roles too, so the UI includes
+  them). Title weight 10, body weight 1, phrase + prefix search,
+  no fuzzy matching. The index is fed by the Step 5 event stream
+  (synchronous bounded catch-up, cap 200, on every query) plus a
+  backfill for pre-Step-6 records; `search.status` reports the
+  backfill state, pending events and lag. Elasticsearch is
+  honestly `not-configured` with its Step 11 note — nothing is
+  sent to an external cluster. Snippets come from re-fetched
+  permitted fields only, plain text, max 200 chars; failed
+  candidates are dropped silently.
+- **Permission-aware, no `search:read`:** there is no blanket
+  search permission. `search.query` enforces per-record-class
+  reads (user/device/role use any-of gates, e.g. `user:admin` /
+  `service:admin` / `role:admin` or `aaa.intent:read`), so a
+  result set never contains a record the caller cannot read.
+  `search:admin` (Admin only, seeded onto existing Admin roles
+  on upgrade) gates `search.reindex`, `search.reconcile`,
+  `search.mappings.list` and `search.mappings.update`.
+- **UI (Track B, verified headless against the real engine):**
+  global search box in the shell header (`/app/search?q=…` on
+  submit) — plain submit-on-Enter, NO as-you-type suggestions
+  (recorded decision: one engine call per submitted query, no
+  debounce needed); it shows the FTS5 provider badge from one
+  `search.status` read per shell mount and a "Degraded — N
+  behind" badge while lag > 0, no badge if the status read
+  fails. Search results page (`/app/search`, ITSM nav) — ranked
+  cross-type results (icon, type label, title link to the
+  record's detail page, number, state badge, plain-text snippet
+  — React-escaped, never HTML), type filters for all 11 types
+  plus state / assignee / owner / category / date-range filters
+  (draft + Apply/Clear, Step 5 pattern), engine pagination
+  (25/page), a lag banner ("Index is N events behind — results
+  may be slightly stale") when lag > 0 and a provider line
+  ("Search: SQLite FTS5 · Elasticsearch not configured"),
+  honest empty states (empty query vs no matches), and a
+  permission-denied state naming the missing permission. Search
+  Index page (`/app/search/status`, Admin-visible, ITSM nav,
+  hidden without `search:admin`) — provider + Elasticsearch
+  state, per-type counts, last indexed event, pending/lag,
+  integrity, schema + mapping versions, read-only mappings
+  table, and Admin-only Rebuild index (optionally per record
+  type) and Run reconciliation behind type-to-confirm dialogs
+  (`REBUILD` / `RECONCILE`), with progress/result toasts and
+  engine errors surfaced honestly. Every number shown comes
+  from `search.status`; a failed call shows the error, never
+  cached or placeholder numbers. No search history is built in
+  this step and query strings go to the engine only.
+- **Reconciliation notes (engine is authority):** the brief's
+  wire shapes match the landed engine exactly (camelCase;
+  `search.query` returns `degraded`/`lag`/`provider` plus
+  `total`; `search.status` carries extra fields — `backfill`,
+  `capabilities`, `redactionVersion`, `schemaCurrent`,
+  `sqliteVersion`, `staleMappingRows` — which the UI ignores).
+  One extra engine method exists that the UI deliberately does
+  not call: `search.mappings.update` (`search:admin`, bumps a
+  mapping version) — the brief specifies a read-only mappings
+  view, so mappings are listed only. `search.status` is treated
+  as Admin-visible by the UI (the brief lists the page as
+  Admin-visible but does not name its gate explicitly).
+- **Verified (Track B, live engine, throwaway seeded data dir):**
+  `npm run typecheck` and `npm run build` clean; headless
+  Electron CDP driver 50/50 (real engine: populated ranked
+  results for "uplink" — 4 hits across problem/change/incident/
+  knowledge in BM25 order, snippets, state badges, result link
+  to incident detail; type filter narrows to 1 incident and
+  Clear restores 4; empty-query honest empty state; status page
+  shows real counts/integrity/ES note/mappings; real Rebuild
+  and Reconcile through type-to-confirm to engine success;
+  reader sees permission-aware results and a status denial
+  naming `search:admin`; header box shows the FTS5 badge and
+  keeps the submitted query visible; 0 console errors, 0 page
+  exceptions; no overflow at 1440/1024, dark + light) and design
+  -preview driver 23/23. Screenshots in
+  `docs/screenshots/step6/` (populated results + empty state +
+  populated status, dark + light, 1440/1024; preview status +
+  rebuild dialog + empty results).
+- **Defects found and fixed in Track B:** (1) the header search
+  input collapsed to ~27px wide — `width: 100%` from
+  `.field-input` became the flex-basis, and the input was the
+  only shrinkable item in a 360px form whose badges + button
+  take ~340px, so typed text was invisible even though the
+  value synced correctly (form widened to 520px, input
+  `flex: 1 1 0; width: auto`); (2) the results page showed "0
+  results match" alongside an engine-error state (count line
+  now hidden when an error is set).
+- **Engine behaviour observed (Track A, not a UI defect):** an
+  early (04:12) dev binary failed `search.reindex` and
+  `search.reconcile` with "database error: Invalid column type
+  Integer at index: 4, name: known_error" and its backfill
+  stalled at 13/32 with the problem unindexed; the committed
+  binary (rebuilt 04:20) succeeds on both and the backfill
+  completes (32/32). Reconcile consistently reports
+  `missing: 1` (drift 0) — one record missing from the index;
+  the UI reports it verbatim and it is an open item for the
+  coordinator/Track A.
+- **Not verified / open items:** the `search.query`
+  permission-denied state cannot be triggered until a user with
+  no per-class `:read` exists (all seeded roles hold reads);
+  per-record-type Rebuild was exercised only as "all types" in
+  the CDP run (the dialog's per-type scope is wired but
+  untested); the lag banner was verified live at lag 1 in an
+  earlier run and is absent at lag 0 (correct), but no run has
+  caught a lag > 0 banner since the backfill completed.
+
 ### ITSM Step 2 UI (renderer only)
 
 A new **ITSM** section appears in the sidebar (after Administration),
