@@ -14,7 +14,9 @@
 //! - permission-aware results (Approver sees no incident
 //!   titles/snippets/counts; Read-Only sees no secret metadata)
 //! - redaction fail-closed (secret values never searchable; an
-//!   unterminated PEM dead-letters the search-indexer delivery)
+//!   unterminated PEM dead-letters the search-indexer delivery;
+//!   one poison record never aborts reindex/reconcile — it is
+//!   skipped, counted as failed, and reported as drift)
 //! - BM25 ranking (title match outranks body match), snippets,
 //!   filters, phrase and prefix queries, operator words literal
 //! - full reindex + reconcile correctness, mapping drift signal
@@ -483,6 +485,39 @@ fn unterminated_pem_dead_letters_search_indexer_delivery() {
     let entries = dlq.as_array().unwrap();
     assert!(!entries.is_empty(), "expected a search-indexer DLQ entry");
     assert!(entries.iter().all(|e| e["status"] == "dead_letter"));
+}
+
+#[test]
+fn poison_record_does_not_abort_reindex_or_reconcile() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    make_incident(&mut rpc, &op, "Clean probe incident");
+    make_incident_with_desc(
+        &mut rpc,
+        &op,
+        "Pem poison ticket",
+        "Attached key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7Q==\n(no END line pasted)",
+    );
+    // The clean record is indexed; the poison record is not.
+    assert_eq!(rpc.results(&op, "clean probe").len(), 1);
+    assert_eq!(rpc.results(&op, "pem poison").len(), 0);
+
+    // Reindex must complete with the poison record skipped and
+    // reported as drift — not fail the whole call with UNKNOWN.
+    let re = rpc.ok("search.reindex", json!({"sessionId": admin}));
+    assert_eq!(re["status"], "completed-with-drift");
+    assert!(re["skipped"].as_i64().unwrap() >= 1);
+    assert!(re["drift"].as_i64().unwrap() >= 1);
+
+    // Reconcile likewise returns (with the poison record counted as
+    // failed) instead of aborting.
+    let rec = rpc.ok("search.reconcile", json!({"sessionId": admin}));
+    assert!(rec["drift"].as_i64().unwrap() >= 1);
+    assert!(rec["failed"].as_i64().unwrap() >= 1);
+
+    // The clean record survives both operations.
+    assert_eq!(rpc.results(&op, "clean probe").len(), 1);
+    assert_eq!(rpc.results(&op, "pem poison").len(), 0);
 }
 
 // ---------------------------------------------------------------------------

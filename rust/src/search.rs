@@ -2843,8 +2843,11 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
 /// authoritative record set; re-queue missing/stale rows through
 /// the worker path (re-index here, synchronously); remove rows
 /// whose record no longer exists or is soft-deleted; verify FTS5
-/// integrity. Returns `{checked, missing, stale, removed, drift}`
-/// where `drift` is the REMAINING drift after repair (0 = clean).
+/// integrity. Returns `{checked, missing, stale, removed, failed,
+/// drift}` where `failed` counts records whose document could not
+/// be built at all (e.g. redaction failure — unindexable, left as
+/// drift, never aborting the run) and `drift` is the REMAINING drift
+/// after repair (0 = clean).
 /// The run is recorded in `search_index_state.last_reconcile_json`
 /// and visible in health.
 fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Value, ApiError> {
@@ -2852,6 +2855,12 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
     let checked = ids.len() as i64;
     let mut missing: i64 = 0;
     let mut stale: i64 = 0;
+    // Records whose document cannot be built at all (e.g. a redaction
+    // failure on an unterminated PEM block) are unindexable, not
+    // repairable: count them and continue — one poison record must
+    // never abort the whole reconciliation (or the post-rebuild check
+    // inside search.reindex). They stay visible as remaining drift.
+    let mut failed: i64 = 0;
     for (rt, source_id) in &ids {
         let indexed: Option<(Option<i64>, i64)> = engine
             .conn
@@ -2862,7 +2871,14 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
             )
             .optional()
             .map_err(ApiError::from)?;
-        let current = build_document(&engine.conn, rt, source_id).map_err(ApiError::from)?;
+        let current = match build_document(&engine.conn, rt, source_id) {
+            Ok(doc) => doc,
+            Err(_) => {
+                missing += 1;
+                failed += 1;
+                continue;
+            }
+        };
         match (indexed, current) {
             (None, Some(_)) => {
                 missing += 1;
@@ -2922,11 +2938,14 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
     for (molecule_id, rt, source_id) in &indexed_rows {
         if !authoritative.contains(&(rt.clone(), source_id.clone())) {
             // Confirm the record is really gone / soft-deleted
-            // (not an enumeration miss): re-fetch decides.
-            if build_document(&engine.conn, rt, source_id)
-                .map_err(ApiError::from)?
-                .is_none()
-            {
+            // (not an enumeration miss): re-fetch decides. A build
+            // failure means the record exists but is unbuildable —
+            // leave the index row alone and continue, never abort.
+            let gone = match build_document(&engine.conn, rt, source_id) {
+                Ok(doc) => doc.is_none(),
+                Err(_) => false,
+            };
+            if gone {
                 removed += 1;
                 let _ = active_provider().delete_document(&engine.conn, molecule_id);
             }
@@ -2958,6 +2977,7 @@ fn reconcile_internal(engine: &Engine, record_type: Option<&str>) -> Result<Valu
         "missing": missing,
         "stale": stale,
         "removed": removed,
+        "failed": failed,
         "drift": remaining,
     });
     let _ = engine.conn.execute(
@@ -2985,9 +3005,16 @@ fn verify_drift(engine: &Engine, record_type: Option<&str>) -> Result<i64, ApiEr
         match indexed {
             None => drift += 1,
             Some(indexed_version) => {
-                if let Some(doc) =
-                    build_document(&engine.conn, rt, source_id).map_err(ApiError::from)?
-                {
+                // An unbuildable record cannot be version-checked:
+                // its indexed copy (if any) is unverifiable drift.
+                let doc = match build_document(&engine.conn, rt, source_id) {
+                    Ok(doc) => doc,
+                    Err(_) => {
+                        drift += 1;
+                        continue;
+                    }
+                };
+                if let Some(doc) = doc {
                     if let (Some(i), Some(c)) = (indexed_version, doc.record_version) {
                         if i != c {
                             drift += 1;
@@ -3022,8 +3049,8 @@ pub fn search_reconcile(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         "search-index",
         if drift == 0 { "success" } else { "failure" },
         &format!(
-            "checked {}, missing {}, stale {}, removed {}, remaining drift {}",
-            result["checked"], result["missing"], result["stale"], result["removed"], drift
+            "checked {}, missing {}, stale {}, removed {}, failed {}, remaining drift {}",
+            result["checked"], result["missing"], result["stale"], result["removed"], result["failed"], drift
         ),
     );
     Ok(result)

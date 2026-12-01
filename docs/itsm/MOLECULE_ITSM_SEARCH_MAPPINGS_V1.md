@@ -236,6 +236,12 @@ pattern list is versioned; adding a pattern bumps
   and was re-indexed — healthy, not an open defect.
 - **Backfill redaction failures** are skipped (the record stays
   unindexed) and left as reconcile drift — visible, not silent.
+  Neither reindex nor reconcile aborts on one poison record: the
+  record is counted in `failed` (reconcile) / `skipped` (reindex)
+  and in remaining `drift`, the run completes with status
+  `completed-with-drift`, and the other records are still indexed
+  (coordinator verification fix, 2026-12-01; regression test
+  `poison_record_does_not_abort_reindex_or_reconcile`).
 - **Audit sweep failures** advance the high-water mark past the
   failed row; the row stays unindexed until reconcile flags it
   (recorded as a Step 6 open item, not silent).

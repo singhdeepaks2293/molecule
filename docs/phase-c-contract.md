@@ -1342,10 +1342,17 @@ optional fields the UI may ignore):
   {recordType, indexed, durationMs, total, skipped, drift, status:
   "completed" | "completed-with-drift"} — in-place rebuild in v1
   (delete scope + re-insert), verified by a post-rebuild
-  reconciliation that must report zero remaining drift.
+  reconciliation. Unindexable (poison) records are skipped, counted,
+  and left as remaining drift with status "completed-with-drift" —
+  they never fail the whole call (coordinator verification fix,
+  2026-12-01; regression test
+  `poison_record_does_not_abort_reindex_or_reconcile`).
 - `search.reconcile` (`search:admin`, audited) → {checked, missing,
-  stale, removed, drift} — `missing`/`stale`/`removed` count records
-  found and repaired; `drift` is the *remaining* drift after repair.
+  stale, removed, failed, drift} — `missing`/`stale`/`removed` count
+  records found and repaired; `failed` counts records whose document
+  could not be built at all (e.g. redaction failure) — left
+  unindexed and counted in remaining `drift`; one poison record
+  never aborts the run. `drift` is the *remaining* drift after repair.
 - `search.mappings.list` (session-readable) → [{recordType,
   mappingVersion, textFields, filterFields, neverIndexed}]
 - `search.mappings.update` {recordType, textFields?, filterFields?,

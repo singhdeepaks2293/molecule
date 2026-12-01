@@ -769,6 +769,20 @@ search normalizers/labels).
   found missing and re-indexed, `drift` is the *remaining* drift
   after repair, so `missing: 1, drift: 0` means the index is
   consistent after repair. The UI reports the numbers verbatim.
+- **Coordinator verification fix (2026-12-01):** one poison record
+  (an incident whose description holds an unterminated PEM block)
+  aborted the whole `search.reindex` and `search.reconcile` with
+  `UNKNOWN` — the post-rebuild check and the drift verification
+  propagated a single record's `build_document` error with `?`.
+  Fixed in `rust/src/search.rs`: unbuildable records are now
+  counted in a new `failed` field (reconcile) / `skipped` (reindex),
+  left unindexed, and reported as remaining `drift`; the run
+  completes with status `completed-with-drift` and the other
+  records are still indexed. Regression test
+  `poison_record_does_not_abort_reindex_or_reconcile` added; the
+  coordinator's own stdio smoke test passes 25/25 including the
+  poison-record path (reindex `skipped: 1, drift: 1`,
+  reconcile `failed: 1, drift: 1`).
 - **Not verified / open items:** the `search.query`
   permission-denied state cannot be triggered until a user with
   no per-class `:read` exists (all seeded roles hold reads);
