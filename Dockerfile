@@ -16,6 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
     libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
     libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 \
+    libgtk-3-0 libnotify4 libxss1 libxtst6 xdg-utils libxcb1 \
+    libxcursor1 libxi6 libxinerama1 libxrender1 libxext6 \
     xvfb xauth \
   && rm -rf /var/lib/apt/lists/*
 

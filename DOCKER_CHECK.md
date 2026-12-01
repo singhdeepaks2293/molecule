@@ -92,7 +92,16 @@ and treat that as the compose check):
   only because the image was missing `xauth`, which `xvfb-run`
   requires — the Dockerfile installed `xvfb` with
   `--no-install-recommends`, which skips `xauth`. Fixed by adding
-  `xauth` to the image; this zip contains the fix.
+  `xauth` to the image; the r2 zip contains that fix.
+- **Host result, 2026-12-01 (r2):** `docker compose up --build`
+  again — the xauth error was gone, but Electron itself then failed
+  to load: `libgtk-3.so.0: cannot open shared object file`. The
+  image's Electron runtime libraries were incomplete. Fixed by adding
+  the full Electron runtime set (`libgtk-3-0`, `libnotify4`,
+  `libxss1`, `libxtst6`, `xdg-utils`, `libxcb1`, `libxcursor1`,
+  `libxi6`, `libxinerama1`, `libxrender1`, `libxext6`), chosen from
+  the Electron binary's own linked-library list (`ldd`); this zip
+  contains the fix.
 
 ## Known limits of this snapshot
 
