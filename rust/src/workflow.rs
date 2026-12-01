@@ -1,0 +1,3907 @@
+//! ITSM Step 14 — Workflow foundation (Rust engine only, no UI).
+//!
+//! A synchronous, outbox-driven workflow engine: definitions are
+//! versioned data (never code), instances pin their definition
+//! version, and steps execute through the SAME engine operations
+//! the UI/API call — one code path, permissions enforced once.
+//! There is no async runtime here (`tokio` was not adopted) and no
+//! listener: workflows trigger from the outbox via the `workflow`
+//! consumer, from ECA `workflow.start` actions, or from an explicit
+//! `workflow.start` call. Kafka mirrors the same events outward and
+//! is NEVER on a workflow's critical path.
+//!
+//! Rules enforced here (all engine-side, never UI-only):
+//!
+//! * State transition + `molecule.workflow.*` event + audit row in
+//!   ONE transaction per step (the outbox pattern); a rollback
+//!   removes the event. Payloads carry ids/states/codes/counts
+//!   only — no configs, command text, device output, credentials,
+//!   or free text (the existing secret scan + 256 KiB cap apply).
+//! * Idempotent start by (definition_id, trigger_event_id): a
+//!   redelivered trigger returns the existing instance and emits
+//!   `trigger_skipped_duplicate`, never a second instance.
+//! * Causation chains: max chain depth 5 (shared with ECA), loop
+//!   guard (a definition never fires on a chain that already
+//!   contains one of its own instances), self-triggering loops
+//!   refused. Definitions are immutable once instances exist — an
+//!   update always mints a new version; old versions are retained.
+//! * Permission is checked per step at run time, not definition
+//!   time. The service identity `system:workflow` holds a FIXED
+//!   permission set (never a role, no session/password/TOTP) and
+//!   acts only on a delivered event, an owned timer, or a signal.
+//!   The NEVER list is enforced in code: approve, verify-as-
+//!   executor, read secrets, write AAA objects, record execution,
+//!   and executing a change it approved (R2) / verifying a change
+//!   it executed (R3) are denied + audited, never attempted.
+//! * Delegated execution authorization (DECIDED W2): device
+//!   execution is NOT granted to `system:workflow` by default.
+//!   Execution runs under a delegation — an eligible human executor
+//!   (`itsm.change:execute` + `aaa.apply:request`) authorizes the
+//!   execution phase for a specific change; the workflow acts as
+//!   their agent for that change only. `relay.job.submit`
+//!   validates the delegation at dispatch time (change still in an
+//!   executable state, executor still holds both permissions,
+//!   delegation unexpired, executor not suspended/revoked, executor
+//!   not an approver of the change — SoD R2) and FAILS CLOSED.
+//! * No real Relay exists in Step 14: `relay.job.submit` validates
+//!   the envelope/delegation and then REFUSES with
+//!   `RELAY_NOT_IMPLEMENTED` (job status "simulator-refused") and
+//!   NEVER writes execution evidence into any change record (never
+//!   calls `recordExecution`/`verify`). The simulated Relay that
+//!   lets the engine advance in tests lives ONLY under
+//!   `#[cfg(test)]`, is labelled SIMULATED in every event/result it
+//!   produces, and is never reachable from a production JSON-RPC
+//!   method. There is no simulated success anywhere in production
+//!   code.
+//! * Restart recovery: on engine startup, non-terminal instances
+//!   are scanned, stale step leases expire, `resumed_after_restart`
+//!   is emitted per affected instance, and uncertain steps are
+//!   marked `state-check` — they must be explicitly checked
+//!   (`workflow.checkStep`) before any retry. NEVER a blind
+//!   re-execute.
+//! * `wait.window` reuses the existing calendar/DST machinery: no
+//!   second time model. Windows are UTC instants with a named IANA
+//!   timezone validated by the existing `valid_timezone` helper
+//!   (the change-window convention: stored UTC, displayed in the
+//!   window's named timezone). Full tz-aware window evaluation
+//!   awaits the chrono-tz decision (OPEN-14-3).
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+
+use crate::{
+    crypto,
+    engine::{now_str, Engine, SessionCtx},
+    error::ApiError,
+    events::{self, OutboxRow},
+    itsm::{p_opt_i64, p_opt_str, p_str},
+};
+
+/// Step 14 permissions (minimal additive set). Admin holds all;
+/// Operator holds `workflow:read` + `workflow:signal`; Read-Only
+/// holds `workflow:read`; Approver holds none of these.
+pub const PERM_WORKFLOW_READ: &str = "workflow:read";
+pub const PERM_WORKFLOW_MANAGE: &str = "workflow:manage";
+pub const PERM_WORKFLOW_SIGNAL: &str = "workflow:signal";
+
+/// Service identity for workflow step execution (modelled on
+/// `system:eca`). Not a user/role, no session/password/TOTP, fixed
+/// permission set, acts only on a delivered event, an owned timer,
+/// or a signal.
+pub const WORKFLOW_ACTOR_ID: &str = "system:workflow";
+
+/// Outbox consumer id for workflows (added to `event_deliveries`
+/// consumer ids in `events::consumers_for`).
+pub const CONSUMER_WORKFLOW: &str = "workflow";
+
+/// Fixed permission set of `system:workflow`. It can request an
+/// approval, schedule a change, check conflicts, and evaluate SLA —
+/// planning actions. It does NOT hold `itsm.change:execute`,
+/// `itsm.change:approve`, `itsm.change:verify`, any `aaa.*` write,
+/// or any secret permission: execution runs under a human
+/// delegation, never under this identity's own authority.
+pub const WORKFLOW_PERMISSIONS: &[&str] =
+    &["itsm.change:read", "itsm.change:write", "itsm.sla:read"];
+
+/// Default step lease: a step that holds its lease longer than this
+/// without completing is stale after a restart (restart recovery).
+pub const STEP_LEASE_SECS: i64 = 300;
+/// Default max attempts for a step (overridable per step, 1..=10).
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 3;
+/// Retry backoff cap in seconds (exponential, 2^n, capped).
+pub const RETRY_BACKOFF_CAP_SECS: i64 = 60;
+
+/// Action types a workflow step may name (Step 14 §9). Each maps to
+/// exactly one existing engine operation — never a back door.
+pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
+    "sla.evaluate",
+    "notification.send",
+    "itsm.change.requestApproval",
+    "itsm.change.schedule",
+    "itsm.change.checkConflicts",
+    "itsm.change.startPrecheck",
+    "itsm.change.completePrecheck",
+    "automation.render",
+    "relay.job.submit",
+    "wait.signal",
+    "wait.timer",
+    "wait.window",
+    "human.task",
+];
+
+/// Action types `system:workflow` must NEVER perform (Step 14 §6).
+/// Enforced at definition-save time AND at step-dispatch time
+/// (defense in depth — a hand-edited definition row cannot bypass
+/// the save-time check). A denied attempt is audited with the rule
+/// named (`workflow.never-list`).
+pub const NEVER_ACTION_TYPES: &[&str] = &[
+    "itsm.change.approve",
+    "itsm.change.decideApproval",
+    "itsm.approval.decide",
+    "itsm.change.verify",
+    "itsm.change.recordExecution",
+    "itsm.change.execute",
+    "aaa.secrets.read",
+    "aaa.secrets.rotate",
+    "secret.read",
+    "secret:reference:read",
+    "secret:reference:manage",
+    "aaa.apply:request",
+    "aaa.intent:write",
+];
+
+/// True when the action type is a Step 14 action type.
+pub fn is_supported_action_type(t: &str) -> bool {
+    SUPPORTED_ACTION_TYPES.contains(&t)
+}
+
+/// True when the action type is on the NEVER list: an explicit
+/// member, any `aaa.*` operation (AAA writes), or anything naming
+/// secret material. Fail-closed: an unknown future `aaa.*` or
+/// `*secret*` action is never-allowed by construction.
+pub fn is_never_action_type(t: &str) -> bool {
+    NEVER_ACTION_TYPES.contains(&t)
+        || t.starts_with("aaa.")
+        || t.starts_with("secret")
+        || t.contains("secret")
+}
+
+/// The synchronous workflow engine contract (no async, no tokio).
+/// Implemented by [`WorkflowService`]; the JSON-RPC handlers in
+/// this module delegate to it.
+pub trait WorkflowEngine {
+    fn start(&self, params: &Value) -> Result<Value, ApiError>;
+    fn signal(&self, params: &Value) -> Result<Value, ApiError>;
+    fn cancel(&self, params: &Value) -> Result<Value, ApiError>;
+    fn describe(&self, params: &Value) -> Result<Value, ApiError>;
+}
+
+/// A workflow service bound to one engine handle.
+pub struct WorkflowService<'a> {
+    engine: &'a Engine,
+}
+
+impl<'a> WorkflowService<'a> {
+    pub fn new(engine: &'a Engine) -> Self {
+        Self { engine }
+    }
+}
+
+impl WorkflowEngine for WorkflowService<'_> {
+    fn start(&self, params: &Value) -> Result<Value, ApiError> {
+        start_instance(self.engine, params)
+    }
+    fn signal(&self, params: &Value) -> Result<Value, ApiError> {
+        signal_instance(self.engine, params)
+    }
+    fn cancel(&self, params: &Value) -> Result<Value, ApiError> {
+        cancel_instance(self.engine, params)
+    }
+    fn describe(&self, params: &Value) -> Result<Value, ApiError> {
+        describe_instance(self.engine, params)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row types
+// ---------------------------------------------------------------------------
+
+pub(crate) struct WorkflowDefinition {
+    pub id: String,
+    pub version: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger_json: String,
+    pub steps_json: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+fn definition_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowDefinition> {
+    Ok(WorkflowDefinition {
+        id: r.get(0)?,
+        version: r.get(1)?,
+        name: r.get(2)?,
+        enabled: r.get::<_, i64>(3)? != 0,
+        trigger_json: r.get(4)?,
+        steps_json: r.get(5)?,
+        created_by: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+const DEFINITION_COLS: &str =
+    "id, version, name, enabled, trigger_json, steps_json, created_by, created_at";
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkflowInstance {
+    pub id: String,
+    pub definition_id: String,
+    pub definition_version: i64,
+    pub status: String,
+    pub trigger_event_id: String,
+    pub correlation_id: Option<String>,
+    pub aggregate_type: Option<String>,
+    pub aggregate_id: Option<String>,
+    pub state_json: String,
+    pub current_step: Option<String>,
+    pub started_by: String,
+    pub authorized_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
+    Ok(WorkflowInstance {
+        id: r.get(0)?,
+        definition_id: r.get(1)?,
+        definition_version: r.get(2)?,
+        status: r.get(3)?,
+        trigger_event_id: r.get(4)?,
+        correlation_id: r.get(5)?,
+        aggregate_type: r.get(6)?,
+        aggregate_id: r.get(7)?,
+        state_json: r.get(8)?,
+        current_step: r.get(9)?,
+        started_by: r.get(10)?,
+        authorized_by: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        completed_at: r.get(14)?,
+    })
+}
+
+const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at";
+
+#[derive(Clone, Debug)]
+struct WorkflowStep {
+    id: String,
+    instance_id: String,
+    step_key: String,
+    status: String,
+    attempt: i64,
+    max_attempts: i64,
+    next_attempt_at: Option<String>,
+    idempotency_key: Option<String>,
+    locked_by: Option<String>,
+    lease_expires_at: Option<String>,
+    input_ref: Option<String>,
+    output_ref: Option<String>,
+    error_code: Option<String>,
+}
+
+fn step_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowStep> {
+    Ok(WorkflowStep {
+        id: r.get(0)?,
+        instance_id: r.get(1)?,
+        step_key: r.get(2)?,
+        status: r.get(3)?,
+        attempt: r.get(4)?,
+        max_attempts: r.get(5)?,
+        next_attempt_at: r.get(6)?,
+        idempotency_key: r.get(7)?,
+        locked_by: r.get(8)?,
+        lease_expires_at: r.get(9)?,
+        input_ref: r.get(10)?,
+        output_ref: r.get(11)?,
+        error_code: r.get(12)?,
+    })
+}
+
+const STEP_COLS: &str = "id, instance_id, step_key, status, attempt, max_attempts, next_attempt_at, idempotency_key, locked_by, lease_expires_at, input_ref, output_ref, error_code";
+
+/// One step as declared in a definition's `steps_json`.
+#[derive(Clone, Debug)]
+struct StepDef {
+    key: String,
+    action_type: String,
+    params: Value,
+    max_attempts: i64,
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
+}
+
+fn error_code_name(e: &ApiError) -> &'static str {
+    match e.code {
+        crate::error::ErrorCode::PermissionDenied => "PERMISSION_DENIED",
+        crate::error::ErrorCode::ValidationFailed => "VALIDATION_FAILED",
+        crate::error::ErrorCode::UnsupportedCapability => "UNSUPPORTED_CAPABILITY",
+        crate::error::ErrorCode::Conflict => "CONFLICT",
+        crate::error::ErrorCode::Unknown => "UNKNOWN",
+        _ => "UNKNOWN",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actor helpers (system:workflow service identity)
+// ---------------------------------------------------------------------------
+
+/// Actor JSON for the workflow service identity.
+pub fn workflow_actor_json() -> Value {
+    json!({"type": "service", "id": WORKFLOW_ACTOR_ID, "roles": ["workflow"]})
+}
+
+/// A `SessionCtx` for `system:workflow`, carrying exactly its fixed
+/// permission set. It holds no user session; the engine functions it
+/// calls do not re-check permissions (the public IPC wrapper does
+/// that for human callers) — the step dispatcher checks this
+/// identity's permissions explicitly before each call.
+pub fn workflow_session_ctx() -> SessionCtx {
+    SessionCtx {
+        id: WORKFLOW_ACTOR_ID.to_string(),
+        username: WORKFLOW_ACTOR_ID.to_string(),
+        roles: vec!["workflow".to_string()],
+        permissions: WORKFLOW_PERMISSIONS.iter().map(|s| s.to_string()).collect(),
+        mfa_verified: true,
+    }
+}
+
+/// True when the workflow identity holds `permission`. The check is
+/// against the fixed set above, never against a role row an Admin
+/// could widen.
+fn workflow_can(permission: &str) -> bool {
+    WORKFLOW_PERMISSIONS.contains(&permission)
+}
+
+// ---------------------------------------------------------------------------
+// Event emission (workflow family; same-transaction rule as everywhere)
+// ---------------------------------------------------------------------------
+
+/// Emit one `molecule.workflow.*` event inside the caller's
+/// transaction, as the workflow service identity. The aggregate is
+/// the instance (per-instance `aggregate_sequence` ordering).
+fn emit_workflow_event(
+    conn: &Connection,
+    instance_id: &str,
+    event_type: &str,
+    correlation_id: Option<&str>,
+    causation_id: Option<&str>,
+    payload: Value,
+) -> Result<String, ApiError> {
+    crate::itsm::enqueue_event_for_actor(
+        conn,
+        "",
+        "workflow",
+        event_type,
+        instance_id,
+        instance_id,
+        workflow_actor_json(),
+        correlation_id,
+        causation_id,
+        payload,
+    )
+}
+
+/// Emit one `molecule.workflow.*` event as a human caller (definition
+/// administration), inside the caller's transaction.
+fn emit_workflow_event_for(
+    conn: &Connection,
+    entity_id: &str,
+    event_type: &str,
+    actor: &SessionCtx,
+    payload: Value,
+) -> Result<String, ApiError> {
+    crate::itsm::enqueue_event_for(
+        conn, "", "workflow", event_type, entity_id, entity_id, actor, None, None, payload,
+    )
+}
+
+/// Append one audit row inside the caller's transaction, maintaining
+/// the hash chain (mirrors `Engine::audit`; used where only a
+/// `&Connection` is available, e.g. restart recovery at startup).
+fn audit_row(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    resource: &str,
+    result: &str,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let prev_hash: String = conn
+        .query_row(
+            "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .unwrap_or_else(|| "GENESIS".to_string());
+    let timestamp = now_str();
+    let canonical =
+        format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
+    let hash = crypto::sha256_hex(&canonical);
+    conn.execute(
+        "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![crypto::new_uuid(), actor, action, resource, timestamp, result, reason, prev_hash, hash],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Definition validation (save time — never evaluated leniently)
+// ---------------------------------------------------------------------------
+
+/// Validate a trigger object: `{eventType, condition?}`. The event
+/// type must be registered; the condition uses the shared ECA
+/// condition language (time-window / correlation conditions are
+/// refused with UNSUPPORTED_CAPABILITY by that validator).
+fn validate_trigger(trigger: &Value) -> Result<(), ApiError> {
+    let obj = trigger.as_object().ok_or_else(|| {
+        ApiError::validation("Workflow trigger must be a JSON object {eventType, condition?}")
+    })?;
+    let event_type = obj
+        .get("eventType")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::validation("Workflow trigger needs an 'eventType'"))?;
+    if event_type.trim().is_empty() || event_type.len() > 128 {
+        return Err(ApiError::validation(
+            "Workflow trigger eventType must be 1-128 characters",
+        ));
+    }
+    // Registry membership is checked by validate_trigger_for_conn;
+    // this validator covers shape + condition only.
+    if let Some(cond) = obj.get("condition") {
+        if !cond.is_null() {
+            events::validate_condition(cond)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_trigger_for_conn(conn: &Connection, trigger: &Value) -> Result<(), ApiError> {
+    validate_trigger(trigger)?;
+    let event_type = trigger["eventType"].as_str().unwrap_or("");
+    events::validate_trigger_registered(conn, event_type)?;
+    Ok(())
+}
+
+/// Validate one step declaration. NEVER-list types are refused with
+/// the rule named; unknown types are refused as unsupported.
+fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
+    let obj = step.as_object().ok_or_else(|| {
+        ApiError::validation(format!("Workflow {where_in} step must be a JSON object"))
+    })?;
+    let key = obj
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::validation(format!("Workflow {where_in} step needs a 'key'")))?;
+    if key.trim().is_empty() || key.len() > 128 {
+        return Err(ApiError::validation(format!(
+            "Workflow {where_in} step key must be 1-128 characters"
+        )));
+    }
+    let action_type = obj.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
+        ApiError::validation(format!("Workflow {where_in} step '{key}' needs a 'type'"))
+    })?;
+    if is_never_action_type(action_type) {
+        return Err(ApiError::denied(format!(
+            "Workflow step '{key}' uses action type '{action_type}', which is on the workflow NEVER list (rule workflow.never-list): system:workflow must never approve, verify its own execution, read secrets, or write AAA objects"
+        )));
+    }
+    if !is_supported_action_type(action_type) {
+        return Err(ApiError::unsupported(format!(
+            "Workflow step '{key}' uses unknown action type '{action_type}' (supported: {})",
+            SUPPORTED_ACTION_TYPES.join(", ")
+        )));
+    }
+    let max_attempts = obj
+        .get("maxAttempts")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    if !(1..=10).contains(&max_attempts) {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{key}' maxAttempts must be 1-10 (got {max_attempts})"
+        )));
+    }
+    let params = obj.get("params").cloned().unwrap_or(json!({}));
+    if !params.is_object() {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{key}' params must be a JSON object"
+        )));
+    }
+    Ok(StepDef {
+        key: key.to_string(),
+        action_type: action_type.to_string(),
+        params,
+        max_attempts,
+    })
+}
+
+/// Validate a `steps_json` value (bare array, or
+/// `{steps: [...], compensation: [...]}`) and return both lists.
+/// Duplicate step keys across steps+compensation are refused.
+fn validate_steps(steps_json: &Value) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+    let (steps_v, comp_v) = match steps_json {
+        Value::Array(_) => (steps_json.clone(), json!([])),
+        Value::Object(map) => (
+            map.get("steps").cloned().unwrap_or(json!([])),
+            map.get("compensation").cloned().unwrap_or(json!([])),
+        ),
+        _ => return Err(ApiError::validation(
+            "Workflow steps must be a JSON array or an object {steps: [...], compensation: [...]}",
+        )),
+    };
+    let steps_arr = steps_v
+        .as_array()
+        .ok_or_else(|| ApiError::validation("Workflow 'steps' must be a JSON array"))?;
+    let comp_arr = comp_v
+        .as_array()
+        .ok_or_else(|| ApiError::validation("Workflow 'compensation' must be a JSON array"))?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut steps = Vec::new();
+    for s in steps_arr {
+        let def = validate_step(s, "steps")?;
+        if seen.contains(&def.key) {
+            return Err(ApiError::validation(format!(
+                "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
+                def.key
+            )));
+        }
+        seen.push(def.key.clone());
+        steps.push(def);
+    }
+    let mut comp = Vec::new();
+    for s in comp_arr {
+        let def = validate_step(s, "compensation")?;
+        if seen.contains(&def.key) {
+            return Err(ApiError::validation(format!(
+                "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
+                def.key
+            )));
+        }
+        seen.push(def.key.clone());
+        comp.push(def);
+    }
+    Ok((steps, comp))
+}
+
+/// Parse an already-validated `steps_json` string. Save-time
+/// validation is the authority; a stored row that fails to parse
+/// here is a corrupt definition and fails closed.
+fn parse_steps_json(steps_json: &str) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+    let v: Value = serde_json::from_str(steps_json)
+        .map_err(|_| ApiError::validation("Stored workflow steps_json is not valid JSON"))?;
+    validate_steps(&v)
+}
+
+fn definition_json(def: &WorkflowDefinition) -> Value {
+    let trigger: Value = serde_json::from_str(&def.trigger_json).unwrap_or(json!({}));
+    let steps_v: Value = serde_json::from_str(&def.steps_json).unwrap_or(json!({"steps": []}));
+    let (steps, comp) = validate_steps(&steps_v).unwrap_or_default();
+    json!({
+        "id": def.id, "version": def.version, "name": def.name,
+        "enabled": def.enabled,
+        "triggerEventType": trigger.get("eventType").and_then(|v| v.as_str()).unwrap_or(""),
+        "condition": trigger.get("condition").cloned().unwrap_or(Value::Null),
+        "steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(),
+        "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(),
+        "createdBy": def.created_by, "createdAt": def.created_at,
+    })
+}
+
+fn load_definition_latest(conn: &Connection, id: &str) -> Result<WorkflowDefinition, ApiError> {
+    conn.query_row(
+        &format!("SELECT {DEFINITION_COLS} FROM workflow_definitions WHERE id = ?1 ORDER BY version DESC LIMIT 1"),
+        params![id],
+        definition_from_row,
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::unknown(format!("Workflow definition not found: {id}")))
+}
+
+fn load_definition_version(
+    conn: &Connection,
+    id: &str,
+    version: i64,
+) -> Result<WorkflowDefinition, ApiError> {
+    conn.query_row(
+        &format!(
+            "SELECT {DEFINITION_COLS} FROM workflow_definitions WHERE id = ?1 AND version = ?2"
+        ),
+        params![id, version],
+        definition_from_row,
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| {
+        ApiError::unknown(format!(
+            "Workflow definition not found: {id} version {version}"
+        ))
+    })
+}
+
+fn load_instance(conn: &Connection, id: &str) -> Result<WorkflowInstance, ApiError> {
+    conn.query_row(
+        &format!("SELECT {INSTANCE_COLS} FROM workflow_instances WHERE id = ?1"),
+        params![id],
+        instance_from_row,
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::unknown(format!("Workflow instance not found: {id}")))
+}
+
+fn instance_json(inst: &WorkflowInstance) -> Value {
+    json!({
+        "id": inst.id, "definitionId": inst.definition_id,
+        "definitionVersion": inst.definition_version,
+        "status": inst.status, "triggerEventId": inst.trigger_event_id,
+        "correlationId": inst.correlation_id,
+        "aggregateType": inst.aggregate_type, "aggregateId": inst.aggregate_id,
+        "currentStep": inst.current_step, "startedBy": inst.started_by,
+        "authorizedBy": inst.authorized_by,
+        "createdAt": inst.created_at, "updatedAt": inst.updated_at,
+        "completedAt": inst.completed_at,
+        "state": serde_json::from_str::<Value>(&inst.state_json).unwrap_or(json!({})),
+    })
+}
+
+fn step_json(step: &WorkflowStep) -> Value {
+    json!({
+        "id": step.id, "instanceId": step.instance_id, "stepKey": step.step_key,
+        "status": step.status, "attempt": step.attempt,
+        "maxAttempts": step.max_attempts, "nextAttemptAt": step.next_attempt_at,
+        "idempotencyKey": step.idempotency_key, "lockedBy": step.locked_by,
+        "leaseExpiresAt": step.lease_expires_at,
+        "inputRef": step.input_ref, "outputRef": step.output_ref,
+        "errorCode": step.error_code,
+    })
+}
+
+fn steps_of_instance(conn: &Connection, instance_id: &str) -> Result<Vec<WorkflowStep>, ApiError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {STEP_COLS} FROM workflow_steps WHERE instance_id = ?1 ORDER BY rowid ASC"
+        ))
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id], step_from_row)
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// NEVER-list enforcement (defense in depth — dispatch time)
+// ---------------------------------------------------------------------------
+
+/// Enforce the NEVER list at step-dispatch time. A definition cannot
+/// be saved with a NEVER action (§ validation above), but a
+/// hand-edited definition row must not bypass it. The denial is
+/// audited with the rule named (`workflow.never-list`) and the
+/// attempted action; the step fails closed.
+fn check_never_list(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    action_type: &str,
+) -> Result<(), ApiError> {
+    if !is_never_action_type(action_type) {
+        return Ok(());
+    }
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.never-list.denied",
+        &instance.id,
+        "denied",
+        &format!("workflow.never-list: system:workflow refused action '{action_type}' for instance {} (definition {})", instance.id, instance.definition_id),
+    );
+    Err(ApiError::denied(format!(
+        "workflow.never-list: system:workflow must never perform '{action_type}' (approve, verify-as-executor, read secrets, and AAA writes are denied + audited)"
+    )))
+}
+
+/// The contextual NEVER rules (R2/R3) that no action type can
+/// express: executing a change the workflow approved, or verifying
+/// a change it executed. In Step 14 the workflow can do neither —
+/// there is no approve/verify action type and `relay.job.submit`
+/// refuses before any execution — so these are structural. This
+/// helper is the recorded enforcement point: any future action type
+/// that could approve or verify must call it first.
+fn check_contextual_never(action_type: &str, instance: &WorkflowInstance) -> Result<(), ApiError> {
+    // No Step 14 action type approves or verifies anything; the
+    // check exists so a future action cannot silently gain that
+    // power without passing through this gate.
+    if matches!(
+        action_type,
+        "itsm.change.approve"
+            | "itsm.change.decideApproval"
+            | "itsm.approval.decide"
+            | "itsm.change.verify"
+    ) {
+        return Err(ApiError::denied(format!(
+            "workflow.never-list (R2/R3): system:workflow must never approve a change it may execute or verify a change it executed; action '{action_type}' is refused for instance {}",
+            instance.id
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Delegated execution authorization (DECIDED W2)
+// ---------------------------------------------------------------------------
+
+/// A delegation recorded on an instance: a human executor
+/// authorizes the execution phase for one specific change.
+#[derive(Clone, Debug)]
+struct Delegation {
+    executor: String,
+    change_id: String,
+    expires_at: String,
+}
+
+fn load_delegation(instance: &WorkflowInstance) -> Option<Delegation> {
+    let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+    let d = state.get("delegation")?;
+    Some(Delegation {
+        executor: d.get("executor")?.as_str()?.to_string(),
+        change_id: d.get("changeId")?.as_str()?.to_string(),
+        expires_at: d.get("expiresAt")?.as_str()?.to_string(),
+    })
+}
+
+/// Validate a delegation at dispatch time and return a session
+/// context for the executor (their live roles/permissions, read now
+/// — a revocation between grant and dispatch is honoured). FAILS
+/// CLOSED on every check: missing delegation, wrong change,
+/// expired delegation, unknown/suspended executor, missing
+/// `itsm.change:execute` or `aaa.apply:request`, or executor is an
+/// approver of the change (SoD R2). Each refusal is audited.
+fn validate_delegation(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    change_id: &str,
+) -> Result<SessionCtx, ApiError> {
+    let deny = |reason: &str| {
+        let _ = engine.audit(
+            WORKFLOW_ACTOR_ID,
+            "workflow.delegation.refused",
+            &instance.id,
+            "denied",
+            reason,
+        );
+        ApiError::denied(format!("Delegation refused: {reason}"))
+    };
+    let delegation = load_delegation(instance).ok_or_else(|| {
+        deny("no delegation recorded on this instance: an eligible human executor (itsm.change:execute + aaa.apply:request) must authorize the execution phase for the change before relay.job.submit or a precheck step can run")
+    })?;
+    if delegation.change_id != change_id {
+        return Err(deny(&format!(
+            "delegation covers change '{}' but the step targets change '{change_id}' (a delegation authorizes one specific change only)",
+            delegation.change_id
+        )));
+    }
+    let now = chrono::Utc::now();
+    match parse_rfc3339(&delegation.expires_at) {
+        Some(exp) if now <= exp => {}
+        _ => {
+            return Err(deny(&format!(
+                "delegation for executor '{}' expired at {} (now is {})",
+                delegation.executor,
+                delegation.expires_at,
+                now_str()
+            )))
+        }
+    }
+    let user = engine
+        .get_user(&delegation.executor)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            deny(&format!(
+                "delegation executor '{}' does not exist",
+                delegation.executor
+            ))
+        })?;
+    if user.status != "active" {
+        return Err(deny(&format!(
+            "delegation executor '{}' is not active (status '{}'); a suspended/revoked executor cannot delegate",
+            delegation.executor, user.status
+        )));
+    }
+    let perms = engine
+        .permissions_for_roles(&user.roles)
+        .map_err(ApiError::from)?;
+    if !perms.iter().any(|p| p == crate::itsm::PERM_CHANGE_EXECUTE) {
+        return Err(deny(&format!(
+            "delegation executor '{}' no longer holds {}",
+            delegation.executor,
+            crate::itsm::PERM_CHANGE_EXECUTE
+        )));
+    }
+    if !perms.iter().any(|p| p == "aaa.apply:request") {
+        return Err(deny(&format!(
+            "delegation executor '{}' no longer holds aaa.apply:request",
+            delegation.executor
+        )));
+    }
+    // SoD R2: the executor must not be an approver of this change.
+    let facts = crate::itsm::change_execution_facts(engine, change_id)?;
+    if facts.approvers.iter().any(|a| a == &delegation.executor) {
+        return Err(deny(&format!(
+            "delegation executor '{}' approved change '{change_id}' (SoD R2: an approver cannot execute the change they approved)",
+            delegation.executor
+        )));
+    }
+    Ok(SessionCtx {
+        id: format!("delegation:{}", delegation.executor),
+        username: delegation.executor.clone(),
+        roles: user.roles,
+        permissions: perms,
+        mfa_verified: true,
+    })
+}
+
+/// Validate the change side of a `relay.job.submit` dispatch: the
+/// change must still be in an executable state (approved/scheduled,
+/// or an emergency retrospective the policy allows). Read-only —
+/// this must never mutate the change (no conflict re-check write,
+/// no gate side effects). FAILS CLOSED.
+fn validate_relay_change_state(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    change_id: &str,
+) -> Result<(), ApiError> {
+    let facts = crate::itsm::change_execution_facts(engine, change_id)?;
+    let executable = matches!(facts.lifecycle_state.as_str(), "approved" | "scheduled")
+        || (facts.change_type == "emergency"
+            && matches!(facts.lifecycle_state.as_str(), "draft" | "pending-approval")
+            && facts.allows_retrospective);
+    if !executable {
+        let _ = engine.audit(
+            WORKFLOW_ACTOR_ID,
+            "workflow.relay.refused",
+            &instance.id,
+            "denied",
+            &format!(
+                "relay.job.submit refused: change '{change_id}' is '{}' (approval '{}'); the change is not in an executable state",
+                facts.lifecycle_state, facts.approval_state
+            ),
+        );
+        return Err(ApiError::validation(format!(
+            "relay.job.submit refused: change '{change_id}' is '{}' (approval '{}'); the change is not in an executable state (approved/scheduled required, or an emergency retrospective the policy allows)",
+            facts.lifecycle_state, facts.approval_state
+        )));
+    }
+    if facts.approval_state != "approved"
+        && !(facts.change_type == "emergency" && facts.allows_retrospective)
+    {
+        let _ = engine.audit(
+            WORKFLOW_ACTOR_ID,
+            "workflow.relay.refused",
+            &instance.id,
+            "denied",
+            &format!(
+                "relay.job.submit refused: change '{change_id}' approval state is '{}' (must still be valid at execution time)",
+                facts.approval_state
+            ),
+        );
+        return Err(ApiError::validation(format!(
+            "relay.job.submit refused: change '{change_id}' approval state is '{}' (approval must still be valid at execution time)",
+            facts.approval_state
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Step parameter resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve step parameters against the instance: `$input.<path>`
+/// values come from the instance input; `{{entity.id}}`,
+/// `{{trigger.event_id}}`, `{{correlation_id}}`,
+/// `{{aggregate.id}}`, `{{instance.id}}` placeholders in strings
+/// come from the stored trigger event / instance. Anything else is
+/// passed through unchanged.
+fn resolve_value(value: &Value, instance: &WorkflowInstance) -> Value {
+    let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+    let input = state.get("input").cloned().unwrap_or(json!({}));
+    let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
+    match value {
+        Value::String(s) => {
+            if let Some(path) = s.strip_prefix("$input.") {
+                let mut cur = input.clone();
+                for part in path.split('.') {
+                    match cur {
+                        Value::Object(ref map) => match map.get(part) {
+                            Some(v) => cur = v.clone(),
+                            None => return Value::Null,
+                        },
+                        _ => return Value::Null,
+                    }
+                }
+                return cur;
+            }
+            if s.contains("{{") {
+                let mut out = s.clone();
+                let subs = [
+                    (
+                        "{{entity.id}}",
+                        trigger
+                            .get("entity")
+                            .and_then(|e| e.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    ),
+                    (
+                        "{{entity.type}}",
+                        trigger
+                            .get("entity")
+                            .and_then(|e| e.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    ),
+                    (
+                        "{{trigger.event_id}}",
+                        trigger
+                            .get("event_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    ),
+                    (
+                        "{{correlation_id}}",
+                        instance.correlation_id.as_deref().unwrap_or(""),
+                    ),
+                    (
+                        "{{aggregate.id}}",
+                        instance.aggregate_id.as_deref().unwrap_or(""),
+                    ),
+                    ("{{instance.id}}", instance.id.as_str()),
+                ];
+                for (k, v) in subs {
+                    out = out.replace(k, v);
+                }
+                return Value::String(out);
+            }
+            value.clone()
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| resolve_value(v, instance)).collect())
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), resolve_value(v, instance));
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Resolve a step's params, then apply the `policyFrom` /
+/// `resultsFrom` indirections: `{"policyFrom": "input.x"}` means
+/// "take the policy object from input.x" (a static policy in a
+/// definition would name deciders that may not exist; the operator
+/// supplies the real policy at launch). Missing indirection targets
+/// resolve to Null and the action fails honestly.
+fn resolve_step_params(step: &StepDef, instance: &WorkflowInstance) -> Value {
+    let mut params = resolve_value(&step.params, instance);
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(from) = obj.remove("policyFrom").and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        }) {
+            let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+            let input = state.get("input").cloned().unwrap_or(json!({}));
+            let mut cur = input;
+            for part in from.strip_prefix("input.").unwrap_or(&from).split('.') {
+                match cur {
+                    Value::Object(ref map) => match map.get(part) {
+                        Some(v) => cur = v.clone(),
+                        None => {
+                            cur = Value::Null;
+                            break;
+                        }
+                    },
+                    _ => {
+                        cur = Value::Null;
+                        break;
+                    }
+                }
+            }
+            obj.insert("policy".to_string(), cur);
+        }
+        if let Some(from) = obj.remove("resultsFrom").and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        }) {
+            let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+            let input = state.get("input").cloned().unwrap_or(json!({}));
+            let mut cur = input;
+            for part in from.strip_prefix("input.").unwrap_or(&from).split('.') {
+                match cur {
+                    Value::Object(ref map) => match map.get(part) {
+                        Some(v) => cur = v.clone(),
+                        None => {
+                            cur = Value::Null;
+                            break;
+                        }
+                    },
+                    _ => {
+                        cur = Value::Null;
+                        break;
+                    }
+                }
+            }
+            obj.insert("results".to_string(), cur);
+        }
+    }
+    params
+}
+
+/// The change id a change action targets: explicit `changeId` param
+/// first, then the trigger entity when it is a change, then the
+/// delegation's change. None means the step cannot run.
+fn change_id_for_step(instance: &WorkflowInstance, params: &Value) -> Option<String> {
+    if let Some(id) = params.get("changeId").and_then(|v| v.as_str()) {
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    if instance.aggregate_type.as_deref() == Some("change") {
+        if let Some(id) = &instance.aggregate_id {
+            return Some(id.clone());
+        }
+    }
+    load_delegation(instance).map(|d| d.change_id)
+}
+
+/// Resolve `notification.send` recipients from the trigger event
+/// (same semantics as ECA §5: `payload.*` paths or literal ids;
+/// arrays fan out). Recipients are references, never expanded to
+/// individuals here (ECA OPEN-10 applies equally).
+fn resolve_recipients(to: &Value, trigger: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let Some(arr) = to.as_array() else {
+        return out;
+    };
+    for entry in arr {
+        let Some(spec) = entry.as_str() else {
+            continue;
+        };
+        if spec.starts_with("payload.") {
+            let v = events::resolve_field(trigger, spec);
+            let rtype = match spec {
+                "payload.assignmentGroup" => "assignment-group",
+                "payload.managerId" => "manager",
+                "payload.linkedRecordIds" => "record",
+                _ => "user",
+            };
+            match v {
+                Value::String(s) if !s.is_empty() => {
+                    out.push((rtype.to_string(), s));
+                }
+                Value::Array(items) => {
+                    for i in items {
+                        if let Value::String(s) = i {
+                            if !s.is_empty() {
+                                out.push((rtype.to_string(), s));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !spec.is_empty() {
+            out.push(("user".to_string(), spec.to_string()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Step outcomes + action executor
+// ---------------------------------------------------------------------------
+
+/// What one step execution produced.
+enum StepOutcome {
+    Completed {
+        detail: String,
+    },
+    Waiting {
+        kind: String,
+        detail: String,
+    },
+    Failed {
+        error_code: String,
+        message: String,
+        retryable: bool,
+    },
+}
+
+fn failed_unsupported(message: String) -> StepOutcome {
+    StepOutcome::Failed {
+        error_code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message,
+        retryable: false,
+    }
+}
+
+fn failed_from_api(e: ApiError) -> StepOutcome {
+    let retryable = !matches!(
+        e.code,
+        crate::error::ErrorCode::ValidationFailed
+            | crate::error::ErrorCode::PermissionDenied
+            | crate::error::ErrorCode::UnsupportedCapability
+            | crate::error::ErrorCode::Conflict
+    );
+    StepOutcome::Failed {
+        error_code: error_code_name(&e).to_string(),
+        message: e.message,
+        retryable,
+    }
+}
+
+/// Execute one step's action. Every action calls the EXISTING engine
+/// operation — never a back door. The workflow identity's permission
+/// is checked explicitly before each call; delegation-gated actions
+/// (precheck, relay) validate the delegation at dispatch time.
+fn execute_step_action(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    step: &StepDef,
+) -> StepOutcome {
+    if let Err(e) = check_never_list(engine, instance, &step.action_type) {
+        return failed_from_api(e);
+    }
+    if let Err(e) = check_contextual_never(&step.action_type, instance) {
+        return failed_from_api(e);
+    }
+    let params = resolve_step_params(step, instance);
+    let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+    let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
+    match step.action_type.as_str() {
+        "sla.evaluate" => {
+            if !workflow_can(crate::itsm::PERM_SLA_READ) {
+                return StepOutcome::Failed {
+                    error_code: "PERMISSION_DENIED".to_string(),
+                    message: "system:workflow does not hold itsm.sla:read (workflow identity permission set)".to_string(),
+                    retryable: false,
+                };
+            }
+            let entity_type = params
+                .get("entityType")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| instance.aggregate_type.clone())
+                .unwrap_or_else(|| "incident".to_string());
+            let entity_id = params
+                .get("entityId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| instance.aggregate_id.clone())
+                .unwrap_or_default();
+            if entity_id.is_empty() {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "sla.evaluate needs an entity: pass entityType/entityId in the step params or start the workflow from an incident/request event".to_string(),
+                    retryable: false,
+                };
+            }
+            match crate::itsm_step4::evaluate_sla_internal(
+                engine,
+                &entity_type,
+                &entity_id,
+                chrono::Utc::now(),
+                &workflow_session_ctx(),
+                instance.correlation_id.as_deref(),
+                Some(&instance.trigger_event_id),
+            ) {
+                Ok(v) => StepOutcome::Completed {
+                    detail: format!(
+                        "sla.evaluate: {} target(s)",
+                        v.get("targets")
+                            .and_then(|t| t.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                    ),
+                },
+                Err(e) => failed_from_api(e),
+            }
+        }
+        "notification.send" => {
+            let to = params.get("to").cloned().unwrap_or(json!([]));
+            let recipients = resolve_recipients(&to, &trigger);
+            if recipients.is_empty() {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "notification.send: no recipients resolved from the triggering event payload (recipient references are resolved from payload.* paths; a payload that carries no resolvable recipient fails honestly — see Step 14 doc OPEN-14-1)".to_string(),
+                    retryable: false,
+                };
+            }
+            let subject_ref = params
+                .get("subjectRef")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&instance.trigger_event_id)
+                .to_string();
+            let mut sent = 0;
+            for (rtype, rid) in &recipients {
+                let payload = json!({
+                    "recipientType": rtype,
+                    "recipientId": rid,
+                    "subjectRef": subject_ref,
+                    "triggerEventType": trigger.get("event_type").and_then(|v| v.as_str()).unwrap_or(""),
+                    "triggerEventId": instance.trigger_event_id,
+                });
+                let r = crate::itsm::enqueue_event_for_actor(
+                    &engine.conn,
+                    &engine.instance_id,
+                    instance.aggregate_type.as_deref().unwrap_or("workflow"),
+                    "itsm.notification.sent",
+                    instance.aggregate_id.as_deref().unwrap_or(&instance.id),
+                    instance.aggregate_id.as_deref().unwrap_or(&instance.id),
+                    workflow_actor_json(),
+                    instance.correlation_id.as_deref(),
+                    Some(&instance.trigger_event_id),
+                    payload,
+                );
+                match r {
+                    Ok(_) => sent += 1,
+                    Err(e) => return failed_from_api(e),
+                }
+            }
+            StepOutcome::Completed {
+                detail: format!("notification.send: {sent} notification event(s)"),
+            }
+        }
+        "itsm.change.requestApproval" | "itsm.change.schedule" | "itsm.change.checkConflicts" => {
+            let need = if step.action_type == "itsm.change.checkConflicts" {
+                crate::itsm::PERM_CHANGE_READ
+            } else {
+                crate::itsm::PERM_CHANGE_WRITE
+            };
+            if !workflow_can(need) {
+                return StepOutcome::Failed {
+                    error_code: "PERMISSION_DENIED".to_string(),
+                    message: format!("system:workflow does not hold {need} (workflow identity permission set)"),
+                    retryable: false,
+                };
+            }
+            let Some(change_id) = change_id_for_step(instance, &params) else {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: format!("{} needs a change: pass changeId in the step params, start the workflow from a change event, or record a delegation for the change", step.action_type),
+                    retryable: false,
+                };
+            };
+            let facts = match crate::itsm::change_execution_facts(engine, &change_id) {
+                Ok(f) => f,
+                Err(e) => return failed_from_api(e),
+            };
+            let mut p = params.clone();
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("id".to_string(), json!(change_id));
+                obj.insert("version".to_string(), json!(facts.version));
+            }
+            let ctx = workflow_session_ctx();
+            let r = match step.action_type.as_str() {
+                "itsm.change.requestApproval" => {
+                    crate::itsm::request_approval_as(engine, &ctx, &p)
+                }
+                "itsm.change.schedule" => crate::itsm::schedule_change_as(engine, &ctx, &p),
+                _ => crate::itsm::check_conflicts_as(engine, &ctx, &p),
+            };
+            match r {
+                Ok(_) => StepOutcome::Completed {
+                    detail: format!("{}: change {}", step.action_type, facts.number),
+                },
+                Err(e) => failed_from_api(e),
+            }
+        }
+        "itsm.change.startPrecheck" | "itsm.change.completePrecheck" => {
+            let Some(change_id) = change_id_for_step(instance, &params) else {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: format!("{} needs a change: pass changeId in the step params, start the workflow from a change event, or record a delegation for the change", step.action_type),
+                    retryable: false,
+                };
+            };
+            // Precheck runs under the delegation: the workflow acts as
+            // the executor's agent for this change only, and the
+            // delegation is re-validated at dispatch time.
+            let exec_ctx = match validate_delegation(engine, instance, &change_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    return StepOutcome::Failed {
+                        error_code: "PERMISSION_DENIED".to_string(),
+                        message: e.message,
+                        retryable: false,
+                    }
+                }
+            };
+            let facts = match crate::itsm::change_execution_facts(engine, &change_id) {
+                Ok(f) => f,
+                Err(e) => return failed_from_api(e),
+            };
+            let mut p = params.clone();
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("id".to_string(), json!(change_id));
+                obj.insert("version".to_string(), json!(facts.version));
+            }
+            let r = if step.action_type == "itsm.change.startPrecheck" {
+                crate::itsm::start_precheck_as(engine, &exec_ctx, &p)
+            } else {
+                crate::itsm::complete_precheck_as(engine, &exec_ctx, &p)
+            };
+            match r {
+                Ok(_) => StepOutcome::Completed {
+                    detail: format!("{}: change {} (as delegated executor {})", step.action_type, facts.number, exec_ctx.username),
+                },
+                Err(e) => failed_from_api(e),
+            }
+        }
+        "automation.render" => failed_unsupported(
+            "automation.render is UNSUPPORTED_CAPABILITY in Step 14: no template renderer exists yet (renderers land in Step 17); the step is present in the definition and refuses honestly rather than rendering nothing".to_string(),
+        ),
+        "relay.job.submit" => {
+            let Some(change_id) = change_id_for_step(instance, &params) else {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "relay.job.submit needs a change: pass changeId in the step params, start the workflow from a change event, or record a delegation for the change".to_string(),
+                    retryable: false,
+                };
+            };
+            // 1. Delegation validation (fail closed, audited).
+            if let Err(e) = validate_delegation(engine, instance, &change_id) {
+                return StepOutcome::Failed {
+                    error_code: "PERMISSION_DENIED".to_string(),
+                    message: e.message,
+                    retryable: false,
+                };
+            }
+            // 2. Change-state validation (fail closed, audited).
+            if let Err(e) = validate_relay_change_state(engine, instance, &change_id) {
+                return failed_from_api(e);
+            }
+            // 3. There is no real Relay in Step 14. REFUSE — never
+            //    write execution evidence into any change record
+            //    (never recordExecution/verify), never claim a job
+            //    ran. The outcome is labelled simulator-refused.
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.relay.refused",
+                &instance.id,
+                "denied",
+                &format!("RELAY_NOT_IMPLEMENTED: relay.job.submit for change '{change_id}' refused — no Relay exists in Step 14 (simulator-refused); no execution evidence was written to the change record"),
+            );
+            StepOutcome::Failed {
+                error_code: "RELAY_NOT_IMPLEMENTED".to_string(),
+                message: "RELAY_NOT_IMPLEMENTED (simulator-refused): no Relay exists in Step 14, so relay.job.submit validates the envelope/delegation and refuses; no execution evidence was written to any change record".to_string(),
+                retryable: false,
+            }
+        }
+        "wait.signal" => {
+            let name = params
+                .get("signalName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "wait.signal needs a signalName in the step params".to_string(),
+                    retryable: false,
+                };
+            }
+            StepOutcome::Waiting {
+                kind: "signal".to_string(),
+                detail: format!("waiting for signal '{name}'"),
+            }
+        }
+        "wait.timer" => StepOutcome::Waiting {
+            kind: "timer".to_string(),
+            detail: "waiting for owned timer".to_string(),
+        },
+        "wait.window" => {
+            let timezone = params
+                .get("timezone")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UTC");
+            if let Err(e) = crate::itsm::valid_timezone(timezone) {
+                return failed_from_api(e);
+            }
+            let now = chrono::Utc::now();
+            let not_before = params
+                .get("notBefore")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339);
+            let not_after = params
+                .get("notAfter")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339);
+            if let Some(nb) = not_before {
+                if now < nb {
+                    return StepOutcome::Waiting {
+                        kind: "window".to_string(),
+                        detail: format!("window opens at {} ({timezone})", nb.to_rfc3339()),
+                    };
+                }
+            }
+            if let Some(na) = not_after {
+                if now > na {
+                    return StepOutcome::Failed {
+                        error_code: "VALIDATION_FAILED".to_string(),
+                        message: format!("wait.window missed: window closed at {} ({timezone}) before the step ran (fail-closed, never executed late)", na.to_rfc3339()),
+                        retryable: false,
+                    };
+                }
+            }
+            StepOutcome::Completed {
+                detail: format!("inside window ({timezone})"),
+            }
+        }
+        "human.task" => failed_unsupported(
+            "human.task is UNSUPPORTED_CAPABILITY in Step 14 (deferred): no human-task queue exists yet, so the step refuses honestly with a clear reason instead of pretending a human was tasked".to_string(),
+        ),
+        _ => failed_unsupported(format!(
+            "Unknown action type '{}' (refused at definition-save time; a stored definition naming it is corrupt)",
+            step.action_type
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance advancement (the step state machine)
+// ---------------------------------------------------------------------------
+
+fn retry_delay_secs(attempt: i64) -> i64 {
+    let base = 1i64 << attempt.saturating_sub(1).min(6);
+    base.min(RETRY_BACKOFF_CAP_SECS)
+}
+
+fn set_instance_status(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    status: &str,
+    current_step: Option<&str>,
+    completed: bool,
+) -> Result<(), ApiError> {
+    let now = now_str();
+    if completed {
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = ?1, current_step = ?2, updated_at = ?3, completed_at = ?3 WHERE id = ?4",
+                params![status, current_step, now, instance.id],
+            )
+            .map_err(ApiError::from)?;
+    } else {
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = ?1, current_step = ?2, updated_at = ?3 WHERE id = ?4",
+                params![status, current_step, now, instance.id],
+            )
+            .map_err(ApiError::from)?;
+    }
+    Ok(())
+}
+
+fn emit_instance_event(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    event_type: &str,
+    payload: Value,
+) -> Result<String, ApiError> {
+    emit_workflow_event(
+        &engine.conn,
+        &instance.id,
+        event_type,
+        instance.correlation_id.as_deref(),
+        Some(&instance.trigger_event_id),
+        payload,
+    )
+}
+
+/// Run compensation steps after an instance fails. Compensation uses
+/// the same step executor (same permission checks, same NEVER list);
+/// a compensation step that refuses (e.g. human.task) ends the
+/// compensation as partial — recorded, never silent.
+fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDef]) {
+    if comp.is_empty() {
+        return;
+    }
+    let inst = match load_instance(&engine.conn, &instance.id) {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    let _ = crate::itsm::in_tx(engine, |engine| {
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.compensation_started",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepCount": comp.len()}),
+        )?;
+        Ok(())
+    });
+    let mut outcomes: Vec<Value> = Vec::new();
+    for step in comp {
+        let outcome = execute_step_action(engine, &inst, step);
+        let (status, detail) = match &outcome {
+            StepOutcome::Completed { detail } => ("completed", detail.clone()),
+            StepOutcome::Waiting { kind, detail } => ("waiting", format!("{kind}: {detail}")),
+            StepOutcome::Failed {
+                error_code,
+                message,
+                ..
+            } => ("failed", format!("{error_code}: {message}")),
+        };
+        outcomes.push(json!({"stepKey": step.key, "type": step.action_type, "status": status, "detail": detail}));
+    }
+    let failed = outcomes.iter().filter(|o| o["status"] == "failed").count();
+    let outcome_str = if failed == 0 { "completed" } else { "partial" };
+    let _ = crate::itsm::in_tx(engine, |engine| {
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.compensation_completed",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed}),
+        )?;
+        Ok(())
+    });
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.compensation",
+        &inst.id,
+        if failed == 0 { "success" } else { "failed" },
+        &format!("compensation {outcome_str} ({failed} failed step(s))"),
+    );
+}
+
+/// Fail an instance: run compensation, then mark failed + event +
+/// audit, all in one transaction for the terminal transition.
+fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str, reason: &str) {
+    let inst = match load_instance(&engine.conn, &instance.id) {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    if is_terminal_status(&inst.status) {
+        return;
+    }
+    let def =
+        match load_definition_version(&engine.conn, &inst.definition_id, inst.definition_version) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+    let (_, comp) = parse_steps_json(&def.steps_json).unwrap_or_default();
+    run_compensation(engine, &inst, &comp);
+    let _ = crate::itsm::in_tx(engine, |engine| {
+        set_instance_status(engine, &inst, "failed", inst.current_step.as_deref(), true)?;
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.failed",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "errorCode": error_code, "status": "failed"}),
+        )?;
+        Ok(())
+    });
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.instance.failed",
+        &inst.id,
+        "failed",
+        &format!("{error_code}: {reason}"),
+    );
+}
+
+/// Complete an instance (all steps done).
+fn complete_instance(engine: &Engine, instance: &WorkflowInstance) {
+    let inst = match load_instance(&engine.conn, &instance.id) {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    if is_terminal_status(&inst.status) {
+        return;
+    }
+    let _ = crate::itsm::in_tx(engine, |engine| {
+        set_instance_status(engine, &inst, "completed", None, true)?;
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.completed",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "status": "completed"}),
+        )?;
+        Ok(())
+    });
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.instance.completed",
+        &inst.id,
+        "success",
+        "",
+    );
+}
+
+/// Advance one instance: run steps in definition order until the
+/// instance waits, fails, or completes. Each step runs as: lock
+/// (own tx: status running + lease + step_started event) → execute
+/// action (its own tx, via the existing engine operation) → record
+/// outcome (own tx: step row + step_completed/failed/retried event
+/// + audit). A crash between lock and outcome leaves the step
+///   `running` with a stale lease — restart recovery marks it
+///   `state-check`, never re-executes it blindly.
+fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiError> {
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 100 {
+            return Err(ApiError::unknown(
+                "Workflow advance loop exceeded 100 steps (definition too long or looping; refusing to continue)",
+            ));
+        }
+        let instance = load_instance(&engine.conn, instance_id)?;
+        if is_terminal_status(&instance.status) {
+            return Ok(instance_json(&instance));
+        }
+        let def = load_definition_version(
+            &engine.conn,
+            &instance.definition_id,
+            instance.definition_version,
+        )?;
+        let (steps, _) = parse_steps_json(&def.steps_json)?;
+        if steps.is_empty() {
+            complete_instance(engine, &instance);
+            return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+        }
+        let rows = steps_of_instance(&engine.conn, instance_id)?;
+        // Next step: the first declared step with no completed row.
+        let mut next: Option<&StepDef> = None;
+        let mut next_row: Option<&WorkflowStep> = None;
+        for step in &steps {
+            let row = rows.iter().find(|r| r.step_key == step.key);
+            match row {
+                Some(r) if r.status == "completed" || r.status == "skipped" => continue,
+                Some(r) if r.status == "waiting" => {
+                    // Still waiting on its signal/timer — stop here.
+                    return Ok(instance_json(&instance));
+                }
+                Some(r) if r.status == "state-check" => {
+                    // Uncertain after a restart: refuse to advance
+                    // until a human checks it (workflow.checkStep).
+                    return Err(ApiError::validation(format!(
+                        "Workflow instance {instance_id} step '{}' is in state-check after a restart: check it with workflow.checkStep before any retry (never a blind re-execute)",
+                        r.step_key
+                    )));
+                }
+                Some(r) if r.status == "failed" => {
+                    // Retryable only when attempts remain AND the
+                    // backoff has elapsed.
+                    if r.attempt < r.max_attempts {
+                        if let Some(next_at) = &r.next_attempt_at {
+                            if let Some(t) = parse_rfc3339(next_at) {
+                                if chrono::Utc::now() < t {
+                                    return Ok(instance_json(&instance));
+                                }
+                            }
+                        }
+                        next = Some(step);
+                        next_row = Some(r);
+                        break;
+                    }
+                    // Out of attempts: the instance already failed in
+                    // the step that exhausted them; nothing to do.
+                    return Ok(instance_json(&instance));
+                }
+                _ => {
+                    next = Some(step);
+                    next_row = row;
+                    break;
+                }
+            }
+        }
+        let Some(step) = next else {
+            complete_instance(engine, &instance);
+            return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+        };
+        // --- Lock the step (own transaction) ---
+        let step_row_id = match next_row {
+            Some(r) => r.id.clone(),
+            None => {
+                let id = format!("wf-step-{}", crypto::new_uuid());
+                crate::itsm::in_tx(engine, |engine| {
+                    engine
+                        .conn
+                        .execute(
+                            "INSERT INTO workflow_steps(id, instance_id, step_key, status, attempt, max_attempts) VALUES (?1, ?2, ?3, 'pending', 0, ?4)",
+                            params![id, instance_id, step.key, step.max_attempts],
+                        )
+                        .map_err(ApiError::from)?;
+                    Ok(())
+                })?;
+                id
+            }
+        };
+        let attempt_no = match next_row {
+            Some(r) => r.attempt + 1,
+            None => 1,
+        };
+        let lease_until = (chrono::Utc::now() + chrono::Duration::seconds(STEP_LEASE_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let idempotency_key = format!("wf-step:{instance_id}:{}:{attempt_no}", step.key);
+        let inst_for_event = load_instance(&engine.conn, instance_id)?;
+        crate::itsm::in_tx(engine, |engine| {
+            engine
+                .conn
+                .execute(
+                    "UPDATE workflow_steps SET status = 'running', attempt = ?1, idempotency_key = ?2, locked_by = ?3, lease_expires_at = ?4, error_code = NULL WHERE id = ?5",
+                    params![attempt_no, idempotency_key, WORKFLOW_ACTOR_ID, lease_until, step_row_id],
+                )
+                .map_err(ApiError::from)?;
+            set_instance_status(engine, &inst_for_event, "running", Some(&step.key), false)?;
+            emit_instance_event(
+                engine,
+                &inst_for_event,
+                "molecule.workflow.step_started",
+                json!({"instanceId": inst_for_event.id, "definitionId": inst_for_event.definition_id, "definitionVersion": inst_for_event.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "maxAttempts": step.max_attempts}),
+            )?;
+            Ok(())
+        })?;
+        // --- Execute the action (its own transaction, via the
+        // existing engine operation) ---
+        let inst_now = load_instance(&engine.conn, instance_id)?;
+        let outcome = execute_step_action(engine, &inst_now, step);
+        // --- Record the outcome (own transaction) ---
+        match outcome {
+            StepOutcome::Completed { detail } => {
+                crate::itsm::in_tx(engine, |engine| {
+                    engine
+                        .conn
+                        .execute(
+                            "UPDATE workflow_steps SET status = 'completed', locked_by = NULL, lease_expires_at = NULL, output_ref = ?1 WHERE id = ?2",
+                            params![detail, step_row_id],
+                        )
+                        .map_err(ApiError::from)?;
+                    emit_instance_event(
+                        engine,
+                        &inst_now,
+                        "molecule.workflow.step_completed",
+                        json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no}),
+                    )?;
+                    Ok(())
+                })?;
+                let _ = engine.audit(
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.completed",
+                    &inst_now.id,
+                    "success",
+                    &format!("step '{}' ({})", step.key, step.action_type),
+                );
+                // Continue the loop: next step.
+            }
+            StepOutcome::Waiting { kind, detail } => {
+                // wait.timer / wait.window create an owned timer row
+                // in the SAME transaction as the waiting transition;
+                // wait.signal just waits.
+                let timer: Option<(String, String, String)> = if kind == "timer" || kind == "window"
+                {
+                    let resolved = params_of(step, &inst_now);
+                    let fire_at = if kind == "window" {
+                        params_fire_at_window(&resolved)
+                    } else {
+                        params_fire_at_timer(&resolved)
+                    };
+                    let fire_at = fire_at.unwrap_or_else(now_str);
+                    let timer_id = format!("wf-timer-{}", crypto::new_uuid());
+                    let purpose = if kind == "window" {
+                        format!("window-open:{}", step.key)
+                    } else {
+                        format!("timer:{}", step.key)
+                    };
+                    Some((timer_id, fire_at, purpose))
+                } else {
+                    None
+                };
+                crate::itsm::in_tx(engine, |engine| {
+                    if let Some((timer_id, fire_at, purpose)) = &timer {
+                        engine.conn.execute(
+                            "INSERT INTO workflow_timers(id, instance_id, fire_at, purpose, fired) VALUES (?1, ?2, ?3, ?4, 0)",
+                            params![timer_id, instance_id, fire_at, purpose],
+                        ).map_err(ApiError::from)?;
+                    }
+                    engine
+                        .conn
+                        .execute(
+                            "UPDATE workflow_steps SET status = 'waiting', locked_by = NULL, lease_expires_at = NULL, output_ref = ?1 WHERE id = ?2",
+                            params![detail, step_row_id],
+                        )
+                        .map_err(ApiError::from)?;
+                    set_instance_status(engine, &inst_now, "waiting", Some(&step.key), false)?;
+                    emit_instance_event(
+                        engine,
+                        &inst_now,
+                        "molecule.workflow.waiting",
+                        json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "status": "waiting"}),
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+            }
+            StepOutcome::Failed {
+                error_code,
+                message,
+                retryable,
+            } => {
+                let attempts_left = attempt_no < step.max_attempts;
+                if retryable && attempts_left {
+                    let delay = retry_delay_secs(attempt_no);
+                    let next_at = (chrono::Utc::now() + chrono::Duration::seconds(delay))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    crate::itsm::in_tx(engine, |engine| {
+                        engine
+                            .conn
+                            .execute(
+                                "UPDATE workflow_steps SET status = 'failed', next_attempt_at = ?1, locked_by = NULL, lease_expires_at = NULL, error_code = ?2 WHERE id = ?3",
+                                params![next_at, error_code, step_row_id],
+                            )
+                            .map_err(ApiError::from)?;
+                        emit_instance_event(
+                            engine,
+                            &inst_now,
+                            "molecule.workflow.step_failed",
+                            json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "errorCode": error_code}),
+                        )?;
+                        emit_instance_event(
+                            engine,
+                            &inst_now,
+                            "molecule.workflow.step_retried",
+                            json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "maxAttempts": step.max_attempts}),
+                        )?;
+                        Ok(())
+                    })?;
+                    let _ = engine.audit(
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.step.failed",
+                        &inst_now.id,
+                        "failed",
+                        &format!(
+                            "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                            step.key
+                        ),
+                    );
+                    return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+                }
+                crate::itsm::in_tx(engine, |engine| {
+                    engine
+                        .conn
+                        .execute(
+                            "UPDATE workflow_steps SET status = 'failed', locked_by = NULL, lease_expires_at = NULL, error_code = ?1 WHERE id = ?2",
+                            params![error_code, step_row_id],
+                        )
+                        .map_err(ApiError::from)?;
+                    emit_instance_event(
+                        engine,
+                        &inst_now,
+                        "molecule.workflow.step_failed",
+                        json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "errorCode": error_code}),
+                    )?;
+                    Ok(())
+                })?;
+                let _ = engine.audit(
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.failed",
+                    &inst_now.id,
+                    "failed",
+                    &format!(
+                        "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                        step.key
+                    ),
+                );
+                fail_instance(engine, &inst_now, &error_code, &message);
+                return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+            }
+        }
+    }
+}
+
+fn params_of(step: &StepDef, instance: &WorkflowInstance) -> Value {
+    resolve_step_params(step, instance)
+}
+
+/// Fire-at for a wait.timer step: `durationSeconds` from now, or an
+/// explicit RFC 3339 `fireAt`. A past fireAt fires immediately.
+fn params_fire_at_timer(params: &Value) -> Option<String> {
+    if let Some(secs) = params.get("durationSeconds").and_then(|v| v.as_i64()) {
+        if secs > 0 {
+            return Some(
+                (chrono::Utc::now() + chrono::Duration::seconds(secs))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        }
+        return Some(now_str());
+    }
+    if let Some(at) = params.get("fireAt").and_then(|v| v.as_str()) {
+        if parse_rfc3339(at).is_some() {
+            return Some(at.to_string());
+        }
+    }
+    Some(now_str())
+}
+
+/// Fire-at for a wait.window step: the window's `notBefore`.
+fn params_fire_at_window(params: &Value) -> Option<String> {
+    params
+        .get("notBefore")
+        .and_then(|v| v.as_str())
+        .filter(|s| parse_rfc3339(s).is_some())
+        .map(|s| s.to_string())
+        .or_else(|| Some(now_str()))
+}
+
+// ---------------------------------------------------------------------------
+// Restart recovery (runs at engine startup)
+// ---------------------------------------------------------------------------
+
+/// Scan non-terminal instances, expire stale step leases, emit
+/// `resumed_after_restart` per affected instance, and mark
+/// uncertain steps `state-check` — they must be explicitly checked
+/// (`workflow.checkStep`) before any retry. NEVER a blind
+/// re-execute. Returns the resumed instance ids. Idempotent: a
+/// second run finds no stale leases and emits nothing.
+pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<String>, ApiError> {
+    let now = now_str();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {INSTANCE_COLS} FROM workflow_instances WHERE status IN ('running', 'waiting') ORDER BY created_at ASC"
+        ))
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map([], instance_from_row)
+        .map_err(ApiError::from)?;
+    let mut instances = Vec::new();
+    for r in rows {
+        instances.push(r.map_err(ApiError::from)?);
+    }
+    drop(stmt);
+    let mut resumed: Vec<String> = Vec::new();
+    for inst in instances {
+        // Stale lease: running step whose lease expired (or a running
+        // step with no lease at all — it can only be a crashed lock).
+        let stale: Vec<WorkflowStep> = {
+            let mut s = conn
+                .prepare(&format!(
+                    "SELECT {STEP_COLS} FROM workflow_steps WHERE instance_id = ?1 AND status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?2)"
+                ))
+                .map_err(ApiError::from)?;
+            let rs = s
+                .query_map(params![inst.id, now], step_from_row)
+                .map_err(ApiError::from)?;
+            let mut out = Vec::new();
+            for r in rs {
+                out.push(r.map_err(ApiError::from)?);
+            }
+            out
+        };
+        if stale.is_empty() {
+            continue;
+        }
+        let expired_leases = stale.len() as i64;
+        let uncertain_keys: Vec<String> = stale.iter().map(|s| s.step_key.clone()).collect();
+        // State + event in ONE transaction: mark state-check, record
+        // the uncertain steps, emit resumed_after_restart.
+        let state_v: Value = serde_json::from_str(&inst.state_json).unwrap_or(json!({}));
+        let mut state_obj = state_v.as_object().cloned().unwrap_or_default();
+        let mut uncertain: Vec<Value> = state_obj
+            .get("uncertainSteps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for k in &uncertain_keys {
+            if !uncertain.iter().any(|v| v.as_str() == Some(k.as_str())) {
+                uncertain.push(json!(k));
+            }
+        }
+        state_obj.insert("uncertainSteps".to_string(), Value::Array(uncertain));
+        let new_state = Value::Object(state_obj).to_string();
+        conn.execute_batch("SAVEPOINT wf_recovery")?;
+        let applied = (|| -> Result<(), ApiError> {
+            for step in &stale {
+                conn.execute(
+                    "UPDATE workflow_steps SET status = 'state-check', locked_by = NULL, lease_expires_at = NULL WHERE id = ?1",
+                    params![step.id],
+                )
+                .map_err(ApiError::from)?;
+            }
+            conn.execute(
+                "UPDATE workflow_instances SET state_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_state, now, inst.id],
+            )
+            .map_err(ApiError::from)?;
+            let _ = emit_workflow_event(
+                conn,
+                &inst.id,
+                "molecule.workflow.resumed_after_restart",
+                inst.correlation_id.as_deref(),
+                Some(&inst.trigger_event_id),
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "expiredLeases": expired_leases, "uncertainStepCount": uncertain_keys.len()}),
+            )?;
+            audit_row(
+                conn,
+                WORKFLOW_ACTOR_ID,
+                "workflow.instance.resumed_after_restart",
+                &inst.id,
+                "success",
+                &format!("resumed after restart: {expired_leases} stale lease(s) expired, step(s) marked state-check: {}", uncertain_keys.join(", ")),
+            )?;
+            Ok(())
+        })();
+        match applied {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT wf_recovery")
+                    .map_err(ApiError::from)?;
+                resumed.push(inst.id.clone());
+            }
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT wf_recovery; RELEASE SAVEPOINT wf_recovery",
+                );
+                return Err(e);
+            }
+        }
+    }
+    let _ = instance_id;
+    Ok(resumed)
+}
+
+// ---------------------------------------------------------------------------
+// Outbox consumer "workflow" + ECA workflow.start
+// ---------------------------------------------------------------------------
+
+/// Chain-depth + loop-guard check for starting a definition from a
+/// delivered event. Returns Ok(()) when the start may proceed, or a
+/// refusal reason (recorded by the caller, never retried — the
+/// delivery itself succeeded; only the workflow action is declined).
+fn guard_chain(
+    conn: &Connection,
+    definition_id: &str,
+    trigger_event_id: &str,
+) -> Result<(), String> {
+    let chain = events::causation_chain(conn, trigger_event_id);
+    if chain.len() > events::MAX_CHAIN_DEPTH {
+        return Err(format!(
+            "max-chain-depth: causation chain has depth {} (max {}); the workflow does not fire on this event",
+            chain.len(),
+            events::MAX_CHAIN_DEPTH
+        ));
+    }
+    // Loop guard: refuse when this definition already has an
+    // instance in the ANCESTORS of the triggering event's causation
+    // chain (an event the definition's own earlier instance caused).
+    // The trigger event itself is deliberately excluded: a
+    // redelivery of the exact same trigger event is not a loop, it
+    // is an idempotent duplicate, and `start_from_event` handles it
+    // by returning the existing instance and emitting
+    // `trigger_skipped_duplicate`. (Defect found by the Step 14
+    // replay-safety integration test, 2026-12-02: the guard used to
+    // include the trigger event, so a redelivery was swallowed as a
+    // loop-guard skip and no duplicate event was ever recorded.)
+    if chain.len() <= 1 {
+        return Ok(());
+    }
+    let ancestors = &chain[1..];
+    let placeholders = ancestors.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT COUNT(*) FROM workflow_instances WHERE definition_id = ?1 AND trigger_event_id IN ({placeholders})"
+    );
+    let mut args: Vec<String> = vec![definition_id.to_string()];
+    args.extend(ancestors.iter().cloned());
+    let arg_refs: Vec<&dyn rusqlite::types::ToSql> = args
+        .iter()
+        .map(|a| a as &dyn rusqlite::types::ToSql)
+        .collect();
+    let n: i64 = conn
+        .query_row(&sql, &arg_refs[..], |r| r.get(0))
+        .unwrap_or(0);
+    if n > 0 {
+        return Err(
+            "loop-guard: this definition already has an instance in the causation chain of the triggering event; refusing to fire again on its own chain".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Start one instance from a delivered event (shared by the outbox
+/// consumer and the ECA `workflow.start` action). Idempotent: a
+/// redelivered trigger returns the existing instance and emits
+/// `trigger_skipped_duplicate`. Returns (instance_id, duplicate).
+fn start_from_event(
+    engine: &Engine,
+    definition: &WorkflowDefinition,
+    trigger: &OutboxRow,
+    started_by: &str,
+    input: Value,
+) -> Result<(String, bool), ApiError> {
+    let trigger_event = events::outbox_envelope(trigger, &engine.instance_id);
+    let def_trigger: Value = serde_json::from_str(&definition.trigger_json).unwrap_or(json!({}));
+    let condition = def_trigger.get("condition").cloned().unwrap_or(Value::Null);
+    if !condition.is_null() && !events::eval_condition(&condition, &trigger_event) {
+        return Err(ApiError::validation(
+            "Workflow trigger condition did not match the delivered event",
+        ));
+    }
+    let instance_id = format!("wf-inst-{}", crypto::new_uuid());
+    let now = now_str();
+    let state = json!({
+        "input": input,
+        "triggerEvent": trigger_event,
+        "stepResults": {},
+        "delegation": Value::Null,
+        "uncertainSteps": [],
+        "chainDepth": events::causation_chain(&engine.conn, &trigger.event_id).len(),
+    });
+    // Idempotency first: the UNIQUE (definition_id,
+    // trigger_event_id) constraint is the backstop, but check
+    // explicitly so a duplicate emits trigger_skipped_duplicate
+    // instead of failing on the constraint.
+    let existing: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT id FROM workflow_instances WHERE definition_id = ?1 AND trigger_event_id = ?2",
+            params![definition.id, trigger.event_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(id) = existing {
+        let inst = load_instance(&engine.conn, &id)?;
+        let _ = crate::itsm::in_tx(engine, |engine| {
+            emit_instance_event(
+                engine,
+                &inst,
+                "molecule.workflow.trigger_skipped_duplicate",
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger.event_id, "triggerEventType": trigger.event_type}),
+            )?;
+            Ok(())
+        });
+        return Ok((id, true));
+    }
+    let correlation = trigger.correlation_id.clone();
+    let aggregate_type = trigger.entity_type.clone();
+    let aggregate_id = trigger.aggregate_id.clone();
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, ?10, ?10, NULL)",
+                params![instance_id, definition.id, definition.version, trigger.event_id, correlation, aggregate_type, aggregate_id, state.to_string(), started_by, now],
+            )
+            .map_err(ApiError::from)?;
+        let inst = WorkflowInstance {
+            id: instance_id.clone(),
+            definition_id: definition.id.clone(),
+            definition_version: definition.version,
+            status: "running".to_string(),
+            trigger_event_id: trigger.event_id.clone(),
+            correlation_id: correlation.clone(),
+            aggregate_type: Some(aggregate_type),
+            aggregate_id: Some(aggregate_id),
+            state_json: state.to_string(),
+            current_step: None,
+            started_by: started_by.to_string(),
+            authorized_by: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.trigger_matched",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger.event_id, "triggerEventType": trigger.event_type}),
+        )?;
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.started",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger.event_id, "triggerEventType": trigger.event_type, "status": "running"}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        started_by,
+        "workflow.instance.started",
+        &instance_id,
+        "success",
+        &format!("definition {} v{}", definition.id, definition.version),
+    );
+    Ok((instance_id, false))
+}
+
+/// The outbox consumer: workflows trigger from the delivered event,
+/// never from a DB poll. Per-aggregate ordering comes from the
+/// single-threaded sweep (creation order); a gap pauses delivery
+/// per the existing consumer contract. Returns Ok for every
+/// non-infrastructure outcome — a refused start (depth, loop
+/// guard, disabled definition) is a deliberate decline, not a
+/// delivery failure, so it must not retry and spam. Only a DB
+/// failure is Err (retryable by the dispatcher).
+pub fn apply_event(engine: &Engine, row: &OutboxRow) -> Result<(), ApiError> {
+    let mut stmt = engine
+        .conn
+        .prepare(&format!(
+            "SELECT {DEFINITION_COLS} FROM workflow_definitions WHERE enabled = 1 AND version = (SELECT MAX(version) FROM workflow_definitions d2 WHERE d2.id = workflow_definitions.id)"
+        ))
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map([], definition_from_row)
+        .map_err(ApiError::from)?;
+    let mut defs: Vec<WorkflowDefinition> = Vec::new();
+    for r in rows {
+        let d = r.map_err(ApiError::from)?;
+        let trigger: Value = serde_json::from_str(&d.trigger_json).unwrap_or(json!({}));
+        if trigger.get("eventType").and_then(|v| v.as_str()) == Some(row.event_type.as_str()) {
+            defs.push(d);
+        }
+    }
+    drop(stmt);
+    for def in defs {
+        if let Err(reason) = guard_chain(&engine.conn, &def.id, &row.event_id) {
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.trigger.skipped",
+                &def.id,
+                "denied",
+                &reason,
+            );
+            continue;
+        }
+        let input = json!({
+            "triggerEventType": row.event_type,
+            "entityType": row.entity_type,
+            "entityId": row.entity_id,
+            "aggregateId": row.aggregate_id,
+        });
+        match start_from_event(engine, &def, row, WORKFLOW_ACTOR_ID, input) {
+            Ok((instance_id, _dup)) => {
+                // Advance synchronously: the consumer runs the
+                // workflow's steps (each in its own transaction)
+                // rather than leaving a runnable instance behind.
+                // A step that waits or fails stops the advance
+                // honestly; the instance stays visible with its
+                // recorded state.
+                let _ = advance_instance(engine, &instance_id);
+            }
+            Err(e) => {
+                // A condition mismatch is a skip, not a failure.
+                let _ = engine.audit(
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.trigger.skipped",
+                    &def.id,
+                    "denied",
+                    &e.message,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ECA `workflow.start` action: lets existing ECA rules launch
+/// workflows. Validates the referenced definition exists and is
+/// enabled; unknown/disabled definition = refused with a clear
+/// error (recorded in the rule run, never silently skipped).
+pub fn start_from_eca(engine: &Engine, action: &Value, row: &OutboxRow) -> (bool, String) {
+    let definition_id = action
+        .get("definitionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if definition_id.is_empty() {
+        return (
+            false,
+            "workflow.start refused: action needs a 'definitionId'".to_string(),
+        );
+    }
+    let def = match load_definition_latest(&engine.conn, &definition_id) {
+        Ok(d) => d,
+        Err(_) => {
+            return (
+                false,
+                format!(
+                    "workflow.start refused: workflow definition '{definition_id}' does not exist"
+                ),
+            )
+        }
+    };
+    if !def.enabled {
+        return (
+            false,
+            format!("workflow.start refused: workflow definition '{definition_id}' is disabled"),
+        );
+    }
+    if let Err(reason) = guard_chain(&engine.conn, &def.id, &row.event_id) {
+        return (false, format!("workflow.start refused: {reason}"));
+    }
+    let input = json!({
+        "triggerEventType": row.event_type,
+        "entityType": row.entity_type,
+        "entityId": row.entity_id,
+        "aggregateId": row.aggregate_id,
+        "viaEcaRule": true,
+    });
+    match start_from_event(engine, &def, row, WORKFLOW_ACTOR_ID, input) {
+        Ok((instance_id, dup)) => {
+            if dup {
+                (
+                    true,
+                    format!("workflow.start: duplicate trigger, existing instance {instance_id}"),
+                )
+            } else {
+                let _ = advance_instance(engine, &instance_id);
+                (
+                    true,
+                    format!("workflow.start: instance {instance_id} started"),
+                )
+            }
+        }
+        Err(e) => (false, format!("workflow.start failed: {}", e.message)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------
+
+/// Fire due timers (workflow.processTimers): each due timer marks
+/// its step completed, emits `timer_fired`, and advances the
+/// instance. Returns the fired timer ids.
+pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx =
+        engine.require_session(params, "workflow.processTimers", Some(PERM_WORKFLOW_MANAGE))?;
+    let limit = p_opt_i64(params, "limit").unwrap_or(100).clamp(1, 1000);
+    let now = now_str();
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, instance_id, fire_at, purpose FROM workflow_timers WHERE fired = 0 AND fire_at <= ?1 ORDER BY fire_at ASC LIMIT ?2",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![now, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut due: Vec<(String, String, String, String)> = Vec::new();
+    for r in rows {
+        due.push(r.map_err(ApiError::from)?);
+    }
+    drop(stmt);
+    let mut fired: Vec<String> = Vec::new();
+    for (timer_id, instance_id, fire_at, purpose) in due {
+        let inst = match load_instance(&engine.conn, &instance_id) {
+            Ok(i) => i,
+            Err(_) => continue,
+        };
+        if is_terminal_status(&inst.status) {
+            let _ = engine.conn.execute(
+                "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                params![timer_id],
+            );
+            continue;
+        }
+        // The waiting step this timer belongs to: purpose is
+        // "timer:<stepKey>" or "window-open:<stepKey>".
+        let step_key = purpose
+            .split_once(':')
+            .map(|(_, k)| k.to_string())
+            .unwrap_or_default();
+        let fired_now = crate::itsm::in_tx(engine, |engine| {
+            engine
+                .conn
+                .execute(
+                    "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                    params![timer_id],
+                )
+                .map_err(ApiError::from)?;
+            if !step_key.is_empty() {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
+                        params![format!("timer fired at {fire_at}"), instance_id, step_key],
+                    )
+                    .map_err(ApiError::from)?;
+            }
+            emit_instance_event(
+                engine,
+                &inst,
+                "molecule.workflow.timer_fired",
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepKey": step_key, "timerId": timer_id, "purpose": purpose}),
+            )?;
+            Ok(())
+        });
+        if fired_now.is_ok() {
+            fired.push(timer_id.clone());
+            let _ = advance_instance(engine, &instance_id);
+        }
+    }
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.processTimers",
+        "workflow.timers",
+        "success",
+        &format!("fired {} timer(s)", fired.len()),
+    );
+    Ok(json!({"fired": fired, "firedCount": fired.len()}))
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC methods
+// ---------------------------------------------------------------------------
+
+/// `workflow.definition.create` — Admin. Inserts version 1 + audit
+/// + `definition_created` event in one transaction.
+pub fn create_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "workflow.definition.create",
+        Some(PERM_WORKFLOW_MANAGE),
+    )?;
+    let id = p_opt_str(params, "id")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("wf-def-{}", crypto::new_uuid()));
+    if id.trim().is_empty() || id.len() > 128 {
+        return Err(ApiError::validation(
+            "Workflow definition id must be 1-128 characters",
+        ));
+    }
+    let name = p_str(params, "name")?.to_string();
+    if name.trim().is_empty() || name.len() > 256 {
+        return Err(ApiError::validation(
+            "Workflow definition name must be 1-256 characters",
+        ));
+    }
+    let trigger = params.get("trigger").cloned().unwrap_or(json!({}));
+    validate_trigger_for_conn(&engine.conn, &trigger)?;
+    let steps_json = params.get("steps").cloned().unwrap_or(json!({"steps": []}));
+    let (steps, comp) = validate_steps(&steps_json)?;
+    let steps_stored = json!({"steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(), "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>()});
+    let enabled = params
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let now = now_str();
+    let id_c = id.clone();
+    let exists: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_definitions WHERE id = ?1",
+            params![id_c],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if exists > 0 {
+        return Err(ApiError::validation(format!(
+            "Workflow definition already exists: {id_c} (use workflow.definition.update for a new version)"
+        )));
+    }
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+                params![id_c, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored.to_string(), ctx.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_workflow_event_for(
+            &engine.conn,
+            &id_c,
+            "molecule.workflow.definition_created",
+            &ctx,
+            json!({"definitionId": id_c, "definitionVersion": 1, "triggerEventType": trigger.get("eventType").and_then(|v| v.as_str()).unwrap_or("")}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.definition.create",
+        &id,
+        "success",
+        "",
+    );
+    Ok(definition_json(&load_definition_latest(&engine.conn, &id)?))
+}
+
+/// `workflow.definition.update` — Admin. An update ALWAYS mints a
+/// new version; existing version rows are never mutated, so
+/// instances pin the version they started with. Definitions are
+/// immutable once instances exist in the sense that no API mutates
+/// a version that has instances.
+pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "workflow.definition.update",
+        Some(PERM_WORKFLOW_MANAGE),
+    )?;
+    let id = p_str(params, "id")?.to_string();
+    let current = load_definition_latest(&engine.conn, &id)?;
+    let name = p_opt_str(params, "name")
+        .unwrap_or(&current.name)
+        .to_string();
+    let trigger: Value = params
+        .get("trigger")
+        .cloned()
+        .unwrap_or_else(|| serde_json::from_str(&current.trigger_json).unwrap_or(json!({})));
+    validate_trigger_for_conn(&engine.conn, &trigger)?;
+    let steps_json: Value = params.get("steps").cloned().unwrap_or_else(|| {
+        serde_json::from_str(&current.steps_json).unwrap_or(json!({"steps": []}))
+    });
+    let (steps, comp) = validate_steps(&steps_json)?;
+    let steps_stored = json!({"steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(), "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>()});
+    let enabled = params
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(current.enabled);
+    let new_version = current.version + 1;
+    let now = now_str();
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+                params![id, new_version, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored.to_string(), ctx.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_workflow_event_for(
+            &engine.conn,
+            &id,
+            "molecule.workflow.definition_updated",
+            &ctx,
+            json!({"definitionId": id, "definitionVersion": new_version, "triggerEventType": trigger.get("eventType").and_then(|v| v.as_str()).unwrap_or("")}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.definition.update",
+        &id,
+        "success",
+        &format!("new version {new_version}"),
+    );
+    Ok(definition_json(&load_definition_latest(&engine.conn, &id)?))
+}
+
+pub fn list_definitions(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx =
+        engine.require_session(params, "workflow.definition.list", Some(PERM_WORKFLOW_READ))?;
+    let mut stmt = engine
+        .conn
+        .prepare(&format!(
+            "SELECT {DEFINITION_COLS} FROM workflow_definitions WHERE version = (SELECT MAX(version) FROM workflow_definitions d2 WHERE d2.id = workflow_definitions.id) ORDER BY id ASC"
+        ))
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map([], definition_from_row)
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let d = r.map_err(ApiError::from)?;
+        if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
+            if d.enabled != enabled {
+                continue;
+            }
+        }
+        out.push(definition_json(&d));
+    }
+    Ok(Value::Array(out))
+}
+
+pub fn get_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx =
+        engine.require_session(params, "workflow.definition.get", Some(PERM_WORKFLOW_READ))?;
+    let id = p_str(params, "id")?.to_string();
+    let def = match p_opt_i64(params, "version") {
+        Some(v) => load_definition_version(&engine.conn, &id, v)?,
+        None => load_definition_latest(&engine.conn, &id)?,
+    };
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT version, enabled, created_by, created_at FROM workflow_definitions WHERE id = ?1 ORDER BY version ASC",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![id], |r| {
+            Ok(json!({
+                "version": r.get::<_, i64>(0)?,
+                "enabled": r.get::<_, i64>(1)? != 0,
+                "createdBy": r.get::<_, String>(2)?,
+                "createdAt": r.get::<_, String>(3)?,
+            }))
+        })
+        .map_err(ApiError::from)?;
+    let mut versions = Vec::new();
+    for r in rows {
+        versions.push(r.map_err(ApiError::from)?);
+    }
+    let mut out = definition_json(&def);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("versions".to_string(), Value::Array(versions));
+    }
+    Ok(out)
+}
+
+fn set_definition_enabled(
+    engine: &Engine,
+    params: &Value,
+    method: &str,
+    enabled: bool,
+) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, method, Some(PERM_WORKFLOW_MANAGE))?;
+    let id = p_str(params, "id")?.to_string();
+    let current = load_definition_latest(&engine.conn, &id)?;
+    let event_type = if enabled {
+        "molecule.workflow.enabled"
+    } else {
+        "molecule.workflow.disabled"
+    };
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_definitions SET enabled = ?1 WHERE id = ?2 AND version = ?3",
+                params![if enabled { 1 } else { 0 }, id, current.version],
+            )
+            .map_err(ApiError::from)?;
+        emit_workflow_event_for(
+            &engine.conn,
+            &id,
+            event_type,
+            &ctx,
+            json!({"definitionId": id, "definitionVersion": current.version}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(&ctx.username, method, &id, "success", "");
+    Ok(definition_json(&load_definition_latest(&engine.conn, &id)?))
+}
+
+pub fn enable_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    set_definition_enabled(engine, params, "workflow.definition.enable", true)
+}
+
+pub fn disable_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    set_definition_enabled(engine, params, "workflow.definition.disable", false)
+}
+
+/// `workflow.start` — Admin. Idempotent by (definition_id,
+/// trigger_event_id); a manual start without a trigger event mints
+/// `manual-<uuid>` as the trigger id. A delegation may be supplied
+/// (`{executor, changeId, expiresAt}`); it is validated at start
+/// time AND re-validated at every delegated dispatch.
+pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.start", Some(PERM_WORKFLOW_MANAGE))?;
+    let definition_id = p_str(params, "definitionId")?.to_string();
+    let def = load_definition_latest(&engine.conn, &definition_id)?;
+    if !def.enabled {
+        return Err(ApiError::validation(format!(
+            "Workflow definition '{definition_id}' is disabled (enable it first; a disabled definition never starts)"
+        )));
+    }
+    let trigger_event_id = p_opt_str(params, "triggerEventId")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("manual-{}", crypto::new_uuid()));
+    let input = params.get("input").cloned().unwrap_or(json!({}));
+    if !input.is_object() {
+        return Err(ApiError::validation(
+            "workflow.start 'input' must be a JSON object",
+        ));
+    }
+    // Chain depth for a manual start is 0; an internal caller that
+    // passes chainDepth (ECA/consumer) has it checked in guard_chain.
+    if let Some(depth) = p_opt_i64(params, "chainDepth") {
+        if depth as usize > events::MAX_CHAIN_DEPTH {
+            return Err(ApiError::validation(format!(
+                "max-chain-depth: chain depth {depth} exceeds {}",
+                events::MAX_CHAIN_DEPTH
+            )));
+        }
+    }
+    // Duplicate: return the existing instance (duplicate event was
+    // already emitted by the first start; emit the skip again so
+    // the redelivery is visible in the stream).
+    let existing: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT id FROM workflow_instances WHERE definition_id = ?1 AND trigger_event_id = ?2",
+            params![definition_id, trigger_event_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(id) = existing {
+        let inst = load_instance(&engine.conn, &id)?;
+        let _ = crate::itsm::in_tx(engine, |engine| {
+            emit_instance_event(
+                engine,
+                &inst,
+                "molecule.workflow.trigger_skipped_duplicate",
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger_event_id, "triggerEventType": "manual"}),
+            )?;
+            Ok(())
+        });
+        let mut out = instance_json(&inst);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("duplicate".to_string(), json!(true));
+        }
+        return Ok(out);
+    }
+    // Delegation supplied at launch: validate the executor now
+    // (fail fast) — the dispatch-time check still re-validates.
+    let mut authorized_by: Option<String> = None;
+    let mut delegation_json = Value::Null;
+    if let Some(d) = params.get("delegation") {
+        if !d.is_null() {
+            let executor = d
+                .get("executor")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::validation("delegation needs an 'executor' username"))?
+                .to_string();
+            let change_id = d
+                .get("changeId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::validation("delegation needs a 'changeId'"))?
+                .to_string();
+            let expires_at = d
+                .get("expiresAt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::validation("delegation needs an 'expiresAt' (RFC 3339)"))?
+                .to_string();
+            let exp = parse_rfc3339(&expires_at)
+                .ok_or_else(|| ApiError::validation("delegation expiresAt must be RFC 3339"))?;
+            if chrono::Utc::now() > exp {
+                return Err(ApiError::validation(
+                    "delegation expiresAt is already in the past",
+                ));
+            }
+            let user = engine
+                .get_user(&executor)
+                .map_err(ApiError::from)?
+                .ok_or_else(|| {
+                    ApiError::validation(format!("delegation executor '{executor}' does not exist"))
+                })?;
+            if user.status != "active" {
+                return Err(ApiError::validation(format!(
+                    "delegation executor '{executor}' is not active (status '{}')",
+                    user.status
+                )));
+            }
+            let perms = engine
+                .permissions_for_roles(&user.roles)
+                .map_err(ApiError::from)?;
+            if !perms.iter().any(|p| p == crate::itsm::PERM_CHANGE_EXECUTE)
+                || !perms.iter().any(|p| p == "aaa.apply:request")
+            {
+                return Err(ApiError::denied(format!(
+                    "delegation executor '{executor}' must hold itsm.change:execute + aaa.apply:request"
+                )));
+            }
+            authorized_by = Some(executor.clone());
+            delegation_json =
+                json!({"executor": executor, "changeId": change_id, "expiresAt": expires_at});
+        }
+    }
+    let correlation = p_opt_str(params, "correlationId").map(|s| s.to_string());
+    let aggregate_type = p_opt_str(params, "aggregateType").map(|s| s.to_string());
+    let aggregate_id = p_opt_str(params, "aggregateId").map(|s| s.to_string());
+    let instance_id = format!("wf-inst-{}", crypto::new_uuid());
+    let now = now_str();
+    let state = json!({
+        "input": input,
+        "triggerEvent": Value::Null,
+        "stepResults": {},
+        "delegation": delegation_json,
+        "uncertainSteps": [],
+        "chainDepth": 0,
+    });
+    let trigger_event_id_c = trigger_event_id.clone();
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?11, NULL)",
+                params![instance_id, definition_id, def.version, trigger_event_id_c, correlation, aggregate_type, aggregate_id, state.to_string(), ctx.username, authorized_by, now],
+            )
+            .map_err(ApiError::from)?;
+        let inst = WorkflowInstance {
+            id: instance_id.clone(),
+            definition_id: definition_id.clone(),
+            definition_version: def.version,
+            status: "running".to_string(),
+            trigger_event_id: trigger_event_id_c.clone(),
+            correlation_id: correlation.clone(),
+            aggregate_type,
+            aggregate_id,
+            state_json: state.to_string(),
+            current_step: None,
+            started_by: ctx.username.clone(),
+            authorized_by: authorized_by.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.trigger_matched",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger_event_id_c, "triggerEventType": "manual"}),
+        )?;
+        emit_instance_event(
+            engine,
+            &inst,
+            "molecule.workflow.started",
+            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "triggerEventId": trigger_event_id_c, "triggerEventType": "manual", "status": "running"}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.instance.started",
+        &instance_id,
+        "success",
+        &format!("definition {} v{}", definition_id, def.version),
+    );
+    let out = advance_instance(engine, &instance_id)?;
+    Ok(out)
+}
+
+/// `workflow.signal` — Admin/Operator. Delivers a signal to a
+/// waiting instance: the waiting `wait.signal` step with a matching
+/// name completes and the instance advances. The signal row is
+/// recorded (consumed=1) and `signal_received` is emitted in the
+/// same transaction as the step completion.
+pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.signal", Some(PERM_WORKFLOW_SIGNAL))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let name = p_str(params, "name")?.to_string();
+    if name.trim().is_empty() {
+        return Err(ApiError::validation(
+            "workflow.signal needs a non-empty 'name'",
+        ));
+    }
+    let payload = params.get("payload").cloned().unwrap_or(json!({}));
+    if !payload.is_object() {
+        return Err(ApiError::validation(
+            "workflow.signal 'payload' must be a JSON object",
+        ));
+    }
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    if is_terminal_status(&instance.status) {
+        return Err(ApiError::validation(format!(
+            "Workflow instance {instance_id} is '{}' (terminal); signals are refused",
+            instance.status
+        )));
+    }
+    if instance.status != "waiting" {
+        return Err(ApiError::validation(format!(
+            "Workflow instance {instance_id} is '{}', not waiting; no signal is expected",
+            instance.status
+        )));
+    }
+    // Find the waiting wait.signal step with this name.
+    let def = load_definition_version(
+        &engine.conn,
+        &instance.definition_id,
+        instance.definition_version,
+    )?;
+    let (steps, _) = parse_steps_json(&def.steps_json)?;
+    let rows = steps_of_instance(&engine.conn, &instance_id)?;
+    let mut matched: Option<String> = None;
+    for step in &steps {
+        if step.action_type != "wait.signal" {
+            continue;
+        }
+        let want = step
+            .params
+            .get("signalName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if want != name {
+            continue;
+        }
+        if rows
+            .iter()
+            .any(|r| r.step_key == step.key && r.status == "waiting")
+        {
+            matched = Some(step.key.clone());
+            break;
+        }
+    }
+    let Some(step_key) = matched else {
+        return Err(ApiError::validation(format!(
+            "Workflow instance {instance_id} has no waiting wait.signal step named '{name}'"
+        )));
+    };
+    let now = now_str();
+    let inst_c = instance.clone();
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_signals(instance_id, name, payload_json, consumed, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                params![instance_id, name, payload.to_string(), now],
+            )
+            .map_err(ApiError::from)?;
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
+                params![format!("signal '{name}' received"), instance_id, step_key],
+            )
+            .map_err(ApiError::from)?;
+        emit_instance_event(
+            engine,
+            &inst_c,
+            "molecule.workflow.signal_received",
+            json!({"instanceId": inst_c.id, "definitionId": inst_c.definition_id, "definitionVersion": inst_c.definition_version, "stepKey": step_key, "signalName": name}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.signal.received",
+        &instance_id,
+        "success",
+        &format!("signal '{name}' for step '{step_key}'"),
+    );
+    advance_instance(engine, &instance_id)
+}
+
+/// `workflow.cancel` — Admin. Terminal; in-flight steps stop
+/// (their leases are released by the status change — a running step
+/// in another sweep cannot complete a cancelled instance because
+/// advance refuses terminal instances).
+pub fn cancel_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.cancel", Some(PERM_WORKFLOW_MANAGE))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let reason = p_str(params, "reason")?.to_string();
+    if reason.trim().is_empty() || reason.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.cancel needs a reason (1-500 characters)",
+        ));
+    }
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    if is_terminal_status(&instance.status) {
+        return Err(ApiError::validation(format!(
+            "Workflow instance {instance_id} is already '{}' (terminal)",
+            instance.status
+        )));
+    }
+    crate::itsm::in_tx(engine, |engine| {
+        set_instance_status(
+            engine,
+            &instance,
+            "cancelled",
+            instance.current_step.as_deref(),
+            true,
+        )?;
+        emit_instance_event(
+            engine,
+            &instance,
+            "molecule.workflow.cancelled",
+            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "status": "cancelled"}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.instance.cancelled",
+        &instance_id,
+        "success",
+        &reason,
+    );
+    Ok(instance_json(&load_instance(&engine.conn, &instance_id)?))
+}
+
+/// `workflow.describe` — read. Instance + definition summary +
+/// steps + timers + unconsumed signals.
+pub fn describe_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "workflow.describe", Some(PERM_WORKFLOW_READ))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    let def = load_definition_version(
+        &engine.conn,
+        &instance.definition_id,
+        instance.definition_version,
+    )?;
+    let steps = steps_of_instance(&engine.conn, &instance_id)?;
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, fire_at, purpose, fired FROM workflow_timers WHERE instance_id = ?1 ORDER BY fire_at ASC",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "fireAt": r.get::<_, String>(1)?,
+                "purpose": r.get::<_, String>(2)?,
+                "fired": r.get::<_, i64>(3)? != 0,
+            }))
+        })
+        .map_err(ApiError::from)?;
+    let mut timers = Vec::new();
+    for r in rows {
+        timers.push(r.map_err(ApiError::from)?);
+    }
+    drop(stmt);
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, name, payload_json, consumed, created_at FROM workflow_signals WHERE instance_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "payload": serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap_or(json!({})),
+                "consumed": r.get::<_, i64>(3)? != 0,
+                "createdAt": r.get::<_, String>(4)?,
+            }))
+        })
+        .map_err(ApiError::from)?;
+    let mut signals = Vec::new();
+    for r in rows {
+        signals.push(r.map_err(ApiError::from)?);
+    }
+    let mut out = instance_json(&instance);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("definition".to_string(), definition_json(&def));
+        obj.insert(
+            "steps".to_string(),
+            Value::Array(steps.iter().map(step_json).collect()),
+        );
+        obj.insert("timers".to_string(), Value::Array(timers));
+        obj.insert("signals".to_string(), Value::Array(signals));
+    }
+    Ok(out)
+}
+
+pub fn get_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "workflow.getInstance", Some(PERM_WORKFLOW_READ))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    Ok(instance_json(&load_instance(&engine.conn, &instance_id)?))
+}
+
+pub fn list_instances(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx =
+        engine.require_session(params, "workflow.listInstances", Some(PERM_WORKFLOW_READ))?;
+    let limit = p_opt_i64(params, "limit").unwrap_or(50).clamp(1, 200);
+    let offset = p_opt_i64(params, "offset").unwrap_or(0).max(0);
+    let mut sql = format!("SELECT {INSTANCE_COLS} FROM workflow_instances WHERE 1=1");
+    let mut args: Vec<String> = Vec::new();
+    if let Some(d) = p_opt_str(params, "definitionId") {
+        sql.push_str(" AND definition_id = ?");
+        args.push(d.to_string());
+    }
+    if let Some(s) = p_opt_str(params, "status") {
+        sql.push_str(" AND status = ?");
+        args.push(s.to_string());
+    }
+    sql.push_str(&format!(
+        " ORDER BY created_at DESC LIMIT {limit} OFFSET {offset}"
+    ));
+    let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
+    let arg_refs: Vec<&dyn rusqlite::types::ToSql> = args
+        .iter()
+        .map(|a| a as &dyn rusqlite::types::ToSql)
+        .collect();
+    let rows = stmt
+        .query_map(&arg_refs[..], instance_from_row)
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(instance_json(&r.map_err(ApiError::from)?));
+    }
+    Ok(Value::Array(out))
+}
+
+/// `workflow.advance` — Admin. Runs the next due step(s) of an
+/// instance: retries a failed step whose backoff elapsed, continues
+/// after a wait resolved. Refuses when a step is in `state-check`.
+pub fn advance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.advance", Some(PERM_WORKFLOW_MANAGE))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let out = advance_instance(engine, &instance_id)?;
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.advance",
+        &instance_id,
+        "success",
+        "",
+    );
+    Ok(out)
+}
+
+/// `workflow.checkStep` — Admin. The explicit state-check after a
+/// restart: an operator inspects an uncertain (`state-check`) step
+/// and records what actually happened — `completed` (the step's
+/// effect landed despite the crash), `failed` (it did not, and the
+/// instance fails), or `retry` (safe to run again; the step returns
+/// to pending). The decision is audited with the step and the
+/// operator; a blind re-execute is never offered.
+pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.checkStep", Some(PERM_WORKFLOW_MANAGE))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let step_key = p_str(params, "stepKey")?.to_string();
+    let outcome = p_str(params, "outcome")?.to_string();
+    if !matches!(outcome.as_str(), "completed" | "failed" | "retry") {
+        return Err(ApiError::validation(
+            "workflow.checkStep outcome must be completed, failed, or retry",
+        ));
+    }
+    let note = p_opt_str(params, "note").unwrap_or("").to_string();
+    if note.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.checkStep note must be <= 500 characters",
+        ));
+    }
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    if is_terminal_status(&instance.status) {
+        return Err(ApiError::validation(format!(
+            "Workflow instance {instance_id} is '{}' (terminal)",
+            instance.status
+        )));
+    }
+    let rows = steps_of_instance(&engine.conn, &instance_id)?;
+    let row = rows
+        .iter()
+        .find(|r| r.step_key == step_key)
+        .ok_or_else(|| {
+            ApiError::unknown(format!("No step '{step_key}' on instance {instance_id}"))
+        })?;
+    if row.status != "state-check" {
+        return Err(ApiError::validation(format!(
+            "Step '{step_key}' is '{}', not state-check; only uncertain steps need checking",
+            row.status
+        )));
+    }
+    match outcome.as_str() {
+        "completed" => {
+            crate::itsm::in_tx(engine, |engine| {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE id = ?2",
+                        params![format!("state-check: operator confirmed completed ({note})"), row.id],
+                    )
+                    .map_err(ApiError::from)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_completed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": row.attempt}),
+                )?;
+                Ok(())
+            })?;
+        }
+        "failed" => {
+            crate::itsm::in_tx(engine, |engine| {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE workflow_steps SET status = 'failed', error_code = 'STATE_CHECK_FAILED' WHERE id = ?1",
+                        params![row.id],
+                    )
+                    .map_err(ApiError::from)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_failed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": row.attempt, "errorCode": "STATE_CHECK_FAILED"}),
+                )?;
+                Ok(())
+            })?;
+            let _ = engine.audit(
+                &ctx.username,
+                "workflow.step.check",
+                &instance_id,
+                "failed",
+                &format!("step '{step_key}' state-check: failed ({note})"),
+            );
+            fail_instance(
+                engine,
+                &instance,
+                "STATE_CHECK_FAILED",
+                &format!("operator state-check: step '{step_key}' did not complete ({note})"),
+            );
+            return Ok(instance_json(&load_instance(&engine.conn, &instance_id)?));
+        }
+        _ => {
+            crate::itsm::in_tx(engine, |engine| {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE workflow_steps SET status = 'pending', attempt = 0, next_attempt_at = NULL, error_code = NULL WHERE id = ?1",
+                        params![row.id],
+                    )
+                    .map_err(ApiError::from)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_retried",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": 0, "maxAttempts": row.max_attempts}),
+                )?;
+                Ok(())
+            })?;
+        }
+    }
+    let _ = engine.audit(
+        &ctx.username,
+        "workflow.step.check",
+        &instance_id,
+        "success",
+        &format!("step '{step_key}' state-check: {outcome} ({note})"),
+    );
+    advance_instance(engine, &instance_id)
+}
+
+/// `workflow` health entry for `health.list`: running when the
+/// store is readable, with live instance counts in the detail.
+pub fn health_entry(conn: &Connection) -> Value {
+    let counts = |status: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM workflow_instances WHERE status = ?1",
+            params![status],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let running = counts("running");
+    let waiting = counts("waiting");
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workflow_instances", [], |r| r.get(0))
+        .unwrap_or(0);
+    json!({
+        "service": "workflow-engine",
+        "state": "running",
+        "detail": format!("Workflow engine (Step 14): {total} instances ({running} running, {waiting} waiting). Consumer 'workflow' delivers triggers from the outbox; Kafka mirrors workflow events outward and is never on the critical path."),
+        "lastCheckedAt": now_str(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SIMULATED RELAY — TEST DOUBLE ONLY (#[cfg(test)])
+// ---------------------------------------------------------------------------
+//
+// There is no real Relay in Step 14, and production code NEVER
+// simulates one: `relay.job.submit` refuses with
+// RELAY_NOT_IMPLEMENTED. This module exists ONLY so tests can
+// exercise what a workflow does AFTER a relay job outcome arrives,
+// without pretending a job ran. Every value it produces is labelled
+// SIMULATED; it is compiled out of production builds entirely and
+// is never reachable from a production JSON-RPC method. No
+// simulated success anywhere in production code.
+#[cfg(test)]
+pub mod simulated_relay {
+    use serde_json::{json, Value};
+
+    /// A fake relay job outcome, labelled SIMULATED in every field
+    /// that matters. Test code only — never constructed in
+    /// production, never written to a change record, never emitted
+    /// as a real event.
+    pub fn simulated_job_outcome(job_id: &str, change_id: &str) -> Value {
+        json!({
+            "simulated": true,
+            "simulator": "SIMULATED-RELAY (test double only; no Relay exists in Step 14)",
+            "jobId": job_id,
+            "jobStatus": "SIMULATED-completed",
+            "changeId": change_id,
+            "note": "SIMULATED: no device was contacted, no execution evidence was written",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params as sqlparams;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Fresh engine in a temp data dir (real migrations incl. v16,
+    /// real seeding). Users/sessions are inserted directly, as in
+    /// the itsm.rs Fixture — no login is exercised here.
+    struct Fixture {
+        engine: Engine,
+        _dir: std::path::PathBuf,
+        admin: String,
+        operator: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "molecule-workflow-test-{}-{}",
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = Engine::open(&dir).expect("Engine::open in test");
+            let mut f = Self {
+                engine,
+                _dir: dir,
+                admin: String::new(),
+                operator: String::new(),
+            };
+            f.admin = f.mk_user("alice-admin", &["Admin"]);
+            f.operator = f.mk_user("bob-operator", &["Network Engineer-Operator"]);
+            f
+        }
+
+        fn mk_user(&mut self, username: &str, roles: &[&str]) -> String {
+            let roles_json = serde_json::to_string(roles).unwrap();
+            self.engine
+                .conn
+                .execute(
+                    "INSERT INTO users(username, display_name, password_hash, recovery_codes_json, status, roles_json, created_at) VALUES (?1, ?2, 'dummy-hash', '[]', 'active', ?3, ?4)",
+                    sqlparams![username, username, roles_json, now_str()],
+                )
+                .unwrap();
+            let token = format!("tok-{username}");
+            let now = now_str();
+            self.engine
+                .conn
+                .execute(
+                    "INSERT INTO sessions(id, token_hash, username, created_at, last_activity_at, expires_at, auth_method, mfa_verified, state, pending) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 'password', 0, 'active', 0)",
+                    sqlparams![crypto::new_uuid(), crypto::token_hash(&token), username, now, "2999-01-01T00:00:00Z"],
+                )
+                .unwrap();
+            token
+        }
+
+        fn call(&self, method: &str, params: Value) -> Result<Value, ApiError> {
+            crate::handlers::dispatch(&self.engine, method, &params)
+        }
+
+        fn ok(&self, method: &str, params: Value) -> Value {
+            self.call(method, params).unwrap_or_else(|e| {
+                panic!("{method} failed: {}: {}", error_code_name(&e), e.message)
+            })
+        }
+    }
+
+    fn def_params(id: &str, trigger: &str, steps: Value) -> Value {
+        json!({
+            "sessionId": "tok-alice-admin",
+            "id": id,
+            "name": format!("Test {id}"),
+            "trigger": {"eventType": trigger, "condition": null},
+            "steps": steps,
+        })
+    }
+
+    #[test]
+    fn never_list_refused_at_save_time_and_at_dispatch() {
+        let f = Fixture::new();
+        // Save time: a definition naming an approve action is refused.
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-never",
+                    "itsm.incident.created",
+                    json!([{"key": "a", "type": "itsm.change.approve", "params": {}}]),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::PermissionDenied);
+        assert!(err.message.contains("NEVER list") || err.message.contains("never-list"));
+        // Dispatch time: the check itself denies + audits, even for
+        // a hand-built instance (defense in depth).
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-ok",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-ok", "triggerEventId": "evt-never-test"}),
+        );
+        let instance = load_instance(&f.engine.conn, inst["id"].as_str().unwrap()).unwrap();
+        for forbidden in [
+            "itsm.change.approve",
+            "itsm.change.verify",
+            "itsm.change.recordExecution",
+            "aaa.secrets.read",
+            "secret:reference:read",
+        ] {
+            let err = check_never_list(&f.engine, &instance, forbidden).unwrap_err();
+            assert_eq!(err.code, crate::error::ErrorCode::PermissionDenied);
+        }
+        // The denials are audited with the rule named.
+        let n: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action = 'workflow.never-list.denied' AND actor = 'system:workflow'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(n >= 5, "expected >= 5 NEVER-list audit rows, got {n}");
+        // And the identity holds no secret/approve permission.
+        assert!(!workflow_can("itsm.change:approve"));
+        assert!(!workflow_can("secret:reference:read"));
+        assert!(!workflow_can("itsm.change:execute"));
+        assert!(workflow_can("itsm.change:write"));
+        assert!(workflow_can("itsm.sla:read"));
+    }
+
+    #[test]
+    fn definition_immutable_once_instances_exist() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-imm",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-imm", "triggerEventId": "evt-imm-1"}),
+        );
+        assert_eq!(inst["definitionVersion"], 1);
+        // An update mints version 2; version 1 is byte-identical.
+        let v1_before: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT steps_json FROM workflow_definitions WHERE id = 'wf-imm' AND version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let updated = f.ok(
+            "workflow.definition.update",
+            json!({"sessionId": "tok-alice-admin", "id": "wf-imm", "steps": [{"key": "n", "type": "notification.send", "params": {"to": ["bob-operator"]}}]}),
+        );
+        assert_eq!(updated["version"], 2);
+        let v1_after: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT steps_json FROM workflow_definitions WHERE id = 'wf-imm' AND version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v1_before, v1_after, "version 1 must never be mutated");
+        // The existing instance still pins version 1.
+        let pinned: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT definition_version FROM workflow_instances WHERE id = ?1",
+                sqlparams![inst["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned, 1);
+    }
+
+    #[test]
+    fn chain_depth_guard_refuses_depth_6() {
+        // guard_chain: a chain of 6 events (depth 6) refuses the
+        // start; a chain of 5 allows it.
+        let f = Fixture::new();
+        // Build a 6-deep causation chain in the outbox directly.
+        let mut prev: Option<String> = None;
+        for i in 0..6 {
+            let id = format!("evt-chain-{i}");
+            f.engine
+                .conn
+                .execute(
+                    "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, 'itsm.incident.created', 1, ?2, 'molecule-engine', 'molecule', 'default', 'itsm.incident.created/v1', 'incident', 'INC-1', 'INC-1', '{}', NULL, ?3, ?4, '{}', 'dispatched', 0, ?2)",
+                    sqlparams![id, now_str(), prev, i + 1],
+                )
+                .unwrap();
+            prev = Some(id);
+        }
+        let err = guard_chain(&f.engine.conn, "wf-any", "evt-chain-5").unwrap_err();
+        assert!(err.contains("max-chain-depth"), "unexpected: {err}");
+        assert!(guard_chain(&f.engine.conn, "wf-any", "evt-chain-4").is_ok());
+    }
+
+    #[test]
+    fn loop_guard_refuses_same_definition_in_chain() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-loop",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-loop", "triggerEventId": "evt-loop-1"}),
+        );
+        let _ = inst;
+        // A redelivery of the instance's own trigger event is NOT a
+        // loop: the guard passes and the idempotent duplicate path in
+        // `start_from_event` handles it (emits
+        // trigger_skipped_duplicate). The guard only fires on a
+        // DESCENDANT event — one the definition's own instance caused.
+        assert!(
+            guard_chain(&f.engine.conn, "wf-loop", "evt-loop-1").is_ok(),
+            "redelivery of the same trigger event must pass the loop guard"
+        );
+        // Build the loop: evt-loop-2 is caused by evt-loop-1 (the
+        // trigger the wf-loop instance already fired on).
+        for (id, causation) in [("evt-loop-1", None), ("evt-loop-2", Some("evt-loop-1"))] {
+            f.engine
+                .conn
+                .execute(
+                    "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, 'itsm.incident.created', 1, ?2, 'molecule-engine', 'molecule', 'default', 'itsm.incident.created/v1', 'incident', 'inc-loop-1', 'inc-loop-1', '{}', NULL, ?3, 1, '{}', 'dispatched', 0, ?2)",
+                    sqlparams![id, now_str(), causation],
+                )
+                .unwrap();
+        }
+        let err = guard_chain(&f.engine.conn, "wf-loop", "evt-loop-2").unwrap_err();
+        assert!(err.contains("loop-guard"), "unexpected: {err}");
+        // A different definition is not blocked by this chain.
+        assert!(guard_chain(&f.engine.conn, "wf-other", "evt-loop-2").is_ok());
+    }
+
+    #[test]
+    fn relay_submit_refuses_and_writes_no_execution_evidence() {
+        let f = Fixture::new();
+        // A change in an executable state is needed for the relay
+        // validation to reach the RELAY_NOT_IMPLEMENTED refusal
+        // (rather than a state refusal): create + approve it via the
+        // real change path is heavy here, so the test asserts the
+        // refusal shape at the delegation gate — no delegation means
+        // fail-closed BEFORE any relay logic — and separately that
+        // the production executor never calls recordExecution.
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-relay",
+                "itsm.incident.created",
+                json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-missing"}, "maxAttempts": 1}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-relay", "triggerEventId": "evt-relay-1"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let steps = steps_of_instance(&f.engine.conn, inst["id"].as_str().unwrap()).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, "failed");
+        assert_eq!(steps[0].error_code.as_deref(), Some("PERMISSION_DENIED"));
+        // No execution evidence anywhere: no execution log rows, no
+        // execution events for the (nonexistent) change.
+        let n: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_change_execution_log WHERE change_id = 'chg-missing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        // The SIMULATED test double is labelled in every field.
+        let sim = simulated_relay::simulated_job_outcome("job-1", "chg-1");
+        assert_eq!(sim["simulated"], true);
+        assert!(sim["jobStatus"].as_str().unwrap().contains("SIMULATED"));
+        assert!(sim["note"].as_str().unwrap().contains("SIMULATED"));
+    }
+
+    #[test]
+    fn restart_recovery_expires_stale_lease_and_marks_state_check() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-restart",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}, {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-restart", "triggerEventId": "evt-restart-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        // Simulate a crash mid-step: the waiting step's row is left
+        // 'running' with an expired lease (as if the engine died
+        // between lock and outcome), and the instance back to
+        // 'running' so the recovery scan picks it up.
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = 'running' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'running', attempt = 1, locked_by = 'system:workflow', lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed = restart_recovery(&f.engine.conn, &f.engine.instance_id).unwrap();
+        assert_eq!(resumed, vec![inst_id.clone()]);
+        let steps = steps_of_instance(&f.engine.conn, &inst_id).unwrap();
+        let stuck = steps.iter().find(|s| s.step_key == "w").unwrap();
+        assert_eq!(stuck.status, "state-check");
+        assert!(stuck.locked_by.is_none());
+        // resumed_after_restart was emitted in the same transaction.
+        let n: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.workflow.resumed_after_restart' AND entity_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        // A second recovery run is a no-op (idempotent).
+        let resumed2 = restart_recovery(&f.engine.conn, &f.engine.instance_id).unwrap();
+        assert!(resumed2.is_empty());
+        // advance refuses while a step is in state-check (never a
+        // blind re-execute).
+        let err = advance_instance(&f.engine, &inst_id).unwrap_err();
+        assert!(
+            err.message.contains("state-check"),
+            "unexpected: {}",
+            err.message
+        );
+        // checkStep retry returns the step to pending; the instance
+        // waits again, and the signal then completes it.
+        let checked = f.ok(
+            "workflow.checkStep",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "w", "outcome": "retry", "note": "verified no signal was consumed; safe to wait again"}),
+        );
+        assert_eq!(checked["status"], "waiting");
+        let done = f.ok(
+            "workflow.signal",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "name": "go", "payload": {}}),
+        );
+        assert_eq!(done["status"], "completed");
+    }
+
+    #[test]
+    fn unsupported_actions_refuse_honestly() {
+        let f = Fixture::new();
+        for (action, key) in [("automation.render", "render"), ("human.task", "task")] {
+            let _ = f.ok(
+                "workflow.definition.create",
+                def_params(
+                    &format!("wf-unsup-{key}"),
+                    "itsm.incident.created",
+                    json!([{"key": key, "type": action, "params": {}, "maxAttempts": 1}]),
+                ),
+            );
+            let inst = f.ok(
+                "workflow.start",
+                json!({"sessionId": "tok-alice-admin", "definitionId": format!("wf-unsup-{key}"), "triggerEventId": format!("evt-unsup-{key}")}),
+            );
+            assert_eq!(
+                inst["status"], "failed",
+                "{action} must fail the instance, not succeed"
+            );
+            let steps = steps_of_instance(&f.engine.conn, inst["id"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                steps[0].error_code.as_deref(),
+                Some("UNSUPPORTED_CAPABILITY"),
+                "{action} must report UNSUPPORTED_CAPABILITY"
+            );
+        }
+    }
+
+    #[test]
+    fn outbox_emission_is_atomic_with_rollback() {
+        // A workflow event emitted inside a transaction that rolls
+        // back must not survive: emit into a savepoint, roll back,
+        // and assert the outbox has no such event.
+        let f = Fixture::new();
+        let inst = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-atomic",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        let _ = inst;
+        let before: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type LIKE 'molecule.workflow.%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute_batch("SAVEPOINT wf_atomic_test")
+            .unwrap();
+        let r = (|| -> Result<(), ApiError> {
+            let dummy = WorkflowInstance {
+                id: "wf-inst-atomic".to_string(),
+                definition_id: "wf-atomic".to_string(),
+                definition_version: 1,
+                status: "running".to_string(),
+                trigger_event_id: "evt-atomic".to_string(),
+                correlation_id: None,
+                aggregate_type: None,
+                aggregate_id: None,
+                state_json: "{}".to_string(),
+                current_step: None,
+                started_by: "alice-admin".to_string(),
+                authorized_by: None,
+                created_at: now_str(),
+                updated_at: now_str(),
+                completed_at: None,
+            };
+            emit_instance_event(
+                &f.engine,
+                &dummy,
+                "molecule.workflow.started",
+                json!({"instanceId": "wf-inst-atomic", "definitionId": "wf-atomic", "definitionVersion": 1, "triggerEventId": "evt-atomic", "triggerEventType": "manual", "status": "running"}),
+            )?;
+            Err(ApiError::validation("deliberate rollback"))
+        })();
+        assert!(r.is_err());
+        f.engine
+            .conn
+            .execute_batch("ROLLBACK TO SAVEPOINT wf_atomic_test; RELEASE SAVEPOINT wf_atomic_test")
+            .unwrap();
+        let after: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type LIKE 'molecule.workflow.%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, after, "rolled-back workflow event must not survive");
+    }
+
+    #[test]
+    fn eca_workflow_start_launches_and_unknown_definition_refused() {
+        let f = Fixture::new();
+        // A definition the ECA rule may launch.
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-eca-demo', 1, 'ECA demo', 1, ?, ?, 'alice-admin', ?)",
+                sqlparams![
+                    serde_json::to_string(&json!({"eventType": "itsm.incident.created"})).unwrap(),
+                    serde_json::to_string(&json!({"steps": [{"key": "notify", "action": "notification.send", "params": {"recipients": ["bob-operator"], "title": "ECA", "body": "launched"}}]})).unwrap(),
+                    now_str()
+                ],
+            )
+            .unwrap();
+        let insert_rule = |id: &str, definition_id: &str| {
+            f.engine
+                .conn
+                .execute(
+                    "INSERT INTO eca_rules(id, name, version, trigger_event_type, condition_json, actions_json, enabled, created_by, created_at, updated_at) VALUES (?1, ?2, 1, 'itsm.incident.created', '{\"all\":[]}', ?3, 1, 'alice-admin', ?4, ?4)",
+                    sqlparams![
+                        id,
+                        id,
+                        serde_json::to_string(&json!([{"type": "workflow.start", "definitionId": definition_id}])).unwrap(),
+                        now_str()
+                    ],
+                )
+                .unwrap();
+        };
+        insert_rule("eca-wf-good", "wf-eca-demo");
+        insert_rule("eca-wf-bad", "wf-does-not-exist");
+        // A delivered incident.created event for both rules to see.
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES ('evt-eca-1', 'itsm.incident.created', 1, ?1, 'molecule-engine', 'molecule', 'default', 'itsm.incident.created/v1', 'incident', 'inc-eca-1', 'inc-eca-1', '{}', 'corr-eca-1', NULL, 1, '{\"number\":\"INC-000099\"}', 'dispatched', 0, ?1)",
+                sqlparams![now_str()],
+            )
+            .unwrap();
+        let row = crate::events::load_outbox_row(&f.engine.conn, "evt-eca-1").unwrap();
+        crate::events::run_eca_rules(&f.engine, &row).unwrap();
+
+        // The good rule launched exactly one instance, keyed on the
+        // triggering event.
+        let count: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_instances WHERE definition_id = 'wf-eca-demo' AND trigger_event_id = 'evt-eca-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "ECA workflow.start must launch the instance");
+        // The bad rule recorded a failed action, not a crash: the
+        // unknown definition is refused with a clear error.
+        let runs: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT actions_json FROM eca_rule_runs WHERE rule_id = 'eca-wf-bad' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let runs: Value = serde_json::from_str(&runs).unwrap();
+        let action = &runs.as_array().unwrap()[0];
+        assert_eq!(action["ok"], false);
+        assert!(
+            action["detail"]
+                .as_str()
+                .unwrap()
+                .contains("does not exist"),
+            "unknown definition refusal must say so: {action}"
+        );
+        let bad_instances: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_instances WHERE definition_id = 'wf-does-not-exist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_instances, 0);
+    }
+}

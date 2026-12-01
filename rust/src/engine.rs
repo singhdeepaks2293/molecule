@@ -65,6 +65,9 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "itsm.approval:decide",
     "events:read",
     "events:manage",
+    "workflow:read",
+    "workflow:manage",
+    "workflow:signal",
     "search:admin",
     "integration:admin",
     "itsm.sync:manage",
@@ -103,6 +106,8 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "itsm.knowledge:write",
             "itsm.sync:manage",
             "events:read",
+            "workflow:read",
+            "workflow:signal",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
@@ -121,6 +126,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "itsm.sla:read",
             "itsm.knowledge:read",
             "events:read",
+            "workflow:read",
         ],
         "Read-only access to intents, audit, backups, and ITSM incidents, changes, problems, requests, CMDB, catalog, SLA policies, and knowledge (D-01; Step 4 reads added).",
     ),
@@ -332,6 +338,17 @@ impl Engine {
                 id
             }
         };
+
+        // Step 14 restart recovery: non-terminal workflow instances
+        // resume after a restart — stale step leases expire,
+        // `workflow.resumed_after_restart` is emitted per affected
+        // instance, and uncertain steps are marked for state-check
+        // before any retry (never a blind re-execute). Runs after
+        // migrations (the workflow tables exist) and after the
+        // instance id is known (recovery events carry it). A
+        // recovery failure aborts startup: a half-recovered
+        // workflow store must not serve requests.
+        crate::workflow::restart_recovery(&conn, &instance_id).map_err(EngineError::Api)?;
 
         // Data-encryption key: OS credential store first, key-file fallback.
         let (dek, secret_store, secret_store_detail) = Self::load_dek(data_dir)?;

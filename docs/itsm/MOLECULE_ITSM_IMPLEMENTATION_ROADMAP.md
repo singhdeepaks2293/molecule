@@ -272,6 +272,41 @@ preference alone.
   by running the security checklist at each step's exit, not
   only here.
 
+### Step 14 — Workflow engine foundation (DONE 2026-12-02, engine only)
+
+- **Scope:** migration v16 (5 workflow tables, 20
+  `molecule.workflow.*` event types, grants, 9 seed
+  definitions); synchronous `WorkflowEngine` trait, 15
+  `workflow.*` methods, 3 permissions; outbox consumer
+  `"workflow"` (idempotent start, per-aggregate ordering);
+  `system:workflow` identity with an enforced NEVER list;
+  delegated execution (DECIDED W2) with fail-closed
+  dispatch-time validation; ECA action `workflow.start`;
+  restart recovery (stale leases → `state-check`, never blind
+  re-execute); compensation; `relay.job.submit` refuses
+  honestly (`RELAY_NOT_IMPLEMENTED`) — no real Relay, no
+  simulated success in production (simulated relay is
+  `#[cfg(test)]` only). No UI (Step 15), no new crate, no
+  listener, no Python. Design doc:
+  `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md`.
+- **Entry:** Steps 2–13 done and verified.
+- **Exit (met):** `cargo test --release` 259 passed, 0
+  failed; `cargo clippy` 0 warnings; `cargo fmt --check`
+  clean; `node scripts/step14-verify.mjs` 57 checks, 0
+  failed. Method count corrected: 343 → 358 (the recorded
+  "201" was a case-sensitive counting error — see the Step 14
+  doc §10).
+- **Risks:** a seed workflow (`wf-sla-breach-followup`) now
+  double-notifies on the same event as ECA seed rule 2 — by
+  design, but any consumer counting notifications per breach
+  must scope by actor (`system:eca` vs `system:workflow`).
+- **Open items:** OPEN-14-1 (payload-only recipient
+  resolution), OPEN-14-2 (no delegate/rotate method),
+  OPEN-14-3 (tz-aware `wait.window` awaits chrono-tz),
+  OPEN-14-4 (no `itsm.change.rollback` compensation action);
+  live end-to-end relay execution awaits a real Relay
+  (Step 15+).
+
 ## 3. Cross-cutting rules for every step
 
 1. No step starts before its entry criteria (including user

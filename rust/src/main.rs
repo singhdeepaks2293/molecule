@@ -24,6 +24,7 @@ mod itsm_step9;
 mod kafka;
 mod migrations;
 mod search;
+mod workflow;
 
 use std::{
     io::{BufWriter, Read, Write},

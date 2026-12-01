@@ -305,6 +305,7 @@ audit rows where listed, reusing the audit action vocabulary.
 | `molecule.network.events.v1` | §10 network | `device/CI id` | 30 days |
 | `molecule.security.events.v1` | §10 security | `actor id` / aggregate | **90 days** (security retention; never compacted away — deletion only by retention policy) |
 | `molecule.itsm.notifications.v1` | §16 notification events | `notification id` | 30 days — **APPROVED DIRECTION (2026-12-01 resolution, decision 8); topic named, producer NOT built, implementation NOT authorized** |
+| `molecule.workflow.events.v1` | §17 workflow events | `instance id` | 30 days — **Step 14 (DONE 2026-12-02)**: mapped in `kafka.rs::topic_for`; Kafka mirrors workflow events outward and is never on a workflow's critical path |
 
 Rules:
 
@@ -561,3 +562,55 @@ matrix §7.7 — `events:replay` separate if implemented,
 delivery itself runs as an internal engine service when built; whether
 a standalone `itsm.notification:send` permission is needed remains
 OPEN (permission matrix OPEN-10).
+
+## 17. Workflows (Step 14 — DONE 2026-12-02)
+
+**Status: IMPLEMENTED.** Source: migration v16 seeds all 20 types
+at v1 in `event_schemas` (registry total 148 → 168); the emitter
+is `rust/src/workflow.rs` (`emit_instance_event`); the Kafka
+topic is `molecule.workflow.events.v1` (§11), keyed by instance
+id. Design doc: `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md`.
+
+| Event | Aggregate | Payload (ids/states/codes only) | Producer |
+|---|---|---|---|
+| `molecule.workflow.definition_created` | definition | `definitionId, definitionVersion, createdBy` | `workflow.definition.create` |
+| `molecule.workflow.definition_updated` | definition | `definitionId, definitionVersion, createdBy` | `workflow.definition.update` (new version) |
+| `molecule.workflow.enabled` | definition | `definitionId, definitionVersion` | `workflow.definition.enable` |
+| `molecule.workflow.disabled` | definition | `definitionId, definitionVersion` | `workflow.definition.disable` |
+| `molecule.workflow.trigger_matched` | instance | `instanceId, definitionId, definitionVersion, triggerEventId, triggerEventType` | outbox consumer `workflow` |
+| `molecule.workflow.trigger_skipped_duplicate` | instance | `instanceId, definitionId, definitionVersion, triggerEventId, triggerEventType` | `start_from_event` (redelivered trigger) |
+| `molecule.workflow.started` | instance | `instanceId, definitionId, definitionVersion, triggerEventId, triggerEventType, status` | `workflow.start` / consumer / ECA `workflow.start` |
+| `molecule.workflow.step_started` | step | `instanceId, stepKey, attempt` | `advance_instance` (step lock) |
+| `molecule.workflow.step_completed` | step | `instanceId, stepKey, attempt` | `advance_instance` (step outcome) |
+| `molecule.workflow.step_failed` | step | `instanceId, stepKey, attempt, errorCode` | `advance_instance` (step outcome) |
+| `molecule.workflow.step_retried` | step | `instanceId, stepKey, attempt` | `advance_instance` (retry) |
+| `molecule.workflow.waiting` | instance | `instanceId, stepKey, waitKind` (`signal` / `timer` / `window`) | `advance_instance` (waiting transition) |
+| `molecule.workflow.signal_received` | instance | `instanceId, stepKey, signalName` | `workflow.signal` |
+| `molecule.workflow.timer_fired` | instance | `instanceId, stepKey, timerId` | `workflow.processTimers` |
+| `molecule.workflow.compensation_started` | instance | `instanceId, definitionId, definitionVersion` | `run_compensation` |
+| `molecule.workflow.compensation_completed` | instance | `instanceId, outcome` (`completed` / `partial`) | `run_compensation` |
+| `molecule.workflow.completed` | instance | `instanceId, definitionId, definitionVersion` | `advance_instance` |
+| `molecule.workflow.failed` | instance | `instanceId, definitionId, definitionVersion, errorCode` | `advance_instance` (failure; free-text reason stays in the audit row, NOT the payload) |
+| `molecule.workflow.cancelled` | instance | `instanceId, definitionId, definitionVersion, cancelledBy` | `workflow.cancel` |
+| `molecule.workflow.resumed_after_restart` | instance | `instanceId, definitionId, definitionVersion, uncertainSteps` (count) | `restart_recovery` on engine startup |
+
+**Constraints (enforced, not guidance):**
+
+- Payloads carry ids/states/codes/counts only — no configs,
+  command text, device output, credentials or free text (same
+  Step 5 payload rules as §1; the `failed` event's free-text
+  reason is deliberately excluded).
+- Every event is emitted in the same transaction as the state
+  change it describes; rollback removes the event
+  (unit test `outbox_emission_is_atomic_with_rollback`).
+- `trigger_skipped_duplicate` is the idempotency record: a
+  redelivered trigger emits it instead of creating a second
+  instance (UNIQUE `(definition_id, trigger_event_id)` is the
+  backstop). The loop guard checks the causation chain's
+  ANCESTORS only, so a redelivery is not mistaken for a loop
+  (Step 14 doc §5).
+- The simulated Relay's outcomes are never workflow events:
+  `relay.job.submit` in production emits only the refusal
+  (`step_failed`, `errorCode: RELAY_NOT_IMPLEMENTED`); the
+  `#[cfg(test)]` simulated relay is labelled SIMULATED in every
+  result it produces and is unreachable from production RPC.

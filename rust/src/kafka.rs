@@ -129,6 +129,8 @@ pub fn topic_for(event_type: &str) -> Option<&'static str> {
         Some("molecule.itsm.approvals.v1")
     } else if event_type.starts_with("itsm.integration.") || event_type.starts_with("itsm.sync.") {
         Some("molecule.itsm.integrations.v1")
+    } else if event_type.starts_with("molecule.workflow.") {
+        Some("molecule.workflow.events.v1")
     } else if event_type.starts_with("itsm.notification.") {
         // Catalogue §11 assigns no topic to notification events; no
         // topic is guessed for them — the dispatcher treats a missing
@@ -183,6 +185,14 @@ mod tests {
         assert_eq!(
             topic_for("molecule.network.aaa_client_changed"),
             Some("molecule.network.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.workflow.started"),
+            Some("molecule.workflow.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.workflow.step_failed"),
+            Some("molecule.workflow.events.v1")
         );
         assert_eq!(topic_for("something.else"), None);
     }

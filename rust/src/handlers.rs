@@ -17,6 +17,7 @@ use crate::{
     error::{ApiError, ErrorCode},
     events::{actor_for_username, emit_aaa, emit_aaa_actor},
     itsm::in_tx,
+    workflow::WorkflowEngine as _,
 };
 
 fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
@@ -313,6 +314,22 @@ pub fn is_known_method(method: &str) -> bool {
             | "events.rules.test"
             | "events.kafka.status"
             | "events.kafka.configure"
+            // ----- ITSM Step 14: workflow foundation -----
+            | "workflow.definition.create"
+            | "workflow.definition.update"
+            | "workflow.definition.list"
+            | "workflow.definition.get"
+            | "workflow.definition.enable"
+            | "workflow.definition.disable"
+            | "workflow.start"
+            | "workflow.signal"
+            | "workflow.cancel"
+            | "workflow.describe"
+            | "workflow.getInstance"
+            | "workflow.listInstances"
+            | "workflow.advance"
+            | "workflow.processTimers"
+            | "workflow.checkStep"
             | "search.query"
             | "search.status"
             | "search.reindex"
@@ -573,6 +590,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             let outbox_detail = crate::events::outbox_health_detail(&engine.conn);
             let search = crate::search::search_health_entry(&engine.conn);
             let es_search = crate::elasticsearch::health_entry(&engine.conn);
+            let workflow = crate::workflow::health_entry(&engine.conn);
             Ok(json!([
                 {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
                 {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
@@ -584,6 +602,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 {"service": "kafka-producer", "state": kafka["state"], "detail": kafka["detail"], "lastCheckedAt": now_str()},
                 {"service": "search-index", "state": search["state"], "detail": search["detail"], "lastCheckedAt": now_str()},
                 {"service": "search-elasticsearch", "state": es_search["state"], "detail": es_search["detail"], "lastCheckedAt": now_str()},
+                {"service": "workflow-engine", "state": workflow["state"], "detail": workflow["detail"], "lastCheckedAt": now_str()},
             ]))
         }
 
@@ -859,6 +878,27 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "events.rules.test" => crate::events::test_rule(engine, params),
         "events.kafka.status" => crate::events::kafka_status(engine, params),
         "events.kafka.configure" => crate::events::kafka_configure(engine, params),
+
+        // ----- ITSM Step 14: workflow foundation (rust/src/workflow.rs) -----
+        // Engine only — no UI work here; the renderer bridge gains
+        // these methods in the Step 15 UI pass. start/signal/cancel/
+        // describe run through the synchronous WorkflowEngine trait;
+        // the definition/instance admin methods are free functions.
+        "workflow.definition.create" => crate::workflow::create_definition(engine, params),
+        "workflow.definition.update" => crate::workflow::update_definition(engine, params),
+        "workflow.definition.list" => crate::workflow::list_definitions(engine, params),
+        "workflow.definition.get" => crate::workflow::get_definition(engine, params),
+        "workflow.definition.enable" => crate::workflow::enable_definition(engine, params),
+        "workflow.definition.disable" => crate::workflow::disable_definition(engine, params),
+        "workflow.start" => crate::workflow::WorkflowService::new(engine).start(params),
+        "workflow.signal" => crate::workflow::WorkflowService::new(engine).signal(params),
+        "workflow.cancel" => crate::workflow::WorkflowService::new(engine).cancel(params),
+        "workflow.describe" => crate::workflow::WorkflowService::new(engine).describe(params),
+        "workflow.getInstance" => crate::workflow::get_instance(engine, params),
+        "workflow.listInstances" => crate::workflow::list_instances(engine, params),
+        "workflow.advance" => crate::workflow::advance(engine, params),
+        "workflow.processTimers" => crate::workflow::process_timers(engine, params),
+        "workflow.checkStep" => crate::workflow::check_step(engine, params),
 
         // ----- ITSM Step 6: global search (SQLite FTS5) -----
         "search.query" => crate::search::search_query(engine, params),

@@ -2163,6 +2163,131 @@ INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibilit
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.security_event_acknowledged', 1, 'molecule.security.security_event_acknowledged/v1', 'Step 13: security-event acknowledge', '2026-12-01T00:00:00Z', NULL);
 "#;
 
+/// Step 14 — Workflow foundation (migration v16).
+///
+/// Tables: `workflow_definitions` (versioned, PK (id, version)),
+/// `workflow_instances` (one row per run; UNIQUE (definition_id,
+/// trigger_event_id) is the idempotency key — a redelivered trigger
+/// can never create a second instance), `workflow_steps` (one row
+/// per step execution; `idempotency_key` UNIQUE per attempt),
+/// `workflow_timers` (owned timers), `workflow_signals` (delivered
+/// signals, consumed flag). Event registry: the 20
+/// `molecule.workflow.*` types at v1 (see the Step 14 doc §6).
+/// Permission grants: `workflow:read` (Admin/Operator/Read-Only),
+/// `workflow:manage` (Admin), `workflow:signal` (Admin/Operator) —
+/// the same grants the engine seeds from BUILTIN_ROLES on every
+/// startup; these rows cover databases whose role rows already
+/// exist. Seed definitions: the 9 versioned workflows from the
+/// Step 14 plan §4.8, enabled, created by `migration-v16`. Seeds
+/// reference only action types that exist; steps that need
+/// not-yet-built capabilities (automation.render, relay execution,
+/// discovery, human.task) are present and refuse honestly at run
+/// time with UNSUPPORTED_CAPABILITY / RELAY_NOT_IMPLEMENTED — never
+/// silently skipped.
+///
+/// Never edit this string: its SHA-256 is recorded in
+/// `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V16_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS workflow_definitions (
+    id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    trigger_json TEXT NOT NULL DEFAULT '{}',
+    steps_json TEXT NOT NULL DEFAULT '{"steps":[]}',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (id, version)
+);
+CREATE TABLE IF NOT EXISTS workflow_instances (
+    id TEXT PRIMARY KEY,
+    definition_id TEXT NOT NULL,
+    definition_version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    trigger_event_id TEXT NOT NULL,
+    correlation_id TEXT,
+    aggregate_type TEXT,
+    aggregate_id TEXT,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    current_step TEXT,
+    started_by TEXT NOT NULL,
+    authorized_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (definition_id, trigger_event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_instances_status ON workflow_instances(status, updated_at);
+CREATE TABLE IF NOT EXISTS workflow_steps (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    next_attempt_at TEXT,
+    idempotency_key TEXT UNIQUE,
+    locked_by TEXT,
+    lease_expires_at TEXT,
+    input_ref TEXT,
+    output_ref TEXT,
+    error_code TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_steps_instance ON workflow_steps(instance_id, step_key);
+CREATE TABLE IF NOT EXISTS workflow_timers (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    fire_at TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    fired INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_timers_due ON workflow_timers(fired, fire_at);
+CREATE TABLE IF NOT EXISTS workflow_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_signals_instance ON workflow_signals(instance_id, consumed);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.definition_created', 1, 'molecule.workflow.definition_created/v1', 'Step 14: workflow definition created', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.definition_updated', 1, 'molecule.workflow.definition_updated/v1', 'Step 14: workflow definition updated (new version)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.enabled', 1, 'molecule.workflow.enabled/v1', 'Step 14: workflow definition enabled', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.disabled', 1, 'molecule.workflow.disabled/v1', 'Step 14: workflow definition disabled', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.trigger_matched', 1, 'molecule.workflow.trigger_matched/v1', 'Step 14: trigger matched a definition', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.trigger_skipped_duplicate', 1, 'molecule.workflow.trigger_skipped_duplicate/v1', 'Step 14: redelivered trigger, instance already exists', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.started', 1, 'molecule.workflow.started/v1', 'Step 14: workflow instance started', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_started', 1, 'molecule.workflow.step_started/v1', 'Step 14: workflow step started', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_completed', 1, 'molecule.workflow.step_completed/v1', 'Step 14: workflow step completed', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_failed', 1, 'molecule.workflow.step_failed/v1', 'Step 14: workflow step failed', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_retried', 1, 'molecule.workflow.step_retried/v1', 'Step 14: workflow step retried', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.waiting', 1, 'molecule.workflow.waiting/v1', 'Step 14: workflow instance waiting (signal/timer/window)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.signal_received', 1, 'molecule.workflow.signal_received/v1', 'Step 14: workflow signal received', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.timer_fired', 1, 'molecule.workflow.timer_fired/v1', 'Step 14: workflow timer fired', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.compensation_started', 1, 'molecule.workflow.compensation_started/v1', 'Step 14: workflow compensation started', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.compensation_completed', 1, 'molecule.workflow.compensation_completed/v1', 'Step 14: workflow compensation completed', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.completed', 1, 'molecule.workflow.completed/v1', 'Step 14: workflow instance completed', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.failed', 1, 'molecule.workflow.failed/v1', 'Step 14: workflow instance failed', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.cancelled', 1, 'molecule.workflow.cancelled/v1', 'Step 14: workflow instance cancelled', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.resumed_after_restart', 1, 'molecule.workflow.resumed_after_restart/v1', 'Step 14: non-terminal instance resumed after engine restart', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'workflow:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'workflow:manage');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'workflow:signal');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Network Engineer-Operator', 'workflow:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Network Engineer-Operator', 'workflow:signal');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Read-Only', 'workflow:read');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-standard-change-execution', 1, 'Standard change execution', 1, '{"eventType":"itsm.change.approved","condition":null}', '{"steps":[{"key":"check-conflicts","type":"itsm.change.checkConflicts","params":{},"maxAttempts":3},{"key":"start-precheck","type":"itsm.change.startPrecheck","params":{"checks":[{"name":"reachability","required":true},{"name":"backup-present","required":true}]},"maxAttempts":3},{"key":"complete-precheck","type":"itsm.change.completePrecheck","params":{"resultsFrom":"input.precheckResults"},"maxAttempts":3},{"key":"submit-relay-job","type":"relay.job.submit","params":{},"maxAttempts":1}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-emergency-change', 1, 'Emergency change', 1, '{"eventType":"itsm.change.created","condition":{"field":"payload.changeType","op":"==","value":"emergency"}}', '{"steps":[{"key":"notify-requester","type":"notification.send","params":{"to":["payload.requesterId"]},"maxAttempts":3},{"key":"request-approval","type":"itsm.change.requestApproval","params":{"policyFrom":"input.approvalPolicy"},"maxAttempts":1},{"key":"wait-ecab","type":"wait.signal","params":{"signalName":"ecab-decision"},"maxAttempts":1},{"key":"submit-relay-job","type":"relay.job.submit","params":{},"maxAttempts":1}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-approval-escalation', 1, 'Approval escalation', 1, '{"eventType":"itsm.change.approval_requested","condition":null}', '{"steps":[{"key":"wait-one-hour","type":"wait.timer","params":{"durationSeconds":3600},"maxAttempts":1},{"key":"notify-approvers","type":"notification.send","params":{"to":["payload.approvers"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-scheduled-config-backup', 1, 'Scheduled config backup', 1, '{"eventType":"itsm.change.scheduled","condition":null}', '{"steps":[{"key":"notify-owner","type":"notification.send","params":{"to":["payload.requesterId"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-discovery-run-per-relay-group', 1, 'Discovery run per Relay Group', 1, '{"eventType":"itsm.cmdb.reconciliation_completed","condition":null}', '{"steps":[{"key":"render-scan","type":"automation.render","params":{"templateRef":"discovery/scan"},"maxAttempts":1},{"key":"notify-complete","type":"notification.send","params":{"to":["payload.discoverySource"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-relay-enrollment-approval', 1, 'Relay enrollment approval', 1, '{"eventType":"molecule.network.server_group_changed","condition":null}', '{"steps":[{"key":"notify-members","type":"notification.send","params":{"to":["payload.members"]},"maxAttempts":3},{"key":"wait-enrollment-decision","type":"wait.signal","params":{"signalName":"enrollment-approved"},"maxAttempts":1}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-failed-verification-recovery', 1, 'Failed-verification recovery', 1, '{"eventType":"itsm.change.verification_failed","condition":null}', '{"steps":[{"key":"notify-executor","type":"notification.send","params":{"to":["payload.executedBy"]},"maxAttempts":3}],"compensation":[{"key":"notify-oncall","type":"notification.send","params":{"to":["payload.executedBy"]},"maxAttempts":3},{"key":"human-decision","type":"human.task","params":{"title":"Decide rollback or re-plan for the failed verification"},"maxAttempts":1}]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-sla-breach-followup', 1, 'SLA breach follow-up', 1, '{"eventType":"itsm.sla.breached","condition":null}', '{"steps":[{"key":"evaluate-sla","type":"sla.evaluate","params":{},"maxAttempts":3},{"key":"notify-group","type":"notification.send","params":{"to":["payload.assignmentGroup","payload.managerId"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-drift-remediation-proposal', 1, 'Drift remediation proposal', 1, '{"eventType":"itsm.cmdb.ci_conflict_detected","condition":null}', '{"steps":[{"key":"notify-owner","type":"notification.send","params":{"to":["payload.ownerId"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2240,6 +2365,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 15,
         description: "ITSM Step 13: hardening — users.must_change_password (password-change-required flow), security_events.acknowledged_by/acknowledged_at (security-event acknowledge), event_schemas rows for molecule.security.user_deleted / password_reset / mfa_reset / security_event_acknowledged.",
         sql: MIGRATION_V15_SQL,
+    },
+    Migration {
+        version: 16,
+        description: "ITSM Step 14: workflow foundation — workflow_definitions (versioned) / workflow_instances (idempotent start) / workflow_steps / workflow_timers / workflow_signals, 20 molecule.workflow.* event_schemas rows, workflow:* permission grants, 9 seeded workflow definitions.",
+        sql: MIGRATION_V16_SQL,
     },
 ];
 
@@ -2441,6 +2571,136 @@ mod tests {
     }
 
     #[test]
+    fn v16_adds_workflow_tables_events_grants_and_seeds() {
+        // Fresh DB: the five workflow tables exist, all 20
+        // molecule.workflow.* event types are registered (fail-closed
+        // emission needs the registry row), the workflow permission
+        // grants are seeded, and the 9 seed definitions exist,
+        // enabled, at version 1.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        for t in [
+            "workflow_definitions",
+            "workflow_instances",
+            "workflow_steps",
+            "workflow_timers",
+            "workflow_signals",
+        ] {
+            assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
+        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_schemas WHERE event_type LIKE 'molecule.workflow.%' AND version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            n, 20,
+            "expected 20 molecule.workflow.* event types, got {n}"
+        );
+        for (role, perm) in [
+            ("Admin", "workflow:read"),
+            ("Admin", "workflow:manage"),
+            ("Admin", "workflow:signal"),
+            ("Network Engineer-Operator", "workflow:read"),
+            ("Network Engineer-Operator", "workflow:signal"),
+            ("Read-Only", "workflow:read"),
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM role_permissions WHERE role = ?1 AND permission = ?2",
+                    params![role, perm],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing grant {role} / {perm}");
+        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_definitions WHERE version = 1 AND enabled = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 9, "expected 9 seeded workflow definitions, got {n}");
+        // Every seed trigger event type is registered, and every seed
+        // step type is a Step 14 action type (no dangling references).
+        let mut stmt = conn
+            .prepare("SELECT id, trigger_json, steps_json FROM workflow_definitions")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (id, trigger_json, steps_json) = row.unwrap();
+            let trigger: serde_json::Value = serde_json::from_str(&trigger_json).unwrap();
+            let event_type = trigger["eventType"].as_str().unwrap().to_string();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
+                    params![event_type],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                n, 1,
+                "seed {id} triggers on unregistered event '{event_type}'"
+            );
+            let steps: serde_json::Value = serde_json::from_str(&steps_json).unwrap();
+            let mut all: Vec<serde_json::Value> =
+                steps["steps"].as_array().cloned().unwrap_or_default();
+            all.extend(
+                steps["compensation"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            for step in all {
+                let t = step["type"].as_str().unwrap_or("?");
+                assert!(
+                    crate::workflow::is_supported_action_type(t)
+                        || crate::workflow::is_never_action_type(t),
+                    "seed {id} step '{}' has unknown action type '{t}'",
+                    step["key"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v15_db_upgrades_to_v16_with_user_data_intact() {
+        // Simulate a Step 13 database: v1–v15 applied, with a real
+        // user row; only v16 is newly applied and the row survives.
+        let mut conn = Connection::open_in_memory().unwrap();
+        let upto15: Vec<Migration> = MIGRATIONS[..15].to_vec();
+        run_migrations_with(&mut conn, &upto15).unwrap();
+        conn.execute(
+            "INSERT INTO users(username, display_name, password_hash, mfa_secret_enc, mfa_enabled, recovery_codes_json, status, roles_json, created_at, last_login_at, failed_attempts, locked_until) VALUES ('op1', 'Operator One', 'phc', NULL, 0, '[]', 'active', '[\"Operator\"]', '2026-12-01T00:00:00Z', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![16]);
+        let status: String = conn
+            .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "active");
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
+
+    #[test]
     fn v14_db_upgrades_to_v15_with_user_data_intact() {
         // Simulate a Step 12 database: v1–v14 applied, with a real
         // user row and a security event; only v15 is newly applied
@@ -2460,7 +2720,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15]);
+        assert_eq!(applied, vec![15, 16]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -2481,7 +2741,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 
@@ -2491,13 +2751,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
-        assert_eq!(latest_version(), 15);
+        assert_eq!(latest_version(), 16);
         for t in [
             "users",
             "roles",
@@ -2563,6 +2823,11 @@ mod tests {
             "search_elasticsearch_state",
             "search_es_pending",
             "search_es_doc_versions",
+            "workflow_definitions",
+            "workflow_instances",
+            "workflow_steps",
+            "workflow_timers",
+            "workflow_signals",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -2665,7 +2930,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -2717,10 +2982,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(
+            applied,
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         let title: String = conn
             .query_row(
@@ -2748,10 +3016,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         let title: String = conn
             .query_row(
@@ -2787,10 +3055,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2841,10 +3109,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         let title: String = conn
             .query_row(
@@ -2894,10 +3162,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2931,8 +3199,9 @@ mod tests {
         // 141 Step 5 types + 3 Step 7 additions (connection_tested,
         // mapping_changed, review_required) + 4 Step 13 additions
         // (user_deleted, password_reset, mfa_reset,
-        // security_event_acknowledged).
-        assert_eq!(registry, 148);
+        // security_event_acknowledged) + 20 Step 14 additions
+        // (molecule.workflow.*).
+        assert_eq!(registry, 168);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -2978,10 +3247,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         for t in [
             "search_documents",
@@ -3097,10 +3366,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         for t in [
             "integration_adapters",
@@ -3197,10 +3466,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         for key in [
             "servicenow",
@@ -3292,10 +3561,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14, 15]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3434,7 +3703,7 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=15).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=16).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -3511,20 +3780,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 16, not 15 — v15 is the
-        // real Step 13 migration (MIGRATIONS[14]), so reusing 15 would
+        // NOTE: the throwaway version here is 17, not 16 — v16 is the
+        // real Step 14 migration (MIGRATIONS[15]), so reusing 16 would
         // collide with its recorded checksum instead of exercising
         // the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 16,
+            version: 17,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3544,24 +3813,25 @@ mod tests {
             MIGRATIONS[12],
             MIGRATIONS[13],
             MIGRATIONS[14],
+            MIGRATIONS[15],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v16") && msg.contains("rolled back"),
+            msg.contains("migration v17") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v16, no partial objects, v1-v15 untouched.
+        // Clean abort: no record for v17, no partial objects, v1-v16 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 16,
+            version: 17,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3576,11 +3846,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![16]);
+        assert_eq!(applied, vec![17]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
@@ -3601,7 +3871,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 

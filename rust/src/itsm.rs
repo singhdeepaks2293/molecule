@@ -7819,6 +7819,21 @@ pub fn request_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         "itsm.change.requestApproval",
         Some(PERM_CHANGE_WRITE),
     )?;
+    request_approval_as(engine, &ctx, params)
+}
+
+/// Same operation as [`request_approval`] but with a caller-supplied
+/// session context, so the workflow engine can invoke it as
+/// `system:workflow` (request-only — the workflow never decides an
+/// approval). The public wrapper enforces `itsm.change:write` for
+/// human callers; the workflow dispatcher enforces the workflow
+/// identity's fixed permission set instead. One code path,
+/// permissions enforced once — never a back door.
+pub(crate) fn request_approval_as(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
     let row = load_change(
         &engine.conn,
         p_str(params, "id").or_else(|_| p_str(params, "number"))?,
@@ -7940,7 +7955,7 @@ pub fn request_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErr
                 &engine.instance_id,
                 CHG_EVENT_ASSESSMENT_COMPLETED,
                 &row_id,
-                &ctx,
+                ctx,
                 corr.as_deref(),
                 json!({"number": row_number, "riskLevel": row.risk_level, "assessedBy": ctx_username}),
             )?;
@@ -7950,7 +7965,7 @@ pub fn request_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErr
             &engine.instance_id,
             CHG_EVENT_APPROVAL_REQUESTED,
             &row_id,
-            &ctx,
+            ctx,
             corr.as_deref(),
             json!({"number": row_number, "approvalId": inst_id, "approvers": eligible, "requestedBy": ctx_username}),
         )?;
@@ -8425,6 +8440,16 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
 
 pub fn schedule_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.change.schedule", Some(PERM_CHANGE_WRITE))?;
+    schedule_change_as(engine, &ctx, params)
+}
+
+/// Same operation as [`schedule_change`] with a caller-supplied
+/// session context (see [`request_approval_as`]).
+pub(crate) fn schedule_change_as(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
     let row = load_change(
         &engine.conn,
         p_str(params, "id").or_else(|_| p_str(params, "number"))?,
@@ -8467,7 +8492,7 @@ pub fn schedule_change(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         })?;
     }
     let row = load_change(&engine.conn, &row.id, false)?;
-    do_schedule(engine, &ctx, &row, params)?;
+    do_schedule(engine, ctx, &row, params)?;
     let row = load_change(&engine.conn, &row.id, false)?;
     change_json(engine, &row)
 }
@@ -8475,6 +8500,16 @@ pub fn schedule_change(engine: &Engine, params: &Value) -> Result<Value, ApiErro
 pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx =
         engine.require_session(params, "itsm.change.checkConflicts", Some(PERM_CHANGE_READ))?;
+    check_conflicts_as(engine, &ctx, params)
+}
+
+/// Same operation as [`check_conflicts`] with a caller-supplied
+/// session context (see [`request_approval_as`]).
+pub(crate) fn check_conflicts_as(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
     let row = load_change(
         &engine.conn,
         p_str(params, "id").or_else(|_| p_str(params, "number"))?,
@@ -8516,7 +8551,7 @@ pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             &engine.instance_id,
             CHG_EVENT_UPDATED,
             &row_id,
-            &ctx,
+            ctx,
             correlation_from(params).as_deref(),
             json!({"number": row.number, "changedFields": ["conflictCheckedAt"]}),
         )?;
@@ -8538,6 +8573,52 @@ pub fn check_conflicts(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         "blocked": blocked,
         "checkedAt": now_str(),
     }))
+}
+
+/// Read-only facts about a change that the workflow engine needs
+/// for delegated-execution validation (Step 14): lifecycle and
+/// approval state, type, optimistic-concurrency version, whether
+/// the policy allows an emergency retrospective, and the usernames
+/// that approved it (SoD R2). Deliberately read-only — validation
+/// must never mutate the change (no conflict re-check write, no
+/// gate side effects).
+pub(crate) struct ChangeExecutionFacts {
+    pub number: String,
+    pub version: i64,
+    pub lifecycle_state: String,
+    pub approval_state: String,
+    pub change_type: String,
+    pub allows_retrospective: bool,
+    pub approvers: Vec<String>,
+}
+
+pub(crate) fn change_execution_facts(
+    engine: &Engine,
+    change_id: &str,
+) -> Result<ChangeExecutionFacts, ApiError> {
+    let row = load_change(&engine.conn, change_id, false)?;
+    let allows_retrospective = policy_allows_retrospective(&row.policy());
+    let mut approvers: Vec<String> = Vec::new();
+    if let Some(inst_id) = &row.approval_instance_id {
+        if load_approval(&engine.conn, inst_id)?.is_some() {
+            for d in approval_decisions_of(&engine.conn, inst_id)? {
+                if d["decision"].as_str() == Some("approve") {
+                    if let Some(decider) = d["decider"].as_str() {
+                        approvers.push(decider.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(ChangeExecutionFacts {
+        number: row.number,
+        version: row.version,
+        lifecycle_state: row.lifecycle_state,
+        approval_state: row.approval_state,
+        change_type: row.change_type,
+        allows_retrospective,
+        approvers,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -8796,6 +8877,19 @@ pub fn start_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "itsm.change.startPrecheck",
         Some(PERM_CHANGE_EXECUTE),
     )?;
+    start_precheck_as(engine, &ctx, params)
+}
+
+/// Same operation as [`start_precheck`] with a caller-supplied
+/// session context (see [`request_approval_as`]). Workflow callers
+/// pass the DELEGATED executor's context (validated at dispatch
+/// time), never `system:workflow` itself — precheck is part of the
+/// execution phase, which runs under a human delegation.
+pub(crate) fn start_precheck_as(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
     let row = load_change_simple(engine, params)?;
     if !matches!(row.state(), ChangeState::Approved | ChangeState::Scheduled) {
         return Err(ApiError::validation(format!(
@@ -8843,7 +8937,7 @@ pub fn start_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiError
             &engine.instance_id,
             CHG_EVENT_PRECHECK_STARTED,
             &row_id,
-            &ctx,
+            ctx,
             corr.as_deref(),
             json!({"number": row_number, "checks": checks.len()}),
         )?;
@@ -8866,6 +8960,16 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         "itsm.change.completePrecheck",
         Some(PERM_CHANGE_EXECUTE),
     )?;
+    complete_precheck_as(engine, &ctx, params)
+}
+
+/// Same operation as [`complete_precheck`] with a caller-supplied
+/// session context (see [`start_precheck_as`]).
+pub(crate) fn complete_precheck_as(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
     let row = load_change_simple(engine, params)?;
     if row.execution_state != "precheck-in-progress" {
         return Err(ApiError::validation(format!(
@@ -8947,7 +9051,7 @@ pub fn complete_precheck(engine: &Engine, params: &Value) -> Result<Value, ApiEr
             &engine.instance_id,
             CHG_EVENT_PRECHECK_COMPLETED,
             &row_id,
-            &ctx,
+            ctx,
             corr.as_deref(),
             json!({"number": row_number, "result": if passed { "pass" } else { "fail" }, "checks": recorded}),
         )?;

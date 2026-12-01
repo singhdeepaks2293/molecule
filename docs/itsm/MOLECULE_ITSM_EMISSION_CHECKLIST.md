@@ -216,6 +216,32 @@ effect emits `itsm.change.updated` (`changedFields: ["conflictCheckedAt"]`).
 |---|---|---|
 | `sla.evaluate` | `itsm.sla.warning` / `breached` / `met` on transition, `causation_id` = triggering event, same `correlation_id`, actor `system:eca` | Step 5 direct (`eca_seed_rule_1…`) |
 | `notification.send` | one `itsm.notification.sent` per resolved recipient (`recipientType`, `recipientId`, `subjectRef`, `triggerEventType`, `triggerEventId`), `causation_id` = triggering event, same `correlation_id`, actor `system:eca` | Step 5 direct (rules 2, 3, 4 + loop-guard test) |
+| `workflow.start` | `molecule.workflow.started` (+ the instance's own step/lifecycle events as it advances), `causation_id` = triggering event, actor `system:workflow` (via `system:eca`); unknown/disabled definition = refused, recorded in `eca_rule_runs`, no instance | Step 14 unit (`eca_workflow_start_launches_and_unknown_definition_refused`) |
+
+## Workflows — Step 14 (`workflow.rs`)
+
+Every row emits in the same transaction as the state change;
+rollback removes the event (unit test
+`outbox_emission_is_atomic_with_rollback`). Payloads are
+ids/states/codes/counts only; the `failed` event's free-text
+reason lives in the audit row, not the payload.
+
+| Operation (IPC method) | Event(s) emitted | Verified by |
+|---|---|---|
+| `workflow.definition.create` | `molecule.workflow.definition_created` | Step 14 integration (`workflow_seeds_permissions_and_registry`, `workflow_start_signal_cancel_happy_path`) |
+| `workflow.definition.update` | `molecule.workflow.definition_updated` | Step 14 integration (`workflow_definition_immutability_and_versioning`) |
+| `workflow.definition.enable` / `.disable` | `molecule.workflow.enabled` / `.disabled` | Call-site audit (`set_definition_enabled` in `workflow.rs`) — no dedicated test; the seed definitions arrive enabled via the migration |
+| `workflow.start` | `molecule.workflow.started` (+ `trigger_matched` from the consumer path); re-start with the same trigger event id returns the existing instance with `duplicate:true` and emits `molecule.workflow.trigger_skipped_duplicate` | Step 14 integration (`workflow_idempotent_start_and_replay_safety`, `workflow_start_signal_cancel_happy_path`) + smoke |
+| `workflow.signal` | `molecule.workflow.signal_received`, then the instance's step/lifecycle events as it advances | Step 14 integration + smoke |
+| `workflow.cancel` | `molecule.workflow.cancelled` | Step 14 integration + smoke |
+| `workflow.advance` / synchronous advance | `molecule.workflow.step_started` / `step_completed` / `step_failed` / `step_retried` / `waiting` / `completed` / `failed` as the instance moves | Step 14 integration + smoke |
+| `workflow.processTimers` | `molecule.workflow.timer_fired` per fired timer, then the instance's step/lifecycle events | Step 14 integration (`workflow_timer_fires_via_process_timers`) + smoke |
+| `workflow.checkStep` | `molecule.workflow.step_retried` (on `retry`) / step outcome events; the only way past `state-check` | Step 14 integration (`workflow_restart_recovery_marks_state_check_not_blind_retry`) + smoke |
+| Engine startup (`restart_recovery`) | `molecule.workflow.resumed_after_restart` per non-terminal instance with a stale lease (idempotent — second run emits nothing) | Step 14 integration + smoke |
+| Instance failure (any cause) | `molecule.workflow.compensation_started` / `compensation_completed` (`outcome: completed` / `partial`) when the definition has compensation steps | Step 14 unit (`unsupported_actions_refuse_honestly` — compensation path) |
+| `relay.job.submit` (production) | `molecule.workflow.step_failed` (`errorCode: RELAY_NOT_IMPLEMENTED`) — and NOTHING else: no execution evidence, no `itsm.change.execution_completed` | Step 14 integration (`workflow_relay_refuses_and_delegation_failure_closes_step`) + smoke |
+| Delegation refusal (any step) | no workflow event for the refusal itself — the refusal is an **audit** row (`workflow.delegation.refused`, result `denied`); the step fails and the instance emits `step_failed` / `failed` | Step 14 integration + smoke |
+| NEVER-list denial (save time or dispatch) | no workflow event — the denial is an **audit** row (rule `workflow.never-list`, result `denied`) | Step 14 unit (`never_list_refused_at_save_time_and_at_dispatch`) + integration |
 
 ## Operations that deliberately emit nothing
 

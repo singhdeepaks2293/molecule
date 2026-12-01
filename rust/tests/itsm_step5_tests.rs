@@ -296,13 +296,14 @@ fn envelope_and_schema_registry() {
     // itsm.integration.connection_tested / mapping_changed /
     // review_required, plus 4 Step 13 additions in migration v15:
     // molecule.security.user_deleted / password_reset / mfa_reset /
-    // security_event_acknowledged).
+    // security_event_acknowledged, plus 20 Step 14 additions in
+    // migration v16: molecule.workflow.*).
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        148,
-        "registry must seed all 148 event types at v1"
+        168,
+        "registry must seed all 168 event types at v1"
     );
     assert!(schemas
         .iter()
@@ -662,9 +663,12 @@ fn eca_seed_rule_1_evaluates_sla_and_rule_2_notifies_breach() {
     // Dispatch 2: rule 2 fires notification.send to the assignment group.
     rpc.dispatch(&admin);
     let notifs = rpc.events(&admin, json!({"eventType": "itsm.notification.sent"}));
+    // Scope to the ECA actor: the seeded wf-sla-breach-followup
+    // workflow (Step 14) legitimately emits a second notification
+    // for the same breach event as system:workflow.
     let note = notifs
         .iter()
-        .find(|e| e["causation_id"] == breach["event_id"])
+        .find(|e| e["causation_id"] == breach["event_id"] && e["actor"]["id"] == "system:eca")
         .expect("rule 2 must notify on the breach event, with causation_id = breach");
     assert_eq!(note["payload"]["recipientType"], "assignment-group");
     assert_eq!(note["payload"]["recipientId"], "netops");
@@ -679,7 +683,7 @@ fn eca_seed_rule_1_evaluates_sla_and_rule_2_notifies_breach() {
     assert_eq!(
         notifs2
             .iter()
-            .filter(|e| e["causation_id"] == breach["event_id"])
+            .filter(|e| e["causation_id"] == breach["event_id"] && e["actor"]["id"] == "system:eca")
             .count(),
         1,
         "one breach-transition event fires exactly one notification"

@@ -1860,7 +1860,99 @@ packaging evaluation lives in
   no live-tenant/host verification, OPEN-12-1 un-gating).
   See the consolidated register below.
 
-## Consolidated open-items register (end of the Steps 3–13 roadmap)
+## What ITSM Step 14 changed (workflow engine foundation — engine only, no UI)
+
+Step 14 adds the workflow engine: versioned, event-triggered
+multi-step workflows that drive the *existing* engine
+operations (one code path, permissions enforced once). Schema
+migration v16, 15 new `workflow.*` methods, 3 new permissions,
+20 new `molecule.workflow.*` event types, 9 seed definitions.
+No new crate, no listener, no Python. No UI — the renderer
+bridge gains the `workflow.*` methods in the Step 15 UI pass.
+Full detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md`.
+
+- **Engine:** synchronous `WorkflowEngine` trait
+  (`start`/`signal`/`cancel`/`describe`) in
+  `rust/src/workflow.rs`; instances pin their definition
+  version; definitions are immutable once instances exist
+  (update mints a new version); permission checked per step
+  at run time; unsupported constructs return
+  `UNSUPPORTED_CAPABILITY`.
+- **Outbox consumer `"workflow"`:** workflows trigger from
+  the outbox with per-aggregate ordering; Kafka mirrors
+  workflow events outward (`molecule.workflow.events.v1`,
+  keyed by instance id) and is never on a workflow's
+  critical path. Idempotent start by
+  `(definition_id, trigger_event_id)` — a redelivered trigger
+  returns the existing instance and emits
+  `trigger_skipped_duplicate`, never a second instance.
+  ECA action `workflow.start` launches workflows from
+  existing rules (unknown/disabled definition = refused with
+  a clear error, recorded in `eca_rule_runs`).
+- **Service identity `system:workflow`** (modelled on
+  `system:eca`): fixed permission set
+  (`itsm.change:read`, `itsm.change:write`, `itsm.sla:read`
+  only). NEVER list enforced at save time AND dispatch time
+  (audited as rule `workflow.never-list`): approve,
+  decideApproval, verify, recordExecution, secrets
+  read/rotate, AAA writes — R2/R3 are structural (no approve
+  or verify action exists).
+- **Delegated execution (DECIDED W2):** device execution is
+  NOT granted to `system:workflow`. Execution runs under a
+  delegation recorded on the instance (eligible human
+  executor: `itsm.change:execute` + `aaa.apply:request`,
+  specific change, expiry); `relay.job.submit` validates the
+  delegation at dispatch time and FAILS CLOSED (refuse the
+  step, audit `workflow.delegation.refused`) if any check
+  fails. There is no real Relay in Step 14: the step
+  validates and then REFUSES with `RELAY_NOT_IMPLEMENTED`
+  and never writes execution evidence. The simulated Relay
+  lives only under `#[cfg(test)]`, labelled SIMULATED in
+  every result, unreachable from production RPC. No simulated
+  success anywhere in production.
+- **Restart recovery:** on startup, non-terminal instances
+  are scanned, stale step leases expired, uncertain steps
+  marked `state-check`, `resumed_after_restart` emitted (same
+  transaction, idempotent). `workflow.checkStep` is the only
+  way past `state-check`; `workflow.advance` refuses while a
+  step is in `state-check` — never a blind re-execute.
+- **Seed workflows (9):** standard change execution,
+  emergency change, approval escalation, scheduled config
+  backup, discovery run per Relay Group, Relay enrollment
+  approval, failed-verification recovery, SLA breach
+  follow-up, drift remediation proposal (never auto-applies).
+  Steps referencing not-yet-built capabilities (render, relay
+  execution, discovery) refuse honestly at run time, never
+  silently skipped. Note: `wf-sla-breach-followup` fires on
+  the same `itsm.sla.breached` event as ECA seed rule 2, so a
+  breach now produces two legitimate notifications — one
+  from `system:eca`, one from `system:workflow` (the Step 5
+  test was scoped to the ECA actor for that reason).
+- **Method-count correction:** the recorded "201 JSON-RPC
+  methods" for the Steps 2–13 engine was wrong — it was the
+  lowercase-only subset of a case-sensitive count, dropping
+  every camelCase name. Re-counted at baseline commit
+  `8800c6d`: 343 methods. Step 14 adds 15 → **358 total**.
+- **Verification:** `cargo test --release` 259 passed, 0
+  failed (106 unit + 153 integration, incl. 9 new workflow
+  unit tests and 8 new stdio integration tests); clippy 0
+  warnings; fmt clean. `node scripts/step14-verify.mjs` —
+  57 checks, 0 failures (engine only). Defects found and
+  fixed during verification: the loop guard swallowed
+  redeliveries as loops (guard now checks causation-chain
+  ancestors only); a refactor edit leaked into
+  `decide_approval`/`revoke_approval` (reverted, diff
+  re-checked).
+- **Open items from Step 14 (not decided here):**
+  OPEN-14-1 payload-only notification recipient resolution;
+  OPEN-14-2 no delegate/rotate-delegation method;
+  OPEN-14-3 tz-aware `wait.window` awaits the chrono-tz
+  decision; OPEN-14-4 no `itsm.change.rollback` compensation
+  action. Live end-to-end relay execution awaits a real
+  Relay (Step 15+). See the consolidated register below.
+
+## Consolidated open-items register (end of the Steps 3–14 roadmap)
 
 Everything still open when the roadmap ends. Each item was
 checked against its source before being carried forward;
@@ -1933,6 +2025,16 @@ open items" section below, not deleted.
   is engine-generated (secret returned/shown exactly once).
 - **Step 13 items:** OPEN-D22-1–OPEN-D22-5 and R-13-1–R-13-5
   (above).
+- **Step 14 items:** OPEN-14-1 — notification recipients
+  resolve from the triggering event payload only; no
+  record-based recipient resolution yet. OPEN-14-2 — no
+  dedicated delegate/rotate-delegation method or
+  `delegation_granted` event; delegation is supplied at
+  `workflow.start` time only. OPEN-14-3 — full tz-aware
+  `wait.window` evaluation awaits the chrono-tz decision.
+  OPEN-14-4 — `itsm.change.rollback` is not a Step 14
+  compensation action; live end-to-end relay execution
+  awaits a real Relay (Step 15+).
 
 ## What is implemented vs explicitly not-implemented
 
@@ -1945,6 +2047,12 @@ encrypted, returned once, never in lists), server groups, accounting
 records; audit log with hash-chain verification; access decisions;
 security events; secrets metadata; settings; health; engine lifecycle
 (start/health-check/stop/restart-on-crash with honest UI state).
+ITSM Steps 2–13 (incidents, changes, problems, requests, CMDB,
+catalog, SLA, knowledge, approvals, shared events, search, adapters,
+intelligence, hardening) and Step 14 (workflow engine foundation:
+versioned definitions, outbox consumer, `system:workflow` identity,
+delegated execution, restart recovery, 9 seed workflows — engine
+only, no UI yet).
 
 Explicitly NOT implemented (shown disabled with an explanation, never
 simulated): the **TACACS+ and RADIUS protocol servers** — health
@@ -1957,7 +2065,11 @@ has no methods for them): user deletion, per-user MFA enroll/reset,
 security-event acknowledgement, password recovery via recovery code
 (recovery codes work as an MFA method at sign-in, but cannot reset a
 password), per-user email / per-user MFA policy fields, and
-`auth.me` session refresh.
+`auth.me` session refresh. Also not implemented: a real Relay —
+`relay.job.submit` refuses honestly (`RELAY_NOT_IMPLEMENTED`)
+and writes no execution evidence; the workflow UI (Step 15);
+`automation.render` (until Step 17) and `human.task`
+(UNSUPPORTED_CAPABILITY at run time).
 
 ## What Phase B changed (over Phase A)
 

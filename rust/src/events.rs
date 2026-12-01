@@ -70,9 +70,15 @@ pub const MAX_REPLAY_BATCH: i64 = 100;
 /// `search-indexer` (Step 6) and `intel` (Step 9) are always
 /// registered: the FTS5 indexer and the intelligence foundation
 /// consume the event stream like any other local consumer.
+/// `workflow` (Step 14) is always registered: workflows trigger
+/// from the outbox via this local consumer; per-aggregate ordering
+/// comes from the single-threaded sweep, and a gap pauses delivery
+/// per the consumer contract. Kafka mirrors the same events outward
+/// and is NEVER on a workflow's critical path.
 pub const CONSUMER_ECA: &str = "eca";
 pub const CONSUMER_LOCAL_SWEEP: &str = "local-sweep";
 pub const CONSUMER_KAFKA: &str = "kafka";
+pub const CONSUMER_WORKFLOW: &str = crate::workflow::CONSUMER_WORKFLOW;
 pub const CONSUMER_SEARCH_INDEXER: &str = crate::search::CONSUMER_SEARCH_INDEXER;
 pub const CONSUMER_INTEL: &str = crate::itsm_step9::CONSUMER_INTEL;
 
@@ -504,6 +510,34 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "maxValue",
         "deprecatedBy",
     ];
+    // Step 14 workflow events (molecule.workflow.*): ids, states,
+    // codes, counts, hashes only — never configs, command text,
+    // device output, credentials, or free text.
+    const WORKFLOW: &[&str] = &[
+        "definitionId",
+        "definitionVersion",
+        "instanceId",
+        "stepKey",
+        "actionType",
+        "attempt",
+        "maxAttempts",
+        "errorCode",
+        "triggerEventId",
+        "triggerEventType",
+        "signalName",
+        "timerId",
+        "purpose",
+        "expiredLeases",
+        "uncertainStepCount",
+        "stepCount",
+        "failedSteps",
+        "outcome",
+        "authorizedBy",
+        "executorId",
+        "changeId",
+        "aggregateId",
+        "aggregateType",
+    ];
     // Per-type additions are folded into the family list; the match
     // below is the per-type declaration point (a new event type adds
     // an arm here, never a silent fallback).
@@ -532,6 +566,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         }
         _ if event_type.starts_with("itsm.notification.") => NOTIFICATION,
         _ if event_type.starts_with("itsm.customfield.") => CUSTOMFIELD,
+        // Step 14: workflow lifecycle events (ids/states/codes only).
+        _ if event_type.starts_with("molecule.workflow.") => WORKFLOW,
         // Step 7: integration/sync events carry ids, states, codes and
         // counts only — never secrets, never free-text bodies, never
         // Layer-3 snapshots, attachments by reference only (S-05).
@@ -1162,6 +1198,7 @@ fn consumers_for(conn: &Connection) -> Vec<&'static str> {
     let mut out = vec![
         CONSUMER_ECA,
         CONSUMER_LOCAL_SWEEP,
+        CONSUMER_WORKFLOW,
         CONSUMER_SEARCH_INDEXER,
         CONSUMER_INTEL,
     ];
@@ -1211,6 +1248,10 @@ fn process_delivery(engine: &Engine, row: &OutboxRow, consumer: &str) -> Deliver
     match consumer {
         CONSUMER_ECA => match run_eca_rules(engine, row) {
             Ok(_) => DeliveryOutcome::Ok,
+            Err(e) => DeliveryOutcome::Retryable(e.message),
+        },
+        CONSUMER_WORKFLOW => match crate::workflow::apply_event(engine, row) {
+            Ok(()) => DeliveryOutcome::Ok,
             Err(e) => DeliveryOutcome::Retryable(e.message),
         },
         CONSUMER_LOCAL_SWEEP => DeliveryOutcome::Ok,
@@ -1296,8 +1337,8 @@ fn refresh_outbox_status(conn: &Connection, event_id: &str) -> Result<(), ApiErr
 /// preserves per-aggregate sequence order), one delivery attempt per
 /// consumer per event. Step 2's "empty consumer set" honesty note is
 /// superseded: consumers are now `eca` + `local-sweep` +
-/// `search-indexer` (Step 6) + `intel` (Step 9) (+ `kafka` when
-/// configured).
+/// `workflow` (Step 14) + `search-indexer` (Step 6) + `intel`
+/// (Step 9) (+ `kafka` when configured).
 pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_any(
         params,
@@ -1309,7 +1350,7 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     if let Some(c) = &only_consumer {
         if !matches!(
             c.as_str(),
-            "eca" | "local-sweep" | "kafka" | "search-indexer" | "intel"
+            "eca" | "local-sweep" | "kafka" | "search-indexer" | "intel" | "workflow"
         ) {
             return Err(ApiError::validation(format!("Unknown consumer: {c}")));
         }
@@ -1793,7 +1834,9 @@ fn condition_uses_time_window(cond: &Value) -> bool {
     }
 }
 
-fn validate_condition(cond: &Value) -> Result<(), ApiError> {
+/// Shared with the workflow engine (Step 14): workflow triggers
+/// use the same condition language and save-time validation.
+pub(crate) fn validate_condition(cond: &Value) -> Result<(), ApiError> {
     if condition_uses_time_window(cond) {
         return Err(ApiError::unsupported(
             "Time-window / correlation conditions (e.g. 'N events of type T within W', 'event B within W after event A') are not supported by the Step 5 in-engine ECA rules engine: it evaluates one event at a time with no windowed state. They are a later shared-phase capability; use a single-event condition instead.",
@@ -1877,7 +1920,9 @@ fn validate_condition(cond: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn resolve_field(event: &Value, field: &str) -> Value {
+/// Shared with the workflow engine (Step 14): recipient and
+/// parameter resolution over the trigger event envelope.
+pub(crate) fn resolve_field(event: &Value, field: &str) -> Value {
     let mut cur = event.clone();
     for part in field.split('.') {
         match cur {
@@ -1902,7 +1947,8 @@ fn json_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn eval_condition(cond: &Value, event: &Value) -> bool {
+/// Shared with the workflow engine (Step 14).
+pub(crate) fn eval_condition(cond: &Value, event: &Value) -> bool {
     let Some(obj) = cond.as_object() else {
         return false;
     };
@@ -1988,9 +2034,25 @@ fn validate_actions(actions: &Value) -> Result<(), ApiError> {
                     ));
                 }
             }
+            // Step 14: an ECA rule may launch a workflow. The
+            // definition is validated at fire time (it must exist
+            // and be enabled); an unknown/disabled definition is
+            // refused with a clear error, never silently skipped.
+            Some("workflow.start") => {
+                let def_id = obj.get("definitionId").and_then(|v| v.as_str()).ok_or_else(|| {
+                    ApiError::validation(
+                        "workflow.start needs a 'definitionId' (the workflow definition to launch)",
+                    )
+                })?;
+                if def_id.trim().is_empty() {
+                    return Err(ApiError::validation(
+                        "workflow.start 'definitionId' must not be empty",
+                    ));
+                }
+            }
             Some(other) => {
                 return Err(ApiError::validation(format!(
-                    "ECA action type '{other}' is not supported in this phase (only sla.evaluate and notification.send)"
+                    "ECA action type '{other}' is not supported in this phase (only sla.evaluate, notification.send, and workflow.start)"
                 )))
             }
             None => {
@@ -2180,6 +2242,10 @@ fn execute_action(
                 format!("notification.send: {sent} notification event(s)"),
             )
         }
+        Some("workflow.start") => {
+            let (ok, detail) = crate::workflow::start_from_eca(engine, action, row);
+            (ok, detail)
+        }
         _ => (
             false,
             "unknown action type (rejected at rule-save time)".to_string(),
@@ -2315,7 +2381,12 @@ pub fn get_rule(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     Ok(out)
 }
 
-fn validate_trigger_registered(conn: &Connection, trigger: &str) -> Result<(), ApiError> {
+/// Shared with the workflow engine (Step 14): a trigger event type
+/// must be registered before a rule or workflow may subscribe to it.
+pub(crate) fn validate_trigger_registered(
+    conn: &Connection,
+    trigger: &str,
+) -> Result<(), ApiError> {
     let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
