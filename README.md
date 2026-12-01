@@ -1679,6 +1679,92 @@ presents it as shipped or approved.
   verification on the host (compose up, real indexing, real
   degrade, S-18 measurements). OPEN-9-1 unchanged.
 
+## What ITSM Step 12 changed (advanced intelligence)
+
+Step 12 builds advanced intelligence on the Step 9
+foundation + Step 10 prototype harness (new
+`rust/src/itsm_step12.rs`, ~1,400 lines, schema migration
+v14, 12 new IPC methods, no new permission — existing
+`intel:admin` covers all privileged Step 12 operations, and
+no new crates were added), still under `apiVersion: "1"`.
+Full detail lives in
+`docs/itsm/MOLECULE_ITSM_STEP12_ADVANCED_INTELLIGENCE.md`.
+**No live Laya inference ran in Step 12** (OPEN-9-1 still
+open): no ONNX graph loaded, no `LayaEngine` constructed,
+no ONNX/Laya crate added. The rules provider stays the
+active provider; Laya/ONNX comparisons and calibrations are
+verified as honestly `blocked`, never faked.
+
+- **Triage classification (S-14 second use case):**
+  `incident.classification` is live on the rules provider
+  with the same read-only, never-auto-apply,
+  abstention-first rules as duplicate detection. The held-out
+  Step 9 fixture reproduces the baseline (macroF1 ≈ 0.857,
+  abstention 1/7). Feedback never auto-applies: the source
+  record is unchanged by a review.
+- **Feedback-driven improvement (`intel.feedback.summary`):**
+  per-use-case and per-model aggregates, new-feedback-since-
+  last-evaluation counts, and advisory recommendation text
+  only — it changes nothing. Verified: feedback before an
+  evaluation shows 0 new since; feedback after it shows 1
+  new since with a recommendation to re-run evaluation.
+- **Model comparison (`intel.compare.run/.list/.get`):** every
+  provider runs over the same held-out dataset through the
+  shared Step 9 harness, with identical metrics and margins
+  against the rules baseline (rules margin 0 by
+  construction). Not-configured providers are recorded
+  `blocked` with NULL metrics/margin. Verified: CM-000001 —
+  rules completed, headline F1 0.857, margin 0.000, passed,
+  7 rows; `laya-onnx` and `onnx-local` blocked.
+- **Calibration fitting (`intel.calibration.fit/.list/.get`):**
+  temperature scaling over a grid (T ∈ {0.25…4.0})
+  minimising 5-bin ECE, fitted only on calibration-split
+  datasets (S-20), never held-out. Classification is
+  `not-applicable` (rules carry no confidence); a
+  not-configured provider is `blocked`. A fitted
+  calibration is a recorded analysis artifact only — it is
+  never applied to live decisions. Verified: CAL-000001 —
+  temperature 2, ECE 0.175 → 0.079, 6 rows, 5 bins.
+- **Change-risk gate verdict
+  (`intel.changerisk.gate/.list/.get`):** evaluates the S-14
+  gate against real data and records the verdict. On a fresh
+  database the verdict is `refused` (GV-000001): all three
+  conditions unmet — 0 closed changes (30 required), 0 passed
+  evaluations, 0 fitted calibrations / 0 abstained decisions.
+  Recording a verdict never un-gates the use case
+  (OPEN-12-1).
+- **Per-use-case thresholds
+  (`intel.usecase.thresholds.get/.set`):** stored on the
+  use-case row (source of truth); evaluations default to
+  them; the rules provider reads `minSimilarity` /
+  `maxCandidates` / `minKeywordHits` from the row. Verified:
+  `minKeywordHits` 2 makes a single-stem classification
+  abstain; back to 1 it proposes again.
+- **Wiring:** the `intel` event consumer now generates BOTH
+  use cases per new incident (one `proposed` decision per
+  event + use case, idempotent; abstentions store nothing) —
+  a BGP twin gets 2 decisions, re-dispatch still 2, a
+  dissimilar incident 0. The IncidentDetail contextual
+  intelligence panel (UI spec §4) surfaces both suggestion
+  types read-only. The Decision Intelligence page gains the
+  "Advanced intelligence (Step 12)" card (Admin-only).
+  Model rollback is exercised end to end
+  (v1.1.0 → activate → rollback to v1.0.0).
+- **Verification:** `cargo test --release` 226 passed, 0
+  failed; clippy / fmt / typecheck / build clean.
+  `node scripts/step12-verify.mjs` — 82 checks, 0 failures
+  (61 engine + 21 headless-Electron CDP), 4 screenshots in
+  `docs/screenshots/step12/`, all visually checked.
+  `step9/10/11-verify.mjs` re-run with 0 failures.
+- **Open items from Step 12 (not decided here):**
+  OPEN-12-1 — un-gating is a separate future approved step
+  (a `met` verdict does not un-gate; the gate's evaluation
+  condition cannot currently be satisfied because
+  evaluation refuses gated use cases); OPEN-12-2 — Step 12
+  defaults await user confirmation (`minHistoryPerClass`
+  30, threshold defaults). OPEN-9-1, OPEN-9-2, OPEN-9-3,
+  OPEN-11-1, OPEN-11-2 unchanged.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

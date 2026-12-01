@@ -1896,6 +1896,105 @@ up`, real indexing, real degrade behaviour, and the S-18
 cold-start/RSS/index-size measurements — no S-18 figure is
 published as fact. OPEN-9-1 unchanged.
 
+## ITSM Step 12 — Advanced intelligence (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step12.rs` (~1,400
+lines: thresholds, feedback summary, model comparison,
+calibration fitting, change-risk gate verdict) plus migration
+v14 in `rust/src/migrations.rs` (3 new tables:
+`intel_comparisons`, `intel_calibrations`,
+`intel_gate_verdicts`; `change.risk` gains gate defaults
+`minHistoryPerClass` 30, eval thresholds 0.70/0.60/0.65/
+0.25/0.50, `min_data` 30) and 12 new IPC methods in
+`rust/src/handlers.rs`. No new permission (existing
+`intel:admin` covers all privileged Step 12 operations;
+thresholds get and gate list/get need only a valid session).
+Zero new crates. Full detail:
+`docs/itsm/MOLECULE_ITSM_STEP12_ADVANCED_INTELLIGENCE.md`.
+
+**Landed state (2026-12-01):** engine + IPC + UI + tests +
+docs in the working tree. `mod itsm_step12` is in
+`rust/src/main.rs`, all 12 methods are dispatched in
+`rust/src/handlers.rs`, and the wire shapes in
+`src/shared/ipc.ts` are VERIFIED against the live handlers
+by 8 stdio integration tests in
+`rust/tests/itsm_step12_tests.rs` (plus
+`scripts/step12-verify.mjs`: 82 checks, 0 failures — 61
+engine + 21 headless-Electron CDP — 4 screenshots in
+`docs/screenshots/step12/`). UI: Decision Intelligence page
+gains the "Advanced intelligence (Step 12)" card
+(Admin-only: feedback summary, thresholds editor,
+comparison runner + provider details, calibration fitter +
+bins, gate verdict + evaluate button); IncidentDetail gains
+the contextual intelligence panel (UI spec §4, read-only,
+links to /app/intelligence).
+
+Triage classification (`incident.classification`, S-14 second
+use case) is live on the rules provider with the same
+read-only, never-auto-apply, abstention-first rules as
+duplicate detection; the held-out Step 9 fixture reproduces
+macroF1 ≈ 0.857, abstention 1/7. `intel.feedback.summary`
+reports per-use-case/per-model aggregates, new-since-
+evaluation counts, and advisory recommendation text only —
+it changes nothing. `intel.compare.run` runs every provider
+over the same held-out dataset through the shared Step 9
+harness (extracted verbatim to `run_provider_over_rows`);
+rules margin 0 by construction; not-configured providers
+recorded `blocked` with NULL metrics/margin (CM-000001:
+rules F1 0.857, margin 0, passed, 7 rows; laya-onnx and
+onnx-local blocked). `intel.calibration.fit` is temperature
+scaling over a grid minimising 5-bin ECE, on
+calibration-split datasets only (S-20), minimum 5 scored
+rows; classification `not-applicable`; a fitted calibration
+is a recorded analysis artifact only, never applied to live
+decisions (CAL-000001: temperature 2, ECE 0.175 → 0.079, 6
+rows). `intel.changerisk.gate` evaluates the S-14 gate
+against real data (GV-000001 on a fresh DB: `refused`, all
+three conditions unmet — 0 closed changes of 30 required, 0
+passed evaluations, 0 fitted calibrations / 0 abstained
+decisions); recording a verdict never un-gates.
+`intel.usecase.thresholds.get/.set` stores thresholds on the
+use-case row; `intel.evaluation.run` defaults to them; the
+rules provider reads `minSimilarity`/`maxCandidates`/
+`minKeywordHits` from the row (verified: `minKeywordHits` 2
+makes a single-stem classification abstain; back to 1 it
+proposes). The `intel` event consumer now generates BOTH use
+cases per new incident (one decision per event + use case,
+idempotent; abstentions store nothing) — this changes Step
+9's duplicate-only consumer contract, and the Step 9 test +
+`step9-verify.mjs` expectations were updated (1 → 2
+decisions per twin; Part B seed 2 → 4). Model rollback is
+exercised end to end (register v1.1.0 → evaluate → SoD
+approve → activate → rollback to v1.0.0).
+
+**Defects found by the Step 12 tests and fixed in the build:**
+(1) `stub_reason` did not name OPEN-9-1 (calibration blocked
+reason now cites it explicitly, keeping the "Step 10
+prototype concern" phrase the Step 9 unit test asserts on);
+(2) feedback-summary timing flake in the test (second-
+precision timestamps — the test now sleeps 1.2 s past a
+second boundary after the evaluation); (3) S-20 disjointness
+in the new tests (fixture records reused across splits —
+engine correctly refused with CONFLICT; both refusals now
+use fresh incidents); (4) verify-script UI labels (the
+calibration button is "Bins", not "Details") and viewport
+(screenshots 02/03 now scroll to the expanded section
+first); (5) DecisionIntelligence JSX insert dropped the
+Evaluations closers; (6) migration splice dropped the v13
+raw string's closing `"#;`; (7) harness-extraction compile
+errors and clippy dead code (removed the unused Step 9
+`eval_thresholds` wrapper).
+
+**Open items from Step 12 (not decided here):** OPEN-12-1 —
+un-gating is a separate future approved step (a `met`
+verdict does not un-gate; the gate's evaluation condition
+cannot currently be satisfied because evaluation refuses
+gated use cases). OPEN-12-2 — Step 12 defaults await user
+confirmation (`minHistoryPerClass` 30, eval threshold
+defaults, behavioural threshold defaults), like OPEN-9-2.
+OPEN-9-1, OPEN-9-2, OPEN-9-3, OPEN-11-1, OPEN-11-2
+unchanged. No live Laya inference ran in Step 12.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

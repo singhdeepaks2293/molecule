@@ -230,6 +230,15 @@ record). Events already fully dispatched before the Step 9
 upgrade have no `intel` delivery; still-pending events pick
 it up via `ensure_deliveries` at dispatch time.
 
+**Step 12 extension (2026-12-01):** the consumer now runs
+BOTH active use cases per new incident — duplicate detection
+AND triage classification — one `proposed` decision per
+(event, use case); abstentions store nothing. A twin now
+gets 2 decisions (duplicate + classification) instead of 1;
+the Step 9 event test and `step9-verify.mjs` were updated
+accordingly. Full detail:
+`docs/itsm/MOLECULE_ITSM_STEP12_ADVANCED_INTELLIGENCE.md`.
+
 ## IPC methods (apiVersion 1)
 
 26 methods, wired in `rust/src/handlers.rs`

@@ -421,7 +421,7 @@ gate (OPEN-11-1, licence sign-off) is still open — Model B is not
 shipped/approved until the user picks Elasticsearch 9.5.7 (ELv2)
 or OpenSearch 3.10.1 (Apache 2.0).
 
-### 3.11 ML / decision intelligence (Steps 9–10)
+### 3.11 ML / decision intelligence (Steps 9–12)
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
@@ -433,9 +433,31 @@ or OpenSearch 3.10.1 (Apache 2.0).
 | Administer models (register / approve / activate / deprecate / quarantine / rollback) | `intel:admin` | ● | — | — | — |
 | Administer datasets (create / quarantine / unquarantine) and run evaluations | `intel:admin` | ● | — | — | — |
 | List feedback across decisions (curation input) | `intel:admin` | ● | — | — | — |
+| Read the feedback summary (per-use-case / per-model) | `intel:admin` | ● | — | — | — |
+| Set per-use-case thresholds | `intel:admin` | ● | — | — | — |
+| Read per-use-case thresholds | Any valid session | ● | ● | ● | ● |
+| Run a model comparison / fit a calibration | `intel:admin` | ● | — | — | — |
+| List / read comparisons and calibrations | `intel:admin` | ● | — | — | — |
+| Run the change-risk gate (record a verdict) | `intel:admin` | ● | — | — | — |
+| List / read gate verdicts | Any valid session | ● | ● | ● | ● |
 | Enable / disable an ML provider | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
 | Approve training/evaluation data (S-20) | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
 | Set per-use-case evaluation thresholds | `ml:configure` (design-doc proposal — NOT seeded in Step 9) | ● | — | — | — |
+
+**Step 12 decision (implemented 2026-12-01): NO new
+permission.** All privileged Step 12 operations reuse the
+existing `intel:admin` (Admin only): thresholds set,
+feedback summary, comparison run, calibration fit, gate run.
+Reads exposing no record text need only a valid session:
+thresholds get, gate list/get. Comparison/calibration
+list/get stay `intel:admin` (they expose evaluation
+configuration, not record text, but are admin curation
+surfaces by design). The `ml:configure` rows above remain
+design-doc proposals, unseeded: threshold-setting is
+governed through `intel:admin` in Step 12, as the Step 9
+note anticipated — whether to split provider configuration
+from data governance later is still open. Recording a gate
+verdict never un-gates `change.risk` (OPEN-12-1).
 
 **Step 9 decision (2026-12-01):** the implemented admin
 permission for the intelligence foundation is `intel:admin`
