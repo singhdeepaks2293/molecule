@@ -241,6 +241,7 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.change.addLink"
             | "itsm.change.removeLink"
             | "itsm.change.addAttachment"
+            | "itsm.change.listAttachments"
             | "itsm.change.setCustomFieldValue"
             | "itsm.change.listActivities"
             | "itsm.change.listCalendar"
@@ -548,6 +549,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "itsm.change.addLink" => crate::itsm::add_change_link(engine, params),
         "itsm.change.removeLink" => crate::itsm::remove_change_link(engine, params),
         "itsm.change.addAttachment" => crate::itsm::add_change_attachment(engine, params),
+        "itsm.change.listAttachments" => crate::itsm::list_change_attachments(engine, params),
         "itsm.change.setCustomFieldValue" => {
             crate::itsm::set_change_custom_field_value(engine, params)
         }

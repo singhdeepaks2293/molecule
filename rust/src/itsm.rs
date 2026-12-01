@@ -1921,6 +1921,11 @@ struct TransitionInput {
     resolution_notes: Option<String>,
     duplicate_of_id: Option<String>,
     pending_reason: Option<String>,
+    /// Change linked by this transition (Step 3): required for
+    /// pendingReason `awaiting-change` and resolutionCode
+    /// `fixed-by-change`. Accepts a change id or number
+    /// (`changeId` or `changeNumber` param).
+    change_id: Option<String>,
     assignee_id: Option<Option<String>>,
     assignment_group: Option<Option<String>>,
 }
@@ -1998,6 +2003,9 @@ fn apply_transition(
     let mut resolution_code: Option<String> = row.resolution_code.clone();
     let mut resolution_notes: Option<String> = row.resolution_notes.clone();
     let mut duplicate_of_id: Option<String> = row.duplicate_of_id.clone();
+    // Change linked by this transition, if any (Step 3): the loaded
+    // change row plus the link type to record on the change side.
+    let mut linked_change: Option<(ChangeRow, &'static str)> = None;
     if to == IncidentState::Pending {
         let pr = input.pending_reason.clone().ok_or_else(|| {
             ApiError::validation(
@@ -2008,9 +2016,24 @@ fn apply_transition(
             return Err(ApiError::validation(format!("Unknown pendingReason: {pr}")));
         }
         if pr == "awaiting-change" {
-            return Err(ApiError::validation(
-                "pendingReason awaiting-change requires a linked change record, and no change records exist in Step 2 (changes are Step 3)",
-            ));
+            // Changes exist since Step 3: the reason now requires a
+            // linked change record (domain model §1.2), which must
+            // exist and not be terminal — an incident cannot wait on
+            // a change that will never run.
+            let key = input.change_id.clone().ok_or_else(|| {
+                ApiError::validation(
+                    "pendingReason awaiting-change requires a linked change record: pass changeId or changeNumber of an existing change",
+                )
+            })?;
+            let ch = load_change(&engine.conn, &key, false)
+                .map_err(|_| ApiError::validation(format!("Linked change not found: {key}")))?;
+            if ch.state().is_terminal() {
+                return Err(ApiError::validation(format!(
+                    "Linked change {} is terminal ({}) and cannot be awaited",
+                    ch.number, ch.lifecycle_state
+                )));
+            }
+            linked_change = Some((ch, "relates-to"));
         }
         pending_reason = Some(pr);
     }
@@ -2061,9 +2084,27 @@ fn apply_transition(
             ));
         }
         if code == "fixed-by-change" {
-            return Err(ApiError::validation(
-                "resolutionCode 'fixed-by-change' requires a linked change record, and no change records exist in Step 2 (changes are Step 3)",
-            ));
+            // Changes exist since Step 3: the code now requires the
+            // change that fixed this incident, which must exist and
+            // have run — only an executed, verified or closed change
+            // can have fixed anything.
+            let key = input.change_id.clone().ok_or_else(|| {
+                ApiError::validation(
+                    "resolutionCode 'fixed-by-change' requires a linked change record: pass changeId or changeNumber of the change that fixed this incident",
+                )
+            })?;
+            let ch = load_change(&engine.conn, &key, false)
+                .map_err(|_| ApiError::validation(format!("Linked change not found: {key}")))?;
+            if !matches!(
+                ch.state(),
+                ChangeState::Executed | ChangeState::Verified | ChangeState::Closed
+            ) {
+                return Err(ApiError::validation(format!(
+                    "Linked change {} is '{}' — only an executed, verified or closed change can have fixed this incident",
+                    ch.number, ch.lifecycle_state
+                )));
+            }
+            linked_change = Some((ch, "fixed-by-change"));
         }
         resolution_code = Some(code);
         resolution_notes = notes;
@@ -2193,18 +2234,53 @@ fn apply_transition(
                 .map_err(ApiError::from)?;
             }
         }
+        // A linked change is recorded on the change side, so the link
+        // table and the change's denormalised id list stay consistent
+        // (same shape as createFromIncident / addChangeLink).
+        if let Some((ch, link_type)) = &linked_change {
+            let ch_id = ch.id.clone();
+            let ch_number = ch.number.clone();
+            conn.execute(
+                "INSERT OR IGNORE INTO itsm_change_links(id, change_id, target_type, target_id, link_type, created_by, created_at) VALUES (?1, ?2, 'incident', ?3, ?4, ?5, ?6)",
+                params![crypto::new_uuid(), ch_id, row_id, link_type, ctx.username, now],
+            )
+            .map_err(ApiError::from)?;
+            let mut ids = parse_str_array_json(&ch.linked_incident_ids_json);
+            if !ids.contains(&row_id) {
+                ids.push(row_id.clone());
+                conn.execute(
+                    "UPDATE itsm_changes SET linked_incident_ids_json = ?1 WHERE id = ?2",
+                    params![to_json_array(&ids), ch_id],
+                )
+                .map_err(ApiError::from)?;
+            }
+            bump_change_version(conn, ch, &ctx.username)?;
+            enqueue_change_event(
+                conn,
+                &engine.instance_id,
+                CHG_EVENT_UPDATED,
+                &ch_id,
+                ctx,
+                correlation_from(params).as_deref(),
+                json!({"number": ch_number, "changedFields": ["links"], "updatedBy": ctx.username}),
+            )?;
+        }
         add_activity(
             conn,
             &row_id,
             "state-change",
             &ctx.username,
             &format!(
-                "State changed: {} → {}{}",
+                "State changed: {} → {}{}{}",
                 from.as_str(),
                 to.as_str(),
                 reason
                     .as_ref()
                     .map(|r| format!(" (reason: {r})"))
+                    .unwrap_or_default(),
+                linked_change
+                    .as_ref()
+                    .map(|(ch, _)| format!(" (change: {})", ch.number))
                     .unwrap_or_default()
             ),
             "internal",
@@ -2218,6 +2294,10 @@ fn apply_transition(
         if to == IncidentState::Resolved {
             payload["resolutionCode"] = json!(resolution_code);
             payload["resolvedBy"] = json!(ctx.username);
+        }
+        if let Some((ch, _)) = &linked_change {
+            payload["changeId"] = json!(ch.id);
+            payload["changeNumber"] = json!(ch.number);
         }
         if to == IncidentState::Closed {
             payload["closedBy"] = json!(ctx.username);
@@ -2279,6 +2359,9 @@ pub fn transition_incident(engine: &Engine, params: &Value) -> Result<Value, Api
         resolution_notes: p_opt_str(params, "resolutionNotes").map(|s| s.to_string()),
         duplicate_of_id: p_opt_str(params, "duplicateOfId").map(|s| s.to_string()),
         pending_reason: p_opt_str(params, "pendingReason").map(|s| s.to_string()),
+        change_id: p_opt_str(params, "changeId")
+            .or_else(|| p_opt_str(params, "changeNumber"))
+            .map(|s| s.to_string()),
         assignee_id: p_nullable_str(params, "assigneeId")?,
         assignment_group: p_nullable_str(params, "assignmentGroup")?,
     };
@@ -2302,6 +2385,9 @@ pub fn resolve_incident(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         resolution_code: Some(p_str(params, "resolutionCode")?.to_string()),
         resolution_notes: p_opt_str(params, "resolutionNotes").map(|s| s.to_string()),
         duplicate_of_id: p_opt_str(params, "duplicateOfId").map(|s| s.to_string()),
+        change_id: p_opt_str(params, "changeId")
+            .or_else(|| p_opt_str(params, "changeNumber"))
+            .map(|s| s.to_string()),
         ..Default::default()
     };
     let out = apply_transition(engine, &ctx, params, &row, input, "itsm.incident.resolve")?;
@@ -6958,11 +7044,24 @@ fn do_cancel(
     let ctx_username = ctx.username.clone();
     in_tx(engine, |engine| {
         let conn = &engine.conn;
-        // Cancelling revokes the approval automatically (§5.6).
-        if let Some(inst_id) = &row.approval_instance_id {
+        // Cancelling revokes the approval automatically (§5.6). The
+        // change's approvalState follows the instance: when an
+        // approved/pending/revalidation-required instance is revoked
+        // here, the change reads `revoked` instead of still claiming
+        // `approved` while its instance is revoked.
+        let revoked = if let Some(inst_id) = &row.approval_instance_id {
             conn.execute(
                 "UPDATE itsm_change_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = 'change cancelled' WHERE id = ?2 AND state IN ('approved', 'pending', 'revalidation-required')",
                 params![ctx_username, inst_id],
+            )
+            .map_err(ApiError::from)?
+        } else {
+            0
+        };
+        if revoked > 0 {
+            conn.execute(
+                "UPDATE itsm_changes SET approval_state = 'revoked' WHERE id = ?1",
+                params![row_id],
             )
             .map_err(ApiError::from)?;
         }
@@ -9366,6 +9465,49 @@ pub fn add_change_attachment(engine: &Engine, params: &Value) -> Result<Value, A
     }))
 }
 
+pub fn list_change_attachments(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "itsm.change.listAttachments",
+        Some(PERM_CHANGE_READ),
+    )?;
+    let id_or_number = p_str(params, "id")
+        .or_else(|_| p_str(params, "number"))?
+        .to_string();
+    let row = load_change(&engine.conn, &id_or_number, false)?;
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, file_name, size_bytes, content_hash, external_ref, uploaded_by, uploaded_at FROM itsm_change_attachments WHERE change_id = ?1 ORDER BY uploaded_at ASC",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![row.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, file_name, size_bytes, content_hash, external_ref, uploaded_by, uploaded_at) =
+            r.map_err(ApiError::from)?;
+        out.push(json!({
+            "id": id, "changeId": row.id, "changeNumber": row.number,
+            "fileName": file_name, "sizeBytes": size_bytes,
+            "contentHash": content_hash, "externalRef": external_ref,
+            "uploadedBy": uploaded_by, "uploadedAt": uploaded_at,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
 pub fn set_change_custom_field_value(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(
         params,
@@ -10080,14 +10222,15 @@ mod tests {
             )
             .unwrap_err();
         assert!(e.message.contains("pendingReason"));
-        // awaiting-change is refused (no changes in Step 2).
+        // awaiting-change without a linked change is refused (Step 3:
+        // the reason now requires an existing change record).
         let e = f
             .call(
                 "itsm.incident.transition",
                 json!({"sessionId": op, "id": id, "version": v(&inc), "toState": "pending", "pendingReason": "awaiting-change"}),
             )
             .unwrap_err();
-        assert!(e.message.contains("no change records exist"));
+        assert!(e.message.contains("requires a linked change record"));
         // pending with awaiting-requester pauses the SLA clock (as data).
         let inc = f
             .call(
@@ -10114,7 +10257,9 @@ mod tests {
             )
             .unwrap_err();
         assert!(e.message.contains("resolutionNotes"));
-        // known-error and fixed-by-change are refused (no problems/changes).
+        // known-error is refused (no problems); fixed-by-change
+        // without a linked change is refused (Step 3: the code now
+        // requires an existing change record).
         let e = f
             .call(
                 "itsm.incident.resolve",
@@ -10128,7 +10273,7 @@ mod tests {
                 json!({"sessionId": op, "id": id, "version": v(&inc), "resolutionCode": "fixed-by-change", "resolutionNotes": "n"}),
             )
             .unwrap_err();
-        assert!(e.message.contains("no change records exist"));
+        assert!(e.message.contains("requires a linked change record"));
         // Resolve for real, then close, then reopen from closed.
         let inc = f
             .call(

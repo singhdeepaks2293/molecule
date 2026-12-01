@@ -925,6 +925,18 @@ fn cancel_revokes_approval_and_rollback_not_supported_is_honest() {
     );
     assert_eq!(ch["lifecycleState"], "cancelled");
     assert_eq!(ch["approval"]["state"], "revoked");
+    // The change's own approvalState follows the instance: it must
+    // read `revoked`, not still claim `approved` (verification gap).
+    assert_eq!(ch["approvalState"], "revoked");
+    // Cancelling a draft (no approval instance) leaves approvalState
+    // `not-required`.
+    let draft = rpc.ok("itsm.change.create", full_change_params(&op));
+    let draft = rpc.ok(
+        "itsm.change.cancel",
+        json!({"sessionId": op, "id": draft["id"], "version": rpc.ver(&draft), "reason": "No longer needed."}),
+    );
+    assert_eq!(draft["lifecycleState"], "cancelled");
+    assert_eq!(draft["approvalState"], "not-required");
     // Backout not applicable => rollbackState not-supported, and a
     // rollback attempt is refused honestly.
     let mut params = full_change_params(&op);
@@ -1051,4 +1063,224 @@ fn comments_work_notes_and_links() {
         json!({"sessionId": op, "id": ch["id"], "linkId": link["id"]}),
     );
     assert_eq!(ch["linkedRequestIds"], json!([]));
+}
+
+/// Drive a normal change to `executed` (approve, schedule, precheck,
+/// backup, dry-run, execute, record execution). Returns the change.
+fn run_change_to_executed(rpc: &mut Rpc, op: &str, appr: &str) -> Value {
+    let ch = rpc.ok("itsm.change.create", full_change_params(op));
+    let ch = request_and_approve(rpc, op, appr, &ch);
+    let ch = rpc.ok(
+        "itsm.change.schedule",
+        json!({"sessionId": op, "id": ch["id"], "version": rpc.ver(&ch)}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.startPrecheck",
+        json!({"sessionId": op, "id": ch["id"], "checks": [{"name": "target reachable", "required": true}]}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.completePrecheck",
+        json!({"sessionId": op, "id": ch["id"], "results": [{"name": "target reachable", "result": "passed", "evidence": "ping ok"}]}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.recordBackup",
+        json!({"sessionId": op, "id": ch["id"], "backupRef": "backup://firewall-core-01/2026-12-01-001"}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.dryRun",
+        json!({"sessionId": op, "id": ch["id"], "passed": true, "diff": "2 rules added, 1 removed"}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.execute",
+        json!({"sessionId": op, "id": ch["id"]}),
+    );
+    let ch = rpc.ok(
+        "itsm.change.recordExecution",
+        json!({"sessionId": op, "id": ch["id"], "steps": [
+            {"position": 1, "outcome": "success", "detail": "backup stored"},
+            {"position": 2, "outcome": "success", "detail": "rules applied"}
+        ]}),
+    );
+    assert_eq!(ch["lifecycleState"], "executed");
+    ch
+}
+
+/// Create an incident and move it to `in-progress` (the state from
+/// which pending and resolve are legal).
+fn incident_in_progress(rpc: &mut Rpc, op: &str) -> Value {
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Core link flapping", "description": "Uplink drops every few minutes.", "category": "network.link-down", "impact": 2, "urgency": 2}),
+    );
+    let inc = rpc.ok(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "triaged", "assigneeId": "op1"}),
+    );
+    let inc = rpc.ok(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "in-progress"}),
+    );
+    assert_eq!(inc["lifecycleState"], "in-progress");
+    inc
+}
+
+#[test]
+fn change_attachments_listed() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, ro) = rpc.users();
+    let ch = rpc.ok("itsm.change.create", full_change_params(&op));
+    // Empty before any attachment.
+    let list = rpc.ok(
+        "itsm.change.listAttachments",
+        json!({"sessionId": op, "number": ch["number"]}),
+    );
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    let att = rpc.ok(
+        "itsm.change.addAttachment",
+        json!({"sessionId": op, "id": ch["id"],
+            "fileName": "firewall-before.txt", "sizeBytes": 1234,
+            "contentHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "externalRef": "s3://ops-backups/firewall-before.txt"}),
+    );
+    assert_eq!(att["fileName"], "firewall-before.txt");
+    let list = rpc.ok(
+        "itsm.change.listAttachments",
+        json!({"sessionId": op, "id": ch["id"]}),
+    );
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["fileName"], "firewall-before.txt");
+    assert_eq!(list[0]["changeNumber"], "CHG-000001");
+    assert_eq!(
+        list[0]["externalRef"],
+        "s3://ops-backups/firewall-before.txt"
+    );
+    // Read-Only holds itsm.change:read, so listing is allowed.
+    let list = rpc.ok(
+        "itsm.change.listAttachments",
+        json!({"sessionId": ro, "id": ch["id"]}),
+    );
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    // Unknown change is refused.
+    let (code, _) = rpc.err(
+        "itsm.change.listAttachments",
+        json!({"sessionId": op, "number": "CHG-999999"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+}
+
+#[test]
+fn incident_resolve_fixed_by_change_links_change() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, appr, _ro) = rpc.users();
+    let inc = incident_in_progress(&mut rpc, &op);
+    // No change linked: refused, naming the requirement.
+    let (code, msg) = rpc.err(
+        "itsm.incident.resolve",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "resolutionCode": "fixed-by-change", "resolutionNotes": "Fixed by the firewall change."}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("requires a linked change record"),
+        "unexpected message: {msg}"
+    );
+    // Unknown change: refused.
+    let (code, _) = rpc.err(
+        "itsm.incident.resolve",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "resolutionCode": "fixed-by-change", "resolutionNotes": "Fixed.", "changeNumber": "CHG-999999"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // A draft change has not run yet: it cannot have fixed anything.
+    let draft = rpc.ok("itsm.change.create", full_change_params(&op));
+    let (code, msg) = rpc.err(
+        "itsm.incident.resolve",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "resolutionCode": "fixed-by-change", "resolutionNotes": "Fixed.", "changeNumber": draft["number"]}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("only an executed, verified or closed change"),
+        "unexpected message: {msg}"
+    );
+    // Cancel the draft so its window/CI no longer conflicts with the
+    // real fixing change below.
+    let draft = rpc.ok(
+        "itsm.change.cancel",
+        json!({"sessionId": op, "id": draft["id"], "version": rpc.ver(&draft), "reason": "Not the fixing change."}),
+    );
+    assert_eq!(draft["lifecycleState"], "cancelled");
+    // An executed change resolves the incident and records the link.
+    let ch = run_change_to_executed(&mut rpc, &op, &appr);
+    let inc = rpc.ok(
+        "itsm.incident.resolve",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "resolutionCode": "fixed-by-change", "resolutionNotes": "Fixed by the firewall change.", "changeNumber": ch["number"]}),
+    );
+    assert_eq!(inc["lifecycleState"], "resolved");
+    assert_eq!(inc["resolutionCode"], "fixed-by-change");
+    // The change now links back to the incident (fixed-by-change).
+    let ch = rpc.get_change(&op, ch["id"].as_str().unwrap());
+    let links = ch["links"].as_array().unwrap();
+    assert!(
+        links
+            .iter()
+            .any(|l| l["linkType"] == "fixed-by-change" && l["targetId"] == inc["id"]),
+        "links: {links:?}"
+    );
+    assert!(ch["linkedIncidentIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| *i == inc["id"]));
+}
+
+#[test]
+fn incident_pending_awaiting_change_links_change() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let inc = incident_in_progress(&mut rpc, &op);
+    // No change linked: refused.
+    let (code, msg) = rpc.err(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "pending", "pendingReason": "awaiting-change"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("requires a linked change record"),
+        "unexpected message: {msg}"
+    );
+    // Unknown change: refused.
+    let (code, _) = rpc.err(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "pending", "pendingReason": "awaiting-change", "changeNumber": "CHG-999999"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // A live change can be awaited; the link is recorded on the change.
+    let ch = rpc.ok("itsm.change.create", full_change_params(&op));
+    let inc = rpc.ok(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "pending", "pendingReason": "awaiting-change", "changeNumber": ch["number"]}),
+    );
+    assert_eq!(inc["lifecycleState"], "pending");
+    assert_eq!(inc["pendingReason"], "awaiting-change");
+    let ch = rpc.get_change(&op, ch["id"].as_str().unwrap());
+    let links = ch["links"].as_array().unwrap();
+    assert!(
+        links
+            .iter()
+            .any(|l| l["linkType"] == "relates-to" && l["targetId"] == inc["id"]),
+        "links: {links:?}"
+    );
+    // A terminal change cannot be awaited.
+    let inc2 = incident_in_progress(&mut rpc, &op);
+    let dead = rpc.ok("itsm.change.create", full_change_params(&op));
+    let dead = rpc.ok(
+        "itsm.change.cancel",
+        json!({"sessionId": op, "id": dead["id"], "version": rpc.ver(&dead), "reason": "Superseded."}),
+    );
+    assert_eq!(dead["lifecycleState"], "cancelled");
+    let (code, msg) = rpc.err(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc2["id"], "version": rpc.ver(&inc2), "toState": "pending", "pendingReason": "awaiting-change", "changeNumber": dead["number"]}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("terminal"), "unexpected message: {msg}");
 }
