@@ -426,6 +426,34 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.knowledge.linkRecord"
             | "itsm.knowledge.listRevisions"
             | "itsm.knowledge.delete"
+            | "integration.adapters.list"
+            | "integration.instance.create"
+            | "integration.instance.list"
+            | "integration.instance.get"
+            | "integration.instance.update"
+            | "integration.instance.delete"
+            | "integration.instance.testConnection"
+            | "integration.capabilities.list"
+            | "integration.capabilities.discover"
+            | "integration.mapping.create"
+            | "integration.mapping.list"
+            | "integration.mapping.get"
+            | "integration.mapping.activate"
+            | "integration.mapping.validate"
+            | "integration.sync.run"
+            | "integration.sync.listRuns"
+            | "integration.sync.getRun"
+            | "integration.review.list"
+            | "integration.review.resolve"
+            | "integration.correlation.list"
+            | "integration.correlation.link"
+            | "integration.snapshot.get"
+            | "integration.generic.importOpenApi"
+            | "integration.generic.listDefinitions"
+            | "integration.generic.getDefinition"
+            | "integration.generic.testConnection"
+            | "integration.generic.dryRun"
+            | "integration.health.list"
     )
 }
 
@@ -740,6 +768,35 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "search.reconcile" => crate::search::search_reconcile(engine, params),
         "search.mappings.list" => crate::search::search_mappings_list(engine, params),
         "search.mappings.update" => crate::search::search_mappings_update(engine, params),
+        // ----- ITSM Step 7: adapter framework -----
+        "integration.adapters.list" => crate::itsm_step7::adapters_list(engine, params),
+        "integration.instance.create" => crate::itsm_step7::instance_create(engine, params),
+        "integration.instance.list" => crate::itsm_step7::instance_list(engine, params),
+        "integration.instance.get" => crate::itsm_step7::instance_get(engine, params),
+        "integration.instance.update" => crate::itsm_step7::instance_update(engine, params),
+        "integration.instance.delete" => crate::itsm_step7::instance_delete(engine, params),
+        "integration.instance.testConnection" => crate::itsm_step7::instance_test_connection(engine, params),
+        "integration.capabilities.list" => crate::itsm_step7::capabilities_list(engine, params),
+        "integration.capabilities.discover" => crate::itsm_step7::capabilities_discover(engine, params),
+        "integration.mapping.create" => crate::itsm_step7::mapping_create(engine, params),
+        "integration.mapping.list" => crate::itsm_step7::mapping_list(engine, params),
+        "integration.mapping.get" => crate::itsm_step7::mapping_get(engine, params),
+        "integration.mapping.activate" => crate::itsm_step7::mapping_activate(engine, params),
+        "integration.mapping.validate" => crate::itsm_step7::mapping_validate(engine, params),
+        "integration.sync.run" => crate::itsm_step7::sync_run(engine, params),
+        "integration.sync.listRuns" => crate::itsm_step7::sync_list_runs(engine, params),
+        "integration.sync.getRun" => crate::itsm_step7::sync_get_run(engine, params),
+        "integration.review.list" => crate::itsm_step7::review_list(engine, params),
+        "integration.review.resolve" => crate::itsm_step7::review_resolve(engine, params),
+        "integration.correlation.list" => crate::itsm_step7::correlation_list(engine, params),
+        "integration.correlation.link" => crate::itsm_step7::correlation_link(engine, params),
+        "integration.snapshot.get" => crate::itsm_step7::snapshot_get(engine, params),
+        "integration.generic.importOpenApi" => crate::itsm_step7::generic_import_openapi(engine, params),
+        "integration.generic.listDefinitions" => crate::itsm_step7::generic_list_definitions(engine, params),
+        "integration.generic.getDefinition" => crate::itsm_step7::generic_get_definition(engine, params),
+        "integration.generic.testConnection" => crate::itsm_step7::generic_test_connection(engine, params),
+        "integration.generic.dryRun" => crate::itsm_step7::generic_dry_run(engine, params),
+        "integration.health.list" => crate::itsm_step7::health_list(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

@@ -1437,6 +1437,211 @@ INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_
 UPDATE event_schemas SET superseded_by = 'itsm.sla.breached' WHERE event_type = 'itsm.incident.sla_breached' AND version = 1;
 "#;
 
+pub const MIGRATION_V9_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS integration_adapters (
+    adapter_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    adapter_version TEXT NOT NULL,
+    api_versions_json TEXT NOT NULL DEFAULT '[]',
+    min_api_version TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    event_types_json TEXT NOT NULL DEFAULT '[]',
+    implementation TEXT NOT NULL DEFAULT 'not-implemented',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS integration_instances (
+    id TEXT PRIMARY KEY,
+    adapter_key TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    api_version TEXT NOT NULL,
+    deployment TEXT NOT NULL DEFAULT 'cloud',
+    auth_method TEXT NOT NULL DEFAULT 'api-key',
+    auth_secret_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    allow_plaintext_loopback INTEGER NOT NULL DEFAULT 0,
+    trusted_auto_import INTEGER NOT NULL DEFAULT 0,
+    direction_defaults_json TEXT NOT NULL DEFAULT '{}',
+    ownership_json TEXT NOT NULL DEFAULT '{}',
+    health_state TEXT NOT NULL DEFAULT 'unknown',
+    last_tested_at TEXT,
+    last_test_result_json TEXT,
+    rate_limit_until TEXT,
+    consecutive_429 INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT
+);
+CREATE TABLE IF NOT EXISTS integration_connection_tests (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    tested_at TEXT NOT NULL,
+    tested_by TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    checks_json TEXT NOT NULL DEFAULT '{}',
+    error_code TEXT,
+    error_message TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_integration_tests_instance ON integration_connection_tests(instance_id, tested_at);
+CREATE TABLE IF NOT EXISTS integration_capabilities (
+    instance_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    state TEXT NOT NULL,
+    limits_json TEXT NOT NULL DEFAULT '[]',
+    verified_at TEXT,
+    basis TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (instance_id, capability)
+);
+CREATE TABLE IF NOT EXISTS integration_mappings (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    aggregate TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    definition_json TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
+    superseded_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_integration_mappings_instance ON integration_mappings(instance_id, aggregate, version);
+CREATE TABLE IF NOT EXISTS integration_correlations (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    molecule_id TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    external_url TEXT,
+    direction TEXT NOT NULL DEFAULT 'inbound',
+    field_direction_json TEXT NOT NULL DEFAULT '{}',
+    ownership_json TEXT NOT NULL DEFAULT '{}',
+    sync_state TEXT NOT NULL DEFAULT 'in_sync',
+    last_sync_at TEXT,
+    last_external_version TEXT,
+    last_synced_json TEXT NOT NULL DEFAULT '{}',
+    loop_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    disabled_reason TEXT,
+    UNIQUE(instance_id, record_type, external_id),
+    UNIQUE(instance_id, record_type, molecule_id)
+);
+CREATE INDEX IF NOT EXISTS idx_integration_corr_molecule ON integration_correlations(record_type, molecule_id);
+CREATE TABLE IF NOT EXISTS integration_snapshots (
+    id TEXT PRIMARY KEY,
+    correlation_id TEXT,
+    instance_id TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    fetch_method TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integration_snapshots_instance ON integration_snapshots(instance_id, external_id, fetched_at);
+CREATE TABLE IF NOT EXISTS integration_sync_runs (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'poll',
+    direction TEXT NOT NULL DEFAULT 'inbound',
+    status TEXT NOT NULL,
+    mapping_version INTEGER,
+    definition_version INTEGER,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    counts_json TEXT NOT NULL DEFAULT '{}',
+    error_code TEXT,
+    error_message TEXT,
+    duration_ms INTEGER,
+    started_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integration_runs_instance ON integration_sync_runs(instance_id, started_at);
+CREATE TABLE IF NOT EXISTS integration_review_queue (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    molecule_id TEXT,
+    external_id TEXT,
+    kind TEXT NOT NULL,
+    field_name TEXT,
+    old_value_json TEXT,
+    incoming_value_json TEXT,
+    current_value_json TEXT,
+    ownership TEXT,
+    proposed_resolution TEXT,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    sync_run_id TEXT,
+    snapshot_id TEXT,
+    created_at TEXT NOT NULL,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    resolution TEXT,
+    resolution_note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_integration_review_instance ON integration_review_queue(instance_id, status, created_at);
+CREATE TABLE IF NOT EXISTS integration_quarantine (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    field_value_json TEXT,
+    reason TEXT NOT NULL,
+    sync_run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    resolution TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_integration_quarantine_instance ON integration_quarantine(instance_id, status, created_at);
+CREATE TABLE IF NOT EXISTS integration_generic_definitions (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    openapi_hash TEXT NOT NULL,
+    openapi_version TEXT NOT NULL,
+    document_json TEXT NOT NULL,
+    selected_endpoints_json TEXT NOT NULL DEFAULT '[]',
+    allowlist_json TEXT NOT NULL DEFAULT '[]',
+    allow_write INTEGER NOT NULL DEFAULT 0,
+    allow_delete INTEGER NOT NULL DEFAULT 0,
+    pagination_json TEXT NOT NULL DEFAULT '{}',
+    rate_limit_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    tested_at TEXT,
+    tested_by TEXT,
+    superseded_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_integration_generic_instance ON integration_generic_definitions(instance_id, version);
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('servicenow', 'ServiceNow', 'servicenow', '0.0.0', '["v2"]', 'v2', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","cmdb.read","cmdb.write","comments","worklogs","attachments","webhooks","incremental_poll","bulk_import","bulk_export","sla.read","approvals.read","approvals.write","knowledge.read","users.read","groups.read"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #1). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('helix', 'BMC Helix ITSM', 'helix', '0.0.0', '["26.2"]', '26.2', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","cmdb.read","comments","worklogs","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #2). First profile: Helix ITSM SaaS 26.2 (S-06). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('jira', 'Jira Service Management', 'jira', '0.0.0', '["v3"]', 'v3', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","comments","worklogs","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #3). Jira Cloud only in v1 (S-07). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('manageengine', 'ManageEngine ServiceDesk Plus', 'manageengine', '0.0.0', '["v3"]', 'v3', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","cmdb.read","comments","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #4). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('ivanti', 'Ivanti Neurons for ITSM', 'ivanti', '0.0.0', '["odatav2","v2"]', 'odatav2', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","comments","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #5). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('freshservice', 'Freshservice', 'freshservice', '0.0.0', '["v2"]', 'v2', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","comments","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #6). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('smax', 'OpenText SMAX', 'smax', '0.0.0', '[]', '', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","comments","attachments"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #7). NO version floor can be stated (S-08): SMAX is gated until a version is pinned from verified docs. Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('solarwinds', 'SolarWinds Service Desk', 'solarwinds', '0.0.0', '["v2.1"]', 'v2.1', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","cmdb.read","comments","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'not-implemented', 'Step 8 adapter (D-12 order #8). Registered only; no code in Step 7.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('generic-rest', 'Generic REST / OpenAPI', 'generic-rest', '1.0.0', '["3.x"]', '3.x', '["incidents.read","incidents.write","changes.read","changes.write","problems.read","problems.write","requests.read","requests.write","comments","attachments","incremental_poll"]', '["itsm.integration.connected","itsm.integration.sync_started","itsm.integration.sync_completed"]', 'implemented', 'Step 7: the S-09 escape hatch. Driven by a versioned OpenAPI connector definition + mapping; loopback-only HTTP in this build (no TLS client crate yet — OPEN-7-1).', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO integration_adapters(adapter_key, name, platform, adapter_version, api_versions_json, min_api_version, capabilities_json, event_types_json, implementation, notes, created_at) VALUES ('custom-sdk', 'Custom SDK (future)', 'custom-sdk', '0.0.0', '[]', '', '[]', '[]', 'not-implemented', 'Post-v1 only (S-09). No custom third-party adapters in v1; the SDK surface is designed so first-party adapters never depend on internals a custom adapter could not use.', '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.connection_tested', 1, 'itsm.integration.connection_tested/v1', 'Step 7 addition: connection test outcome (ids/states/codes only)', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.mapping_changed', 1, 'itsm.integration.mapping_changed/v1', 'Step 7 addition: mapping version activated/superseded', '2026-12-01T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.review_required', 1, 'itsm.integration.review_required/v1', 'Step 7 addition: a record entered the manual-review queue', '2026-12-01T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1479,6 +1684,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 8,
         description: "ITSM Step 6: global search (SQLite FTS5) — search_documents + standalone FTS5 table (no triggers), versioned search_mappings (v1 seeds), search_schema_versions, search_index_state; itsm.incident.sla_breached marked superseded by itsm.sla.breached",
         sql: MIGRATION_V8_SQL,
+    },
+    Migration {
+        version: 9,
+        description: "ITSM Step 7: adapter framework — versioned adapter registry (10 platforms seeded; generic-rest implemented, 8 platform adapters registered as not-implemented for Step 8, custom SDK post-v1), instances + connection tests + capabilities (spec §6.2 seven states), versioned mappings, 1:1 correlations, Layer-3 snapshots, sync runs, manual-review queue, unknown-field quarantine, generic OpenAPI connector definitions; 3 new event types (connection_tested, mapping_changed, review_required)",
+        sql: MIGRATION_V9_SQL,
     },
 ];
 
@@ -1641,12 +1851,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
-        assert_eq!(latest_version(), 8);
+        assert_eq!(latest_version(), 9);
         for t in [
             "users",
             "roles",
@@ -1810,8 +2020,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6 applied on top"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -1862,10 +2072,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         let title: String = conn
             .query_row(
@@ -1893,10 +2103,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         let title: String = conn
             .query_row(
@@ -1932,10 +2142,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -1986,10 +2196,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8]);
+        assert_eq!(applied, vec![6, 7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         let title: String = conn
             .query_row(
@@ -2039,10 +2249,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8]);
+        assert_eq!(applied, vec![7, 8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2119,10 +2329,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8]);
+        assert_eq!(applied, vec![8, 9]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         for t in [
             "search_documents",
@@ -2210,6 +2420,99 @@ mod tests {
     }
 
     #[test]
+    fn v8_db_upgrades_to_v9_with_adapter_tables_and_registry() {
+        // Simulate a Step 6 (v8) database: one incident + one outbox
+        // row. After the v9 run the incident/outbox rows survive, the
+        // Step 7 tables exist, the adapter registry holds all 10
+        // platforms (generic-rest implemented, the rest registered as
+        // not-implemented for Step 8), and the 3 new Step 7 event
+        // types are registered.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
+                MIGRATIONS[5],
+                MIGRATIONS[6],
+                MIGRATIONS[7],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_incidents(id, number, version, title, description, category, impact, urgency, priority, reporter_id, lifecycle_state, approval_state, execution_state, verification_state, sync_state_json, reopen_count, major_incident, tags_json, source, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at) VALUES ('inc-1', 'INC-000001', 1, 'Old incident', '', 'other', 1, 1, 'P3', 'admin', 'new', 'not-required', 'not-applicable', 'not-applicable', '{}', 0, 0, '[]', 'api', 'molecule', '', 'molecule', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![9]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        for t in [
+            "integration_adapters",
+            "integration_instances",
+            "integration_connection_tests",
+            "integration_capabilities",
+            "integration_mappings",
+            "integration_correlations",
+            "integration_snapshots",
+            "integration_sync_runs",
+            "integration_review_queue",
+            "integration_quarantine",
+            "integration_generic_definitions",
+        ] {
+            assert!(table_exists(&conn, t).unwrap(), "missing {t}");
+        }
+        let adapters: i64 = conn
+            .query_row("SELECT COUNT(*) FROM integration_adapters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(adapters, 10);
+        let implemented: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integration_adapters WHERE implementation = 'implemented'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(implemented, 1);
+        let generic: String = conn
+            .query_row(
+                "SELECT adapter_key FROM integration_adapters WHERE implementation = 'implemented'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generic, "generic-rest");
+        for evt in [
+            "itsm.integration.connection_tested",
+            "itsm.integration.mapping_changed",
+            "itsm.integration.review_required",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
+                    rusqlite::params![evt],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing event schema {evt}");
+        }
+        let incident: String = conn
+            .query_row(
+                "SELECT title FROM itsm_incidents WHERE id = 'inc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(incident, "Old incident");
+    }
+
+    #[test]
     fn rerun_is_noop_and_preserves_applied_at() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
@@ -2232,7 +2535,7 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 
@@ -2315,7 +2618,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 

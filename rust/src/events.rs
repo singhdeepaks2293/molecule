@@ -530,18 +530,83 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         }
         _ if event_type.starts_with("itsm.notification.") => NOTIFICATION,
         _ if event_type.starts_with("itsm.customfield.") => CUSTOMFIELD,
-        // Integration/sync events are seeded but never emitted in this
-        // phase; their declared fields are the common set only, so an
-        // adapter cannot smuggle an undeclared field in later.
+        // Step 7: integration/sync events carry ids, states, codes and
+        // counts only — never secrets, never free-text bodies, never
+        // Layer-3 snapshots, attachments by reference only (S-05).
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
         {
-            &[]
+            INTEGRATION
         }
         _ => &[],
     }
 }
+
+/// Step 7 integration/sync event fields (catalogue §9 + the three Step 7
+/// additions: `itsm.integration.connection_tested`,
+/// `itsm.integration.mapping_changed`,
+/// `itsm.integration.review_required`). `errorCode`/`errorMessage` are
+/// the typed adapter error code and a user-safe message (never a
+/// credential, never a URL carrying one).
+const INTEGRATION: &[&str] = &[
+    "instanceId",
+    "adapterKey",
+    "vendor",
+    "product",
+    "deployment",
+    "apiVersion",
+    "syncRunId",
+    "importRunId",
+    "mappingId",
+    "mappingVersion",
+    "definitionId",
+    "definitionVersion",
+    "correlationId",
+    "recordId",
+    "externalId",
+    "direction",
+    "scope",
+    "capability",
+    "capabilities",
+    "fromHealth",
+    "toHealth",
+    "fromState",
+    "toState",
+    "outcome",
+    "reachable",
+    "authOk",
+    "versionOk",
+    "checks",
+    "reachable",
+    "authOk",
+    "versionOk",
+    "versionReported",
+    "latencyMs",
+    "durationMs",
+    "created",
+    "updated",
+    "skipped",
+    "failed",
+    "conflicts",
+    "needsReview",
+    "blocked",
+    "rejected",
+    "counts",
+    "field",
+    "ownership",
+    "proposedResolution",
+    "resolution",
+    "errorCode",
+    "errorMessage",
+    "retryable",
+    "retryAfterSeconds",
+    "kind",
+    "reviewId",
+    "quarantinedFields",
+    "imported",
+    "mirrored",
+];
 
 /// True when a payload key names secret material. Matched on the key
 /// only (values are never inspected for content — a value that *is* a

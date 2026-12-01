@@ -66,6 +66,8 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "events:read",
     "events:manage",
     "search:admin",
+    "integration:admin",
+    "itsm.sync:manage",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -98,9 +100,10 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "itsm.sla:read",
             "itsm.knowledge:read",
             "itsm.knowledge:write",
+            "itsm.sync:manage",
             "events:read",
         ],
-        "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only.",
+        "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
     (
         "Read-Only",

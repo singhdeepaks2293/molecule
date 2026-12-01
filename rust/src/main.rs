@@ -15,6 +15,7 @@ mod events;
 mod handlers;
 mod itsm;
 mod itsm_step4;
+mod itsm_step7;
 mod kafka;
 mod migrations;
 mod search;
