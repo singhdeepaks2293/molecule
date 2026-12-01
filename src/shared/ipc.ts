@@ -700,6 +700,7 @@ export type MoleculeMethod =
   | "itsm.change.addLink"
   | "itsm.change.removeLink"
   | "itsm.change.addAttachment"
+  | "itsm.change.listAttachments"
   | "itsm.change.setCustomFieldValue"
   | "itsm.change.listActivities"
   | "itsm.change.listCalendar"
@@ -789,7 +790,7 @@ export interface MoleculeApi {
   transitionIncident(req: TransitionIncidentRequest): Promise<ApiResult<Incident>>;
   assignIncident(req: { sessionId: string; id?: string; number?: string; version: number; assigneeId?: string | null; assignmentGroup?: string | null }): Promise<ApiResult<Incident>>;
   escalateIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string; toPriority?: IncidentPriority; assigneeId?: string | null; assignmentGroup?: string | null }): Promise<ApiResult<Incident>>;
-  resolveIncident(req: { sessionId: string; id?: string; number?: string; version: number; resolutionCode: IncidentResolutionCode; resolutionNotes?: string; duplicateOfId?: string; reason?: string }): Promise<ApiResult<Incident>>;
+  resolveIncident(req: { sessionId: string; id?: string; number?: string; version: number; resolutionCode: IncidentResolutionCode; resolutionNotes?: string; duplicateOfId?: string; changeId?: string; changeNumber?: string; reason?: string }): Promise<ApiResult<Incident>>;
   closeIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
   reopenIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
   cancelIncident(req: { sessionId: string; id?: string; number?: string; version: number; reason: string }): Promise<ApiResult<Incident>>;
@@ -847,6 +848,7 @@ export interface MoleculeApi {
   addChangeLink(req: AddChangeLinkRequest): Promise<ApiResult<ChangeLink>>;
   removeChangeLink(req: RemoveChangeLinkRequest): Promise<ApiResult<Change>>;
   addChangeAttachment(req: AddChangeAttachmentRequest): Promise<ApiResult<ChangeAttachment>>;
+  listChangeAttachments(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ChangeAttachment[]>>;
   setChangeCustomFieldValue(req: SetChangeCustomFieldValueRequest): Promise<ApiResult<Change>>;
   listChangeActivities(req: ListChangeActivitiesRequest): Promise<ApiResult<ChangeActivity[]>>;
   listChangeCalendar(req: ListChangeCalendarRequest): Promise<ApiResult<ChangeCalendarResult>>;
@@ -1067,6 +1069,10 @@ export interface TransitionIncidentRequest {
   resolutionNotes?: string;
   duplicateOfId?: string;
   pendingReason?: IncidentPendingReason;
+  /** Linked change (Step 3): required for pendingReason
+   *  `awaiting-change`. Id or number (`CHG-000001`). */
+  changeId?: string;
+  changeNumber?: string;
   assigneeId?: string | null;
   assignmentGroup?: string | null;
 }
@@ -1314,10 +1320,8 @@ export interface OutboxDispatchResult {
  *   (standard-template / problem / standalone / incident) and is
  *   not an input to `create`.
  * - Attachments are metadata-only references (`externalRef`
- *   required); there is no `listAttachments` method and
- *   `change_json` carries no attachments array, so attachments
- *   are write-only from the UI's point of view — record as a gap
- *   for Track A / the coordinator.
+ *   required); `listAttachments` lists them (added in Step 3
+ *   verification — the Step 3 contract shipped write-only).
  * - `delete` soft-deletes and requires `version` + `reason`.
  */
 export type ChangeType = "standard" | "normal" | "emergency";

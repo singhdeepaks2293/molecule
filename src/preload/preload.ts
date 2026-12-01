@@ -380,6 +380,8 @@ const api: MoleculeApi = {
     invoke<Change>("itsm.change.removeLink", { ...req }),
   addChangeAttachment: (req: AddChangeAttachmentRequest) =>
     invoke<ChangeAttachment>("itsm.change.addAttachment", { ...req }),
+  listChangeAttachments: (req: { sessionId: string; id?: string; number?: string }) =>
+    invoke<ChangeAttachment[]>("itsm.change.listAttachments", { ...req }),
   setChangeCustomFieldValue: (req: SetChangeCustomFieldValueRequest) =>
     invoke<Change>("itsm.change.setCustomFieldValue", { ...req }),
   listChangeActivities: (req: ListChangeActivitiesRequest) =>

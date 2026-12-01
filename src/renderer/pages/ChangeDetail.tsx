@@ -34,6 +34,7 @@ import type {
   Change,
   ChangeActivity,
   ChangeApprovalPolicy,
+  ChangeAttachment,
   ChangeConflict,
   ChangeFailureKind,
   ChangeLifecycleState,
@@ -76,6 +77,7 @@ import {
   changeVerificationLabel,
   executionBlockReason,
   executionGateChecklist,
+  formatBytes,
   formatDateTime,
   isChangeDecider,
   parseIds,
@@ -222,6 +224,11 @@ export function ChangeDetailPage({ number }: { number: string }) {
   const { notify } = useToast();
   const [change, setChange] = useState<Change | null>(null);
   const [activities, setActivities] = useState<ChangeActivity[]>([]);
+  const [attachments, setAttachments] = useState<ChangeAttachment[]>([]);
+  /** Incident link targets are stored as UUIDs; resolved here to
+   *  INC numbers for display (via itsm.incident.get). Missing entries
+   *  fall back to the raw id. */
+  const [incidentNumbers, setIncidentNumbers] = useState<Record<string, string>>({});
   const [definitions, setDefinitions] = useState<CustomFieldDefinition[]>([]);
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
@@ -259,18 +266,34 @@ export function ChangeDetailPage({ number }: { number: string }) {
       return;
     }
     setChange(res.data);
-    const [actRes, defRes, usersRes, rolesRes, templatesRes] = await Promise.all([
+    const [actRes, defRes, usersRes, rolesRes, templatesRes, attRes] = await Promise.all([
       api.listChangeActivities(number),
       api.listCustomFieldDefinitions(true),
       api.listUsers(),
       api.listRoles(),
       api.listChangeTemplates(),
+      api.listChangeAttachments(number),
     ]);
     if (actRes.ok) setActivities(actRes.data);
+    if (attRes.ok) setAttachments(attRes.data);
     if (defRes.ok) setDefinitions(defRes.data.filter((d) => d.recordType === "change"));
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
     if (templatesRes.ok) setTemplates(templatesRes.data.templates);
+    // Resolve incident link targets (stored UUIDs) to INC numbers.
+    // A failed lookup (e.g. no itsm.incident:read) falls back to the
+    // raw id — the stored value is never changed.
+    const incidentLinks = res.data.links.filter((l) => l.targetType === "incident");
+    if (incidentLinks.length > 0) {
+      const resolved: Record<string, string> = {};
+      await Promise.all(
+        incidentLinks.map(async (l) => {
+          const r = await api.getIncident(l.targetId);
+          if (r.ok) resolved[l.targetId] = r.data.number;
+        }),
+      );
+      setIncidentNumbers(resolved);
+    }
     setLoading(false);
   }, [number]);
 
@@ -1211,9 +1234,9 @@ export function ChangeDetailPage({ number }: { number: string }) {
                     <button
                       type="button"
                       className="link-button mono"
-                      onClick={() => navigate(`/app/incidents/${l.targetId}`)}
+                      onClick={() => navigate(`/app/incidents/${incidentNumbers[l.targetId] ?? l.targetId}`)}
                     >
-                      {l.targetId}
+                      {incidentNumbers[l.targetId] ?? l.targetId}
                     </button>
                   ) : (
                     <span className="mono">{l.targetId}</span>
@@ -1273,7 +1296,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
             Attachments are remote references only — no file is ever
             uploaded to Molecule.
           </p>
-          <AttachmentList changeNumber={ch.number} />
+          <AttachmentList attachments={attachments} />
           <p style={{ marginTop: 12 }}>
             <Button
               disabled={!canWrite || busy}
@@ -1743,19 +1766,33 @@ export function ChangeDetailPage({ number }: { number: string }) {
   );
 }
 
-/** Attachments have no list method in the Step 3 contract, so the
- *  detail page shows the honest state: references are recorded via
- *  addAttachment and surfaced in the activity timeline; there is no
- *  separate attachment list to render yet. */
-function AttachmentList({ changeNumber }: { changeNumber: string }) {
-  void changeNumber;
+/** Attachment references as listed by `itsm.change.listAttachments`
+ *  (metadata only — file name, size, hash, external reference). */
+function AttachmentList({ attachments }: { attachments: ChangeAttachment[] }) {
+  if (attachments.length === 0) {
+    return (
+      <p className="form-note">
+        No attachment references recorded for this change yet.
+      </p>
+    );
+  }
   return (
-    <p className="form-note">
-      No attachment list is available: the Step 3 contract records
-      attachment references (file name, size, hash, external
-      reference) and shows them in the activity timeline, but has no
-      listAttachments method yet.
-    </p>
+    <ul style={{ margin: 0, paddingLeft: 18 }}>
+      {attachments.map((a) => (
+        <li key={a.id}>
+          <span className="mono">{a.fileName}</span> ·{" "}
+          {formatBytes(a.sizeBytes)}
+          {a.contentHash
+            ? ` · sha256 ${a.contentHash.slice(0, 12)}…`
+            : ""}
+          <br />
+          <span className="form-note">
+            {a.externalRef} · by {a.uploadedBy} ·{" "}
+            {formatDateTime(a.uploadedAt)}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

@@ -234,15 +234,15 @@ export const EARLY_RESOLUTION_CODES: IncidentResolutionCode[] = [
 ];
 
 /**
- * Codes that exist in the closed list but the engine refuses in Step 2
- * because the record they require does not exist yet. They are shown
- * disabled with the reason — never offered as working options.
+ * Codes that exist in the closed list but the engine refuses because
+ * the record they require does not exist yet. They are shown disabled
+ * with the reason — never offered as working options.
+ * (`fixed-by-change` was here in Step 2; changes exist since Step 3,
+ * so it is now wired with a CHG number.)
  */
 export const UNAVAILABLE_RESOLUTION_CODES: Partial<
   Record<IncidentResolutionCode, string>
 > = {
-  "fixed-by-change":
-    "Requires a linked change record — changes are Step 3, so this code cannot be used yet.",
   "known-error":
     "Requires a linked problem record — problems are Step 4, so this code cannot be used yet.",
 };
@@ -277,9 +277,12 @@ export function resolutionCodeLabel(code: IncidentResolutionCode): string {
   }
 }
 
+/** Pending reasons the engine accepts. `awaiting-change` requires a
+ *  linked change (CHG number) since Step 3. */
 export const PENDING_REASONS = [
   "awaiting-requester",
   "awaiting-vendor",
+  "awaiting-change",
   "awaiting-maintenance",
 ] as const;
 
@@ -299,11 +302,6 @@ export function pendingReasonLabel(reason: string): string {
       return reason;
   }
 }
-
-/** Pending reasons the engine accepts in Step 2. `awaiting-change` is
- *  refused (no change records exist yet — changes are Step 3). */
-export const UNAVAILABLE_PENDING_REASON =
-  "Awaiting change requires a linked change record — changes are Step 3, so this reason cannot be used yet.";
 
 export function formatDateTime(value: string | null | undefined): string {
   if (!value) return "Not recorded";

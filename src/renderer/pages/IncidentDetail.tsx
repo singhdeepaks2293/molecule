@@ -49,7 +49,6 @@ import {
   PERM_INCIDENT_READ,
   PERM_INCIDENT_WRITE,
   PERM_RECORD_DELETE,
-  UNAVAILABLE_PENDING_REASON,
   UNAVAILABLE_RESOLUTION_CODES,
   assignableUsers,
   derivePriority,
@@ -941,8 +940,11 @@ export function IncidentDetailPage({ number }: { number: string }) {
       {action === "pending" ? (
         <PendingDialog
           onClose={() => setAction(null)}
-          onSubmit={(reason) =>
-            doTransition("pending", { pendingReason: reason })
+          onSubmit={(reason, changeNumber) =>
+            doTransition("pending", {
+              pendingReason: reason,
+              changeNumber: changeNumber || undefined,
+            })
           }
         />
       ) : null}
@@ -950,7 +952,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
         <ResolveDialog
           incident={inc}
           onClose={() => setAction(null)}
-          onSubmit={(code, notes, duplicateOf) =>
+          onSubmit={(code, notes, duplicateOf, changeNumber) =>
             runMutation(`Incident ${inc.number} resolved.`, () =>
               getApi().resolveIncident({
                 number: inc.number,
@@ -958,6 +960,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
                 resolutionCode: code,
                 resolutionNotes: notes || undefined,
                 duplicateOfId: duplicateOf || undefined,
+                changeNumber: changeNumber || undefined,
               }),
             )
           }
@@ -1256,9 +1259,11 @@ function PendingDialog({
   onSubmit,
 }: {
   onClose: () => void;
-  onSubmit: (reason: string) => void;
+  onSubmit: (reason: string, changeNumber?: string) => void;
 }) {
   const [reason, setReason] = useState("awaiting-requester");
+  const [changeNumber, setChangeNumber] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
   return (
     <Dialog title="Move to pending" onClose={onClose}>
       <p>
@@ -1274,19 +1279,43 @@ function PendingDialog({
           { value: "awaiting-maintenance", label: "Awaiting maintenance" },
           {
             value: "awaiting-change",
-            label: "Awaiting change (not available in Step 2)",
-            disabled: true,
+            label: "Awaiting change",
           },
         ]}
         value={reason}
         onChange={(e) => setReason(e.target.value)}
       />
-      <p className="form-note">{UNAVAILABLE_PENDING_REASON}</p>
+      {reason === "awaiting-change" ? (
+        <TextField
+          label="Change (CHG number)"
+          required
+          hint="The change this incident waits on, e.g. CHG-000001. The engine refuses a terminal change."
+          placeholder="CHG-000001"
+          value={changeNumber}
+          onChange={(e) => setChangeNumber(e.target.value)}
+        />
+      ) : null}
+      {localError ? (
+        <p className="field-error" role="alert">
+          {localError}
+        </p>
+      ) : null}
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <Button type="button" onClick={onClose}>
           Cancel
         </Button>
-        <Button variant="primary" onClick={() => onSubmit(reason)}>
+        <Button
+          variant="primary"
+          onClick={() => {
+            if (reason === "awaiting-change" && !changeNumber.trim()) {
+              setLocalError(
+                "Awaiting change needs the change this incident waits on (e.g. CHG-000001).",
+              );
+              return;
+            }
+            onSubmit(reason, changeNumber.trim() || undefined);
+          }}
+        >
           Move to pending
         </Button>
       </div>
@@ -1305,16 +1334,18 @@ function ResolveDialog({
     code: IncidentResolutionCode,
     notes: string,
     duplicateOf: string,
+    changeNumber: string,
   ) => void;
 }) {
   const allowed = resolutionCodesForState(incident.lifecycleState);
   const [localError, setLocalError] = useState<string | null>(null);
-  const form = useForm<{ code: string; notes: string; duplicateOf: string }>({
-    initialValues: { code: allowed[0], notes: "", duplicateOf: "" },
+  const form = useForm<{ code: string; notes: string; duplicateOf: string; changeNumber: string }>({
+    initialValues: { code: allowed[0], notes: "", duplicateOf: "", changeNumber: "" },
     fields: {
       code: { label: "Resolution code", id: "resolve-code" },
       notes: { label: "Resolution notes", id: "resolve-notes" },
       duplicateOf: { label: "Duplicate of", id: "resolve-duplicate-of" },
+      changeNumber: { label: "Change", id: "resolve-change-number" },
     },
     validators: {
       code: required("A resolution code is required."),
@@ -1329,7 +1360,11 @@ function ResolveDialog({
         setLocalError("A duplicate resolution needs the incident this duplicates (e.g. INC-000002).");
         return;
       }
-      onSubmit(code, v.notes.trim(), v.duplicateOf.trim());
+      if (code === "fixed-by-change" && !v.changeNumber.trim()) {
+        setLocalError("A fixed-by-change resolution needs the change that fixed this incident (e.g. CHG-000001).");
+        return;
+      }
+      onSubmit(code, v.notes.trim(), v.duplicateOf.trim(), v.changeNumber.trim());
     },
   });
   const code = form.values.code as IncidentResolutionCode;
@@ -1387,6 +1422,15 @@ function ResolveDialog({
             hint="The incident this one duplicates, e.g. INC-000002."
             placeholder="INC-000002"
             {...form.fieldProps("duplicateOf")}
+          />
+        ) : null}
+        {code === "fixed-by-change" ? (
+          <TextField
+            label="Change (CHG number)"
+            required
+            hint="The change that fixed this incident, e.g. CHG-000001. The engine refuses a change that has not run yet."
+            placeholder="CHG-000001"
+            {...form.fieldProps("changeNumber")}
           />
         ) : null}
         <Textarea

@@ -331,6 +331,7 @@ export interface RendererApi {
   addChangeLink(req: Omit<AddChangeLinkRequest, "sessionId">): Promise<ApiResult<ChangeLink>>;
   removeChangeLink(req: Omit<RemoveChangeLinkRequest, "sessionId">): Promise<ApiResult<Change>>;
   addChangeAttachment(req: Omit<AddChangeAttachmentRequest, "sessionId">): Promise<ApiResult<ChangeAttachment>>;
+  listChangeAttachments(number: string): Promise<ApiResult<ChangeAttachment[]>>;
   listChangeActivities(number: string): Promise<ApiResult<ChangeActivity[]>>;
   setChangeCustomFieldValue(req: Omit<SetChangeCustomFieldValueRequest, "sessionId">): Promise<ApiResult<Change>>;
   listChangeCalendar(from?: string, to?: string): Promise<ApiResult<ChangeCalendarResult>>;
@@ -1320,6 +1321,10 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       authed<ChangeAttachment>(
         { id: "", changeId: "", changeNumber: "", fileName: req.fileName, sizeBytes: req.sizeBytes ?? 0, contentHash: req.contentHash ?? "", externalRef: req.externalRef, uploadedBy: currentSession?.username ?? "", uploadedAt: new Date().toISOString() },
         (s) => bridge!.addChangeAttachment({ sessionId: s, ...req }),
+      ),
+    listChangeAttachments: (number) =>
+      authed<ChangeAttachment[]>([], (s) =>
+        bridge!.listChangeAttachments({ sessionId: s, number }),
       ),
     listChangeActivities: (number) =>
       authed<ChangeActivity[]>([], (s) =>
