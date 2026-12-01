@@ -17,6 +17,7 @@ mod itsm;
 mod itsm_step4;
 mod kafka;
 mod migrations;
+mod search;
 
 use std::{
     io::{BufWriter, Read, Write},

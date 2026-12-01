@@ -1343,6 +1343,100 @@ INSERT OR IGNORE INTO eca_rules(id, name, version, trigger_event_type, condition
 ('itsm.knowledge.published-notify', 'itsm.knowledge.published-notify', 1, 'itsm.knowledge.published', '{"all":[]}', '[{"type":"notification.send","to":["payload.authorId","payload.linkedRecordIds"],"subjectRef":"knowledge-published"}]', 1, 'system', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
 "#;
 
+/// ITSM Step 6 — global search (SQLite FTS5 provider).
+///
+/// Forward-only. New tables: `search_documents` (companion table —
+/// one row per indexed document, the source of truth for "what is
+/// indexed, at which version"), `search_documents_fts` (standalone
+/// FTS5 table, Design B of the FTS5 spec: the indexing worker writes
+/// both tables in one transaction; NO triggers anywhere),
+/// `search_mappings` (versioned per-record-type allow-list field
+/// mappings, seeded at v1), `search_schema_versions` (provider schema
+/// versions), `search_index_state` (indexer progress: last indexed
+/// event, last audit row, backfill state, last reconcile result).
+/// Also marks `itsm.incident.sla_breached` SUPERSEDED in the registry
+/// (`superseded_by='itsm.sla.breached'`): Step 5 recorded it as a
+/// registered-but-never-emitted alias of `itsm.sla.breached`; this
+/// closes that follow-up. Never edit this string: its SHA-256 is
+/// recorded in `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V8_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS search_documents (
+    id INTEGER PRIMARY KEY,
+    molecule_id TEXT NOT NULL UNIQUE,
+    source_id TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    record_version INTEGER,
+    number TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT,
+    assignee TEXT,
+    owner TEXT,
+    category TEXT,
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    indexed_at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_documents_type ON search_documents(record_type);
+CREATE INDEX IF NOT EXISTS idx_search_documents_source ON search_documents(record_type, source_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_documents_fts USING fts5(
+    title,
+    body,
+    record_type UNINDEXED,
+    status UNINDEXED,
+    assignee UNINDEXED,
+    owner UNINDEXED,
+    category UNINDEXED,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3 4'
+);
+CREATE TABLE IF NOT EXISTS search_mappings (
+    record_type TEXT PRIMARY KEY,
+    mapping_version INTEGER NOT NULL DEFAULT 1,
+    text_fields_json TEXT NOT NULL,
+    filter_fields_json TEXT NOT NULL,
+    never_indexed_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT 'system'
+);
+CREATE TABLE IF NOT EXISTS search_schema_versions (
+    provider TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL,
+    tokenizer TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    bm25_title_weight REAL NOT NULL,
+    bm25_body_weight REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS search_index_state (
+    id TEXT PRIMARY KEY,
+    last_indexed_event_id TEXT,
+    last_audit_rowid INTEGER NOT NULL DEFAULT 0,
+    backfill_done INTEGER NOT NULL DEFAULT 0,
+    backfill_total INTEGER NOT NULL DEFAULT 0,
+    backfill_indexed INTEGER NOT NULL DEFAULT 0,
+    reindex_state_json TEXT NOT NULL DEFAULT '{}',
+    last_reconcile_json TEXT,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO search_schema_versions(provider, schema_version, tokenizer, prefix, bm25_title_weight, bm25_body_weight, updated_at) VALUES ('fts5', 1, 'unicode61 remove_diacritics 2', '2 3 4', 10.0, 1.0, '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO search_index_state(id, last_indexed_event_id, last_audit_rowid, backfill_done, backfill_total, backfill_indexed, reindex_state_json, last_reconcile_json, updated_at) VALUES ('search-indexer', NULL, 0, 0, 0, 0, '{}', NULL, '2026-12-01T00:00:00Z');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('incident', 1, '["title", "description"]', '["status", "priority", "category", "service", "assignee", "created_at"]', '["resolution_notes", "tags_json"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('change', 1, '["title", "description"]', '["type", "risk", "status", "configuration_item_ids"]', '["implementation_plan", "verification_plan", "backout_plan", "risk_assessment", "impact_assessment"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('problem', 1, '["title", "description", "known_error"]', '["status", "category", "owner", "created_at"]', '["root_cause", "workaround", "resolution_notes", "trend_notes"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('request', 1, '["title", "description", "catalog_item"]', '["status", "type", "assignee", "created_at"]', '["requested_fields_json", "fulfilment_evidence"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('cmdb', 1, '["name", "type", "attributes", "relationship_names"]', '["status", "type", "owner", "site", "criticality"]', '["attributes_json.*secret*", "attributes_json.*password*", "attributes_json.*token*", "attributes_json.*credential*", "attributes_json.*community*"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('knowledge', 1, '["title", "body", "tags"]', '["status", "category", "visibility", "created_at"]', '["author_id", "reviewer_id"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('audit', 1, '["action", "actor", "record_reference"]', '["action", "actor", "created_at"]', '["reason", "prev_hash", "hash"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('user', 1, '["display_name", "username"]', '["status", "created_at"]', '["password_hash", "mfa_secret_enc", "recovery_codes_json", "roles_json", "last_login_at"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('device', 1, '["hostname", "address", "client_name"]', '["status", "service", "created_at"]', '["secret_enc"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('secret', 1, '["name", "description", "references"]', '["kind", "created_at"]', '["value_enc"]', '2026-12-01T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('role', 1, '["name", "description"]', '["created_at"]', '["permissions"]', '2026-12-01T00:00:00Z', 'system');
+UPDATE event_schemas SET superseded_by = 'itsm.sla.breached' WHERE event_type = 'itsm.incident.sla_breached' AND version = 1;
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1380,6 +1474,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 7,
         description: "ITSM Step 5: universal event envelope + schema registry (141 event types at v1), per-consumer deliveries, ECA rules (4 seeded), Kafka config; outbox gains source/workspace/schema_id with in-place backfill",
         sql: MIGRATION_V7_SQL,
+    },
+    Migration {
+        version: 8,
+        description: "ITSM Step 6: global search (SQLite FTS5) — search_documents + standalone FTS5 table (no triggers), versioned search_mappings (v1 seeds), search_schema_versions, search_index_state; itsm.incident.sla_breached marked superseded by itsm.sla.breached",
+        sql: MIGRATION_V8_SQL,
     },
 ];
 
@@ -1542,9 +1641,9 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(latest_version(), 7);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(latest_version(), 8);
         for t in [
             "users",
             "roles",
@@ -1708,7 +1807,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6 applied on top"
         );
         // Data intact.
@@ -1760,8 +1859,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_incidents WHERE number = 'INC-000001'",
@@ -1788,8 +1887,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_changes WHERE number = 'CHG-000001'",
@@ -1824,8 +1923,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied, vec![5, 6, 7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1875,8 +1974,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied, vec![6, 7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let title: String = conn
             .query_row(
                 "SELECT title FROM itsm_request_tasks WHERE id = 'task-1'",
@@ -1925,8 +2024,8 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7]);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied, vec![7, 8]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let (schema_id, source, workspace, seq, payload): (
             String,
             String,
@@ -1976,6 +2075,123 @@ mod tests {
     }
 
     #[test]
+    fn v7_db_upgrades_to_v8_with_search_tables_and_superseded_alias() {
+        // Simulate a Step 5 (v7) database: one incident + one outbox
+        // row. After the v8 run the incident/outbox rows survive, the
+        // search tables exist with v1 mapping seeds, the FTS5 schema
+        // version is recorded, and `itsm.incident.sla_breached` is
+        // marked superseded by `itsm.sla.breached` (Step 5 follow-up).
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
+                MIGRATIONS[5],
+                MIGRATIONS[6],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO itsm_incidents(id, number, version, title, description, category, impact, urgency, priority, reporter_id, lifecycle_state, approval_state, execution_state, verification_state, sync_state_json, reopen_count, major_incident, tags_json, source, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at) VALUES ('inc-1', 'INC-000001', 1, 'Old incident', '', 'other', 1, 1, 'P3', 'admin', 'new', 'not-required', 'not-applicable', 'not-applicable', '{}', 0, 0, '[]', 'api', 'molecule', '', 'molecule', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![8]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        for t in [
+            "search_documents",
+            "search_mappings",
+            "search_schema_versions",
+            "search_index_state",
+        ] {
+            assert!(table_exists(&conn, t).unwrap(), "missing {t}");
+        }
+        // FTS5 is a virtual table; sqlite_master still lists it.
+        let fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'search_documents_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts, 1);
+        let mappings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM search_mappings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mappings, 11);
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_mappings WHERE mapping_version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(versions, 11);
+        let schema_version: i64 = conn
+            .query_row(
+                "SELECT schema_version FROM search_schema_versions WHERE provider = 'fts5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema_version, 1);
+        let superseded: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM event_schemas WHERE event_type = 'itsm.incident.sla_breached' AND version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(superseded.as_deref(), Some("itsm.sla.breached"));
+        let incident: String = conn
+            .query_row(
+                "SELECT title FROM itsm_incidents WHERE id = 'inc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(incident, "Old incident");
+        // FTS5 smoke check (FTS5 spec §2 assumption, verified here):
+        // bundled SQLite has FTS5 with the unicode61 tokenizer.
+        let sqlite_version: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            sqlite_version.starts_with("3."),
+            "unexpected sqlite_version: {sqlite_version}"
+        );
+        conn.execute(
+            "INSERT INTO search_documents_fts(title, body) VALUES ('bgp flap', 'core link down')",
+            [],
+        )
+        .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_documents_fts WHERE search_documents_fts MATCH 'bgp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+        let prefix_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_documents_fts WHERE search_documents_fts MATCH 'bg*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prefix_hits, 1);
+    }
+
+    #[test]
     fn rerun_is_noop_and_preserves_applied_at() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
@@ -1996,15 +2212,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_applied_at, still_applied_at);
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
+        // NOTE: the throwaway version here is 9, not 8 — v8 is the real
+        // Step 6 search migration (MIGRATIONS[7]), so reusing 8 would
+        // collide with its recorded checksum instead of exercising the
+        // abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 8,
+            version: 9,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -2015,21 +2235,23 @@ mod tests {
             MIGRATIONS[3],
             MIGRATIONS[4],
             MIGRATIONS[5],
+            MIGRATIONS[6],
+            MIGRATIONS[7],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v8") && msg.contains("rolled back"),
+            msg.contains("migration v9") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v6, no partial objects, v1-v5 untouched.
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        // Clean abort: no record for v9, no partial objects, v1-v8 untouched.
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 8,
+            version: 9,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -2044,11 +2266,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![8]);
+        assert_eq!(applied, vec![9]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 
@@ -2067,7 +2289,7 @@ mod tests {
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied_versions(&conn).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

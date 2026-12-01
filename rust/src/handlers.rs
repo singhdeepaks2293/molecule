@@ -280,6 +280,12 @@ pub fn is_known_method(method: &str) -> bool {
             | "events.rules.test"
             | "events.kafka.status"
             | "events.kafka.configure"
+            | "search.query"
+            | "search.status"
+            | "search.reindex"
+            | "search.reconcile"
+            | "search.mappings.list"
+            | "search.mappings.update"
             | "itsm.change.list"
             | "itsm.change.get"
             | "itsm.change.create"
@@ -445,6 +451,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             let dispatcher = crate::events::dispatcher_health(&engine.conn);
             let kafka = crate::events::kafka_health(&engine.conn);
             let outbox_detail = crate::events::outbox_health_detail(&engine.conn);
+            let search = crate::search::search_health_entry(&engine.conn);
             Ok(json!([
                 {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
                 {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
@@ -454,6 +461,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 {"service": "itsm-outbox", "state": "running", "detail": outbox_detail, "lastCheckedAt": now_str()},
                 {"service": "event-dispatcher", "state": dispatcher["state"], "detail": dispatcher["detail"], "lastCheckedAt": now_str()},
                 {"service": "kafka-producer", "state": kafka["state"], "detail": kafka["detail"], "lastCheckedAt": now_str()},
+                {"service": "search-index", "state": search["state"], "detail": search["detail"], "lastCheckedAt": now_str()},
             ]))
         }
 
@@ -724,6 +732,14 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "events.rules.test" => crate::events::test_rule(engine, params),
         "events.kafka.status" => crate::events::kafka_status(engine, params),
         "events.kafka.configure" => crate::events::kafka_configure(engine, params),
+
+        // ----- ITSM Step 6: global search (SQLite FTS5) -----
+        "search.query" => crate::search::search_query(engine, params),
+        "search.status" => crate::search::search_status(engine, params),
+        "search.reindex" => crate::search::search_reindex(engine, params),
+        "search.reconcile" => crate::search::search_reconcile(engine, params),
+        "search.mappings.list" => crate::search::search_mappings_list(engine, params),
+        "search.mappings.update" => crate::search::search_mappings_update(engine, params),
 
         // ----- ITSM Step 3: change management -----
         // (rust/src/itsm.rs — change domain, approval service, execution

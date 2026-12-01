@@ -67,9 +67,12 @@ pub const MAX_REPLAY_BATCH: i64 = 100;
 
 /// Consumers in this phase. `kafka` is created only when a Kafka
 /// broker is configured — otherwise no kafka deliveries exist.
+/// `search-indexer` (Step 6) is always registered: the FTS5 indexer
+/// consumes the event stream like any other local consumer.
 pub const CONSUMER_ECA: &str = "eca";
 pub const CONSUMER_LOCAL_SWEEP: &str = "local-sweep";
 pub const CONSUMER_KAFKA: &str = "kafka";
+pub const CONSUMER_SEARCH_INDEXER: &str = crate::search::CONSUMER_SEARCH_INDEXER;
 
 /// Service identity for ECA rule actions (the full identity /
 /// authorization model is Track B's design note; this string plus
@@ -1089,7 +1092,7 @@ fn kafka_configured(conn: &Connection) -> bool {
 }
 
 fn consumers_for(conn: &Connection) -> Vec<&'static str> {
-    let mut out = vec![CONSUMER_ECA, CONSUMER_LOCAL_SWEEP];
+    let mut out = vec![CONSUMER_ECA, CONSUMER_LOCAL_SWEEP, CONSUMER_SEARCH_INDEXER];
     if kafka_configured(conn) {
         out.push(CONSUMER_KAFKA);
     }
@@ -1139,6 +1142,15 @@ fn process_delivery(engine: &Engine, row: &OutboxRow, consumer: &str) -> Deliver
             Err(e) => DeliveryOutcome::Retryable(e.message),
         },
         CONSUMER_LOCAL_SWEEP => DeliveryOutcome::Ok,
+        CONSUMER_SEARCH_INDEXER => match crate::search::apply_event(engine, row) {
+            Ok(()) => DeliveryOutcome::Ok,
+            Err(crate::search::SearchIndexError::Retryable(m)) => {
+                DeliveryOutcome::Retryable(m)
+            }
+            Err(crate::search::SearchIndexError::Terminal(m)) => {
+                DeliveryOutcome::Terminal(m)
+            }
+        },
         CONSUMER_KAFKA => {
             let topic = match crate::kafka::topic_for(&row.event_type) {
                 Some(t) => t,
@@ -1219,10 +1231,41 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let limit = p_opt_i64(params, "limit").unwrap_or(100).clamp(1, 1000);
     let only_consumer = p_opt_str(params, "consumer").map(|s| s.to_string());
     if let Some(c) = &only_consumer {
-        if !matches!(c.as_str(), "eca" | "local-sweep" | "kafka") {
+        if !matches!(
+            c.as_str(),
+            "eca" | "local-sweep" | "kafka" | "search-indexer"
+        ) {
             return Err(ApiError::validation(format!("Unknown consumer: {c}")));
         }
     }
+    dispatch_events(engine, limit, only_consumer, Some(&ctx.username))
+}
+
+/// Internal dispatch for one consumer, without a permission check
+/// and without an audit row — used by the search catch-up in
+/// `search.query` (a read must not require `events:manage`, and a
+/// query must not flood the audit log with a dispatch row).
+/// Same delivery-status transitions as [`outbox_dispatch`].
+pub(crate) fn dispatch_for_consumer(
+    engine: &Engine,
+    limit: i64,
+    consumer: &str,
+) -> Result<Value, ApiError> {
+    dispatch_events(engine, limit, Some(consumer.to_string()), None)
+}
+
+/// The dispatcher sweep itself (shared by `outbox_dispatch` and
+/// `dispatch_for_consumer`): processes pending/failed-due events in
+/// creation order (single-threaded sweep preserves per-aggregate
+/// sequence order), one delivery attempt per consumer per event.
+/// `audit_actor` is `Some` for the audited public dispatch and
+/// `None` for internal (search catch-up) dispatches.
+fn dispatch_events(
+    engine: &Engine,
+    limit: i64,
+    only_consumer: Option<String>,
+    audit_actor: Option<&str>,
+) -> Result<Value, ApiError> {
     let now = now_str();
     let pending_ids: Vec<String> = {
         let sql = format!(
@@ -1348,17 +1391,19 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             |r| r.get(0),
         )
         .map_err(ApiError::from)?;
-    let _ = engine.audit(
-        &ctx.username,
-        "itsm.outbox.dispatch",
-        "itsm.outbox",
-        "success",
-        &format!(
-            "dispatched {} events ({} dead-lettered)",
-            dispatched.len(),
-            dead_lettered.len()
-        ),
-    );
+    if let Some(actor) = audit_actor {
+        let _ = engine.audit(
+            actor,
+            "itsm.outbox.dispatch",
+            "itsm.outbox",
+            "success",
+            &format!(
+                "dispatched {} events ({} dead-lettered)",
+                dispatched.len(),
+                dead_lettered.len()
+            ),
+        );
+    }
     Ok(json!({
         "dispatched": dispatched,
         "dispatchedCount": dispatched.len(),

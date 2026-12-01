@@ -65,6 +65,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "itsm.approval:decide",
     "events:read",
     "events:manage",
+    "search:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).
