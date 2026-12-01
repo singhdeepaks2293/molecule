@@ -35,6 +35,12 @@ note.
 - `Dockerfile`, `docker-compose.yml`, `.dockerignore`,
   `scripts/engine-smoke.mjs`, `scripts/docker-check.sh` (the check
   harness).
+- Docker web serving (browser access): `Dockerfile.web`,
+  `docker-compose.web.yml`, `scripts/web-server.mjs` (Node stdlib
+  only — serves the built renderer over HTTP on :8080 and proxies
+  JSON-RPC to the real engine). The renderer falls back to
+  `POST /api/rpc` when there is no Electron preload bridge
+  (`src/renderer/lib/webBridge.ts`); the Electron path is unchanged.
 
 ## Check with Docker Compose (recommended on the Fedora host)
 
@@ -53,7 +59,53 @@ login → wrong-password refused → health → logout → clean exit) plus a
 headless Electron start under Xvfb. It exits 0 when both pass. Fresh
 throwaway state on every run; no port is published and nothing is
 persisted. The GUI is **not** shown from the container — use the
-native run below for that.
+native run below for that, or the browser run in the next section.
+
+## Run in Docker (browser access)
+
+One container serves the built frontend over HTTP and proxies
+JSON-RPC to the real Rust engine — the same app, in a browser, with
+no Electron window needed. The Electron app is untouched; this is an
+additional path alongside it.
+
+```bash
+docker compose -f docker-compose.web.yml up --build
+```
+
+Then open **http://localhost:8080** in a browser.
+
+On first run the browser shows first-admin setup: create the admin
+and save the 10 recovery codes, then log in. All data persists in
+the named `molecule-data` volume, so the admin account and everything
+else survive container restarts. To reset completely (fresh
+first-admin setup):
+
+```bash
+docker compose -f docker-compose.web.yml down -v
+```
+
+Honest limits:
+
+- **Loopback-only by design** (D-18): the port is mapped to
+  `127.0.0.1` on the host, never `0.0.0.0`. The server binds
+  `0.0.0.0` inside the container only so Docker port mapping works.
+  The frontend and `/api/rpc` share one origin; no CORS headers are
+  sent.
+- The engine is the same real engine (same binary, same data dir
+  layout); the web server adds no auth of its own and never strips
+  or forges session ids.
+- The "Restart engine" button on the Health page is not available
+  in the browser build (`app.restartEngine` is an Electron-side
+  operation); restart the container instead. If the engine child
+  crashes, the server reports it down on `/health` and returns 502
+  for `/api/rpc` — it does not auto-restart it.
+- No live-device testing; nothing here was tested against real
+  production data.
+- The compose run itself was **not** verified in the sandbox
+  (Docker is unavailable there) — run it on the host and treat that
+  as the check. What was verified in the sandbox is the web server
+  itself: static serving, `/health`, and a full login flow against
+  the real engine (see the delivery note).
 
 ## Run the app natively (the GUI)
 

@@ -1,0 +1,60 @@
+# Molecule web serving — Docker browser access
+#
+# Builds the Electron app + Rust engine from source (same build as the
+# check image) and serves the built renderer over HTTP on :8080,
+# proxying JSON-RPC to the real engine. Open http://localhost:8080 in
+# a browser — no Electron window needed. The Electron app itself is
+# untouched; this image only adds the browser path alongside it.
+#
+# Data persists in the molecule-data volume (docker-compose.web.yml);
+# without it, first-admin setup would repeat on every container start.
+FROM node:24-bookworm
+
+# Rust toolchain + native build tools + Electron runtime deps + Xvfb.
+# (Same apt list as Dockerfile — the image still builds the full
+# Electron app, even though nothing here opens a window.)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git \
+    build-essential pkg-config libssl-dev \
+    libsecret-1-dev libdbus-1-dev \
+    libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
+    libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
+    libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 \
+    libgtk-3-0 libnotify4 libxss1 libxtst6 xdg-utils libxcb1 \
+    libxcursor1 libxi6 libxinerama1 libxrender1 libxext6 \
+    xvfb xauth \
+  && rm -rf /var/lib/apt/lists/*
+
+# Rust (stable) via rustup.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /app
+
+# Dependencies first (cached layer): package.json + lockfile.
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# Application source (see .dockerignore for what is excluded).
+COPY rust ./rust
+COPY src ./src
+COPY scripts ./scripts
+COPY index.html vite.config.ts tsconfig.json tsconfig.node.json ./
+COPY python-sdk ./python-sdk
+COPY docs ./docs
+COPY README.md DOCKER_CHECK.md ./
+
+# Build the Rust engine, then the Electron app (copy-engine embeds the
+# engine binary into dist/engine/).
+RUN cargo build --release --manifest-path rust/Cargo.toml \
+  && npm run build
+
+# Web serving: the engine's data lives in /app/data (named volume in
+# docker-compose.web.yml). The server binds 0.0.0.0:8080 inside the
+# container; the compose file maps it to 127.0.0.1 on the host only.
+ENV MOLECULE_DATA_DIR=/app/data
+ENV MOLECULE_WEB_PORT=8080
+EXPOSE 8080
+
+CMD ["node", "scripts/web-server.mjs"]

@@ -1,10 +1,15 @@
 /**
  * Renderer API access (Phase C).
  *
- * The ONLY way the UI reaches privileged operations is `window.molecule`,
- * exposed by the preload bridge. If the bridge is absent (e.g. the
- * renderer is opened in a plain browser for design review), calls fall
- * back to an honest unavailable/empty result — never a faked success.
+ * The UI reaches privileged operations through `window.molecule`,
+ * exposed by the preload bridge — or, when the renderer runs in a
+ * plain browser (Docker web serving), through the same-origin web
+ * bridge (`lib/webBridge.ts`), which POSTs to /api/rpc. Both bridges
+ * implement the same `MoleculeApi` surface and return the engine's
+ * `ApiResult` envelope verbatim; the engine is the sole authority in
+ * both cases. If neither bridge is present (e.g. the renderer is
+ * opened in a plain browser for design review), calls fall back to
+ * an honest unavailable/empty result — never a faked success.
  *
  * Session handling: the session id is held in module memory ONLY — never
  * in localStorage, sessionStorage, or any persisted store. Pages never
@@ -240,6 +245,7 @@ import {
   normalizeSearchResponse,
   normalizeSearchStatus,
 } from "./search";
+import { createWebBridge } from "./webBridge";
 
 export const isDesignPreview: boolean =
   import.meta.env.VITE_DESIGN_PREVIEW === "1";
@@ -3343,6 +3349,27 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
   };
 }
 
+/**
+ * Which transport backs the renderer API. "electron" is the preload
+ * bridge; "web" is the same-origin web bridge (Docker web serving);
+ * "preview" is design preview, where there is no backend at all and
+ * calls return the labelled preview defaults.
+ */
+export type ApiTransport = "electron" | "web" | "preview";
+
+export function getApiTransport(): ApiTransport {
+  if (typeof window !== "undefined" && window.molecule) return "electron";
+  if (isDesignPreview) return "preview";
+  return "web";
+}
+
 export function getApi(): RendererApi {
-  return buildApi(window.molecule ?? null);
+  // Electron: the preload bridge, unchanged. Plain browser: the
+  // same-origin web bridge — except in design preview, where there is
+  // no backend and the preview defaults apply.
+  if (typeof window !== "undefined" && window.molecule) {
+    return buildApi(window.molecule);
+  }
+  if (isDesignPreview) return buildApi(null);
+  return buildApi(createWebBridge());
 }

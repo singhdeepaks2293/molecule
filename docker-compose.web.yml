@@ -1,0 +1,33 @@
+# Molecule — Docker web serving (browser access)
+#
+# One command serves the whole app in a browser:
+#   docker compose -f docker-compose.web.yml up --build
+# then open http://localhost:8080
+#
+# One container serves the built frontend over HTTP and proxies
+# JSON-RPC to the real Rust engine (scripts/web-server.mjs). The
+# Electron app is untouched — this is an additional browser path, not
+# a replacement. Data persists in the named molecule-data volume, so
+# the first-admin account survives container restarts; reset it with
+# `docker compose -f docker-compose.web.yml down -v`.
+#
+# Loopback-only by design (D-18): the port is mapped to 127.0.0.1 on
+# the host, never 0.0.0.0. The server binds 0.0.0.0 inside the
+# container only so Docker port mapping works.
+services:
+  molecule-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: molecule-web:2026-12-01
+    init: true
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - molecule-data:/app/data
+    environment:
+      MOLECULE_DATA_DIR: "/app/data"
+      MOLECULE_WEB_PORT: "8080"
+
+volumes:
+  molecule-data:

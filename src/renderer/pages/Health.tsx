@@ -3,7 +3,7 @@ import { Badge, Button, Card, PageHeader, ServiceStateBadge } from "../component
 import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { useToast } from "../lib/toast";
-import { getApi, isDesignPreview } from "../lib/api";
+import { getApi, getApiTransport, isDesignPreview } from "../lib/api";
 import type { ApiError, HealthEntry } from "../../shared/ipc";
 
 /**
@@ -107,7 +107,18 @@ export function HealthPage() {
     void load();
   }, [load]);
 
-  const bridgePresent = typeof window !== "undefined" && Boolean(window.molecule);
+  // The bridge card is synthetic (no engine health entry exists for
+  // it): its state is which transport backs the API. In a plain
+  // browser the web bridge is live, so the card must not claim the
+  // renderer is "outside Electron" with no backend.
+  const transport = getApiTransport();
+  const bridgePresent = transport !== "preview";
+  const bridgeDetail =
+    transport === "electron"
+      ? "Running — preload bridge active"
+      : transport === "web"
+        ? "Running — web bridge active (same-origin /api/rpc)"
+        : "Unavailable — running outside Electron";
   const healthRows = isDesignPreview ? PREVIEW_HEALTH : health;
 
   const restartEngine = async () => {
@@ -225,16 +236,25 @@ export function HealthPage() {
                   : (entry?.state ?? "not-configured");
               const detail =
                 service.match === "IPC"
-                  ? bridgePresent
-                    ? "Running — preload bridge active"
-                    : "Unavailable — running outside Electron"
+                  ? bridgeDetail
                   : (entry?.detail ?? "Not installed yet. All privileged operations are unavailable.");
               return (
-                <Card key={service.name} title={service.name}>
+                <Card
+                  key={service.name}
+                  title={
+                    service.match === "IPC" && transport === "web"
+                      ? "Web bridge"
+                      : service.name
+                  }
+                >
                   <p>
                     <ServiceStateBadge state={state} />
                   </p>
-                  <p className="form-note">{service.note}</p>
+                  <p className="form-note">
+                    {service.match === "IPC" && transport === "web"
+                      ? "Web bridge between the renderer and the web server, which forwards calls to the Rust engine."
+                      : service.note}
+                  </p>
                   <dl className="kv-list">
                     <dt>Detail</dt>
                     <dd>{detail}</dd>
