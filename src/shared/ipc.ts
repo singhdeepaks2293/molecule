@@ -1119,7 +1119,7 @@ export interface MoleculeApi {
   listIntelModels(req: { sessionId: string; useCase?: string; status?: string }): Promise<ApiResult<{ models: IntelModel[]; total: number }>>;
   getIntelModel(req: { sessionId: string; modelId: string; version: string }): Promise<ApiResult<IntelModel>>;
   registerIntelModel(req: IntelModelRegisterRequest): Promise<ApiResult<IntelModel>>;
-  approveIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string; conditions?: string }): Promise<ApiResult<IntelModel>>;
+  approveIntelModel(req: { sessionId: string; modelId: string; version: string; evaluationId: string; conditions?: string }): Promise<ApiResult<IntelModel>>;
   activateIntelModel(req: { sessionId: string; modelId: string; version: string }): Promise<ApiResult<IntelModel>>;
   deprecateIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string }): Promise<ApiResult<IntelModel>>;
   quarantineIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string }): Promise<ApiResult<IntelModel>>;

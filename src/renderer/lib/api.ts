@@ -518,7 +518,7 @@ export interface RendererApi {
   listIntelModels(filters?: { useCase?: string; status?: string }): Promise<ApiResult<IntelModel[]>>;
   getIntelModel(modelId: string, version: string): Promise<ApiResult<IntelModel>>;
   registerIntelModel(req: Omit<IntelModelRegisterRequest, "sessionId">): Promise<ApiResult<IntelModel>>;
-  approveIntelModel(modelId: string, version: string, reason: string, conditions?: string): Promise<ApiResult<IntelModel>>;
+  approveIntelModel(modelId: string, version: string, evaluationId: string, conditions?: string): Promise<ApiResult<IntelModel>>;
   activateIntelModel(modelId: string, version: string): Promise<ApiResult<IntelModel>>;
   deprecateIntelModel(modelId: string, version: string, reason: string): Promise<ApiResult<IntelModel>>;
   quarantineIntelModel(modelId: string, version: string, reason: string): Promise<ApiResult<IntelModel>>;
@@ -2305,9 +2305,9 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),
-    approveIntelModel: (modelId, version, reason, conditions) =>
+    approveIntelModel: (modelId, version, evaluationId, conditions) =>
       authed<IntelModel>(null as unknown as IntelModel, async (s) => {
-        const res = await bridge!.approveIntelModel({ sessionId: s, modelId, version, reason, conditions });
+        const res = await bridge!.approveIntelModel({ sessionId: s, modelId, version, evaluationId, conditions });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

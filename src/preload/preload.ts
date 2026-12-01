@@ -537,7 +537,7 @@ const api: MoleculeApi = {
     invoke<IntelModel>("intel.model.get", { ...req }),
   registerIntelModel: (req: IntelModelRegisterRequest) =>
     invoke<IntelModel>("intel.model.register", { ...req }),
-  approveIntelModel: (req: { sessionId: string; modelId: string; version: string; reason: string; conditions?: string }) =>
+  approveIntelModel: (req: { sessionId: string; modelId: string; version: string; evaluationId: string; conditions?: string }) =>
     invoke<IntelModel>("intel.model.approve", { ...req }),
   activateIntelModel: (req: { sessionId: string; modelId: string; version: string }) =>
     invoke<IntelModel>("intel.model.activate", { ...req }),

@@ -158,6 +158,7 @@ export function DecisionIntelligencePage() {
   } | null>(null);
   const [modelReason, setModelReason] = useState("");
   const [modelConditions, setModelConditions] = useState("");
+  const [modelEvalId, setModelEvalId] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
 
   const [newDsUseCase, setNewDsUseCase] = useState("incident.classification");
@@ -322,9 +323,12 @@ export function DecisionIntelligencePage() {
 
   const runModelAction = async () => {
     if (!modelAction) return;
+    if (modelAction.action === "approve" && !modelEvalId.trim()) {
+      notify("error", "Approval needs the evaluation id of a passed evaluation for this exact version.");
+      return;
+    }
     if (
-      (modelAction.action === "approve" ||
-        modelAction.action === "deprecate" ||
+      (modelAction.action === "deprecate" ||
         modelAction.action === "quarantine" ||
         modelAction.action === "rollback") &&
       !modelReason.trim()
@@ -337,7 +341,7 @@ export function DecisionIntelligencePage() {
     const { model, action } = modelAction;
     let res;
     if (action === "approve") {
-      res = await api.approveIntelModel(model.modelId, model.version, modelReason.trim(), modelConditions.trim() || undefined);
+      res = await api.approveIntelModel(model.modelId, model.version, modelEvalId.trim(), modelConditions.trim() || undefined);
     } else if (action === "activate") {
       res = await api.activateIntelModel(model.modelId, model.version);
     } else if (action === "deprecate") {
@@ -356,6 +360,7 @@ export function DecisionIntelligencePage() {
     setModelAction(null);
     setModelReason("");
     setModelConditions("");
+    setModelEvalId("");
     void load();
   };
 
@@ -604,7 +609,10 @@ export function DecisionIntelligencePage() {
           {r.status === "proposed" ? (
             <Button
               variant="ghost"
-              onClick={() => setModelAction({ model: r, action: "approve" })}
+              onClick={() => {
+                setModelEvalId(r.evaluationId ?? "");
+                setModelAction({ model: r, action: "approve" });
+              }}
             >
               Approve
             </Button>
@@ -1507,6 +1515,7 @@ export function DecisionIntelligencePage() {
               Approval needs a passed evaluation for this exact version
               and a different approver than the owner or registrant.
               Activating a version supersedes the current active one.
+              Enter the evaluation id (from the Evaluations section).
             </p>
           ) : modelAction.action === "activate" ? (
             <p className="form-note">
@@ -1522,7 +1531,7 @@ export function DecisionIntelligencePage() {
               This action is audited. Give a reason.
             </p>
           )}
-          {modelAction.action !== "activate" ? (
+          {modelAction.action !== "activate" && modelAction.action !== "approve" ? (
             <TextField
               id="intel-model-reason"
               label="Reason (required)"
@@ -1532,13 +1541,23 @@ export function DecisionIntelligencePage() {
             />
           ) : null}
           {modelAction.action === "approve" ? (
-            <TextField
-              id="intel-model-conditions"
-              label="Approval conditions (optional)"
-              value={modelConditions}
-              onChange={(e) => setModelConditions(e.target.value)}
-              disabled={modelBusy}
-            />
+            <>
+              <TextField
+                id="intel-model-evalid"
+                label="Evaluation id (required)"
+                value={modelEvalId}
+                onChange={(e) => setModelEvalId(e.target.value)}
+                placeholder="EV-000001"
+                disabled={modelBusy}
+              />
+              <TextField
+                id="intel-model-conditions"
+                label="Approval conditions (optional)"
+                value={modelConditions}
+                onChange={(e) => setModelConditions(e.target.value)}
+                disabled={modelBusy}
+              />
+            </>
           ) : null}
         </Dialog>
       ) : null}
