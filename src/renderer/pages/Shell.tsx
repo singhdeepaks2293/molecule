@@ -87,14 +87,20 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
       { path: "/app/events", label: "Event Stream", icon: "◫" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
-      { path: "/app/search", label: "Search", icon: "⌕" },
       { path: "/app/integrations", label: "Integrations", icon: "⇄" },
+    ],
+  },
+  {
+    title: "Intelligence & Search",
+    items: [
+      { path: "/app/search", label: "Search", icon: "⌕" },
       {
         path: "/app/search/status",
         label: "Search Index",
         icon: "▧",
         permission: "search:admin",
       },
+      { path: "/app/intelligence", label: "Decision Intelligence", icon: "✦" },
     ],
   },
 ];

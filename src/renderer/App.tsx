@@ -63,6 +63,7 @@ import { IntegrationsPage } from "./pages/Integrations";
 import { EcaRulesPage } from "./pages/EcaRules";
 import { SearchPage } from "./pages/Search";
 import { SearchStatusPage } from "./pages/SearchStatus";
+import { DecisionIntelligencePage } from "./pages/DecisionIntelligence";
 
 /** Authenticated session, held in memory only — never persisted to
  *  localStorage or any other insecure browser storage (spec §27).
@@ -128,6 +129,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/events": () => <EventsPage />,
   "/app/integrations": () => <IntegrationsPage />,
   "/app/eca-rules": () => <EcaRulesPage />,
+  "/app/intelligence": () => <DecisionIntelligencePage />,
 };
 
 /** Honest state for an unknown shell route: never silently render
