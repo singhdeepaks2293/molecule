@@ -1144,6 +1144,15 @@ export interface MoleculeApi {
   runIntelEvaluation(req: { sessionId: string; useCase: string; modelId: string; version: string; datasetId: string; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelEvaluation>>;
   listIntelEvaluations(req: { sessionId: string; useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<{ evaluations: IntelEvaluation[]; total: number }>>;
   getIntelEvaluation(req: { sessionId: string; evaluationId: string }): Promise<ApiResult<IntelEvaluation>>;
+  // ----- ITSM Step 10: Laya prototype, evaluation-only (migration
+  // v12, rust/src/itsm_step10.rs). -----
+  getIntelPrototypeStatus(req: { sessionId: string }): Promise<ApiResult<IntelPrototypeStatus>>;
+  registerIntelPrototypeCheckpoint(req: IntelPrototypeCheckpointRegisterRequest): Promise<ApiResult<IntelPrototypeCheckpoint>>;
+  listIntelPrototypeCheckpoints(req: { sessionId: string }): Promise<ApiResult<{ checkpoints: IntelPrototypeCheckpoint[]; total: number }>>;
+  getIntelPrototypeCheckpoint(req: { sessionId: string; checkpointId: string }): Promise<ApiResult<IntelPrototypeCheckpoint>>;
+  runIntelPrototype(req: { sessionId: string; useCase: string; providerId: string; datasetId: string; checkpointId?: string; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelPrototypeRun>>;
+  listIntelPrototypeRuns(req: { sessionId: string; useCase?: string; providerId?: string; status?: string }): Promise<ApiResult<{ runs: IntelPrototypeRun[]; total: number }>>;
+  getIntelPrototypeRun(req: { sessionId: string; runId: string }): Promise<ApiResult<IntelPrototypeRun>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change

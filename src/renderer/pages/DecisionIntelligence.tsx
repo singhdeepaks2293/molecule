@@ -34,6 +34,13 @@ import {
   similarityLabel,
   useCaseStatusLabel,
 } from "../lib/step9";
+import {
+  PROTOTYPE_CHECKPOINT_RECOMMENDED,
+  prototypeCalibrationLabel,
+  prototypeCheckpointStatusLabel,
+  prototypeRunStatusLabel,
+  prototypeRunSummary,
+} from "../lib/step10";
 import type {
   ApiError,
   IntelDataset,
@@ -41,6 +48,9 @@ import type {
   IntelEvaluation,
   IntelFeatures,
   IntelModel,
+  IntelPrototypeCheckpoint,
+  IntelPrototypeRun,
+  IntelPrototypeStatus,
   IntelStatus,
 } from "../../shared/ipc";
 
@@ -68,6 +78,13 @@ import type {
  * - Model registry, datasets and evaluations are Admin-only
  *   (`intel:admin`); non-admins see a note naming the permission
  *   instead of the admin sections.
+ * - Laya prototype (ITSM Step 10, evaluation-only): the runtime is
+ *   not configured (OPEN-9-1 — no `ort` / `laya-onnx` crate), so a
+ *   run against `laya-onnx` is recorded as blocked with the reason
+ *   and no metrics. Checkpoint identities (Apache 2.0, opset 18)
+ *   are registered, never the artifact. A `rules` run reports real
+ *   metrics plus calibration / abstention analysis against the
+ *   Step 9 baseline. Nothing here is production inference.
  *
  * No number on this page is invented: every value comes from
  * `intel.status` / `intel.decision.list` / `intel.model.list` /
@@ -171,6 +188,24 @@ export function DecisionIntelligencePage() {
   } | null>(null);
   const [dsReason, setDsReason] = useState("");
 
+  const [protoStatus, setProtoStatus] = useState<IntelPrototypeStatus | null>(null);
+  const [protoCheckpoints, setProtoCheckpoints] = useState<IntelPrototypeCheckpoint[]>([]);
+  const [protoRuns, setProtoRuns] = useState<IntelPrototypeRun[]>([]);
+  const [selectedRun, setSelectedRun] = useState<IntelPrototypeRun | null>(null);
+
+  const [regCkId, setRegCkId] = useState(PROTOTYPE_CHECKPOINT_RECOMMENDED);
+  const [regRevision, setRegRevision] = useState("");
+  const [regSourceUrl, setRegSourceUrl] = useState("https://huggingface.co/convaiinnovations/laya");
+  const [regSha256, setRegSha256] = useState("");
+  const [regNotes, setRegNotes] = useState("");
+  const [regCkBusy, setRegCkBusy] = useState(false);
+
+  const [runUseCase, setRunUseCase] = useState("incident.duplicate_detection");
+  const [runProvider, setRunProvider] = useState("rules");
+  const [runDatasetId, setRunDatasetId] = useState("");
+  const [runCheckpointId, setRunCheckpointId] = useState("");
+  const [runBusy, setRunBusy] = useState(false);
+
   const [evalUseCase, setEvalUseCase] = useState("incident.classification");
   const [evalModelId, setEvalModelId] = useState("rules-classification");
   const [evalVersion, setEvalVersion] = useState("1.0.0");
@@ -184,10 +219,14 @@ export function DecisionIntelligencePage() {
     setError(null);
     setAdminError(null);
     const api = getApi();
-    const [statusRes, queueRes] = await Promise.all([
+    const [statusRes, queueRes, protoRes, protoCkRes] = await Promise.all([
       api.getIntelStatus(),
       api.listIntelDecisions({ state: "proposed", limit: 100 }),
+      api.getIntelPrototypeStatus(),
+      api.listIntelPrototypeCheckpoints(),
     ]);
+    if (protoRes.ok) setProtoStatus(protoRes.data);
+    if (protoCkRes.ok) setProtoCheckpoints(protoCkRes.data);
     if (!statusRes.ok) {
       setLoading(false);
       setError(statusRes.error);
@@ -204,15 +243,17 @@ export function DecisionIntelligencePage() {
       setAdminError(`Could not load the review queue: ${queueRes.error.message}`);
     }
     if (canAdmin) {
-      const [modelsRes, datasetsRes, evalsRes] = await Promise.all([
+      const [modelsRes, datasetsRes, evalsRes, protoRunsRes] = await Promise.all([
         api.listIntelModels(),
         api.listIntelDatasets(),
         api.listIntelEvaluations(),
+        api.listIntelPrototypeRuns(),
       ]);
       if (modelsRes.ok) setModels(modelsRes.data);
       if (datasetsRes.ok) setDatasets(datasetsRes.data);
       if (evalsRes.ok) setEvaluations(evalsRes.data);
-      const failed = [modelsRes, datasetsRes, evalsRes].find((r) => !r.ok);
+      if (protoRunsRes.ok) setProtoRuns(protoRunsRes.data);
+      const failed = [modelsRes, datasetsRes, evalsRes, protoRunsRes].find((r) => !r.ok);
       if (failed && !failed.ok) {
         setAdminError(
           `Could not load admin sections: ${failed.error.message}`,
@@ -401,6 +442,55 @@ export function DecisionIntelligencePage() {
     void load();
   };
 
+  const registerCheckpoint = async () => {
+    if (!regCkId.trim() || !regSourceUrl.trim()) {
+      notify("error", "Checkpoint id and source URL are required.");
+      return;
+    }
+    setRegCkBusy(true);
+    const res = await getApi().registerIntelPrototypeCheckpoint({
+      checkpointId: regCkId.trim(),
+      revision: regRevision.trim() || undefined,
+      licence: "apache-2.0",
+      opset: 18,
+      sourceUrl: regSourceUrl.trim(),
+      sha256: regSha256.trim() || undefined,
+      notes: regNotes.trim() || undefined,
+    });
+    setRegCkBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    notify("success", `Checkpoint ${res.data.checkpointId} registered as proposed (identity only — no artifact downloaded).`);
+    void load();
+  };
+
+  const runPrototype = async () => {
+    if (!runDatasetId.trim()) {
+      notify("error", "Pick a held-out dataset to run the prototype against.");
+      return;
+    }
+    setRunBusy(true);
+    const res = await getApi().runIntelPrototype({
+      useCase: runUseCase,
+      providerId: runProvider,
+      datasetId: runDatasetId.trim(),
+      checkpointId: runCheckpointId.trim() || undefined,
+    });
+    setRunBusy(false);
+    if (!res.ok) {
+      notify("error", res.error.message);
+      return;
+    }
+    if (res.data.status === "blocked") {
+      notify("error", `Prototype run ${res.data.runId} blocked: ${res.data.blockedReason ?? "no runtime"}`);
+    } else {
+      notify("success", `Prototype run ${res.data.runId} completed: ${prototypeRunSummary(res.data)}.`);
+    }
+    void load();
+  };
+
   const runEvaluation = async () => {
     if (!evalDatasetId.trim()) {
       notify("error", "Pick a held-out dataset to evaluate against.");
@@ -505,6 +595,116 @@ export function DecisionIntelligencePage() {
       key: "gateReason",
       header: "Gate / note",
       render: (r) => r.gateReason || "—",
+    },
+  ];
+
+  const checkpointColumns: Column<IntelPrototypeCheckpoint>[] = [
+    {
+      key: "checkpointId",
+      header: "Checkpoint",
+      sortable: true,
+      sortValue: (r) => r.checkpointId,
+      render: (r) => (
+        <>
+          <strong>{r.checkpointId}</strong>
+          <div className="form-note mono" style={{ margin: 0 }}>{r.sourceUrl}</div>
+        </>
+      ),
+    },
+    {
+      key: "revision",
+      header: "Revision",
+      render: (r) => (r.revision ? <span className="mono">{r.revision.slice(0, 12)}</span> : "Unpinned"),
+    },
+    {
+      key: "licence",
+      header: "Licence",
+      render: (r) => r.licence,
+    },
+    {
+      key: "opset",
+      header: "Opset",
+      render: (r) => r.opset,
+    },
+    {
+      key: "sha256",
+      header: "Artifact hash",
+      render: (r) => (r.sha256 ? "Recorded" : "Not verified"),
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (r) => (
+        <Badge tone={r.status === "proposed" ? "info" : "muted"}>
+          {prototypeCheckpointStatusLabel(r.status)}
+        </Badge>
+      ),
+    },
+  ];
+
+  const protoRunColumns: Column<IntelPrototypeRun>[] = [
+    {
+      key: "runId",
+      header: "Run",
+      sortable: true,
+      sortValue: (r) => r.runId,
+      render: (r) => (
+        <>
+          <strong>{r.runId}</strong>
+          <div className="form-note" style={{ margin: 0 }}>{r.useCase}</div>
+        </>
+      ),
+    },
+    {
+      key: "providerId",
+      header: "Provider",
+      render: (r) => (
+        <>
+          {r.providerId}
+          {r.checkpointId ? <div className="form-note mono" style={{ margin: 0 }}>{r.checkpointId}</div> : null}
+        </>
+      ),
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (r) => (
+        <Badge tone={r.status === "completed" ? (r.passed ? "ok" : "warning") : "warning"}>
+          {prototypeRunStatusLabel(r.status)}
+          {r.status === "completed" ? ` — ${r.passed ? "passed" : "failed"}` : ""}
+        </Badge>
+      ),
+    },
+    {
+      key: "summary",
+      header: "Result",
+      render: (r) => prototypeRunSummary(r),
+    },
+    {
+      key: "baselineMargin",
+      header: "Margin vs Step 9 baseline",
+      render: (r) => (r.baselineMargin === null || r.baselineMargin === undefined ? "No baseline yet" : r.baselineMargin.toFixed(3)),
+    },
+    {
+      key: "evaluatedAt",
+      header: "Evaluated",
+      sortable: true,
+      sortValue: (r) => r.evaluatedAt,
+      render: (r) => (
+        <>
+          {r.evaluatedBy}
+          <div className="form-note" style={{ margin: 0 }}>{r.evaluatedAt}</div>
+        </>
+      ),
+    },
+    {
+      key: "actions",
+      header: "",
+      render: (r) => (
+        <Button variant="ghost" onClick={() => setSelectedRun(r)}>
+          Details
+        </Button>
+      ),
     },
   ];
 
@@ -773,7 +973,7 @@ export function DecisionIntelligencePage() {
     <div>
       <PageHeader
         title="Decision Intelligence"
-        description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype is a Step 10 concern; nothing here is production-ready inference."
+        description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype (Step 10, evaluation-only) is reported below; nothing here is production-ready inference."
         actions={
           <Button disabled={loading} onClick={() => void load()}>
             Refresh
@@ -848,6 +1048,255 @@ export function DecisionIntelligencePage() {
               <dd>{proposedCount}</dd>
             </dl>
           </Card>
+
+
+          <div style={{ marginTop: 20 }}>
+            <Card title="Laya prototype (evaluation-only)">
+              <p className="form-note" style={{ marginTop: 0 }}>
+                <Badge tone="warning">Prototype</Badge>{" "}
+                <Badge tone="muted">Evaluation-only</Badge>{" "}
+                The Laya runtime is not configured: no <strong>ort</strong> /{" "}
+                <strong>laya-onnx</strong> crate is approved (OPEN-9-1), so
+                no live inference runs. A run against{" "}
+                <strong>laya-onnx</strong> is recorded as blocked with the
+                reason — never as evaluated. The rules provider stays
+                active; production wiring needs a second explicit approval
+                after prototype evaluation.
+              </p>
+              {!protoStatus ? (
+                <EmptyState
+                  title="Prototype status unavailable"
+                  description="The engine did not return prototype status."
+                />
+              ) : (
+                <>
+                  <dl className="kv-list">
+                    <dt>Runtime</dt>
+                    <dd>
+                      <Badge tone="warning">
+                        {protoStatus.runtime.provider} — {protoStatus.runtime.state}
+                      </Badge>{" "}
+                      {protoStatus.runtime.blockedReason}
+                    </dd>
+                    <dt>Missing crates</dt>
+                    <dd>
+                      {protoStatus.runtime.missingCrates.map((c) => (
+                        <div key={c} className="mono" style={{ margin: 0 }}>{c}</div>
+                      ))}
+                    </dd>
+                    <dt>Load checklist</dt>
+                    <dd>
+                      {asArray(asRecord(protoStatus.runtime.loadChecklist).checks).map((c) => {
+                        const row = asRecord(c);
+                        return (
+                          <div key={asString(row.check)}>
+                            <strong>{asString(row.check)}</strong>: {asString(row.status)} — {asString(row.detail)}
+                          </div>
+                        );
+                      })}
+                    </dd>
+                    <dt>Production wiring</dt>
+                    <dd>
+                      {protoStatus.productionWiring.allowed ? (
+                        <Badge tone="warning">Allowed</Badge>
+                      ) : (
+                        <Badge tone="ok">Not wired — second approval required</Badge>
+                      )}{" "}
+                      {protoStatus.productionWiring.note}
+                    </dd>
+                    <dt>Runs</dt>
+                    <dd>
+                      {protoStatus.counts.completedRuns} completed ·{" "}
+                      {protoStatus.counts.blockedRuns} blocked ·{" "}
+                      {protoStatus.counts.checkpoints} checkpoint
+                      {protoStatus.counts.checkpoints === 1 ? "" : "s"} registered
+                    </dd>
+                  </dl>
+
+                  <h3 style={{ margin: "16px 0 8px" }}>Checkpoint identities</h3>
+                  <p className="form-note" style={{ marginTop: 0 }}>
+                    Identity only — checkpoint id, revision, licence, opset
+                    18 and provenance. No artifact is bundled, downloaded
+                    or loaded. Only Apache 2.0 + opset 18 are accepted.
+                  </p>
+                  {protoCheckpoints.length === 0 ? (
+                    <EmptyState
+                      title="No checkpoint registered"
+                      description="No checkpoint identity is registered yet. The recommended classic multilingual checkpoint is convaiinnovations/laya-multilingual."
+                    />
+                  ) : (
+                    <DataTable
+                      columns={checkpointColumns}
+                      rows={protoCheckpoints}
+                      rowKey={(r) => r.id}
+                      searchPlaceholder="Search checkpoints"
+                      searchText={(r) => `${r.checkpointId} ${r.revision ?? ""} ${r.licence}`}
+                      pageSize={25}
+                      emptyTitle="No checkpoints match"
+                      emptyDescription="No checkpoints match the table search."
+                    />
+                  )}
+                  {canAdmin ? (
+                    <div style={{ marginTop: 16 }}>
+                      <h3 style={{ margin: "0 0 8px" }}>Register a checkpoint identity</h3>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                        <TextField
+                          id="intel-ck-id"
+                          label="Checkpoint id"
+                          value={regCkId}
+                          onChange={(e) => setRegCkId(e.target.value)}
+                          disabled={regCkBusy}
+                        />
+                        <TextField
+                          id="intel-ck-revision"
+                          label="Revision (optional)"
+                          value={regRevision}
+                          onChange={(e) => setRegRevision(e.target.value)}
+                          disabled={regCkBusy}
+                        />
+                        <TextField
+                          id="intel-ck-source"
+                          label="Source URL"
+                          value={regSourceUrl}
+                          onChange={(e) => setRegSourceUrl(e.target.value)}
+                          disabled={regCkBusy}
+                        />
+                        <TextField
+                          id="intel-ck-sha"
+                          label="Artifact SHA-256 (optional — omit until verified)"
+                          value={regSha256}
+                          onChange={(e) => setRegSha256(e.target.value)}
+                          disabled={regCkBusy}
+                        />
+                        <TextField
+                          id="intel-ck-notes"
+                          label="Notes"
+                          value={regNotes}
+                          onChange={(e) => setRegNotes(e.target.value)}
+                          disabled={regCkBusy}
+                        />
+                        <Button disabled={regCkBusy} onClick={() => void registerCheckpoint()}>
+                          Register checkpoint
+                        </Button>
+                      </div>
+                      <p className="form-note">
+                        Licence is fixed to Apache 2.0 and opset to 18 for
+                        the prototype. A SHA-256 left blank means the
+                        artifact has not been hash-verified — it is never
+                        shown as verified.
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {canAdmin ? (
+                    <>
+                      <h3 style={{ margin: "16px 0 8px" }}>Prototype runs</h3>
+                      <p className="form-note" style={{ marginTop: 0 }}>
+                        Runs report on held-out datasets only. A{" "}
+                        <strong>rules</strong> run computes real metrics plus
+                        calibration / abstention analysis against the Step 9
+                        baseline. A <strong>laya-onnx</strong> run is recorded
+                        as blocked. Change-risk runs are refused (gated,
+                        S-14).
+                      </p>
+                      {protoRuns.length === 0 ? (
+                        <EmptyState
+                          title="No prototype runs yet"
+                          description="No prototype runs have been recorded. Run one against a held-out dataset below."
+                        />
+                      ) : (
+                        <DataTable
+                          columns={protoRunColumns}
+                          rows={protoRuns}
+                          rowKey={(r) => r.runId}
+                          searchPlaceholder="Search runs"
+                          searchText={(r) => `${r.runId} ${r.useCase} ${r.providerId} ${r.status}`}
+                          pageSize={25}
+                          emptyTitle="No runs match"
+                          emptyDescription="No runs match the table search."
+                        />
+                      )}
+                      <div style={{ marginTop: 16 }}>
+                        <h3 style={{ margin: "0 0 8px" }}>Run the prototype</h3>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                          <label className="filter-select" htmlFor="intel-proto-usecase">
+                            <span className="filter-select-label">Use case</span>
+                            <select
+                              id="intel-proto-usecase"
+                              className="field-input"
+                              value={runUseCase}
+                              onChange={(e) => setRunUseCase(e.target.value)}
+                              disabled={runBusy}
+                            >
+                              <option value="incident.duplicate_detection">incident.duplicate_detection</option>
+                              <option value="incident.classification">incident.classification</option>
+                            </select>
+                          </label>
+                          <label className="filter-select" htmlFor="intel-proto-provider">
+                            <span className="filter-select-label">Provider</span>
+                            <select
+                              id="intel-proto-provider"
+                              className="field-input"
+                              value={runProvider}
+                              onChange={(e) => setRunProvider(e.target.value)}
+                              disabled={runBusy}
+                            >
+                              <option value="rules">rules</option>
+                              <option value="laya-onnx">laya-onnx</option>
+                              <option value="onnx-local">onnx-local</option>
+                            </select>
+                          </label>
+                          <label className="filter-select" htmlFor="intel-proto-dataset">
+                            <span className="filter-select-label">Held-out dataset</span>
+                            <select
+                              id="intel-proto-dataset"
+                              className="field-input"
+                              value={runDatasetId}
+                              onChange={(e) => setRunDatasetId(e.target.value)}
+                              disabled={runBusy}
+                            >
+                              <option value="">Select a dataset…</option>
+                              {datasets
+                                .filter((d) => d.split === "held-out" && d.status === "active" && d.useCase === runUseCase)
+                                .map((d) => (
+                                  <option key={d.datasetId} value={d.datasetId}>
+                                    {d.datasetId} ({d.useCase}, {d.rowCount} rows)
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          <label className="filter-select" htmlFor="intel-proto-checkpoint">
+                            <span className="filter-select-label">Checkpoint (for laya-onnx)</span>
+                            <select
+                              id="intel-proto-checkpoint"
+                              className="field-input"
+                              value={runCheckpointId}
+                              onChange={(e) => setRunCheckpointId(e.target.value)}
+                              disabled={runBusy}
+                            >
+                              <option value="">None</option>
+                              {protoCheckpoints.map((c) => (
+                                <option key={c.id} value={c.checkpointId}>
+                                  {c.checkpointId}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <Button disabled={runBusy} onClick={() => void runPrototype()}>
+                            Run prototype
+                          </Button>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="form-note" style={{ marginTop: 16 }}>
+                      Prototype runs are Admin-only (`intel:admin`).
+                    </p>
+                  )}
+                </>
+              )}
+            </Card>
+          </div>
 
           <div style={{ marginTop: 20 }}>
             <Card title="Use cases">
@@ -1589,6 +2038,135 @@ export function DecisionIntelligencePage() {
             onChange={(e) => setDsReason(e.target.value)}
             disabled={dsBusy}
           />
+
+      {selectedRun ? (
+        <Dialog
+          title={`Prototype run — ${selectedRun.runId}`}
+          onClose={() => setSelectedRun(null)}
+          size="large"
+          actions={
+            <Button variant="ghost" onClick={() => setSelectedRun(null)}>
+              Close
+            </Button>
+          }
+        >
+          <dl className="kv-list">
+            <dt>Run</dt>
+            <dd className="mono">{selectedRun.runId}</dd>
+            <dt>Use case</dt>
+            <dd>{selectedRun.useCase}</dd>
+            <dt>Provider</dt>
+            <dd>
+              {selectedRun.providerId}
+              {selectedRun.checkpointId ? ` · checkpoint ${selectedRun.checkpointId}` : ""}
+            </dd>
+            <dt>Status</dt>
+            <dd>
+              <Badge tone={selectedRun.status === "completed" ? (selectedRun.passed ? "ok" : "warning") : "warning"}>
+                {prototypeRunStatusLabel(selectedRun.status)}
+                {selectedRun.status === "completed" ? ` — ${selectedRun.passed ? "passed" : "failed"}` : ""}
+              </Badge>
+            </dd>
+            <dt>Dataset</dt>
+            <dd>
+              {selectedRun.datasetId} (v{selectedRun.datasetVersion}) ·{" "}
+              {selectedRun.rowsEvaluated} rows evaluated, {selectedRun.rowsSkipped} skipped
+            </dd>
+            <dt>Baseline margin</dt>
+            <dd>
+              {selectedRun.baselineMargin === null || selectedRun.baselineMargin === undefined
+                ? "No Step 9 baseline for this dataset yet — run intel.evaluation.run first, then re-run the prototype to compare."
+                : `${selectedRun.baselineMargin.toFixed(3)} vs the Step 9 rules baseline`}
+            </dd>
+            {selectedRun.notes ? (
+              <>
+                <dt>Notes</dt>
+                <dd>{selectedRun.notes}</dd>
+              </>
+            ) : null}
+          </dl>
+
+          {selectedRun.status === "blocked" ? (
+            <div style={{ marginTop: 16 }}>
+              <h3 style={{ margin: "0 0 8px" }}>Why this run is blocked</h3>
+              <p className="form-note">{selectedRun.blockedReason}</p>
+              <p className="form-note">
+                No metrics were computed and none are shown: a blocked run
+                is not an evaluation.
+              </p>
+            </div>
+          ) : null}
+
+          {selectedRun.status === "completed" && selectedRun.metrics ? (
+            <div style={{ marginTop: 16 }}>
+              <h3 style={{ margin: "0 0 8px" }}>Metrics</h3>
+              <p className="form-note">{prototypeRunSummary(selectedRun)}</p>
+              <dl className="kv-list">
+                {Object.entries(selectedRun.metrics)
+                  .filter(([k]) => !["perClass", "confusionMatrix"].includes(k))
+                  .map(([k, v]) => (
+                    <div key={k}>
+                      <dt>{k}</dt>
+                      <dd>{typeof v === "number" ? v.toFixed(3) : String(v)}</dd>
+                    </div>
+                  ))}
+              </dl>
+              {selectedRun.calibration ? (
+                <>
+                  <h3 style={{ margin: "16px 0 8px" }}>
+                    Calibration — {prototypeCalibrationLabel(asString(asRecord(selectedRun.calibration).status))}
+                  </h3>
+                  <p className="form-note">{asString(asRecord(selectedRun.calibration).note)}</p>
+                  {asRecord(selectedRun.calibration).status === "computed" ? (
+                    <>
+                      <p className="form-note">
+                        Expected calibration error:{" "}
+                        {asNumber(asRecord(selectedRun.calibration).expectedCalibrationError)?.toFixed(3) ?? "—"}
+                        {" · "}scored rows: {asNumber(asRecord(selectedRun.calibration).scoredRows) ?? "—"}
+                        {" · "}no-candidate rows: {asNumber(asRecord(selectedRun.calibration).noCandidateRows) ?? "—"}
+                      </p>
+                      <DataTable
+                        columns={[
+                          { key: "bin", header: "Score bin", render: (r) => asString(asRecord(r).bin) },
+                          { key: "n", header: "Rows", render: (r) => String(asNumber(asRecord(r).n) ?? "") },
+                          { key: "meanScore", header: "Mean score", render: (r) => metricLabel(asNumber(asRecord(r).meanScore)) },
+                          { key: "observedPrecision", header: "Observed precision", render: (r) => metricLabel(asNumber(asRecord(r).observedPrecision)) },
+                        ]}
+                        rows={asArray(asRecord(selectedRun.calibration).bins)}
+                        rowKey={(r) => asString(asRecord(r).bin)}
+                        pageSize={25}
+                        emptyTitle="No bins"
+                        emptyDescription="No calibration bins were computed."
+                      />
+                    </>
+                  ) : null}
+                </>
+              ) : null}
+              {selectedRun.abstention ? (
+                <>
+                  <h3 style={{ margin: "16px 0 8px" }}>Abstention analysis</h3>
+                  <p className="form-note">{asString(asRecord(selectedRun.abstention).note)}</p>
+                  <dl className="kv-list">
+                    <dt>Abstentions</dt>
+                    <dd>
+                      {asNumber(asRecord(selectedRun.abstention).abstentions) ?? 0} (
+                      {((asNumber(asRecord(selectedRun.abstention).abstentionRate) ?? 0) * 100).toFixed(1)}%)
+                    </dd>
+                    <dt>By reason</dt>
+                    <dd>{JSON.stringify(asRecord(selectedRun.abstention).byReason)}</dd>
+                    {asRecord(selectedRun.abstention).byActualClass ? (
+                      <>
+                        <dt>By actual class</dt>
+                        <dd>{JSON.stringify(asRecord(selectedRun.abstention).byActualClass)}</dd>
+                      </>
+                    ) : null}
+                  </dl>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </Dialog>
+      ) : null}
         </Dialog>
       ) : null}
     </div>
