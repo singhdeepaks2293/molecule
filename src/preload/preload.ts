@@ -146,6 +146,18 @@ import type {
   IntegrationSnapshot,
   IntegrationSyncRun,
   IntegrationSyncRunResult,
+  IntelDataset,
+  IntelDatasetCreateRequest,
+  IntelDecision,
+  IntelDecisionRequest,
+  IntelEvaluation,
+  IntelFeatures,
+  IntelFeedback,
+  IntelFeedbackRequest,
+  IntelModel,
+  IntelModelRegisterRequest,
+  IntelProvider,
+  IntelStatus,
   CreateIntegrationInstanceRequest,
   UpdateIntegrationInstanceRequest,
   RadiusConfig,
@@ -498,6 +510,61 @@ const api: MoleculeApi = {
     invoke<IntegrationDryRun>("integration.generic.dryRun", { ...req }),
   listIntegrationHealth: (req: { sessionId: string }) =>
     invoke<{ health: IntegrationHealth[] }>("integration.health.list", { ...req }),
+  // ----- ITSM Step 9: decision-intelligence foundation
+  // (pass-throughs only; the Rust engine is the sole authority —
+  // see src/shared/ipc.ts). -----
+  getIntelStatus: (req: { sessionId: string }) =>
+    invoke<IntelStatus>("intel.status", { ...req }),
+  listIntelProviders: (req: { sessionId: string }) =>
+    invoke<{ providers: IntelProvider[] }>("intel.provider.list", { ...req }),
+  getIntelProviderHealth: (req: { sessionId: string; providerId: string }) =>
+    invoke<{ providerId: string; health: string; reason: string; status: string; version: string }>("intel.provider.health", { ...req }),
+  extractIntelFeatures: (req: { sessionId: string; recordType: string; recordId: string }) =>
+    invoke<IntelFeatures>("intel.features.extract", { ...req }),
+  requestIntelDecision: (req: IntelDecisionRequest) =>
+    invoke<IntelDecision>("intel.decision.request", { ...req }),
+  listIntelDecisions: (req: { sessionId: string; useCase?: string; state?: string; sourceRecordId?: string; limit?: number; offset?: number }) =>
+    invoke<{ decisions: IntelDecision[]; total: number }>("intel.decision.list", { ...req }),
+  getIntelDecision: (req: { sessionId: string; decisionId: string }) =>
+    invoke<IntelDecision>("intel.decision.get", { ...req }),
+  recordIntelFeedback: (req: IntelFeedbackRequest) =>
+    invoke<IntelDecision>("intel.feedback.record", { ...req }),
+  listIntelFeedback: (req: { sessionId: string; decisionId?: string; reviewer?: string; limit?: number }) =>
+    invoke<{ feedback: IntelFeedback[]; total: number }>("intel.feedback.list", { ...req }),
+  listIntelModels: (req: { sessionId: string; useCase?: string; status?: string }) =>
+    invoke<{ models: IntelModel[]; total: number }>("intel.model.list", { ...req }),
+  getIntelModel: (req: { sessionId: string; modelId: string; version: string }) =>
+    invoke<IntelModel>("intel.model.get", { ...req }),
+  registerIntelModel: (req: IntelModelRegisterRequest) =>
+    invoke<IntelModel>("intel.model.register", { ...req }),
+  approveIntelModel: (req: { sessionId: string; modelId: string; version: string; reason: string; conditions?: string }) =>
+    invoke<IntelModel>("intel.model.approve", { ...req }),
+  activateIntelModel: (req: { sessionId: string; modelId: string; version: string }) =>
+    invoke<IntelModel>("intel.model.activate", { ...req }),
+  deprecateIntelModel: (req: { sessionId: string; modelId: string; version: string; reason: string }) =>
+    invoke<IntelModel>("intel.model.deprecate", { ...req }),
+  quarantineIntelModel: (req: { sessionId: string; modelId: string; version: string; reason: string }) =>
+    invoke<IntelModel>("intel.model.quarantine", { ...req }),
+  rollbackIntelModel: (req: { sessionId: string; modelId: string; version: string; reason: string }) =>
+    invoke<IntelModel>("intel.model.rollback", { ...req }),
+  createIntelDataset: (req: IntelDatasetCreateRequest) =>
+    invoke<IntelDataset>("intel.dataset.create", { ...req }),
+  listIntelDatasets: (req: { sessionId: string; useCase?: string; split?: string }) =>
+    invoke<{ datasets: IntelDataset[]; total: number }>("intel.dataset.list", { ...req }),
+  getIntelDataset: (req: { sessionId: string; datasetId: string }) =>
+    invoke<IntelDataset>("intel.dataset.get", { ...req }),
+  addIntelDatasetRow: (req: { sessionId: string; datasetId: string; recordType: string; recordId: string; label: Record<string, unknown>; source?: string }) =>
+    invoke<{ datasetId: string; rowCount: number; rowId: string }>("intel.dataset.addRow", { ...req }),
+  quarantineIntelDataset: (req: { sessionId: string; datasetId: string; reason: string }) =>
+    invoke<IntelDataset>("intel.dataset.quarantine", { ...req }),
+  unquarantineIntelDataset: (req: { sessionId: string; datasetId: string; reason: string }) =>
+    invoke<IntelDataset>("intel.dataset.unquarantine", { ...req }),
+  runIntelEvaluation: (req: { sessionId: string; useCase: string; modelId: string; version: string; datasetId: string; thresholds?: Record<string, number>; notes?: string }) =>
+    invoke<IntelEvaluation>("intel.evaluation.run", { ...req }),
+  listIntelEvaluations: (req: { sessionId: string; useCase?: string; modelId?: string; limit?: number; offset?: number }) =>
+    invoke<{ evaluations: IntelEvaluation[]; total: number }>("intel.evaluation.list", { ...req }),
+  getIntelEvaluation: (req: { sessionId: string; evaluationId: string }) =>
+    invoke<IntelEvaluation>("intel.evaluation.get", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

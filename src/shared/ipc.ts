@@ -884,7 +884,40 @@ export type MoleculeMethod =
   | "itsm.knowledge.addFeedback"
   | "itsm.knowledge.linkRecord"
   | "itsm.knowledge.listRevisions"
-  | "itsm.knowledge.delete";
+  | "itsm.knowledge.delete"
+  // ITSM Step 9 — decision intelligence foundation (migration v11,
+  // rust/src/itsm_step9.rs, verified by 9 stdio integration tests in
+  // rust/tests/itsm_step9_tests.rs). 26 methods, additive under
+  // apiVersion "1". `intel:admin` (Admin only) administers models,
+  // datasets and evaluations; decision reads/feedback reuse the
+  // source record's own read/write permission; provider
+  // list/health/status need only a valid session.
+  | "intel.status"
+  | "intel.provider.list"
+  | "intel.provider.health"
+  | "intel.features.extract"
+  | "intel.decision.request"
+  | "intel.decision.list"
+  | "intel.decision.get"
+  | "intel.feedback.record"
+  | "intel.feedback.list"
+  | "intel.model.list"
+  | "intel.model.get"
+  | "intel.model.register"
+  | "intel.model.approve"
+  | "intel.model.activate"
+  | "intel.model.deprecate"
+  | "intel.model.quarantine"
+  | "intel.model.rollback"
+  | "intel.dataset.create"
+  | "intel.dataset.list"
+  | "intel.dataset.get"
+  | "intel.dataset.addRow"
+  | "intel.dataset.quarantine"
+  | "intel.dataset.unquarantine"
+  | "intel.evaluation.run"
+  | "intel.evaluation.list"
+  | "intel.evaluation.get";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -1061,6 +1094,45 @@ export interface MoleculeApi {
   testGenericConnection(req: { sessionId: string; definitionId: string; operationId: string; activate?: boolean }): Promise<ApiResult<IntegrationConnectionTest>>;
   dryRunGeneric(req: { sessionId: string; definitionId: string; operationId: string; sampleResponse?: Record<string, unknown> }): Promise<ApiResult<IntegrationDryRun>>;
   listIntegrationHealth(req: { sessionId: string }): Promise<ApiResult<{ health: IntegrationHealth[] }>>;
+  // ----- ITSM Step 9: decision-intelligence foundation (migration
+  // v11, rust/src/itsm_step9.rs; verified by 9 stdio integration
+  // tests in rust/tests/itsm_step9_tests.rs). Providers: `rules`
+  // (implemented, in-process deterministic rules — no model, no
+  // network); `laya-onnx` and `onnx-local` are honest
+  // `not-configured` stubs (Step 10 prototype concern; no `ort`
+  // crate in Step 9 — OPEN-9-1). D-08: cloud inference is
+  // local-only; the allow-list starts empty and no cloud path is
+  // built. S-14: change-risk is gated and never produces a score.
+  // Decision reads/feedback reuse the source record's permission;
+  // model/dataset/evaluation administration needs `intel:admin`
+  // (Admin only). Feedback never auto-applies — it is recorded
+  // for later evaluation only. -----
+  getIntelStatus(req: { sessionId: string }): Promise<ApiResult<IntelStatus>>;
+  listIntelProviders(req: { sessionId: string }): Promise<ApiResult<{ providers: IntelProvider[] }>>;
+  getIntelProviderHealth(req: { sessionId: string; providerId: string }): Promise<ApiResult<{ providerId: string; health: string; reason: string; status: string; version: string }>>;
+  extractIntelFeatures(req: { sessionId: string; recordType: string; recordId: string }): Promise<ApiResult<IntelFeatures>>;
+  requestIntelDecision(req: IntelDecisionRequest): Promise<ApiResult<IntelDecision>>;
+  listIntelDecisions(req: { sessionId: string; useCase?: string; state?: string; sourceRecordId?: string; limit?: number; offset?: number }): Promise<ApiResult<{ decisions: IntelDecision[]; total: number }>>;
+  getIntelDecision(req: { sessionId: string; decisionId: string }): Promise<ApiResult<IntelDecision>>;
+  recordIntelFeedback(req: IntelFeedbackRequest): Promise<ApiResult<IntelDecision>>;
+  listIntelFeedback(req: { sessionId: string; decisionId?: string; reviewer?: string; limit?: number }): Promise<ApiResult<{ feedback: IntelFeedback[]; total: number }>>;
+  listIntelModels(req: { sessionId: string; useCase?: string; status?: string }): Promise<ApiResult<{ models: IntelModel[]; total: number }>>;
+  getIntelModel(req: { sessionId: string; modelId: string; version: string }): Promise<ApiResult<IntelModel>>;
+  registerIntelModel(req: IntelModelRegisterRequest): Promise<ApiResult<IntelModel>>;
+  approveIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string; conditions?: string }): Promise<ApiResult<IntelModel>>;
+  activateIntelModel(req: { sessionId: string; modelId: string; version: string }): Promise<ApiResult<IntelModel>>;
+  deprecateIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string }): Promise<ApiResult<IntelModel>>;
+  quarantineIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string }): Promise<ApiResult<IntelModel>>;
+  rollbackIntelModel(req: { sessionId: string; modelId: string; version: string; reason: string }): Promise<ApiResult<IntelModel>>;
+  createIntelDataset(req: IntelDatasetCreateRequest): Promise<ApiResult<IntelDataset>>;
+  listIntelDatasets(req: { sessionId: string; useCase?: string; split?: string }): Promise<ApiResult<{ datasets: IntelDataset[]; total: number }>>;
+  getIntelDataset(req: { sessionId: string; datasetId: string }): Promise<ApiResult<IntelDataset>>;
+  addIntelDatasetRow(req: { sessionId: string; datasetId: string; recordType: string; recordId: string; label: Record<string, unknown>; source?: string }): Promise<ApiResult<{ datasetId: string; rowCount: number; rowId: string }>>;
+  quarantineIntelDataset(req: { sessionId: string; datasetId: string; reason: string }): Promise<ApiResult<IntelDataset>>;
+  unquarantineIntelDataset(req: { sessionId: string; datasetId: string; reason: string }): Promise<ApiResult<IntelDataset>>;
+  runIntelEvaluation(req: { sessionId: string; useCase: string; modelId: string; version: string; datasetId: string; thresholds?: Record<string, number>; notes?: string }): Promise<ApiResult<IntelEvaluation>>;
+  listIntelEvaluations(req: { sessionId: string; useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<{ evaluations: IntelEvaluation[]; total: number }>>;
+  getIntelEvaluation(req: { sessionId: string; evaluationId: string }): Promise<ApiResult<IntelEvaluation>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -2201,6 +2273,292 @@ export interface IntegrationHealth {
    *  so this figure is a global total with its scope named. */
   outboxDeadLetterTotal: number;
   outboxDeadLetterScope: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* ITSM Step 9 — decision-intelligence foundation (migration v11).    */
+/*                                                                     */
+/* Reconciled from rust/src/itsm_step9.rs (engine is the authority):   */
+/* - Providers: `rules` is `implemented` (in-process deterministic    */
+/*   rules — no model, no network); `laya-onnx` and `onnx-local` are */
+/*   honest `not-configured` stubs (Step 10 prototype concern; no    */
+/*   `ort` crate in Step 9 — OPEN-9-1). Health is computed live from */
+/*   the provider object, not the stored seed columns.                */
+/* - Use cases: `incident.duplicate_detection` +                     */
+/*   `incident.classification` are `active` on the rules provider;    */
+/*   `change.risk` is `gated` (S-14: historical data + held-out      */
+/*   evaluation + calibration/abstention) and never produces a score. */
+/* - Features are allow-list-only per record type, redacted           */
+/*   fail-closed (Step 6 `search::redact_text`); identifiers are     */
+/*   SHA-256-hashed (first 16 hex). Non-allow-listed fields never     */
+/*   appear.                                                           */
+/* - Decisions: states per contracts §6 (`proposed`, `abstained`,     */
+/*   `rejected_by_validation`, `failed`, …). Feedback never           */
+/*   auto-applies — it is recorded for later evaluation only; a      */
+/*   second feedback record on one decision is a CONFLICT.            */
+/* - Datasets (S-20): splits `train` / `calibration` / `held-out`    */
+/*   are disjoint per use case; a secret-shaped label quarantines    */
+/*   the dataset as a data incident (audited, `intel.dataset          */
+/*   .secret_found`). Label string values that exactly equal an      */
+/*   existing record id are foreign-key references, not secrets,     */
+/*   and are neutralised before the scan; the stored label keeps the */
+/*   real id (or evaluation MRR could never match it).                */
+/* - Evaluation: held-out only (a train split is refused);           */
+/*   thresholds are fixed before the run (defaults minPrecision      */
+/*   0.70, minRecall 0.60, minF1 0.65, maxFPR 0.25, maxAbstention     */
+/*   0.50). Baseline is the rules provider itself — margin 0 by       */
+/*   construction, recorded with the note.                            */
+/* - D-08: cloud inference is local-only; the allow-list starts      */
+/*   empty and no cloud path is built in Step 9. Contracts §5.2:     */
+/*   the low-risk auto-acceptance list starts empty — every decision */
+/*   requires human review.                                           */
+/* - Permissions (matrix §3.11): `intel:admin` (Admin only)          */
+/*   administers models, datasets and evaluations; decision reads    */
+/*   and feedback reuse the source record's own read/write           */
+/*   permission; provider list/health/status need only a session.    */
+/* ------------------------------------------------------------------ */
+
+/** One registered intelligence provider (`intel.provider.list`). */
+export interface IntelProvider {
+  providerId: string;
+  displayName: string;
+  kind: "rule_based" | "ml" | "statistical" | string;
+  status: "implemented" | "not-configured" | string;
+  version: string;
+  adapterVersion: string;
+  capabilities: unknown;
+  useCases: unknown;
+  enabled: boolean;
+  health: string;
+  healthReason: string;
+  notes: string;
+}
+
+/** One intelligence use case (`intel.status`). */
+export interface IntelUseCase {
+  useCase: string;
+  decisionType: string;
+  providerId: string | null;
+  status: "active" | "gated" | string;
+  schemaVersion: number;
+  gateReason: string;
+}
+
+/** Intelligence summary (`intel.status`). */
+export interface IntelStatus {
+  featureExtractorVersion: number;
+  harnessVersion: string;
+  providers: IntelProvider[];
+  useCases: IntelUseCase[];
+  counts: {
+    decisionsByState: Record<string, number>;
+    models: number;
+    datasets: number;
+    datasetRows: number;
+    evaluations: number;
+    feedback: number;
+  };
+  cloudInference: { allowed: boolean; activeProviders: string[]; note: string };
+  autoAcceptance: { enabledUseCases: string[]; note: string };
+}
+
+/** Allow-listed, redacted feature set for one record
+ *  (`intel.features.extract`). `fields` holds exactly the
+ *  allow-listed columns for the record type — nothing else. */
+export interface IntelFeatures {
+  extractorVersion: number;
+  recordType: string;
+  recordId: string;
+  recordVersion: number;
+  fields: Record<string, unknown>;
+  tokens: string[];
+}
+
+/** One intelligence decision (`intel.decision.*`). `state` is per
+ *  contracts §6; `confidence` is absent for the rules provider
+ *  (rule-based: no confidence — evidence is rule id + facts).
+ *  `feedback` is the latest feedback on this decision, if any. */
+export interface IntelDecision {
+  decisionId: string;
+  useCase: string;
+  schemaVersion: number;
+  decisionType: string;
+  state: string;
+  kind: string | null;
+  providerId: string | null;
+  providerVersion: string | null;
+  modelId: string | null;
+  modelVersion: string | null;
+  featureExtractorVersion: number;
+  sourceRecord: { type: string; id: string; version: number };
+  request: Record<string, unknown>;
+  result: Record<string, unknown>;
+  evidence: Record<string, unknown>;
+  validationStatus: string;
+  validationReason: string;
+  durationMs: number;
+  requestedBy: string;
+  requestedAt: string;
+  triggerEventId: string | null;
+  expiresAt: string | null;
+  humanDecision: string | null;
+  humanDecisionBy: string | null;
+  humanDecisionAt: string | null;
+  confidence?: number;
+  auditRecordId?: string;
+  feedback?: IntelFeedback;
+}
+
+/** Request a decision (`intel.decision.request`). `recordVersion`
+ *  must match the record's current version (else CONFLICT);
+ *  `decisionId` is an optional caller-supplied idempotency key. */
+export interface IntelDecisionRequest {
+  sessionId: string;
+  recordType: string;
+  recordId: string;
+  recordVersion: number;
+  useCase: string;
+  schemaVersion?: number;
+  decisionId?: string;
+}
+
+/** One feedback record (`intel.feedback.*`). `finalDecision` is
+ *  `accepted` | `edited` | `rejected`; `correctionReason` is
+ *  required on edit/reject. */
+export interface IntelFeedback {
+  feedbackId: string;
+  decisionId: string;
+  finalDecision: string;
+  correctionReason: string;
+  note: string;
+  reviewer: string;
+  createdAt: string;
+  useCase?: string;
+}
+
+/** Record feedback on a decision (`intel.feedback.record`). */
+export interface IntelFeedbackRequest {
+  sessionId: string;
+  decisionId: string;
+  finalDecision: "accepted" | "edited" | "rejected";
+  correctionReason?: string;
+  note?: string;
+}
+
+/** One model card (`intel.model.*`). Status: `proposed` →
+ *  `approved` → `active`; `deprecated` / `quarantined` are terminal
+ *  until a rollback re-activates an approved/deprecated version. */
+export interface IntelModel {
+  id: string;
+  modelId: string;
+  version: string;
+  useCase: string;
+  kind: "rule_based" | "statistical" | "ml";
+  runtime: "rules" | "statistical" | "onnx" | "laya-adapter";
+  status: string;
+  owner: string;
+  inputSchemaVersion: number;
+  outputSchemaVersion: number;
+  featureExtractorVersion: number;
+  licence: string;
+  trainingProvenance: Record<string, unknown>;
+  evaluationSummary: Record<string, unknown>;
+  minRecords: number | null;
+  calibrationStatus: string;
+  integritySha256: string | null;
+  registeredBy: string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  approvalConditions: string;
+  evaluationId: string | null;
+  activatedAt: string | null;
+  reviewDueAt: string | null;
+  limitations: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Register a model card (`intel.model.register`). Approval needs a
+ *  passed evaluation for this exact version + separation of duties
+ *  (approver ≠ owner/registrant). */
+export interface IntelModelRegisterRequest {
+  sessionId: string;
+  modelId: string;
+  version: string;
+  useCase: string;
+  kind: "rule_based" | "statistical" | "ml";
+  runtime: "rules" | "statistical" | "onnx" | "laya-adapter";
+  owner: string;
+  licence?: string;
+  trainingProvenance?: Record<string, unknown>;
+  limitations?: string;
+  minRecords?: number;
+  calibrationStatus?: "calibrated" | "uncalibrated" | "not-applicable";
+}
+
+/** One dataset row (`intel.dataset.get`). `label` is the
+ *  caller-supplied label (the original — record references intact);
+ *  `features` is the redacted allow-listed snapshot at ingest. */
+export interface IntelDatasetRow {
+  recordId: string;
+  recordType: string;
+  recordVersion: number;
+  label: Record<string, unknown>;
+  features: Record<string, unknown>;
+  source: string;
+  addedBy: string;
+  addedAt: string;
+}
+
+/** One versioned dataset (`intel.dataset.*`). Splits are disjoint
+ *  per use case (S-20); `status` is `active` or `quarantined`. */
+export interface IntelDataset {
+  id: string;
+  datasetId: string;
+  useCase: string;
+  split: "train" | "calibration" | "held-out";
+  version: number;
+  status: string;
+  provenance: Record<string, unknown>;
+  rowCount: number;
+  createdBy: string;
+  createdAt: string;
+  quarantinedAt: string | null;
+  quarantineReason: string;
+  rows: IntelDatasetRow[];
+}
+
+/** Create a dataset (`intel.dataset.create`). */
+export interface IntelDatasetCreateRequest {
+  sessionId: string;
+  useCase: string;
+  split: "train" | "calibration" | "held-out";
+  provenance?: Record<string, unknown>;
+}
+
+/** One held-out evaluation (`intel.evaluation.*`). `metrics` holds
+ *  per-class precision/recall/F1 (classification) or
+ *  precision/recall/F1/MRR (duplicate detection) plus abstention
+ *  rate, false-positive rate, coverage and latency p50/p95. */
+export interface IntelEvaluation {
+  evaluationId: string;
+  useCase: string;
+  modelId: string;
+  modelVersion: string;
+  datasetId: string;
+  datasetVersion: number;
+  harnessVersion: string;
+  thresholds: Record<string, number>;
+  metrics: Record<string, unknown>;
+  baselineMetrics: Record<string, unknown>;
+  baselineMargin: number | null;
+  calibrationStatus: string;
+  passed: boolean;
+  rowsEvaluated: number;
+  rowsSkipped: number;
+  evaluatedBy: string;
+  evaluatedAt: string;
+  notes: string;
 }
 
 export interface OutboxRetryResult {

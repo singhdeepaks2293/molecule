@@ -157,6 +157,18 @@ import {
   type IntegrationSnapshot,
   type IntegrationSyncRun,
   type IntegrationSyncRunResult,
+  type IntelDataset,
+  type IntelDatasetCreateRequest,
+  type IntelDecision,
+  type IntelDecisionRequest,
+  type IntelEvaluation,
+  type IntelFeatures,
+  type IntelFeedback,
+  type IntelFeedbackRequest,
+  type IntelModel,
+  type IntelModelRegisterRequest,
+  type IntelProvider,
+  type IntelStatus,
   type CreateIntegrationInstanceRequest,
   type UpdateIntegrationInstanceRequest,
   type SecretRef,
@@ -487,6 +499,39 @@ export interface RendererApi {
   testGenericConnection(definitionId: string, operationId: string, activate?: boolean): Promise<ApiResult<IntegrationConnectionTest>>;
   dryRunGeneric(definitionId: string, operationId: string, sampleResponse?: Record<string, unknown>): Promise<ApiResult<IntegrationDryRun>>;
   listIntegrationHealth(): Promise<ApiResult<IntegrationHealth[]>>;
+  // ----- ITSM Step 9: decision-intelligence foundation. The engine
+  // is the authority (rust/src/itsm_step9.rs); `rules` is the only
+  // implemented provider in Step 9 — `laya-onnx` / `onnx-local` are
+  // honest not-configured stubs. `intel:admin` (Admin only)
+  // administers models, datasets and evaluations; decision reads and
+  // feedback reuse the source record's own permission. Feedback never
+  // auto-applies. D-08: no cloud inference path exists. -----
+  getIntelStatus(): Promise<ApiResult<IntelStatus>>;
+  listIntelProviders(): Promise<ApiResult<IntelProvider[]>>;
+  getIntelProviderHealth(providerId: string): Promise<ApiResult<{ providerId: string; health: string; reason: string; status: string; version: string }>>;
+  extractIntelFeatures(recordType: string, recordId: string): Promise<ApiResult<IntelFeatures>>;
+  requestIntelDecision(req: Omit<IntelDecisionRequest, "sessionId">): Promise<ApiResult<IntelDecision>>;
+  listIntelDecisions(filters?: { useCase?: string; state?: string; sourceRecordId?: string; limit?: number; offset?: number }): Promise<ApiResult<IntelDecision[]>>;
+  getIntelDecision(decisionId: string): Promise<ApiResult<IntelDecision>>;
+  recordIntelFeedback(req: Omit<IntelFeedbackRequest, "sessionId">): Promise<ApiResult<IntelDecision>>;
+  listIntelFeedback(filters?: { decisionId?: string; reviewer?: string; limit?: number }): Promise<ApiResult<IntelFeedback[]>>;
+  listIntelModels(filters?: { useCase?: string; status?: string }): Promise<ApiResult<IntelModel[]>>;
+  getIntelModel(modelId: string, version: string): Promise<ApiResult<IntelModel>>;
+  registerIntelModel(req: Omit<IntelModelRegisterRequest, "sessionId">): Promise<ApiResult<IntelModel>>;
+  approveIntelModel(modelId: string, version: string, reason: string, conditions?: string): Promise<ApiResult<IntelModel>>;
+  activateIntelModel(modelId: string, version: string): Promise<ApiResult<IntelModel>>;
+  deprecateIntelModel(modelId: string, version: string, reason: string): Promise<ApiResult<IntelModel>>;
+  quarantineIntelModel(modelId: string, version: string, reason: string): Promise<ApiResult<IntelModel>>;
+  rollbackIntelModel(modelId: string, version: string, reason: string): Promise<ApiResult<IntelModel>>;
+  createIntelDataset(req: Omit<IntelDatasetCreateRequest, "sessionId">): Promise<ApiResult<IntelDataset>>;
+  listIntelDatasets(filters?: { useCase?: string; split?: string }): Promise<ApiResult<IntelDataset[]>>;
+  getIntelDataset(datasetId: string): Promise<ApiResult<IntelDataset>>;
+  addIntelDatasetRow(datasetId: string, recordType: string, recordId: string, label: Record<string, unknown>, source?: string): Promise<ApiResult<{ datasetId: string; rowCount: number; rowId: string }>>;
+  quarantineIntelDataset(datasetId: string, reason: string): Promise<ApiResult<IntelDataset>>;
+  unquarantineIntelDataset(datasetId: string, reason: string): Promise<ApiResult<IntelDataset>>;
+  runIntelEvaluation(req: Omit<Parameters<MoleculeApi["runIntelEvaluation"]>[0], "sessionId">): Promise<ApiResult<IntelEvaluation>>;
+  listIntelEvaluations(filters?: { useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<IntelEvaluation[]>>;
+  getIntelEvaluation(evaluationId: string): Promise<ApiResult<IntelEvaluation>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -2170,6 +2215,179 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         const res = await bridge!.listIntegrationHealth({ sessionId: s });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data.health);
+      }),
+    // ----- ITSM Step 9: decision-intelligence foundation
+    // (pass-throughs; the engine returns camelCase shapes verified
+    // by the Step 9 stdio tests). -----
+    getIntelStatus: () =>
+      authed<IntelStatus>(
+        {
+          featureExtractorVersion: 0,
+          harnessVersion: "unknown",
+          providers: [],
+          useCases: [],
+          counts: { decisionsByState: {}, models: 0, datasets: 0, datasetRows: 0, evaluations: 0, feedback: 0 },
+          cloudInference: { allowed: false, activeProviders: [], note: "Cloud inference is not configured." },
+          autoAcceptance: { enabledUseCases: [], note: "Every decision requires human review." },
+        },
+        async (s) => {
+          const res = await bridge!.getIntelStatus({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    listIntelProviders: () =>
+      authed<IntelProvider[]>([], async (s) => {
+        const res = await bridge!.listIntelProviders({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.providers);
+      }),
+    getIntelProviderHealth: (providerId) =>
+      authed<{ providerId: string; health: string; reason: string; status: string; version: string }>(
+        { providerId, health: "unknown", reason: "Provider health could not be read.", status: "not-configured", version: "" },
+        async (s) => {
+          const res = await bridge!.getIntelProviderHealth({ sessionId: s, providerId });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    extractIntelFeatures: (recordType, recordId) =>
+      authed<IntelFeatures>(null as unknown as IntelFeatures, async (s) => {
+        const res = await bridge!.extractIntelFeatures({ sessionId: s, recordType, recordId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    requestIntelDecision: (req) =>
+      authed<IntelDecision>(null as unknown as IntelDecision, async (s) => {
+        const res = await bridge!.requestIntelDecision({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelDecisions: (filters) =>
+      authed<IntelDecision[]>([], async (s) => {
+        const res = await bridge!.listIntelDecisions({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.decisions);
+      }),
+    getIntelDecision: (decisionId) =>
+      authed<IntelDecision>(null as unknown as IntelDecision, async (s) => {
+        const res = await bridge!.getIntelDecision({ sessionId: s, decisionId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    recordIntelFeedback: (req) =>
+      authed<IntelDecision>(null as unknown as IntelDecision, async (s) => {
+        const res = await bridge!.recordIntelFeedback({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelFeedback: (filters) =>
+      authed<IntelFeedback[]>([], async (s) => {
+        const res = await bridge!.listIntelFeedback({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.feedback);
+      }),
+    listIntelModels: (filters) =>
+      authed<IntelModel[]>([], async (s) => {
+        const res = await bridge!.listIntelModels({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.models);
+      }),
+    getIntelModel: (modelId, version) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.getIntelModel({ sessionId: s, modelId, version });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    registerIntelModel: (req) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.registerIntelModel({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    approveIntelModel: (modelId, version, reason, conditions) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.approveIntelModel({ sessionId: s, modelId, version, reason, conditions });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    activateIntelModel: (modelId, version) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.activateIntelModel({ sessionId: s, modelId, version });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    deprecateIntelModel: (modelId, version, reason) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.deprecateIntelModel({ sessionId: s, modelId, version, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    quarantineIntelModel: (modelId, version, reason) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.quarantineIntelModel({ sessionId: s, modelId, version, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    rollbackIntelModel: (modelId, version, reason) =>
+      authed<IntelModel>(null as unknown as IntelModel, async (s) => {
+        const res = await bridge!.rollbackIntelModel({ sessionId: s, modelId, version, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    createIntelDataset: (req) =>
+      authed<IntelDataset>(null as unknown as IntelDataset, async (s) => {
+        const res = await bridge!.createIntelDataset({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelDatasets: (filters) =>
+      authed<IntelDataset[]>([], async (s) => {
+        const res = await bridge!.listIntelDatasets({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.datasets);
+      }),
+    getIntelDataset: (datasetId) =>
+      authed<IntelDataset>(null as unknown as IntelDataset, async (s) => {
+        const res = await bridge!.getIntelDataset({ sessionId: s, datasetId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    addIntelDatasetRow: (datasetId, recordType, recordId, label, source) =>
+      authed<{ datasetId: string; rowCount: number; rowId: string }>({ datasetId, rowCount: 0, rowId: "" }, async (s) => {
+        const res = await bridge!.addIntelDatasetRow({ sessionId: s, datasetId, recordType, recordId, label, source });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    quarantineIntelDataset: (datasetId, reason) =>
+      authed<IntelDataset>(null as unknown as IntelDataset, async (s) => {
+        const res = await bridge!.quarantineIntelDataset({ sessionId: s, datasetId, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    unquarantineIntelDataset: (datasetId, reason) =>
+      authed<IntelDataset>(null as unknown as IntelDataset, async (s) => {
+        const res = await bridge!.unquarantineIntelDataset({ sessionId: s, datasetId, reason });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    runIntelEvaluation: (req) =>
+      authed<IntelEvaluation>(null as unknown as IntelEvaluation, async (s) => {
+        const res = await bridge!.runIntelEvaluation({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listIntelEvaluations: (filters) =>
+      authed<IntelEvaluation[]>([], async (s) => {
+        const res = await bridge!.listIntelEvaluations({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data.evaluations);
+      }),
+    getIntelEvaluation: (evaluationId) =>
+      authed<IntelEvaluation>(null as unknown as IntelEvaluation, async (s) => {
+        const res = await bridge!.getIntelEvaluation({ sessionId: s, evaluationId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
       }),
     // ----- ITSM Step 3 -----
     listChanges: (filters) =>
