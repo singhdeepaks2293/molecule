@@ -1799,6 +1799,103 @@ without the approved crate. OPEN-9-2 and OPEN-9-3 unchanged.
 Production wiring still needs the SECOND explicit approval after
 prototype evaluation (standing gate 2026-12-01 04:23 IST).
 
+## ITSM Step 11 — Elasticsearch provider, Model B first (additive, apiVersion "1")
+
+Engine implementation in `rust/src/elasticsearch.rs` (~2,000
+lines: `EsClient` over `ureq 3.5.2` + `rustls` — the conditional
+approval, verified FIRST in a throwaway crate: ureq 3.5.2 MIT OR
+Apache-2.0, rustls 0.23.46, webpki-roots 1.0.12, ring 0.17.14,
+all permissive; standard CA validation, self-signed refused, no
+plaintext fallback, no TLS pinning — pinned exactly
+`ureq = "=3.5.2"`, features `["rustls"]`) plus migration v13 in
+`rust/src/migrations.rs` (4 new tables:
+`search_elasticsearch_config`, `search_elasticsearch_state`,
+`search_es_pending`, `search_es_doc_versions`; `search_schema_
+versions` gains provider `elasticsearch`, schema v1) and 6 new
+IPC methods in `rust/src/handlers.rs`. No new permission
+(`search:admin` covers all six ES methods). FTS5 stays the
+local provider of record (`active_provider()` is still FTS5 by
+design — ES is selected per-query and mirrored per-write, never
+a replacement). Full detail:
+`docs/itsm/MOLECULE_ITSM_ELASTICSEARCH_PROVIDER_STEP11.md`,
+`docs/itsm/MOLECULE_OPENSEARCH_EVALUATION.md`,
+`docs/itsm/MOLECULE_ELASTICSEARCH_LICENCE_ANALYSIS.md`,
+`deploy/elasticsearch/` (Model B compose pinning
+`docker.elastic.co/elasticsearch/elasticsearch:9.5.7`,
+single-node, loopback-only, dedicated volume, 4 GiB budget;
+OpenSearch alternative pinning `3.10.1`).
+
+**Landed state (2026-12-01):** engine + IPC + UI + tests + docs
+in the working tree. `mod elasticsearch` is in
+`rust/src/main.rs`, all 6 methods are dispatched in
+`rust/src/handlers.rs`, and the wire shapes in
+`src/shared/ipc.ts` are VERIFIED against the live handlers by
+10 stdio integration tests in `rust/tests/itsm_step11_tests.rs`
+(plus `scripts/step11-verify.mjs`: engine checklist against
+the built binary + headless-Electron CDP checks, 0 failures, 3
+screenshots in `docs/screenshots/step11/`). UI: `/app/search`
+(provider label + verbatim D-10 banner when degraded),
+`GlobalSearchBox` (degraded badge with the D-10 notice),
+`/app/search/status` (Elasticsearch card + administration
+card: Configure / Probe / ES rebuild with scope / ES reconcile
+/ Disable).
+
+Provider: ES behind the Step 6 `SearchProvider` trait —
+event-driven indexing from the Step 5 outbox (idempotency by
+event id, deterministic doc id `<record_type>:<molecule_id>`,
+per-aggregate ordering, per-document version guard; mirror
+failure never fails the FTS5 write — durable pending queue
+with backoff, drained by catch-up; replay/rebuild identical,
+drift 0); D-10 degradation (ES primary when configured, FTS5
+fallback, verbatim notice, 30 s circuit breaker, probe reports
+`degraded` while pending rows exist); mappings extend Step 6
+v1 (index `molecule_itsm_v1`, `dynamic: strict`, title^10 /
+body BM25); S-19 redaction fail-closed reusing Step 6
+redaction (AKIA-style values never indexed or searchable; API
+key only as an `Authorization: ApiKey` header, value never
+stored/logged/returned); permissions enforced in Rust
+(candidates re-fetched + re-validated, snippets rebuilt from
+the permitted record — field/document security is a paid ES
+tier). Freshness observable via `search-elasticsearch` health
+entry + per-type counts + last-indexed event id. Honest parity
+differences: no ES v1 prefix search (unit-test enforced);
+ES fuzzy only stub-approximated; phrase/filters/snippets match.
+
+**Defects found by the Step 11 tests and fixed in the build:**
+(1) `reconcile_es` counted numbered records as missing but
+never re-indexed them (stored the UUID where `build_document`
+looks up by source id); (2) probe success now resets pending
+rows to due immediately (recovery stalled on a backoff computed
+while the cluster was down); (3) cached per-type ES counts now
+recomputed from the ES version table after every successful
+mirror upsert/delete (they went stale after ordinary
+mirroring); (4) the mapping unit test asserted the wrong JSON
+path (`mapping["dynamic"]` vs `mapping["mappings"]["dynamic"]`
+— test bug); (5) clippy `type_complexity` ×2, `for_kv_map`,
+dead-code helper and `while_let_loop` in the Step 11 tests;
+(6) the 6 ES methods missing from the `MoleculeApi` interface
+(8 typecheck errors).
+
+**Open items from Step 11 (not decided here):** OPEN-11-1 —
+licence sign-off still needs the user: (a) ship Model B with
+Elasticsearch 9.5.7 under Elastic Licence 2.0, or (b) switch
+Model B to OpenSearch 3.10.1 under Apache 2.0 (evaluation:
+OpenSearch is licence-clean Apache 2.0 and API-compatible
+with everything the provider needs — index/search/mappings/
+health — so switching is a compose-file + base-URL change, not
+a rewrite; recommendation is to keep ES 9.5.7 pinned). The
+licence analysis records the exact pinned distribution
+(default ES 9.5.7, ELv2; last Apache 2.0 is unsupported
+7.10.2; free source triple-licensed ELv2/SSPL/AGPLv3) and that
+a local single-node loopback-only teaching deployment is
+within what ELv2 permits — analysis, not sign-off. OPEN-11-2 —
+live-cluster verification is pending on the host (Docker is
+not available in this sandbox; the provider was tested only
+against loopback stub HTTP servers): Model B `docker compose
+up`, real indexing, real degrade behaviour, and the S-18
+cold-start/RSS/index-size measurements — no S-18 figure is
+published as fact. OPEN-9-1 unchanged.
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +

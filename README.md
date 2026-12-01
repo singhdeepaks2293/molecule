@@ -1495,6 +1495,190 @@ inference path (D-08: local-only, allow-list starts empty).
   `libonnxruntime` sourcing decision, to be settled alongside the
   OPEN-9-1 approval.
 
+## What ITSM Step 11 changed (Elasticsearch, Model B first)
+
+Step 11 adds the Elasticsearch provider behind the Step 6
+provider interface (new `rust/src/elasticsearch.rs`, ~2,000
+lines, schema migration v13, 6 new IPC methods, no new
+permission — existing `search:admin` covers all six methods),
+for platform-wide "search anything", with the SQLite FTS5
+provider always maintained in parallel. Still under
+`apiVersion: "1"`. Full detail lives in
+`docs/itsm/MOLECULE_ITSM_ELASTICSEARCH_PROVIDER_STEP11.md`,
+the OpenSearch evaluation in
+`docs/itsm/MOLECULE_OPENSEARCH_EVALUATION.md`, and the licence
+analysis in
+`docs/itsm/MOLECULE_ELASTICSEARCH_LICENCE_ANALYSIS.md`.
+**Model B cannot ship until licence sign-off + the OpenSearch
+evaluation are settled (OPEN-11-1, still open)** — nothing here
+presents it as shipped or approved.
+
+- **HTTP client — conditional approval met:** the user approved
+  `ureq + rustls` conditionally on dependency verification with
+  proper cert validation. Verified FIRST in a throwaway crate
+  (`/tmp/ureq-verify`, outside the repo) before anything was
+  added: `ureq 3.5.2` (MIT OR Apache-2.0) + `rustls 0.23.46`
+  (Apache-2.0 OR ISC OR MIT) + `rustls-webpki 0.103.17` (ISC) +
+  `webpki-roots 1.0.12` (CDLA-Permissive-2.0) + `ring 0.17.14`
+  (Apache-2.0 AND ISC) — all permissive, no copyleft, 53
+  packages in the closure. Behaviour: plain HTTP GET works
+  against a loopback stub; HTTPS to a plain-HTTP endpoint is
+  refused (no plaintext fallback); a self-signed certificate is
+  refused by standard CA validation (`invalid peer certificate`).
+  No TLS pinning (D-14), no insecure defaults. Only then was
+  `ureq = "=3.5.2"` (features `["rustls"]`, pinned exactly)
+  added to `rust/Cargo.toml` / `Cargo.lock`. No other crate was
+  added.
+- **Provider (`search.elasticsearch.*`, 6 methods):**
+  `search.elasticsearch.configure` (model `a`/`b`, base URL,
+  API-key secret id — the secret value lives only in the engine
+  secret store, AES-256-GCM; the config stores a reference and
+  live-probes on save, reporting `available` / `unavailable`
+  honestly), `search.elasticsearch.getConfig` (never returns the
+  API-key value), `search.elasticsearch.disable` (ES index left
+  intact on the cluster), `search.elasticsearch.probe` (live GET
+  `/` + cluster health + per-type counts), `.rebuild` (full or
+  per-type scope; poison records skipped + audited, never abort)
+  and `.reconcile` (missing → re-index, stale version →
+  re-index, orphaned → delete from ES; returns checked /
+  missing / stale / removed / drift). All six are
+  `search:admin`-gated and audited.
+- **Event-driven indexing (Step 5 outbox):** writes mirror to
+  ES from the outbox stream with idempotency by event id
+  (deterministic doc id `<record_type>:<molecule_id>`,
+  e.g. `incident:INC-000001`), per-aggregate ordering, and a
+  per-document version guard (older upserts never overwrite
+  newer; deletes win over earlier upserts; stale deletes
+  skipped). A mirror failure never fails the FTS5 write — the
+  record goes on the durable `search_es_pending` retry queue
+  (exponential backoff, cap 300 s, never silently dropped) and
+  is drained by the next query's catch-up (bounded, 50 per
+  catch-up). Replay from the outbox rebuilds identically
+  (verified: same doc set, drift 0). Freshness is observable:
+  health entry `search-elasticsearch` + per-type ES counts +
+  last-indexed event id in `search.status`.
+- **D-10 degradation, for real:** ES configured → ES primary,
+  FTS5 maintained in parallel; ES down → visible notice
+  `search degraded — Elasticsearch unavailable`, FTS5 serves,
+  never stale ES results as current; a 30 s circuit breaker
+  stops hammering a dead cluster; probe after recovery reports
+  `degraded` (not `available`) while the pending queue is
+  non-empty, and the next query drains it back to ES primary.
+- **Mappings + redaction + permissions:** ES mappings extend
+  the Step 6 mappings v1 allow-list (same 11 types, index
+  `molecule_itsm_v1`, schema v1, `dynamic: strict`, 1 shard /
+  0 replicas, title^10 / body BM25). The S-19 rules hold:
+  secrets/tokens/passwords/keys are never indexed under any
+  setting — Step 6 redaction reused, fail-closed (an
+  AKIA-style key pasted into a ticket never reaches the index
+  and is not searchable; the API key is sent only as an
+  `Authorization: ApiKey` header, never stored or logged).
+  Permissions are enforced in Rust, not in ES (field/document
+  security is a paid ES tier): ES candidates are re-fetched
+  from the authoritative record and re-validated, and snippets
+  are rebuilt from the permitted record — an Approver sees no
+  incident results via ES, a Read-Only user sees no secret
+  documents. Honest parity differences: no ES v1 equivalent of
+  FTS5 prefix search (enforced by a unit test); ES fuzzy
+  matching is ES-only and was only stub-approximated here;
+  phrase, filters, and snippets match FTS5 behaviour.
+- **Model B one-command local setup:**
+  `deploy/elasticsearch/docker-compose.yml` pins
+  `docker.elastic.co/elasticsearch/elasticsearch:9.5.7`
+  (single node, security on, loopback-only `127.0.0.1:9200`,
+  dedicated volume `molecule-elasticsearch-data`, 2 g heap,
+  `mem_limit: 4g` per S-18), explicit enable, never default-on;
+  an OpenSearch alternative compose file pins
+  `opensearchproject/opensearch:3.10.1` in the same shape.
+  Model A (operator-managed external cluster) is still
+  supported: any `https://` URL, plaintext HTTP refused to
+  non-loopback hosts, Model B refuses non-loopback URLs.
+- **OpenSearch evaluation + recommendation:** OpenSearch 3.10.1
+  (2026-11-24, Apache 2.0 throughout, Linux Foundation project
+  since 2024-09-16, forked from ES 7.10.2, Lucene 10 since 3.0)
+  is the licence-clean alternative and is API-compatible with
+  everything the provider needs (index/search/mappings/health —
+  the provider speaks only that compatible REST subset, so
+  switching is a compose-file + base-URL change, not a
+  rewrite). Recommendation: keep ES 9.5.7 pinned as the
+  confirmed choice, with OpenSearch 3.10.1 as the alternative —
+  **the final call needs the user (OPEN-11-1)**.
+- **Licence analysis (Elasticsearch path):** the Model B setup
+  pins the default distribution `elasticsearch:9.5.7` under
+  Elastic Licence 2.0 (not OSI-approved); the last Apache 2.0
+  release is the unsupported 7.10.2; the free source is
+  triple-licensed ELv2/SSPL/AGPLv3. A local, single-node,
+  loopback-only teaching deployment is within what ELv2
+  permits — analysis, not sign-off. Field/document-level
+  security and audit logging are paid tiers, which is why
+  permissions are enforced in Rust (verified above).
+- **UI:** `/app/search` shows the provider
+  (Elasticsearch/FTS5) and the verbatim D-10 banner when
+  degraded; the global search box surfaces the degraded badge
+  with the D-10 notice as its title; `/app/search/status`
+  (Search Index) gains a full Elasticsearch card (state + note,
+  deployment model, base URL, index, API-key configured
+  yes/no — never the value, last indexed event id, pending
+  documents, last error, last probe, consecutive failures,
+  schema version, pinned version, per-type ES counts, bundling
+  gate note) plus an Elasticsearch administration card
+  (Configure / Probe / ES rebuild with scope / ES reconcile /
+  Disable, with last rebuild/reconcile results and the ES
+  `deferred` note on FTS5 rebuilds).
+- **Verified:** `cargo test --release` (210 tests, 0 failed:
+  85 unit incl. 6 new ES unit tests + 125 integration incl.
+  10 new Step 11 stdio tests against a loopback stub mimicking
+  the ES REST API), `cargo clippy --release --all-targets`
+  clean, `cargo fmt --check` clean, `npm run typecheck` and
+  `npm run build` clean; `scripts/step11-verify.mjs` (engine
+  checklist + headless-Electron CDP checks, 0 failures) —
+  status honesty, configure/probe, index on create/update/
+  delete incl. soft-delete removal, both indexes maintained,
+  rebuild identical, permission-aware results via ES, redaction
+  fail-closed, ranking (title outranks body), degrade + recover
+  with the pending queue, configure validation + `search:admin`
+  gating, audit chain valid. Screenshots in
+  `docs/screenshots/step11/` (search via ES, status page ES
+  card, degraded search with the D-10 banner — dark, 1440).
+  Migration tests cover fresh DB → v13 and Step 10 DB → v13.
+- **Defects found and fixed:** (1) `reconcile_es` counted
+  numbered records (e.g. `INC-000001`) as missing but never
+  re-indexed them — it stored the UUID where `build_document`
+  looks records up by source id (caught by the reconcile
+  test); (2) after recovery the pending queue stalled on a
+  backoff computed while the cluster was down — probe success
+  now resets pending rows to due immediately; (3) cached
+  per-type ES counts went stale after ordinary mirroring — now
+  recomputed from the ES version table after every successful
+  mirror upsert/delete; (4) the mapping unit test asserted the
+  wrong JSON path (`mapping["dynamic"]` instead of
+  `mapping["mappings"]["dynamic"]` — a test bug, not an engine
+  bug); (5) clippy `type_complexity` ×2 (type aliases),
+  `for_kv_map`, dead-code `results` helper and a
+  `while_let_loop` in the Step 11 tests; (6) the 6 ES methods
+  were missing from the `MoleculeApi` interface in
+  `src/shared/ipc.ts` (8 typecheck errors); (7) ureq 3's typed
+  request builders (GET/DELETE `WithoutBody` vs PUT/POST
+  `WithBody`) and `StatusCode` vs `u16` handling.
+- **What could NOT be verified:** any live-cluster behaviour —
+  Docker is not available in this sandbox, so no real
+  Elasticsearch/OpenSearch cluster ran here; the provider was
+  tested only against loopback stub HTTP servers (same approach
+  as Steps 7/8). Live-cluster verification (Model B `docker
+  compose up`, real indexing, real degrade behaviour, real
+  cold-start/RSS/index-size measurements for the S-18
+  ceilings) is pending on the user's Fedora host — the exact
+  host steps are in the Step 11 doc §7. Real-ES fuzzy matching
+  and phrase scoring are likewise unverified (stub-approximated
+  only). No S-18 figure is published as fact; all ceilings
+  remain unmeasured.
+- **Open items from Step 11 (not decided here):** OPEN-11-1 —
+  licence sign-off: (a) ship Model B with Elasticsearch 9.5.7
+  under Elastic Licence 2.0, or (b) switch Model B to
+  OpenSearch 3.10.1 under Apache 2.0; OPEN-11-2 — live-cluster
+  verification on the host (compose up, real indexing, real
+  degrade, S-18 measurements). OPEN-9-1 unchanged.
+
 ## What is implemented vs explicitly not-implemented
 
 Implemented (real, against the Rust engine): first-admin setup with

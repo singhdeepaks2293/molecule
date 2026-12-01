@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn es_mapping_json_is_strict_and_versioned() {
         let mapping: Value = serde_json::from_str(&es_mapping_json()).unwrap();
-        assert_eq!(mapping["dynamic"], "strict");
+        assert_eq!(mapping["mappings"]["dynamic"], "strict");
         assert_eq!(mapping["settings"]["number_of_shards"], 1);
         assert_eq!(mapping["settings"]["number_of_replicas"], 0);
         assert_eq!(mapping["mappings"]["properties"]["title"]["type"], "text");

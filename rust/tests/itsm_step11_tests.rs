@@ -180,13 +180,6 @@ impl Rpc {
         self.ok("search.query", p)
     }
 
-    fn results(&mut self, session: &str, query: &str) -> Vec<Value> {
-        self.search(session, json!({"query": query}))["results"]
-            .as_array()
-            .unwrap()
-            .clone()
-    }
-
     fn status(&mut self, session: &str) -> Value {
         self.ok("search.status", json!({"sessionId": session}))
     }
@@ -415,10 +408,7 @@ fn handle_stub(st: &mut StubState, method: &str, path: &str, body: &str) -> (u16
     if method == "POST" && path == "/_bulk" {
         let mut items = Vec::new();
         let mut lines = body.lines();
-        loop {
-            let Some(action_line) = lines.next() else {
-                break;
-            };
+        while let Some(action_line) = lines.next() {
             if action_line.trim().is_empty() {
                 continue;
             }
