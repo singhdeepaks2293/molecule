@@ -431,6 +431,32 @@ fn valid_form_key(key: &str) -> Result<String, ApiError> {
     Ok(k)
 }
 
+/// Record ids (catalog items, CMDB classes, SLA policies/calendars):
+/// the same shape as the seeded ids (`cat-vlan`,
+/// `sla-incident-default`, `wireless-controller`) — lowercase
+/// letters, digits, hyphens, and underscores, starting with a
+/// letter. Form-field keys stay on the stricter `valid_form_key`
+/// (no hyphens), because they are referenced as JSON keys.
+fn valid_id(id: &str) -> Result<String, ApiError> {
+    let k = id.trim().to_lowercase();
+    if k.is_empty()
+        || k.len() > 64
+        || !k
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false)
+        || !k
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(ApiError::validation(format!(
+            "Id '{id}' must start with a lowercase letter and contain only lowercase letters, digits, hyphens, and underscores (max 64 chars)"
+        )));
+    }
+    Ok(k)
+}
+
 fn validate_form_fields(params: &Value, key: &str) -> Result<Vec<Value>, ApiError> {
     let Some(v) = params.get(key) else {
         return Ok(Vec::new());
@@ -1764,7 +1790,7 @@ pub fn create_problem(engine: &Engine, params: &Value) -> Result<Value, ApiError
             &id,
             &ctx,
             params,
-            json!({"number": number, "title": title, "lifecycleState": "new"}),
+            json!({"number": number, "lifecycleState": "new"}),
         )?;
         Ok((id, number))
     })?;
@@ -1835,7 +1861,7 @@ pub fn create_problem_from_incidents(engine: &Engine, params: &Value) -> Result<
             &id,
             &ctx,
             params,
-            json!({"number": row.number, "title": title, "lifecycleState": "new", "linkedIncidentIds": incident_ids}),
+            json!({"number": row.number, "lifecycleState": "new", "linkedIncidentIds": incident_ids}),
         )?;
         Ok(id)
     })?;
@@ -3440,7 +3466,7 @@ pub fn list_catalog_categories(engine: &Engine, params: &Value) -> Result<Value,
 
 pub fn create_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.catalog.create", Some(PERM_CATALOG_WRITE))?;
-    let id = valid_form_key(p_str(params, "id")?)?;
+    let id = valid_id(p_str(params, "id")?)?;
     let name = valid_text(p_str(params, "name")?, "name", 200)?;
     let description = valid_text(
         p_opt_str(params, "description").unwrap_or(""),
@@ -3573,7 +3599,7 @@ pub fn create_catalog_item(engine: &Engine, params: &Value) -> Result<Value, Api
             &id2,
             &ctx,
             params,
-            json!({"itemId": id2, "version": 1, "name": name}),
+            json!({"itemId": id2, "version": 1}),
         )?;
         Ok(())
     })?;
@@ -3652,7 +3678,7 @@ pub fn update_catalog_item(engine: &Engine, params: &Value) -> Result<Value, Api
             &id,
             &ctx,
             params,
-            json!({"itemId": id, "version": new_version, "name": name}),
+            json!({"itemId": id, "version": new_version}),
         )?;
         Ok(())
     })?;
@@ -3917,7 +3943,7 @@ pub fn create_request(engine: &Engine, params: &Value) -> Result<Value, ApiError
             &id,
             &ctx,
             params,
-            json!({"number": number, "title": title, "catalogItemId": catalog_item.as_ref().map(|i| i.id.clone()), "requesterId": requester_id}),
+            json!({"number": number, "catalogItemId": catalog_item.as_ref().map(|i| i.id.clone()), "requesterId": requester_id}),
         )?;
         Ok(id)
     })?;
@@ -4966,7 +4992,7 @@ pub fn get_cmdb_class(engine: &Engine, params: &Value) -> Result<Value, ApiError
 
 pub fn create_cmdb_class(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.cmdb.createClass", Some(PERM_CMDB_WRITE))?;
-    let class_name = valid_form_key(p_str(params, "className")?)?;
+    let class_name = valid_id(p_str(params, "className")?)?;
     let parent_class = match p_opt_str(params, "parentClass") {
         Some(p) => {
             let parent = load_cmdb_class(&engine.conn, p)?;
@@ -5455,7 +5481,7 @@ pub fn create_ci(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &id,
             &ctx,
             params,
-            json!({"number": number, "ciClass": ci_class, "name": name, "status": status}),
+            json!({"number": number, "ciClass": ci_class, "status": status}),
         )?;
         Ok(id)
     })?;
@@ -6380,8 +6406,27 @@ pub fn cmdb_blast_radius(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         }
         frontier = next;
     }
-    if !frontier.is_empty() {
-        partial = true;
+    // Partial only when a frontier node actually has a further
+    // downstream dependent we have NOT included (a frontier of
+    // leaf nodes is complete, not partial).
+    for ci in &frontier {
+        let mut stmt = engine
+            .conn
+            .prepare("SELECT from_ci_id FROM itsm_cmdb_rels WHERE to_ci_id = ?1 AND rel_type IN ('depends-on', 'hosted-on')")
+            .map_err(ApiError::from)?;
+        let rows = stmt
+            .query_map(params![ci], |r| r.get::<_, String>(0))
+            .map_err(ApiError::from)?;
+        for row in rows {
+            let other = row.map_err(ApiError::from)?;
+            if !seen.contains(&other) {
+                partial = true;
+                break;
+            }
+        }
+        if partial {
+            break;
+        }
     }
     seen.remove(&start.id);
     let mut affected: Vec<Value> = Vec::new();
@@ -7438,7 +7483,7 @@ fn validate_minutes_map(params: &Value, key: &str) -> Result<Value, ApiError> {
 
 pub fn create_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.createPolicy", Some(PERM_SLA_MANAGE))?;
-    let id = valid_form_key(p_str(params, "id")?)?;
+    let id = valid_id(p_str(params, "id")?)?;
     let name = valid_text(p_str(params, "name")?, "name", 200)?;
     let record_type = p_str(params, "recordType")?.to_string();
     if record_type != "incident" && record_type != "request" {
@@ -7748,7 +7793,7 @@ fn validate_holidays(params: &Value) -> Result<Vec<Value>, ApiError> {
 
 pub fn create_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.createCalendar", Some(PERM_SLA_MANAGE))?;
-    let id = valid_form_key(p_str(params, "id")?)?;
+    let id = valid_id(p_str(params, "id")?)?;
     let name = valid_text(p_str(params, "name")?, "name", 200)?;
     let timezone = itsm::valid_timezone(p_str(params, "timezone")?)?;
     let offset_minutes = p_opt_i64(params, "offsetMinutes")
@@ -8793,7 +8838,7 @@ pub fn create_knowledge(engine: &Engine, params: &Value) -> Result<Value, ApiErr
             &id,
             &ctx,
             params,
-            json!({"number": number, "title": title, "category": category}),
+            json!({"number": number, "category": category}),
         )?;
         Ok(id)
     })?;
@@ -9344,4 +9389,113 @@ pub fn delete_knowledge(engine: &Engine, params: &Value) -> Result<Value, ApiErr
         &reason,
     );
     Ok(json!({"id": article.id, "number": article.number, "deleted": true}))
+}
+
+#[cfg(test)]
+mod sla_tests {
+    use super::*;
+
+    fn us_eastern_calendar() -> SlaCalendar {
+        // US Eastern, Mon-Fri 09:00-17:00 local, with the real 2026
+        // DST transitions. No chrono-tz: transitions are explicit.
+        SlaCalendar {
+            id: "cal-us-eastern".to_string(),
+            name: "US Eastern business hours".to_string(),
+            timezone: "America/New_York".to_string(),
+            offset_minutes: -300,
+            dst_transitions_json: serde_json::to_string(&[
+                json!({"at": "2026-03-08T07:00:00Z", "offsetMinutesAfter": -240}),
+                json!({"at": "2026-11-01T06:00:00Z", "offsetMinutesAfter": -300}),
+            ])
+            .unwrap(),
+            working_hours_json: serde_json::to_string(&json!({
+                "1": [540, 1020], "2": [540, 1020], "3": [540, 1020],
+                "4": [540, 1020], "5": [540, 1020],
+            }))
+            .unwrap(),
+            holidays_json: "[]".to_string(),
+            active: true,
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn dst_spring_forward_due_date() {
+        let cal = us_eastern_calendar();
+        // Friday 2026-03-06 11:00 EST (16:00Z). 480 working minutes:
+        // Fri 11:00-17:00 EST = 360 min, then Mon 09:00-11:00 EDT =
+        // 120 min -> Mon 2026-03-09 11:00 EDT = 15:00Z. A fixed-offset
+        // calculation would wrongly give 16:00Z.
+        let start = parse_instant("2026-03-06T16:00:00Z").unwrap();
+        let due = add_working_minutes(&cal, start, 480).unwrap();
+        assert_eq!(due.to_rfc3339(), "2026-03-09T15:00:00+00:00");
+    }
+
+    #[test]
+    fn dst_fall_back_due_date() {
+        let cal = us_eastern_calendar();
+        // Friday 2026-10-30 11:00 EDT (15:00Z). 480 working minutes:
+        // Fri 11:00-17:00 EDT = 360 min, then Mon 09:00-11:00 EST =
+        // 120 min -> Mon 2026-11-02 11:00 EST = 16:00Z. A fixed-offset
+        // calculation would wrongly give 15:00Z.
+        let start = parse_instant("2026-10-30T15:00:00Z").unwrap();
+        let due = add_working_minutes(&cal, start, 480).unwrap();
+        assert_eq!(due.to_rfc3339(), "2026-11-02T16:00:00+00:00");
+    }
+
+    #[test]
+    fn dst_offset_lookup_follows_transitions() {
+        let cal = us_eastern_calendar();
+        assert_eq!(
+            offset_at(&cal, parse_instant("2026-03-08T06:59:00Z").unwrap()),
+            -300
+        );
+        assert_eq!(
+            offset_at(&cal, parse_instant("2026-03-08T07:00:00Z").unwrap()),
+            -240
+        );
+        assert_eq!(
+            offset_at(&cal, parse_instant("2026-11-01T05:59:00Z").unwrap()),
+            -240
+        );
+        assert_eq!(
+            offset_at(&cal, parse_instant("2026-11-01T06:00:00Z").unwrap()),
+            -300
+        );
+    }
+
+    #[test]
+    fn twenty_four_seven_calendar_is_plain_duration() {
+        let cal = SlaCalendar {
+            id: "cal-24x7".to_string(),
+            name: "24x7".to_string(),
+            timezone: "UTC".to_string(),
+            offset_minutes: 0,
+            dst_transitions_json: "[]".to_string(),
+            working_hours_json: "{}".to_string(),
+            holidays_json: "[]".to_string(),
+            active: true,
+            version: 1,
+        };
+        let start = parse_instant("2026-03-06T16:00:00Z").unwrap();
+        let due = add_working_minutes(&cal, start, 60).unwrap();
+        assert_eq!(due.to_rfc3339(), "2026-03-06T17:00:00+00:00");
+        assert_eq!(working_minutes_between(&cal, start, due), 60);
+    }
+
+    #[test]
+    fn holiday_moves_due_date_to_next_working_day() {
+        let mut cal = us_eastern_calendar();
+        cal.holidays_json =
+            serde_json::to_string(&[json!({"date": "2026-03-09", "name": "Company day"})]).unwrap();
+        // Friday 2026-03-06 16:00 EST (21:00Z). 60 working minutes:
+        // Fri has 60 min left (16:00-17:00 EST) -> due Fri 17:00 EST.
+        let start = parse_instant("2026-03-06T21:00:00Z").unwrap();
+        let due = add_working_minutes(&cal, start, 60).unwrap();
+        assert_eq!(due.to_rfc3339(), "2026-03-06T22:00:00+00:00");
+        // 120 working minutes: Fri 60 min, Mon is a holiday, so the
+        // remaining 60 land Tue 09:00-10:00 EDT = 13:00-14:00Z.
+        let due = add_working_minutes(&cal, start, 120).unwrap();
+        assert_eq!(due.to_rfc3339(), "2026-03-10T14:00:00+00:00");
+    }
 }

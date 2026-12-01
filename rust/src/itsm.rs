@@ -440,9 +440,16 @@ pub(crate) fn valid_text(s: &str, field: &str, max_len: usize) -> Result<String,
             "{field} must be at most {max_len} characters"
         )));
     }
-    if t.chars().any(|c| c.is_control()) {
+    // Control characters are rejected — except line breaks and tabs,
+    // which multi-line text legitimately contains (knowledge bodies,
+    // incident descriptions, change plans). A knowledge body that
+    // cannot contain a newline is unusable, and the Step 4
+    // known-error draft builder emits one.
+    if t.chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+    {
         return Err(ApiError::validation(format!(
-            "{field} must not contain control characters"
+            "{field} must not contain control characters (line breaks and tabs are allowed)"
         )));
     }
     Ok(t.to_string())

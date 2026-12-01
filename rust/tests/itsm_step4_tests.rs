@@ -1,0 +1,1251 @@
+//! Integration tests for ITSM Step 4 (problems, service requests,
+//! CMDB, service catalog, SLA, knowledge) over the real stdio NDJSON
+//! JSON-RPC transport. Each test spawns a fresh engine binary with its
+//! own temporary data directory. Users: admin (Admin), op1 (Network
+//! Engineer-Operator), appr1 (Approver), ro1 (Read-Only).
+
+use chrono::{Duration, Utc};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Rpc {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+    dir: std::path::PathBuf,
+}
+
+impl Rpc {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("molecule-step4-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = env!("CARGO_BIN_EXE_molecule-engine");
+        let mut child = Command::new(bin)
+            .env("MOLECULE_DATA_DIR", &dir)
+            .env("MOLECULE_LOG", "error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn molecule-engine");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        Rpc {
+            child,
+            stdin,
+            reader: BufReader::new(stdout),
+            next_id: 1,
+            dir,
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut out = String::new();
+        self.reader.read_line(&mut out).unwrap();
+        assert!(!out.is_empty(), "engine closed stdout unexpectedly");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], id);
+        resp["result"].clone()
+    }
+
+    fn api(&mut self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        let result = self.call(method, params);
+        if result["ok"] == true {
+            Ok(result["data"].clone())
+        } else {
+            Err((
+                result["error"]["code"].as_str().unwrap_or("?").to_string(),
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string(),
+            ))
+        }
+    }
+
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        self.api(method, params)
+            .unwrap_or_else(|e| panic!("{method} expected ok, got error {}: {}", e.0, e.1))
+    }
+
+    fn err(&mut self, method: &str, params: Value) -> (String, String) {
+        match self.api(method, params) {
+            Ok(v) => panic!("{method} expected error, got ok: {v}"),
+            Err(e) => e,
+        }
+    }
+
+    fn first_admin(&mut self) -> String {
+        self.ok(
+            "auth.setupFirstAdmin",
+            json!({"username": "admin", "password": "correct-horse-battery", "enableMfa": false}),
+        );
+        let login = self.ok(
+            "auth.login",
+            json!({"username": "admin", "password": "correct-horse-battery"}),
+        );
+        login["sessionId"].as_str().unwrap().to_string()
+    }
+
+    fn login_as(&mut self, username: &str) -> String {
+        let login = self.ok(
+            "auth.login",
+            json!({"username": username, "password": "correct-horse-battery"}),
+        );
+        login["sessionId"].as_str().unwrap().to_string()
+    }
+
+    fn create_user(&mut self, admin: &str, username: &str, roles: Value) {
+        self.ok(
+            "users.create",
+            json!({"sessionId": admin, "username": username, "password": "correct-horse-battery", "displayName": username, "roles": roles}),
+        );
+    }
+
+    /// admin + op1 (Operator) + appr1 (Approver) + ro1 (Read-Only).
+    fn users(&mut self) -> (String, String, String, String) {
+        let admin = self.first_admin();
+        self.create_user(&admin, "op1", json!(["Network Engineer-Operator"]));
+        self.create_user(&admin, "appr1", json!(["Approver"]));
+        self.create_user(&admin, "ro1", json!(["Read-Only"]));
+        let op = self.login_as("op1");
+        let appr = self.login_as("appr1");
+        let ro = self.login_as("ro1");
+        (admin, op, appr, ro)
+    }
+
+    fn ver(&self, v: &Value) -> i64 {
+        v["version"].as_i64().unwrap()
+    }
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Open window: started an hour ago, ends in three hours.
+fn open_window() -> (String, String) {
+    let now = Utc::now();
+    let fmt = |t: chrono::DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    (fmt(now - Duration::hours(1)), fmt(now + Duration::hours(3)))
+}
+
+fn full_change_params(op: &str) -> Value {
+    let (start, end) = open_window();
+    json!({
+        "sessionId": op,
+        "title": "Replace core firewall rule set",
+        "description": "Tighten ingress rules on the core firewall.",
+        "changeType": "normal",
+        "riskLevel": "medium",
+        "riskAssessment": "Blast radius: core firewall; rollback via saved config.",
+        "impactAssessment": "Brief traffic interruption possible during apply.",
+        "implementationPlan": "1. Backup config. 2. Apply rules. 3. Verify traffic.",
+        "verificationPlan": "Check rule hit counts and test traffic.",
+        "backoutPlan": "Restore the saved config and verify.",
+        "configurationItemIds": ["ci-firewall-core-01"],
+        "scheduledStart": start,
+        "scheduledEnd": end,
+        "windowTimezone": "UTC",
+        "steps": [
+            {"title": "Back up firewall config", "ciId": "ci-firewall-core-01", "action": "backup", "expectedOutcome": "backup stored"},
+            {"title": "Apply new rule set", "ciId": "ci-firewall-core-01", "action": "apply rules", "expectedOutcome": "rules active"}
+        ],
+    })
+}
+
+fn make_incident(rpc: &mut Rpc, op: &str, title: &str) -> Value {
+    rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": title, "description": "Uplink drops every few minutes.", "category": "network.link-down", "impact": 2, "urgency": 2}),
+    )
+}
+
+fn make_problem_from_incidents(rpc: &mut Rpc, op: &str, incidents: &[Value]) -> Value {
+    let ids: Vec<Value> = incidents.iter().map(|i| i["id"].clone()).collect();
+    rpc.ok(
+        "itsm.problem.createFromIncidents",
+        json!({"sessionId": op, "title": "Core link flapping recurs", "description": "Repeated uplink drops.", "ownerId": "op1", "incidentIds": ids}),
+    )
+}
+
+/// Drive a problem to `known-error`: investigating -> root cause ->
+/// known error. Returns the problem.
+fn drive_problem_to_known_error(rpc: &mut Rpc, op: &str, prb: &Value) -> Value {
+    let prb = rpc.ok(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(prb), "toState": "investigating"}),
+    );
+    // recordRootCause moves the problem to root-cause-identified
+    // itself; no separate transition is needed (or legal).
+    let prb = rpc.ok(
+        "itsm.problem.recordRootCause",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "causeCategory": "hardware", "rootCause": "Failing SFP on the core uplink."}),
+    );
+    assert_eq!(prb["lifecycleState"], "root-cause-identified");
+    rpc.ok(
+        "itsm.problem.markKnownError",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "workaround": "Move traffic to the redundant uplink until the SFP is replaced."}),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Problems
+// ---------------------------------------------------------------------------
+
+#[test]
+fn problem_full_lifecycle() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, appr, _ro) = rpc.users();
+    let inc = make_incident(&mut rpc, &op, "Core link flapping");
+    let prb = make_problem_from_incidents(&mut rpc, &op, &[inc]);
+    assert_eq!(prb["number"], "PRB-000001");
+    assert_eq!(prb["lifecycleState"], "new");
+    // Illegal jump: new -> resolved is refused.
+    let (code, _) = rpc.err(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "toState": "resolved"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let prb = drive_problem_to_known_error(&mut rpc, &op, &prb);
+    assert_eq!(prb["lifecycleState"], "known-error");
+    assert_eq!(prb["knownError"], true);
+    // Resolve requires a code, notes, and a verifier who is not the
+    // resolver (SoD: resolver is op1, verifier appr1).
+    let (code, msg) = rpc.err(
+        "itsm.problem.resolve",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "resolutionCode": "known-error", "resolutionNotes": "SFP replaced; link stable for 24h.", "verifiedBy": "op1"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("verifier"), "unexpected message: {msg}");
+    let prb = rpc.ok(
+        "itsm.problem.resolve",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "resolutionCode": "known-error", "resolutionNotes": "SFP replaced; link stable for 24h.", "verifiedBy": "appr1"}),
+    );
+    assert_eq!(prb["lifecycleState"], "resolved");
+    assert_eq!(prb["resolutionCode"], "known-error");
+    let _ = appr;
+    let prb = rpc.ok(
+        "itsm.problem.close",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "reason": "Verified stable; closing."}),
+    );
+    assert_eq!(prb["lifecycleState"], "closed");
+    // Reopen returns to investigating and bumps the count.
+    let prb = rpc.ok(
+        "itsm.problem.reopen",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "reason": "Link flapped again."}),
+    );
+    assert_eq!(prb["lifecycleState"], "investigating");
+    assert_eq!(prb["reopenCount"], 1);
+    let acts = rpc.ok(
+        "itsm.problem.listActivities",
+        json!({"sessionId": op, "id": prb["id"]}),
+    );
+    assert!(acts.as_array().unwrap().len() >= 6);
+}
+
+#[test]
+fn problem_investigation_gates() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    // Manual problem: no owner, no linked incident.
+    let prb = rpc.ok(
+        "itsm.problem.create",
+        json!({"sessionId": op, "title": "Intermittent DNS failures", "description": "DNS lookups time out at random."}),
+    );
+    // No owner: investigation refused.
+    let (code, msg) = rpc.err(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "toState": "investigating"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("owner"), "unexpected message: {msg}");
+    let prb = rpc.ok(
+        "itsm.problem.assign",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "ownerId": "op1"}),
+    );
+    // Owner set but no linked incident and no proactive trigger:
+    // still refused.
+    let (code, msg) = rpc.err(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "toState": "investigating"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("linked incident"), "unexpected message: {msg}");
+    // A documented proactive trigger is the other legal gate.
+    let prb = rpc.ok(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "toState": "investigating", "proactiveTrigger": true}),
+    );
+    assert_eq!(prb["lifecycleState"], "investigating");
+    // Root cause cannot be identified without a root-cause statement.
+    let (code, _) = rpc.err(
+        "itsm.problem.transition",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "toState": "root-cause-identified"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+}
+
+#[test]
+fn problem_known_error_feeds_knowledge() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let inc = make_incident(&mut rpc, &op, "Core link flapping");
+    let prb = make_problem_from_incidents(&mut rpc, &op, &[inc]);
+    let prb = drive_problem_to_known_error(&mut rpc, &op, &prb);
+    let kb = rpc.ok(
+        "itsm.problem.createKnowledgeDraft",
+        json!({"sessionId": op, "id": prb["id"]}),
+    );
+    assert_eq!(kb["state"], "draft");
+    assert_eq!(kb["currentVersion"], 1);
+    assert!(kb["number"].as_str().unwrap().starts_with("KB-"));
+    // The draft is linked to the problem and pre-filled from the
+    // root cause + workaround; nothing auto-publishes.
+    let links = kb["links"].as_array().unwrap();
+    assert!(
+        links
+            .iter()
+            .any(|l| l["targetType"] == "problem" && l["targetId"] == prb["id"]),
+        "draft is not linked to the problem: {links:?}"
+    );
+    assert!(
+        kb["revision"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Failing SFP"),
+        "draft body is not pre-filled from the root cause"
+    );
+}
+
+#[test]
+fn problem_recurrence_counts_linked_incidents() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let inc1 = make_incident(&mut rpc, &op, "Core link flapping (1)");
+    let inc2 = make_incident(&mut rpc, &op, "Core link flapping (2)");
+    let prb = make_problem_from_incidents(&mut rpc, &op, &[inc1.clone(), inc2.clone()]);
+    let rec = rpc.ok(
+        "itsm.problem.recurrence",
+        json!({"sessionId": op, "id": prb["id"]}),
+    );
+    assert_eq!(rec["incidentCount"], 2);
+    let numbers: Vec<&str> = rec["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["number"].as_str().unwrap())
+        .collect();
+    assert!(numbers.contains(&inc1["number"].as_str().unwrap()));
+    assert!(numbers.contains(&inc2["number"].as_str().unwrap()));
+    // Unlink one incident: the count drops.
+    let prb = rpc.ok(
+        "itsm.problem.unlinkIncident",
+        json!({"sessionId": op, "id": prb["id"], "version": rpc.ver(&prb), "incidentId": inc2["id"]}),
+    );
+    let rec = rpc.ok(
+        "itsm.problem.recurrence",
+        json!({"sessionId": op, "id": prb["id"]}),
+    );
+    assert_eq!(rec["incidentCount"], 1);
+    // The incident's own link is kept in sync.
+    let inc2 = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc2["id"]}),
+    );
+    assert_eq!(inc2["linkedProblemId"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------
+// Service requests + catalog
+// ---------------------------------------------------------------------------
+
+#[test]
+fn catalog_seed_and_order_fulfilment() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    // The 10 seeded network catalog items (domain model §3.3).
+    let items = rpc.ok("itsm.catalog.list", json!({"sessionId": op}));
+    let items = items.as_array().unwrap();
+    assert_eq!(items.len(), 10);
+    assert!(items.iter().any(|i| i["id"] == "cat-vlan"));
+    let cats = rpc.ok("itsm.catalog.listCategories", json!({"sessionId": op}));
+    assert!(cats
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["category"] == "network"));
+    // Order a VLAN: answers are validated against the item's form.
+    let (code, msg) = rpc.err(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-vlan", "requestedFields": {"vlan_id": 5000, "vlan_name": "test", "sites": "sw-01"}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("vlan_id"), "unexpected message: {msg}");
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-vlan", "requestedFields": {"vlan_id": 100, "vlan_name": "test-vlan", "sites": "sw-01"}}),
+    );
+    assert_eq!(req["number"], "REQ-000001");
+    assert_eq!(req["lifecycleState"], "submitted");
+    assert_eq!(req["catalogItemId"], "cat-vlan");
+    // Fulfilment is refused while tasks are unfinished.
+    let req = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    assert_eq!(req["lifecycleState"], "triaged");
+    let req = rpc.ok(
+        "itsm.request.startFulfilment",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    assert_eq!(req["lifecycleState"], "in-fulfilment");
+    let tasks = req["fulfilmentTasks"].as_array().unwrap().to_vec();
+    assert_eq!(tasks.len(), 3);
+    let (code, _) = rpc.err(
+        "itsm.request.fulfil",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "fulfilmentEvidence": "done"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // Complete the seeded tasks (in order), each with evidence.
+    let mut req = req;
+    for task in tasks {
+        req = rpc.ok(
+            "itsm.request.updateTask",
+            json!({"sessionId": op, "id": req["id"], "taskId": task["id"], "state": "done", "evidence": "verified on sw-01"}),
+        );
+    }
+    let req = rpc.ok(
+        "itsm.request.fulfil",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "fulfilmentEvidence": "VLAN 100 created on sw-01 and verified present."}),
+    );
+    assert_eq!(req["lifecycleState"], "fulfilled");
+    let req = rpc.ok(
+        "itsm.request.close",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "reason": "Requester confirmed the VLAN works."}),
+    );
+    assert_eq!(req["lifecycleState"], "closed");
+}
+
+#[test]
+fn request_approval_sod_delegation_and_quorum() {
+    let mut rpc = Rpc::new();
+    let (admin, op, appr, _ro) = rpc.users();
+    rpc.create_user(&admin, "appr2", json!(["Approver"]));
+    let appr2 = rpc.login_as("appr2");
+    // The seeded firewall-rule item requires approval (single step,
+    // deciders: role Approver).
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-firewall-rule", "requestedFields": {"source": "10.0.0.0/24", "destination": "10.1.0.5", "service": "443", "action": "allow", "justification": "New service needs inbound 443."}}),
+    );
+    let req = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    let req = rpc.ok(
+        "itsm.request.requestApproval",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    assert_eq!(req["lifecycleState"], "awaiting-approval");
+    let approval = rpc.ok(
+        "itsm.approval.get",
+        json!({"sessionId": appr, "id": req["approvalInstanceId"]}),
+    );
+    assert_eq!(approval["state"], "pending");
+    // SoD: the requester can never approve their own record. The
+    // built-in roles cannot express that (Approver cannot create
+    // requests), so prove it with a custom role holding both
+    // request-write and approval-decide.
+    rpc.ok(
+        "roles.create",
+        json!({"sessionId": admin, "name": "RequesterApprover", "description": "Test role: requester who can also decide.", "permissions": ["itsm.request:read", "itsm.request:write", "itsm.approval:decide"]}),
+    );
+    rpc.create_user(&admin, "both1", json!(["RequesterApprover"]));
+    let both1 = rpc.login_as("both1");
+    rpc.ok(
+        "itsm.catalog.create",
+        json!({"sessionId": admin, "id": "cat-sod-test", "name": "SoD test item", "category": "network", "approvalRequired": true, "policy": {"type": "single", "steps": [{"deciders": {"users": ["both1"]}}]}, "visibleToRoles": ["RequesterApprover"]}),
+    );
+    let own = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": both1, "catalogItemId": "cat-sod-test"}),
+    );
+    let own = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": both1, "id": own["id"], "version": rpc.ver(&own)}),
+    );
+    let own = rpc.ok(
+        "itsm.request.requestApproval",
+        json!({"sessionId": both1, "id": own["id"], "version": rpc.ver(&own)}),
+    );
+    let own_approval = own["approvalInstanceId"].clone();
+    let (code, msg) = rpc.err(
+        "itsm.request.decideApproval",
+        json!({"sessionId": both1, "approvalId": own_approval, "decision": "approve", "reason": "Looks fine."}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+    assert!(msg.contains("requester"), "unexpected message: {msg}");
+    // Delegation records the delegation and decides nothing.
+    let delegated = rpc.ok(
+        "itsm.approval.decide",
+        json!({"sessionId": appr, "approvalId": approval["id"], "delegateTo": "appr2"}),
+    );
+    assert_eq!(delegated["state"], "pending");
+    let req = rpc.ok(
+        "itsm.request.get",
+        json!({"sessionId": op, "id": req["id"]}),
+    );
+    assert_eq!(req["lifecycleState"], "awaiting-approval");
+    // The delegate approves; the request moves to approved.
+    let decided = rpc.ok(
+        "itsm.request.decideApproval",
+        json!({"sessionId": appr2, "approvalId": approval["id"], "decision": "approve", "reason": "Rule reviewed; scope is correct."}),
+    );
+    assert_eq!(decided["state"], "approved");
+    let req = rpc.ok(
+        "itsm.request.get",
+        json!({"sessionId": op, "id": req["id"]}),
+    );
+    assert_eq!(req["lifecycleState"], "approved");
+    // Quorum: 2 steps, threshold 1 — one approval is enough.
+    let req2 = rpc.ok(
+        "itsm.request.create",
+        json!({"sessionId": op, "title": "Uncatalogued network change", "description": "One-off request with no catalog item."}),
+    );
+    let req2 = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": op, "id": req2["id"], "version": rpc.ver(&req2), "uncatalogued": "One-off request with no catalog item; triage accepts it explicitly."}),
+    );
+    let req2 = rpc.ok(
+        "itsm.request.requestApproval",
+        json!({"sessionId": op, "id": req2["id"], "version": rpc.ver(&req2), "policy": {"type": "quorum", "quorumThreshold": 1, "steps": [{"deciders": {"users": ["appr1"]}}, {"deciders": {"users": ["appr2"]}}]}}),
+    );
+    let approval2 = rpc.ok(
+        "itsm.approval.get",
+        json!({"sessionId": appr, "id": req2["approvalInstanceId"]}),
+    );
+    assert_eq!(approval2["state"], "pending");
+    let decided2 = rpc.ok(
+        "itsm.request.decideApproval",
+        json!({"sessionId": appr2, "approvalId": approval2["id"], "decision": "approve", "reason": "Quorum met by one of two.", "stepIndex": 1}),
+    );
+    assert_eq!(decided2["state"], "approved");
+}
+
+#[test]
+fn request_to_change_spawns_controlled_change() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    // A merely-submitted request cannot spawn a change.
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-vlan", "requestedFields": {"vlan_id": 200, "vlan_name": "change-vlan", "sites": "sw-01"}}),
+    );
+    let (code, _) = rpc.err(
+        "itsm.request.createChange",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "changeType": "normal", "riskLevel": "medium"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let req = rpc.ok(
+        "itsm.request.triage",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    let req = rpc.ok(
+        "itsm.request.startFulfilment",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req)}),
+    );
+    assert_eq!(req["lifecycleState"], "in-fulfilment");
+    let ch = rpc.ok(
+        "itsm.request.createChange",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "changeType": "normal", "riskLevel": "medium"}),
+    );
+    // The change came through the normal change-create path: origin
+    // 'request', linked both ways, and NOT pre-approved.
+    assert_eq!(ch["origin"], "request");
+    assert_eq!(ch["linkedRequestIds"], json!([req["id"]]));
+    assert_ne!(ch["approvalState"], "approved");
+    let req = rpc.ok(
+        "itsm.request.get",
+        json!({"sessionId": op, "id": req["id"]}),
+    );
+    assert_eq!(req["linkedChangeId"], ch["id"]);
+}
+
+// ---------------------------------------------------------------------------
+// CMDB
+// ---------------------------------------------------------------------------
+
+fn make_ci(rpc: &mut Rpc, op: &str, class: &str, name: &str, attrs: Value) -> Value {
+    rpc.ok(
+        "itsm.cmdb.createCi",
+        json!({"sessionId": op, "ciClass": class, "name": name, "ownerId": "op1", "attributes": attrs}),
+    )
+}
+
+#[test]
+fn cmdb_ci_lifecycle_relationships_topology() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    // The seeded class tree (D-04 five roots + children).
+    let classes = rpc.ok("itsm.cmdb.listClasses", json!({"sessionId": op}));
+    let classes = classes.as_array().unwrap();
+    assert!(classes.len() >= 24);
+    assert!(classes.iter().any(|c| c["className"] == "switch"));
+    // A custom class under device works; an abstract class cannot be
+    // instantiated.
+    let (code, _) = rpc.err(
+        "itsm.cmdb.createCi",
+        json!({"sessionId": op, "ciClass": "hardware", "name": "abstract hardware"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    rpc.ok(
+        "itsm.cmdb.createClass",
+        json!({"sessionId": _admin, "className": "load-balancer", "displayName": "Load balancer", "parentClass": "device", "description": "Load balancer.", "attributes": [{"key": "vip", "label": "VIP", "type": "ip-address", "required": false}]}),
+    );
+    let sw = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-core-01",
+        json!({"managementIp": "10.0.0.1", "portCount": 48}),
+    );
+    assert_eq!(sw["number"], "CI-000001");
+    assert_eq!(sw["lifecycleState"], "proposed");
+    assert_eq!(sw["status"], "unknown");
+    let rt = make_ci(
+        &mut rpc,
+        &op,
+        "router",
+        "rt-core-01",
+        json!({"managementIp": "10.0.0.2"}),
+    );
+    assert_eq!(rt["number"], "CI-000002");
+    // Hard duplicates are refused at create: same serial + class.
+    let _dup_seed = rpc.ok(
+        "itsm.cmdb.createCi",
+        json!({"sessionId": op, "ciClass": "switch", "name": "sw-dup-seed", "ownerId": "op1", "serialNumber": "SN-1", "attributes": {"managementIp": "10.0.0.9"}}),
+    );
+    let (code, msg) = rpc.err(
+        "itsm.cmdb.createCi",
+        json!({"sessionId": op, "ciClass": "switch", "name": "sw-core-02", "ownerId": "op1", "serialNumber": "SN-1", "attributes": {"managementIp": "10.0.0.3"}}),
+    );
+    assert_eq!(code, "CONFLICT");
+    assert!(msg.contains("serial"), "unexpected message: {msg}");
+    // Relationship: router depends-on switch. A cycle is refused.
+    let rel = rpc.ok(
+        "itsm.cmdb.addRelationship",
+        json!({"sessionId": op, "fromCiId": rt["id"], "toCiId": sw["id"], "type": "depends-on"}),
+    );
+    assert_eq!(rel["type"], "depends-on");
+    let (code, msg) = rpc.err(
+        "itsm.cmdb.addRelationship",
+        json!({"sessionId": op, "fromCiId": sw["id"], "toCiId": rt["id"], "type": "depends-on"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("cycle"), "unexpected message: {msg}");
+    // Topology from the switch reaches the router; blast radius from
+    // the switch lists the router as a downstream dependent.
+    let topo = rpc.ok(
+        "itsm.cmdb.topology",
+        json!({"sessionId": op, "ciId": sw["id"], "direction": "both", "depth": 3}),
+    );
+    assert_eq!(topo["partial"], false);
+    let nodes: Vec<&str> = topo["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["number"].as_str().unwrap())
+        .collect();
+    assert!(nodes.contains(&"CI-000002"));
+    let blast = rpc.ok(
+        "itsm.cmdb.blastRadius",
+        json!({"sessionId": op, "ciId": sw["id"]}),
+    );
+    assert_eq!(blast["partial"], false);
+    assert_eq!(blast["affectedCount"], 1);
+    assert_eq!(blast["affected"][0]["number"], "CI-000002");
+    // Lifecycle: proposed -> active (owner already set), active ->
+    // maintenance (reason required), maintenance -> active (status
+    // re-confirmed).
+    let (code, _) = rpc.err(
+        "itsm.cmdb.transitionCi",
+        json!({"sessionId": op, "id": sw["id"], "version": rpc.ver(&sw), "toState": "maintenance"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let sw = rpc.ok(
+        "itsm.cmdb.transitionCi",
+        json!({"sessionId": op, "id": sw["id"], "version": rpc.ver(&sw), "toState": "active"}),
+    );
+    assert_eq!(sw["lifecycleState"], "active");
+    let sw = rpc.ok(
+        "itsm.cmdb.transitionCi",
+        json!({"sessionId": op, "id": sw["id"], "version": rpc.ver(&sw), "toState": "maintenance", "reason": "Firmware upgrade window."}),
+    );
+    assert_eq!(sw["lifecycleState"], "maintenance");
+    let sw = rpc.ok(
+        "itsm.cmdb.transitionCi",
+        json!({"sessionId": op, "id": sw["id"], "version": rpc.ver(&sw), "toState": "active", "status": "operational"}),
+    );
+    assert_eq!(sw["lifecycleState"], "active");
+    assert_eq!(sw["status"], "operational");
+}
+
+#[test]
+fn cmdb_reconciliation_never_overwrites() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let sw = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-core-01",
+        json!({"managementIp": "10.0.0.1", "portCount": 48}),
+    );
+    // Same serial, different management IP: a match, a conflict, and
+    // the local value is NOT silently overwritten.
+    let out = rpc.ok(
+        "itsm.cmdb.reconcileCandidate",
+        json!({"sessionId": op, "ciClass": "switch", "name": "sw-core-01", "source": "discovery-x", "serialNumber": "SN-9", "attributes": {"managementIp": "10.0.0.2", "portCount": 48}}),
+    );
+    // First set the serial on the existing CI so the serial rule can
+    // match: update is not available for serial, so reconcile by
+    // management IP + class instead — covered below. This call has no
+    // matching identity, so it creates.
+    assert_eq!(out["outcome"], "created");
+    // Now reconcile the same switch by management IP + class with a
+    // conflicting port count: match, conflict, local value kept.
+    let out = rpc.ok(
+        "itsm.cmdb.reconcileCandidate",
+        json!({"sessionId": op, "ciClass": "switch", "name": "sw-core-01", "source": "discovery-x", "attributes": {"managementIp": "10.0.0.1", "portCount": 24}}),
+    );
+    assert_eq!(out["outcome"], "matched");
+    assert_eq!(out["matchRule"], "management-ip+class");
+    assert_eq!(out["conflictsCreated"], 1);
+    let ci = rpc.ok("itsm.cmdb.getCi", json!({"sessionId": op, "id": sw["id"]}));
+    assert_eq!(ci["attributes"]["portCount"], 48);
+    assert_eq!(ci["confidence"], "single-source");
+    let conflicts = rpc.ok(
+        "itsm.cmdb.listReconConflicts",
+        json!({"sessionId": op, "ciId": sw["id"], "state": "open"}),
+    );
+    let conflicts = conflicts.as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["attribute"], "portCount");
+    // Resolve in favour of the incoming value: a human decision
+    // applies it.
+    let resolved = rpc.ok(
+        "itsm.cmdb.resolveReconConflict",
+        json!({"sessionId": op, "conflictId": conflicts[0]["id"], "chosenSource": "incoming", "reason": "Discovery count is authoritative for this site."}),
+    );
+    assert_eq!(resolved["state"], "resolved");
+    let ci = rpc.ok("itsm.cmdb.getCi", json!({"sessionId": op, "id": sw["id"]}));
+    assert_eq!(ci["attributes"]["portCount"], 24);
+}
+
+#[test]
+fn cmdb_dependency_conflict_blocks_change() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let sw = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-core-01",
+        json!({"managementIp": "10.0.0.1"}),
+    );
+    let srv = make_ci(
+        &mut rpc,
+        &op,
+        "physical-server",
+        "srv-app-01",
+        json!({"managementIp": "10.0.1.1"}),
+    );
+    rpc.ok(
+        "itsm.cmdb.addRelationship",
+        json!({"sessionId": op, "fromCiId": srv["id"], "toCiId": sw["id"], "type": "depends-on"}),
+    );
+    // Overlapping changes on the switch and on the server that
+    // depends on it.
+    let mut p1 = full_change_params(&op);
+    p1["configurationItemIds"] = json!([sw["id"]]);
+    let ch1 = rpc.ok("itsm.change.create", p1);
+    let mut p2 = full_change_params(&op);
+    p2["title"] = json!("Patch application server");
+    p2["configurationItemIds"] = json!([srv["id"]]);
+    let ch2 = rpc.ok("itsm.change.create", p2);
+    let checked = rpc.ok(
+        "itsm.change.checkConflicts",
+        json!({"sessionId": op, "id": ch2["id"]}),
+    );
+    let conflicts = checked["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c["kind"] == "ci-dependency-overlap"),
+        "expected a ci-dependency-overlap conflict, got: {conflicts:?}"
+    );
+    assert_eq!(checked["blocked"], true);
+    // A change on an unrelated CI does not produce that conflict.
+    let other = make_ci(
+        &mut rpc,
+        &op,
+        "router",
+        "rt-edge-01",
+        json!({"managementIp": "10.0.2.1"}),
+    );
+    let mut p3 = full_change_params(&op);
+    p3["title"] = json!("Patch edge router");
+    p3["configurationItemIds"] = json!([other["id"]]);
+    let ch3 = rpc.ok("itsm.change.create", p3);
+    let checked3 = rpc.ok(
+        "itsm.change.checkConflicts",
+        json!({"sessionId": op, "id": ch3["id"]}),
+    );
+    let conflicts3 = checked3["conflicts"].as_array().unwrap();
+    assert!(
+        !conflicts3
+            .iter()
+            .any(|c| c["kind"] == "ci-dependency-overlap"),
+        "unexpected ci-dependency-overlap for an unrelated CI: {conflicts3:?}"
+    );
+    let _ = ch1;
+}
+
+// ---------------------------------------------------------------------------
+// SLA
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sla_evaluate_breach_and_warning() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    // Seeded policy: sla-incident-default, P1 response 15 min on the
+    // 24x7 calendar, warning at 75%.
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "P1 outage", "description": "Core down.", "category": "network.link-down", "impact": 1, "urgency": 1}),
+    );
+    assert_eq!(inc["priority"], "P1");
+    let created = inc["createdAt"].as_str().unwrap().to_string();
+    let created_dt = chrono::DateTime::parse_from_rfc3339(&created)
+        .unwrap()
+        .with_timezone(&Utc);
+    let at = |mins: i64| {
+        (created_dt + Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    // 12 minutes in: 80% of the 15-minute response target -> warning.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"], "asOf": at(12)}),
+    );
+    let response = eval["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["target"] == "response")
+        .unwrap();
+    assert_eq!(response["state"], "warning");
+    assert_eq!(response["targetMinutes"], 15);
+    // 16 minutes in: past the target -> breached.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"], "asOf": at(16)}),
+    );
+    let response = eval["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["target"] == "response")
+        .unwrap();
+    assert_eq!(response["state"], "breached");
+    // The breach is stored on the incident and in evaluations.
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert_eq!(inc["responseBreached"], true);
+    assert!(inc["responseDueAt"].as_str().is_some());
+    let evals = rpc.ok(
+        "itsm.sla.listEvaluations",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"], "state": "breached"}),
+    );
+    assert_eq!(evals.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn sla_no_policy_applies() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    // With the default incident policy deactivated, no policy applies
+    // and evaluation says so honestly instead of inventing deadlines.
+    rpc.ok(
+        "itsm.sla.deactivatePolicy",
+        json!({"sessionId": admin, "id": "sla-incident-default"}),
+    );
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "No-policy incident", "description": "No SLA scope matches.", "category": "other", "impact": 4, "urgency": 4}),
+    );
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["slaPolicyId"], Value::Null);
+    assert_eq!(eval["targets"].as_array().unwrap().len(), 0);
+    assert!(eval["note"].as_str().unwrap().contains("no SLA applies"));
+}
+
+#[test]
+fn sla_pause_resume_stops_clock() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "P1 outage", "description": "Core down.", "category": "network.link-down", "impact": 1, "urgency": 1}),
+    );
+    rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    let paused = rpc.ok(
+        "itsm.sla.pause",
+        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"], "reason": "Waiting on the vendor."}),
+    );
+    assert_eq!(paused["slaPaused"], true);
+    let evals = rpc.ok(
+        "itsm.sla.listEvaluations",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert!(
+        evals
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["pauseStartedAt"].as_str().is_some()),
+        "pause start was not recorded on the evaluations: {evals:?}"
+    );
+    let resumed = rpc.ok(
+        "itsm.sla.resume",
+        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(resumed["slaPaused"], false);
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert_eq!(inc["slaPaused"], false);
+    // A second resume with no pause is refused, not silently ok.
+    let (code, _) = rpc.err(
+        "itsm.sla.resume",
+        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn knowledge_publish_sod_and_revisions() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, appr, _ro) = rpc.users();
+    let kb = rpc.ok(
+        "itsm.knowledge.create",
+        json!({"sessionId": op, "title": "How to replace a core SFP", "body": "1. Move traffic. 2. Replace. 3. Verify.", "category": "network"}),
+    );
+    assert_eq!(kb["state"], "draft");
+    assert_eq!(kb["currentVersion"], 1);
+    // Editing creates a new revision; v1 is retained.
+    let kb = rpc.ok(
+        "itsm.knowledge.update",
+        json!({"sessionId": op, "id": kb["id"], "body": "1. Move traffic. 2. Replace. 3. Verify. 4. Monitor 24h."}),
+    );
+    assert_eq!(kb["currentVersion"], 2);
+    assert_eq!(kb["state"], "draft");
+    let revs = rpc.ok(
+        "itsm.knowledge.listRevisions",
+        json!({"sessionId": op, "id": kb["id"]}),
+    );
+    assert_eq!(revs.as_array().unwrap().len(), 2);
+    // Publish requires review first.
+    let (code, _) = rpc.err(
+        "itsm.knowledge.publish",
+        json!({"sessionId": op, "id": kb["id"], "reviewerId": "appr1"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let kb = rpc.ok(
+        "itsm.knowledge.submitForReview",
+        json!({"sessionId": op, "id": kb["id"]}),
+    );
+    assert_eq!(kb["state"], "review");
+    // SoD: the author (op1) cannot be the reviewer.
+    let (code, msg) = rpc.err(
+        "itsm.knowledge.publish",
+        json!({"sessionId": op, "id": kb["id"], "reviewerId": "op1"}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+    assert!(msg.contains("reviewer"), "unexpected message: {msg}");
+    let kb = rpc.ok(
+        "itsm.knowledge.publish",
+        json!({"sessionId": op, "id": kb["id"], "reviewerId": "appr1"}),
+    );
+    assert_eq!(kb["state"], "published");
+    let _ = appr;
+    // Feedback counts only on published articles.
+    let kb = rpc.ok(
+        "itsm.knowledge.addFeedback",
+        json!({"sessionId": op, "id": kb["id"], "helpful": true}),
+    );
+    assert_eq!(kb["helpfulVotes"], 1);
+    assert_eq!(kb["notHelpfulVotes"], 0);
+    let kb = rpc.ok(
+        "itsm.knowledge.expire",
+        json!({"sessionId": op, "id": kb["id"]}),
+    );
+    assert_eq!(kb["state"], "expired");
+}
+
+#[test]
+fn knowledge_approval_gated_publish() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, appr, _ro) = rpc.users();
+    let kb = rpc.ok(
+        "itsm.knowledge.create",
+        json!({"sessionId": op, "title": "Firewall change runbook", "body": "Steps.", "category": "network"}),
+    );
+    let kb = rpc.ok(
+        "itsm.knowledge.submitForReview",
+        json!({"sessionId": op, "id": kb["id"]}),
+    );
+    // Request an approval instance; publishing with a non-approved
+    // instance is refused, and without one the publish is SoD-only.
+    let approval = rpc.ok(
+        "itsm.knowledge.requestApproval",
+        json!({"sessionId": op, "id": kb["id"], "policy": {"type": "single", "steps": [{"deciders": {"roles": ["Approver"]}}]}}),
+    );
+    let (code, _) = rpc.err(
+        "itsm.knowledge.publish",
+        json!({"sessionId": op, "id": kb["id"], "reviewerId": "appr1", "approvalId": approval["id"]}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    rpc.ok(
+        "itsm.approval.decide",
+        json!({"sessionId": appr, "approvalId": approval["id"], "decision": "approve", "reason": "Accurate runbook."}),
+    );
+    let kb = rpc.ok(
+        "itsm.knowledge.publish",
+        json!({"sessionId": op, "id": kb["id"], "reviewerId": "appr1", "approvalId": approval["id"]}),
+    );
+    assert_eq!(kb["state"], "published");
+}
+
+// ---------------------------------------------------------------------------
+// Custom fields (D-06 network types)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn custom_field_network_types() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let inc = make_incident(&mut rpc, &op, "Core link flapping");
+    let prb = make_problem_from_incidents(&mut rpc, &op, &[inc]);
+    for (key, field_type) in [
+        ("mgmt_ip", "ip-address"),
+        ("subnet", "subnet"),
+        ("mac", "mac-address"),
+        ("host", "hostname"),
+        ("peer_ci", "ci-reference"),
+    ] {
+        rpc.ok(
+            "itsm.customField.createDefinition",
+            json!({"sessionId": admin, "recordType": "problem", "key": key, "label": key, "fieldType": field_type}),
+        );
+    }
+    // setCustomFieldValue returns the normalised value and bumps the
+    // record version (optimistic concurrency: pass the fresh version).
+    let set = |rpc: &mut Rpc, key: &str, value: Value| {
+        let prb = rpc.ok(
+            "itsm.problem.get",
+            json!({"sessionId": op, "id": prb["id"]}),
+        );
+        rpc.ok(
+            "itsm.cmdb.setCustomFieldValue",
+            json!({"sessionId": op, "recordType": "problem", "recordId": prb["id"], "key": key, "value": value, "version": rpc.ver(&prb)}),
+        )["value"]
+        .clone()
+    };
+    // Valid values, with normalisation.
+    assert_eq!(set(&mut rpc, "mgmt_ip", json!("10.0.0.1")), "10.0.0.1");
+    assert_eq!(set(&mut rpc, "subnet", json!("10.0.0.5/24")), "10.0.0.0/24");
+    assert_eq!(
+        set(&mut rpc, "mac", json!("AA-BB-CC-DD-EE-FF")),
+        "aa:bb:cc:dd:ee:ff"
+    );
+    assert_eq!(
+        set(&mut rpc, "host", json!("sw-core-01.example.net.")),
+        "sw-core-01.example.net"
+    );
+    // Invalid values are refused, never stored.
+    for (key, bad) in [
+        ("mgmt_ip", "999.1.1.1"),
+        ("mgmt_ip", "010.0.0.1"),
+        ("subnet", "10.0.0.0/33"),
+        ("mac", "zz:bb:cc:dd:ee:ff"),
+        ("host", "not a host!"),
+    ] {
+        let prb = rpc.ok(
+            "itsm.problem.get",
+            json!({"sessionId": op, "id": prb["id"]}),
+        );
+        let (code, _) = rpc.err(
+            "itsm.cmdb.setCustomFieldValue",
+            json!({"sessionId": op, "recordType": "problem", "recordId": prb["id"], "key": key, "value": bad, "version": rpc.ver(&prb)}),
+        );
+        assert_eq!(
+            code, "VALIDATION_FAILED",
+            "expected {key}={bad} to be refused"
+        );
+    }
+    // A ci-reference must name a real CI.
+    let prb = rpc.ok(
+        "itsm.problem.get",
+        json!({"sessionId": op, "id": prb["id"]}),
+    );
+    let (code, _) = rpc.err(
+        "itsm.cmdb.setCustomFieldValue",
+        json!({"sessionId": op, "recordType": "problem", "recordId": prb["id"], "key": "peer_ci", "value": "CI-999999", "version": rpc.ver(&prb)}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let ci = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-core-01",
+        json!({"managementIp": "10.0.0.1"}),
+    );
+    assert_eq!(set(&mut rpc, "peer_ci", json!(ci["id"])), ci["id"]);
+}
+
+// ---------------------------------------------------------------------------
+// Permissions (D-01, Step 4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn permissions_step4() {
+    let mut rpc = Rpc::new();
+    let (admin, op, appr, ro) = rpc.users();
+    // Read-Only and Approver cannot write problems; Operator can.
+    for sess in [&ro, &appr] {
+        let (code, _) = rpc.err(
+            "itsm.problem.create",
+            json!({"sessionId": sess, "title": "Nope", "description": "No write permission."}),
+        );
+        assert_eq!(code, "PERMISSION_DENIED");
+    }
+    let prb = rpc.ok(
+        "itsm.problem.create",
+        json!({"sessionId": op, "title": "Operator problem", "description": "Written by the operator."}),
+    );
+    // Read-Only can read problems, catalog, and SLA policies.
+    let got = rpc.ok(
+        "itsm.problem.get",
+        json!({"sessionId": ro, "id": prb["id"]}),
+    );
+    assert_eq!(got["number"], prb["number"]);
+    let items = rpc.ok("itsm.catalog.list", json!({"sessionId": ro}));
+    assert_eq!(items.as_array().unwrap().len(), 10);
+    let pols = rpc.ok("itsm.sla.listPolicies", json!({"sessionId": ro}));
+    assert_eq!(pols.as_array().unwrap().len(), 2);
+    // Operator cannot manage SLA policies or catalog items (Admin-only).
+    let (code, _) = rpc.err(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": op, "id": "sla-test", "name": "Test", "recordType": "incident", "calendarId": "cal-24x7"}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+    let (code, _) = rpc.err(
+        "itsm.catalog.create",
+        json!({"sessionId": op, "id": "cat-test", "name": "Test", "category": "network"}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+    // Admin can.
+    let pol = rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-test", "name": "Test", "recordType": "incident", "calendarId": "cal-24x7", "responseMinutes": {"P1": 30}}),
+    );
+    assert_eq!(pol["id"], "sla-test");
+    // Approver holds itsm.approval:decide (OPEN-3) but no incident read
+    // (OPEN-8, still open).
+    let (code, _) = rpc.err(
+        "itsm.incident.get",
+        json!({"sessionId": appr, "id": "INC-000001"}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+}
+
+// ---------------------------------------------------------------------------
+// Outbox: Step 4 events carry ids/states/codes only, no free text
+// ---------------------------------------------------------------------------
+
+#[test]
+fn outbox_step4_events_no_free_text() {
+    let mut rpc = Rpc::new();
+    let (_admin, op, _appr, _ro) = rpc.users();
+    let inc = make_incident(&mut rpc, &op, "Core link flapping");
+    let prb = make_problem_from_incidents(&mut rpc, &op, &[inc]);
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-vlan", "requestedFields": {"vlan_id": 100, "vlan_name": "test-vlan", "sites": "sw-01"}}),
+    );
+    let outbox = rpc.ok("itsm.outbox.list", json!({"sessionId": op, "limit": 50}));
+    let events = outbox.as_array().unwrap();
+    let find = |name: &str| {
+        events
+            .iter()
+            .find(|e| e["event_type"] == name)
+            .unwrap_or_else(|| panic!("event {name} not on the outbox: {events:?}"))
+            .clone()
+    };
+    let created = find("itsm.problem.created");
+    assert_eq!(created["entity"]["id"], prb["id"]);
+    let payload = created["payload"].clone();
+    assert!(
+        payload.get("title").is_none(),
+        "problem payload carries free text: {payload}"
+    );
+    assert_eq!(payload["number"], prb["number"]);
+    let req_created = find("itsm.request.created");
+    assert_eq!(req_created["entity"]["id"], req["id"]);
+    let payload = req_created["payload"].clone();
+    assert!(
+        payload.get("title").is_none(),
+        "request payload carries free text: {payload}"
+    );
+    // No payload anywhere on the outbox carries a secret-shaped key.
+    for e in events {
+        let p = e["payload"].clone();
+        for k in ["password", "token", "secret", "apiKey"] {
+            assert!(p.get(k).is_none(), "payload carries {k}: {p}");
+        }
+    }
+}

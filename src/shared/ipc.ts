@@ -283,6 +283,22 @@ export const PERMISSIONS = [
   "itsm.change:verify",
   "itsm.custom-fields:manage",
   "itsm.record:delete",
+  // ITSM Step 4 — problems, requests, CMDB, catalog, SLA, knowledge,
+  // generic approvals (rust/src/itsm_step4.rs, migration v4). Minimal
+  // additive set per D-01; see MOLECULE_ITSM_PERMISSION_MATRIX.md.
+  "itsm.problem:read",
+  "itsm.problem:write",
+  "itsm.request:read",
+  "itsm.request:write",
+  "itsm.cmdb:read",
+  "itsm.cmdb:write",
+  "itsm.catalog:read",
+  "itsm.catalog:write",
+  "itsm.sla:read",
+  "itsm.sla:manage",
+  "itsm.knowledge:read",
+  "itsm.knowledge:write",
+  "itsm.approval:decide",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -709,7 +725,112 @@ export type MoleculeMethod =
   | "itsm.change.listTemplates"
   | "itsm.change.getTemplate"
   | "itsm.change.deactivateTemplate"
-  | "itsm.change.delete";
+  | "itsm.change.delete"
+  // ITSM Step 4 — native problems, service requests, catalog, CMDB,
+  // SLA, knowledge, generic approvals (rust/src/itsm_step4.rs,
+  // migration v4). 102 methods, additive under apiVersion "1".
+  | "itsm.approval.list"
+  | "itsm.approval.get"
+  | "itsm.approval.decide"
+  | "itsm.approval.revoke"
+  | "itsm.problem.list"
+  | "itsm.problem.get"
+  | "itsm.problem.create"
+  | "itsm.problem.createFromIncidents"
+  | "itsm.problem.update"
+  | "itsm.problem.transition"
+  | "itsm.problem.resolve"
+  | "itsm.problem.close"
+  | "itsm.problem.reopen"
+  | "itsm.problem.cancel"
+  | "itsm.problem.assign"
+  | "itsm.problem.recordRootCause"
+  | "itsm.problem.markKnownError"
+  | "itsm.problem.addWorkaround"
+  | "itsm.problem.linkIncident"
+  | "itsm.problem.unlinkIncident"
+  | "itsm.problem.recurrence"
+  | "itsm.problem.addActionItem"
+  | "itsm.problem.updateActionItem"
+  | "itsm.problem.addEvidence"
+  | "itsm.problem.linkChange"
+  | "itsm.problem.addComment"
+  | "itsm.problem.listActivities"
+  | "itsm.problem.delete"
+  | "itsm.problem.createKnowledgeDraft"
+  | "itsm.request.list"
+  | "itsm.request.get"
+  | "itsm.request.create"
+  | "itsm.request.transition"
+  | "itsm.request.triage"
+  | "itsm.request.requestApproval"
+  | "itsm.request.decideApproval"
+  | "itsm.request.startFulfilment"
+  | "itsm.request.updateTask"
+  | "itsm.request.fulfil"
+  | "itsm.request.close"
+  | "itsm.request.reopen"
+  | "itsm.request.cancel"
+  | "itsm.request.addComment"
+  | "itsm.request.addAttachment"
+  | "itsm.request.listAttachments"
+  | "itsm.request.listActivities"
+  | "itsm.request.delete"
+  | "itsm.request.createChange"
+  | "itsm.catalog.list"
+  | "itsm.catalog.get"
+  | "itsm.catalog.listCategories"
+  | "itsm.catalog.create"
+  | "itsm.catalog.update"
+  | "itsm.catalog.deactivate"
+  | "itsm.catalog.activate"
+  | "itsm.catalog.order"
+  | "itsm.cmdb.listClasses"
+  | "itsm.cmdb.getClass"
+  | "itsm.cmdb.createClass"
+  | "itsm.cmdb.listCis"
+  | "itsm.cmdb.getCi"
+  | "itsm.cmdb.createCi"
+  | "itsm.cmdb.updateCi"
+  | "itsm.cmdb.transitionCi"
+  | "itsm.cmdb.deleteCi"
+  | "itsm.cmdb.addRelationship"
+  | "itsm.cmdb.removeRelationship"
+  | "itsm.cmdb.listRelationships"
+  | "itsm.cmdb.topology"
+  | "itsm.cmdb.blastRadius"
+  | "itsm.cmdb.findDuplicates"
+  | "itsm.cmdb.mergeCis"
+  | "itsm.cmdb.reconcileCandidate"
+  | "itsm.cmdb.listReconConflicts"
+  | "itsm.cmdb.resolveReconConflict"
+  | "itsm.cmdb.setCustomFieldValue"
+  | "itsm.sla.listPolicies"
+  | "itsm.sla.getPolicy"
+  | "itsm.sla.createPolicy"
+  | "itsm.sla.updatePolicy"
+  | "itsm.sla.deactivatePolicy"
+  | "itsm.sla.listCalendars"
+  | "itsm.sla.getCalendar"
+  | "itsm.sla.createCalendar"
+  | "itsm.sla.updateCalendar"
+  | "itsm.sla.evaluate"
+  | "itsm.sla.pause"
+  | "itsm.sla.resume"
+  | "itsm.sla.listEvaluations"
+  | "itsm.knowledge.list"
+  | "itsm.knowledge.get"
+  | "itsm.knowledge.create"
+  | "itsm.knowledge.update"
+  | "itsm.knowledge.submitForReview"
+  | "itsm.knowledge.publish"
+  | "itsm.knowledge.requestApproval"
+  | "itsm.knowledge.archive"
+  | "itsm.knowledge.expire"
+  | "itsm.knowledge.addFeedback"
+  | "itsm.knowledge.linkRecord"
+  | "itsm.knowledge.listRevisions"
+  | "itsm.knowledge.delete";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -2217,6 +2338,501 @@ export interface GetChangeTemplateRequest {
 export interface DeactivateChangeTemplateRequest {
   sessionId: string;
   id: string;
+}
+
+
+/**
+ * ITSM Step 4 — native problems, service requests, catalog, CMDB, SLA,
+ * knowledge, generic approvals (rust/src/itsm_step4.rs, migration v4).
+ * All methods are additive under apiVersion "1". The engine is the
+ * authority; this section mirrors `problem_json` / `request_json` /
+ * `catalog_json` / `ci_json` / `policy_json` / `calendar_json` /
+ * `kb_json` / `approval_json` in rust/src/itsm_step4.rs.
+ *
+ * DOCUMENTED BEHAVIOUR / LIMITS (contract §Step 4):
+ * - Numbers are sequential per type (`PRB-`, `REQ-`, `KB-`,
+ *   CI numbers), never reused; `version` starts at 1 and optimistic
+ *   concurrency applies to update/transition/resolve/close/reopen/
+ *   cancel (and setCustomFieldValue), CONFLICT on a stale version.
+ * - `recordRootCause` itself moves a problem to
+ *   `root-cause-identified`; there is no legal transition call after
+ *   it. Problems have NO generic `update` of lifecycle — use
+ *   `transition` / the named actions.
+ * - Requests have NO generic update method (deliberate); transitions
+ *   and the named actions cover it. Requests have NO priority field;
+ *   SLA evaluation for requests uses P3 as the documented default.
+ * - `triage` takes `uncatalogued` as a STRING description, not a
+ *   boolean (a boolean is ignored by the engine's string param
+ *   parser — a wart, not a feature).
+ * - SLA calendars carry a fixed UTC offset plus an explicit
+ *   admin-supplied `dstTransitions` list; with transitions the
+ *   arithmetic is DST-correct across them, without them the calendar
+ *   is honestly fixed-offset (`dst: "fixed-offset"`). No chrono-tz —
+ *   adding it is an open item for user approval, never a silent
+ *   crate change. Working hours are assumed outside the 00:00–04:00
+ *   local window where DST gaps/repeats live.
+ * - CMDB stored relationship types are exactly depends-on,
+ *   hosted-on, connected-to, member-of; `runs` is a derived inverse
+ *   view of hosted-on, never stored. `located-in`, `managed-by`,
+ *   `provides`, `uses`, `redundant-with` are deferred (no endpoint
+ *   classes / no Step 4 consumer distinguishes them).
+ * - Reconciliation NEVER silently overwrites and NEVER auto-merges;
+ *   disagreements become open recon conflicts; `verified`
+ *   confidence requires a human/operator confirmation.
+ * - Knowledge publish requires a reviewer != author (SoD,
+ *   engine-enforced). Articles are plain-text columns so Step 6
+ *   FTS5 can index them later; there is NO search in Step 4.
+ * - Outbox payloads carry ids/states/codes only — no free text, no
+ *   secrets (contract §Outbox).
+ */
+
+export type ProblemLifecycleState =
+  | "new"
+  | "investigating"
+  | "root-cause-identified"
+  | "known-error"
+  | "fix-in-progress"
+  | "resolved"
+  | "closed"
+  | "cancelled";
+
+export type ProblemCauseCategory =
+  | "hardware"
+  | "software-bug"
+  | "configuration"
+  | "capacity"
+  | "process"
+  | "vendor"
+  | "environmental"
+  | "unknown";
+
+export type ProblemResolutionCode =
+  | "fixed"
+  | "workaround-applied"
+  | "known-error"
+  | "vendor-fix"
+  | "no-fault-found";
+
+export interface ProblemLinkedIncident {
+  id: string;
+  incidentId: string;
+  incidentNumber?: string | null;
+  linkedAt: string;
+  linkedBy: string;
+}
+
+export interface ProblemActionItem {
+  id: string;
+  title: string;
+  assigneeId?: string | null;
+  dueAt?: string | null;
+  state: "open" | "in-progress" | "done" | "cancelled";
+  createdBy: string;
+  createdAt: string;
+  completedAt?: string | null;
+}
+
+export interface ProblemEvidence {
+  id: string;
+  /** References only — a URL or external reference, never a file blob. */
+  reference: string;
+  description?: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Problem {
+  id: string;
+  number: string;
+  version: number;
+  title: string;
+  description: string;
+  lifecycleState: ProblemLifecycleState;
+  approvalState: string;
+  executionState: string;
+  verificationState: string;
+  ownerId?: string | null;
+  assignmentGroup?: string | null;
+  investigationTeam: string[];
+  causeCategory?: ProblemCauseCategory | null;
+  rootCause?: string | null;
+  workaround?: string | null;
+  knownError: boolean;
+  impactAssessment?: string | null;
+  trendNotes?: string | null;
+  fixChangeId?: string | null;
+  resolutionCode?: ProblemResolutionCode | null;
+  resolutionNotes?: string | null;
+  resolvedAt?: string | null;
+  closedAt?: string | null;
+  cancelledReason?: string | null;
+  reopenCount: number;
+  reviewCadenceDays?: number | null;
+  nextReviewAt?: string | null;
+  configurationItemIds: string[];
+  affectedServices: string[];
+  /** Record source: "manual" | "incident" | "trend" | "monitoring". */
+  source: string;
+  externalId?: string | null;
+  originSystem?: string | null;
+  originInstance?: string | null;
+  ownership: string;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  linkedIncidents: ProblemLinkedIncident[];
+  actionItems: ProblemActionItem[];
+  evidence: ProblemEvidence[];
+  customFields: Record<string, unknown>;
+}
+
+export type RequestLifecycleState =
+  | "submitted"
+  | "triaged"
+  | "awaiting-approval"
+  | "approved"
+  | "in-fulfilment"
+  | "fulfilled"
+  | "closed"
+  | "rejected"
+  | "cancelled";
+
+export type FulfilmentTaskState =
+  | "pending"
+  | "in-progress"
+  | "done"
+  | "blocked"
+  | "skipped";
+
+export interface FulfilmentTask {
+  id: string;
+  title: string;
+  description?: string | null;
+  /** Task ids this task depends on; order is enforced by the engine. */
+  dependsOn: string[];
+  state: FulfilmentTaskState;
+  assigneeId?: string | null;
+  evidence?: string | null;
+  skippedReason?: string | null;
+  completedAt?: string | null;
+}
+
+export interface ServiceRequest {
+  id: string;
+  number: string;
+  version: number;
+  title: string;
+  description: string;
+  catalogItemId?: string | null;
+  catalogItemVersion?: number | null;
+  requestType: string;
+  requesterId: string;
+  requestedForId?: string | null;
+  assigneeId?: string | null;
+  assignmentGroup?: string | null;
+  lifecycleState: RequestLifecycleState;
+  approvalState: string;
+  executionState: string;
+  verificationState: string;
+  approvalInstanceId?: string | null;
+  requestedFields: Record<string, unknown>;
+  fulfilmentEvidence?: string | null;
+  cost?: number | null;
+  costCurrency?: string | null;
+  dueDate?: string | null;
+  responseDueAt?: string | null;
+  fulfilmentDueAt?: string | null;
+  responseBreached: boolean;
+  fulfilmentBreached: boolean;
+  slaPaused: boolean;
+  totalPausedMinutes: number;
+  slaPolicyId?: string | null;
+  configurationItemIds: string[];
+  linkedChangeId?: string | null;
+  linkedIncidentId?: string | null;
+  cancelledReason?: string | null;
+  rejectedReason?: string | null;
+  closedReason?: string | null;
+  reopenCount: number;
+  fulfilledAt?: string | null;
+  closedAt?: string | null;
+  source: string;
+  externalId?: string | null;
+  originSystem?: string | null;
+  originInstance?: string | null;
+  ownership: string;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  fulfilmentTasks: FulfilmentTask[];
+  customFields: Record<string, unknown>;
+}
+
+export interface CatalogFormField {
+  key: string;
+  label: string;
+  type: string;
+  required?: boolean;
+  options?: string[];
+  defaultValue?: unknown;
+  /** Custom-field definition key this form field validates against. */
+  customFieldKey?: string;
+}
+
+export interface CatalogItem {
+  id: string;
+  /** Items are versioned: (id, version) is the key; in-flight
+   *  requests keep the version they were ordered at. */
+  version: number;
+  name: string;
+  description: string;
+  category: string;
+  subcategory?: string | null;
+  active: boolean;
+  ownerGroup?: string | null;
+  supportGroup?: string | null;
+  formFields: CatalogFormField[];
+  approvalRequired: boolean;
+  /** Inline approval policy object, never a policy id. */
+  approvalPolicy: Record<string, unknown>;
+  autoApproveWhen?: Record<string, unknown> | null;
+  fulfilmentType: "manual" | "automated" | "mixed";
+  fulfilmentTasks: Array<Record<string, unknown>>;
+  expectedDurationMinutes?: number | null;
+  fulfilmentGroup?: string | null;
+  cost?: number | null;
+  costCurrency?: string | null;
+  slaPolicyId?: string | null;
+  visibleToRoles: string[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  deactivatedAt?: string | null;
+  deactivatedBy?: string | null;
+}
+
+export interface CmdbClass {
+  name: string;
+  version: number;
+  displayName: string;
+  description?: string | null;
+  parent?: string | null;
+  /** True when the class is abstract (not directly instantiable). */
+  abstract: boolean;
+  active: boolean;
+  /** Typed attribute schema; inherited union is via
+   *  `itsm.cmdb.getClass` (attributes include inherited ones). */
+  attributes: Array<Record<string, unknown>>;
+  /** Relationship types this class may participate in (subset of
+   *  the four stored types). */
+  allowedRelationships: string[];
+  createdBy: string;
+  createdAt: string;
+}
+
+export type CmdbRelationshipType =
+  | "depends-on"
+  | "hosted-on"
+  | "connected-to"
+  | "member-of";
+
+export interface CmdbRelationship {
+  id: string;
+  fromCiId: string;
+  toCiId: string;
+  type: CmdbRelationshipType;
+  createdBy: string;
+  createdAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+}
+
+export type CiLifecycleState =
+  | "proposed"
+  | "active"
+  | "maintenance"
+  | "decommissioned"
+  | "superseded";
+
+export interface ConfigurationItem {
+  id: string;
+  number: string;
+  version: number;
+  ciClass: string;
+  ciClassVersion: number;
+  name: string;
+  displayName?: string | null;
+  description?: string | null;
+  attributes: Record<string, unknown>;
+  /** Operational status: "operational" is refused without
+   *  confirmation — new CIs start "unknown". */
+  status: string;
+  operationalState?: string | null;
+  criticality: "low" | "medium" | "high" | "critical";
+  ownerId?: string | null;
+  ownerGroup?: string | null;
+  site?: string | null;
+  serialNumber?: string | null;
+  assetTag?: string | null;
+  discoverySource?: string | null;
+  lastVerifiedAt?: string | null;
+  confidence: string;
+  lifecycleState: CiLifecycleState;
+  supersededById?: string | null;
+  source: string;
+  externalId?: string | null;
+  originSystem?: string | null;
+  originInstance?: string | null;
+  ownership: string;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  relationships: CmdbRelationship[];
+  linkedRecords: Array<Record<string, unknown>>;
+  customFields: Record<string, unknown>;
+}
+
+export interface SlaCalendar {
+  id: string;
+  name: string;
+  timezone: string;
+  offsetMinutes: number;
+  dst: "fixed-offset" | "explicit-transitions";
+  dstTransitions: Array<{ at: string; offsetMinutesAfter: number }>;
+  /** Working hours keyed by weekday ("0"=Sunday.. "6"=Saturday) as
+   *  [startMinute, endMinute] pairs; empty means 24x7. */
+  workingHours: Record<string, Array<[number, number]>>;
+  holidays: Array<{ date: string; name?: string }>;
+  active: boolean;
+  version: number;
+}
+
+export interface SlaPolicy {
+  id: string;
+  name: string;
+  recordType: "incident" | "request";
+  scope: Record<string, unknown>;
+  responseMinutes: Record<string, number>;
+  resolutionMinutes: Record<string, number>;
+  fulfilmentMinutes: Record<string, number>;
+  calendarId: string;
+  warningPercent: number;
+  pauseOnPendingRequester: boolean;
+  escalation: Record<string, unknown>;
+  active: boolean;
+  version: number;
+}
+
+export interface SlaEvaluation {
+  id: string;
+  entityType: "incident" | "request";
+  entityId: string;
+  policyId: string;
+  target: "response" | "resolution" | "fulfilment";
+  dueAt?: string | null;
+  state: "on-track" | "warning" | "breached" | "met" | "paused";
+  warnedAt?: string | null;
+  breachedAt?: string | null;
+  pausedTotalMinutes: number;
+  pauseStartedAt?: string | null;
+  evaluatedAt: string;
+}
+
+export type KnowledgeState =
+  | "draft"
+  | "review"
+  | "published"
+  | "expired"
+  | "archived";
+
+export interface KnowledgeRevision {
+  id: string;
+  articleId: string;
+  version: number;
+  title: string;
+  summary: string;
+  body: string;
+  category: string;
+  tags: string[];
+  visibility: "internal" | "requester-visible";
+  state: KnowledgeState;
+  authorId: string;
+  reviewerId?: string | null;
+  reviewDueAt?: string | null;
+  publishedAt?: string | null;
+  createdAt: string;
+}
+
+export interface KnowledgeArticle {
+  id: string;
+  number: string;
+  currentVersion: number;
+  state: KnowledgeState;
+  visibility: "internal" | "requester-visible";
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  /** The current revision (every edit creates a new one). */
+  revision: KnowledgeRevision;
+  helpfulVotes: number;
+  notHelpfulVotes: number;
+  /** True when published and past its review date — flagged, never
+   *  silently unpublished. */
+  reviewOverdue: boolean;
+  links: Array<{
+    id: string;
+    articleVersion: number;
+    targetType: string;
+    targetId: string;
+    createdBy: string;
+    createdAt: string;
+  }>;
+  customFields: Record<string, unknown>;
+}
+
+export type ApprovalPolicyType = "single" | "sequential" | "parallel" | "quorum";
+
+export interface ApprovalDecision {
+  id: string;
+  stepIndex: number;
+  decider: string;
+  decision: "approve" | "reject";
+  reason?: string | null;
+  delegatedFrom?: string | null;
+  decidedAt: string;
+}
+
+export interface GenericApproval {
+  id: string;
+  recordType: "problem" | "request" | "knowledge";
+  recordId: string;
+  recordNumber?: string | null;
+  policyType: ApprovalPolicyType;
+  policy: Record<string, unknown>;
+  state: "pending" | "approved" | "rejected" | "revoked" | "expired";
+  currentStep: number;
+  deciders: Array<Record<string, unknown>>;
+  delegations: Array<Record<string, unknown>>;
+  expiresAt?: string | null;
+  requestedBy: string;
+  requestedAt: string;
+  decidedAt?: string | null;
+  decidedBy?: string | null;
+  revokedBy?: string | null;
+  revokedReason?: string | null;
+  decisions: ApprovalDecision[];
 }
 
 
