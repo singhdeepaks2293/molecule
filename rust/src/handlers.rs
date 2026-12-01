@@ -427,6 +427,8 @@ pub fn is_known_method(method: &str) -> bool {
             | "itsm.knowledge.listRevisions"
             | "itsm.knowledge.delete"
             | "integration.adapters.list"
+            | "integration.adapter.profile"
+            | "integration.adapter.defaultMapping"
             | "integration.instance.create"
             | "integration.instance.list"
             | "integration.instance.get"
@@ -770,6 +772,10 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "search.mappings.update" => crate::search::search_mappings_update(engine, params),
         // ----- ITSM Step 7: adapter framework -----
         "integration.adapters.list" => crate::itsm_step7::adapters_list(engine, params),
+        "integration.adapter.profile" => crate::itsm_step8::adapter_profile(engine, params),
+        "integration.adapter.defaultMapping" => {
+            crate::itsm_step8::adapter_default_mapping(engine, params)
+        }
         "integration.instance.create" => crate::itsm_step7::instance_create(engine, params),
         "integration.instance.list" => crate::itsm_step7::instance_list(engine, params),
         "integration.instance.get" => crate::itsm_step7::instance_get(engine, params),

@@ -1642,6 +1642,22 @@ INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibilit
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.review_required', 1, 'itsm.integration.review_required/v1', 'Step 7 addition: a record entered the manual-review queue', '2026-12-01T00:00:00Z', NULL);
 "#;
 
+/// Step 8 (migration v10): flip the 7 implemented platform adapters
+/// in the registry. UPDATEs only — the v9 seed rows must already
+/// exist (fresh DBs get them from v9 first); no tables are added and
+/// no instance, mapping, correlation, or sync-run data is touched.
+/// SMAX stays `not-implemented`: its note records the S-08 gate.
+pub const MIGRATION_V10_SQL: &str = r#"
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #1), v1.0.0. Table API v2 pinned; Basic + OAuth Bearer auth; incidents poll via sys_updated_on watermark; no numeric quota coded (per-instance rate-limit rules; 429 + Retry-After honoured). Dossier basis: Table/Attachment APIs verified in official docs 2026-12-01; Change/Catalog/CMDB paths corroborated only — capabilities recorded supported_untested until probed on the tenant. No live tenant test.' WHERE adapter_key = 'servicenow';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #2), v1.0.0. First profile: Helix ITSM SaaS 26.2 platform REST API + CMDB 23.3 read (S-06 RESOLVED-CONDITIONAL: if the estate is not SaaS 26.2, this profile switches and 26.2 findings become supported_untested). AR-JWT auth — token stored as an engine secret; in-engine login/refresh not built in v1 (OPEN-8-1). Simplified REST v2 not implemented in v1.' WHERE adapter_key = 'helix';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #3), v1.0.0. Jira Cloud only in v1 (S-07 RESOLVED-CONDITIONAL; Data Center gated). Platform v3 + JSM Cloud REST; Basic (email + API token) + OAuth 3LO Bearer. Polling default (D-13); Jira verified dynamic-webhook API noted but no listener ships.' WHERE adapter_key = 'jira';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #4), v1.0.0. API v3; on-prem API-key auth via authtoken header (verified) + Cloud Zoho OAuth Bearer; whether Cloud accepts authtoken is unverified/contradictory — tenant test decides. Endpoint paths corroborated only (lowest-confidence dossier); 429 backoff default 300 s per dossier guidance; no numeric quota coded.' WHERE adapter_key = 'manageengine';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #5), v1.0.0. OData v2 + REST V2; rest_api_key auth (Authorization: rest_api_key=<ref>). OData $top/$skip pagination. Documented 100,000 calls/24 h limit recorded, not enforced as a quota. Webhooks inbound-only on the platform (unsupported outbound).' WHERE adapter_key = 'ivanti';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #6), v1.0.0. API v2; Basic auth with API key as username (secret form apikey:X). page/per_page pagination; updated_since incremental poll. Plan-based rate limits recorded, not coded; 429 + Retry-After honoured.' WHERE adapter_key = 'freshservice';
+UPDATE integration_adapters SET implementation = 'implemented', adapter_version = '1.0.0', notes = 'Step 8 adapter (D-12 order #8), v1.0.0. API v2.1 via Accept header (application/vnd.samanage.v2.1+json); X-Samanage-Authorization Bearer token; 406 = unsupported version. Pagination params unverified in official docs (secondary only). Plan rate limits (Advanced 1,000/min; Premier 1,500/min) recorded, not coded.' WHERE adapter_key = 'solarwinds';
+UPDATE integration_adapters SET notes = 'Step 8 adapter (D-12 order #7). GATED (S-08): no version floor can be pinned from verified docs — the EMS REST API is versioned by product release (2022.11, 2023.05, 24.x, 25.x, 26.x), not by a URI version, and no version endpoint exists to refuse below at connect time. Web re-check 2026-12-01 confirmed EMS docs across releases with no pinnable API version. Adapter stays not-implemented until a version is pinned from verified docs + tenant test.' WHERE adapter_key = 'smax';
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -1689,6 +1705,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 9,
         description: "ITSM Step 7: adapter framework — versioned adapter registry (10 platforms seeded; generic-rest implemented, 8 platform adapters registered as not-implemented for Step 8, custom SDK post-v1), instances + connection tests + capabilities (spec §6.2 seven states), versioned mappings, 1:1 correlations, Layer-3 snapshots, sync runs, manual-review queue, unknown-field quarantine, generic OpenAPI connector definitions; 3 new event types (connection_tested, mapping_changed, review_required)",
         sql: MIGRATION_V9_SQL,
+    },
+    Migration {
+        version: 10,
+        description: "ITSM Step 8: external platform adapters (D-12 order) — 7 adapters flip to implemented v1.0.0 (ServiceNow Table API v2, Helix SaaS 26.2, Jira Cloud v3, ManageEngine v3, Ivanti OData v2, Freshservice v2, SolarWinds v2.1); SMAX stays not-implemented, gated (S-08: no version floor pinnable from verified docs). Registry rows only; no tables added, no instance/mapping/correlation data touched.",
+        sql: MIGRATION_V10_SQL,
     },
 ];
 
@@ -1851,12 +1872,12 @@ mod tests {
     fn fresh_db_migrates_to_latest() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
-        assert_eq!(latest_version(), 9);
+        assert_eq!(latest_version(), 10);
         for t in [
             "users",
             "roles",
@@ -2020,8 +2041,8 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9 applied on top"
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10 applied on top"
         );
         // Data intact.
         let user: String = conn
@@ -2072,10 +2093,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(applied, vec![3, 4, 5, 6, 7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let title: String = conn
             .query_row(
@@ -2103,10 +2124,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let title: String = conn
             .query_row(
@@ -2142,10 +2163,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -2196,10 +2217,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let title: String = conn
             .query_row(
@@ -2249,10 +2270,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9]);
+        assert_eq!(applied, vec![7, 8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -2331,10 +2352,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9]);
+        assert_eq!(applied, vec![8, 9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         for t in [
             "search_documents",
@@ -2450,10 +2471,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9]);
+        assert_eq!(applied, vec![9, 10]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         for t in [
             "integration_adapters",
@@ -2483,10 +2504,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(implemented, 1);
+        assert_eq!(implemented, 8);
         let generic: String = conn
             .query_row(
-                "SELECT adapter_key FROM integration_adapters WHERE implementation = 'implemented'",
+                "SELECT adapter_key FROM integration_adapters WHERE adapter_key = 'generic-rest' AND implementation = 'implemented'",
                 [],
                 |r| r.get(0),
             )
@@ -2517,6 +2538,103 @@ mod tests {
     }
 
     #[test]
+    fn v9_db_upgrades_to_v10_flipping_seven_adapters() {
+        // Simulate a Step 7 (v9) database: one generic instance + one
+        // mapping + one incident. After the v10 run the rows survive,
+        // the 7 Step 8 adapters are implemented at v1.0.0, SMAX stays
+        // not-implemented with the S-08 gate note, and custom-sdk is
+        // untouched.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(
+            &mut conn,
+            &[
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                MIGRATIONS[2],
+                MIGRATIONS[3],
+                MIGRATIONS[4],
+                MIGRATIONS[5],
+                MIGRATIONS[6],
+                MIGRATIONS[7],
+                MIGRATIONS[8],
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO integration_instances(id, adapter_key, display_name, base_url, api_version, deployment, auth_method, enabled, allow_plaintext_loopback, trusted_auto_import, direction_defaults_json, ownership_json, health_state, created_by, created_at, updated_by, updated_at) VALUES ('inst_kept', 'generic-rest', 'Kept instance', 'http://127.0.0.1:9', '3.2', 'cloud', 'api-key', 1, 1, 0, '{}', '{}', 'unknown', 'admin', '2026-12-01T00:00:00Z', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO integration_mappings(id, instance_id, aggregate, version, status, definition_json, created_by, created_at) VALUES ('map_kept', 'inst_kept', 'incident', 1, 'active', '{\"aggregate\":\"incident\",\"fields\":[]}', 'admin', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![10]);
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+        for key in [
+            "servicenow",
+            "helix",
+            "jira",
+            "manageengine",
+            "ivanti",
+            "freshservice",
+            "solarwinds",
+        ] {
+            let (implementation, version): (String, String) = conn
+                .query_row(
+                    "SELECT implementation, adapter_version FROM integration_adapters WHERE adapter_key = ?1",
+                    rusqlite::params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(implementation, "implemented", "{key} not flipped");
+            assert_eq!(version, "1.0.0", "{key} version");
+        }
+        let smax: (String, String, String) = conn
+            .query_row(
+                "SELECT implementation, adapter_version, notes FROM integration_adapters WHERE adapter_key = 'smax'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(smax.0, "not-implemented");
+        assert_eq!(smax.1, "0.0.0");
+        assert!(smax.2.contains("GATED (S-08)"), "SMAX gate note missing");
+        let custom: String = conn
+            .query_row(
+                "SELECT implementation FROM integration_adapters WHERE adapter_key = 'custom-sdk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom, "not-implemented");
+        // Seeded Step 7 data survives the upgrade untouched.
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integration_instances WHERE id = 'inst_kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        let kept_map: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integration_mappings WHERE id = 'map_kept' AND status = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_map, 1);
+        // Re-running v10 is a no-op (UPDATEs are idempotent).
+        assert!(run_migrations(&mut conn).unwrap().is_empty());
+    }
+
+    #[test]
     fn rerun_is_noop_and_preserves_applied_at() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
@@ -2539,20 +2657,20 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 10, not 9 — v9 is the real
-        // Step 7 adapter migration (MIGRATIONS[8]), so reusing 9 would
-        // collide with its recorded checksum instead of exercising the
-        // abort path.
+        // NOTE: the throwaway version here is 11, not 10 — v10 is the
+        // real Step 8 adapter migration (MIGRATIONS[9]), so reusing 10
+        // would collide with its recorded checksum instead of
+        // exercising the abort path.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 10,
+            version: 11,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -2566,24 +2684,25 @@ mod tests {
             MIGRATIONS[6],
             MIGRATIONS[7],
             MIGRATIONS[8],
+            MIGRATIONS[9],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v10") && msg.contains("rolled back"),
+            msg.contains("migration v11") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v10, no partial objects, v1-v9 untouched.
+        // Clean abort: no record for v11, no partial objects, v1-v10 untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 10,
+            version: 11,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -2598,11 +2717,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![10]);
+        assert_eq!(applied, vec![11]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
     }
 
@@ -2623,7 +2742,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
     }
 

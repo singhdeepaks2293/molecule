@@ -14,7 +14,9 @@
 //!   `implemented` in Step 7. The 8 platform adapters are registered
 //!   as `not-implemented` (Step 8, D-12 order) and refuse every
 //!   operation with a typed `unsupported` error naming Step 8.
-//!   Custom SDK adapters are post-v1 (S-09).
+//!   Step 8 (`rust/src/itsm_step8.rs`, migration v10) flips 7 of
+//!   them to `implemented`; SMAX stays gated (S-08, no pinnable
+//!   version) and keeps refusing with its gate reason.
 //! * **No bypass.** Adapters never write canonical records, SQLite,
 //!   the audit chain, or the outbox directly. The sync engine
 //!   normalizes through the mapping, then writes mirrors with the
@@ -137,7 +139,7 @@ pub const AGGREGATES: &[&str] = &[
 /// doc §2 Layer 1, proposed cores). Approval/execution/verification
 /// state are deliberately absent: they are never inbound-updatable
 /// (S-03) and any mapping naming them is refused.
-fn canonical_fields(aggregate: &str) -> &'static [&'static str] {
+pub(crate) fn canonical_fields(aggregate: &str) -> &'static [&'static str] {
     match aggregate {
         "incident" => &[
             "title",
@@ -228,7 +230,7 @@ const MAX_RECORDS_PER_RUN: usize = 10_000;
 const HTTP_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const HTTP_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default backoff when a platform sends 429 without Retry-After.
-const DEFAULT_RETRY_AFTER_SECS: u64 = 60;
+pub(crate) const DEFAULT_RETRY_AFTER_SECS: u64 = 60;
 /// Loop circuit breaker (sync doc §6: 3 cycles in 5 min proposed).
 const LOOP_SUSPECT_THRESHOLD: i64 = 3;
 
@@ -550,12 +552,25 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, AdapterError> {
 
 /// One HTTP request. `allow_loopback_plaintext` is the instance's
 /// D-18 setting; the host must resolve to loopback for plaintext.
+/// `accept` overrides the default `Accept: application/json` header
+/// (SolarWinds versions via `Accept: application/vnd.samanage.v2.1+json`).
 fn http_request(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
     allow_loopback_plaintext: bool,
+) -> Result<HttpResponse, AdapterError> {
+    http_request_accept(method, url, headers, body, allow_loopback_plaintext, None)
+}
+
+fn http_request_accept(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    allow_loopback_plaintext: bool,
+    accept: Option<&str>,
 ) -> Result<HttpResponse, AdapterError> {
     let parsed = parse_http_url(url)?;
     // Resolve and validate BEFORE connecting (DNS rebinding defence).
@@ -592,8 +607,10 @@ fn http_request(
         .set_write_timeout(Some(Duration::from_millis(HTTP_READ_TIMEOUT_MS)))
         .map_err(|e| AdapterError::Unknown(format!("Failed to set write timeout: {e}")))?;
     let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
-        parsed.path, parsed.host
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\n",
+        parsed.path,
+        parsed.host,
+        accept.unwrap_or("application/json")
     );
     for (k, v) in headers {
         // Header values are never logged; values here come only from the
@@ -705,8 +722,9 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, AdapterError> {
 }
 
 /// Map an HTTP status to the typed adapter error (never string-matched
-/// by callers: the code is the contract).
-fn http_status_error(status: u16, body_excerpt: &str) -> AdapterError {
+/// by callers: the code is the contract). Shared with Step 8, which
+/// adds per-platform specials (e.g. SolarWinds 406) on top.
+pub(crate) fn http_status_error(status: u16, body_excerpt: &str) -> AdapterError {
     match status {
         401 | 403 => {
             AdapterError::Auth(format!("Platform rejected the credentials (HTTP {status})"))
@@ -822,9 +840,17 @@ fn get_adapter(conn: &Connection, key: &str) -> Result<Value, ApiError> {
 
 fn require_implemented(adapter: &Value) -> Result<(), ApiError> {
     if adapter.get("implementation").and_then(|v| v.as_str()) != Some("implemented") {
+        let key = adapter
+            .get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        if key == "smax" {
+            return Err(ApiError::unsupported(
+                "Adapter 'smax' (OpenText SMAX) is gated (S-08): no version floor can be pinned from verified docs, so no operations are available until a version is pinned from verified docs + tenant test".to_string(),
+            ));
+        }
         return Err(ApiError::unsupported(format!(
-            "Adapter '{}' is registered but not implemented in Step 7 (Step 8, D-12 order); no operations are available until its Step 8 build lands",
-            adapter.get("adapterKey").and_then(|v| v.as_str()).unwrap_or("?")
+            "Adapter '{key}' is registered but not implemented in this build; no operations are available until its build lands"
         )));
     }
     Ok(())
@@ -955,9 +981,12 @@ fn read_auth_secret(engine: &Engine, secret_id: &str) -> Result<String, ApiError
         .map_err(|_| ApiError::validation("Auth secret is not valid UTF-8 text".to_string()))
 }
 
-/// Build the auth header for an instance. `auth_method` is one of
+/// Build the auth header for an instance. Generic instances use
 /// `api-key` (X-Api-Key), `bearer` (Authorization: Bearer), `basic`
-/// (secret value must be `user:password`, Base64-encoded).
+/// (secret value must be `user:password`, Base64-encoded). Platform
+/// instances (Step 8) delegate to their adapter profile, which owns
+/// the per-platform header shape (`authtoken`, `AR-JWT`,
+/// `rest_api_key=`, `X-Samanage-Authorization`, …).
 fn auth_header(engine: &Engine, inst: &Value) -> Result<(String, String), ApiError> {
     let secret_id = inst
         .get("authSecretId")
@@ -967,6 +996,20 @@ fn auth_header(engine: &Engine, inst: &Value) -> Result<(String, String), ApiErr
         .get("authMethod")
         .and_then(|v| v.as_str())
         .unwrap_or("api-key");
+    let adapter_key = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if let Some(profile) = crate::itsm_step8::profile(adapter_key) {
+        let id = secret_id.ok_or_else(|| {
+            ApiError::validation(
+                "Instance has no auth secret configured (authSecretId); store a credential via secrets.create and set it on the instance first".to_string(),
+            )
+        })?;
+        let value = read_auth_secret(engine, id)?;
+        return crate::itsm_step8::platform_auth_header(&profile, method, &value)
+            .map_err(|e| e.to_api_error());
+    }
     match secret_id {
         None => Err(ApiError::validation(
             "Instance has no auth secret configured (authSecretId); store a credential via secrets.create and set it on the instance first".to_string(),
@@ -1032,9 +1075,36 @@ pub fn instance_create(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )));
     }
     let auth_method = itsm::p_opt_str(params, "authMethod").unwrap_or("api-key");
-    if !["api-key", "bearer", "basic"].contains(&auth_method) {
+    if ![
+        "api-key",
+        "bearer",
+        "basic",
+        "ar-jwt",
+        "rest-api-key",
+        "samanage",
+    ]
+    .contains(&auth_method)
+    {
         return Err(ApiError::validation(format!(
-            "Unknown auth method '{auth_method}' (expected api-key, bearer, or basic)"
+            "Unknown auth method '{auth_method}' (expected api-key, bearer, basic, ar-jwt, rest-api-key, or samanage)"
+        )));
+    }
+    // Step 8: the auth method must be one the adapter actually
+    // supports (per its dossier). Generic-rest keeps api-key /
+    // bearer / basic.
+    if let Some(profile) = crate::itsm_step8::profile(&adapter_key) {
+        if !profile.auth_methods.iter().any(|m| m.method == auth_method) {
+            let allowed: Vec<&str> = profile.auth_methods.iter().map(|m| m.method).collect();
+            return Err(ApiError::validation(format!(
+                "Adapter '{adapter_key}' does not support auth method '{auth_method}' (supported: {})",
+                allowed.join(", ")
+            )));
+        }
+    } else if adapter_key == "generic-rest"
+        && !["api-key", "bearer", "basic"].contains(&auth_method)
+    {
+        return Err(ApiError::validation(format!(
+            "Adapter 'generic-rest' does not support auth method '{auth_method}' (supported: api-key, bearer, basic)"
         )));
     }
     if let Some(secret_id) = itsm::p_opt_str(params, "authSecretId") {
@@ -1356,20 +1426,31 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let test_path = itsm::p_opt_str(params, "testPath").unwrap_or("/health");
+    // Step 8: a platform instance tests its own list endpoint by
+    // default (a 1-row list proves reachability + auth + version in
+    // one call); an explicit testPath still wins.
+    let profile = crate::itsm_step8::profile(
+        inst.get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    let default_test_path = profile.as_ref().map(|p| p.test_path).unwrap_or("/health");
+    let test_path = itsm::p_opt_str(params, "testPath").unwrap_or(default_test_path);
     let url = format!("{}{}", base_url.trim_end_matches('/'), test_path);
     let allow_plaintext = inst
         .get("allowPlaintextLoopback")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let accept = profile.as_ref().and_then(|p| p.accept_header);
     let (auth_name, auth_value) = auth_header(engine, &inst)?;
     let started = Instant::now();
-    let result = http_request(
+    let result = http_request_accept(
         "GET",
         &url,
         &[(auth_name, auth_value)],
         None,
         allow_plaintext,
+        accept,
     );
     let latency_ms = started.elapsed().as_millis();
     let min_version = adapter
@@ -1404,10 +1485,28 @@ pub fn instance_test_connection(engine: &Engine, params: &Value) -> Result<Value
                     "rate_limited",
                 )
             } else if !(200..300).contains(&resp.status) {
-                let e = http_status_error(resp.status, &body_excerpt(resp));
+                // Step 8: a platform instance maps the status through
+                // its own profile first (SolarWinds 406 is a version
+                // error, never retried); generic instances keep the
+                // shared mapping.
+                let e = match &profile {
+                    Some(p) => crate::itsm_step8::platform_http_error(
+                        p,
+                        resp.status,
+                        &body_excerpt(resp),
+                        resp.retry_after_secs(),
+                    ),
+                    None => http_status_error(resp.status, &body_excerpt(resp)),
+                };
+                let health: &str = match &e {
+                    AdapterError::Version(_) => "version_unsupported",
+                    AdapterError::Auth(_) => "auth_failed",
+                    AdapterError::RateLimited { .. } => "rate_limited",
+                    _ => "unreachable",
+                };
                 (
                     connection_test_report(true, false, false, None, latency_ms, Some(&e)),
-                    "unreachable",
+                    health,
                 )
             } else {
                 // 2xx: version check. Prefer the reported version; fall
@@ -1548,7 +1647,9 @@ pub fn capabilities_list(engine: &Engine, params: &Value) -> Result<Value, ApiEr
 /// (and, by endpoint selection, the other read capabilities the
 /// definition declares); write capabilities stay
 /// `supported_untested` until a first successful use or an explicit
-/// test promotes them. Platform adapters refuse: not implemented.
+/// test promotes them. For a Step 8 platform adapter the probe is the
+/// profile's list endpoint (page size 1) and the other capabilities
+/// are declared from the adapter profile (dossier states).
 pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(
         params,
@@ -1564,10 +1665,11 @@ pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, A
             .unwrap_or(""),
     )?;
     require_implemented(&adapter)?;
-    // The probe is the generic definition's list operation when one is
-    // active; otherwise the /health endpoint proves reachability only.
-    let def = active_generic_definition(&engine.conn, &id)?;
-    let mut discovered: Vec<(String, String, String)> = Vec::new(); // (capability, state, basis)
+    // Step 8: platform instances probe their own list endpoint and
+    // declare capabilities from the adapter profile (dossier states;
+    // a successful probe promotes incidents.read to
+    // supported_verified). Generic instances keep the Step 7 probe.
+    let mut discovered: Vec<(String, String, String, Vec<String>)> = Vec::new(); // (capability, state, basis, limits)
     let base_url = inst
         .get("baseUrl")
         .and_then(|v| v.as_str())
@@ -1578,106 +1680,151 @@ pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, A
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let (auth_name, auth_value) = auth_header(engine, &inst)?;
-    let mut probe_url = format!("{}{}", base_url.trim_end_matches('/'), "/health");
-    let mut probe_cap = "incidents.read".to_string();
-    if let Some(d) = &def {
-        if let Some(op) = list_operation(d) {
-            probe_url = format!(
-                "{}{}",
-                base_url.trim_end_matches('/'),
-                op.get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/incidents")
-            );
-            probe_cap = op
-                .get("capability")
-                .and_then(|v| v.as_str())
-                .unwrap_or("incidents.read")
-                .to_string();
-        }
-    }
-    let resp = http_request(
-        "GET",
-        &probe_url,
-        &[(auth_name, auth_value)],
-        None,
-        allow_plaintext,
-    );
-    let now = now_str();
-    match &resp {
-        Ok(r) if (200..300).contains(&r.status) => {
-            discovered.push((
-                probe_cap.clone(),
-                "supported_verified".to_string(),
-                "live probe against this instance".to_string(),
-            ));
-        }
-        Ok(r) if r.status == 401 || r.status == 403 => {
-            discovered.push((
-                probe_cap.clone(),
-                "permission_denied".to_string(),
-                format!("probe returned HTTP {}", r.status),
-            ));
-        }
-        Ok(r) if r.status == 429 => {
-            discovered.push((
-                probe_cap.clone(),
-                "temporarily_unavailable".to_string(),
+    if let Some(profile) = crate::itsm_step8::profile(
+        inst.get("adapterKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    ) {
+        // Probe the platform's list endpoint at page size 1 (the
+        // profile test path). A 2xx promotes incidents.read to
+        // supported_verified; every other capability keeps its
+        // dossier state.
+        let probe_url = format!("{}{}", base_url.trim_end_matches('/'), profile.test_path);
+        let resp = http_request_accept(
+            "GET",
+            &probe_url,
+            &[(auth_name, auth_value)],
+            None,
+            allow_plaintext,
+            profile.accept_header,
+        );
+        let probe = match &resp {
+            Ok(r) if (200..300).contains(&r.status) => crate::itsm_step8::ProbeOutcome::Ok,
+            Ok(r) if r.status == 401 || r.status == 403 => {
+                crate::itsm_step8::ProbeOutcome::PermissionDenied(r.status)
+            }
+            Ok(r) if r.status == 429 => crate::itsm_step8::ProbeOutcome::TemporarilyUnavailable(
                 "probe rate-limited (HTTP 429)".to_string(),
-            ));
-        }
-        Ok(r) => {
-            discovered.push((
-                probe_cap.clone(),
-                "temporarily_unavailable".to_string(),
-                format!("probe returned HTTP {}", r.status),
-            ));
-        }
-        Err(e) => {
-            discovered.push((
-                probe_cap.clone(),
-                "temporarily_unavailable".to_string(),
-                e.message(),
-            ));
-        }
-    }
-    // Declared-but-unprobed capabilities from the definition: the
-    // adapter implements them, the platform documents them, this
-    // instance has not verified them.
-    if let Some(d) = &def {
-        let allow_write = d
-            .get("allowWrite")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        for ep in d
-            .get("selectedEndpoints")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-        {
-            let cap = ep
-                .get("capability")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if cap.is_empty() || cap == probe_cap {
-                continue;
+            ),
+            Ok(r) => crate::itsm_step8::ProbeOutcome::TemporarilyUnavailable(format!(
+                "probe returned HTTP {}",
+                r.status
+            )),
+            Err(e) => crate::itsm_step8::ProbeOutcome::TemporarilyUnavailable(e.message()),
+        };
+        discovered = crate::itsm_step8::discovered_capabilities(&profile, &probe);
+    } else {
+        // The probe is the generic definition's list operation when one
+        // is active; otherwise the /health endpoint proves
+        // reachability only.
+        let def = active_generic_definition(&engine.conn, &id)?;
+        let mut probe_url = format!("{}{}", base_url.trim_end_matches('/'), "/health");
+        let mut probe_cap = "incidents.read".to_string();
+        if let Some(d) = &def {
+            if let Some(op) = list_operation(d) {
+                probe_url = format!(
+                    "{}{}",
+                    base_url.trim_end_matches('/'),
+                    op.get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("/incidents")
+                );
+                probe_cap = op
+                    .get("capability")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("incidents.read")
+                    .to_string();
             }
-            let is_write = cap.ends_with(".write");
-            if is_write && !allow_write {
+        }
+        let resp = http_request(
+            "GET",
+            &probe_url,
+            &[(auth_name, auth_value)],
+            None,
+            allow_plaintext,
+        );
+        match &resp {
+            Ok(r) if (200..300).contains(&r.status) => {
                 discovered.push((
-                    cap,
-                    "not_configured".to_string(),
-                    "write capability selected but allowWrite is off in the connector definition"
-                        .to_string(),
+                    probe_cap.clone(),
+                    "supported_verified".to_string(),
+                    "live probe against this instance".to_string(),
+                    Vec::new(),
                 ));
-            } else {
-                discovered.push((cap, "supported_untested".to_string(), "declared by the adapter and selected in the connector definition; not probed on this instance".to_string()));
+            }
+            Ok(r) if r.status == 401 || r.status == 403 => {
+                discovered.push((
+                    probe_cap.clone(),
+                    "permission_denied".to_string(),
+                    format!("probe returned HTTP {}", r.status),
+                    Vec::new(),
+                ));
+            }
+            Ok(r) if r.status == 429 => {
+                discovered.push((
+                    probe_cap.clone(),
+                    "temporarily_unavailable".to_string(),
+                    "probe rate-limited (HTTP 429)".to_string(),
+                    Vec::new(),
+                ));
+            }
+            Ok(r) => {
+                discovered.push((
+                    probe_cap.clone(),
+                    "temporarily_unavailable".to_string(),
+                    format!("probe returned HTTP {}", r.status),
+                    Vec::new(),
+                ));
+            }
+            Err(e) => {
+                discovered.push((
+                    probe_cap.clone(),
+                    "temporarily_unavailable".to_string(),
+                    e.message(),
+                    Vec::new(),
+                ));
+            }
+        }
+        // Declared-but-unprobed capabilities from the definition: the
+        // adapter implements them, the platform documents them, this
+        // instance has not verified them.
+        if let Some(d) = &def {
+            let allow_write = d
+                .get("allowWrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            for ep in d
+                .get("selectedEndpoints")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let cap = ep
+                    .get("capability")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if cap.is_empty() || cap == probe_cap {
+                    continue;
+                }
+                let is_write = cap.ends_with(".write");
+                if is_write && !allow_write {
+                    discovered.push((
+                        cap,
+                        "not_configured".to_string(),
+                        "write capability selected but allowWrite is off in the connector definition"
+                            .to_string(),
+                        Vec::new(),
+                    ));
+                } else {
+                    discovered.push((cap, "supported_untested".to_string(), "declared by the adapter and selected in the connector definition; not probed on this instance".to_string(), Vec::new()));
+                }
             }
         }
     }
+    let now = now_str();
     itsm::in_tx(engine, |engine| {
-        for (cap, state, basis) in &discovered {
+        for (cap, state, basis, limits) in &discovered {
             debug_assert!(
                 CAPABILITY_STATES.contains(&state.as_str()),
                 "discovered capability state '{state}' is not a spec §6.2 state"
@@ -1688,8 +1835,8 @@ pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, A
                 |r| r.get(0),
             ).optional().map_err(ApiError::from)?;
             engine.conn.execute(
-                "INSERT INTO integration_capabilities(instance_id, capability, state, limits_json, verified_at, basis, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?4) ON CONFLICT(instance_id, capability) DO UPDATE SET state = excluded.state, verified_at = excluded.verified_at, basis = excluded.basis, updated_at = excluded.updated_at",
-                params![id, cap, state, if state == "supported_verified" { Some(now.clone()) } else { None::<String> }, basis],
+                "INSERT INTO integration_capabilities(instance_id, capability, state, limits_json, verified_at, basis, updated_at) VALUES (?1, ?2, ?3, ?6, ?4, ?5, ?7) ON CONFLICT(instance_id, capability) DO UPDATE SET state = excluded.state, limits_json = excluded.limits_json, verified_at = excluded.verified_at, basis = excluded.basis, updated_at = excluded.updated_at",
+                params![id, cap, state, if state == "supported_verified" { Some(now.clone()) } else { None::<String> }, basis, serde_json::to_string(limits).unwrap_or_else(|_| "[]".to_string()), now],
             ).map_err(ApiError::from)?;
             if prev.as_deref() != Some(state.as_str()) {
                 emit_integration(
@@ -1708,7 +1855,7 @@ pub fn capabilities_discover(engine: &Engine, params: &Value) -> Result<Value, A
             "integration_instance",
             &id,
             &ctx,
-            json!({"instanceId": id, "capabilities": discovered.iter().map(|(c, s, _)| json!({"capability": c, "state": s})).collect::<Vec<_>>()}),
+            json!({"instanceId": id, "capabilities": discovered.iter().map(|(c, s, _, _)| json!({"capability": c, "state": s})).collect::<Vec<_>>()}),
         )?;
         Ok(())
     })?;
@@ -2980,10 +3127,12 @@ fn next_link(body: &Value) -> Option<String> {
 
 /// `integration.sync.run` — one poll cycle (inbound only, D-13).
 /// Reads external records through the generic adapter's list
-/// operation, normalizes each through the active mapping, and applies
-/// it per the ownership/conflict rules. The run is recorded with
-/// counts and per-record outcomes; nothing is auto-applied that the
-/// rules do not permit.
+/// operation, or — for a Step 8 platform instance — through the
+/// adapter profile's list endpoint + pagination, normalizes each
+/// through the active mapping, and applies it per the
+/// ownership/conflict rules. The run is recorded with counts and
+/// per-record outcomes; nothing is auto-applied that the rules do
+/// not permit.
 pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "integration.sync.run", Some(PERM_SYNC_MANAGE))?;
     let instance_id = itsm::p_str(params, "instanceId")?.to_string();
@@ -3076,22 +3225,31 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     };
     let mapping_def = mapping.get("definition").cloned().unwrap_or(Value::Null);
     let mapping_version = mapping.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-    let def = match active_generic_definition(&engine.conn, &instance_id)? {
-        Some(d) => d,
-        None => {
-            return fail_with(engine, AdapterError::Validation(
-                "No active generic connector definition on this instance; import an OpenAPI document first".to_string(),
-            ));
+    // Step 8: platform instances list through their adapter profile;
+    // generic instances keep the OpenAPI definition + list operation.
+    let adapter_key = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let platform_profile = crate::itsm_step8::profile(&adapter_key);
+    let list_op: Option<Value> = if platform_profile.is_some() {
+        None
+    } else {
+        match active_generic_definition(&engine.conn, &instance_id)? {
+            Some(d) => list_operation(&d),
+            None => {
+                return fail_with(engine, AdapterError::Validation(
+                    "No active generic connector definition on this instance; import an OpenAPI document first".to_string(),
+                ));
+            }
         }
     };
-    let list_op = match list_operation(&def) {
-        Some(op) => op,
-        None => {
-            return fail_with(engine, AdapterError::Validation(
-                "The active connector definition selects no list operation for incidents; select one first".to_string(),
-            ));
-        }
-    };
+    if platform_profile.is_none() && list_op.is_none() {
+        return fail_with(engine, AdapterError::Validation(
+            "The active connector definition selects no list operation for incidents; select one first".to_string(),
+        ));
+    }
     let base_url = inst
         .get("baseUrl")
         .and_then(|v| v.as_str())
@@ -3123,25 +3281,32 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             json!({"instanceId": instance_id, "syncRunId": run_id, "direction": "inbound", "scope": aggregate}),
         );
     }
-    let mut url = format!(
-        "{}{}",
-        base_url.trim_end_matches('/'),
-        list_op
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("/incidents")
-    );
+    let mut page: usize = 0;
+    let mut url = match &platform_profile {
+        Some(p) => crate::itsm_step8::list_url(p, &base_url, 0),
+        None => format!(
+            "{}{}",
+            base_url.trim_end_matches('/'),
+            list_op
+                .as_ref()
+                .and_then(|o| o.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/incidents")
+        ),
+    };
     let mut pages = 0usize;
     let mut total_records = 0usize;
     let mut run_error: Option<AdapterError> = None;
     'pages: while pages < MAX_PAGES_PER_RUN && total_records < MAX_RECORDS_PER_RUN {
         pages += 1;
-        let resp = match http_request(
+        let accept = platform_profile.as_ref().and_then(|p| p.accept_header);
+        let resp = match http_request_accept(
             "GET",
             &url,
             &[(auth_name.clone(), auth_value.clone())],
             None,
             allow_plaintext,
+            accept,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -3150,7 +3315,12 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             }
         };
         if resp.status == 429 {
-            let retry = resp.retry_after_secs().unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+            let retry = resp.retry_after_secs().unwrap_or(
+                platform_profile
+                    .as_ref()
+                    .map(|p| p.default_retry_after_secs)
+                    .unwrap_or(DEFAULT_RETRY_AFTER_SECS),
+            );
             let until = chrono::Utc::now() + chrono::Duration::seconds(retry as i64);
             let _ = engine.conn.execute(
                 "UPDATE integration_instances SET rate_limit_until = ?1, consecutive_429 = consecutive_429 + 1, updated_at = ?2 WHERE id = ?3",
@@ -3166,7 +3336,15 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             break 'pages;
         }
         if !(200..300).contains(&resp.status) {
-            run_error = Some(http_status_error(resp.status, &body_excerpt(&resp)));
+            run_error = Some(match &platform_profile {
+                Some(p) => crate::itsm_step8::platform_http_error(
+                    p,
+                    resp.status,
+                    &body_excerpt(&resp),
+                    resp.retry_after_secs(),
+                ),
+                None => http_status_error(resp.status, &body_excerpt(&resp)),
+            });
             break 'pages;
         }
         // A 2xx clears the backoff.
@@ -3183,13 +3361,18 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 break 'pages;
             }
         };
-        let records = match extract_records(&body) {
+        let records = match &platform_profile {
+            Some(p) => crate::itsm_step8::extract_platform_records(p, &body),
+            None => extract_records(&body),
+        };
+        let records = match records {
             Ok(r) => r,
             Err(e) => {
                 run_error = Some(e);
                 break 'pages;
             }
         };
+        let page_records = records.len();
         for raw in &records {
             total_records += 1;
             if total_records > MAX_RECORDS_PER_RUN {
@@ -3568,22 +3751,34 @@ pub fn sync_run(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 }
             }
         }
-        // Pagination: follow the platform's next link on the same host
-        // only; anything else ends the run.
-        match next_link(&body) {
-            Some(next) => {
-                if next.starts_with('/') {
-                    url = format!("{}{}", base_url.trim_end_matches('/'), next);
-                } else if next.starts_with(&base_url) {
-                    url = next;
+        // Pagination: platform instances advance the profile's
+        // paging parameters (offset / start / $skip / page, or the
+        // envelope's has-more flag); generic instances follow the
+        // platform's next link on the same host only.
+        match &platform_profile {
+            Some(p) => {
+                if crate::itsm_step8::has_more_pages(p, &body, page_records) {
+                    page += 1;
+                    url = crate::itsm_step8::list_url(p, &base_url, page);
                 } else {
-                    run_error = Some(AdapterError::Validation(
-                        "List response paginates to a different host; refusing to follow (SSRF defence)".to_string(),
-                    ));
                     break 'pages;
                 }
             }
-            None => break 'pages,
+            None => match next_link(&body) {
+                Some(next) => {
+                    if next.starts_with('/') {
+                        url = format!("{}{}", base_url.trim_end_matches('/'), next);
+                    } else if next.starts_with(&base_url) {
+                        url = next;
+                    } else {
+                        run_error = Some(AdapterError::Validation(
+                            "List response paginates to a different host; refusing to follow (SSRF defence)".to_string(),
+                        ));
+                        break 'pages;
+                    }
+                }
+                None => break 'pages,
+            },
         }
     }
     let status = if let Some(e) = &run_error {
