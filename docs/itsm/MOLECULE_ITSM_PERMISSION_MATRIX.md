@@ -499,3 +499,236 @@ hardening, not answered by inventing a permission here.
 - Any permission for a workflow engine beyond S-11 (ECA rules are
   out of Step 2 scope).
 - Numeric thresholds, quotas, or rate limits on any operation.
+
+## 7. Step 5 — shared events (appended 2026-12-01; design note only)
+
+**Status: NOT IMPLEMENTED — design note only, appended by the Step 5
+Track B note. No permission in this section exists in code yet.
+Nothing in §§1–6 above is changed by this section; where this
+section overlaps an earlier item it says so explicitly.**
+
+- **Step:** Step 5 (shared events), Track B
+- **Governing sources:** `MOLECULE_ITSM_EVENT_DRIVEN_ARCHITECTURE.md`
+  (§§3, 5, 7, 11), `MOLECULE_ITSM_EVENT_CATALOGUE.md` (§11),
+  `MOLECULE_ITSM_OPEN_DECISIONS.md` (S-10, S-11, D-09 + the
+  2026-12-01 Kafka/Laya/ES decision update),
+  `MOLECULE_ITSM_KAFKA_EVALUATION.md` (OPEN-13–OPEN-16),
+  `MOLECULE_ITSM_CONSUMER_CONTRACT.md` (§§6–8),
+  `MOLECULE_ITSM_ECA_DESIGN_NOTE.md` (OPEN-10–OPEN-12, OPEN-17–
+  OPEN-19), `docs/phase-c-contract.md` (Step 2 outbox contract).
+- **Legend:** as in the header of this document. **STEP 5 DECISION**
+  means implemented-or-specified in Step 5, needing the user's
+  confirmation, in the same pattern as the Step 3 and Step 4
+  decisions recorded in §§2/5.
+
+### 7.1 The two new permissions
+
+| Permission | Meaning | Status |
+|---|---|---|
+| `events:read` | Read the event stream: list/inspect outbox events, DLQ entries, consumer registrations, rule definitions, rule-run records, and event health (`event-dispatcher` / `event-outbox` / `kafka-producer` entries). Read-only: it never retries, discards, replays, reconfigures, or changes a rule | **STEP 5 DECISION** — name per the Step 5 commission |
+| `events:manage` | Administer the event system: DLQ retry / discard / replay; consumer registration / deregistration; ECA rule create / update / enable / disable (and rule soft-delete until OPEN-18 is decided); Kafka producer configuration (broker connection profile); controlled replay | **STEP 5 DECISION** — name per the Step 5 commission |
+
+Both permissions are **additive** under `apiVersion: "1"` (same
+pattern as Steps 2–4) and are enforced by the engine, never UI-only
+(§4). Neither permission grants any ITSM record read/write by
+itself: a caller with `events:read` who cannot read incidents sees
+event *metadata* (type, aggregate id, timestamps) but the event
+payloads it inspects are the same id/state/code payloads the stream
+carries — and any follow-up record fetch (e.g. `itsm.incident.get`
+for a description) is gated by that record's own `:read` permission,
+exactly as the Consumer Contract §1 requires. **OPEN:** whether
+`events:read` alone is sufficient to inspect full outbox payloads,
+or whether payload inspection additionally requires the owning
+record's `:read` permission. Recommendation: payload inspection
+requires the owning record's `:read` (the stream carries no free
+text, but the principle is the same as §3.10 search — permission-aware
+throughout). Recorded as OPEN-20 below; until decided, Track A
+implements the stricter reading (record `:read` required).
+
+### 7.2 Role grants (Step 5 decision)
+
+| Permission | Admin | Operator | Approver | Read-Only |
+|---|---|---|---|---|
+| `events:read` | ● | ● | ● | ● |
+| `events:manage` | ● | — | — | — |
+
+- **Admin:** all (both permissions), as with every Step 5 addition.
+- **Operator:** `events:read` only. An Operator can watch the event
+  stream, inspect the DLQ, and read rule definitions — the working
+  role needs to see why an event did not arrive — but cannot retry,
+  discard, replay, reconfigure Kafka, or change a rule. No approvals,
+  no integration admin: consistent with D-01.
+- **Read-Only:** `events:read` only. Read-only ITSM extends to
+  read-only events; no management capability.
+- **Approver:** `events:read` only. An Approver can inspect the
+  events behind a change it is deciding (the same companion logic
+  as the Step 3 `itsm.change:read` grant), but cannot manage the
+  event system.
+- **Custom roles** may hold either permission (validated against the
+  known permission list, §4). Built-in roles cannot have their
+  permissions changed at runtime (§0) — adding these grants to the
+  built-ins is a `BUILTIN_ROLES` seed change plus the idempotent
+  upgrade seeding, as in Steps 2–4.
+
+### 7.3 Operation × role matrix (Step 5)
+
+Method names below are **PROPOSED** (following the existing
+`itsm.outbox.*` naming from the Step 2 contract); Track A owns the
+final method names. The *permission gating* is what this section
+decides, not the names.
+
+| Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
+|---|---|---|---|---|---|
+| List / inspect outbox events | `events:read` | ● | ● | ● | ● |
+| View outbox / dispatcher / Kafka health | `events:read` | ● | ● | ● | ● |
+| List / inspect DLQ entries | `events:read` | ● | ● | ● | ● |
+| Retry a DLQ entry (one / bulk) | `events:manage` | ● | — | — | — |
+| Discard a DLQ entry (reason required, audited) | `events:manage` | ● | — | — | — |
+| Controlled replay (reason required, audited, bounded batches) | `events:manage` | ● | — | — | — |
+| Register / deregister a consumer | `events:manage` | ● | — | — | — |
+| Create / update an ECA rule (incl. new version) | `events:manage` | ● | — | — | — |
+| Enable / disable an ECA rule | `events:manage` | ● | — | — | — |
+| Soft-delete an ECA rule | `events:manage` (interim — see OPEN-18) | ● | — | — | — |
+| Configure Kafka producer (broker connection profile) | `events:manage` | ● | — | — | — |
+| Enable / disable the Kafka producer | `events:manage` | ● | — | — | — |
+| View rule definitions / rule-run records | `events:read` | ● | ● | ● | ● |
+
+**Note on existing outbox methods:** the Step 2 contract gates
+`itsm.outbox.status` / `.list` on `itsm.incident:read` and
+`itsm.outbox.dispatch` on `itsm.incident:write`. Step 5 does **not**
+re-gate those existing methods retroactively in this note — the
+Step 5 methods above are new methods with the new permissions.
+Whether the Step 2 outbox methods are re-gated onto
+`events:read` / `events:manage` (and what happens to existing
+callers) is a Track A migration decision, recorded as OPEN-21
+below. Until decided, both gatings coexist: the old methods keep
+their Step 2 gates, the new methods use the Step 5 gates.
+
+### 7.4 Why `events:manage` (not `integration:admin` / `service:admin`)
+
+The Architecture doc §5.4 left this open: DLQ replay/purge gated on
+"`service:admin` or a future `integration:admin` permission —
+**[UNRESOLVED]** whether a new permission is introduced or
+`service:admin` covers it" (Architecture §11 item 9). This section
+decides it for Step 5, and the decision needs the user's
+confirmation (OPEN-9):
+
+**`events:manage` was chosen instead, because:**
+
+1. **Scope match.** `service:admin` is a AAA-service permission
+   (it administers the TACACS+/RADIUS service surface). DLQ, rules,
+   and Kafka configuration are *event-system* administration, not
+   AAA-service administration; putting them under `service:admin`
+   would grant event control to a role that holds it for an unrelated
+   reason, and would let a future narrowing of `service:admin` silently
+   remove event control.
+2. **`integration:admin` is the wrong level.** `integration:admin`
+   (D-01, **DECIDED**) administers *external integrations*: connecting
+   instances, managing credentials, approving mappings, trusted
+   auto-import. DLQ retry and ECA rule administration are local,
+   everyday operational acts — an Admin doing DLQ triage should not
+   need the credential-management permission, and an integration Admin
+   should not get workflow-rule control as a side effect. Keeping the
+   two separate preserves D-01's minimal-additive principle.
+3. **Least privilege for the working Admin.** `events:manage` is
+   grantable to a custom role on its own (e.g. an "Event Operator"
+   custom role), so event administration can be delegated without
+   delegating integration credentials or AAA service administration.
+   Neither `service:admin` nor `integration:admin` allows that split.
+4. **Consistency with Steps 3–4.** The Step 3/4 pattern was to add
+   one narrowly-scoped permission per new capability area
+   (`itsm.sla:manage`, `itsm.custom-fields:manage`) rather than
+   reusing a broad admin permission. `events:manage` follows that
+   pattern for the event system.
+
+**STEP 5 DECISION (needs the user's confirmation):** DLQ retry /
+discard / replay, consumer registration, ECA rule administration,
+and Kafka configuration gate on `events:manage` (Admin-only among
+built-in roles). If the user rejects it, the fallback is the
+Architecture §5.4 open question as written: DLQ/replay under
+`service:admin`, Kafka configuration under `integration:admin`, and
+rule administration under a to-be-named permission — and this section
+is amended accordingly. The fallback is recorded, not assumed.
+
+### 7.5 Step 2 open item CLOSED by Step 5
+
+**CLOSED (2026-12-01, Step 5):** the Step 2 contract's "No
+dead-letter producer exists in Step 2 (nothing can fail delivery
+with no consumers); the status exists for later steps." Step 5 is
+the later step: with registered local consumers (ECA rules engine,
+Kafka transport) and the dispatcher registry (Consumer Contract
+§§7–8), delivery can now fail, so the DLQ producer, the DLQ
+inspection/retry/discard operations (§7.3), and the `events:manage`
+gate on them exist as designed. The Step 2 statement is preserved
+as history (Step 2 genuinely had no DLQ producer); it is closed,
+not rewritten.
+
+### 7.6 Step 5 open items (numbering continues §5: OPEN-1–OPEN-8)
+
+- **OPEN-9 — `events:manage` vs `integration:admin` /
+  `service:admin` (§7.4).** **STEP 5 DECISION:** `events:manage`
+  (Admin-only among built-ins) gates DLQ retry/discard/replay,
+  consumer registration, ECA rule administration, and Kafka
+  configuration. **Needs the user's confirmation**, mirroring how
+  Steps 3–4 recorded companion grants. Fallback if rejected: DLQ /
+  replay under `service:admin`, Kafka configuration under
+  `integration:admin`, rule administration under a to-be-named
+  permission.
+- **OPEN-10 — Notification sink for ECA seed rules 2–4.** No
+  `notification.send` method, store, channel, or permission exists
+  (verified 2026-12-01). Track A to define the sink and the proposed
+  `itsm.notification:send` permission. Until defined, seed rules
+  2–4 record `skipped: notification-sink-unavailable`. Detail:
+  `MOLECULE_ITSM_ECA_DESIGN_NOTE.md` §§1.4, 5, 8.
+- **OPEN-11 — Rule 3's "no scheduled window" condition source.**
+  The `itsm.change.approved` payload carries no scheduling data.
+  Decide: (a) rule engine fetches the change record at fire time
+  (needs a scoped read for `system:eca`), or (b) extend the
+  `itsm.change.approved` payload with `scheduled_window`. Detail:
+  ECA note §§5 (rule 3), 8.
+- **OPEN-12 — `itsm.sla.breached` vs `itsm.incident.sla_breached`.**
+  Catalogue §3 and §8 name the same fact differently; the Step 4
+  contract says `itsm.sla.evaluate` emits `itsm.sla.breached`. Track
+  A to confirm exactly one is emitted. Detail: ECA note §§5
+  (rule 2), 8.
+- **OPEN-13 — Kafka client crate pick.** **RECOMMENDATION (not a
+  decision):** `rdkafka =0.39.0` behind the `kafka` feature flag.
+  Needs the user's explicit approval under the "no dependency
+  without user approval" policy. Detail (verified crate facts,
+  comparison, exact `Cargo.toml` addition, trait boundary):
+  `MOLECULE_ITSM_KAFKA_EVALUATION.md`.
+- **OPEN-14 — `rskafka` SCRAM status.** No SCRAM variant was found
+  in the material read (docs.rs 0.5.0 `SaslConfig` shows PLAIN
+  only). If a future evaluation revisits `rskafka`, check the 0.6.0
+  source directly. Detail: Kafka Evaluation note §§3.2, 9.
+- **OPEN-15 — `kafka-rust` revival.** If the new maintainer ships a
+  current crates.io release with SCRAM and modern broker coverage,
+  re-open the §6 recommendation. No such release existed 2026-12-01.
+  Detail: Kafka Evaluation note §§3.3, 9.
+- **OPEN-16 — `krafka` / `kafrust` re-evaluation trigger.** Both
+  need tokio today. If the project ever adopts an async runtime for
+  other reasons, re-evaluate the pure-Rust clients. Detail: Kafka
+  Evaluation note §5.
+- **OPEN-17 — Condition nesting bound.** Maximum AND/OR nesting
+  depth for ECA conditions is left to Track A; deeper conditions are
+  refused at save time, not truncated. Detail: ECA note §§4.1, 8.
+- **OPEN-18 — Rule deletion permission.** Whether ECA rule
+  soft-delete reuses `itsm.record:delete` or gates on
+  `events:manage` (interim position: `events:manage`, §7.3).
+  Detail: ECA note §§6.1, 8.
+- **OPEN-19 — `itsm.knowledge.published` emission.** Catalogue §8
+  marks the event "(proposed)"; the Step 4 `itsm.knowledge.publish`
+  method exists. Track A to confirm the method emits an event of
+  exactly this name (ECA seed rule 4's trigger depends on it).
+  Detail: ECA note §§5 (rule 4), 8, 9.
+- **OPEN-20 — `events:read` vs. record `:read` for payload
+  inspection.** Recommendation: inspecting an outbox payload
+  additionally requires the owning record's `:read` permission
+  (permission-aware throughout, cf. §3.10 search). Until decided,
+  Track A implements the stricter reading. Detail: §7.1 above.
+- **OPEN-21 — Re-gating the Step 2 outbox methods.** Whether
+  `itsm.outbox.status` / `.list` / `.dispatch` (Step 2 gates:
+  `itsm.incident:read` / `itsm.incident:write`) move to
+  `events:read` / `events:manage`, and what happens to existing
+  callers. Until decided, both gatings coexist (§7.3 note).
+
