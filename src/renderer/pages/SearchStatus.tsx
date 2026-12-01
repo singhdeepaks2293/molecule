@@ -164,6 +164,78 @@ export function SearchStatusPage() {
     },
   ];
 
+  // The administration controls do NOT depend on the status read:
+  // an admin can rebuild or reconcile even when the status call
+  // itself fails (the action reports its own engine result). They
+  // render whenever the page is usable by an admin, below the status
+  // sections — never faked, never hidden behind a failed read.
+  const adminCard = (
+    <div style={{ marginTop: 20 }}>
+      <Card title="Administration">
+        <p className="form-note">
+          Rebuilding re-indexes every record (or one record type).
+          Reconciliation checks the index against the records and
+          reports missing, stale, removed and drifted entries. Both
+          require typing to confirm and are audited by the engine.
+        </p>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+          <label className="filter-select" htmlFor="search-rebuild-type">
+            <span className="filter-select-label">Rebuild scope</span>
+            <select
+              id="search-rebuild-type"
+              className="field-input"
+              value={rebuildType}
+              onChange={(e) => setRebuildType(e.target.value)}
+              disabled={actionLoading}
+            >
+              <option value="">All record types</option>
+              {SEARCH_RECORD_TYPES.map((type) => (
+                <option key={type} value={type}>
+                  {searchRecordTypeLabel(type)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Button
+            variant="danger"
+            disabled={actionLoading}
+            onClick={() => setRebuildOpen(true)}
+          >
+            Rebuild index
+          </Button>
+          <Button
+            variant="danger"
+            disabled={actionLoading}
+            onClick={() => setReconcileOpen(true)}
+          >
+            Run reconciliation
+          </Button>
+        </div>
+        {lastReindex ? (
+          <p className="form-note" role="status">
+            Last rebuild:{" "}
+            {lastReindex.recordType ?? "all record types"} —{" "}
+            {lastReindex.indexed !== null
+              ? `${lastReindex.indexed} record${lastReindex.indexed === 1 ? "" : "s"} indexed`
+              : "finished"}
+            {lastReindex.durationMs !== null
+              ? ` in ${lastReindex.durationMs} ms`
+              : ""}
+            .
+          </p>
+        ) : null}
+        {lastReconcile ? (
+          <p className="form-note" role="status">
+            Last reconciliation: checked {lastReconcile.checked} ·{" "}
+            {lastReconcile.missing} missing · {lastReconcile.stale}{" "}
+            stale · {lastReconcile.removed} removed · drift{" "}
+            {lastReconcile.drift}.
+          </p>
+        ) : null}
+      </Card>
+    </div>
+  );
+
   return (
     <div>
       <PageHeader
@@ -285,70 +357,6 @@ export function SearchStatusPage() {
             </Card>
           </div>
           <div style={{ marginTop: 20 }}>
-            <Card title="Administration">
-              <p className="form-note">
-                Rebuilding re-indexes every record (or one record type).
-                Reconciliation checks the index against the records and
-                reports missing, stale, removed and drifted entries. Both
-                require typing to confirm and are audited by the engine.
-              </p>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
-                <label className="filter-select" htmlFor="search-rebuild-type">
-                  <span className="filter-select-label">Rebuild scope</span>
-                  <select
-                    id="search-rebuild-type"
-                    className="field-input"
-                    value={rebuildType}
-                    onChange={(e) => setRebuildType(e.target.value)}
-                    disabled={actionLoading}
-                  >
-                    <option value="">All record types</option>
-                    {SEARCH_RECORD_TYPES.map((type) => (
-                      <option key={type} value={type}>
-                        {searchRecordTypeLabel(type)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <Button
-                  variant="danger"
-                  disabled={actionLoading}
-                  onClick={() => setRebuildOpen(true)}
-                >
-                  Rebuild index
-                </Button>
-                <Button
-                  variant="danger"
-                  disabled={actionLoading}
-                  onClick={() => setReconcileOpen(true)}
-                >
-                  Run reconciliation
-                </Button>
-              </div>
-              {lastReindex ? (
-                <p className="form-note" role="status">
-                  Last rebuild:{" "}
-                  {lastReindex.recordType ?? "all record types"} —{" "}
-                  {lastReindex.indexed !== null
-                    ? `${lastReindex.indexed} record${lastReindex.indexed === 1 ? "" : "s"} indexed`
-                    : "finished"}
-                  {lastReindex.durationMs !== null
-                    ? ` in ${lastReindex.durationMs} ms`
-                    : ""}
-                  .
-                </p>
-              ) : null}
-              {lastReconcile ? (
-                <p className="form-note" role="status">
-                  Last reconciliation: checked {lastReconcile.checked} ·{" "}
-                  {lastReconcile.missing} missing · {lastReconcile.stale}{" "}
-                  stale · {lastReconcile.removed} removed · drift{" "}
-                  {lastReconcile.drift}.
-                </p>
-              ) : null}
-            </Card>
-          </div>
-          <div style={{ marginTop: 20 }}>
             <Card title="Indexed-field mappings">
               {mappingsError ? (
                 <ErrorState
@@ -380,6 +388,7 @@ export function SearchStatusPage() {
           </div>
         </>
       ) : null}
+      {canAdmin && !loading ? adminCard : null}
 
       <ConfirmDialog
         open={rebuildOpen}
