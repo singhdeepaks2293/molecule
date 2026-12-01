@@ -63,6 +63,8 @@ import { OutboxPage } from "./pages/Outbox";
 import { EventsPage } from "./pages/Events";
 import { IntegrationsPage } from "./pages/Integrations";
 import { EcaRulesPage } from "./pages/EcaRules";
+import { WorkflowsPage } from "./pages/Workflows";
+import { WorkflowInstancesPage } from "./pages/WorkflowInstances";
 import { SearchPage } from "./pages/Search";
 import { SearchStatusPage } from "./pages/SearchStatus";
 import { DecisionIntelligencePage } from "./pages/DecisionIntelligence";
@@ -131,6 +133,8 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/events": () => <EventsPage />,
   "/app/integrations": () => <IntegrationsPage />,
   "/app/eca-rules": () => <EcaRulesPage />,
+  "/app/workflows": () => <WorkflowsPage />,
+  "/app/workflow-instances": () => <WorkflowInstancesPage />,
   "/app/intelligence": () => <DecisionIntelligencePage />,
 };
 

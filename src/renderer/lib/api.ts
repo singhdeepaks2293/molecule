@@ -210,6 +210,10 @@ import {
   type UserSummary,
   type VerifyChangeRequest,
   type VerifyMfaSetupResponse,
+  type WorkflowDefinition,
+  type WorkflowInstance,
+  type WorkflowInstanceDetail,
+  type WorkflowProcessTimersResult,
 } from "../../shared/ipc";
 import {
   normalizeDlqList,
@@ -620,6 +624,30 @@ export interface RendererApi {
   getIntelChangeRiskGateVerdict(verdictId: string): Promise<ApiResult<IntelGateVerdict>>;
   listIntelEvaluations(filters?: { useCase?: string; modelId?: string; limit?: number; offset?: number }): Promise<ApiResult<IntelEvaluation[]>>;
   getIntelEvaluation(evaluationId: string): Promise<ApiResult<IntelEvaluation>>;
+  // ----- ITSM Step 14: workflow engine foundation. The engine is
+  // the authority (rust/src/workflow.rs); `workflow:read`
+  // (Admin/Operator/Read-Only) reads definitions and instances,
+  // `workflow:manage` (Admin only) administers them and starts /
+  // cancels / advances / checks steps, `workflow:signal`
+  // (Admin/Operator) delivers signals. Approver holds none of the
+  // three. `startWorkflow` is idempotent by (definitionId,
+  // triggerEventId); a re-start returns the existing instance with
+  // `duplicate: true`. -----
+  listWorkflowDefinitions(enabled?: boolean): Promise<ApiResult<WorkflowDefinition[]>>;
+  getWorkflowDefinition(id: string, version?: number): Promise<ApiResult<WorkflowDefinition>>;
+  createWorkflowDefinition(req: Omit<Parameters<MoleculeApi["createWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
+  updateWorkflowDefinition(req: Omit<Parameters<MoleculeApi["updateWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
+  enableWorkflowDefinition(id: string): Promise<ApiResult<WorkflowDefinition>>;
+  disableWorkflowDefinition(id: string): Promise<ApiResult<WorkflowDefinition>>;
+  startWorkflow(req: Omit<Parameters<MoleculeApi["startWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
+  signalWorkflow(req: Omit<Parameters<MoleculeApi["signalWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
+  cancelWorkflow(req: Omit<Parameters<MoleculeApi["cancelWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
+  describeWorkflow(instanceId: string): Promise<ApiResult<WorkflowInstanceDetail>>;
+  getWorkflowInstance(instanceId: string): Promise<ApiResult<WorkflowInstance>>;
+  listWorkflowInstances(filters?: Omit<Parameters<MoleculeApi["listWorkflowInstances"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance[]>>;
+  advanceWorkflow(instanceId: string): Promise<ApiResult<WorkflowInstance>>;
+  processWorkflowTimers(limit?: number): Promise<ApiResult<WorkflowProcessTimersResult>>;
+  checkWorkflowStep(req: Omit<Parameters<MoleculeApi["checkWorkflowStep"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -2773,6 +2801,99 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     getIntelEvaluation: (evaluationId) =>
       authed<IntelEvaluation>(null as unknown as IntelEvaluation, async (s) => {
         const res = await bridge!.getIntelEvaluation({ sessionId: s, evaluationId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- ITSM Step 14: workflow engine foundation
+    // (pass-throughs; the engine returns camelCase shapes verified
+    // by the Step 14 stdio tests and scripts/step14-verify.mjs). -----
+    listWorkflowDefinitions: (enabled) =>
+      authed<WorkflowDefinition[]>([], async (s) => {
+        const res = await bridge!.listWorkflowDefinitions({ sessionId: s, enabled });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getWorkflowDefinition: (id, version) =>
+      authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
+        const res = await bridge!.getWorkflowDefinition({ sessionId: s, id, version });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    createWorkflowDefinition: (req) =>
+      authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
+        const res = await bridge!.createWorkflowDefinition({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    updateWorkflowDefinition: (req) =>
+      authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
+        const res = await bridge!.updateWorkflowDefinition({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    enableWorkflowDefinition: (id) =>
+      authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
+        const res = await bridge!.enableWorkflowDefinition({ sessionId: s, id });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    disableWorkflowDefinition: (id) =>
+      authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
+        const res = await bridge!.disableWorkflowDefinition({ sessionId: s, id });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    startWorkflow: (req) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.startWorkflow({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    signalWorkflow: (req) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.signalWorkflow({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    cancelWorkflow: (req) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.cancelWorkflow({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    describeWorkflow: (instanceId) =>
+      authed<WorkflowInstanceDetail>(null as unknown as WorkflowInstanceDetail, async (s) => {
+        const res = await bridge!.describeWorkflow({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getWorkflowInstance: (instanceId) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.getWorkflowInstance({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listWorkflowInstances: (filters) =>
+      authed<WorkflowInstance[]>([], async (s) => {
+        const res = await bridge!.listWorkflowInstances({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    advanceWorkflow: (instanceId) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.advanceWorkflow({ sessionId: s, instanceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    processWorkflowTimers: (limit) =>
+      authed<WorkflowProcessTimersResult>({ fired: [], firedCount: 0 }, async (s) => {
+        const res = await bridge!.processWorkflowTimers({ sessionId: s, limit });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    checkWorkflowStep: (req) =>
+      authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
+        const res = await bridge!.checkWorkflowStep({ sessionId: s, ...req });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

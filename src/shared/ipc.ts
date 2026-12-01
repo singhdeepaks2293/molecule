@@ -980,7 +980,29 @@ export type MoleculeMethod =
   | "intel.calibration.get"
   | "intel.changerisk.gate"
   | "intel.changerisk.gate.list"
-  | "intel.changerisk.gate.get";
+  | "intel.changerisk.gate.get"
+  // ITSM Step 14 — workflow engine foundation (migration v16,
+  // rust/src/workflow.rs). 15 methods, additive under apiVersion
+  // "1". `workflow:read` (Admin/Operator/Read-Only) reads
+  // definitions and instances; `workflow:manage` (Admin only)
+  // creates/updates/enables/disables definitions and starts,
+  // cancels, advances, processes timers and checks steps;
+  // `workflow:signal` (Admin/Operator) delivers signals.
+  | "workflow.definition.create"
+  | "workflow.definition.update"
+  | "workflow.definition.list"
+  | "workflow.definition.get"
+  | "workflow.definition.enable"
+  | "workflow.definition.disable"
+  | "workflow.start"
+  | "workflow.signal"
+  | "workflow.cancel"
+  | "workflow.describe"
+  | "workflow.getInstance"
+  | "workflow.listInstances"
+  | "workflow.advance"
+  | "workflow.processTimers"
+  | "workflow.checkStep";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -1240,6 +1262,35 @@ export interface MoleculeApi {
   runIntelChangeRiskGate(req: { sessionId: string; useCase?: string }): Promise<ApiResult<IntelGateVerdict>>;
   listIntelChangeRiskGateVerdicts(req: { sessionId: string }): Promise<ApiResult<{ verdicts: IntelGateVerdict[]; total: number }>>;
   getIntelChangeRiskGateVerdict(req: { sessionId: string; verdictId: string }): Promise<ApiResult<IntelGateVerdict>>;
+  // ----- ITSM Step 14: workflow engine foundation (migration v16,
+  // rust/src/workflow.rs; verified by scripts/step14-verify.mjs).
+  // `workflow:read` (Admin/Operator/Read-Only) reads definitions
+  // and instances; `workflow:manage` (Admin only) creates/updates/
+  // enables/disables definitions and starts, cancels, advances,
+  // processes timers and checks steps; `workflow:signal`
+  // (Admin/Operator) delivers signals. Approver holds none of the
+  // three, so every call refuses PERMISSION_DENIED for that role.
+  // `workflow.start` is idempotent by (definitionId,
+  // triggerEventId) and returns the existing instance with
+  // `duplicate: true` on a re-start. `workflow.checkStep` outcome
+  // is `completed` | `failed` | `retry` — the only way past
+  // `state-check`; `workflow.advance` refuses while a step is in
+  // `state-check`. -----
+  createWorkflowDefinition(req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition>>;
+  updateWorkflowDefinition(req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition>>;
+  listWorkflowDefinitions(req: { sessionId: string; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition[]>>;
+  getWorkflowDefinition(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<WorkflowDefinition>>;
+  enableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
+  disableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
+  startWorkflow(req: { sessionId: string; definitionId: string; triggerEventId?: string; input?: Record<string, unknown>; delegation?: WorkflowDelegation }): Promise<ApiResult<WorkflowInstance>>;
+  signalWorkflow(req: { sessionId: string; instanceId: string; name: string; payload?: Record<string, unknown> }): Promise<ApiResult<WorkflowInstance>>;
+  cancelWorkflow(req: { sessionId: string; instanceId: string; reason: string }): Promise<ApiResult<WorkflowInstance>>;
+  describeWorkflow(req: { sessionId: string; instanceId: string }): Promise<ApiResult<WorkflowInstanceDetail>>;
+  getWorkflowInstance(req: { sessionId: string; instanceId: string }): Promise<ApiResult<WorkflowInstance>>;
+  listWorkflowInstances(req: { sessionId: string; definitionId?: string; status?: string; limit?: number; offset?: number }): Promise<ApiResult<WorkflowInstance[]>>;
+  advanceWorkflow(req: { sessionId: string; instanceId: string }): Promise<ApiResult<WorkflowInstance>>;
+  processWorkflowTimers(req: { sessionId: string; limit?: number }): Promise<ApiResult<WorkflowProcessTimersResult>>;
+  checkWorkflowStep(req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }): Promise<ApiResult<WorkflowInstance>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -3016,6 +3067,133 @@ export interface IntelGateVerdict {
   evaluatedBy: string;
   evaluatedAt: string;
   notes: string;
+}
+
+// ---------------------------------------------------------------------------
+// ITSM Step 14 — workflow engine foundation (migration v16,
+// rust/src/workflow.rs; verified by scripts/step14-verify.mjs).
+// Shapes are the engine's camelCase JSON exactly as
+// `definition_json` / `instance_json` / `step_json` emit them.
+// `state` is the instance's raw `state_json` (input, triggerEvent,
+// delegation, uncertainSteps). No field here is invented: a step's
+// `errorCode` is the engine's refusal code (e.g.
+// `RELAY_NOT_IMPLEMENTED`), never a UI guess.
+// ---------------------------------------------------------------------------
+
+/** One step as declared in a workflow definition. `params` is the
+ *  step's raw JSON params object. */
+export interface WorkflowDefinitionStep {
+  key: string;
+  type: string;
+  params: Record<string, unknown>;
+  maxAttempts: number;
+}
+
+/** One workflow definition (latest version per id from
+ *  `workflow.definition.list`; `workflow.definition.get` adds
+ *  `versions`). `condition` is the trigger condition JSON, or null. */
+export interface WorkflowDefinition {
+  id: string;
+  version: number;
+  name: string;
+  enabled: boolean;
+  triggerEventType: string;
+  condition: Record<string, unknown> | null;
+  steps: WorkflowDefinitionStep[];
+  compensation: WorkflowDefinitionStep[];
+  createdBy: string;
+  createdAt: string;
+  versions?: WorkflowDefinitionVersion[];
+}
+
+export interface WorkflowDefinitionVersion {
+  version: number;
+  enabled: boolean;
+  createdBy: string;
+  createdAt: string;
+}
+
+/** A delegation recorded on an instance at `workflow.start` time:
+ *  a human executor authorizes the execution phase for one specific
+ *  change until `expiresAt`. The relay step re-validates it at
+ *  dispatch and fails closed when it is absent, mismatched,
+ *  expired, or the executor is suspended/revoked or lacks either
+ *  permission (OPEN-14-2: no delegate/rotate method exists yet). */
+export interface WorkflowDelegation {
+  executor: string;
+  changeId: string;
+  expiresAt: string;
+}
+
+/** One workflow instance. `state` is the raw instance state JSON
+ *  (input, triggerEvent, delegation, uncertainSteps); `duplicate`
+ *  is set only on an idempotent re-start. */
+export interface WorkflowInstance {
+  id: string;
+  definitionId: string;
+  definitionVersion: number;
+  status: string;
+  triggerEventId: string;
+  correlationId: string | null;
+  aggregateType: string | null;
+  aggregateId: string | null;
+  currentStep: string | null;
+  startedBy: string;
+  authorizedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  state: Record<string, unknown>;
+  duplicate?: boolean;
+}
+
+/** One workflow step row (from `workflow.describe`). `status` is
+ *  one of pending / running / waiting / completed / failed /
+ *  skipped / state-check; `errorCode` is the engine's refusal code. */
+export interface WorkflowStepRow {
+  id: string;
+  instanceId: string;
+  stepKey: string;
+  status: string;
+  attempt: number;
+  maxAttempts: number;
+  nextAttemptAt: string | null;
+  idempotencyKey: string | null;
+  lockedBy: string | null;
+  leaseExpiresAt: string | null;
+  inputRef: string | null;
+  outputRef: string | null;
+  errorCode: string | null;
+}
+
+export interface WorkflowTimer {
+  id: string;
+  fireAt: string;
+  purpose: string;
+  fired: boolean;
+}
+
+export interface WorkflowSignal {
+  id: number;
+  name: string;
+  payload: Record<string, unknown>;
+  consumed: boolean;
+  createdAt: string;
+}
+
+/** `workflow.describe`: instance + pinned definition + steps +
+ *  timers + signals. */
+export interface WorkflowInstanceDetail extends WorkflowInstance {
+  definition: WorkflowDefinition;
+  steps: WorkflowStepRow[];
+  timers: WorkflowTimer[];
+  signals: WorkflowSignal[];
+}
+
+/** `workflow.processTimers` result. */
+export interface WorkflowProcessTimersResult {
+  fired: string[];
+  firedCount: number;
 }
 
 export interface OutboxRetryResult {

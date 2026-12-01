@@ -172,6 +172,11 @@ import type {
   IntelUseCaseThresholds,
   IntelProvider,
   IntelStatus,
+  WorkflowDefinition,
+  WorkflowDelegation,
+  WorkflowInstance,
+  WorkflowInstanceDetail,
+  WorkflowProcessTimersResult,
   CreateIntegrationInstanceRequest,
   UpdateIntegrationInstanceRequest,
   RadiusConfig,
@@ -645,6 +650,39 @@ const api: MoleculeApi = {
     invoke<{ verdicts: IntelGateVerdict[]; total: number }>("intel.changerisk.gate.list", { ...req }),
   getIntelChangeRiskGateVerdict: (req: { sessionId: string; verdictId: string }) =>
     invoke<IntelGateVerdict>("intel.changerisk.gate.get", { ...req }),
+  // ----- ITSM Step 14: workflow engine foundation
+  // (pass-throughs only; the Rust engine is the sole authority —
+  // see src/shared/ipc.ts). -----
+  createWorkflowDefinition: (req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
+    invoke<WorkflowDefinition>("workflow.definition.create", { ...req }),
+  updateWorkflowDefinition: (req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
+    invoke<WorkflowDefinition>("workflow.definition.update", { ...req }),
+  listWorkflowDefinitions: (req: { sessionId: string; enabled?: boolean }) =>
+    invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
+  getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>
+    invoke<WorkflowDefinition>("workflow.definition.get", { ...req }),
+  enableWorkflowDefinition: (req: { sessionId: string; id: string }) =>
+    invoke<WorkflowDefinition>("workflow.definition.enable", { ...req }),
+  disableWorkflowDefinition: (req: { sessionId: string; id: string }) =>
+    invoke<WorkflowDefinition>("workflow.definition.disable", { ...req }),
+  startWorkflow: (req: { sessionId: string; definitionId: string; triggerEventId?: string; input?: Record<string, unknown>; delegation?: WorkflowDelegation }) =>
+    invoke<WorkflowInstance>("workflow.start", { ...req }),
+  signalWorkflow: (req: { sessionId: string; instanceId: string; name: string; payload?: Record<string, unknown> }) =>
+    invoke<WorkflowInstance>("workflow.signal", { ...req }),
+  cancelWorkflow: (req: { sessionId: string; instanceId: string; reason: string }) =>
+    invoke<WorkflowInstance>("workflow.cancel", { ...req }),
+  describeWorkflow: (req: { sessionId: string; instanceId: string }) =>
+    invoke<WorkflowInstanceDetail>("workflow.describe", { ...req }),
+  getWorkflowInstance: (req: { sessionId: string; instanceId: string }) =>
+    invoke<WorkflowInstance>("workflow.getInstance", { ...req }),
+  listWorkflowInstances: (req: { sessionId: string; definitionId?: string; status?: string; limit?: number; offset?: number }) =>
+    invoke<WorkflowInstance[]>("workflow.listInstances", { ...req }),
+  advanceWorkflow: (req: { sessionId: string; instanceId: string }) =>
+    invoke<WorkflowInstance>("workflow.advance", { ...req }),
+  processWorkflowTimers: (req: { sessionId: string; limit?: number }) =>
+    invoke<WorkflowProcessTimersResult>("workflow.processTimers", { ...req }),
+  checkWorkflowStep: (req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }) =>
+    invoke<WorkflowInstance>("workflow.checkStep", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

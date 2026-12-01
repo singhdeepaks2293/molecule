@@ -1,9 +1,16 @@
 # Molecule ITSM — Step 14 Workflow Engine Foundation
 
-**Status: DONE and verified 2026-12-02 (engine only — no UI).**
-Rust engine only; the renderer bridge gains the `workflow.*`
-methods in the Step 15 UI pass. No new crate, no listener, no
+**Status: DONE and verified 2026-12-02 (engine + renderer UI).**
+Rust engine + renderer UI; no new crate, no listener, no
 Python, no simulated success anywhere in production code.
+The UI pass (same step, 2026-12-02) adds the `workflow.*`
+methods to `src/shared/ipc.ts`, `src/preload/preload.ts` and
+`src/renderer/lib/webBridge.ts`, `src/renderer/lib/step14.ts`
+(labels / NEVER list / honesty helpers), and the pages
+`src/renderer/pages/Workflows.tsx` and
+`src/renderer/pages/WorkflowInstances.tsx` (routes
+`/app/workflows`, `/app/workflow-instances`, ITSM nav section).
+See §13 for the UI contract.
 
 Files: `rust/src/workflow.rs` (engine + unit tests),
 `rust/src/migrations.rs` (migration v16),
@@ -287,9 +294,19 @@ window evaluation is OPEN-14-3.
   (`Cargo.toml` / `Cargo.lock` untouched). No listener, no
   Python.
 - Not verified here: live host run (Docker unavailable in the
-  sandbox — same standing note as Steps 2–13); no UI exists
-  yet (Step 15); no real Relay (Step 15+); no live-tenant
-  behaviour anywhere.
+  sandbox — same standing note as Steps 2–13); no real Relay
+  (Step 15+); no live-tenant behaviour anywhere. The UI pass
+  (2026-12-02) adds: `npm run typecheck` clean, `npm run build`
+  clean (renderer bundle 1,075.73 kB, 263.73 kB gzip; baseline
+  1,031.35 kB / 253.13 kB gzip at `4d5dac8`), `node
+  scripts/step14-verify.mjs` 57/57 re-run after the UI change,
+  `bash scripts/docker-check.sh` 2 passed / 0 failed, and a
+  14-check web-bridge smoke over the real `/api/rpc` path
+  (list/get/create/start/timer/duplicate/describe/processTimers/
+  health — all passed, incl. the honest failure of a manual start
+  of the payload-dependent `wf-scheduled-config-backup` seed,
+  OPEN-14-1). No logged-in click-through of the new pages in
+  Electron yet (see §13).
 
 ## 10. Method-count correction (2026-12-02)
 
@@ -336,6 +353,176 @@ this doc are measured.
    name (not `audit.verify`).
 
 ## 12. Open items
+
+- **OPEN-14-1** — notification recipients resolve from the
+  triggering event payload only; no record-based recipient
+  resolution yet (ECA OPEN-10/OPEN-11 apply equally — group
+  fan-out, in-app inbox/delivery channel undecided).
+- **OPEN-14-2** — no dedicated delegate/rotate-delegation
+  method or `delegation_granted` event in Step 14 — delegation
+  is supplied at `workflow.start` time only (Step 15/UI may
+  add one).
+- **OPEN-14-3** — full tz-aware `wait.window` evaluation
+  awaits the chrono-tz decision (conditionally approved
+  2026-12-01 but crate not added; this brief forbids new
+  crates).
+- **OPEN-14-4** — `itsm.change.rollback` as a compensation
+  action is NOT in the Step 14 action set (needs a
+  delegation-gated rollback internal); compensation in seeds
+  uses notify + human.task. Emergency-retrospective relay path
+  is implemented in state validation; live end-to-end relay
+  execution awaits a real Relay (Step 15+).
+- Standing gates unchanged: Laya production wiring needs a
+  second approval; ES Model B cannot ship until licence
+  sign-off + OpenSearch evaluation; no adapter tested against
+  a live tenant; electron-builder adoption (dependency +
+  bridge `resourcesPath` change + Fedora host trial) still
+  needs the user before any release.
+
+## 13. Renderer UI (Step 14 UI pass, 2026-12-02)
+
+Files: `src/shared/ipc.ts` (15 `workflow.*` names in
+`MoleculeMethod`, `WorkflowDefinition` / `WorkflowInstance` /
+`WorkflowInstanceDetail` / `WorkflowStepRow` / `WorkflowTimer` /
+`WorkflowSignal` / `WorkflowDelegation` types, 15 `MoleculeApi`
+methods), `src/preload/preload.ts` (15 pass-throughs),
+`src/renderer/lib/webBridge.ts` (15 `METHOD_MAP` entries —
+typecheck fails if a `MoleculeApi` method is missing here),
+`src/renderer/lib/api.ts` (`RendererApi` + `buildApi`, session
+injected from memory as everywhere else),
+`src/renderer/lib/step14.ts` (permission constants, the
+supported-action list and NEVER list copied from
+`SUPPORTED_ACTION_TYPES` / `NEVER_ACTION_TYPES` in
+`rust/src/workflow.rs`, status/action/event labels, delegation
+helpers, `checkStep` outcomes), `src/renderer/pages/Workflows.tsx`,
+`src/renderer/pages/WorkflowInstances.tsx`,
+`src/renderer/pages/Shell.tsx` (ITSM section nav entries with
+`workflow:read`), `src/renderer/App.tsx` (routes). All calls go
+through `getApi()` — the pages never touch the engine directly.
+No new dependencies.
+
+### Routes and pages
+
+- `/app/workflows` — **Workflows** (`Workflows.tsx`).
+  Definitions list (id, name, version, enabled, trigger event
+  type, step count, created by/at) from
+  `workflow.definition.list`; the 9 seed workflows come from the
+  engine (migration v16) and are never hardcoded. Detail view
+  (`workflow.definition.get`, with version history) shows steps,
+  compensation steps, versions, and instances of that definition
+  (`workflow.listInstances` filtered by definition). Actions
+  (`workflow:manage`): enable/disable, create-definition dialog
+  (id, name, trigger event type from the registered-event list via
+  `events.schema.list` with a free-text fallback, condition JSON,
+  steps editor: key/type/params/maxAttempts), edit (always mints a
+  new version — existing instances keep the version they started
+  with), start-instance dialog (optional trigger event id, input
+  JSON, delegation trio executor/changeId/expiresAt; starting is
+  idempotent — a re-start returns the existing instance with
+  `duplicate: true`).
+- `/app/workflow-instances` — **Workflow Instances**
+  (`WorkflowInstances.tsx`). Instances list
+  (`workflow.listInstances`, status filter + search, optional
+  `?definitionId=` filter from the Workflows page): id,
+  definition, status, current step, trigger event, started by,
+  authorized by, created/updated/completed at. Detail view
+  (`workflow.describe`): instance + pinned definition + steps +
+  timers + signals, delegation card, and a timeline built from
+  `molecule.workflow.*` events for that instance (`events.list`
+  filtered by aggregate id, ascending by occurred time; a failed
+  event fetch renders an honest "timeline unavailable" note, never
+  an invented timeline). Deep links: `?instanceId=` opens the
+  detail. Instance actions: signal (name + payload JSON;
+  `workflow:signal`), cancel (reason + type-the-full-instance-id
+  to confirm; `workflow:manage`), processTimers (fires due timers,
+  then reloads; `workflow:manage`), advance (`workflow:manage` —
+  disabled with the reason while a step is in `state-check`),
+  checkStep (`workflow:manage` — outcome `completed` / `failed` /
+  `retry` + note, with the "never a blind re-execute" explanation
+  beside every `state-check` step).
+
+### Permission behaviour
+
+- `workflow:read` (Admin/Operator/Read-Only): both pages' lists,
+  detail and timeline. Read-Only sees no admin actions.
+- `workflow:manage` (Admin only): create/update/enable/disable,
+  start, cancel, advance, processTimers, checkStep. The buttons
+  are hidden for roles that lack it.
+- `workflow:signal` (Admin/Operator): signal. Operator sees the
+  signal button but no manage actions.
+- Approver holds none of the three: both pages render the honest
+  "no permission" state naming `workflow:read`, not an empty list.
+  The engine still enforces every permission; an engine
+  `PERMISSION_DENIED` answer surfaces via the existing error toast.
+
+### Honest states (UI)
+
+- `relay.job.submit` steps render "Relay not implemented — no
+  real Relay yet (Step 15+)" and never render execution evidence;
+  an instance that failed on a relay step shows the
+  `RELAY_NOT_IMPLEMENTED` reason, not a success.
+- `automation.render` steps render "not supported until Step 17";
+  `human.task` steps render "deferred — no human-task queue yet".
+- The NEVER list is enforced in the create/edit dialog: only the
+  engine's supported action types are offered, and a NEVER-list
+  type is refused with the rule named (`workflow.never-list`); the
+  engine re-enforces it at save time and dispatch time.
+- Delegation is shown wherever a relay step exists (executor,
+  change, expiry, authorized-by) with the fail-closed meaning:
+  absent, mismatched, expired, or suspended/revoked executor
+  refuses the step (audited `workflow.delegation.refused`). A
+  delegation past its expiry is badged "Expired".
+- `workflow.checkStep` offers only the engine's three outcomes
+  (`completed` / `failed` / `retry`). **The commissioning brief
+  said "retry/skip" — there is no "skip" outcome in the engine**
+  (`check_step` in `rust/src/workflow.rs` accepts only
+  `completed` / `failed` / `retry`); the UI offers no skip rather
+  than inventing one. Recorded as an open item below.
+- Empty states when there are no instances/definitions beyond the
+  seeds; the definitions empty state notes the seeds normally come
+  from migration v16.
+
+### Verification (UI pass, 2026-12-02, this sandbox)
+
+- `npm run typecheck`: clean. `npm run build`: clean — renderer
+  bundle 1,075.73 kB (263.73 kB gzip); baseline at `4d5dac8`
+  1,031.35 kB (253.13 kB gzip), so the UI adds +44.38 kB
+  (+10.60 kB gzip). (Note: the README's older "358.53 kB" bundle
+  figure does not match a current build — pre-existing doc drift,
+  not a Step 14 change.)
+- `node scripts/step14-verify.mjs`: **57/57** re-run after the UI
+  change (no Rust touched).
+- `bash scripts/docker-check.sh`: **2 passed, 0 failed** (engine
+  smoke + headless Electron start under Xvfb with the new bundle).
+- Web-bridge smoke (throwaway script, not committed): 14 checks
+  over the real `/api/rpc` path — setupFirstAdmin, login,
+  `workflow.definition.list` (9 seeds), `.get` (steps + versions),
+  `.create`, `.start` (waiting), `processTimers` (1 fired),
+  idempotent re-start (`duplicate: true`), `listInstances`,
+  `describe`, `health.list` workflow-engine entry — all passed.
+  It also confirmed the honest failure of a manual start of the
+  payload-dependent `wf-scheduled-config-backup` seed (notify step
+  fails `VALIDATION_FAILED`, OPEN-14-1 — the UI shows that failure
+  as a failure).
+- Not verified: a logged-in click-through of the new pages in
+  Electron (no browser-driving tool in this sandbox); live host
+  run; live-tenant behaviour.
+
+### Open items from the UI pass
+
+- **OPEN-14-5** — brief/UI mismatch: the commissioning brief
+  described checkStep outcomes as "retry/skip", but the engine
+  accepts only `completed` / `failed` / `retry` (no skip exists).
+  The UI offers the engine's three outcomes and no skip. If a
+  "skip this step" outcome is wanted, it needs an engine change
+  (new outcome + semantics: does the instance continue past the
+  step, and is the skip audited?) — a user decision.
+- **OPEN-14-6** — no logged-in Electron click-through of the new
+  pages yet (typecheck + build + docker-check headless start +
+  web-bridge smoke only). Worth one host run: log in as Admin,
+  Operator, Read-Only and Approver and confirm the lists, detail,
+  timeline, permission states and the NEVER-list refusal render as
+  documented.
 
 - **OPEN-14-1** — notification recipients resolve from the
   triggering event payload only; no record-based recipient

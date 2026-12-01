@@ -1860,16 +1860,20 @@ packaging evaluation lives in
   no live-tenant/host verification, OPEN-12-1 un-gating).
   See the consolidated register below.
 
-## What ITSM Step 14 changed (workflow engine foundation — engine only, no UI)
+## What ITSM Step 14 changed (workflow engine foundation + UI)
 
 Step 14 adds the workflow engine: versioned, event-triggered
 multi-step workflows that drive the *existing* engine
 operations (one code path, permissions enforced once). Schema
 migration v16, 15 new `workflow.*` methods, 3 new permissions,
 20 new `molecule.workflow.*` event types, 9 seed definitions.
-No new crate, no listener, no Python. No UI — the renderer
-bridge gains the `workflow.*` methods in the Step 15 UI pass.
-Full detail lives in
+No new crate, no listener, no Python. The renderer UI landed
+with the engine in the same step (Step 14 UI pass, 2026-12-02):
+`src/shared/ipc.ts` + `src/preload/preload.ts` +
+`src/renderer/lib/webBridge.ts` carry all 15 methods (358 total),
+`src/renderer/lib/step14.ts` holds the labels/NEVER-list/honesty
+helpers, and two pages (`/app/workflows`, `/app/workflow-instances`)
+wire them. Full detail lives in
 `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md`.
 
 - **Engine:** synchronous `WorkflowEngine` trait
@@ -1934,12 +1938,49 @@ Full detail lives in
   lowercase-only subset of a case-sensitive count, dropping
   every camelCase name. Re-counted at baseline commit
   `8800c6d`: 343 methods. Step 14 adds 15 → **358 total**.
+- **UI (Step 14 UI pass, 2026-12-02):** Workflows page
+  (`/app/workflows`, ITSM nav section, `workflow:read`): definitions
+  list (id, name, version, enabled, trigger event type, step count,
+  created by/at) with enable/disable, create-definition dialog (id,
+  name, trigger event type from the registered-event list, condition
+  JSON, steps editor with key/type/params/maxAttempts — only the
+  engine's supported action types are offered; NEVER-list types are
+  refused with rule `workflow.never-list` named), edit (always mints
+  a new version), start-instance dialog (optional trigger event id,
+  input JSON, delegation trio), and detail (steps, compensation,
+  versions, instances of the definition). Workflow Instances page
+  (`/app/workflow-instances`): instances list with status filter and
+  search, detail with steps/timers/signals, delegation card
+  (executor, change, expiry, fail-closed meaning), and the timeline
+  built from `molecule.workflow.*` events for that instance.
+  Instance actions: signal (name + payload), cancel (reason +
+  type-the-instance-id to confirm), processTimers, advance (disabled
+  with the reason while a step is in `state-check`), checkStep
+  (`completed` / `failed` / `retry` — the engine has no "skip", so
+  the UI offers none — with the "never a blind re-execute"
+  explanation). Honest states throughout: `relay.job.submit` shows
+  "Relay not implemented — no real Relay yet (Step 15+)" and never
+  renders execution evidence; `automation.render` shows "not
+  supported until Step 17"; `human.task` shows "deferred"; an
+  instance failed on a relay step shows `RELAY_NOT_IMPLEMENTED`,
+  not a success. Approver holds no workflow permission, so both
+  pages show the honest "no permission" state for that role, not an
+  empty list; engine `PERMISSION_DENIED` answers surface via the
+  error toast. Verification: `npm run typecheck` clean, `npm run
+  build` clean — renderer bundle 1,075.73 kB (263.73 kB gzip), up
+  from the 1,031.35 kB (253.13 kB gzip) baseline at `4d5dac8`
+  (+44.38 kB, +10.60 kB gzip for the two pages + lib); `node
+  scripts/step14-verify.mjs` 57/57; `bash scripts/docker-check.sh`
+  2 passed, 0 failed; web-bridge smoke (14 checks over the real
+  `/api/rpc` path: list/get/create/start/timer/duplicate/describe/
+  processTimers/health) all passed. No logged-in click-through of
+  the new pages in Electron yet — same standing note as Steps 2–13.
 - **Verification:** `cargo test --release` 259 passed, 0
   failed (106 unit + 153 integration, incl. 9 new workflow
   unit tests and 8 new stdio integration tests); clippy 0
   warnings; fmt clean. `node scripts/step14-verify.mjs` —
-  57 checks, 0 failures (engine only). Defects found and
-  fixed during verification: the loop guard swallowed
+  57 checks, 0 failures. UI verification is in the UI bullet above.
+  Defects found and fixed during verification: the loop guard swallowed
   redeliveries as loops (guard now checks causation-chain
   ancestors only); a refactor edit leaked into
   `decide_approval`/`revoke_approval` (reverted, diff
@@ -2035,6 +2076,13 @@ open items" section below, not deleted.
   OPEN-14-4 — `itsm.change.rollback` is not a Step 14
   compensation action; live end-to-end relay execution
   awaits a real Relay (Step 15+).
+- **Step 14 UI items:** OPEN-14-5 — the brief described checkStep
+  outcomes as "retry/skip" but the engine accepts only
+  `completed` / `failed` / `retry` (no skip exists); the UI offers
+  the engine's three and no skip — a "skip" outcome would need an
+  engine change and a user decision. OPEN-14-6 — no logged-in
+  Electron click-through of the new pages yet (typecheck + build +
+  docker-check headless start + web-bridge smoke only).
 
 ## What is implemented vs explicitly not-implemented
 
@@ -2051,8 +2099,8 @@ ITSM Steps 2–13 (incidents, changes, problems, requests, CMDB,
 catalog, SLA, knowledge, approvals, shared events, search, adapters,
 intelligence, hardening) and Step 14 (workflow engine foundation:
 versioned definitions, outbox consumer, `system:workflow` identity,
-delegated execution, restart recovery, 9 seed workflows — engine
-only, no UI yet).
+delegated execution, restart recovery, 9 seed workflows, plus the
+Workflows and Workflow Instances pages).
 
 Explicitly NOT implemented (shown disabled with an explanation, never
 simulated): the **TACACS+ and RADIUS protocol servers** — health

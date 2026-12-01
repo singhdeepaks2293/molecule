@@ -88,6 +88,18 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/events", label: "Event Stream", icon: "◫" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
       { path: "/app/integrations", label: "Integrations", icon: "⇄" },
+      {
+        path: "/app/workflows",
+        label: "Workflows",
+        icon: "⤳",
+        permission: "workflow:read",
+      },
+      {
+        path: "/app/workflow-instances",
+        label: "Workflow Instances",
+        icon: "⧉",
+        permission: "workflow:read",
+      },
     ],
   },
   {
