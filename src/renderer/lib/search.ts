@@ -1,0 +1,331 @@
+/**
+ * ITSM Step 6 — global search renderer helpers (presentation only).
+ *
+ * CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns
+ * the Step 6 IPC contract. The shapes below are the method contract
+ * from the Step 6 brief, NOT yet reconciled against a landed engine:
+ * at the time this file was written (2026-12-01) no `search.*`
+ * method existed in rust/ and no Step 6 engine commit had landed on
+ * main. Every normalizer below accepts BOTH snake_case and camelCase
+ * wire shapes and produces one canonical camelCase view, so a Track A
+ * casing choice cannot break the pages. Unknown extra fields are
+ * ignored (never rendered as prose, never logged). If the landed
+ * engine differs in names/shapes, adapt THIS file and the pages to
+ * the ENGINE — never the other way round.
+ *
+ * Bridge mapping (preload camelCase names, following the existing
+ * convention — e.g. `events.list` -> `listEvents`):
+ *   search.query          -> searchQuery
+ *   search.status         -> getSearchStatus
+ *   search.reindex        -> reindexSearch
+ *   search.reconcile      -> reconcileSearch
+ *   search.mappings.list  -> listSearchMappings
+ *
+ * Permissions (docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md §3.10):
+ * search is permission-aware per record class — the `:read`
+ * permission of each class searched governs what the engine returns.
+ * There is NO `search:read` permission; the UI never gates the search
+ * box on one and never filters results client-side. Rebuild /
+ * reconcile / mappings management require `search:admin`.
+ *
+ * Privacy: a query string is sent to the engine only. It is never
+ * stored (no search history is built in this step), never logged,
+ * and never sent anywhere else.
+ */
+
+import type {
+  SearchMapping,
+  SearchQueryResponse,
+  SearchReconcileResult,
+  SearchRecordType,
+  SearchReindexResult,
+  SearchResult,
+  SearchStatus,
+} from "../../shared/ipc";
+
+export const PERM_SEARCH_ADMIN = "search:admin";
+
+/** All record types the global search can return, in display order. */
+export const SEARCH_RECORD_TYPES: SearchRecordType[] = [
+  "incident",
+  "change",
+  "problem",
+  "request",
+  "cmdb",
+  "knowledge",
+  "audit",
+  "user",
+  "device",
+  "secret",
+];
+
+export function searchRecordTypeLabel(recordType: string): string {
+  switch (recordType) {
+    case "incident":
+      return "Incident";
+    case "change":
+      return "Change";
+    case "problem":
+      return "Problem";
+    case "request":
+      return "Request";
+    case "cmdb":
+      return "CMDB record";
+    case "knowledge":
+      return "Knowledge article";
+    case "audit":
+      return "Audit record";
+    case "user":
+      return "User";
+    case "device":
+      return "Device client";
+    case "secret":
+      return "Secret reference";
+    default:
+      return recordType;
+  }
+}
+
+/** Single text glyphs, never emoji (matches the sidebar icon rule). */
+export function searchRecordTypeIcon(recordType: string): string {
+  switch (recordType) {
+    case "incident":
+      return "⚑";
+    case "change":
+      return "⇄";
+    case "problem":
+      return "◈";
+    case "request":
+      return "✉";
+    case "cmdb":
+      return "▦";
+    case "knowledge":
+      return "✎";
+    case "audit":
+      return "☰";
+    case "user":
+      return "◉";
+    case "device":
+      return "⬡";
+    case "secret":
+      return "✦";
+    default:
+      return "•";
+  }
+}
+
+/**
+ * Hash route to the record's detail page, or the owning list page
+ * for types with no detail page (audit, user, device, secret).
+ * Returns null only when the record type is unknown — the result is
+ * then shown without a link rather than linked somewhere wrong.
+ * The engine is the authority on whether the caller may read the
+ * record; the link never bypasses that (a denied detail page shows
+ * its own permission-denied state).
+ */
+export function detailPathForResult(result: SearchResult): string | null {
+  const id = result.number || result.recordId;
+  switch (result.recordType) {
+    case "incident":
+      return `/app/incidents/${encodeURIComponent(id)}`;
+    case "change":
+      return `/app/changes/${encodeURIComponent(id)}`;
+    case "problem":
+      return `/app/problems/${encodeURIComponent(id)}`;
+    case "request":
+      return `/app/requests/${encodeURIComponent(id)}`;
+    case "cmdb":
+      return `/app/cmdb/${encodeURIComponent(id)}`;
+    case "knowledge":
+      return `/app/knowledge/${encodeURIComponent(id)}`;
+    case "audit":
+      return "/app/audit";
+    case "user":
+      return "/app/users";
+    case "device":
+      return "/app/clients";
+    case "secret":
+      return "/app/secrets";
+    default:
+      return null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Wire-shape tolerance                                                */
+/* ------------------------------------------------------------------ */
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function pick<T>(row: Record<string, unknown>, camel: string, snake: string): T | undefined {
+  const value = row[camel] !== undefined ? row[camel] : row[snake];
+  return value as T | undefined;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is string => typeof v === "string");
+}
+
+function isRecordType(value: string): value is SearchRecordType {
+  return (SEARCH_RECORD_TYPES as string[]).includes(value);
+}
+
+export function normalizeSearchResult(raw: unknown): SearchResult | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const recordType = asString(pick(row, "recordType", "record_type"));
+  const recordId = asString(pick(row, "recordId", "record_id"));
+  if (!recordType || !recordId) return null;
+  return {
+    recordType: isRecordType(recordType) ? recordType : (recordType as SearchRecordType),
+    recordId,
+    number: asString(pick(row, "number", "number")),
+    title: asString(pick(row, "title", "title")) ?? recordId,
+    // Rendered as plain text by React (never innerHTML) — see Search.tsx.
+    snippet: asString(pick(row, "snippet", "snippet")) ?? "",
+    state: asString(pick(row, "state", "state")),
+    rank: asNumber(pick(row, "rank", "rank")) ?? 0,
+    updatedAt: asString(pick(row, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeSearchResponse(raw: unknown): SearchQueryResponse | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const resultsRaw = row.results;
+  if (!Array.isArray(resultsRaw)) return null;
+  const results = resultsRaw
+    .map(normalizeSearchResult)
+    .filter((r): r is SearchResult => r !== null);
+  return {
+    results,
+    total: asNumber(pick(row, "total", "total")) ?? results.length,
+    lag: asNumber(pick(row, "lag", "lag")) ?? 0,
+    provider: "fts5",
+    degraded: pick(row, "degraded", "degraded") === true,
+  };
+}
+
+export function normalizeSearchStatus(raw: unknown): SearchStatus | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const countsRaw = asRecord(pick(row, "counts", "counts")) ?? {};
+  const counts = {} as Record<SearchRecordType, number | null>;
+  for (const type of SEARCH_RECORD_TYPES) {
+    counts[type] = asNumber(countsRaw[type]);
+  }
+  const esRaw = asRecord(pick(row, "elasticsearch", "elasticsearch"));
+  const mappingsRaw = asRecord(pick(row, "mappingVersions", "mapping_versions")) ?? {};
+  const mappingVersions: Record<string, number | null> = {};
+  for (const [key, value] of Object.entries(mappingsRaw)) {
+    mappingVersions[key] = asNumber(value);
+  }
+  return {
+    provider: "fts5",
+    elasticsearch: {
+      state: asString(esRaw?.state) ?? "unknown",
+      note: asString(esRaw?.note) ?? "",
+    },
+    counts,
+    lastIndexedEventId: asString(pick(row, "lastIndexedEventId", "last_indexed_event_id")),
+    pendingEvents: asNumber(pick(row, "pendingEvents", "pending_events")) ?? 0,
+    lag: asNumber(pick(row, "lag", "lag")) ?? 0,
+    integrity: asString(pick(row, "integrity", "integrity")) ?? "unknown",
+    schemaVersion: asNumber(pick(row, "schemaVersion", "schema_version")),
+    mappingVersions,
+  };
+}
+
+export function normalizeSearchMapping(raw: unknown): SearchMapping | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const recordType = asString(pick(row, "recordType", "record_type"));
+  if (!recordType) return null;
+  return {
+    recordType,
+    mappingVersion: asNumber(pick(row, "mappingVersion", "mapping_version")),
+    textFields: asStringArray(pick(row, "textFields", "text_fields")),
+    filterFields: asStringArray(pick(row, "filterFields", "filter_fields")),
+    neverIndexed: asStringArray(pick(row, "neverIndexed", "never_indexed")),
+  };
+}
+
+export function normalizeSearchReindex(raw: unknown): SearchReindexResult | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  return {
+    recordType: asString(pick(row, "recordType", "record_type")),
+    indexed: asNumber(pick(row, "indexed", "indexed")),
+    durationMs: asNumber(pick(row, "durationMs", "duration_ms")),
+  };
+}
+
+export function normalizeSearchReconcile(raw: unknown): SearchReconcileResult | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  return {
+    checked: asNumber(pick(row, "checked", "checked")) ?? 0,
+    missing: asNumber(pick(row, "missing", "missing")) ?? 0,
+    stale: asNumber(pick(row, "stale", "stale")) ?? 0,
+    removed: asNumber(pick(row, "removed", "removed")) ?? 0,
+    drift: asNumber(pick(row, "drift", "drift")) ?? 0,
+  };
+}
+
+/**
+ * Extract a `scope:action` permission token (e.g. `search:admin`)
+ * from an engine error message, when the engine names one. Returns
+ * null when the message names no permission — callers then fall back
+ * to describing the missing access without inventing a name.
+ */
+export function permissionFromErrorMessage(message: string): string | null {
+  const match = /[a-z][a-z0-9_-]*:[a-z][a-z0-9_:-]*/i.exec(message);
+  return match ? match[0] : null;
+}
+
+/** Filters the results page sends to the engine (all optional). */
+export interface SearchFilters {
+  recordTypes: SearchRecordType[];
+  state: string;
+  assignee: string;
+  owner: string;
+  category: string;
+  dateFrom: string;
+  dateTo: string;
+}
+
+export const EMPTY_SEARCH_FILTERS: SearchFilters = {
+  recordTypes: [],
+  state: "",
+  assignee: "",
+  owner: "",
+  category: "",
+  dateFrom: "",
+  dateTo: "",
+};
+
+export function hasActiveFilters(filters: SearchFilters): boolean {
+  return (
+    filters.recordTypes.length > 0 ||
+    filters.state.trim() !== "" ||
+    filters.assignee.trim() !== "" ||
+    filters.owner.trim() !== "" ||
+    filters.category.trim() !== "" ||
+    filters.dateFrom.trim() !== "" ||
+    filters.dateTo.trim() !== ""
+  );
+}

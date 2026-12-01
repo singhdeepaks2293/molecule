@@ -122,6 +122,13 @@ import type {
   EventSchema,
   EventsListResponse,
   KafkaStatus,
+  SearchMapping,
+  SearchQueryRequest,
+  SearchQueryResponse,
+  SearchReconcileResult,
+  SearchRecordType,
+  SearchReindexResult,
+  SearchStatus,
   RadiusConfig,
   RegenerateRecoveryCodesRequest,
   RegenerateRecoveryCodesResponse,
@@ -394,6 +401,18 @@ const api: MoleculeApi = {
     invoke<KafkaStatus>("events.kafka.status", { ...req }),
   configureKafka: (req: { sessionId: string; broker: string; tls?: boolean; saslMechanism?: "none" | "plain" | "scram-sha-256" | "scram-sha-512"; saslUsername?: string; passwordSecretRef?: string }) =>
     invoke<KafkaStatus>("events.kafka.configure", { ...req }),
+  // ----- ITSM Step 6: global search (pass-throughs only; the Rust
+  // engine is the sole authority — see src/shared/ipc.ts). -----
+  searchQuery: (req: SearchQueryRequest) =>
+    invoke<SearchQueryResponse>("search.query", { ...req }),
+  getSearchStatus: (req: { sessionId: string }) =>
+    invoke<SearchStatus>("search.status", { ...req }),
+  reindexSearch: (req: { sessionId: string; recordType?: SearchRecordType }) =>
+    invoke<SearchReindexResult>("search.reindex", { ...req }),
+  reconcileSearch: (req: { sessionId: string }) =>
+    invoke<SearchReconcileResult>("search.reconcile", { ...req }),
+  listSearchMappings: (req: { sessionId: string }) =>
+    invoke<SearchMapping[]>("search.mappings.list", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

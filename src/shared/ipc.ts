@@ -708,6 +708,11 @@ export type MoleculeMethod =
   | "events.rules.test"
   | "events.kafka.status"
   | "events.kafka.configure"
+  | "search.query"
+  | "search.status"
+  | "search.reindex"
+  | "search.reconcile"
+  | "search.mappings.list"
   | "itsm.change.list"
   | "itsm.change.get"
   | "itsm.change.create"
@@ -972,6 +977,17 @@ export interface MoleculeApi {
   testEcaRule(req: { sessionId: string; eventId: string; ruleId?: string; rule?: { triggerEventType: string; condition?: Record<string, unknown>; actions?: Array<Record<string, unknown>> } }): Promise<ApiResult<EcaRuleTestResult>>;
   getKafkaStatus(req: { sessionId: string }): Promise<ApiResult<KafkaStatus>>;
   configureKafka(req: { sessionId: string; broker: string; tls?: boolean; saslMechanism?: "none" | "plain" | "scram-sha-256" | "scram-sha-512"; saslUsername?: string; passwordSecretRef?: string }): Promise<ApiResult<KafkaStatus>>;
+  // ----- ITSM Step 6: global search (SQLite FTS5). Engine methods
+  // are `search.query` / `search.status` / `search.reindex` /
+  // `search.reconcile` / `search.mappings.list` (see the Step 6 block
+  // above KafkaStatus). Reindex/reconcile require `search:admin`;
+  // search.query is permission-aware per record class (no
+  // `search:read` permission exists — matrix §3.10). -----
+  searchQuery(req: SearchQueryRequest): Promise<ApiResult<SearchQueryResponse>>;
+  getSearchStatus(req: { sessionId: string }): Promise<ApiResult<SearchStatus>>;
+  reindexSearch(req: { sessionId: string; recordType?: SearchRecordType }): Promise<ApiResult<SearchReindexResult>>;
+  reconcileSearch(req: { sessionId: string }): Promise<ApiResult<SearchReconcileResult>>;
+  listSearchMappings(req: { sessionId: string }): Promise<ApiResult<SearchMapping[]>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -1561,6 +1577,124 @@ export interface KafkaStatus {
   saslUsername?: string;
   passwordSecretRef?: string | null;
   note: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* ITSM Step 6 — global search (SQLite FTS5).                          */
+/*                                                                     */
+/* CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns  */
+/* the Step 6 engine methods. The shapes below are the method         */
+/* contract from the Step 6 brief, NOT yet reconciled against a       */
+/* landed engine: at the time this UI was written (2026-12-01) no     */
+/* `search.*` method existed in rust/ and no Step 6 engine commit    */
+/* had landed on main. The renderer normalizers in                    */
+/* src/renderer/lib/search.ts accept both snake_case and camelCase    */
+/* wire shapes, and the UI adapts to the ENGINE if Track A lands      */
+/* different names/shapes — never the other way round.                */
+/*                                                                     */
+/* Permissions (docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md §3.10):  */
+/* `search.query` is permission-aware per record class — it uses the  */
+/* `:read` permission of each class searched, and the engine filters  */
+/* results to records the caller may read. There is NO `search:read`  */
+/* permission and the UI must not gate the search box on one.         */
+/* `search.reindex` / `search.reconcile` / mappings management       */
+/* require `search:admin` (Admin only). `search.status` is treated    */
+/* as Admin-visible by this UI (see SearchStatus.tsx) — if Track A    */
+/* makes it readable with any per-class `:read`, loosen that gate.    */
+/* No search history is kept: a query string is sent to the engine   */
+/* only, never stored, never logged.                                  */
+/* ------------------------------------------------------------------ */
+
+/** Record types the global search can return. */
+export type SearchRecordType =
+  | "incident"
+  | "change"
+  | "problem"
+  | "request"
+  | "cmdb"
+  | "knowledge"
+  | "audit"
+  | "user"
+  | "device"
+  | "secret";
+
+export interface SearchResult {
+  recordType: SearchRecordType;
+  /** Engine record id (UUID). The human number is `number`. */
+  recordId: string;
+  /** Human record number (INC-000001, CHG-…, KB-…, CI-…) or null
+   *  for types without one (audit, user, device, secret). */
+  number: string | null;
+  title: string;
+  /** Plain-text excerpt. Rendered as text only — never as HTML. */
+  snippet: string;
+  /** Record lifecycle/state string, or null when the type has none. */
+  state: string | null;
+  /** Engine relevance rank (ordering only; not shown as a score). */
+  rank: number;
+  updatedAt: string | null;
+}
+
+export interface SearchQueryRequest {
+  sessionId: string;
+  query: string;
+  recordTypes?: SearchRecordType[];
+  state?: string;
+  assignee?: string;
+  owner?: string;
+  category?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SearchQueryResponse {
+  results: SearchResult[];
+  total: number;
+  /** Events the index is behind at query time (0 = up to date). */
+  lag: number;
+  provider: "fts5";
+  degraded: boolean;
+}
+
+export interface SearchElasticsearchState {
+  state: string;
+  note: string;
+}
+
+export interface SearchStatus {
+  provider: "fts5";
+  elasticsearch: SearchElasticsearchState;
+  counts: Record<SearchRecordType, number | null>;
+  lastIndexedEventId: string | null;
+  pendingEvents: number;
+  lag: number;
+  integrity: string;
+  schemaVersion: number | null;
+  mappingVersions: Record<string, number | null>;
+}
+
+export interface SearchReindexResult {
+  recordType: string | null;
+  indexed: number | null;
+  durationMs: number | null;
+}
+
+export interface SearchReconcileResult {
+  checked: number;
+  missing: number;
+  stale: number;
+  removed: number;
+  drift: number;
+}
+
+export interface SearchMapping {
+  recordType: string;
+  mappingVersion: number | null;
+  textFields: string[];
+  filterFields: string[];
+  neverIndexed: string[];
 }
 
 export interface OutboxRetryResult {

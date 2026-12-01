@@ -133,6 +133,13 @@ import {
   type Role,
   type RotateClientSecretResponse,
   type ScheduleChangeRequest,
+  type SearchMapping,
+  type SearchQueryRequest,
+  type SearchQueryResponse,
+  type SearchReconcileResult,
+  type SearchRecordType,
+  type SearchReindexResult,
+  type SearchStatus,
   type SecretRef,
   type ServerGroup,
   type SessionInfo,
@@ -176,6 +183,13 @@ import {
   type ReplayResult,
   type Step5Event,
 } from "./step5";
+import {
+  normalizeSearchMapping,
+  normalizeSearchReconcile,
+  normalizeSearchReindex,
+  normalizeSearchResponse,
+  normalizeSearchStatus,
+} from "./search";
 
 export const isDesignPreview: boolean =
   import.meta.env.VITE_DESIGN_PREVIEW === "1";
@@ -404,6 +418,16 @@ export interface RendererApi {
     eventId: string;
   }): Promise<ApiResult<EcaTestResult>>;
   getKafkaStatus(): Promise<ApiResult<KafkaStatus>>;
+  // ----- ITSM Step 6: global search (SQLite FTS5). Bridge methods
+  // are typed on `MoleculeApi` (ipc.ts) and the preload pass-throughs
+  // exist; the engine methods are Track A's to land. `searchQuery`
+  // is permission-aware per record class (no `search:read` gate);
+  // reindex/reconcile require `search:admin`. -----
+  searchQuery(req: Omit<SearchQueryRequest, "sessionId">): Promise<ApiResult<SearchQueryResponse>>;
+  getSearchStatus(): Promise<ApiResult<SearchStatus>>;
+  reindexSearch(recordType?: SearchRecordType): Promise<ApiResult<SearchReindexResult>>;
+  reconcileSearch(): Promise<ApiResult<SearchReconcileResult>>;
+  listSearchMappings(): Promise<ApiResult<SearchMapping[]>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -1770,6 +1794,127 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
             return fail("UNKNOWN", "The engine returned a Kafka status the UI could not read.");
           }
           return ok(status);
+        },
+      ),
+    // ----- ITSM Step 6: global search -----
+    searchQuery: (req) =>
+      authed<SearchQueryResponse>(
+        { results: [], total: 0, lag: 0, provider: "fts5", degraded: false },
+        async (s) => {
+          const res = await bridge!.searchQuery({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const normalized = normalizeSearchResponse(res.data);
+          if (!normalized) {
+            return fail("UNKNOWN", "The engine returned a search result the UI could not read.");
+          }
+          return ok(normalized);
+        },
+      ),
+    getSearchStatus: () =>
+      authed<SearchStatus>(
+        {
+          provider: "fts5",
+          elasticsearch: {
+            state: "not-configured",
+            note: "Elasticsearch is not configured — search runs on SQLite FTS5 only.",
+          },
+          counts: {
+            incident: 0,
+            change: 0,
+            problem: 0,
+            request: 0,
+            cmdb: 0,
+            knowledge: 0,
+            audit: 0,
+            user: 0,
+            device: 0,
+            secret: 0,
+          },
+          lastIndexedEventId: null,
+          pendingEvents: 0,
+          lag: 0,
+          integrity: "unknown",
+          schemaVersion: null,
+          mappingVersions: {},
+        },
+        async (s) => {
+          const res = await bridge!.getSearchStatus({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          const normalized = normalizeSearchStatus(res.data);
+          if (!normalized) {
+            return fail("UNKNOWN", "The engine returned a search status the UI could not read.");
+          }
+          return ok(normalized);
+        },
+      ),
+    reindexSearch: (recordType) => {
+      // No honest preview success exists: in design preview there is
+      // no index to rebuild, so refuse instead of reporting 0 indexed.
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<SearchReindexResult>(
+            "NOT_CONFIGURED",
+            "Search administration is not available in design preview — there is no search index to rebuild.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<SearchReindexResult>({ recordType: recordType ?? null, indexed: null, durationMs: null }),
+        );
+      }
+      return bridge
+        .reindexSearch({ sessionId: currentSession.sessionId, recordType })
+        .then((res) => {
+          if (!res.ok) return fail<SearchReindexResult>(res.error.code, res.error.message);
+          const normalized = normalizeSearchReindex(res.data);
+          if (!normalized) {
+            return fail<SearchReindexResult>("UNKNOWN", "The engine returned a reindex result the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
+    reconcileSearch: () => {
+      if (isDesignPreview) {
+        return Promise.resolve(
+          fail<SearchReconcileResult>(
+            "NOT_CONFIGURED",
+            "Search administration is not available in design preview — there is no search index to reconcile.",
+          ),
+        );
+      }
+      if (!bridge || !currentSession) {
+        return Promise.resolve(
+          noSession<SearchReconcileResult>({ checked: 0, missing: 0, stale: 0, removed: 0, drift: 0 }),
+        );
+      }
+      return bridge
+        .reconcileSearch({ sessionId: currentSession.sessionId })
+        .then((res) => {
+          if (!res.ok) return fail<SearchReconcileResult>(res.error.code, res.error.message);
+          const normalized = normalizeSearchReconcile(res.data);
+          if (!normalized) {
+            return fail<SearchReconcileResult>("UNKNOWN", "The engine returned a reconciliation result the UI could not read.");
+          }
+          return ok(normalized);
+        })
+        .then(noteSessionExpired);
+    },
+    listSearchMappings: () =>
+      authed<SearchMapping[]>(
+        [],
+        async (s) => {
+          const res = await bridge!.listSearchMappings({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          if (!Array.isArray(res.data)) {
+            return fail("UNKNOWN", "The engine returned search mappings the UI could not read.");
+          }
+          return ok(
+            res.data
+              .map(normalizeSearchMapping)
+              .filter((m): m is SearchMapping => m !== null),
+          );
         },
       ),
     // ----- ITSM Step 3 -----
