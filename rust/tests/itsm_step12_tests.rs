@@ -293,14 +293,8 @@ fn thresholds_get_set_round_trip_and_validation() {
             "incident.duplicate_detection",
             json!({"minSimilarity": 1.5}),
         ),
-        (
-            "incident.duplicate_detection",
-            json!({"maxCandidates": 21}),
-        ),
-        (
-            "incident.classification",
-            json!({"minSimilarity": 0.5}),
-        ),
+        ("incident.duplicate_detection", json!({"maxCandidates": 21})),
+        ("incident.classification", json!({"minSimilarity": 0.5})),
         ("incident.classification", json!({"minKeywordHits": 6})),
         ("incident.duplicate_detection", json!({"bogus": 1})),
         ("incident.duplicate_detection", json!({})),
@@ -356,7 +350,10 @@ fn classification_end_to_end_request_feedback_evaluation() {
         json!({"sessionId": op, "decisionId": dec_id, "finalDecision": "accepted"}),
     );
     assert_eq!(fb["humanDecision"], "accepted");
-    let got = rpc.ok("itsm.incident.get", json!({"sessionId": op, "number": inc["number"]}));
+    let got = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "number": inc["number"]}),
+    );
     assert_eq!(got["category"], "other", "feedback must never auto-apply");
     // Evaluation on the held-out fixture reproduces the Step 9
     // baseline (macroF1 0.857, abstention 1/7).
@@ -434,7 +431,10 @@ fn classification_end_to_end_request_feedback_evaluation() {
         .as_str()
         .unwrap()
         .contains("re-run intel.evaluation.run"));
-    assert!(sum2["note"].as_str().unwrap().contains("never auto-applies"));
+    assert!(sum2["note"]
+        .as_str()
+        .unwrap()
+        .contains("never auto-applies"));
     // Non-admin cannot read the summary.
     let (code, _) = rpc.err("intel.feedback.summary", json!({"sessionId": op}));
     assert_eq!(code, "PERMISSION_DENIED");
@@ -455,7 +455,10 @@ fn event_consumer_generates_both_use_cases_idempotently() {
         "network.routing-switching",
     );
     let a_id = a["id"].as_str().unwrap().to_string();
-    rpc.ok("itsm.outbox.dispatch", json!({"sessionId": admin, "limit": 100}));
+    rpc.ok(
+        "itsm.outbox.dispatch",
+        json!({"sessionId": admin, "limit": 100}),
+    );
     // No twin yet: classification proposes, duplicate stores nothing.
     let list_a = rpc.ok(
         "intel.decision.list",
@@ -473,7 +476,10 @@ fn event_consumer_generates_both_use_cases_idempotently() {
         "network.routing-switching",
     );
     let b_id = b["id"].as_str().unwrap().to_string();
-    rpc.ok("itsm.outbox.dispatch", json!({"sessionId": admin, "limit": 100}));
+    rpc.ok(
+        "itsm.outbox.dispatch",
+        json!({"sessionId": admin, "limit": 100}),
+    );
     let list_b = rpc.ok(
         "intel.decision.list",
         json!({"sessionId": admin, "sourceRecordId": b_id}),
@@ -487,7 +493,10 @@ fn event_consumer_generates_both_use_cases_idempotently() {
     );
     assert_eq!(list_a2["total"], 1);
     // Re-dispatch: idempotent per (event, use case).
-    rpc.ok("itsm.outbox.dispatch", json!({"sessionId": admin, "limit": 100}));
+    rpc.ok(
+        "itsm.outbox.dispatch",
+        json!({"sessionId": admin, "limit": 100}),
+    );
     let list_b2 = rpc.ok(
         "intel.decision.list",
         json!({"sessionId": admin, "sourceRecordId": b_id}),
@@ -501,7 +510,10 @@ fn event_consumer_generates_both_use_cases_idempotently() {
         "The office printer keeps jamming when printing large jobs.",
         "other",
     );
-    rpc.ok("itsm.outbox.dispatch", json!({"sessionId": admin, "limit": 100}));
+    rpc.ok(
+        "itsm.outbox.dispatch",
+        json!({"sessionId": admin, "limit": 100}),
+    );
     let list_c = rpc.ok(
         "intel.decision.list",
         json!({"sessionId": admin, "sourceRecordId": c["id"]}),
@@ -537,7 +549,10 @@ fn compare_rules_vs_blocked_providers_on_held_out_data() {
     assert_eq!(cmp["baselineProvider"], "rules");
     let providers = cmp["results"]["providers"].as_array().unwrap();
     assert_eq!(providers.len(), 3);
-    let rules = providers.iter().find(|p| p["providerId"] == "rules").unwrap();
+    let rules = providers
+        .iter()
+        .find(|p| p["providerId"] == "rules")
+        .unwrap();
     assert_eq!(rules["status"], "completed");
     assert!((rules["headlineF1"].as_f64().unwrap() - 0.857).abs() < 0.01);
     assert_eq!(rules["marginVsBaseline"], 0.0);
@@ -549,9 +564,18 @@ fn compare_rules_vs_blocked_providers_on_held_out_data() {
         assert_eq!(p["metrics"], Value::Null, "{stub} must have no metrics");
         assert_eq!(p["headlineF1"], Value::Null);
         assert_eq!(p["marginVsBaseline"], Value::Null);
-        assert!(p["blockedReason"].as_str().unwrap().contains("Not configured"), "{stub}");
+        assert!(
+            p["blockedReason"]
+                .as_str()
+                .unwrap()
+                .contains("Not configured"),
+            "{stub}"
+        );
     }
-    assert!(cmp["notes"].as_str().unwrap().contains("Baseline is the rules provider"));
+    assert!(cmp["notes"]
+        .as_str()
+        .unwrap()
+        .contains("Baseline is the rules provider"));
     // List/get round-trip; intel.status carries the Step 12 counts.
     let list = rpc.ok("intel.compare.list", json!({"sessionId": admin}));
     assert_eq!(list["total"], 1);
@@ -585,7 +609,10 @@ fn compare_rules_vs_blocked_providers_on_held_out_data() {
         &admin,
         "incident.classification",
         "train",
-        &[(fresh["id"].as_str().unwrap().to_string(), json!({"category": "network.vpn"}))],
+        &[(
+            fresh["id"].as_str().unwrap().to_string(),
+            json!({"category": "network.vpn"}),
+        )],
     );
     let (code, _) = rpc.err(
         "intel.compare.run",
@@ -651,12 +678,30 @@ fn calibration_fit_duplicate_and_classification_not_applicable() {
         "other",
     );
     let cal_rows = vec![
-        (t1["id"].as_str().unwrap().to_string(), json!({"duplicateOf": t2["id"]})),
-        (t2["id"].as_str().unwrap().to_string(), json!({"duplicateOf": t1["id"]})),
-        (t3["id"].as_str().unwrap().to_string(), json!({"duplicateOf": t4["id"]})),
-        (t4["id"].as_str().unwrap().to_string(), json!({"duplicateOf": t3["id"]})),
-        (t5["id"].as_str().unwrap().to_string(), json!({"duplicateOf": null})),
-        (t6["id"].as_str().unwrap().to_string(), json!({"duplicateOf": null})),
+        (
+            t1["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": t2["id"]}),
+        ),
+        (
+            t2["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": t1["id"]}),
+        ),
+        (
+            t3["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": t4["id"]}),
+        ),
+        (
+            t4["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": t3["id"]}),
+        ),
+        (
+            t5["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": null}),
+        ),
+        (
+            t6["id"].as_str().unwrap().to_string(),
+            json!({"duplicateOf": null}),
+        ),
     ];
     let cal_id = dataset_with_rows(
         &mut rpc,
@@ -672,12 +717,16 @@ fn calibration_fit_duplicate_and_classification_not_applicable() {
     assert_eq!(fit["calibrationId"], "CAL-000001");
     assert_eq!(fit["status"], "fitted");
     assert_eq!(fit["method"], "temperature-scaling-grid-v1");
-    assert!([0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0]
-        .contains(&fit["temperature"].as_f64().unwrap()));
+    assert!(
+        [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0].contains(&fit["temperature"].as_f64().unwrap())
+    );
     assert!(fit["eceAfter"].as_f64().unwrap() <= fit["eceBefore"].as_f64().unwrap());
     assert_eq!(fit["rowsEvaluated"], 6);
     assert_eq!(fit["bins"].as_array().unwrap().len(), 5);
-    assert!(fit["notes"].as_str().unwrap().contains("NOT applied to live decisions"));
+    assert!(fit["notes"]
+        .as_str()
+        .unwrap()
+        .contains("NOT applied to live decisions"));
     // Classification carries no confidence: not-applicable, honestly.
     let fixture = classification_fixture(&mut rpc, &op);
     let cls_rows: Vec<(String, Value)> = fixture
@@ -704,7 +753,10 @@ fn calibration_fit_duplicate_and_classification_not_applicable() {
         json!({"sessionId": admin, "useCase": "incident.duplicate_detection", "datasetId": cal_id, "providerId": "laya-onnx"}),
     );
     assert_eq!(blocked["status"], "blocked");
-    assert!(blocked["blockedReason"].as_str().unwrap().contains("OPEN-9-1"));
+    assert!(blocked["blockedReason"]
+        .as_str()
+        .unwrap()
+        .contains("OPEN-9-1"));
     assert_eq!(blocked["temperature"], Value::Null);
     // A held-out dataset is refused for fitting (S-20).
     let fresh_dup = rpc.incident(
@@ -765,7 +817,10 @@ fn changerisk_gate_refused_with_evidence_on_fresh_db() {
     assert_eq!(verdict["evidence"]["passedEvaluations"], 0);
     assert_eq!(verdict["evidence"]["fittedCalibrations"], 0);
     assert_eq!(verdict["evidence"]["abstainedDecisions"], 0);
-    assert!(verdict["notes"].as_str().unwrap().contains("does not un-gate"));
+    assert!(verdict["notes"]
+        .as_str()
+        .unwrap()
+        .contains("does not un-gate"));
     // Reads need only a valid session; running the gate needs admin.
     let list = rpc.ok("intel.changerisk.gate.list", json!({"sessionId": ro}));
     assert_eq!(list["total"], 1);

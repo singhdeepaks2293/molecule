@@ -2123,7 +2123,6 @@ CREATE INDEX IF NOT EXISTS idx_intel_gate_verdicts_use_case ON intel_gate_verdic
 UPDATE intel_use_cases SET thresholds_json = '{"minHistoryPerClass":30,"minPrecision":0.70,"minRecall":0.60,"minF1":0.65,"maxFalsePositiveRate":0.25,"maxAbstentionRate":0.50}', min_data = 30, updated_at = '2026-12-01T00:00:00Z' WHERE use_case = 'change.risk';
 "#;
 
-
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -3285,7 +3284,10 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert!(risk_thresholds.contains("\"minHistoryPerClass\":30"), "{risk_thresholds}");
+        assert!(
+            risk_thresholds.contains("\"minHistoryPerClass\":30"),
+            "{risk_thresholds}"
+        );
         assert_eq!(risk_min_data, Some(30));
         // Re-running v11+v12+v13+v14 is a no-op (seeds are INSERT OR IGNORE).
         assert!(run_migrations(&mut conn).unwrap().is_empty());
