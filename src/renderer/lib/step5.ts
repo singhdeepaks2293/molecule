@@ -2,13 +2,19 @@
  * ITSM Step 5 — shared renderer helpers (presentation only).
  *
  * CONTRACT STATUS — READ BEFORE EDITING: Track A (Rust engine) owns
- * the Step 5 IPC contract. At the time this file was written
- * (2026-12-01) Track A had NOT landed the engine methods yet, so the
- * shapes below are the contract AS GIVEN IN THE STEP 5 TRACK C BRIEF,
- * reconciled against the event-architecture doc
- * (`docs/itsm/MOLECULE_ITSM_EVENT_DRIVEN_ARCHITECTURE.md` §7.1) where
- * the brief is silent. Nothing here is verified against a live engine
- * yet — see the Step 5 verification notes in the Track C report.
+ * the Step 5 IPC contract. The shapes below were RECONCILED against
+ * Track A's landed engine code (rust/src/events.rs, read 2026-12-01
+ * while uncommitted in the working tree): envelope (snake_case),
+ * `events.list` returning `{events, limit, offset}` with NO total,
+ * `outbox.status` reporting per-consumer pending as the
+ * `perConsumerPending` MAP, DLQ returning a bare array, rules CRUD
+ * taking `ruleId` (not `id`) with no optimistic-concurrency version
+ * and no renames on update, conditions as `{all|any|not}` +
+ * `{field, op, value}`, actions limited to `sla.evaluate` /
+ * `notification.send`, Kafka status as `not-configured` /
+ * `configured-no-client`. Anything still marked ASSUMPTION below is
+ * NOT yet verified against a live engine run — see the Step 5
+ * verification notes in the Track C report.
  *
  * Bridge mapping (assumed preload camelCase names, following the
  * existing convention — e.g. `itsm.outbox.status` -> `getOutboxStatus`):
@@ -187,7 +193,11 @@ export function normalizeEvent(raw: unknown): Step5Event | null {
 
 export interface EventListResult {
   events: Step5Event[];
+  /** The engine's `events.list` does NOT return a total (Track A:
+   *  `{events, limit, offset}` only), so this is the page length
+   *  and `totalKnown` is false unless the engine adds a total. */
   total: number;
+  totalKnown: boolean;
   limit: number;
   offset: number;
 }
@@ -205,13 +215,16 @@ export interface EventListFilters {
 
 /** Normalize an `events.list` response: either the brief's
  *  `{events, total, limit, offset}` envelope or a bare array (the
- *  Step 4 lists return bare arrays). */
+ *  Step 4 lists return bare arrays). The engine as landed returns
+ *  `{events, limit, offset}` with NO total — then `totalKnown` is
+ *  false and `total` is the page length; callers must not present
+ *  it as the full match count. */
 export function normalizeEventList(raw: unknown): EventListResult {
   if (Array.isArray(raw)) {
     const events = raw
       .map((entry) => normalizeEvent(entry))
       .filter((entry): entry is Step5Event => entry !== null);
-    return { events, total: events.length, limit: events.length, offset: 0 };
+    return { events, total: events.length, totalKnown: false, limit: events.length, offset: 0 };
   }
   const r = asRecord(raw);
   const rowsRaw = r.events ?? r.rows ?? r.items;
@@ -226,6 +239,7 @@ export function normalizeEventList(raw: unknown): EventListResult {
   return {
     events,
     total: totalRaw ?? events.length,
+    totalKnown: totalRaw !== null,
     limit: asNumberOrNull(r.limit) ?? events.length,
     offset: asNumberOrNull(r.offset) ?? 0,
   };
@@ -341,17 +355,40 @@ export function normalizeConsumerDelivery(raw: unknown): ConsumerDelivery | null
 }
 
 /** Per-consumer delivery status, from the extended outbox status.
- *  Returns null when the engine build does not report it — the page
- *  must then say so, never invent zeros. */
+ *  The engine (Track A) reports it as a MAP — `perConsumerPending:
+ *  {consumer: pendingCount}` — so map shapes are accepted as well
+ *  as the brief's array shape. Lag / oldest-pending-age per consumer
+ *  are NOT reported by the engine (only a global oldest-pending),
+ *  so those fields are null unless the engine adds them. Returns
+ *  null when the engine build reports nothing per-consumer — the
+ *  page must then say so, never invent zeros. */
 export function consumerDeliveriesFromStatus(
   status: unknown,
 ): ConsumerDelivery[] | null {
   const r = asRecord(status);
   const raw = r.perConsumer ?? r.per_consumer ?? r.consumers;
-  if (!Array.isArray(raw)) return null;
-  return raw
-    .map((entry) => normalizeConsumerDelivery(entry))
-    .filter((entry): entry is ConsumerDelivery => entry !== null);
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => normalizeConsumerDelivery(entry))
+      .filter((entry): entry is ConsumerDelivery => entry !== null);
+  }
+  const mapRaw = r.perConsumerPending ?? r.per_consumer_pending ?? raw;
+  if (mapRaw !== null && typeof mapRaw === "object" && !Array.isArray(mapRaw)) {
+    const entries: ConsumerDelivery[] = [];
+    for (const [consumer, count] of Object.entries(
+      mapRaw as Record<string, unknown>,
+    )) {
+      entries.push({
+        consumer,
+        pending: asNumberOrNull(count),
+        lag: null,
+        oldestPendingAgeSeconds: null,
+        state: null,
+      });
+    }
+    return entries;
+  }
+  return null;
 }
 
 export interface DlqEntry {
@@ -377,7 +414,11 @@ export function normalizeDlqEntry(raw: unknown): DlqEntry | null {
     eventType: asString(pick(r, "eventType", "event_type")),
     consumer: asString(pick(r, "consumer", "consumer")),
     attempts: asNumberOrNull(pick(r, "attempts", "attempts")),
-    firstFailedAt: asStringOrNull(pick(r, "firstFailedAt", "first_failed_at")),
+    firstFailedAt:
+      asStringOrNull(pick(r, "firstFailedAt", "first_failed_at")) ??
+      // The engine reports the dead-letter row's creation time
+      // (`createdAt`); that is when the entry was dead-lettered.
+      asStringOrNull(pick(r, "createdAt", "created_at")),
     lastAttemptAt: asStringOrNull(pick(r, "lastAttemptAt", "last_attempt_at")),
     lastError:
       typeof errorRaw === "string"
@@ -488,15 +529,18 @@ export function formatAgeSeconds(seconds: number | null | undefined): string {
 /* ------------------------------------------------------------------ */
 
 /**
- * Condition wire shape (ASSUMPTION — the brief names the builder
- * inputs, not the wire JSON; this follows the architecture doc §7.1
- * recommendation):
- *   clause: { field: "payload.priority", operator: "==", value: "P1" }
- *   group:  { operator: "and" | "or" | "not", conditions: [...] }
- * On READ the renderer also tolerates `all` / `any` group keys and
- * `op` for `operator`, so a Track A variant still renders. The
- * condition is data, never code; the engine validates it at save
- * time and the UI surfaces engine refusals verbatim.
+ * Condition wire shape (ENGINE-VERIFIED — Track A, rust/src/events.rs
+ * `eval_condition` / `validate_condition`, read 2026-12-01):
+ *   clause: { field: "payload.priority", op: "==", value: "P1" }
+ *   group:  { all: [...] } | { any: [...] } | { not: <condition> }
+ * Field paths must start with `payload.` or be one of event_type,
+ * entity.type, entity.id, entity.aggregate_id, actor.id, actor.type,
+ * aggregate_sequence, occurred_at, correlation_id. Operators:
+ * ==, !=, <, <=, >, >=, in, contains, exists (exists takes an
+ * optional boolean value, default true). Time-window / correlation
+ * conditions are refused by the engine (UNSUPPORTED). The condition
+ * is data, never code; the engine validates it at save time and the
+ * UI surfaces engine refusals verbatim.
  */
 export type EcaCondition =
   | {
@@ -557,6 +601,14 @@ export function parseCondition(raw: unknown): EcaCondition | null {
     }
     return { kind: "group", operator: groupKey, conditions };
   }
+  // Engine shape: { not: <single condition> } (no `operator` key).
+  if (r.not !== undefined) {
+    const innerRaw = Array.isArray(r.not) ? r.not[0] : r.not;
+    if (innerRaw === undefined) return null;
+    const inner = parseCondition(innerRaw);
+    if (!inner) return null;
+    return { kind: "group", operator: "not", conditions: [inner] };
+  }
   // Bare `all` / `any` keys without an `operator` field.
   if (Array.isArray(r.all) || Array.isArray(r.any)) {
     const key = Array.isArray(r.all) ? "and" : "or";
@@ -572,18 +624,29 @@ export function parseCondition(raw: unknown): EcaCondition | null {
   return null;
 }
 
-/** Serialize the form model back to the canonical wire shape. */
+/** Serialize the form model back to the engine wire shape
+ *  (`{all|any|not}` groups, `{field, op, value}` clauses). A NOT
+ *  group with several children serializes as `{not: {all: [...]}}`,
+ *  which the engine accepts (it is a single nested condition). */
 export function conditionToWire(condition: EcaCondition): unknown {
   if (condition.kind === "comparison") {
     return {
       field: condition.field,
-      operator: condition.operator,
+      op: condition.operator,
       value: condition.value,
     };
   }
+  if (condition.operator === "and") {
+    return { all: condition.conditions.map((c) => conditionToWire(c)) };
+  }
+  if (condition.operator === "or") {
+    return { any: condition.conditions.map((c) => conditionToWire(c)) };
+  }
+  if (condition.conditions.length === 1) {
+    return { not: conditionToWire(condition.conditions[0]) };
+  }
   return {
-    operator: condition.operator,
-    conditions: condition.conditions.map((c) => conditionToWire(c)),
+    not: { all: condition.conditions.map((c) => conditionToWire(c)) },
   };
 }
 
@@ -615,8 +678,16 @@ export function describeCondition(raw: unknown): string {
 
 function describeConditionNode(node: EcaCondition): string {
   if (node.kind === "comparison") {
-    if (node.operator === "exists") return `${node.field} exists`;
+    if (node.operator === "exists") {
+      return node.value === false
+        ? `${node.field} does not exist`
+        : `${node.field} exists`;
+    }
     return `${node.field} ${node.operator} ${formatConditionValue(node.value)}`;
+  }
+  if (node.conditions.length === 0) {
+    // Engine semantics: all([]) is vacuously true, any([]) is false.
+    return node.operator === "or" ? "Never matches" : "Always matches";
   }
   if (node.operator === "not") {
     const inner = node.conditions.map(describeConditionNode).join(" AND ");
@@ -756,6 +827,8 @@ export interface EcaTestResult {
   matched: boolean | null;
   actionsWouldFire: string[];
   conditionResult: string | null;
+  /** Engine note, e.g. trigger mismatch or the dry-run disclaimer. */
+  note: string | null;
   raw: Record<string, unknown>;
 }
 
@@ -779,6 +852,7 @@ export function normalizeEcaTestResult(raw: unknown): EcaTestResult {
     conditionResult: asStringOrNull(
       pick(r, "conditionResult", "condition_result"),
     ),
+    note: asStringOrNull(pick(r, "note", "note")),
     raw: r,
   };
 }

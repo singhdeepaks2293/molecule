@@ -384,6 +384,7 @@ export interface RendererApi {
   listEcaRules(): Promise<ApiResult<EcaRule[]>>;
   getEcaRule(id: string): Promise<ApiResult<EcaRule>>;
   createEcaRule(req: {
+    id?: string;
     name: string;
     triggerEventType: string;
     condition: unknown;
@@ -391,8 +392,6 @@ export interface RendererApi {
   }): Promise<ApiResult<EcaRule>>;
   updateEcaRule(req: {
     id: string;
-    version: number;
-    name?: string;
     triggerEventType?: string;
     condition?: unknown;
     actions?: unknown[];
@@ -1088,9 +1087,10 @@ interface Step5Bridge {
     offset?: number;
   }): Promise<ApiResult<unknown>>;
   listEcaRules(req: { sessionId: string }): Promise<ApiResult<unknown>>;
-  getEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
+  getEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<unknown>>;
   createEcaRule(req: {
     sessionId: string;
+    id?: string;
     name: string;
     triggerEventType: string;
     condition: unknown;
@@ -1098,15 +1098,13 @@ interface Step5Bridge {
   }): Promise<ApiResult<unknown>>;
   updateEcaRule(req: {
     sessionId: string;
-    id: string;
-    version: number;
-    name?: string;
+    ruleId: string;
     triggerEventType?: string;
     condition?: unknown;
     actions?: unknown[];
   }): Promise<ApiResult<unknown>>;
-  enableEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
-  disableEcaRule(req: { sessionId: string; id: string }): Promise<ApiResult<unknown>>;
+  enableEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<unknown>>;
+  disableEcaRule(req: { sessionId: string; ruleId: string }): Promise<ApiResult<unknown>>;
   testEcaRule(req: {
     sessionId: string;
     ruleId?: string;
@@ -1526,7 +1524,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     // ----- ITSM Step 5 -----
     listEvents: (filters) =>
       authed<EventListResult>(
-        { events: [], total: 0, limit: 25, offset: 0 },
+        { events: [], total: 0, totalKnown: true, limit: 25, offset: 0 },
         async (s) => {
           const fn = step5Fn(bridge, "listEvents");
           if (!fn) return step5BridgeMissing("events.list");
@@ -1667,7 +1665,8 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         async (s) => {
           const fn = step5Fn(bridge, "getEcaRule");
           if (!fn) return step5BridgeMissing("events.rules.get");
-          const res = await fn({ sessionId: s, id });
+          // Engine takes `ruleId`, not `id` (Track A, events.rs).
+          const res = await fn({ sessionId: s, ruleId: id });
           if (!res.ok) return fail(res.error.code, res.error.message);
           const rule = normalizeEcaRule(res.data);
           if (!rule) {
@@ -1693,11 +1692,20 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     updateEcaRule: (req) =>
       authed<EcaRule>(
-        { id: req.id, name: req.name ?? "", version: req.version, triggerEventType: req.triggerEventType ?? "", condition: req.condition ?? null, actions: [], enabled: false, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
+        { id: req.id, name: "", version: null, triggerEventType: req.triggerEventType ?? "", condition: req.condition ?? null, actions: [], enabled: false, createdBy: "", createdAt: "", updatedAt: null, recentRuns: [], raw: {} },
         async (s) => {
           const fn = step5Fn(bridge, "updateEcaRule");
           if (!fn) return step5BridgeMissing("events.rules.update");
-          const res = await fn({ sessionId: s, ...req });
+          // Engine takes `ruleId`, bumps the version itself (no
+          // optimistic-concurrency version param), and does not
+          // rename rules on update (Track A, events.rs).
+          const res = await fn({
+            sessionId: s,
+            ruleId: req.id,
+            triggerEventType: req.triggerEventType,
+            condition: req.condition,
+            actions: req.actions,
+          });
           if (!res.ok) return fail(res.error.code, res.error.message);
           const rule = normalizeEcaRule(res.data);
           if (!rule) {
@@ -1712,7 +1720,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         async (s) => {
           const fn = step5Fn(bridge, "enableEcaRule");
           if (!fn) return step5BridgeMissing("events.rules.enable");
-          const res = await fn({ sessionId: s, id });
+          const res = await fn({ sessionId: s, ruleId: id });
           if (!res.ok) return fail(res.error.code, res.error.message);
           const rule = normalizeEcaRule(res.data);
           if (!rule) {
@@ -1727,7 +1735,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
         async (s) => {
           const fn = step5Fn(bridge, "disableEcaRule");
           if (!fn) return step5BridgeMissing("events.rules.disable");
-          const res = await fn({ sessionId: s, id });
+          const res = await fn({ sessionId: s, ruleId: id });
           if (!res.ok) return fail(res.error.code, res.error.message);
           const rule = normalizeEcaRule(res.data);
           if (!rule) {
@@ -1738,7 +1746,7 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     testEcaRule: (req) =>
       authed<EcaTestResult>(
-        { matched: null, actionsWouldFire: [], conditionResult: null, raw: {} },
+        { matched: null, actionsWouldFire: [], conditionResult: null, note: null, raw: {} },
         async (s) => {
           const fn = step5Fn(bridge, "testEcaRule");
           if (!fn) return step5BridgeMissing("events.rules.test");

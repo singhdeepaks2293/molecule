@@ -21,7 +21,7 @@ import type {
   OutboxEvent,
   OutboxStatus,
 } from "../../shared/ipc";
-import { PERM_INCIDENT_READ, PERM_INCIDENT_WRITE, formatDateTime } from "../lib/itsm";
+import { PERM_INCIDENT_WRITE, formatDateTime } from "../lib/itsm";
 import {
   PERM_EVENTS_MANAGE,
   PERM_EVENTS_READ,
@@ -33,11 +33,6 @@ import {
 } from "../lib/step5";
 
 const EVENT_STATUSES = ["pending", "dispatched", "failed", "dead_letter"] as const;
-
-/** Consumers the dispatcher is expected to report on (Step 5). A
- *  consumer absent from the engine's report is shown as "not
- *  reported", never as zero. */
-const KNOWN_CONSUMERS = ["eca", "local-sweep", "kafka"] as const;
 
 /** Type-to-confirm dialog with a required reason, for DLQ actions.
  *  The audit consequence is stated before confirming. */
@@ -151,7 +146,11 @@ export function OutboxPage() {
   const [replayReason, setReplayReason] = useState("");
   const [replaying, setReplaying] = useState(false);
 
-  const canRead = isDesignPreview || hasPermission(PERM_INCIDENT_READ);
+  // Step 5: the engine now requires events:read for outbox status
+  // and list (Track A, events.rs) — the Step 2 incident:read gate no
+  // longer matches what the engine enforces. Dispatch still accepts
+  // itsm.incident:write (or events:manage) at the engine.
+  const canRead = isDesignPreview || hasPermission(PERM_EVENTS_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_INCIDENT_WRITE);
   const canReadEvents = isDesignPreview || hasPermission(PERM_EVENTS_READ);
   const canManageEvents = isDesignPreview || hasPermission(PERM_EVENTS_MANAGE);
@@ -413,7 +412,7 @@ export function OutboxPage() {
     },
     {
       key: "firstFailed",
-      header: "First failed",
+      header: "Dead-lettered",
       sortable: true,
       sortValue: (r) => r.firstFailedAt ?? "",
       render: (r) => formatDateTime(r.firstFailedAt),
@@ -459,10 +458,6 @@ export function OutboxPage() {
   ];
 
   const consumers = status ? consumerDeliveriesFromStatus(status) : null;
-  const reportedConsumers = new Set((consumers ?? []).map((c) => c.consumer));
-  const unreportedConsumers = KNOWN_CONSUMERS.filter(
-    (c) => !reportedConsumers.has(c),
-  );
 
   return (
     <div>
@@ -476,7 +471,7 @@ export function OutboxPage() {
             title={
               canWrite
                 ? "Mark pending events dispatched to local consumers."
-                : "Requires the itsm.incident:write permission."
+                : "Requires the itsm.incident:write or events:manage permission."
             }
             loading={dispatching}
             onClick={() => void dispatch()}
@@ -500,8 +495,8 @@ export function OutboxPage() {
       {!canRead && !isDesignPreview ? (
         <ErrorState
           title="You don't have permission to view the outbox"
-          description="Your account does not have the itsm.incident:read permission."
-          details="Missing permission: itsm.incident:read"
+          description="Your account does not have the events:read permission."
+          details="Missing permission: events:read"
         />
       ) : loading ? (
         <>
@@ -517,7 +512,7 @@ export function OutboxPage() {
           }
           description={
             error.code === "PERMISSION_DENIED"
-              ? "Your account does not have the itsm.incident:read permission."
+              ? "Your account does not have the events:read permission."
               : "The outbox could not be loaded."
           }
           details={error.message}
@@ -584,10 +579,12 @@ export function OutboxPage() {
                   ))}
                 </dl>
               )}
-              {consumers !== null && unreportedConsumers.length > 0 ? (
+              {consumers !== null && consumers.length > 0 ? (
                 <p className="form-note" style={{ marginBottom: 0 }}>
-                  Not reported by this engine build:{" "}
-                  {unreportedConsumers.join(", ")}.
+                  Only consumers with pending deliveries are listed; a
+                  consumer with nothing pending does not appear. The
+                  engine reports pending counts per consumer only — no
+                  per-consumer lag or oldest-pending age is available.
                 </p>
               ) : null}
             </Card>

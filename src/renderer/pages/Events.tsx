@@ -65,6 +65,7 @@ export function EventsPage() {
   const { notify } = useToast();
   const [events, setEvents] = useState<Step5Event[]>([]);
   const [total, setTotal] = useState(0);
+  const [totalKnown, setTotalKnown] = useState(true);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
@@ -105,6 +106,7 @@ export function EventsPage() {
       }
       setEvents(listRes.data.events);
       setTotal(listRes.data.total);
+      setTotalKnown(listRes.data.totalKnown);
       if (!schemaRes.ok) {
         setSchemaNote(
           "The event-type list could not be loaded — type an event type to filter.",
@@ -160,7 +162,12 @@ export function EventsPage() {
     setDetail(res.data);
   };
 
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pages = totalKnown
+    ? Math.max(1, Math.ceil(total / PAGE_SIZE))
+    : page + 1;
+  // Without a total the engine cannot say how many pages exist; a
+  // full page means there may be more.
+  const mayHaveMore = !totalKnown && events.length === PAGE_SIZE;
 
   const columns: Column<Step5Event>[] = [
     {
@@ -375,7 +382,9 @@ export function EventsPage() {
             </div>
             {schemaNote ? <p className="form-note">{schemaNote}</p> : null}
             <p className="form-note" style={{ marginBottom: 0 }}>
-              {total} event{total === 1 ? "" : "s"} match the current filters.
+              {totalKnown
+                ? `${total} event${total === 1 ? "" : "s"} match the current filters.`
+                : `Page ${page + 1} — ${events.length} event${events.length === 1 ? "" : "s"} on this page. The engine does not report a total match count, so later pages are reached with Next while a page comes back full.`}
             </p>
           </Card>
           <div style={{ marginTop: 20 }}>
@@ -395,16 +404,40 @@ export function EventsPage() {
                   : "No events have been recorded yet. Events appear here when records are created or changed."
               }
               resultCountLabel={(filtered, shown) =>
-                `Page ${page + 1} of ${pages} — ${filtered} of ${shown} rows on this page, ${total} events match the filters`
+                totalKnown
+                  ? `Page ${page + 1} of ${pages} — ${filtered} of ${shown} rows on this page, ${total} events match the filters`
+                  : `Page ${page + 1} — ${filtered} of ${shown} rows on this page (no total from the engine)`
               }
             />
-            {pages > 1 ? (
-              <Pagination
-                page={page}
-                pages={pages}
-                onPageChange={(next) => setPage(next)}
-              />
-            ) : null}
+            {totalKnown ? (
+              pages > 1 ? (
+                <Pagination
+                  page={page}
+                  pages={pages}
+                  onPageChange={(next) => setPage(next)}
+                />
+              ) : null
+            ) : (
+              <div className="pagination">
+                <button
+                  type="button"
+                  disabled={page === 0}
+                  onClick={() => setPage(page - 1)}
+                  aria-label="Previous page"
+                >
+                  Previous
+                </button>
+                <span aria-live="polite">Page {page + 1}</span>
+                <button
+                  type="button"
+                  disabled={!mayHaveMore}
+                  onClick={() => setPage(page + 1)}
+                  aria-label="Next page"
+                >
+                  Next
+                </button>
+              </div>
+            )}
           </div>
         </>
       )}

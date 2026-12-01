@@ -303,6 +303,7 @@ interface ActionDraft {
 }
 
 type RuleFormValues = {
+  ruleId: string;
   name: string;
   triggerEventType: string;
 };
@@ -315,6 +316,7 @@ function RuleForm({
   initial: EcaRule | null;
   onClose: () => void;
   onSubmit: (values: {
+    ruleId?: string;
     name: string;
     triggerEventType: string;
     condition: unknown;
@@ -340,10 +342,12 @@ function RuleForm({
 
   const form = useForm<RuleFormValues>({
     initialValues: {
+      ruleId: initial?.id ?? "",
       name: initial?.name ?? "",
       triggerEventType: initial?.triggerEventType ?? "",
     },
     fields: {
+      ruleId: { label: "Rule ID", id: "rule-id" },
       name: { label: "Rule name", id: "rule-name" },
       triggerEventType: {
         label: "Trigger event type",
@@ -393,11 +397,24 @@ function RuleForm({
             return;
           }
         }
+        // Engine rule (Track A): only sla.evaluate and
+        // notification.send exist in this phase; notification.send
+        // needs a non-empty `to` array of recipient references.
+        if (
+          action.type === "notification.send" &&
+          (!Array.isArray(params.to) || params.to.length === 0)
+        ) {
+          setActionsError(
+            `Action ${i + 1} (notification.send) needs a non-empty "to" array of recipient references, e.g. {"to": ["payload.assignmentGroup"]}.`,
+          );
+          return;
+        }
         parsedActions.push({ type: action.type.trim(), ...params });
       }
       setActionsError(null);
       setConditionError(null);
       onSubmit({
+        ruleId: values.ruleId.trim() || undefined,
         name: values.name.trim(),
         triggerEventType: values.triggerEventType.trim(),
         condition: conditionToWire(condition),
@@ -409,15 +426,35 @@ function RuleForm({
   return (
     <form onSubmit={form.handleSubmit}>
       <ValidationSummary errors={form.errorList} />
+      {initial ? (
+        <p className="form-note">
+          Rule ID <span className="mono">{initial.id}</span> — rule IDs
+          and names cannot be changed after creation; only the trigger,
+          condition and actions can be edited.
+        </p>
+      ) : (
+        <TextField
+          label="Rule ID (optional)"
+          hint="Blank = the engine generates one (rule-<id>). Use a dotted id like itsm.sla.breach-notify to match the seed rules."
+          {...form.fieldProps("ruleId")}
+          autoComplete="off"
+        />
+      )}
       <TextField
         label="Rule name"
+        hint={
+          initial
+            ? "Shown for reference — the engine does not rename rules on update."
+            : undefined
+        }
         {...form.fieldProps("name")}
         required
+        disabled={initial !== null}
         autoComplete="off"
       />
       <TextField
         label="Trigger event type"
-        hint="The event type this rule reacts to, e.g. itsm.incident.created"
+        hint="The event type this rule reacts to, e.g. itsm.incident.created. It must be registered in the event schema registry — the engine refuses unregistered triggers."
         {...form.fieldProps("triggerEventType")}
         required
         autoComplete="off"
@@ -426,7 +463,14 @@ function RuleForm({
       <p className="form-note">
         When the trigger event arrives, the condition decides whether the
         rule fires. Conditions are stored data, never code; the engine
-        validates the condition when the rule is saved.
+        validates the condition when the rule is saved. Field paths must
+        start with <span className="mono">payload.</span> or be one of{" "}
+        <span className="mono">
+          event_type, entity.type, entity.id, entity.aggregate_id, actor.id,
+          actor.type, aggregate_sequence, occurred_at, correlation_id
+        </span>
+        . Time-window / correlation conditions are not supported by the
+        engine in this phase.
       </p>
       {conditionUnparsed ? (
         <p className="form-note" role="alert">
@@ -480,11 +524,19 @@ function RuleForm({
       </details>
       <h3 style={{ marginTop: 16 }}>Actions</h3>
       <p className="form-note">
-        Actions run only when the condition matches. Each action is a type
-        plus JSON parameters; the engine validates action types and
-        refuses unknown ones. Actions never execute device changes
-        directly — anything needing approval goes through the approval
-        pipeline.
+        Actions run only when the condition matches. Only two action
+        types exist in this phase (engine):{" "}
+        <span className="mono">sla.evaluate</span> (evaluate SLA for the
+        record — no parameters) and{" "}
+        <span className="mono">notification.send</span> (needs a{" "}
+        <span className="mono">to</span> array of recipient references,
+        e.g.{" "}
+        <span className="mono">
+          {`{"to": ["payload.assignmentGroup"], "subjectRef": "sla-breach"}`}
+        </span>
+        ). The engine refuses any other action type. Actions never
+        execute device changes directly — anything needing approval goes
+        through the approval pipeline.
       </p>
       {actions.length === 0 ? (
         <p className="form-note">
@@ -502,10 +554,20 @@ function RuleForm({
             marginTop: 8,
           }}
         >
-          <TextField
+          <Select
             id={`rule-action-type-${i}`}
             label={`Action ${i + 1} type`}
-            hint="e.g. notify, assign, create-task"
+            placeholder="Choose an action type"
+            options={[
+              {
+                value: "sla.evaluate",
+                label: "sla.evaluate — evaluate SLA for the record",
+              },
+              {
+                value: "notification.send",
+                label: "notification.send — send a notification",
+              },
+            ]}
             value={action.type}
             onChange={(e) =>
               setActions((prev) =>
@@ -514,7 +576,6 @@ function RuleForm({
                 ),
               )
             }
-            autoComplete="off"
           />
           <Textarea
             id={`rule-action-params-${i}`}
@@ -629,6 +690,7 @@ export function EcaRulesPage() {
   );
 
   const submitForm = async (values: {
+    ruleId?: string;
     name: string;
     triggerEventType: string;
     condition: unknown;
@@ -641,16 +703,22 @@ export function EcaRulesPage() {
     }
     setSaving(true);
     const api = getApi();
+    // Engine (Track A): update takes ruleId only — no version, and
+    // it does not rename rules; create takes an optional id.
     const res = formRule
       ? await api.updateEcaRule({
           id: formRule.id,
-          version: formRule.version ?? 1,
-          name: values.name,
           triggerEventType: values.triggerEventType,
           condition: values.condition,
           actions: values.actions,
         })
-      : await api.createEcaRule(values);
+      : await api.createEcaRule({
+          id: values.ruleId,
+          name: values.name,
+          triggerEventType: values.triggerEventType,
+          condition: values.condition,
+          actions: values.actions,
+        });
     setSaving(false);
     if (!res.ok) {
       notify("error", res.error.message);
@@ -909,8 +977,11 @@ export function EcaRulesPage() {
                   <h3 style={{ marginTop: 16 }}>Recent runs</h3>
                   {selected.recentRuns.length === 0 ? (
                     <p className="form-note">
-                      No runs recorded for this rule yet. Runs appear here
-                      when the rule's trigger event arrives.
+                      No recent runs were returned for this rule. Runs are
+                      recorded by the engine when the rule&apos;s trigger
+                      event arrives; the rule detail does not include them
+                      yet, so an empty list here does not prove the rule
+                      has never run.
                     </p>
                   ) : (
                     <DataTable
@@ -1132,6 +1203,9 @@ export function EcaRulesPage() {
               </p>
               {testResult.conditionResult ? (
                 <p className="form-note">{testResult.conditionResult}</p>
+              ) : null}
+              {testResult.note ? (
+                <p className="form-note">{testResult.note}</p>
               ) : null}
               <h3>Actions that would fire</h3>
               {testResult.actionsWouldFire.length === 0 ? (
