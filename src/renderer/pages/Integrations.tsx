@@ -450,7 +450,7 @@ export function IntegrationsPage() {
           disabled={!canSync}
           onClick={() => {
             setResolving(r);
-            setResolveChoice(r.kind === "untrusted_import" ? "import" : "keep-local");
+            setResolveChoice(r.kind === "import" ? "import" : "keep-local");
             setResolveReason("");
             setResolveValue("");
           }}
@@ -481,9 +481,11 @@ export function IntegrationsPage() {
       {!canAdmin && !canSync && (
         <Card>
           <p>
-            You can view integrations, but your role holds neither <span className="mono">integration:admin</span> nor{" "}
-            <span className="mono">itsm.sync:manage</span>. Instance administration, mapping changes, sync runs and
-            review decisions are disabled — the engine enforces this and will refuse them.
+            Your role holds neither <span className="mono">integration:admin</span> nor{" "}
+            <span className="mono">itsm.sync:manage</span>, so the engine refuses even read access to instances,
+            mappings, sync runs and the review queue (only the adapter registry is session-readable). Instance
+            administration, mapping changes, sync runs and review decisions are disabled — the engine enforces this
+            and will refuse them.
           </p>
         </Card>
       )}
@@ -530,7 +532,7 @@ export function IntegrationsPage() {
                 )}
               </p>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "8px 0" }}>
-                <Button disabled={!canSync || busy} onClick={() => void testConnection()}>
+                <Button disabled={!canAdmin || busy} onClick={() => void testConnection()}>
                   Test connection
                 </Button>
                 <Button disabled={!canSync || busy} onClick={() => void discover()}>
@@ -542,7 +544,7 @@ export function IntegrationsPage() {
                 <Button disabled={!canSync} onClick={() => setShowMapping(true)}>
                   New mapping
                 </Button>
-                <Button disabled={!canSync} onClick={() => setShowOpenApi(true)}>
+                <Button disabled={!canAdmin} onClick={() => setShowOpenApi(true)}>
                   Import OpenAPI
                 </Button>
                 <Button disabled={!canSync} onClick={() => setShowLink(true)}>
@@ -984,7 +986,7 @@ export function IntegrationsPage() {
               value={resolveChoice}
               onChange={(e) => setResolveChoice(e.target.value)}
               options={
-                resolving.kind === "untrusted_import"
+                resolving.kind === "import"
                   ? [
                       { value: "import", label: reviewResolutionLabel("import") },
                       { value: "discard", label: reviewResolutionLabel("discard") },

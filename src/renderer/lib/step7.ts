@@ -127,7 +127,7 @@ export function syncStateLabel(state: string): string {
 
 export function reviewKindLabel(kind: string): string {
   switch (kind) {
-    case "untrusted_import":
+    case "import":
       return "Untrusted import — held for review";
     case "conflict":
       return "Sync conflict";

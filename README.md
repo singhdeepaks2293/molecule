@@ -640,7 +640,7 @@ How to verify (in `rust/`):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --release        # 43 unit + 14 engine + 23 change + 22 step4 + 16 step5 integration tests = 118
+cargo test --release        # 54 unit + 14 engine + 23 change + 22 step4 + 16 step5 + 12 step6 + 9 step7 integration tests = 150
 cargo clippy --release --all-targets
 cargo fmt --check
 cargo build --release       # binary: target/release/molecule-engine
@@ -926,6 +926,153 @@ talk to the engine only through the preload bridge.
   `itsm.change:read`-for-Approver and Approver incident read are user
   decisions (see the permission matrix). Screenshots of the new
   screens: `docs/screenshots/step3/` (11 screenshots).
+
+## What ITSM Step 7 changed (Rust engine + UI)
+
+Step 7 adds the adapter framework to the Rust engine (commits
+`412db46` + `1dd4b20`: `rust/src/itsm_step7.rs`, schema migration
+v9) and the renderer UI for it (commit `f0d0d34`), still under
+`apiVersion: "1"` — 28 new methods, 257 → 285. The UI track builds
+screens against the contract in `docs/phase-c-contract.md` (Step 7
+section) and the typed bridge in `src/shared/ipc.ts`; renderer
+wrappers live in `src/renderer/lib/api.ts` (+
+`src/renderer/lib/step7.ts` for the capability-state / error-taxonomy
+labels and permission constants).
+
+- **Adapter interface + registry:** one versioned adapter interface;
+  10 adapters registered in a stored, versioned, audited registry
+  (name, version, platform, supported API versions, capabilities,
+  event types consumed/emitted). Only `generic-rest` is `implemented`
+  in Step 7 (v1.0.0, floor `3.x`); the 8 platform adapters are
+  registered `not-implemented` (Step 8, D-12 order: ServiceNow,
+  Helix, Jira, ManageEngine, Ivanti, Freshservice, SMAX, SolarWinds);
+  custom SDK is post-v1 (S-09). No adapter runs without
+  registration. All writes go through the engine's domain operations
+  with their own authorization — an adapter can never bypass
+  ownership, approval, or audit, and never writes SQL directly.
+- **Connections + credentials:** per-instance connections (named
+  instance, platform, base URL, API version, auth method) with
+  credentials as engine secrets (AES-256-GCM, reference-only,
+  once-only display, never in config/logs/events/renderer).
+  Connection test returns a typed report (reachable / auth /
+  version / latency / typed error code), recorded, never faked as
+  verified. Unsupported API versions are refused at connect time
+  (S-08; SMAX has no floor). Plaintext HTTP only to loopback
+  (127.0.0.1/::1) behind an explicit permission-gated setting naming
+  the endpoint (D-18). Standard CA validation, no TLS pinning
+  (D-14). This build has no TLS client crate, so `https:` is refused
+  as typed `unsupported_capability` (OPEN-7-1) — only loopback stubs
+  are verifiable in Step 7. Nothing connects to a real platform; no
+  live tenant exists.
+- **Canonical normalization + mapping:** versioned per-instance field
+  mappings (external field ↔ canonical field, value transforms,
+  required/optional, read-only vs writable). The mapper REJECTS at
+  validation time any declaration routing writes into a field the
+  target does not own (S-01), and any inbound write into approval /
+  execution / verification / audit state (S-03). Mapping versions are
+  stored and audited; a mapping change is a versioned operation,
+  never silent. Unknown/unmapped external fields are quarantined
+  (visible, never silently dropped, never auto-imported).
+- **Synchronization (polling/outbound-only, D-13):** the poller reads
+  external records, normalizes, and applies them per the
+  ownership/conflict rules — pagination, 100-page/10k-record caps,
+  dedup/echo skip, loop circuit breaker (3), 429 + Retry-After
+  backoff with an instance-level gate. No inbound webhook listener
+  ships in v1 (security design only:
+  `docs/itsm/MOLECULE_ITSM_STEP7_WEBHOOK_DESIGN.md`). Conflict
+  resolution is owner-wins per field (S-04); global last-write-wins
+  is forbidden; contested same-field with no ownership rule goes to
+  the manual-review queue (old / incoming / current / ownership /
+  proposed resolution, all five, always), never auto-resolved. 1:1
+  correlation per instance (external id ↔ Molecule id, stored); no
+  relay sync. Sync state per record (synced/pending/conflict/
+  manual-review), sync runs (started/finished, counts, errors), and
+  the manual-review queue. Attachments by reference only (S-05).
+  Imported records are external-owned read-only mirrors — Molecule
+  edits are refused with the owner named. The poller imports
+  incidents only; other aggregates' mappings can be defined and
+  validated, but sync refuses non-incident aggregates with typed
+  `unsupported`.
+- **Error taxonomy + rate limiting + health:** typed adapter errors
+  (connection/auth/version/validation/rate-limit/not-found/conflict/
+  unsupported/timeout/unknown — never string-matched) with
+  `retryable`; no numeric quota is coded against any platform. Per-
+  adapter health (connection, last sync, error counts, DLQ linkage
+  via the Step 5 outbox — the DLQ is global, so health reports it as
+  a global total with its scope named, OPEN-7-3). Capability states
+  are spec §6.2 verbatim (7 states); `unknown` never renders as
+  supported and never permits a write.
+- **Generic REST/OpenAPI adapter (the S-09 escape hatch):** driven by
+  an OpenAPI document + mapping. Paste-only import, OpenAPI 3.x only,
+  5 MiB / 50-depth / 100k-node bounds, remote `$ref` refused,
+  explicit endpoint selection (default none), host allowlist with no
+  wildcards, allowWrite/allowDelete default false, dry-run preview
+  including the reverse transformation. No outbound send path in
+  Step 7 (inbound poller only); OpenAPI URL fetch not implemented
+  (OPEN-7-5).
+- **Events:** adapter lifecycle + sync events on the Step 5 outbox
+  (connection tested/failed, sync started/completed/failed, record
+  imported/updated/conflict-detected/manual-review-required, mapping
+  changed) using the universal envelope (ids/states/codes only, no
+  secrets, no free text). 3 new types registered in migration v9
+  (`itsm.integration.connection_tested`,
+  `itsm.integration.mapping_changed`,
+  `itsm.integration.review_required`).
+- **Permissions (D-01 minimal additive set, Step 7 decision — needs
+  user confirmation):** `integration:admin` (Admin only —
+  instance/credential administration, connection tests, OpenAPI
+  import, trusted auto-import opt-in, Layer-3 snapshot reads) and
+  `itsm.sync:manage` (Admin + Operator — mapping configuration,
+  capability discovery, sync runs, review resolution, correlation
+  linking). Approver and Read-Only hold neither and are refused even
+  read access (only the adapter registry is session-readable).
+  Existing databases do NOT auto-seed the new grants on upgrade
+  (Step 2 precedent — OPEN-7-2); an Admin must grant them via
+  `roles.update`.
+- **UI (`/app/integrations`, ITSM nav):** instances list (health,
+  trusted auto-import) + detail (test connection with the typed
+  report, discover capabilities, run sync, mappings, sync runs,
+  correlations, generic definitions), new-instance dialog (D-18
+  loopback checkbox with the warning, secret *reference* field only),
+  mapping editor (field rows with direction/owner, validate-only +
+  create-draft, S-01/S-03 errors shown), OpenAPI import dialog
+  (paste-only), manual link dialog, manual-review queue with audited
+  resolutions (reason required; import/discard for held imports,
+  keep-local/take-incoming/merged for conflicts), health tab, and
+  the adapter-registry tab. Honest empty/error/permission-denied
+  states throughout; no fake connections, no fake sync success.
+- **Verified:** `cargo test --release` (54 unit + 14 + 23 + 22 + 16
+  + 12 + 9 = 150 tests, all pass), `cargo clippy --release
+  --all-targets` clean, `cargo fmt --check` clean, `npm run
+  typecheck` and `npm run build` clean; `scripts/step7-verify.mjs`
+  (36 engine checks against the built binary over stdio with a
+  loopback stub + 7 headless-Electron CDP checks, 0 failures) —
+  registry, connection CRUD + test outcomes (success / auth-failure
+  / version-refusal / plaintext-non-loopback / https refusal),
+  mapping validation, poller (untrusted held → trusted mirror
+  import, read-only mirror, external refresh, correlation,
+  rate-limit backoff), health, snapshot Admin-only. Screenshots in
+  `docs/screenshots/step7/` (instances, instance detail, review
+  queue, health, registry — dark, 1440). Migration tests cover
+  fresh DB → v9 and Step 6 DB → v9 without data loss.
+- **Defects found by the Step 7 tests and fixed:** (1) S-03 refusal
+  mislabelled `approvalState` as unknown instead of never-inbound;
+  (2) generic connection tests did not record the instance-level
+  result, so trusted auto-import could never be enabled; (3) manual
+  links seeded no ancestor, so every field looked contested on
+  first poll; (4) P-code vs canonical priority compared in different
+  vocabularies; (5) conflict resolution did not advance
+  `last_external_version`, so the same conflict re-triggered on the
+  next poll. The verify script itself caught two of its own wrong
+  expectations first (engine errors arrive as `result.ok: false`,
+  not JSON-RPC `error`; connection-test codes are `auth_failed` /
+  `version_unsupported`) — script fixed, engine unchanged.
+- **Open items from Step 7:** OPEN-7-1 no TLS client crate
+  (`https:` refused; real platform connections need an approved
+  TLS-capable HTTP client crate); OPEN-7-2 grants do not auto-seed
+  on upgrade; OPEN-7-3 DLQ is global in health; OPEN-7-4 no
+  outbound send path; OPEN-7-5 no OpenAPI URL fetch. The Step 7
+  permission split needs user confirmation (matrix §3.9).
 
 ## What is implemented vs explicitly not-implemented
 

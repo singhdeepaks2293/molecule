@@ -312,13 +312,37 @@ a dedicated `itsm.approval:manage`.
 
 | Operation | Required permission(s) | Admin | Operator | Approver | Read-Only |
 |---|---|---|---|---|---|
-| View instance / mapping / sync status | `integration:admin` or `itsm.sync:manage` | ● | ○ OPEN-5 | — | — |
+| List the adapter registry | Any valid session | ● | ● | ● | ● |
+| View instance / mapping / sync status / review queue / health | `integration:admin` or `itsm.sync:manage` | ● | ● | — | — |
 | Connect / disconnect instance | `integration:admin` | ● | — | — | — |
-| Approve a mapping / mapping version | `integration:admin` | ● | — | — | — |
-| Run import / sync | `itsm.sync:manage` | ● | ○ OPEN-5 | — | — |
-| Review / resolve a sync conflict | `itsm.sync:manage` | ● | ○ OPEN-5 | — | — |
+| Test a connection (`integration.instance.testConnection`) | `integration:admin` | ● | — | — | — |
+| Import an OpenAPI definition / test a generic connection | `integration:admin` | ● | — | — | — |
+| Read a Layer-3 source snapshot | `integration:admin` | ● | — | — | — |
+| Approve a mapping / mapping version | `itsm.sync:manage` | ● | ● | — | — |
+| Discover capabilities (live probe) | `itsm.sync:manage` | ● | ● | — | — |
+| Run import / sync | `itsm.sync:manage` | ● | ● | — | — |
+| Review / resolve a sync conflict | `itsm.sync:manage` | ● | ● | — | — |
+| Link records manually (1:1 correlation) | `itsm.sync:manage` | ● | ● | — | — |
 | Opt an instance into trusted auto-import (S-02) | `integration:admin` | ● | — | — | — |
 | Manage instance credentials | `integration:admin` + `secret:reference:manage` | ● | — | — | — |
+
+**Step 7 decision (implemented 2026-12-01):** the D-01 minimal additive
+set is `integration:admin` (Admin only, seeded in `ALL_PERMISSIONS` /
+`BUILTIN_ROLES`) and `itsm.sync:manage` (Admin + Operator). This resolves
+the matrix's OPEN-5 marks on the Operator column: Operator **does** hold
+`itsm.sync:manage` (view, mapping, discover, sync, review, link) and
+**does not** hold `integration:admin` (instance/credential administration,
+connection tests, trusted auto-import opt-in, snapshot reads, OpenAPI
+import). Approver and Read-Only hold neither, and the engine refuses
+even read access for them (only `integration.adapters.list` is
+session-readable). **Needs user confirmation** (recorded as a Step 7
+decision in `docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md` §3.9): the
+D-01 literal said `integration:admin` administers instances; the split
+of connection-testing and OpenAPI import to `integration:admin` (rather
+than `itsm.sync:manage`) follows from that. Existing databases do NOT
+auto-seed the new grants on upgrade (Step 2 precedent — OPEN-7-2); an
+Admin must grant them via `roles.update`. Fresh installs get them via
+`BUILTIN_ROLES`.
 
 ### 3.10 Search (Step 6)
 

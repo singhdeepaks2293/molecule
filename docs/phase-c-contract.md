@@ -1409,6 +1409,154 @@ reconcile/backfill; reindex is in-place, not a shadow-table swap
 allow-list mappings and redaction pattern list v1:
 `docs/itsm/MOLECULE_ITSM_SEARCH_MAPPINGS_V1.md`.
 
+## ITSM Step 7 — adapter framework: registry, connections, mapping, inbound-only sync, generic REST/OpenAPI (additive, apiVersion "1")
+
+Engine implementation in `rust/src/itsm_step7.rs` (~4,000 lines) and
+`rust/src/migrations.rs` (migration v9: 11 tables —
+`integration_adapters`, `integration_instances`,
+`integration_connection_tests`, `integration_capabilities`,
+`integration_mappings`, `integration_correlations`,
+`integration_snapshots`, `integration_sync_runs`,
+`integration_review_queue`, `integration_quarantine`,
+`integration_generic_definitions`; 10-platform registry seeded;
+3 new event types registered). `rust/src/engine.rs` seeds
+`integration:admin` (Admin only) and `itsm.sync:manage` (Admin +
+Operator) in `ALL_PERMISSIONS`. No new crates: the HTTP client is
+std-only (`TcpStream`, loopback only) — there is no TLS client crate
+in this build, so `https:` is refused as typed
+`unsupported_capability` (OPEN-7-1). No Elasticsearch, no Laya/ML,
+no new mandatory infrastructure.
+
+**Landed state (2026-12-01):** commits `412db46` (engine), `1dd4b20`
+(9 stdio integration tests + defects found by them), `f0d0d34`
+(IPC contract + UI). `mod itsm_step7` is in `rust/src/main.rs`, all
+28 methods are dispatched in `rust/src/handlers.rs`, and the wire
+shapes in `src/shared/ipc.ts` are VERIFIED against the live handlers
+by 9 stdio integration tests in `rust/tests/itsm_step7_tests.rs`
+(plus `scripts/step7-verify.mjs`: 36 engine checks against the built
+binary + 7 headless-Electron CDP checks, 0 failures, 5 screenshots
+in `docs/screenshots/step7/`).
+
+28 methods: `integration.adapters.list`,
+`integration.instance.create/list/get/update/delete/testConnection`,
+`integration.capabilities.list/discover`,
+`integration.mapping.create/list/get/activate/validate`,
+`integration.sync.run/listRuns/getRun`,
+`integration.review.list/resolve`,
+`integration.correlation.list/link`, `integration.snapshot.get`,
+`integration.generic.importOpenApi/listDefinitions/getDefinition/testConnection/dryRun`,
+`integration.health.list`.
+
+What is verified against `rust/src/itsm_step7.rs` (engine is the
+authority):
+
+- **Registry:** 10 adapters; only `generic-rest` is `implemented`
+  (v1.0.0, floor `3.x`). The 8 platform adapters are registered
+  `not-implemented` (Step 8, D-12 order); `custom-sdk` is post-v1
+  (S-09). SMAX has no version floor (minApiVersion `""`).
+- **Permissions:** `integration:admin` (Admin only) administers
+  instances/credentials, runs connection tests, imports OpenAPI,
+  opts into trusted auto-import, reads Layer-3 snapshots.
+  `itsm.sync:manage` (Admin + Operator) configures mappings,
+  discovers capabilities, runs sync, resolves review items, links
+  records. Reads need one of the two; only
+  `integration.adapters.list` is session-readable. This resolves the
+  matrix's OPEN-5 marks; the split needs user confirmation
+  (matrix §3.9 Step 7 decision note). Existing databases do NOT
+  auto-seed the new grants on upgrade (Step 2 precedent — OPEN-7-2).
+- **Connection testing:** typed report (reachable / auth / version /
+  latency / typed error code), recorded, never faked. Below-floor
+  API versions refused at create time (S-08). Plaintext HTTP only to
+  loopback behind the explicit permission-gated setting naming the
+  endpoint (D-18). Standard CA validation, no TLS pinning (D-14).
+- **Mapping:** S-01 enforced at validation (writes into unowned
+  fields refused); S-03 never-inbound fields (`approvalState`,
+  execution/verification state, audit fields) refused with the S-03
+  reason. Unknown external fields quarantined (visible, never
+  silently dropped). Mapping versions stored and audited; a change is
+  a versioned operation.
+- **Sync (inbound-only, D-13):** poller with pagination,
+  100-page/10k-record caps, dedup/echo skip, loop circuit breaker
+  (3), 429 + Retry-After backoff with instance-level gate. S-02:
+  manual review by default, trusted auto-import an explicit audited
+  Admin opt-in, trusted list starts empty. S-04: owner-wins per
+  field, global LWW forbidden, contested same-field with no
+  ownership rule → manual review queue (old / incoming / current /
+  ownership / proposed resolution, all five). 1:1 correlation per
+  instance; no relay sync. Imported records are external-owned
+  read-only mirrors; Molecule edits refused with the owner named
+  (PERMISSION_DENIED). Attachments by reference only (S-05). No
+  outbound send path; no webhook listener ships (security design
+  only: `docs/itsm/MOLECULE_ITSM_STEP7_WEBHOOK_DESIGN.md`).
+- **Error taxonomy:** typed codes (`connection_error`,
+  `authentication_error`, `version_error`, `validation_error`,
+  `rate_limited`, `not_found`, `conflict`,
+  `unsupported_capability`, `timeout`, `unknown_error`) with
+  `retryable`; connection-test reports use the wire codes
+  `auth_failed` / `version_unsupported`. No numeric quota is coded
+  against any platform.
+- **Generic REST/OpenAPI (roadmap puts it in Step 7):** paste-only
+  import, OpenAPI 3.x only, 5 MiB / 50-depth / 100k-node bounds,
+  remote `$ref` refused, explicit endpoint selection (default none),
+  host allowlist with no wildcards, allowWrite/allowDelete default
+  false, dry-run preview including the reverse transformation. URL
+  fetch not implemented (OPEN-7-5).
+- **Events:** 3 new types registered in migration v9
+  (`itsm.integration.connection_tested`,
+  `itsm.integration.mapping_changed`,
+  `itsm.integration.review_required`); all other Step 7 event types
+  were already registered in migration v7. Payloads carry
+  ids/states/codes/counts only — no secrets, no free text.
+- **Capability states** are spec §6.2 verbatim (7 states);
+  `unknown` never renders as supported and never permits a write.
+  Discovery probes live (`supported_verified`) or records declared
+  but unprobed (`supported_untested`).
+- **Step 7 scope limit:** the poller imports incidents only; other
+  aggregates' mappings can be defined and validated, but sync
+  refuses non-incident aggregates with typed `unsupported`.
+
+**Defects found by the Step 7 integration tests and fixed in the
+engine (commit `1dd4b20`):** (1) S-03 refusal reported
+`approvalState` as "not a canonical field" instead of the S-03
+reason — NEVER_INBOUND is now checked before canonical-field
+membership. (2) A successful generic connection test did not record
+the instance-level test result, so the S-02 trust opt-in could never
+be satisfied — it now writes the test row, instance result/health,
+and emits `itsm.integration.connection_tested`. (3) Manual
+correlation links seeded an empty ancestor, so every field looked
+contested on first poll — links now seed `last_synced_json` from the
+current Molecule record, and local priority is compared in canonical
+vocabulary (P1→critical, P2→high, P3→medium, P4/P5→low). (4)
+Conflict resolution wrote the new synced value but not the new
+external version, so the next poll re-applied the incoming value —
+resolution now also advances `last_external_version` from the review
+item's snapshot (sync doc §5: resolution must not re-trigger the
+same conflict). (5) Two pre-existing migration tests broke on v9:
+the event-registry count moved 141→144 and the throwaway
+failing-migration version moved 9→10.
+
+**Open items from Step 7 (not decided here):** OPEN-7-1 no TLS
+client crate — `https:` refused; real (non-loopback) platform
+connections need an approved TLS-capable HTTP client crate (e.g.
+ureq + rustls). OPEN-7-2 built-in role grants do not auto-seed on
+upgrade. OPEN-7-3 outbox DLQ has no per-instance column, so health
+reports DLQ as a global total with scope named. OPEN-7-4 no outbound
+send path in Step 7 (inbound poller only; reverse transformation
+exists as dry-run preview). OPEN-7-5 OpenAPI URL fetch not
+implemented (paste-only). The review kind for held imports is
+`import` (not `untrusted_import`). Step 2 open items carried
+forward where still open (OPEN-8 Approver has no
+`itsm.incident:read`; Approver `itsm.change:read` companion needs
+confirmation; `change:approve` vs `itsm.change:approve` distinct;
+high-risk for R2 = high/critical; emergency freeze override, 24h
+retrospective-approval default, ECA expiry; closed-reopen semantics;
+chrono-tz approval; catalog conditional fields do not round-trip;
+CMDB scope note; pause accounting whole-minute truncation;
+same-transaction kill-mid-write crash test not performed; Kafka
+10-attempt exhaustion not wall-clock driven; OPEN-13 Kafka client
+crate pick (rdkafka 0.39.0, needs approval); OPEN-9 events:manage
+choice; notification Kafka topic decision).
+
 ## TACACS+/RADIUS scope (C3, honest)
 
 Service management in this phase is **configuration + client registry +
