@@ -7,6 +7,16 @@ Mechanical derivation only — no hand-written entries:
     minus the 4 audit drops (audit §1.1) -> 181 registered in migration v17.
   * proposed §5 (153): Tables 14-21 of the proposal, catalogue-only, with the
     audit §2 canonical-name decisions recorded per entry (NOT registered).
+    28 of the 153 flipped to registered in migration v18 (Step 16 Relay),
+    so 125 remain proposed.
+  * Step 16 (v18, 58 rows): the Relay family from migration v18 —
+    28 flips from §5 proposed plus 30 new registrations. Emission
+    status is "emitted" iff the event is in WIRED_V18 (verified
+    against a real emit site in rust/src/relay.rs); the rest are
+    "registered_not_yet_emitted". The literal scan in
+    emitted_baseline_set() is NOT used for v18: every RELAY_* const
+    definition is itself a string literal, so the scan would mark
+    all of them emitted regardless of use.
   * emission status for baseline events: an event is "emitted" iff its name
     appears as a string literal in rust/src (outside test modules) or as a
     *_EVENT_* / CHG_EVENT_* const value referenced in code; otherwise
@@ -19,14 +29,14 @@ Mechanical derivation only — no hand-written entries:
     Table 22 topics for §5 proposed events (NOT added to topic_for).
 
 Outputs:
-  * rust/event_catalogue.json (502 entries: 349 registered + 153 proposed)
+  * rust/event_catalogue.json (532 entries: 407 registered + 125 proposed)
   * /tmp/migration_v17_inserts.sql (181 INSERT lines for MIGRATION_V17_SQL)
   * /tmp/checklist-new-rows.md (181-row emission-checklist fragment)
-  * /tmp/proposed-rows.md (153-row proposed fragment for the checklist doc)
+  * /tmp/proposed-rows.md (125-row proposed fragment for the checklist doc)
   * /tmp/catalogue-stats.json (counts for the docs)
 
 Usage: python3 scripts/generate-event-catalogue.py
-Exit non-zero on any count mismatch (168/185/153/181/349/502).
+Exit non-zero on any count mismatch (168/185/153/181/58/407/532).
 """
 import json
 import re
@@ -57,6 +67,140 @@ WIRED = {
     "molecule.security.session_created",
     "itsm.approval.delegated",
     "itsm.integration.instance_updated",
+}
+
+# Step 16 (migration v18): Relay events with a real emit site in
+# rust/src/relay.rs. Verified mechanically: each RELAY_*/CMDB_* const
+# for these events is referenced at least twice (definition + an
+# emit_relay_event / emit_cmdb_event call) in non-test code. The
+# remaining 15 v18 events have no emit site and stay
+# registered_not_yet_emitted (see V18_NOTES).
+WIRED_V18 = {
+    "molecule.relay.job.created",
+    "molecule.relay.job.validated",
+    "molecule.relay.job.dispatched",
+    "molecule.relay.job.acknowledged",
+    "molecule.relay.job.started",
+    "molecule.relay.job.completed",
+    "molecule.relay.job.failed",
+    "molecule.relay.job.expired",
+    "molecule.relay.job.timed_out",
+    "molecule.relay.job.cancelled",
+    "molecule.relay.job.cancel_requested",
+    "molecule.relay.job.evaluated",
+    "molecule.relay.job.closed",
+    "molecule.relay.job.credential_lease_issued",
+    "molecule.relay.job.credential_lease_revoked",
+    "molecule.relay.evidence_stored",
+    "molecule.relay.node.enrolled",
+    "molecule.relay.node.revoked",
+    "molecule.relay.group_created",
+    "molecule.relay.group_updated",
+    "molecule.relay.group_member_added",
+    "molecule.relay.group_member_removed",
+    "molecule.relay.worker_started",
+    "molecule.relay.worker_stopped",
+    "molecule.relay.worker_crashed",
+    "molecule.relay.worker_restarted",
+    "molecule.relay.worker_unresponsive",
+    "molecule.relay.runtime_unavailable",
+    "molecule.relay.runtime_recovered",
+    "molecule.relay.capability_changed",
+    "molecule.relay.suspended",
+    "molecule.relay.endpoint_changed",
+    "molecule.relay.credential_ref_changed",
+    "molecule.relay.host_key_trusted",
+    "molecule.relay.host_key_rotated",
+    "molecule.relay.host_key_mismatch",
+    "itsm.cmdb.endpoint_created",
+    "itsm.cmdb.endpoint_updated",
+    "itsm.cmdb.endpoint_retired",
+    "itsm.cmdb.device_platform_facts_updated",
+    "itsm.cmdb.device_credential_created",
+    "itsm.cmdb.device_credential_revoked",
+    "itsm.cmdb.device_credential_suspended",
+}
+
+# Triggers for the 58 v18 events: the backing operation that emits
+# (or would emit) each one.
+V18_TRIGGERS = {
+    "molecule.relay.job.created": "relay.job.submit — job row created after capability, lab-only, concurrency and change-state validation",
+    "molecule.relay.job.validated": "relay.job.submit — validation passed, credential lease issued",
+    "molecule.relay.job.dispatched": "relay.job.submit / run_job — job line written to the worker",
+    "molecule.relay.job.acknowledged": "Worker ack line for the job (20 s window, one re-dispatch)",
+    "molecule.relay.job.rejected": "Worker result with status rejected (Step 16 evaluates it as job.failed; no separate emission)",
+    "molecule.relay.job.started": "Worker progress/result — job execution started on target",
+    "molecule.relay.job.completed": "Worker result evaluated (evaluate_result) — all targets succeeded",
+    "molecule.relay.job.failed": "Worker result evaluated (evaluate_result) — a target failed, or the evidence hash mismatched",
+    "molecule.relay.job.expired": "Job wall-clock expiry (10 min) without a result",
+    "molecule.relay.job.timed_out": "Worker ack window (20 s) exhausted after one re-dispatch",
+    "molecule.relay.job.cancelled": "relay.job.cancel — terminal transition after the cancel line",
+    "molecule.relay.job.cancel_requested": "relay.job.cancel — cancel line sent to the live worker",
+    "molecule.relay.job.approved": "Approval-gated dispatch (future step; change approval is checked at submit, not emitted as a job event)",
+    "molecule.relay.job.evaluated": "evaluate_result — per-target results evaluated, evidence hash-verified",
+    "molecule.relay.job.closed": "finish_job — terminal state reached, credential lease revoked, workflow instance signalled",
+    "molecule.relay.job.offline_buffered": "Offline buffering (not built; a Down supervisor refuses new jobs instead of buffering)",
+    "molecule.relay.job.reconciled": "Reconciler (not built; no orphan reconciliation runs in Step 16)",
+    "molecule.relay.job.credential_lease_issued": "relay.job.submit — per-job credential lease issued at dispatch",
+    "molecule.relay.job.credential_lease_revoked": "finish_job / relay.job.cancel — credential lease revoked at close",
+    "molecule.relay.evidence_stored": "store_evidence — artifact stored content-addressed, hash-verified",
+    "molecule.relay.node.enrollment_requested": "Node enrolment handshake (not built; enrolment is a single-step register)",
+    "molecule.relay.node.enrolled": "relay.node.register",
+    "molecule.relay.node.enrollment_rejected": "Node enrolment handshake (not built; no request/approve step exists)",
+    "molecule.relay.node.identity_rotated": "Node identity rotation (not implemented in Step 16)",
+    "molecule.relay.node.revoked": "relay.node.revoke",
+    "molecule.relay.node.connected": "Node transport connect (not applicable; the worker is a stdio child, not a network-connected node)",
+    "molecule.relay.node.disconnected": "Node transport disconnect (not applicable; see node.connected)",
+    "molecule.relay.node.heartbeat_missed": "Heartbeat staleness (reported via health, not emitted as an event)",
+    "molecule.relay.node.health_changed": "Node health change (read via health.list, not emitted)",
+    "molecule.relay.node.version_changed": "Node version change (recorded at register, not tracked)",
+    "molecule.relay.node.capabilities_reported": "Worker capability report (not consumed in Step 16)",
+    "molecule.relay.node.capability_changed": "Node-reported capability change (not consumed; the Core-side molecule.relay.capability_changed is the emitted event)",
+    "molecule.relay.group_created": "relay.group.create",
+    "molecule.relay.group_updated": "relay.group.suspend / revoke — group state change",
+    "molecule.relay.group_member_added": "relay.group.addMember",
+    "molecule.relay.group_member_removed": "relay.group.removeMember",
+    "molecule.relay.worker_started": "Supervisor spawn — worker child started",
+    "molecule.relay.worker_stopped": "Supervisor stop — worker child exited cleanly",
+    "molecule.relay.worker_crashed": "Supervisor crash detection — worker child exited unexpectedly",
+    "molecule.relay.worker_restarted": "Supervisor one auto-restart after a crash",
+    "molecule.relay.worker_unresponsive": "Supervisor heartbeat staleness (over 30 s) with a live child",
+    "molecule.relay.runtime_unavailable": "resolve_runtime — worker script or interpreter missing",
+    "molecule.relay.runtime_recovered": "resolve_runtime — runtime resolves again after being unavailable",
+    "molecule.relay.capability_changed": "relay.platform.setCapability",
+    "molecule.relay.suspended": "relay.group.suspend / relay.node.suspend",
+    "molecule.relay.resumed": "Resume (no resume method exists in Step 16; suspend is terminal until re-created)",
+    "molecule.relay.endpoint_changed": "relay.endpoint.create / update / retire",
+    "molecule.relay.credential_ref_changed": "relay.device.setCredential / revokeCredential",
+    "molecule.relay.host_key_trusted": "relay.hostkey.trust",
+    "molecule.relay.host_key_rotated": "relay.hostkey.rotate",
+    "molecule.relay.host_key_mismatch": "evaluate_result — worker reports a host key that does not match the trusted key",
+    "itsm.cmdb.endpoint_created": "relay.endpoint.create",
+    "itsm.cmdb.endpoint_updated": "relay.endpoint.update",
+    "itsm.cmdb.endpoint_retired": "relay.endpoint.retire",
+    "itsm.cmdb.device_platform_facts_updated": "inventory.collect evaluation / relay.device.setPlatformFacts",
+    "itsm.cmdb.device_credential_created": "relay.device.setCredential",
+    "itsm.cmdb.device_credential_revoked": "relay.device.revokeCredential",
+    "itsm.cmdb.device_credential_suspended": "evaluate_result — 3 consecutive authentication failures suspend the credential",
+}
+
+# Notes for the 15 v18 events with no emit site in Step 16.
+V18_NOTES = {
+    "molecule.relay.job.rejected": "Registered, never wired in Step 16: a worker 'rejected' result is evaluated as job.failed; no separate rejection emission exists.",
+    "molecule.relay.job.approved": "Registered, never wired in Step 16: approval-gated dispatch is a future step.",
+    "molecule.relay.job.offline_buffered": "Registered, never wired in Step 16: no offline buffering exists; a Down supervisor refuses new jobs.",
+    "molecule.relay.job.reconciled": "Registered, never wired in Step 16: no reconciler exists.",
+    "molecule.relay.node.enrollment_requested": "Registered, never wired in Step 16: enrolment is a single-step register, no request/approve handshake.",
+    "molecule.relay.node.enrollment_rejected": "Registered, never wired in Step 16: no enrolment handshake exists.",
+    "molecule.relay.node.identity_rotated": "Registered, never wired in Step 16: node identity rotation is not implemented.",
+    "molecule.relay.node.connected": "Registered, never wired in Step 16: the worker is a stdio child, not a network-connected node.",
+    "molecule.relay.node.disconnected": "Registered, never wired in Step 16: the worker is a stdio child, not a network-connected node.",
+    "molecule.relay.node.heartbeat_missed": "Registered, never wired in Step 16: heartbeat staleness is reported via health, not an event.",
+    "molecule.relay.node.health_changed": "Registered, never wired in Step 16: node health is read via health.list, not emitted.",
+    "molecule.relay.node.version_changed": "Registered, never wired in Step 16: node version is recorded at register, not tracked.",
+    "molecule.relay.node.capabilities_reported": "Registered, never wired in Step 16: worker capability reports are not consumed.",
+    "molecule.relay.node.capability_changed": "Registered, never wired in Step 16: node-reported capability changes are not consumed (Core-side molecule.relay.capability_changed is the emitted event).",
+    "molecule.relay.resumed": "Registered, never wired in Step 16: no resume method exists; suspend is terminal until re-created.",
 }
 
 # §5 canonical-name decisions (audit §2). Value: (canonical_event or None, note)
@@ -145,25 +289,31 @@ def parse_proposal_tables():
 
 
 def parse_registry():
-    """Return (baseline_rows, v17_rows).
+    """Return (baseline_rows, v17_rows, v18_rows).
 
     Baseline = event_schemas INSERTs seeded by pre-v17 migrations
     (168 rows). v17 rows are the INSERTs inside the MIGRATION_V17_SQL
-    raw-string block (181 rows). The split is by source block, not by
-    count, so this stays re-runnable after v17 landed.
+    raw-string block (181 rows). v18 rows are the INSERTs inside the
+    MIGRATION_V18_SQL block (58 rows: the Relay family + its
+    itsm.cmdb.* side events). The split is by source block, not by
+    count, so this stays re-runnable after v17/v18 landed.
     """
     text = MIG.read_text()
-    m = re.search(r"pub const MIGRATION_V17_SQL: &str = r#\"(.*?)\"#;", text, re.S)
-    if not m:
+    m17 = re.search(r"pub const MIGRATION_V17_SQL: &str = r#\"(.*?)\"#;", text, re.S)
+    if not m17:
         fail("could not find MIGRATION_V17_SQL block in migrations.rs")
-    v17_text = m.group(1)
+    m18 = re.search(r"pub const MIGRATION_V18_SQL: &str = r#\"(.*?)\"#;", text, re.S)
+    if not m18:
+        fail("could not find MIGRATION_V18_SQL block in migrations.rs")
     insert_re = (
         r"INSERT OR IGNORE INTO event_schemas\(event_type, version, schema_id, "
         r"compatibility, created_at, superseded_by\) VALUES \('([^']+)',"
     )
-    v17 = re.findall(insert_re, v17_text)
-    baseline = re.findall(insert_re, text[: m.start()] + text[m.end():])
-    return baseline, v17
+    v17 = re.findall(insert_re, m17.group(1))
+    v18 = re.findall(insert_re, m18.group(1))
+    rest = text[: m17.start()] + text[m17.end():m18.start()] + text[m18.end():]
+    baseline = re.findall(insert_re, rest)
+    return baseline, v17, v18
 
 
 def parse_events_rs_allowlists():
@@ -173,7 +323,7 @@ def parse_events_rs_allowlists():
     for name in [
         "INCIDENT", "CHANGE", "PROBLEM_REQUEST", "CMDB_CATALOG",
         "SLA_APPROVAL_KNOWLEDGE", "SECURITY_NETWORK", "NOTIFICATION",
-        "CUSTOMFIELD", "WORKFLOW", "INTEGRATION",
+        "CUSTOMFIELD", "WORKFLOW", "INTEGRATION", "RELAY",
     ]:
         m = re.search(
             r"const " + name + r": &\[[^\]]*\] = &\[(.*?)\];", text, re.S)
@@ -226,6 +376,8 @@ def family_list_name(event):
     if (event.startswith("itsm.integration.") or event.startswith("itsm.sync.")
             or event.startswith("itsm.webhook.")):
         return "INTEGRATION"
+    if event.startswith("molecule.relay."):
+        return "RELAY"
     return None
 
 
@@ -343,6 +495,23 @@ def aggregate_for(event):
         return "relay_group"
     if event.startswith("molecule.relay.job."):
         return "relay_job"
+    if event.startswith("molecule.relay.group_"):
+        # Step 16 (v18 underscore forms): group_created,
+        # group_updated, group_member_added, group_member_removed.
+        return "relay_group"
+    if event == "molecule.relay.evidence_stored":
+        return "relay_job"
+    if (event.startswith("molecule.relay.worker_")
+            or event.startswith("molecule.relay.runtime_")):
+        return "relay_node"
+    if event == "molecule.relay.capability_changed":
+        return "relay_node"
+    if event in ("molecule.relay.suspended", "molecule.relay.resumed"):
+        return "relay_group"
+    if (event in ("molecule.relay.endpoint_changed",
+                 "molecule.relay.credential_ref_changed")
+            or event.startswith("molecule.relay.host_key_")):
+        return "ci"
     if event.startswith("molecule.discovery.scope."):
         return "discovery_scope"
     if event.startswith("molecule.discovery.run."):
@@ -442,6 +611,13 @@ def topic_for(event, registered):
         return "molecule.security.events.v1"
     if event.startswith("molecule.network."):
         return "molecule.network.events.v1"
+    if event.startswith("molecule.relay.job."):
+        # Step 16 (D7): job lifecycle events have their own topic.
+        return "molecule.relay.jobs.v1"
+    if event.startswith("molecule.relay."):
+        # Step 16 (D7): node/group/worker/runtime/evidence relay
+        # events share the relay events topic.
+        return "molecule.relay.events.v1"
     if not registered:
         if event.startswith("molecule.relay.node.") or event.startswith("molecule.relay.group."):
             return "molecule.relay.events.v1"
@@ -659,21 +835,43 @@ def main():
         fail(f"§5 proposed count {len(s5)} != 153")
     if len(set(n for n, _ in s4)) != 185 or len(set(n for n, _ in s5)) != 153:
         fail("duplicates inside §4 or §5")
-    existing, v17_rows = parse_registry()
+    existing, v17_rows, v18_rows = parse_registry()
     if len(existing) != 168 or len(set(existing)) != 168:
         fail(f"baseline registry count {len(existing)} != 168")
     if len(v17_rows) != 181 or len(set(v17_rows)) != 181:
         fail(f"v17 registry count {len(v17_rows)} != 181")
+    if len(v18_rows) != 58 or len(set(v18_rows)) != 58:
+        fail(f"v18 registry count {len(v18_rows)} != 58")
     if set(v17_rows) != {n for n, _ in s4} - set(DROPS):
         fail("v17 registry rows != §4 proposed minus the 4 audit drops")
     if set(existing) & set(v17_rows):
         fail("v17 rows overlap the baseline registry")
+    if set(existing) & set(v18_rows):
+        fail("v18 rows overlap the baseline registry")
+    if set(v17_rows) & set(v18_rows):
+        fail("v18 rows overlap the v17 registry")
     if set(n for n, _ in s4) & set(existing):
         fail("§4 overlaps existing registry")
-    if set(n for n, _ in s5) & set(existing):
-        fail("§5 overlaps existing registry")
+    if set(n for n, _ in s4) & set(v18_rows):
+        fail("§4 overlaps the v18 registry")
+    # §5 vs the registry: 28 §5 names flipped to registered in v18;
+    # the rest of §5 must not appear in the baseline/v17 registry.
+    v18_set = set(v18_rows)
+    s5_flips = {n for n, _ in s5} & v18_set
+    if len(s5_flips) != 28:
+        fail(f"§5→v18 flips {len(s5_flips)} != 28")
+    if set(n for n, _ in s5) & (set(existing) | set(v17_rows)):
+        fail("§5 overlaps the baseline/v17 registry")
     if set(n for n, _ in s4) & set(n for n, _ in s5):
         fail("§4 ∩ §5 non-empty")
+    if set(V18_TRIGGERS) != v18_set:
+        fail("V18_TRIGGERS keys != v18 registry rows")
+    if not set(WIRED_V18) <= v18_set:
+        fail("WIRED_V18 has events outside the v18 registry")
+    if len(WIRED_V18) != 43:
+        fail(f"WIRED_V18 count {len(WIRED_V18)} != 43")
+    if set(V18_NOTES) != (v18_set - WIRED_V18):
+        fail("V18_NOTES must cover exactly the 15 not-yet-emitted v18 events")
 
     fam_lists, common = parse_events_rs_allowlists()
     emitted = emitted_baseline_set()
@@ -777,8 +975,51 @@ def main():
             "emission_status": status,
             **({"notes": notes} if notes else {}),
         })
-    # §5: 153 catalogue-only (proposal order, Tables 14-21)
+    # v18: 58 new registrations (migration order, Step 16 Relay).
+    # 28 are §5 flips, 30 are new. Emission is WIRED_V18 only —
+    # the literal scan is not used here (see the docstring).
+    for ev in v18_rows:
+        agg = aggregate_for(ev)
+        topic = topic_for(ev, registered=True)
+        if topic is None:
+            fail(f"no topic for new registered event {ev}")
+        status = "emitted" if ev in WIRED_V18 else "registered_not_yet_emitted"
+        if ev in WIRED_V18:
+            notes = "Wired in Step 16 to a real backing operation (Relay)."
+        else:
+            notes = V18_NOTES[ev]
+        entry = {
+            "event": ev,
+            "owner": owner_for(ev),
+            "aggregate": agg,
+            "topic": topic,
+            "partition_key": PARTITION_KEY[agg],
+            "schema_id": f"{ev}/v1",
+            "trigger": V18_TRIGGERS[ev],
+            "payload_allowlist": registered_allowlist(ev),
+            "classification": classification_for(ev),
+            "retention_class": ("90-day approval/security (RECOMMENDATION — "
+                                "not approved policy)"
+                                if classification_for(ev) == "restricted"
+                                else "30-day standard (RECOMMENDATION — not "
+                                     "approved policy)"),
+            "local_only": False,
+            "exportable": True,
+            "consumer_use_cases": CONSUMERS[owner_for(ev)],
+            "emission_status": status,
+            "notes": notes,
+        }
+        if ev in CANONICAL:
+            canon, note = CANONICAL[ev]
+            if canon is not None and canon != ev:
+                entry["canonical_event"] = canon
+                entry["notes"] = notes + " " + note
+        entries.append(entry)
+    # §5: 153 catalogue-only (proposal order, Tables 14-21) —
+    # minus the 28 that flipped to registered in v18 (Step 16).
     for ev, trigger in s5:
+        if ev in v18_set:
+            continue
         agg = aggregate_for(ev)
         topic = topic_for(ev, registered=False)
         if topic is None:
@@ -820,10 +1061,10 @@ def main():
                               "metric samples).")
         entries.append(entry)
 
-    if len(entries) != 502:
-        fail(f"catalogue entry count {len(entries)} != 502")
+    if len(entries) != 532:
+        fail(f"catalogue entry count {len(entries)} != 532")
     names = [e["event"] for e in entries]
-    if len(set(names)) != 502:
+    if len(set(names)) != 532:
         fail("duplicate catalogue entries")
 
     OUT_JSON.write_text(json.dumps(entries, indent=2) + "\n")
@@ -875,6 +1116,8 @@ def main():
 
     prows = []
     for ev, trigger in s5:
+        if ev in v18_set:
+            continue
         note = "awaiting domain state-machine approval"
         if ev in CANONICAL:
             note += f"; {CANONICAL[ev][1]}"
@@ -892,13 +1135,16 @@ def main():
         "new_registered": 181,
         "new_wired_emitted": len(WIRED),
         "new_not_yet_emitted": 181 - len(WIRED),
-        "total_registered": 349,
+        "v18_registered": 58,
+        "v18_wired_emitted": len(WIRED_V18),
+        "v18_not_yet_emitted": 58 - len(WIRED_V18),
+        "total_registered": 407,
         "total_emitted": sum(1 for e in entries
                              if e["emission_status"] == "emitted"),
         "total_not_yet_emitted": sum(1 for e in entries
                                      if e["emission_status"] == "registered_not_yet_emitted"),
-        "proposed_s5": 153,
-        "catalogue_entries": 502,
+        "proposed_s5": 125,
+        "catalogue_entries": 532,
         "topics": len({e["topic"] for e in entries
                        if e["emission_status"] != "proposed"}),
         "proposed_topics": sorted({e["topic"] for e in entries

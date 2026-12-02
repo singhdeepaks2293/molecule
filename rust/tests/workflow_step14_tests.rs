@@ -313,8 +313,8 @@ fn workflow_seeds_permissions_and_registry() {
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        349,
-        "registry must seed all 349 event types at v1"
+        407,
+        "registry must seed all 407 event types at v1"
     );
     assert!(schemas
         .iter()
@@ -599,13 +599,18 @@ fn workflow_never_list_denied_at_definition_time() {
 }
 
 #[test]
-fn workflow_relay_refuses_and_delegation_failure_closes_step() {
+fn workflow_relay_attempts_real_submit_and_delegation_failure_closes_step() {
     let mut rpc = Rpc::new();
     let (admin, op, appr, _ro) = rpc.users();
 
     // --- (a) Valid delegation, approved+scheduled change: the relay
-    // step still refuses honestly (RELAY_NOT_IMPLEMENTED) and writes
-    // NO execution evidence into the change record.
+    // step now attempts a REAL submit (Step 16 supersedes the Step 14
+    // RELAY_NOT_IMPLEMENTED refusal). This fixture's step params name
+    // no capability, so the real submit fails closed at dispatch
+    // validation (VALIDATION_FAILED) and writes NO execution evidence
+    // into the change record. A full successful job via the fake
+    // worker is covered by relay_step16_tests
+    // (relay_workflow_step_submits_real_job).
     let ch = approved_scheduled_change(&mut rpc, &op, &appr);
     let ch_id = ch["id"].as_str().unwrap().to_string();
     rpc.ok(
@@ -634,7 +639,8 @@ fn workflow_relay_refuses_and_delegation_failure_closes_step() {
     );
     let steps = desc["steps"].as_array().unwrap();
     assert_eq!(steps[0]["status"], "failed");
-    assert_eq!(steps[0]["errorCode"], "RELAY_NOT_IMPLEMENTED");
+    assert_eq!(steps[0]["errorCode"], "VALIDATION_FAILED");
+    assert_ne!(steps[0]["errorCode"], "RELAY_NOT_IMPLEMENTED");
     let ch_after = rpc.ok("itsm.change.get", json!({"sessionId": admin, "id": ch_id}));
     assert_eq!(ch_after["executionState"], "not-executed");
     assert_eq!(ch_after["lifecycleState"], "scheduled");

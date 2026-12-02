@@ -53,6 +53,18 @@
 //!   produces, and is never reachable from a production JSON-RPC
 //!   method. There is no simulated success anywhere in production
 //!   code.
+//!
+//!   Step 16 supersedes the paragraph above: the Relay is real
+//!   (rust/src/relay.rs, migration v18). `relay.job.submit` now
+//!   submits a real job via `relay::submit_for_workflow` after the
+//!   same delegation + change-state validation, and the step
+//!   completes with the job's final status (the submit is
+//!   synchronous — the job runs to completion inside the call).
+//!   The job result is also delivered as a `relay-job-result`
+//!   signal to a waiting workflow instance (see relay.rs
+//!   `signal_workflow_instance`) — never as a trigger hop. The
+//!   simulated relay module is deleted; no simulated success
+//!   exists anywhere, in production or in tests.
 //! * Restart recovery: on engine startup, non-terminal instances
 //!   are scanned, stale step leases expire, `resumed_after_restart`
 //!   is emitted per affected instance, and uncertain steps are
@@ -1378,32 +1390,83 @@ fn execute_step_action(
                 };
             };
             // 1. Delegation validation (fail closed, audited).
-            if let Err(e) = validate_delegation(engine, instance, &change_id) {
-                return StepOutcome::Failed {
-                    error_code: "PERMISSION_DENIED".to_string(),
-                    message: e.message,
-                    retryable: false,
-                };
-            }
+            let exec_ctx = match validate_delegation(engine, instance, &change_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    return StepOutcome::Failed {
+                        error_code: "PERMISSION_DENIED".to_string(),
+                        message: e.message,
+                        retryable: false,
+                    }
+                }
+            };
             // 2. Change-state validation (fail closed, audited).
             if let Err(e) = validate_relay_change_state(engine, instance, &change_id) {
                 return failed_from_api(e);
             }
-            // 3. There is no real Relay in Step 14. REFUSE — never
-            //    write execution evidence into any change record
-            //    (never recordExecution/verify), never claim a job
-            //    ran. The outcome is labelled simulator-refused.
-            let _ = engine.audit(
-                WORKFLOW_ACTOR_ID,
-                "workflow.relay.refused",
-                &instance.id,
-                "denied",
-                &format!("RELAY_NOT_IMPLEMENTED: relay.job.submit for change '{change_id}' refused — no Relay exists in Step 14 (simulator-refused); no execution evidence was written to the change record"),
-            );
-            StepOutcome::Failed {
-                error_code: "RELAY_NOT_IMPLEMENTED".to_string(),
-                message: "RELAY_NOT_IMPLEMENTED (simulator-refused): no Relay exists in Step 14, so relay.job.submit validates the envelope/delegation and refuses; no execution evidence was written to any change record".to_string(),
-                retryable: false,
+            // 3. Real submit via the Relay (Step 16). The submit is
+            //    synchronous: the job runs to completion inside the
+            //    call and the step completes with the job's final
+            //    status. The result is ALSO delivered as a
+            //    `relay-job-result` signal to a waiting workflow
+            //    instance (relay.rs `signal_workflow_instance`,
+            //    called from finish_job) — never as a trigger hop.
+            //    A failed job fails the step with the job's failure
+            //    code; only transient failures are retryable. NOTE:
+            //    the finished row's status is "closed" for BOTH
+            //    outcomes (finish_job always closes) — success is
+            //    "closed" with no failure code, not "completed".
+            match crate::relay::submit_for_workflow(engine, instance, &change_id, &params, &exec_ctx) {
+                Ok(job) => {
+                    let job_id = job
+                        .get("jobId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let status = job
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let failure_code = job
+                        .get("failureCode")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let failure_kind = job
+                        .get("failureKind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if status == "closed" && failure_code.is_none() {
+                        StepOutcome::Completed {
+                            detail: format!(
+                                "relay.job.submit: job {job_id} completed for change {change_id}"
+                            ),
+                        }
+                    } else {
+                        let code = failure_code.clone().unwrap_or_else(|| {
+                            if status == "cancelled" {
+                                "JOB_CANCELLED".to_string()
+                            } else {
+                                "JOB_FAILED".to_string()
+                            }
+                        });
+                        StepOutcome::Failed {
+                            error_code: code.clone(),
+                            message: format!(
+                                "relay job {job_id} ended {status} for change {change_id} ({failure_kind}/{code})"
+                            ),
+                            retryable: matches!(
+                                code.as_str(),
+                                "NETMIKO_TIMEOUT"
+                                    | "WORKER_ERROR"
+                                    | "ACK_TIMEOUT"
+                                    | "WORKER_DIED"
+                            ),
+                        }
+                    }
+                }
+                Err(e) => failed_from_api(e),
             }
         }
         "wait.signal" => {
@@ -3303,38 +3366,6 @@ pub fn health_entry(conn: &Connection) -> Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// SIMULATED RELAY — TEST DOUBLE ONLY (#[cfg(test)])
-// ---------------------------------------------------------------------------
-//
-// There is no real Relay in Step 14, and production code NEVER
-// simulates one: `relay.job.submit` refuses with
-// RELAY_NOT_IMPLEMENTED. This module exists ONLY so tests can
-// exercise what a workflow does AFTER a relay job outcome arrives,
-// without pretending a job ran. Every value it produces is labelled
-// SIMULATED; it is compiled out of production builds entirely and
-// is never reachable from a production JSON-RPC method. No
-// simulated success anywhere in production code.
-#[cfg(test)]
-pub mod simulated_relay {
-    use serde_json::{json, Value};
-
-    /// A fake relay job outcome, labelled SIMULATED in every field
-    /// that matters. Test code only — never constructed in
-    /// production, never written to a change record, never emitted
-    /// as a real event.
-    pub fn simulated_job_outcome(job_id: &str, change_id: &str) -> Value {
-        json!({
-            "simulated": true,
-            "simulator": "SIMULATED-RELAY (test double only; no Relay exists in Step 14)",
-            "jobId": job_id,
-            "jobStatus": "SIMULATED-completed",
-            "changeId": change_id,
-            "note": "SIMULATED: no device was contacted, no execution evidence was written",
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3596,15 +3627,15 @@ mod tests {
     }
 
     #[test]
-    fn relay_submit_refuses_and_writes_no_execution_evidence() {
+    fn relay_submit_delegation_gate_fails_closed() {
         let f = Fixture::new();
-        // A change in an executable state is needed for the relay
-        // validation to reach the RELAY_NOT_IMPLEMENTED refusal
-        // (rather than a state refusal): create + approve it via the
-        // real change path is heavy here, so the test asserts the
-        // refusal shape at the delegation gate — no delegation means
-        // fail-closed BEFORE any relay logic — and separately that
-        // the production executor never calls recordExecution.
+        // Step 16: the RELAY_NOT_IMPLEMENTED refusal is gone — the
+        // step now submits a real job — but the delegation gate
+        // still fails closed BEFORE any relay logic: no delegation
+        // means PERMISSION_DENIED, and no execution evidence is
+        // written anywhere. (The simulated relay test double was
+        // deleted with the refusal; a real job via the fake worker
+        // is covered by rust/tests/relay_step16_tests.rs.)
         let _ = f.ok(
             "workflow.definition.create",
             def_params(
@@ -3634,11 +3665,6 @@ mod tests {
             )
             .unwrap_or(0);
         assert_eq!(n, 0);
-        // The SIMULATED test double is labelled in every field.
-        let sim = simulated_relay::simulated_job_outcome("job-1", "chg-1");
-        assert_eq!(sim["simulated"], true);
-        assert!(sim["jobStatus"].as_str().unwrap().contains("SIMULATED"));
-        assert!(sim["note"].as_str().unwrap().contains("SIMULATED"));
     }
 
     #[test]

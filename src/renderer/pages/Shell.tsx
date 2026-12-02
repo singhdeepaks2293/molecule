@@ -100,6 +100,12 @@ const NAV_SECTIONS: NavSection[] = [
         icon: "⧉",
         permission: "workflow:read",
       },
+      {
+        path: "/app/relay",
+        label: "Relay",
+        icon: "⇪",
+        permission: "relay:read",
+      },
     ],
   },
   {

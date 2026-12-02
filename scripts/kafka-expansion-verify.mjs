@@ -13,6 +13,16 @@
  * integration.instance_updated) appearing in the outbox; step_skipped
  * never emitted (OPEN-14-5); replay idempotence (same event_ids).
  *
+ * STEP 16 UPDATE (2026-12-02): migration v18 registers 58 relay
+ * event types (registry 349 -> 407; catalogue 502 -> 532 entries:
+ * 407 registered + 125 §5 proposed — 28 formerly-proposed relay
+ * events are now registered, so the proposed count falls 153 -> 125
+ * and `molecule.relay.job.created` moves from the §5-proposed list
+ * to registered). The assertions below track the Step 16 numbers;
+ * the expansion's own guarantees (4 audit drops absent, unknown /
+ * unsupported-version refused, the 9 wired emissions, step_skipped
+ * never emitted, replay idempotence) are unchanged.
+ *
  * Topic mapping is NOT asserted here: no IPC method exposes a topic,
  * so the mapping is asserted by the Rust unit test
  * `kafka::tests::catalogue_matches_registry_and_topics`, which calls
@@ -127,10 +137,10 @@ try {
   const { admin, op, appr } = await setupUsers(engA.api);
   ok("first admin + operator + approver + read-only logins", Boolean(admin && op && appr));
 
-  // --- Registry: 349 types, drops absent, §5 unregistered ---
+  // --- Registry: 407 types (349 expansion baseline + 58 Step 16 relay), drops absent, §5 unregistered ---
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 349 types at v1 (168 baseline + 181 expansion)", schemas.ok && schemaList.length === 349, `${schemaList.length} types`);
+  ok("event registry holds 407 types at v1 (168 baseline + 181 expansion + 58 Step 16 relay)", schemas.ok && schemaList.length === 407, `${schemaList.length} types`);
   for (const t of ["itsm.sla.paused", "itsm.knowledge.submitted_for_review", "molecule.security.session_created", "itsm.approval.delegated", "itsm.integration.instance_updated", "molecule.workflow.step_skipped", "itsm.sync.batch_started", "itsm.catalog.item.published"]) {
     ok(`${t} registered at v1`, schemaList.some((s) => s.eventType === t && s.schemaId === `${t}/v1`));
   }
@@ -138,10 +148,11 @@ try {
     const got = await engA.api("events.schema.get", { sessionId: admin, eventType: dropped });
     ok(`audit drop ${dropped} is not registered`, !got.ok && got.code === "VALIDATION_FAILED", got.code ?? "");
   }
-  for (const proposed of ["molecule.relay.job.created", "molecule.discovery.run.started", "itsm.asset.created"]) {
+  for (const proposed of ["molecule.discovery.run.started", "itsm.asset.created"]) {
     const got = await engA.api("events.schema.get", { sessionId: admin, eventType: proposed });
     ok(`§5 proposed ${proposed} is catalogue-only, not registered`, !got.ok && got.code === "VALIDATION_FAILED", got.code ?? "");
   }
+  ok("§5-proposed molecule.relay.job.created is REGISTERED in Step 16 (v18)", schemaList.some((s) => s.eventType === "molecule.relay.job.created" && s.schemaId === "molecule.relay.job.created/v1"));
 
   // --- Schema compatibility: unknown type / unsupported version refused ---
   const unknown = await engA.api("events.schema.get", { sessionId: admin, eventType: "itsm.incident.nope" });
@@ -151,8 +162,8 @@ try {
 
   // --- Catalogue file counts agree with the live registry ---
   const catalogue = JSON.parse(readFileSync(join(ROOT, "rust", "event_catalogue.json"), "utf8"));
-  ok("catalogue file holds 502 entries", catalogue.length === 502, `${catalogue.length} entries`);
-  ok("catalogue holds 153 proposed §5 entries", catalogue.filter((e) => e.emission_status === "proposed").length === 153);
+  ok("catalogue file holds 532 entries", catalogue.length === 532, `${catalogue.length} entries`);
+  ok("catalogue holds 125 proposed §5 entries", catalogue.filter((e) => e.emission_status === "proposed").length === 125);
   ok("catalogue registered entries match the live registry count", catalogue.filter((e) => e.emission_status !== "proposed").length === schemaList.length);
   ok("catalogue has no local_only entries", catalogue.every((e) => e.local_only === false));
   const expectedTopics = {
@@ -244,9 +255,9 @@ try {
   {
     const db = new DatabaseSync(join(dirA, "molecule.db"));
     const maxVersion = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-    ok("schema version is 17 (migration v17 applied)", maxVersion === 17, `version ${maxVersion}`);
+    ok("schema version is 18 (migration v18 applied)", maxVersion === 18, `version ${maxVersion}`);
     const registryCount = db.prepare("SELECT COUNT(*) AS n FROM event_schemas").get().n;
-    ok("event_schemas holds 349 rows", registryCount === 349, `${registryCount} rows`);
+    ok("event_schemas holds 407 rows", registryCount === 407, `${registryCount} rows`);
     for (const col of ["trace_id", "idempotency_key", "data_classification"]) {
       const row = db.prepare("SELECT \"notnull\" AS nn FROM pragma_table_info('itsm_outbox') WHERE name = ?").get(col);
       ok(`itsm_outbox.${col} exists and is nullable`, Boolean(row) && row.nn === 0);

@@ -71,12 +71,12 @@ reviewed here.
 
 | | |
 |---|---|
-| Checked version | **1.0.1** (released 7 Dec 2023, PyPI). No release since. |
-| Licence | **Apache-2.0** (CORRECTED 2026-12-02: verified via PyPI metadata for the released artifact — the Step 15 review's "NOT VERIFIED" flag is resolved. The staleness flag below still stands: no release since 7 Dec 2023.) |
-| Maintenance | **STALE — the sharpest maintenance flag in this review.** No release in ~3 years (Dec 2023 → Dec 2026). It still installed cleanly next to Netmiko 4.8.0 and Nornir 3.6.0 in independent Oct 2026 checks, and its job is thin (a connection plugin + task wrappers around Netmiko's API), which is why staleness has not broken it — but "thin and currently working" is not "maintained". If Netmiko 5 changes the API surface this plugin wraps, there is no evidence anyone will release a fix promptly. |
+| Checked version | **1.1.0** (released 29 Nov 2026, PyPI). Supersedes 1.0.1 (7 Dec 2023). Pin amended by user decision 2026-12-02 (see below). |
+| Licence | **Apache-2.0** (verified 2026-12-02 via PyPI metadata for the released 1.1.0 artifact — licence unchanged from 1.0.1, whose "NOT VERIFIED" flag was resolved the same way. The staleness flag below is resolved by the 1.1.0 release.) |
+| Maintenance | **STALENESS FLAG RESOLVED by the 1.1.0 release (29 Nov 2026).** The ~3-year gap (Dec 2023 → Nov 2026) ended with a fresh release three days before this review pass. 1.1.0 requires `netmiko>=4.8.0` + `nornir>=3.5.0` and Python ≥ 3.11 (PyPI metadata, verified 2026-12-02) — the same bounds as 1.0.1, so the pin change is not a range change. The remaining maintenance note is the same as for any thin glue: its job is small (a connection plugin + task wrappers around Netmiko's API), and if Netmiko 5 changes the API surface this plugin wraps, a fix depends on an upstream release. The fallback (own glue, ~100 lines, calling Netmiko directly from a Nornir task function) stays cheap and available. |
 | What it is for in Molecule | The glue between Nornir's inventory/runner and Netmiko's connection: `netmiko_send_command` / `netmiko_send_config` tasks. Without it, Step 16 would write its own (small) glue — which is the fallback if this plugin is rejected. |
-| Known risks | Staleness (above); the plugin is the thinnest layer in the stack, so the fallback (own glue, ~100 lines, calling Netmiko directly from a Nornir task function) is cheap and should be kept in mind as the alternative if approval is withheld. |
-| Proposed pin | `nornir-netmiko==1.0.1` — PROPOSED, with the staleness flag attached. The user should decide with the flag in front of them, not after it. |
+| Known risks | The plugin is the thinnest layer in the stack, so the fallback (own glue, ~100 lines, calling Netmiko directly from a Nornir task function) is cheap and should be kept in mind as the alternative if approval is withheld. |
+| Approved pin | `nornir-netmiko==1.1.0` — APPROVED by user decision 2026-12-02, amending the conditionally approved `1.0.1` pin. 1.1.0's API surface relied on by the design (connection plugin passing inventory `extras` to `ConnectHandler`; `netmiko_send_command(task, command_string, use_timing=False, enable=False, **kwargs)` returning `Result(result=output)`) was verified against the 1.1.0 sdist in Step 16 — see §4 / the Step 16 pin record. |
 
 ### 2.4 `napalm` + `nornir-napalm` — vendor-neutral getters + candidate config
 
@@ -193,13 +193,136 @@ no install was run for this review):
 - **No package in this tree is approved by this document.**
   The tree is a proposal for the per-package approvals.
 
-## 4. Known vulnerabilities (checked 2026-12-02)
+## 4. Known vulnerabilities (checked 2026-12-02; OSV check completed 2026-12-02, Step 16)
 
 | Package | Advisory | Status |
 |---|---|---|
 | `paramiko` < 5.0.0 | CVE-2026-44405 (LOW, 6 May 2026, SHA-1 data-integrity) | Fixed in 5.0.0. Pin ≥ 5.0.0 is mandatory (§2.6). |
 | `paramiko` ≥ 5.0.0 | (OX.Radar data, checked in the same pass) | No known vulnerabilities in 5.0.0+ in that dataset. Re-check at implementation — a new CVE between this review and Step 16 changes the pin. |
-| Others | No CVE was found in the sources checked on 2026-12-02 for the pinned versions above | **NOT a clean bill of health.** No advisory-database query (OSV, GitHub Advisories, Safety) was run for this review — no install, no lockfile, no scanner. Step 16 MUST run an advisory check against the exact resolved tree before the worker ships, and record the result. |
+
+### 4.1 OSV advisory check — four DIRECT pins (Step 16, 2026-12-02)
+
+Queried the OSV API (`POST https://api.osv.dev/v1/querybatch`,
+read-only, no install) for the exact pinned versions on 2026-12-02.
+Result: **zero advisories for all four pins.**
+
+| Package (pin) | OSV result 2026-12-02 |
+|---|---|
+| `nornir` 3.6.1 | No vulnerabilities returned |
+| `netmiko` 4.8.0 | No vulnerabilities returned |
+| `nornir-netmiko` 1.1.0 | No vulnerabilities returned |
+| `paramiko` 5.1.0 | No vulnerabilities returned |
+
+This direct-pin check was the pre-install gate. The full-tree
+check the paragraph below used to require was run after the pin
+decision (see §4.3): all 20 resolved packages, zero advisories.
+An advisory database check is a point-in-time result, not a clean
+bill of health for all time — a new advisory between this check
+and a later install changes the picture, and the lockfile must be
+re-checked then.
+
+### 4.3 Resolved tree + full-tree OSV check (Step 16, 2026-12-02)
+
+After the user's 2026-12-02 pin decision (`nornir-netmiko`
+1.1.0), the tree was installed in a venv and resolved exactly.
+The hash-pinned lockfile is `relay/requirements-relay.lock`
+(generated with pip-compile 7.7.0 on CPython 3.13.18 — the exact
+Docker interpreter). The resolved tree is 20 packages (the
+expected 21st name, `typing-extensions`, resolves only on
+Python < 3.11, so it is absent on 3.12/3.13):
+
+| Package | Resolved version | Licence (installed METADATA) |
+|---|---|---|
+| `bcrypt` | 5.1.0 | Apache-2.0 |
+| `cffi` | 2.1.1 | MIT-0 |
+| `cryptography` | 51.0.0 | Apache-2.0 OR BSD-3-Clause |
+| `invoke` | 3.0.3 | BSD-2-Clause |
+| `markdown-it-py` | 4.3.0 | — (no licence declared in installed METADATA) |
+| `mdurl` | 0.1.2 | — (no licence declared in installed METADATA) |
+| `netmiko` | 4.8.0 | MIT |
+| `nornir` | 3.6.1 | Apache-2.0 |
+| `nornir-netmiko` | 1.1.0 | Apache-2.0 |
+| `ntc-templates` | 9.4.1 | Apache-2.0 |
+| `paramiko` | 5.1.0 | LGPL-2.1 |
+| `pycparser` | 3.12 | BSD-3-Clause |
+| `pygments` | 2.21.0 | BSD-2-Clause |
+| `pynacl` | 1.6.2 | Apache-2.0 |
+| `pyserial` | 3.5 | BSD |
+| `pyyaml` | 6.0.4 | MIT |
+| `rich` | 15.0.0 | MIT |
+| `ruamel-yaml` | 0.19.1 | MIT |
+| `scp` | 0.16.2 | LGPL-2.1-or-later |
+| `textfsm` | 2.1.1 | Apache-2.0 |
+
+Licence column is the installed distribution METADATA as read
+2026-12-02; the two copyleft-family licences (`paramiko`
+LGPL-2.1, `scp` LGPL-2.1-or-later) are the only ones needing a
+written position beyond "permissive, include the text" (§2.6
+checklist, applied in kind to `scp`; both licence texts are
+copied into the Docker image at `/app/licenses/`).
+
+Full-tree OSV check: the same OSV `v1/querybatch` query was run
+2026-12-02 for all 20 resolved package versions. Result: **zero
+advisories in the whole resolved tree.** The install was then
+proven from the lockfile itself (`pip install --require-hashes
+-r relay/requirements-relay.lock` in a fresh CPython 3.13.18
+venv — succeeds, freeze identical), and the worker pytest suite
+on that installed tree is **80 passed, 3 skipped** (the 3 skips
+are the live-target tests, which need a real SSH host / Drones
+router; the 9 + 3 tests that were blocked on the pin hold now
+run against the real libraries and pass).
+
+### 4.2 Expected transitive tree (from the pins — constraints, not a lockfile)
+
+The install HAS now been run (pin decided 2026-12-02; see §4.3
+for the resolved tree and lockfile). The tree below is retained
+as the EXPECTED tree read from PyPI `Requires-Dist` metadata on
+2026-12-02: every package listed with its version CONSTRAINT as
+declared by its parent. The exact resolved versions (and hashes)
+are in `relay/requirements-relay.lock`. Nothing here is a pin.
+
+Direct (the four pins):
+
+- `nornir==3.6.1` → `ruamel-yaml>=0.17`
+- `netmiko==4.8.0` → `ntc-templates>=3.1.0`, `paramiko>=3.5.1`,
+  `pyserial>=3.3`, `pyyaml>=6.0.2`, `rich>=13.8`, `scp>=0.13.6`,
+  `textfsm>=1.1.3`
+- `nornir-netmiko==1.1.0` → `netmiko>=4.8.0`, `nornir>=3.5.0` (unchanged from 1.0.1; PyPI metadata verified 2026-12-02)
+- `paramiko==5.1.0` → `bcrypt>=3.2`, `cryptography>=3.3`,
+  `invoke>=2.0`, `pynacl>=1.5`
+
+Second level (constraints as declared by each parent):
+
+- `ntc-templates` → `textfsm>=1.1.0`
+- `scp` → `paramiko`
+- `rich` → `markdown-it-py>=2.2.0`, `pygments>=2.13.0,<3.0.0`
+- `markdown-it-py` → `mdurl~=0.1`
+- `cryptography` → `cffi>=2.0.0` (CPython),
+  `typing-extensions>=4.13.2` (Python < 3.11 only)
+- `pynacl` → `cffi>=2.0.0`
+- `cffi` → `pycparser`
+- `bcrypt`, `invoke`, `ruamel-yaml`, `pyserial`, `pyyaml`,
+  `textfsm` → no runtime dependencies declared
+
+Full expected set (direct + transitive, 21 names):
+`nornir`, `netmiko`, `nornir-netmiko`, `paramiko`, `ruamel-yaml`,
+`ntc-templates`, `pyserial`, `pyyaml`, `rich`, `scp`, `textfsm`,
+`bcrypt`, `cryptography`, `invoke`, `pynacl`, `markdown-it-py`,
+`pygments`, `mdurl`, `cffi`, `pycparser`, `typing-extensions`
+(`typing-extensions` only on Python < 3.11, so 20 packages resolve
+on Python ≥ 3.11).
+
+Licence flags in this tree (for the lockfile review): `scp` is
+**LGPL-2.1-or-later** — the second copyleft-family licence in the
+tree after `paramiko` (LGPL-2.1, §2.6). The §2.6 LGPL obligations
+checklist (licence text in the image, source availability via the
+sdist reference, replaceability, no further restrictions,
+unmodified-shipment rule) applies in kind to `scp`. Compiled
+(native-code) transitives: `cryptography`, `cffi`, `pycparser`
+(`bcrypt` ships a compiled wheel too). `requests` does NOT appear
+in this tree — it arrives only with NAPALM (§2.4), which is not a
+Step 16 dependency, so the Step 16 worker has no HTTP client in
+its tree.
 
 ## 5. Licence summary (checked 2026-12-02)
 
@@ -211,7 +334,7 @@ no install was run for this review):
 | `Jinja2` 3.1.6 | BSD-3-Clause | Yes |
 | `paramiko` 5.1.0 | **LGPL-2.1** | Yes, with the LGPL record (§2.6) — the only copyleft-family licence here |
 | `ncclient` 0.7.1 | Apache-2.0 | Yes |
-| `nornir-netmiko` 1.0.1 | Apache-2.0 (verified 2026-12-02 via PyPI) | Yes — staleness flag (§2.3) still stands |
+| `nornir-netmiko` 1.1.0 | Apache-2.0 (verified 2026-12-02 via PyPI) | Yes — staleness flag RESOLVED by the 1.1.0 release (29 Nov 2026) |
 | `nornir-napalm` 0.6.0 | NOT VERIFIED | Cannot say — re-check |
 | `nornir-utils` 0.3.0 | NOT VERIFIED | Cannot say — re-check |
 | `scrapli` / `scrapli2` / `nornir-scrapli` | NOT VERIFIED | Deferred in any case (§2.8) |
@@ -245,7 +368,7 @@ does not approve the others.
 |---|---|---|---|---|---|
 | P3-a | `nornir` | ==3.6.1 | Apache-2.0 | Approve — the runner | User (P3) |
 | P3-b | `netmiko` | ==4.8.0 | MIT | Approve — the CLI driver | User (P3) |
-| P3-c | `nornir-netmiko` | ==1.0.1 | Apache-2.0 (verified 2026-12-02 via PyPI) | Approve with the staleness flag (§2.3), or reject and write the thin glue instead. NOTE: `nornir-netmiko` 1.1.0 was released 2026-11-29 (after the Step 15 review) — the 1.0.1 → 1.1.0 pin question is with the user; do NOT substitute 1.1.0 until confirmed. | User (P3) |
+| P3-c | `nornir-netmiko` | ==1.1.0 | Apache-2.0 (verified 2026-12-02 via PyPI) | APPROVED 2026-12-02 — user decision amending the 1.0.1 pin to 1.1.0 (released 2026-11-29; requires netmiko>=4.8.0 + nornir>=3.5.0, py ≥3.11). Staleness flag resolved by the 1.1.0 release. | User (P3) |
 | P3-d | `napalm` | ==5.2.0 | Apache-2.0 | Approve — the vendor-neutral layer (or defer to the second platform, §2.4) | User (P3) |
 | P3-e | `nornir-napalm` | ==0.6.0 | NOT VERIFIED | Approve (licence re-check first) | User (P3) |
 | P3-f | `Jinja2` | ==3.1.6 | BSD-3-Clause | Approve — the renderer | User (P3) |

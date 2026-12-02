@@ -177,6 +177,21 @@ import type {
   WorkflowInstance,
   WorkflowInstanceDetail,
   WorkflowProcessTimersResult,
+  RelayBaselineComparison,
+  RelayCredentialRef,
+  RelayEndpoint,
+  RelayEvidence,
+  RelayEvidenceChunk,
+  RelayEvidenceListResponse,
+  RelayGroup,
+  RelayHealth,
+  RelayHostKey,
+  RelayJob,
+  RelayJobDetail,
+  RelayJobListResponse,
+  RelayNode,
+  RelayPlatformCapability,
+  RelayPlatformFacts,
   CreateIntegrationInstanceRequest,
   UpdateIntegrationInstanceRequest,
   RadiusConfig,
@@ -683,6 +698,82 @@ const api: MoleculeApi = {
     invoke<WorkflowProcessTimersResult>("workflow.processTimers", { ...req }),
   checkWorkflowStep: (req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }) =>
     invoke<WorkflowInstance>("workflow.checkStep", { ...req }),
+  // ----- ITSM Step 16: local Relay (pass-throughs only; the Rust
+  // engine is the sole authority — see src/shared/ipc.ts). -----
+  getRelayHealth: (req: { sessionId: string }) =>
+    invoke<RelayHealth>("relay.health", { ...req }),
+  submitRelayJob: (req: { sessionId: string; capability: string; targetCiId: string; endpointId?: string; groupId?: string; changeId?: string; idempotencyKey?: string }) =>
+    invoke<RelayJob>("relay.job.submit", { ...req }),
+  getRelayJob: (req: { sessionId: string; jobId: string }) =>
+    invoke<RelayJobDetail>("relay.job.get", { ...req }),
+  listRelayJobs: (req: { sessionId: string; state?: string; capability?: string; limit?: number; offset?: number }) =>
+    invoke<RelayJobListResponse>("relay.job.list", { ...req }),
+  cancelRelayJob: (req: { sessionId: string; jobId: string; reason: string }) =>
+    invoke<RelayJob>("relay.job.cancel", { ...req }),
+  createRelayGroup: (req: { sessionId: string; name: string; rolloutStage?: string; labOnly?: boolean }) =>
+    invoke<RelayGroup>("relay.group.create", { ...req }),
+  listRelayGroups: (req: { sessionId: string }) =>
+    invoke<RelayGroup[]>("relay.group.list", { ...req }),
+  getRelayGroup: (req: { sessionId: string; groupId: string }) =>
+    invoke<RelayGroup>("relay.group.get", { ...req }),
+  addRelayGroupMember: (req: { sessionId: string; groupId: string; nodeId: string }) =>
+    invoke<RelayGroup>("relay.group.addMember", { ...req }),
+  removeRelayGroupMember: (req: { sessionId: string; groupId: string; nodeId: string }) =>
+    invoke<RelayGroup>("relay.group.removeMember", { ...req }),
+  suspendRelayGroup: (req: { sessionId: string; groupId: string; reason?: string }) =>
+    invoke<RelayGroup>("relay.group.suspend", { ...req }),
+  revokeRelayGroup: (req: { sessionId: string; groupId: string; reason?: string }) =>
+    invoke<RelayGroup>("relay.group.revoke", { ...req }),
+  registerRelayNode: (req: { sessionId: string; name: string; endpointId?: string; groupId?: string }) =>
+    invoke<RelayNode>("relay.node.register", { ...req }),
+  listRelayNodes: (req: { sessionId: string; groupId?: string; state?: string }) =>
+    invoke<RelayNode[]>("relay.node.list", { ...req }),
+  getRelayNode: (req: { sessionId: string; nodeId: string }) =>
+    invoke<RelayNode>("relay.node.get", { ...req }),
+  suspendRelayNode: (req: { sessionId: string; nodeId: string; reason?: string }) =>
+    invoke<RelayNode>("relay.node.suspend", { ...req }),
+  revokeRelayNode: (req: { sessionId: string; nodeId: string; reason?: string }) =>
+    invoke<RelayNode>("relay.node.revoke", { ...req }),
+  trustRelayHostKey: (req: { sessionId: string; host: string; fingerprint: string; endpointId?: string }) =>
+    invoke<RelayHostKey>("relay.hostkey.trust", { ...req }),
+  listRelayHostKeys: (req: { sessionId: string; host?: string }) =>
+    invoke<RelayHostKey[]>("relay.hostkey.list", { ...req }),
+  rotateRelayHostKey: (req: { sessionId: string; hostKeyId: string; fingerprint: string }) =>
+    invoke<RelayHostKey>("relay.hostkey.rotate", { ...req }),
+  listRelayEvidence: (req: { sessionId: string; jobId?: string; recordType?: string; recordId?: string; limit?: number; offset?: number }) =>
+    invoke<RelayEvidenceListResponse>("relay.evidence.list", { ...req }),
+  getRelayEvidence: (req: { sessionId: string; evidenceId: string }) =>
+    invoke<RelayEvidence>("relay.evidence.get", { ...req }),
+  getRelayEvidenceChunk: (req: { sessionId: string; evidenceId: string; offset: number; length?: number }) =>
+    invoke<RelayEvidenceChunk>("relay.evidence.getChunk", { ...req }),
+  deleteRelayEvidence: (req: { sessionId: string; evidenceId: string }) =>
+    invoke<{ id: string; deleted: boolean }>("relay.evidence.delete", { ...req }),
+  createRelayEndpoint: (req: { sessionId: string; host: string; port?: number; platform?: string; groupId?: string }) =>
+    invoke<RelayEndpoint>("relay.endpoint.create", { ...req }),
+  listRelayEndpoints: (req: { sessionId: string; groupId?: string }) =>
+    invoke<RelayEndpoint[]>("relay.endpoint.list", { ...req }),
+  getRelayEndpoint: (req: { sessionId: string; endpointId: string }) =>
+    invoke<RelayEndpoint>("relay.endpoint.get", { ...req }),
+  updateRelayEndpoint: (req: { sessionId: string; endpointId: string; host?: string; port?: number; platform?: string }) =>
+    invoke<RelayEndpoint>("relay.endpoint.update", { ...req }),
+  retireRelayEndpoint: (req: { sessionId: string; endpointId: string; reason?: string }) =>
+    invoke<RelayEndpoint>("relay.endpoint.retire", { ...req }),
+  setRelayPlatformFacts: (req: { sessionId: string; ciId: string; facts: Record<string, unknown> }) =>
+    invoke<RelayPlatformFacts>("relay.device.setPlatformFacts", { ...req }),
+  getRelayPlatformFacts: (req: { sessionId: string; ciId: string }) =>
+    invoke<RelayPlatformFacts>("relay.device.getPlatformFacts", { ...req }),
+  setRelayCredential: (req: { sessionId: string; ciId: string; credentialRef: string }) =>
+    invoke<RelayCredentialRef>("relay.device.setCredential", { ...req }),
+  listRelayCredentials: (req: { sessionId: string; ciId: string }) =>
+    invoke<RelayCredentialRef[]>("relay.device.listCredentials", { ...req }),
+  revokeRelayCredential: (req: { sessionId: string; credentialId: string; reason?: string }) =>
+    invoke<RelayCredentialRef>("relay.device.revokeCredential", { ...req }),
+  compareRelayBaseline: (req: { sessionId: string; ciId: string; baselineId?: string }) =>
+    invoke<RelayBaselineComparison>("relay.device.compareBaseline", { ...req }),
+  listRelayCapabilities: (req: { sessionId: string; platform?: string }) =>
+    invoke<RelayPlatformCapability[]>("relay.platform.listCapabilities", { ...req }),
+  setRelayCapability: (req: { sessionId: string; platform: string; capability: string; supported: boolean }) =>
+    invoke<RelayPlatformCapability>("relay.platform.setCapability", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

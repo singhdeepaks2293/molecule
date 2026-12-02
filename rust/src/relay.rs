@@ -1,0 +1,6123 @@
+//! ITSM Step 16 — Local Relay (Rust engine / Core side only).
+//!
+//! The Relay is the first real executor behind `relay.job.submit`:
+//! a Python worker runs as a child process of the engine (stdio
+//! NDJSON, per-launch HMAC key over an inherited fd 3 — never argv,
+//! never env), supervised by the engine itself (5 s startup budget,
+//! 30 s heartbeat watchdog, ONE auto-restart per failure episode,
+//! then an honest down state). The Step 13 watchdog lives in the
+//! Electron main and `scripts/web-server.mjs` has no restart logic,
+//! so in the Docker-first topology the ENGINE must supervise the
+//! worker — that supervision is this module (deliverable D4).
+//!
+//! Scope (Step 16, LAB-ONLY): read-only capabilities only —
+//! `inventory.collect`, `config.fetch`, `config.backup`. A job's
+//! target CI must belong to a Relay Group with `lab_only = 1`;
+//! production devices are out of scope, never a target. No fake
+//! execution anywhere: without the runtime, `relay.job.submit`
+//! refuses with `relay-runtime-not-installed`; without a lab group
+//! it refuses with a named lab-only refusal.
+//!
+//! Rules enforced here (all engine-side, never UI-only):
+//!
+//! * Every mutating method emits its registered event in the same
+//!   transaction as the domain row + audit row (the event mandate).
+//!   Payloads carry ids/states/codes/hashes only — no configs,
+//!   command text, device output, credentials, or free text.
+//! * The failure-mapping TABLE lives in Core (Relay Design §9):
+//!   the worker reports a driver error *code*; Core re-maps it to
+//!   one of the six failure kinds. The worker's `failureKind` field
+//!   is IGNORED. An unknown code maps to `protocol-response` —
+//!   never connectivity, never success.
+//! * Evidence is content-addressed files under
+//!   `<data-dir>/evidence/<first-2-hex>/<sha256>` (0600 files, 0700
+//!   dirs): write file + fsync, then insert the row in the same
+//!   transaction as the event + audit rows; hash-verify on read.
+//!   Core re-scans every artifact before persisting (the event
+//!   secret scan's sibling); a hit redacts the span to `[REDACTED]`
+//!   and records pattern + byte offset, never the matched text.
+//! * Job results arrive as signals to the waiting workflow instance
+//!   (`workflow.signal`, name `relay-job-result`) — never as trigger
+//!   hops: no workflow instance is ever started from a job event.
+//! * Limits are enforced in Core at dispatch: 20 targets/job,
+//!   3 consecutive authentication failures suspend an endpoint's
+//!   credential, 15 s connect / 60 s per-command read (envelope
+//!   limits the worker enforces; Core enforces the 10 min job
+//!   wall-clock), 5 concurrent jobs per group, 5 MiB evidence/job.
+//!
+//! The Python worker itself is NOT in this repo (separate worker);
+//! the supervisor is tested against `rust/tests/fake_relay_worker.py`
+//! (stdlib only), which speaks the real NDJSON protocol.
+
+use std::{
+    os::unix::{io::AsRawFd, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant, SystemTime},
+};
+
+use rand::RngExt;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::{
+    crypto,
+    engine::{now_str, Engine, SessionCtx},
+    error::ApiError,
+    itsm::{change_execution_facts, enqueue_event_for, enqueue_event_for_actor, in_tx},
+    workflow::WorkflowInstance,
+};
+
+// ---------------------------------------------------------------------------
+// Permissions (Step 16, D2 — seeded in migration v18, mirroring the
+// Step 14 workflow seeding in v16). Grants: relay:read Admin /
+// Operator / Read-Only; relay:manage, relay:submit, relay:hostkey_trust,
+// relay:evidence_read Admin only; Approver none.
+// ---------------------------------------------------------------------------
+
+pub const PERM_RELAY_READ: &str = "relay:read";
+pub const PERM_RELAY_MANAGE: &str = "relay:manage";
+pub const PERM_RELAY_SUBMIT: &str = "relay:submit";
+pub const PERM_RELAY_HOSTKEY_TRUST: &str = "relay:hostkey_trust";
+pub const PERM_RELAY_EVIDENCE_READ: &str = "relay:evidence_read";
+
+// ---------------------------------------------------------------------------
+// Limits (Relay Design §2.3/§2.4 as confirmed for Step 16; the task
+// brief's limits win where they differ — 5 MiB evidence/job, 10 min
+// job wall-clock, 5 concurrent jobs per group).
+// ---------------------------------------------------------------------------
+
+/// Read-only capabilities Step 16 dispatches. Everything else —
+/// notably `config.diff` (needs a plan, Step 17) and the mutating
+/// `config.apply` / `config.rollback` — is refused with a named
+/// `UNSUPPORTED_CAPABILITY`.
+pub const READ_ONLY_CAPABILITIES: &[&str] = &["inventory.collect", "config.fetch", "config.backup"];
+pub const MAX_TARGETS_PER_JOB: usize = 20;
+pub const MAX_EVIDENCE_BYTES_PER_JOB: u64 = 5 * 1024 * 1024;
+pub const CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const PER_COMMAND_READ_SECS: u64 = 60;
+pub const JOB_WALL_CLOCK_SECS: u64 = 600;
+pub const ACK_TIMEOUT_SECS: u64 = 20;
+pub const WORKER_STARTUP_SECS: u64 = 5;
+pub const WORKER_HEARTBEAT_SECS: u64 = 30;
+pub const MAX_CONCURRENT_JOBS_PER_GROUP: i64 = 5;
+pub const AUTH_FAILURE_SUSPEND_THRESHOLD: i64 = 3;
+pub const MAX_STDIO_LINE_BYTES: usize = 1024 * 1024;
+/// `relay.evidence.get` returns inline content only up to this size;
+/// above it the caller must use `relay.evidence.getChunk`
+/// (OPEN-15-R5-4: the 1 MiB stdio line limit).
+pub const EVIDENCE_INLINE_MAX_BYTES: usize = 512 * 1024;
+pub const EVIDENCE_CHUNK_MAX_BYTES: usize = 512 * 1024;
+/// Orphan evidence files older than this with no row are swept on
+/// startup (Evidence Design §4 / OPEN-15-R5-2).
+pub const ORPHAN_SWEEP_AGE_SECS: u64 = 24 * 3600;
+/// A worker healthy for this long earns its one-restart budget back.
+pub const RESTART_BUDGET_RESET_SECS: u64 = 60;
+
+/// Service actor for supervisor/emitted-as-Core relay events (no
+/// human session exists for a worker lifecycle transition).
+pub const RELAY_ACTOR_ID: &str = "system:relay";
+
+/// Signal name delivered to a waiting workflow instance when a job
+/// it correlates with reaches a terminal outcome.
+pub const JOB_RESULT_SIGNAL: &str = "relay-job-result";
+
+// ---------------------------------------------------------------------------
+// Event names (molecule.relay.* + itsm.cmdb device events, v18).
+// The emission_status of each is recorded in the generator's
+// WIRED_V18 set; these consts are the emit sites the generator
+// detects (a const referenced outside its definition counts as
+// emitted — see scripts/generate-event-catalogue.py).
+// ---------------------------------------------------------------------------
+
+pub const RELAY_JOB_CREATED: &str = "molecule.relay.job.created";
+pub const RELAY_JOB_VALIDATED: &str = "molecule.relay.job.validated";
+pub const RELAY_JOB_DISPATCHED: &str = "molecule.relay.job.dispatched";
+pub const RELAY_JOB_ACKNOWLEDGED: &str = "molecule.relay.job.acknowledged";
+pub const RELAY_JOB_STARTED: &str = "molecule.relay.job.started";
+pub const RELAY_JOB_COMPLETED: &str = "molecule.relay.job.completed";
+pub const RELAY_JOB_FAILED: &str = "molecule.relay.job.failed";
+pub const RELAY_JOB_EXPIRED: &str = "molecule.relay.job.expired";
+pub const RELAY_JOB_TIMED_OUT: &str = "molecule.relay.job.timed_out";
+pub const RELAY_JOB_CANCELLED: &str = "molecule.relay.job.cancelled";
+pub const RELAY_JOB_CANCEL_REQUESTED: &str = "molecule.relay.job.cancel_requested";
+pub const RELAY_JOB_EVALUATED: &str = "molecule.relay.job.evaluated";
+pub const RELAY_JOB_CLOSED: &str = "molecule.relay.job.closed";
+pub const RELAY_JOB_LEASE_ISSUED: &str = "molecule.relay.job.credential_lease_issued";
+pub const RELAY_JOB_LEASE_REVOKED: &str = "molecule.relay.job.credential_lease_revoked";
+pub const RELAY_EVIDENCE_STORED: &str = "molecule.relay.evidence_stored";
+pub const RELAY_NODE_ENROLLED: &str = "molecule.relay.node.enrolled";
+pub const RELAY_NODE_REVOKED: &str = "molecule.relay.node.revoked";
+pub const RELAY_GROUP_CREATED: &str = "molecule.relay.group_created";
+pub const RELAY_GROUP_UPDATED: &str = "molecule.relay.group_updated";
+pub const RELAY_GROUP_MEMBER_ADDED: &str = "molecule.relay.group_member_added";
+pub const RELAY_GROUP_MEMBER_REMOVED: &str = "molecule.relay.group_member_removed";
+pub const RELAY_WORKER_STARTED: &str = "molecule.relay.worker_started";
+pub const RELAY_WORKER_STOPPED: &str = "molecule.relay.worker_stopped";
+pub const RELAY_WORKER_CRASHED: &str = "molecule.relay.worker_crashed";
+pub const RELAY_WORKER_RESTARTED: &str = "molecule.relay.worker_restarted";
+pub const RELAY_WORKER_UNRESPONSIVE: &str = "molecule.relay.worker_unresponsive";
+pub const RELAY_RUNTIME_UNAVAILABLE: &str = "molecule.relay.runtime_unavailable";
+pub const RELAY_RUNTIME_RECOVERED: &str = "molecule.relay.runtime_recovered";
+pub const RELAY_CAPABILITY_CHANGED: &str = "molecule.relay.capability_changed";
+pub const RELAY_SUSPENDED: &str = "molecule.relay.suspended";
+pub const RELAY_ENDPOINT_CHANGED: &str = "molecule.relay.endpoint_changed";
+pub const RELAY_CREDENTIAL_REF_CHANGED: &str = "molecule.relay.credential_ref_changed";
+pub const RELAY_HOST_KEY_TRUSTED: &str = "molecule.relay.host_key_trusted";
+pub const RELAY_HOST_KEY_ROTATED: &str = "molecule.relay.host_key_rotated";
+pub const RELAY_HOST_KEY_MISMATCH: &str = "molecule.relay.host_key_mismatch";
+pub const CMDB_ENDPOINT_CREATED: &str = "itsm.cmdb.endpoint_created";
+pub const CMDB_ENDPOINT_UPDATED: &str = "itsm.cmdb.endpoint_updated";
+pub const CMDB_ENDPOINT_RETIRED: &str = "itsm.cmdb.endpoint_retired";
+pub const CMDB_PLATFORM_FACTS_UPDATED: &str = "itsm.cmdb.device_platform_facts_updated";
+pub const CMDB_CREDENTIAL_CREATED: &str = "itsm.cmdb.device_credential_created";
+pub const CMDB_CREDENTIAL_REVOKED: &str = "itsm.cmdb.device_credential_revoked";
+pub const CMDB_CREDENTIAL_SUSPENDED: &str = "itsm.cmdb.device_credential_suspended";
+
+/// Terminal job statuses: a job in one of these never moves again.
+pub const TERMINAL_JOB_STATUSES: &[&str] = &[
+    "completed",
+    "failed",
+    "rejected",
+    "expired",
+    "timed_out",
+    "cancelled",
+    "closed",
+];
+
+fn is_terminal_status(status: &str) -> bool {
+    TERMINAL_JOB_STATUSES.contains(&status)
+}
+
+// ---------------------------------------------------------------------------
+// Failure mapping (Relay Design §9) — the TABLE lives in Core.
+// ---------------------------------------------------------------------------
+
+/// Map a worker-reported driver error code to one of the six
+/// failure kinds. The worker's `failureKind` field is IGNORED —
+/// Core re-maps from the code. An unknown code maps to
+/// `protocol-response`: never connectivity, never success.
+///
+/// VERIFIED mapping (Step 16 D10 correction, 2026-12-02): the
+/// Python worker verified these codes against the real Netmiko
+/// 4.8.0 sdist source (`exceptions.py` + `base_connection.py`).
+/// The table accepts EXACTLY these codes; anything else is
+/// unknown and maps to `protocol-response`. The Relay Design §9
+/// class names were NOT VERIFIED and three were wrong:
+/// - There is NO `NetmikoReadTimeoutException` — the read
+///   timeout is `ReadTimeout` (a subclass of `ReadException`).
+/// - There is NO exception class for enable/privilege-escalation
+///   failure — `enable()` raises plain `ValueError("Failed to
+///   enter enable mode...")`.
+/// - There is NO Netmiko-specific SSH exception — the signal is
+///   paramiko's `SSHException`.
+///
+/// Core maps only the codes below; a code outside this table is
+/// still mapped (to `protocol-response`) rather than refused, so
+/// a worker/driver upgrade can never produce an unmapped failure.
+pub fn failure_kind_for_code(code: &str, phase: Option<&str>) -> &'static str {
+    match code {
+        // Driver timeout — PHASE-AWARE: a timeout in the connect
+        // phase is a transport failure (`connectivity`); a timeout
+        // mid-command is a driver/protocol failure
+        // (`protocol-response`). The worker sends the phase; when
+        // it does not, the safe default is `protocol-response`
+        // (unknown/missing information never maps to
+        // connectivity).
+        "NETMIKO_TIMEOUT" => {
+            let connect_phase = phase
+                .map(|p| {
+                    let p = p.to_ascii_lowercase();
+                    p == "connect" || p == "connection" || p == "connecting"
+                })
+                .unwrap_or(false);
+            if connect_phase {
+                "connectivity"
+            } else {
+                "protocol-response"
+            }
+        }
+        // NetmikoAuthenticationException: wrong credential,
+        // expired credential, account locked, AAA-side rejection.
+        "NETMIKO_AUTH_FAILED" => "authentication",
+        // Paramiko SSHException / ConnectionException: SSH
+        // negotiation failure, banner timeout, transport-level.
+        "NETMIKO_SSH_FAILED" => "connectivity",
+        // Host-key mismatch is recorded as `connectivity` with
+        // the distinct code HOST_KEY_MISMATCH so it is not
+        // confused with a network outage (and it emits
+        // host_key_mismatch).
+        "HOST_KEY_MISMATCH" => "connectivity",
+        // ConfigInvalidException, or inline `% Invalid input`
+        // etc. in send_command output: the device rejects a
+        // command (invalid input, unknown command, not permitted
+        // in this mode).
+        "COMMAND_REJECTED" => "command-acceptance",
+        // enable() ValueError (message-detected), or a post-apply
+        // read-back that differs from the applied state.
+        "STATE_MISMATCH" => "resulting-state",
+        // Unmapped / worker-side bug.
+        "WORKER_ERROR" => "protocol-response",
+        // Unknown code: protocol-response, never connectivity,
+        // never success.
+        _ => "protocol-response",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HMAC-SHA256 (per-launch key). No hmac crate is approved, so the
+// construction is implemented directly over sha2 (RFC 2104):
+// H(K XOR opad, H(K XOR ipad, text)).
+// ---------------------------------------------------------------------------
+
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        k[..32].copy_from_slice(&digest);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    data_encoding::HEXLOWER.encode(&digest)
+}
+
+/// Canonical JSON for signing: serde_json `Value::Object` is a
+/// BTreeMap, so compact serialization is key-sorted with no
+/// whitespace — the same canonicalization the audit hash chain
+/// uses. The `sig` field itself is never part of the signed bytes.
+fn canonical_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn sign_value(key: &[u8], value: &Value) -> String {
+    hmac_sha256_hex(key, canonical_json(value).as_bytes())
+}
+
+fn verify_signature(key: &[u8], value: &Value, sig: &str) -> bool {
+    // Constant-shape comparison on the hex strings (length + bytes);
+    // the key is 256-bit and the signature is a hash, so timing is
+    // not a practical oracle here, but compare in full anyway.
+    let expected = sign_value(key, value);
+    expected.len() == sig.len()
+        && expected
+            .as_bytes()
+            .iter()
+            .zip(sig.as_bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn p_opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(|v| v.as_str())
+}
+
+fn relay_actor_json() -> Value {
+    json!({"type": "service", "id": RELAY_ACTOR_ID, "roles": ["relay"]})
+}
+
+/// Append one audit row inside the caller's transaction,
+/// maintaining the hash chain (mirrors `Engine::audit`; used where
+/// only a `&Connection` is available).
+fn audit_row(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    resource: &str,
+    result: &str,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let prev_hash: String = conn
+        .query_row(
+            "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .unwrap_or_else(|| "GENESIS".to_string());
+    let timestamp = now_str();
+    let canonical =
+        format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
+    let hash = crypto::sha256_hex(&canonical);
+    conn.execute(
+        "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![crypto::new_uuid(), actor, action, resource, timestamp, result, reason, prev_hash, hash],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Emit one relay event as a human caller, inside the caller's
+/// transaction. `entity_type` / `entity_id` / `aggregate_id`
+/// follow the outbox convention (aggregate = the job, group,
+/// node, endpoint, or CI the event is about).
+fn emit_relay_event(
+    conn: &Connection,
+    event_type: &str,
+    entity_type: &str,
+    entity_id: &str,
+    aggregate_id: &str,
+    actor: &SessionCtx,
+    payload: Value,
+) -> Result<String, ApiError> {
+    enqueue_event_for(
+        conn,
+        "",
+        entity_type,
+        event_type,
+        entity_id,
+        aggregate_id,
+        actor,
+        None,
+        None,
+        payload,
+    )
+}
+
+/// Emit one relay event as the Core relay service identity (worker
+/// lifecycle transitions have no human session).
+fn emit_relay_event_as_core(
+    conn: &Connection,
+    event_type: &str,
+    entity_type: &str,
+    entity_id: &str,
+    aggregate_id: &str,
+    payload: Value,
+) -> Result<String, ApiError> {
+    enqueue_event_for_actor(
+        conn,
+        "",
+        entity_type,
+        event_type,
+        entity_id,
+        aggregate_id,
+        relay_actor_json(),
+        None,
+        None,
+        payload,
+    )
+}
+
+fn ci_exists(conn: &Connection, ci_id: &str) -> Result<bool, ApiError> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM itsm_cmdb_cis WHERE id = ?1 AND deleted_at IS NULL",
+            params![ci_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(n > 0)
+}
+
+fn ci_lifecycle(conn: &Connection, ci_id: &str) -> Result<Option<String>, ApiError> {
+    conn.query_row(
+        "SELECT lifecycle_state FROM itsm_cmdb_cis WHERE id = ?1 AND deleted_at IS NULL",
+        params![ci_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// The Relay Group a CI belongs to (one group per device, enforced
+/// by UNIQUE(ci_id) on relay_group_members).
+fn group_for_ci(conn: &Connection, ci_id: &str) -> Result<Option<(String, String, i64)>, ApiError> {
+    conn.query_row(
+        "SELECT g.id, g.rollout_stage, g.lab_only FROM relay_groups g JOIN relay_group_members m ON m.group_id = g.id WHERE m.ci_id = ?1",
+        params![ci_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+fn group_state(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<(String, String, i64)>, ApiError> {
+    conn.query_row(
+        "SELECT state, rollout_stage, lab_only FROM relay_groups WHERE id = ?1",
+        params![group_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", crypto::new_uuid())
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor (D4): the engine owns the worker child process.
+// ---------------------------------------------------------------------------
+
+/// Supervisor status. `Down` is honest and sticky within the
+/// process: a later `relay.job.submit` refuses rather than
+/// silently re-spawning (the one auto-restart was already spent).
+/// `runtime_missing` distinguishes "the runtime is not installed"
+/// (NotConfigured) from "the worker died" (relay-unavailable).
+#[derive(Clone, Debug)]
+pub enum SupervisorStatus {
+    NotStarted,
+    Ready,
+    Down {
+        reason: String,
+        runtime_missing: bool,
+    },
+}
+
+struct RuntimeResolution {
+    python: PathBuf,
+    worker_script: PathBuf,
+}
+
+enum RuntimeProblem {
+    NotInstalled(String),
+    Degraded { message: String, package: String },
+}
+
+/// One read from the worker's stdout: a complete line, a deadline
+/// expiry, or EOF (the worker died).
+enum LineRead {
+    Line(String),
+    Timeout,
+    Eof,
+}
+
+/// Non-blocking line reader over the worker's stdout (raw fd +
+/// libc::poll; the fd is set O_NONBLOCK at spawn). The engine's
+/// own stdio loop stays single-threaded — no reader thread, no
+/// async runtime.
+struct LineReader {
+    file: ChildStdout,
+    buf: Vec<u8>,
+}
+
+impl LineReader {
+    fn read_line(&mut self, deadline: Instant) -> Result<LineRead, ApiError> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                if line.len() > MAX_STDIO_LINE_BYTES {
+                    return Err(ApiError::validation(
+                        "relay worker sent a protocol line over the 1 MiB limit (contract violation)",
+                    ));
+                }
+                return Ok(LineRead::Line(line));
+            }
+            if self.buf.len() > MAX_STDIO_LINE_BYTES {
+                return Err(ApiError::validation(
+                    "relay worker sent a protocol line over the 1 MiB limit (contract violation)",
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(LineRead::Timeout);
+            }
+            let remaining = deadline - now;
+            let timeout_ms = remaining.as_millis().min(200) as i32;
+            let fd = self.file.as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if r < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ApiError::from(e));
+            }
+            if r == 0 {
+                continue;
+            }
+            if pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut chunk = [0u8; 8192];
+                let n =
+                    unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+                if n == 0 {
+                    return Ok(LineRead::Eof);
+                }
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        continue;
+                    }
+                    return Err(ApiError::from(e));
+                }
+                self.buf.extend_from_slice(&chunk[..n as usize]);
+            } else if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Ok(LineRead::Eof);
+            }
+        }
+    }
+
+    /// Drain whatever complete lines are already available (poll
+    /// timeout 0). Used by health checks so a heartbeat the worker
+    /// already sent is observed without blocking.
+    fn drain_available(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+                out.push(
+                    String::from_utf8_lossy(&raw)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string(),
+                );
+                continue;
+            }
+            let fd = self.file.as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if r <= 0 || pfd.revents & libc::POLLIN == 0 {
+                return out;
+            }
+            let mut chunk = [0u8; 8192];
+            let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n <= 0 {
+                return out;
+            }
+            self.buf.extend_from_slice(&chunk[..n as usize]);
+        }
+    }
+}
+
+struct RelayChild {
+    child: Child,
+    stdin: ChildStdin,
+    reader: LineReader,
+    key: Zeroizing<[u8; 32]>,
+    last_heartbeat: Instant,
+    pid: u32,
+    /// Monotonic counter for cancel lines from this child.
+    seq: u64,
+}
+
+/// The supervisor state, held in `Engine.relay` behind a Mutex.
+/// The engine's stdio loop is single-threaded, so the lock is
+/// never contended — it exists because handlers take `&Engine`.
+pub struct RelaySupervisor {
+    status: SupervisorStatus,
+    child: Option<RelayChild>,
+    restarts_used: u32,
+    healthy_since: Option<Instant>,
+    cached_resolution: Option<Result<RuntimeResolution, RuntimeProblem>>,
+    unavailable_emitted: bool,
+}
+
+impl Default for RelaySupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelaySupervisor {
+    pub fn new() -> Self {
+        Self {
+            status: SupervisorStatus::NotStarted,
+            child: None,
+            restarts_used: 0,
+            healthy_since: None,
+            cached_resolution: None,
+            unavailable_emitted: false,
+        }
+    }
+
+    fn note_heartbeat(&mut self, at: Instant) {
+        if let Some(c) = self.child.as_mut() {
+            c.last_heartbeat = at;
+        }
+        if self.healthy_since.is_none() {
+            self.healthy_since = Some(at);
+        }
+    }
+
+    /// Observe one worker stdout line for heartbeat purposes.
+    /// Returns true when the line was a heartbeat.
+    fn observe_line(&mut self, line: &str) -> bool {
+        let v: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if v.get("kind").and_then(|k| k.as_str()) == Some("heartbeat") {
+            self.note_heartbeat(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    fn drain_heartbeats(&mut self) {
+        let lines = match self.child.as_mut() {
+            Some(c) => c.reader.drain_available(),
+            None => return,
+        };
+        for line in lines {
+            self.observe_line(&line);
+        }
+    }
+
+    fn child_alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => match c.child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+                Err(_) => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Kill the child (if any) and drop it; the per-launch key is
+    /// zeroized with the child struct. Emits `worker_stopped`
+    /// when a live worker was intentionally stopped.
+    fn stop_child(&mut self, engine: &Engine, emit_stopped: bool) {
+        if let Some(mut c) = self.child.take() {
+            let was_alive = matches!(c.child.try_wait(), Ok(None));
+            let _ = c.child.kill();
+            let _ = c.child.wait();
+            if emit_stopped && was_alive {
+                let _ = emit_relay_event_as_core(
+                    &engine.conn,
+                    RELAY_WORKER_STOPPED,
+                    "relay_node",
+                    "local",
+                    "local",
+                    json!({"relayNodeId": "local", "status": "stopped"}),
+                );
+                let _ = engine.audit(
+                    RELAY_ACTOR_ID,
+                    "relay.worker.stopped",
+                    "local",
+                    "success",
+                    "relay worker stopped by the supervisor",
+                );
+            }
+        }
+        self.healthy_since = None;
+    }
+
+    /// Resolve the interpreter + worker script (cached for the
+    /// process lifetime; the environment does not change under a
+    /// running engine). Order per the brief: MOLECULE_RELAY_PYTHON,
+    /// else `<data-dir>/relay-venv/bin/python`, else `python3` on
+    /// PATH with a `molecule_relay` import check.
+    fn resolve_runtime(&mut self, engine: &Engine) -> Result<&RuntimeResolution, &RuntimeProblem> {
+        if self.cached_resolution.is_none() {
+            self.cached_resolution = Some(resolve_runtime_uncached(engine));
+        }
+        match self.cached_resolution.as_ref().unwrap() {
+            Ok(r) => Ok(r),
+            Err(p) => Err(p),
+        }
+    }
+
+    /// The current per-launch HMAC key (cloned; the original stays
+    /// zeroized with the child). None when no worker is running.
+    pub fn signing_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.child.as_ref().map(|c| c.key.clone())
+    }
+
+    /// Non-spawning health view: resolution + supervisor status,
+    /// draining any heartbeat lines already in the pipe. Never
+    /// starts or restarts the worker.
+    pub fn health_view(&mut self, engine: &Engine) -> Value {
+        self.drain_heartbeats();
+        // resolve_runtime returns references into the cached
+        // resolution, so materialize owned strings here — the
+        // borrow must end before `self.status` / `self.child`
+        // are read below.
+        let (runtime, runtime_detail, missing_package): (String, String, Value) =
+            match self.resolve_runtime(engine) {
+                Ok(_) => (
+                    "bundled".to_string(),
+                    "Python interpreter and relay worker script resolve; the runtime ships in the image (Docker-first, Packaging §5).".to_string(),
+                    Value::Null,
+                ),
+                Err(RuntimeProblem::NotInstalled(m)) => {
+                    ("relay-runtime-not-installed".to_string(), m.clone(), Value::Null)
+                }
+                Err(RuntimeProblem::Degraded { message, package }) => {
+                    ("degraded".to_string(), message.clone(), json!(package))
+                }
+            };
+        // child_alive / restarts are computed BEFORE the immutable
+        // borrows below: child_alive takes &mut self, and the
+        // state/detail strings borrow self.status.
+        let child_alive = self.child_alive();
+        let restarts = self.restarts_used;
+        let (state, detail) = match &self.status {
+            SupervisorStatus::Ready => {
+                let stale = self
+                    .child
+                    .as_ref()
+                    .map(|c| c.last_heartbeat.elapsed().as_secs() > WORKER_HEARTBEAT_SECS)
+                    .unwrap_or(false);
+                if stale {
+                    (
+                        "degraded",
+                        "worker is running but its heartbeat is stale (over 30 s); no new jobs are dispatched until a heartbeat returns or the worker is restarted",
+                    )
+                } else {
+                    ("ready", "relay worker is running with a fresh heartbeat")
+                }
+            }
+            SupervisorStatus::NotStarted => ("not-started", "relay worker has not started yet"),
+            SupervisorStatus::Down { reason, .. } => ("down", reason.as_str()),
+        };
+        let (running, pid, last_heartbeat) = match &self.child {
+            Some(c) => (child_alive, json!(c.pid), Some(c.last_heartbeat)),
+            None => (false, Value::Null, None),
+        };
+        json!({
+            "state": state,
+            "runtime": runtime,
+            "runtimeDetail": runtime_detail,
+            "missingPackage": missing_package,
+            "detail": detail,
+            "worker": {
+                "running": running,
+                "pid": pid,
+                "restarts": restarts,
+                "lastHeartbeatAt": last_heartbeat.map(|t| {
+                    let since = t.elapsed().as_secs();
+                    format!("{since}s ago")
+                }),
+            },
+            "schemaVersion": engine.schema_version,
+        })
+    }
+}
+
+fn resolve_runtime_uncached(engine: &Engine) -> Result<RuntimeResolution, RuntimeProblem> {
+    let worker_script = resolve_worker_script(engine);
+    let worker_script = match worker_script {
+        Some(p) => p,
+        None => {
+            return Err(RuntimeProblem::NotInstalled(
+                "relay-runtime-not-installed: relay worker script not found — set MOLECULE_RELAY_WORKER, or place relay/worker.py under the data dir".to_string(),
+            ));
+        }
+    };
+    if let Ok(p) = std::env::var("MOLECULE_RELAY_PYTHON") {
+        if !p.is_empty() {
+            let path = PathBuf::from(&p);
+            if path.exists() {
+                return Ok(RuntimeResolution {
+                    python: path,
+                    worker_script,
+                });
+            }
+            return Err(RuntimeProblem::NotInstalled(format!(
+                "relay-runtime-not-installed: MOLECULE_RELAY_PYTHON points at '{p}', which does not exist"
+            )));
+        }
+    }
+    let venv_python = engine
+        .data_dir
+        .join("relay-venv")
+        .join("bin")
+        .join("python");
+    if venv_python.exists() {
+        return Ok(RuntimeResolution {
+            python: venv_python,
+            worker_script,
+        });
+    }
+    // python3 on PATH, with a molecule_relay import check (the
+    // check names the missing package instead of failing silently).
+    let python = PathBuf::from("python3");
+    let out = Command::new(&python)
+        .arg("-c")
+        .arg("import molecule_relay")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(RuntimeResolution {
+            python,
+            worker_script,
+        }),
+        Ok(_) => Err(RuntimeProblem::Degraded {
+            message:
+                "degraded: python3 is present but the molecule_relay package failed to import"
+                    .to_string(),
+            package: "molecule_relay".to_string(),
+        }),
+        Err(_) => Err(RuntimeProblem::NotInstalled(
+            "relay-runtime-not-installed: no Python interpreter found (MOLECULE_RELAY_PYTHON unset, no <data-dir>/relay-venv/bin/python, no python3 on PATH)".to_string(),
+        )),
+    }
+}
+
+fn resolve_worker_script(engine: &Engine) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MOLECULE_RELAY_WORKER") {
+        if !p.is_empty() {
+            let path = PathBuf::from(&p);
+            if path.exists() {
+                return Some(path);
+            }
+            return None;
+        }
+    }
+    let under_data = engine.data_dir.join("relay").join("worker.py");
+    if under_data.exists() {
+        return Some(under_data);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("relay").join("worker.py");
+            if beside.exists() {
+                return Some(beside);
+            }
+        }
+    }
+    None
+}
+
+enum SpawnError {
+    /// The process could not be started (missing runtime, spawn
+    /// failure). Carries the API error to return.
+    Start(ApiError),
+    /// The process started but died (or never sent its first
+    /// heartbeat) inside the 5 s startup budget.
+    DiedEarly,
+}
+
+/// One spawn attempt (no restart logic): start the worker, hand it
+/// the per-launch key over fd 3, and wait for its first heartbeat
+/// inside the 5 s startup budget.
+fn try_spawn(engine: &Engine, sup: &mut RelaySupervisor) -> Result<RelayChild, SpawnError> {
+    let runtime = match sup.resolve_runtime(engine) {
+        Ok(r) => RuntimeResolution {
+            python: r.python.clone(),
+            worker_script: r.worker_script.clone(),
+        },
+        Err(p) => {
+            return Err(SpawnError::Start(match p {
+                RuntimeProblem::NotInstalled(m) => {
+                    ApiError::new(crate::error::ErrorCode::NotConfigured, m.clone())
+                }
+                RuntimeProblem::Degraded { message, .. } => ApiError::unsupported(message.clone()),
+            }));
+        }
+    };
+    let key_bytes: [u8; 32] = rand::rng().random();
+    let key = Zeroizing::new(key_bytes);
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(SpawnError::Start(ApiError::from(
+            std::io::Error::last_os_error(),
+        )));
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    let mut cmd = Command::new(&runtime.python);
+    cmd.arg(&runtime.worker_script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(read_fd, 3) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if read_fd != 3 {
+                libc::close(read_fd);
+            }
+            libc::close(write_fd);
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(SpawnError::Start(ApiError::from(e)));
+        }
+    };
+    // Parent side of the key pipe: write the 32-byte key, then
+    // close (the worker reads exactly 32 bytes from fd 3).
+    unsafe {
+        libc::close(read_fd);
+    }
+    {
+        use std::os::unix::io::FromRawFd;
+        let mut w = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        use std::io::Write;
+        if w.write_all(key.as_slice()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SpawnError::DiedEarly);
+        }
+    }
+    let pid = child.id();
+    let stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SpawnError::DiedEarly);
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SpawnError::DiedEarly);
+        }
+    };
+    // Non-blocking stdout so poll-based reads never stall the
+    // engine's stdio loop.
+    {
+        let fd = stdout.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags != -1 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let reader = LineReader {
+        file: stdout,
+        buf: Vec::new(),
+    };
+    // 5 s startup budget: the first heartbeat must arrive.
+    let deadline = Instant::now() + Duration::from_secs(WORKER_STARTUP_SECS);
+    let mut rel = RelayChild {
+        child,
+        stdin,
+        reader,
+        key,
+        last_heartbeat: Instant::now(),
+        pid,
+        seq: 0,
+    };
+    loop {
+        match rel.reader.read_line(deadline) {
+            Ok(LineRead::Line(line)) => {
+                let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+                if v.get("kind").and_then(|k| k.as_str()) == Some("heartbeat") {
+                    rel.last_heartbeat = Instant::now();
+                    return Ok(rel);
+                }
+                // Any other first line is ignored; the heartbeat is
+                // still awaited inside the budget.
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Ok(LineRead::Timeout) | Ok(LineRead::Eof) => break,
+            Err(_) => break,
+        }
+    }
+    let _ = rel.child.kill();
+    let _ = rel.child.wait();
+    Err(SpawnError::DiedEarly)
+}
+
+impl RelaySupervisor {
+    /// Ensure a live worker with a fresh heartbeat exists, applying
+    /// the watchdog + one-auto-restart discipline. Returns Ok when
+    /// the worker is ready to take a job; Err refuses the dispatch
+    /// (relay-runtime-not-installed when the runtime is missing,
+    /// relay-unavailable when the worker is down after its one
+    /// restart was spent).
+    pub fn ensure_ready(&mut self, engine: &Engine) -> Result<(), ApiError> {
+        // At most two spawn attempts per call: the first start (or
+        // the live worker) plus ONE auto-restart.
+        for _ in 0..2 {
+            // Live worker?
+            if self.child.is_some() {
+                if self.child_alive() {
+                    self.drain_heartbeats();
+                    let stale = self
+                        .child
+                        .as_ref()
+                        .map(|c| c.last_heartbeat.elapsed().as_secs() > WORKER_HEARTBEAT_SECS)
+                        .unwrap_or(false);
+                    if !stale {
+                        // A worker healthy for 60 s earns its
+                        // one-restart budget back.
+                        if let Some(since) = self.healthy_since {
+                            if since.elapsed().as_secs() > RESTART_BUDGET_RESET_SECS {
+                                self.restarts_used = 0;
+                            }
+                        }
+                        self.status = SupervisorStatus::Ready;
+                        return Ok(());
+                    }
+                    // Heartbeat watchdog fired: unresponsive.
+                    let _ = emit_relay_event_as_core(
+                        &engine.conn,
+                        RELAY_WORKER_UNRESPONSIVE,
+                        "relay_node",
+                        "local",
+                        "local",
+                        json!({"relayNodeId": "local", "status": "unresponsive"}),
+                    );
+                    let _ = engine.audit(
+                        RELAY_ACTOR_ID,
+                        "relay.worker.unresponsive",
+                        "local",
+                        "denied",
+                        "relay worker heartbeat stale over 30 s; no new jobs dispatched until restart",
+                    );
+                    self.stop_child(engine, true);
+                    // Fall through to the restart attempt below.
+                } else {
+                    // The worker exited on its own: a crash.
+                    let _ = emit_relay_event_as_core(
+                        &engine.conn,
+                        RELAY_WORKER_CRASHED,
+                        "relay_node",
+                        "local",
+                        "local",
+                        json!({"relayNodeId": "local", "status": "crashed"}),
+                    );
+                    let _ = engine.audit(
+                        RELAY_ACTOR_ID,
+                        "relay.worker.crashed",
+                        "local",
+                        "denied",
+                        "relay worker exited unexpectedly",
+                    );
+                    self.stop_child(engine, false);
+                    // Fall through to the restart attempt below.
+                }
+            }
+            // No live worker: down-state check, then (re)start.
+            if let SupervisorStatus::Down {
+                reason,
+                runtime_missing,
+            } = &self.status
+            {
+                if *runtime_missing {
+                    return Err(ApiError::new(
+                        crate::error::ErrorCode::NotConfigured,
+                        reason.clone(),
+                    ));
+                }
+                return Err(ApiError::unsupported(format!(
+                    "relay-unavailable: {reason}"
+                )));
+            }
+            let was_restart = self.restarts_used > 0;
+            match try_spawn(engine, self) {
+                Ok(child) => {
+                    let event = if was_restart {
+                        RELAY_WORKER_RESTARTED
+                    } else {
+                        RELAY_WORKER_STARTED
+                    };
+                    self.child = Some(child);
+                    self.status = SupervisorStatus::Ready;
+                    self.healthy_since = Some(Instant::now());
+                    let _ = emit_relay_event_as_core(
+                        &engine.conn,
+                        event,
+                        "relay_node",
+                        "local",
+                        "local",
+                        json!({"relayNodeId": "local", "status": "ready", "restarts": self.restarts_used}),
+                    );
+                    let _ = engine.audit(
+                        RELAY_ACTOR_ID,
+                        if was_restart {
+                            "relay.worker.restarted"
+                        } else {
+                            "relay.worker.started"
+                        },
+                        "local",
+                        "success",
+                        "",
+                    );
+                    if self.unavailable_emitted {
+                        self.unavailable_emitted = false;
+                        let _ = emit_relay_event_as_core(
+                            &engine.conn,
+                            RELAY_RUNTIME_RECOVERED,
+                            "relay_node",
+                            "local",
+                            "local",
+                            json!({"relayNodeId": "local", "status": "recovered"}),
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(SpawnError::Start(e)) => {
+                    // Missing runtime / spawn failure: honest down
+                    // state, named. Emit runtime_unavailable once
+                    // per episode.
+                    if !self.unavailable_emitted {
+                        self.unavailable_emitted = true;
+                        let _ = emit_relay_event_as_core(
+                            &engine.conn,
+                            RELAY_RUNTIME_UNAVAILABLE,
+                            "relay_node",
+                            "local",
+                            "local",
+                            json!({"relayNodeId": "local", "status": "runtime_unavailable"}),
+                        );
+                    }
+                    let runtime_missing = matches!(e.code, crate::error::ErrorCode::NotConfigured);
+                    self.status = SupervisorStatus::Down {
+                        reason: e.message.clone(),
+                        runtime_missing,
+                    };
+                    return Err(e);
+                }
+                Err(SpawnError::DiedEarly) => {
+                    let _ = emit_relay_event_as_core(
+                        &engine.conn,
+                        RELAY_WORKER_CRASHED,
+                        "relay_node",
+                        "local",
+                        "local",
+                        json!({"relayNodeId": "local", "status": "crashed"}),
+                    );
+                    if self.restarts_used == 0 {
+                        // ONE auto-restart, then honest down.
+                        self.restarts_used = 1;
+                        continue;
+                    }
+                    self.status = SupervisorStatus::Down {
+                        reason: "relay worker died during startup twice (one auto-restart spent); refusing new jobs until the engine restarts".to_string(),
+                        runtime_missing: false,
+                    };
+                    return Err(ApiError::unsupported(
+                        "relay-unavailable: relay worker died during startup twice (one auto-restart spent); refusing new jobs until the engine restarts",
+                    ));
+                }
+            }
+        }
+        // The loop only exits via return; this is unreachable, but
+        // fail closed if the shape ever changes.
+        Err(ApiError::unsupported(
+            "relay-unavailable: relay worker could not be started",
+        ))
+    }
+
+    /// Best-effort cancel line to a live worker (a late or missing
+    /// cancel never fails the caller's cancel — the job row is the
+    /// record of the cancellation).
+    pub fn send_cancel(&mut self, job_id: &str) {
+        if let Some(c) = self.child.as_mut() {
+            if matches!(c.child.try_wait(), Ok(None)) {
+                let line = json!({
+                    "protocol": "molecule.relay/1",
+                    "kind": "cancel",
+                    "jobId": job_id,
+                    "seq": c.seq_next(),
+                });
+                use std::io::Write;
+                let _ = writeln!(c.stdin, "{line}");
+                let _ = c.stdin.flush();
+            }
+        }
+    }
+}
+
+impl RelayChild {
+    fn seq_next(&mut self) -> u64 {
+        // Per-child monotonic seq for cancel lines, starting at 1.
+        self.seq += 1;
+        self.seq
+    }
+}
+
+/// Outcome of one synchronous job run against the worker.
+pub enum JobRunOutcome {
+    /// A verified result arrived (signature + jobId checked).
+    Result { result: Value },
+    /// The worker never acknowledged within 20 s, even after one
+    /// re-dispatch: the job expires (design §6).
+    AckTimeout,
+    /// The worker died mid-job with no result: the job expires.
+    WorkerDied,
+    /// The 10 min wall-clock fired: the job times out (the device
+    /// state is UNKNOWN; the workflow step goes to state-check).
+    TimedOut,
+    /// The worker violated the protocol (bad signature, wrong job,
+    /// malformed result, over-limit line): the job fails with
+    /// `protocol-response`.
+    Malformed(String),
+}
+
+impl RelaySupervisor {
+    /// Dispatch one job line to the worker and wait for its result.
+    /// `job_line` is the signed job message (one line, no trailing
+    /// newline); `job_id` is the job being run; `deadline` is the
+    /// job wall-clock deadline. `on_ack` fires once when the worker
+    /// acknowledges (the caller records the acknowledged transition);
+    /// `on_progress` fires per progress phase (the caller records
+    /// the latest phase). The caller owns all DB state transitions
+    /// — this only speaks the protocol.
+    pub fn run_job(
+        &mut self,
+        engine: &Engine,
+        job_line: &str,
+        job_id: &str,
+        deadline: Instant,
+        on_ack: &mut dyn FnMut(),
+        on_progress: &mut dyn FnMut(&str),
+    ) -> JobRunOutcome {
+        let child = match self.child.as_mut() {
+            Some(c) => c,
+            None => return JobRunOutcome::WorkerDied,
+        };
+        use std::io::Write;
+        let write_line = |stdin: &mut ChildStdin, line: &str| -> bool {
+            writeln!(stdin, "{line}").is_ok() && stdin.flush().is_ok()
+        };
+        if !write_line(&mut child.stdin, job_line) {
+            return JobRunOutcome::WorkerDied;
+        }
+        let mut acked = false;
+        let mut dispatch_count = 1;
+        // Acknowledgement window: 20 s per dispatch, one
+        // re-dispatch, then the job expires (design §6).
+        let mut ack_deadline = Instant::now() + Duration::from_secs(ACK_TIMEOUT_SECS);
+        loop {
+            if Instant::now() >= deadline {
+                // Wall-clock fired: the worker is wedged — stop it
+                // (the next submit restarts it under the budget)
+                // and report the timeout.
+                let _ = emit_relay_event_as_core(
+                    &engine.conn,
+                    RELAY_WORKER_UNRESPONSIVE,
+                    "relay_node",
+                    "local",
+                    "local",
+                    json!({"relayNodeId": "local", "status": "unresponsive", "jobId": job_id}),
+                );
+                self.stop_child(engine, true);
+                return JobRunOutcome::TimedOut;
+            }
+            let read_deadline = if acked {
+                deadline
+            } else {
+                ack_deadline.min(deadline)
+            };
+            let line = {
+                let c = match self.child.as_mut() {
+                    Some(c) => c,
+                    None => return JobRunOutcome::WorkerDied,
+                };
+                match c.reader.read_line(read_deadline) {
+                    Ok(LineRead::Line(l)) => Some(l),
+                    Ok(LineRead::Timeout) => None,
+                    Ok(LineRead::Eof) => return JobRunOutcome::WorkerDied,
+                    Err(e) => return JobRunOutcome::Malformed(e.message),
+                }
+            };
+            let Some(line) = line else {
+                if !acked {
+                    if dispatch_count == 1 {
+                        // One re-dispatch, then expire.
+                        dispatch_count = 2;
+                        let c = match self.child.as_mut() {
+                            Some(c) => c,
+                            None => return JobRunOutcome::WorkerDied,
+                        };
+                        if !write_line(&mut c.stdin, job_line) {
+                            return JobRunOutcome::WorkerDied;
+                        }
+                        ack_deadline = Instant::now() + Duration::from_secs(ACK_TIMEOUT_SECS);
+                        continue;
+                    }
+                    return JobRunOutcome::AckTimeout;
+                }
+                // Acked but no result yet and the read deadline was
+                // the wall-clock: the loop top reports TimedOut.
+                continue;
+            };
+            let v: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => {
+                    return JobRunOutcome::Malformed(
+                        "relay worker sent a non-JSON protocol line".to_string(),
+                    );
+                }
+            };
+            let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+            match kind {
+                "heartbeat" => {
+                    self.note_heartbeat(Instant::now());
+                }
+                "acknowledged" => {
+                    if v.get("jobId").and_then(|j| j.as_str()) == Some(job_id) && !acked {
+                        acked = true;
+                        on_ack();
+                    }
+                }
+                "progress" => {
+                    if let Some(phase) = v.get("phase").and_then(|p| p.as_str()) {
+                        on_progress(phase);
+                    }
+                }
+                "result" => {
+                    if v.get("jobId").and_then(|j| j.as_str()) != Some(job_id) {
+                        return JobRunOutcome::Malformed(
+                            "relay worker result names a different jobId".to_string(),
+                        );
+                    }
+                    // Verify the result signature with the
+                    // per-launch key before trusting any field.
+                    let sig = v.get("sig").and_then(|s| s.as_str()).unwrap_or("");
+                    let mut unsigned = v.clone();
+                    if let Some(obj) = unsigned.as_object_mut() {
+                        obj.remove("sig");
+                    }
+                    let key = match self.child.as_ref() {
+                        Some(c) => c.key.clone(),
+                        None => return JobRunOutcome::WorkerDied,
+                    };
+                    if !verify_signature(key.as_slice(), &unsigned, sig) {
+                        return JobRunOutcome::Malformed(
+                            "relay worker result signature verification failed".to_string(),
+                        );
+                    }
+                    return JobRunOutcome::Result { result: v };
+                }
+                _ => {
+                    // Unknown protocol line kinds are ignored (the
+                    // worker may send advisories); only a result
+                    // ends the job.
+                }
+            }
+        }
+    }
+}
+
+/// `health.list` entry for the Relay worker (non-spawning).
+pub fn health_entry(engine: &Engine) -> Value {
+    let mut sup = match engine.relay.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let view = sup.health_view(engine);
+    json!({
+        "service": "relay-worker",
+        "state": view["state"],
+        "detail": format!("Relay worker (Step 16, local/lab-only): {} (runtime: {}).", view["detail"].as_str().unwrap_or(""), view["runtime"].as_str().unwrap_or("")),
+        "lastCheckedAt": now_str(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Evidence store (D8 / Evidence Design §3–§5)
+// ---------------------------------------------------------------------------
+
+struct EvidenceRow {
+    id: String,
+    sha256: String,
+    kind: String,
+    record_type: String,
+    record_id: String,
+    storage_ref: String,
+    size_bytes: i64,
+    redacted: bool,
+    created_at: String,
+}
+
+fn evidence_row_from(r: &rusqlite::Row) -> rusqlite::Result<EvidenceRow> {
+    Ok(EvidenceRow {
+        id: r.get(0)?,
+        sha256: r.get(1)?,
+        kind: r.get(2)?,
+        record_type: r.get(3)?,
+        record_id: r.get(4)?,
+        storage_ref: r.get(5)?,
+        size_bytes: r.get(6)?,
+        redacted: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+    })
+}
+
+const EVIDENCE_COLS: &str =
+    "id, sha256, kind, record_type, record_id, storage_ref, size_bytes, redacted, created_at";
+
+fn load_evidence(conn: &Connection, evidence_id: &str) -> Result<Option<EvidenceRow>, ApiError> {
+    conn.query_row(
+        &format!(
+            "SELECT {EVIDENCE_COLS} FROM device_evidence WHERE id = ?1 AND deleted_at IS NULL"
+        ),
+        params![evidence_id],
+        evidence_row_from,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Core-side secret scan + redaction for one evidence artifact
+/// (Evidence Design §5; Relay Design §8 layer 4). Returns the
+/// stored bytes (post-redaction), whether anything was redacted,
+/// and the redaction log (pattern + byte offset, never the matched
+/// text). Patterns: an exact match against the job's credential
+/// value; PEM private-key blocks; config lines assigning a
+/// credential (`password`, `secret`, `community`, `enable secret`).
+/// A matched span is replaced with `[REDACTED]`; the artifact is
+/// stored redacted, never dropped silently.
+fn scan_and_redact(content: &[u8], credential: Option<&[u8]>) -> (Vec<u8>, bool, Value) {
+    let text = String::from_utf8_lossy(content).into_owned();
+    let lower = text.to_ascii_lowercase();
+    // Spans in ORIGINAL byte coordinates: (start, end, pattern).
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+    // Exact credential match (the job's own credential value).
+    if let Some(cred) = credential {
+        if !cred.is_empty() {
+            if let Ok(cred_str) = std::str::from_utf8(cred) {
+                let mut from = 0;
+                while let Some(off) = text[from..].find(cred_str) {
+                    let s = from + off;
+                    spans.push((s, s + cred_str.len(), "credential-exact-match"));
+                    from = s + cred_str.len();
+                }
+            }
+        }
+    }
+    // PEM private-key blocks: -----BEGIN ... PRIVATE KEY----- ...
+    // -----END ... PRIVATE KEY-----.
+    {
+        let mut from = 0;
+        while let Some(b) = lower[from..].find("-----begin") {
+            let start = from + b;
+            let rest = &lower[start..];
+            let end_marker = match rest.find("-----end") {
+                Some(e) => e,
+                None => break,
+            };
+            let end_line = match rest[end_marker..].find('\n') {
+                Some(n) => start + end_marker + n,
+                None => text.len(),
+            };
+            spans.push((start, end_line, "private-key-pem"));
+            from = end_line;
+        }
+    }
+    // Credential-assignment lines: redact from the keyword to EOL.
+    const KEYWORDS: &[&str] = &["password", "secret", "community"];
+    for (line_no, line) in text.split('\n').enumerate() {
+        let _ = line_no;
+        let line_lower = line.to_ascii_lowercase();
+        let mut earliest: Option<(usize, &'static str)> = None;
+        for kw in KEYWORDS {
+            if let Some(off) = line_lower.find(kw) {
+                if earliest.map(|(e, _)| off < e).unwrap_or(true) {
+                    earliest = Some((off, kw));
+                }
+            }
+        }
+        if let Some((off, kw)) = earliest {
+            // Byte offset of this line's start in the whole text.
+            let line_start: usize = text.split('\n').take(line_no).map(|l| l.len() + 1).sum();
+            spans.push((line_start + off, line_start + line.len(), kw));
+        }
+    }
+    // Merge: sort by start; drop spans contained in an earlier one.
+    spans.sort_by_key(|(s, _, _)| *s);
+    let mut merged: Vec<(usize, usize, &'static str)> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last() {
+            if span.0 < last.1 {
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    if merged.is_empty() {
+        return (content.to_vec(), false, json!([]));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut log: Vec<Value> = Vec::new();
+    for (start, end, pattern) in &merged {
+        out.push_str(&text[pos..*start]);
+        out.push_str("[REDACTED]");
+        log.push(json!({"pattern": pattern, "offset": start}));
+        pos = *end;
+    }
+    out.push_str(&text[pos..]);
+    (out.into_bytes(), true, json!(log))
+}
+
+fn evidence_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("evidence")
+}
+
+fn evidence_path(data_dir: &Path, sha256: &str) -> PathBuf {
+    evidence_dir(data_dir).join(&sha256[..2]).join(sha256)
+}
+
+/// Store one evidence artifact: secret-scan + redact, hash the
+/// post-redaction bytes, write the file (0600, dirs 0700) + fsync,
+/// then insert the row in the same transaction as the event +
+/// audit rows. Same content for the same record is one row
+/// (UNIQUE(sha256, kind, record_id)); the same bytes for a
+/// different record get their own row pointing at the same file.
+#[allow(clippy::too_many_arguments)]
+fn store_evidence(
+    engine: &Engine,
+    actor: &SessionCtx,
+    record_type: &str,
+    record_id: &str,
+    job_id: Option<&str>,
+    kind: &str,
+    content: &[u8],
+    sensitivity: &str,
+    retention_class: &str,
+    credential: Option<&[u8]>,
+) -> Result<String, ApiError> {
+    let (stored, redacted, redaction_log) = scan_and_redact(content, credential);
+    // Evidence that contained credential-adjacent material before
+    // redaction is `restricted` (Evidence Design §6), even when the
+    // caller asked for `internal`.
+    let sensitivity = if redacted { "restricted" } else { sensitivity };
+    let sha256 = crypto::sha256_hex(&String::from_utf8_lossy(&stored));
+    // Hash the exact stored bytes (the hex helper takes &str; the
+    // stored bytes are valid UTF-8 by construction — redaction
+    // works on the lossy view, and non-UTF-8 input is stored via
+    // that same view, so the hash covers what is on disk).
+    let storage_ref = format!("evidence/{}/{}", &sha256[..2], sha256);
+    let path = evidence_path(&engine.data_dir, &sha256);
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(
+            evidence_dir(&engine.data_dir),
+            std::fs::Permissions::from_mode(0o700),
+        );
+    }
+    if !path.exists() {
+        let tmp = dir.join(format!(".{sha256}.tmp-{}", crypto::new_uuid()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(ApiError::from)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            f.write_all(&stored).map_err(ApiError::from)?;
+            f.sync_all().map_err(ApiError::from)?;
+        }
+        std::fs::rename(&tmp, &path).map_err(ApiError::from)?;
+    } else {
+        // The file already exists under this hash: verify it is
+        // really these bytes (a mismatch is an integrity failure,
+        // not a "file not found").
+        let existing = std::fs::read(&path).map_err(ApiError::from)?;
+        if crypto::sha256_hex(&String::from_utf8_lossy(&existing)) != sha256 {
+            let _ = engine.audit(
+                &actor.username,
+                "relay.evidence.integrity_failed",
+                &sha256,
+                "denied",
+                "evidence file hash does not match its name (integrity failure)",
+            );
+            return Err(ApiError::unknown(
+                "evidence integrity failure: stored file hash does not match its content-addressed name",
+            ));
+        }
+    }
+    let id = new_id("ev");
+    let size_bytes = stored.len() as i64;
+    let redacted_i = if redacted { 1 } else { 0 };
+    let log_str = redaction_log.to_string();
+    let record_type_o = record_type.to_string();
+    let record_id_o = record_id.to_string();
+    let job_id_o = job_id.map(|s| s.to_string());
+    let kind_o = kind.to_string();
+    let sha_o = sha256.clone();
+    let storage_o = storage_ref.clone();
+    let sens_o = sensitivity.to_string();
+    let ret_o = retention_class.to_string();
+    let actor_o = actor.clone();
+    let (actual_id, already_existed) = in_tx(engine, |engine| {
+        let changed = engine
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO device_evidence(id, sha256, kind, record_type, record_id, job_id, storage_ref, size_bytes, retention_class, sensitivity, redacted, redaction_log, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![id, sha_o, kind_o, record_type_o, record_id_o, job_id_o, storage_o, size_bytes, ret_o, sens_o, redacted_i, log_str, actor_o.username, now_str()],
+            )
+            .map_err(ApiError::from)?;
+        // The row id is the one we generated, unless the UNIQUE
+        // (sha256, kind, record_id) already held an identical row
+        // — in that case the existing row is the record, and no
+        // second evidence_stored event is emitted for it.
+        let actual_id: String = engine
+            .conn
+            .query_row(
+                "SELECT id FROM device_evidence WHERE sha256 = ?1 AND kind = ?2 AND record_id = ?3",
+                params![sha_o, kind_o, record_id_o],
+                |r| r.get(0),
+            )
+            .map_err(ApiError::from)?;
+        if changed == 0 {
+            return Ok((actual_id, true));
+        }
+        let (entity_type, entity_id, aggregate_id) = match &job_id_o {
+            Some(j) => ("relay_job", j.clone(), j.clone()),
+            None => ("ci", record_id_o.clone(), record_id_o.clone()),
+        };
+        emit_relay_event(
+            &engine.conn,
+            RELAY_EVIDENCE_STORED,
+            entity_type,
+            &entity_id,
+            &aggregate_id,
+            &actor_o,
+            json!({
+                "evidenceId": actual_id,
+                "sha256": sha_o,
+                "kind": kind_o,
+                "recordId": record_id_o,
+                "recordType": record_type_o,
+                "jobId": job_id_o,
+                "sizeBytes": size_bytes,
+                "redacted": redacted,
+            }),
+        )?;
+        audit_row(
+            &engine.conn,
+            &actor_o.username,
+            "relay.evidence.store",
+            &actual_id,
+            "success",
+            &format!("evidence stored (kind {kind_o}, sha256 {sha_o})"),
+        )?;
+        Ok((actual_id, false))
+    })?;
+    let _ = already_existed;
+    Ok(actual_id)
+}
+
+/// Read one evidence artifact's bytes, hash-verifying on read. A
+/// mismatch is an integrity failure (audited), not a "not found".
+fn read_evidence_bytes(engine: &Engine, row: &EvidenceRow) -> Result<Vec<u8>, ApiError> {
+    let path = engine.data_dir.join(&row.storage_ref);
+    let bytes = std::fs::read(&path).map_err(|_| {
+        ApiError::unknown(format!(
+            "evidence file missing for {} (storage_ref {})",
+            row.id, row.storage_ref
+        ))
+    })?;
+    if crypto::sha256_hex(&String::from_utf8_lossy(&bytes)) != row.sha256 {
+        let _ = engine.audit(
+            RELAY_ACTOR_ID,
+            "relay.evidence.integrity_failed",
+            &row.id,
+            "denied",
+            "evidence file hash does not match the stored sha256 on read (integrity failure)",
+        );
+        return Err(ApiError::unknown(
+            "evidence integrity failure: stored file hash does not match the recorded sha256",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Orphan sweep (Evidence Design §4 / OPEN-15-R5-2): on startup,
+/// files under the evidence dir with no row, older than 24 h, are
+/// deleted and audited as a count (not per file). Best-effort:
+/// a sweep failure never aborts startup.
+pub fn orphan_sweep(conn: &Connection, data_dir: &Path) {
+    let dir = evidence_dir(data_dir);
+    let mut deleted = 0usize;
+    let mut errors = 0usize;
+    let cutoff = SystemTime::now() - Duration::from_secs(ORPHAN_SWEEP_AGE_SECS);
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if name.starts_with('.') {
+                // Crashed temp writes: same 24 h rule.
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t < cutoff)
+                    .unwrap_or(false);
+                if old {
+                    if std::fs::remove_file(&path).is_ok() {
+                        deleted += 1;
+                    } else {
+                        errors += 1;
+                    }
+                }
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if !old {
+                continue;
+            }
+            let has_row: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM device_evidence WHERE sha256 = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if has_row == 0 {
+                if std::fs::remove_file(&path).is_ok() {
+                    deleted += 1;
+                } else {
+                    errors += 1;
+                }
+            }
+        }
+    }
+    if deleted > 0 || errors > 0 {
+        let _ = audit_row(
+            conn,
+            RELAY_ACTOR_ID,
+            "relay.evidence.orphan_sweep",
+            "evidence",
+            "success",
+            &format!("orphan evidence sweep deleted {deleted} files older than 24 h with no row ({errors} errors)"),
+        );
+        eprintln!(
+            "[molecule-engine] relay evidence orphan sweep: deleted {deleted} files ({errors} errors)"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job rows
+// ---------------------------------------------------------------------------
+
+struct JobRow {
+    id: String,
+    idempotency_key: String,
+    capability: String,
+    ci_id: String,
+    target_ci_ids_json: String,
+    group_id: String,
+    relay_id: Option<String>,
+    change_id: Option<String>,
+    workflow_instance_id: Option<String>,
+    step_ref: Option<String>,
+    status: String,
+    phase: Option<String>,
+    nonce: String,
+    expires_at: String,
+    failure_kind: Option<String>,
+    failure_code: Option<String>,
+    result_json: String,
+    evidence_ids_json: String,
+    authorized_by: String,
+    created_by: String,
+    created_at: String,
+    updated_at: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+}
+
+const JOB_COLS: &str = "id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, relay_id, change_id, workflow_instance_id, step_ref, status, phase, nonce, expires_at, failure_kind, failure_code, result_json, evidence_ids_json, authorized_by, created_by, created_at, updated_at, started_at, finished_at";
+
+fn job_row_from(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
+    Ok(JobRow {
+        id: r.get(0)?,
+        idempotency_key: r.get(1)?,
+        capability: r.get(2)?,
+        ci_id: r.get(3)?,
+        target_ci_ids_json: r.get(4)?,
+        group_id: r.get(5)?,
+        relay_id: r.get(6)?,
+        change_id: r.get(7)?,
+        workflow_instance_id: r.get(8)?,
+        step_ref: r.get(9)?,
+        status: r.get(10)?,
+        phase: r.get(11)?,
+        nonce: r.get(12)?,
+        expires_at: r.get(13)?,
+        failure_kind: r.get(14)?,
+        failure_code: r.get(15)?,
+        result_json: r.get(16)?,
+        evidence_ids_json: r.get(17)?,
+        authorized_by: r.get(18)?,
+        created_by: r.get(19)?,
+        created_at: r.get(20)?,
+        updated_at: r.get(21)?,
+        started_at: r.get(22)?,
+        finished_at: r.get(23)?,
+    })
+}
+
+fn load_job(conn: &Connection, job_id: &str) -> Result<Option<JobRow>, ApiError> {
+    conn.query_row(
+        &format!("SELECT {JOB_COLS} FROM relay_jobs WHERE id = ?1"),
+        params![job_id],
+        job_row_from,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+fn load_job_by_idempotency(conn: &Connection, key: &str) -> Result<Option<JobRow>, ApiError> {
+    conn.query_row(
+        &format!("SELECT {JOB_COLS} FROM relay_jobs WHERE idempotency_key = ?1"),
+        params![key],
+        job_row_from,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Public job shape (the nonce is never returned — it is replay
+/// protection, not display data).
+fn job_json(row: &JobRow) -> Value {
+    let targets: Vec<String> = serde_json::from_str(&row.target_ci_ids_json).unwrap_or_default();
+    let result: Value = serde_json::from_str(&row.result_json).unwrap_or(json!({}));
+    let evidence_ids: Vec<String> =
+        serde_json::from_str(&row.evidence_ids_json).unwrap_or_default();
+    json!({
+        "jobId": row.id,
+        "idempotencyKey": row.idempotency_key,
+        "capability": row.capability,
+        "ciId": row.ci_id,
+        "targetCiIds": targets,
+        "groupId": row.group_id,
+        "relayId": row.relay_id,
+        "changeId": row.change_id,
+        "workflowInstanceId": row.workflow_instance_id,
+        "stepRef": row.step_ref,
+        "status": row.status,
+        "phase": row.phase,
+        "failureKind": row.failure_kind,
+        "failureCode": row.failure_code,
+        "results": result.get("targets").cloned().unwrap_or(json!([])),
+        "evidenceIds": evidence_ids,
+        "backupEvidenceId": result.get("backupEvidenceId").cloned().unwrap_or(Value::Null),
+        "authorizedBy": row.authorized_by,
+        "createdBy": row.created_by,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+        "startedAt": row.started_at,
+        "finishedAt": row.finished_at,
+        "expiresAt": row.expires_at,
+    })
+}
+
+/// One state transition inside the caller's transaction: update
+/// the row, emit the lifecycle event, audit. `result` /
+/// `evidence_ids` are stored only when given.
+#[allow(clippy::too_many_arguments)]
+fn transition_job(
+    conn: &Connection,
+    job: &JobRow,
+    new_status: &str,
+    actor: &SessionCtx,
+    event_type: &str,
+    payload: Value,
+    failure_kind: Option<&str>,
+    failure_code: Option<&str>,
+    result_json: Option<&str>,
+    evidence_ids_json: Option<&str>,
+    finished: bool,
+) -> Result<(), ApiError> {
+    let now = now_str();
+    conn.execute(
+        "UPDATE relay_jobs SET status = ?1, failure_kind = COALESCE(?2, failure_kind), failure_code = COALESCE(?3, failure_code), result_json = COALESCE(?4, result_json), evidence_ids_json = COALESCE(?5, evidence_ids_json), updated_at = ?6, finished_at = CASE WHEN ?7 THEN ?6 ELSE finished_at END, started_at = CASE WHEN ?1 = 'running' AND started_at IS NULL THEN ?6 ELSE started_at END WHERE id = ?8",
+        params![new_status, failure_kind, failure_code, result_json, evidence_ids_json, now, if finished { 1 } else { 0 }, job.id],
+    )
+    .map_err(ApiError::from)?;
+    emit_relay_event(
+        conn,
+        event_type,
+        "relay_job",
+        &job.id,
+        &job.id,
+        actor,
+        payload,
+    )?;
+    audit_row(
+        conn,
+        &actor.username,
+        &format!("relay.job.{new_status}"),
+        &job.id,
+        "success",
+        &format!("relay job {} -> {new_status}", job.id),
+    )?;
+    Ok(())
+}
+
+/// Emit the credential-lease revocation for a job reaching a
+/// terminal state (the per-job credential handoff ends with the
+/// job; the worker holds nothing between jobs).
+fn revoke_lease(conn: &Connection, job: &JobRow, actor: &SessionCtx) -> Result<(), ApiError> {
+    emit_relay_event(
+        conn,
+        RELAY_JOB_LEASE_REVOKED,
+        "relay_job",
+        &job.id,
+        &job.id,
+        actor,
+        json!({"jobId": job.id, "capability": job.capability, "ciId": job.ci_id, "groupId": job.group_id}),
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Job submission (D5) — shared by the JSON-RPC method and the
+// workflow step action.
+// ---------------------------------------------------------------------------
+
+struct ResolvedTarget {
+    ci_id: String,
+    endpoint_id: String,
+    address: String,
+    port: i64,
+    kind: String,
+    transport: String,
+    platform: String,
+    host_key_algorithm: String,
+    host_key_fingerprint: String,
+    credential_id: String,
+    credential_value: Zeroizing<Vec<u8>>,
+    username: String,
+    credential_kind: String,
+}
+
+struct SubmitRequest {
+    capability: String,
+    target_ci_ids: Vec<String>,
+    endpoint_id: Option<String>,
+    group_id: Option<String>,
+    change_id: Option<String>,
+    workflow_instance_id: Option<String>,
+    step_ref: Option<String>,
+    idempotency_key: Option<String>,
+    expires_at: Option<String>,
+}
+
+/// Validate the change side of a direct `relay.job.submit` (no
+/// workflow instance): the change must still be in an executable
+/// state with a valid approval. Read-only; mirrors
+/// `workflow::validate_relay_change_state` (which audits against
+/// the workflow instance) for the direct-call path.
+fn validate_change_state_direct(engine: &Engine, change_id: &str) -> Result<(), ApiError> {
+    let facts = change_execution_facts(engine, change_id)?;
+    let executable = matches!(facts.lifecycle_state.as_str(), "approved" | "scheduled")
+        || (facts.change_type == "emergency"
+            && matches!(facts.lifecycle_state.as_str(), "draft" | "pending-approval")
+            && facts.allows_retrospective);
+    if !executable
+        || (facts.approval_state != "approved"
+            && !(facts.change_type == "emergency" && facts.allows_retrospective))
+    {
+        let _ = engine.audit(
+            RELAY_ACTOR_ID,
+            "relay.job.refused",
+            change_id,
+            "denied",
+            &format!(
+                "relay.job.submit refused: change '{change_id}' is '{}' (approval '{}'); the change is not in an executable state",
+                facts.lifecycle_state, facts.approval_state
+            ),
+        );
+        return Err(ApiError::validation(format!(
+            "relay.job.submit refused: change '{change_id}' is '{}' (approval '{}'); the change is not in an executable state (approved/scheduled required, or an emergency retrospective the policy allows)",
+            facts.lifecycle_state, facts.approval_state
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_target(
+    engine: &Engine,
+    ci_id: &str,
+    capability: &str,
+    endpoint_id: Option<&str>,
+) -> Result<ResolvedTarget, ApiError> {
+    // Primary active endpoint (exactly one primary per CI per
+    // kind; the Relay uses the primary unless a job names another
+    // one explicitly — Step 16 jobs never name one).
+    let endpoint = match endpoint_id {
+        Some(want) => engine
+            .conn
+            .query_row(
+                "SELECT id, address, port, kind, transport FROM device_endpoints WHERE id = ?1 AND ci_id = ?2 AND state = 'active'",
+                params![want, ci_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::validation(format!(
+                    "NO_ENDPOINT: relay target CI '{ci_id}' has no active endpoint '{want}' (the endpoint id is wrong, retired, or belongs to another CI)"
+                ))
+            })?,
+        None => engine
+            .conn
+            .query_row(
+                "SELECT id, address, port, kind, transport FROM device_endpoints WHERE ci_id = ?1 AND state = 'active' ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+                params![ci_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::validation(format!(
+                    "NO_ENDPOINT: relay target CI '{ci_id}' has no active management endpoint (add one with relay.endpoint.create first)"
+                ))
+            })?,
+    };
+    let (endpoint_id, address, port, kind, transport) = endpoint;
+    // Credential: endpoint-scoped first, then CI-wide; suspended
+    // and expired references are never dispatched with.
+    let now = now_str();
+    let cred = engine
+        .conn
+        .query_row(
+            "SELECT id, secret_ref, kind, username FROM device_credentials WHERE ci_id = ?1 AND state = 'active' AND (endpoint_id IS NULL OR endpoint_id = ?2) AND (expires_at IS NULL OR expires_at > ?3) ORDER BY (endpoint_id IS NOT NULL) DESC, created_at ASC LIMIT 1",
+            params![ci_id, endpoint_id, now],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let (credential_id, secret_ref, credential_kind, username) = match cred {
+        Some(c) => c,
+        None => {
+            let suspended: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM device_credentials WHERE ci_id = ?1 AND state = 'suspended'",
+                    params![ci_id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if suspended > 0 {
+                return Err(ApiError::validation(format!(
+                    "CREDENTIAL_SUSPENDED: relay target CI '{ci_id}' has a suspended device credential (3 consecutive authentication failures); an operator must review it before any further job to this endpoint"
+                )));
+            }
+            return Err(ApiError::validation(format!(
+                "NO_CREDENTIAL: relay target CI '{ci_id}' has no active device credential reference (add one with relay.device.setCredential first)"
+            )));
+        }
+    };
+    // Platform facts: inventory.collect discovers them, so it is
+    // allowed with an unknown platform; config.fetch / config.backup
+    // need the platform known first (the driver choice depends on
+    // it). The platform is ALSO part of the job message the worker
+    // validates (endpoint.platform — the worker derives the driver
+    // from it, and a missing platform rejects the job as
+    // unsupported-capability), so it is resolved for every
+    // capability here, defaulting to "unknown" for inventory.
+    let platform: String = engine
+        .conn
+        .query_row(
+            "SELECT platform FROM device_platform_facts WHERE ci_id = ?1",
+            params![ci_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .unwrap_or_else(|| "unknown".to_string());
+    if capability != "inventory.collect" && platform == "unknown" {
+        return Err(ApiError::validation(format!(
+            "NO_PLATFORM_FACTS: relay target CI '{ci_id}' has no platform facts (platform unknown); run inventory.collect first"
+        )));
+    }
+    // Expected host key: the worker validates the job message
+    // against `expectedHostKey` (algorithm + fingerprint) and does
+    // a host-key pre-check before auth. Without a trusted key for
+    // the endpoint there is nothing safe to dispatch against, so
+    // submit refuses here (fail-closed, no job row) instead of
+    // creating a job the worker must deterministically reject.
+    // Trust one with relay.hostkey.trust first.
+    let host_key = engine
+        .conn
+        .query_row(
+            "SELECT algorithm, fingerprint FROM relay_host_keys WHERE endpoint_id = ?1 AND state = 'trusted' ORDER BY created_at DESC LIMIT 1",
+            params![endpoint_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "NO_TRUSTED_HOST_KEY: relay target CI '{ci_id}' endpoint '{endpoint_id}' has no trusted host key (trust one with relay.hostkey.trust first); the worker refuses jobs without an expected host key"
+            ))
+        })?;
+    let (host_key_algorithm, host_key_fingerprint) = host_key;
+    // Resolve the credential reference through the secrets path
+    // (AES-256-GCM); the plaintext lives in Core memory only, for
+    // this dispatch, and is never logged, evented, or stored.
+    let value_enc: String = engine
+        .conn
+        .query_row(
+            "SELECT value_enc FROM secrets WHERE id = ?1",
+            params![secret_ref],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "NO_CREDENTIAL: device credential '{credential_id}' references secret '{secret_ref}', which no longer exists"
+            ))
+        })?;
+    let credential_value = engine.decrypt_value(&value_enc).map_err(ApiError::from)?;
+    Ok(ResolvedTarget {
+        ci_id: ci_id.to_string(),
+        endpoint_id,
+        address,
+        port,
+        kind,
+        transport,
+        platform,
+        host_key_algorithm,
+        host_key_fingerprint,
+        credential_id,
+        credential_value,
+        username,
+        credential_kind,
+    })
+}
+
+fn build_job_message(
+    job: &JobRow,
+    target: &ResolvedTarget,
+    key: &[u8],
+    evidence_dir: &str,
+) -> String {
+    let mut envelope = json!({
+        "protocol": "molecule.relay/1",
+        "jobId": job.id,
+        "idempotencyKey": job.idempotency_key,
+        "relayGroup": job.group_id,
+        "capability": job.capability,
+        "target": {"ciId": target.ci_id, "managementEndpointRef": target.endpoint_id},
+        "planRef": null,
+        "stepRef": job.step_ref,
+        "correlation": {"workflowInstanceId": job.workflow_instance_id, "changeId": job.change_id, "eventId": null},
+        "authorizedBy": job.authorized_by,
+        "expiresAt": job.expires_at,
+        "nonce": job.nonce,
+        "connectTimeoutSeconds": CONNECT_TIMEOUT_SECS,
+        "perCommandReadSeconds": PER_COMMAND_READ_SECS,
+    });
+    let sig = sign_value(key, &envelope);
+    envelope["sig"] = json!(sig);
+    let credential_value = String::from_utf8_lossy(&target.credential_value).into_owned();
+    let allowed_targets: Vec<String> =
+        serde_json::from_str(&job.target_ci_ids_json).unwrap_or_default();
+    let msg = json!({
+        "protocol": "molecule.relay/1",
+        "kind": "job",
+        "seq": 1,
+        "envelope": envelope,
+        // The worker validates the job message before any device
+        // contact (validate_job_message): credential.password (not
+        // `value`), endpoint.platform, expectedHostKey and
+        // allowedTargets are all REQUIRED — a message missing any of
+        // them is rejected with missing-field, so the engine sends
+        // all of them. `limits` mirrors the envelope timeouts.
+        "credential": {"username": target.username, "kind": target.credential_kind, "password": credential_value},
+        "endpoint": {"address": target.address, "port": target.port, "kind": target.kind, "transport": target.transport, "platform": target.platform},
+        "expectedHostKey": {"algorithm": target.host_key_algorithm, "fingerprint": target.host_key_fingerprint},
+        "allowedTargets": allowed_targets,
+        "limits": {"connectTimeoutS": CONNECT_TIMEOUT_SECS, "perCommandReadTimeoutS": PER_COMMAND_READ_SECS, "maxTargets": MAX_TARGETS_PER_JOB},
+        "evidenceDir": evidence_dir,
+    });
+    msg.to_string()
+}
+
+/// Deliver a job result as a signal to a waiting workflow
+/// instance: insert the `relay-job-result` signal row (payload
+/// carries the outcome) and emit `molecule.workflow.signal_received`.
+/// Only when the instance exists, is waiting, and has a
+/// `wait.signal` step named `relay-job-result`. Never starts a new
+/// instance (no trigger hops from job events).
+fn signal_workflow_instance(
+    engine: &Engine,
+    instance_id: &str,
+    job: &JobRow,
+) -> Result<(), ApiError> {
+    let status: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT status FROM workflow_instances WHERE id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if status.as_deref() != Some("waiting") {
+        return Ok(());
+    }
+    let steps_json: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT d.steps_json FROM workflow_definitions d JOIN workflow_instances i ON i.definition_id = d.id AND i.definition_version = d.version WHERE i.id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let Some(steps_json) = steps_json else {
+        return Ok(());
+    };
+    let def: Value = serde_json::from_str(&steps_json).unwrap_or(json!({}));
+    let waiting_for_result = def
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .map(|steps| {
+            steps.iter().any(|s| {
+                s.get("type").and_then(|t| t.as_str()) == Some("wait.signal")
+                    && s.get("params")
+                        .and_then(|p| p.get("signalName"))
+                        .and_then(|n| n.as_str())
+                        == Some(JOB_RESULT_SIGNAL)
+            })
+        })
+        .unwrap_or(false);
+    if !waiting_for_result {
+        return Ok(());
+    }
+    let payload = json!({
+        "jobId": job.id,
+        "status": job.status,
+        "failureKind": job.failure_kind,
+        "failureCode": job.failure_code,
+        "capability": job.capability,
+        "ciId": job.ci_id,
+    });
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_signals(instance_id, name, payload_json, consumed, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![instance_id, JOB_RESULT_SIGNAL, payload.to_string(), now_str()],
+            )
+            .map_err(ApiError::from)?;
+        // The signal_received event carries ids only (the workflow
+        // allow-list has no jobId field); the outcome lives in the
+        // signal row's payload_json.
+        let actor = SessionCtx {
+            id: RELAY_ACTOR_ID.to_string(),
+            username: RELAY_ACTOR_ID.to_string(),
+            roles: vec!["relay".to_string()],
+            permissions: vec![],
+            mfa_verified: true,
+        };
+        emit_relay_event(
+            &engine.conn,
+            "molecule.workflow.signal_received",
+            "workflow",
+            instance_id,
+            instance_id,
+            &actor,
+            json!({"instanceId": instance_id, "signalName": JOB_RESULT_SIGNAL}),
+        )?;
+        Ok(())
+    })
+}
+
+/// Evaluate one worker result (already signature-verified):
+/// re-map every failure code through Core's table, store evidence,
+/// update platform facts / credential suspension, and close the
+/// job (evaluated -> closed) with its events. Returns the finished
+/// job row.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_result(
+    engine: &Engine,
+    actor: &SessionCtx,
+    job: &JobRow,
+    targets: &[ResolvedTarget],
+    result: &Value,
+    buffer_dir: &Path,
+) -> Result<JobRow, ApiError> {
+    let result_str = result.to_string();
+    // Core-side secret scan of the RESULT itself: a credential
+    // value in the result JSON is a worker leak — the job fails
+    // with protocol-response and a security event is raised
+    // (Relay Design §8.4). Short values (< 4 chars) are skipped
+    // to avoid false positives on coincidental substrings.
+    for t in targets {
+        if t.credential_value.len() >= 4 {
+            if let Ok(cred) = std::str::from_utf8(&t.credential_value) {
+                if result_str.contains(cred) {
+                    let _ = engine.conn.execute(
+                        "INSERT INTO security_events(id, event_type, severity, actor, detail, timestamp) VALUES (?1, ?2, 'high', ?3, ?4, ?5)",
+                        params![crypto::new_uuid(), "relay.worker_secret_leak", actor.username, format!("relay worker result for job {} contained the job credential value; the job was failed (protocol-response)", job.id), now_str()],
+                    );
+                    let _ = engine.audit(
+                        &actor.username,
+                        "relay.worker_secret_leak",
+                        &job.id,
+                        "denied",
+                        "relay worker result contained the job credential value; job failed (protocol-response)",
+                    );
+                    return finish_job(
+                        engine,
+                        actor,
+                        job,
+                        "failed",
+                        Some("protocol-response"),
+                        Some("WORKER_SECRET_LEAK"),
+                        result,
+                        &[],
+                        targets,
+                        buffer_dir,
+                    );
+                }
+            }
+        }
+    }
+    // Per-target results.
+    let cap_results = result
+        .get("capabilityResults")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut target_outcomes: Vec<Value> = Vec::new();
+    let mut evidence_ids: Vec<String> = Vec::new();
+    let mut total_evidence_bytes: u64 = 0;
+    let mut first_failure: Option<(String, String)> = None;
+    let mut backup_evidence_id: Option<String> = None;
+    let mut job_failed = false;
+    for t in targets {
+        let entry = cap_results
+            .iter()
+            .find(|e| e.get("ciId").and_then(|c| c.as_str()) == Some(t.ci_id.as_str()));
+        let Some(entry) = entry else {
+            target_outcomes.push(json!({
+                "ciId": t.ci_id, "status": "failed",
+                "failureKind": "protocol-response", "failureCode": "MISSING_TARGET_RESULT",
+                "summary": null, "evidenceIds": [],
+            }));
+            job_failed = true;
+            if first_failure.is_none() {
+                first_failure = Some((
+                    "protocol-response".to_string(),
+                    "MISSING_TARGET_RESULT".to_string(),
+                ));
+            }
+            continue;
+        };
+        let worker_status = entry
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("failed");
+        let worker_code = entry
+            .get("failureCode")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        // Core re-maps from the code; the worker's failureKind is
+        // ignored. A failed target without a code is malformed.
+        let (status, failure_kind, failure_code) = match worker_status {
+            "completed" => ("completed".to_string(), None, None),
+            "not-supported" => {
+                job_failed = true;
+                if first_failure.is_none() {
+                    first_failure = Some((
+                        "protocol-response".to_string(),
+                        "CAPABILITY_NOT_SUPPORTED".to_string(),
+                    ));
+                }
+                (
+                    "failed".to_string(),
+                    Some("protocol-response".to_string()),
+                    Some("CAPABILITY_NOT_SUPPORTED".to_string()),
+                )
+            }
+            _ => {
+                job_failed = true;
+                if worker_code.is_empty() {
+                    if first_failure.is_none() {
+                        first_failure = Some((
+                            "protocol-response".to_string(),
+                            "MISSING_FAILURE_CODE".to_string(),
+                        ));
+                    }
+                    (
+                        "failed".to_string(),
+                        Some("protocol-response".to_string()),
+                        Some("MISSING_FAILURE_CODE".to_string()),
+                    )
+                } else {
+                    // Core re-maps from the code AND the phase
+                    // (NETMIKO_TIMEOUT is phase-aware: connect
+                    // phase -> connectivity, mid-command ->
+                    // protocol-response); the worker's failureKind
+                    // is ignored.
+                    let phase = entry.get("phase").and_then(|p| p.as_str());
+                    let kind = failure_kind_for_code(&worker_code, phase).to_string();
+                    if first_failure.is_none() {
+                        first_failure = Some((kind.clone(), worker_code.clone()));
+                    }
+                    ("failed".to_string(), Some(kind), Some(worker_code.clone()))
+                }
+            }
+        };
+        // Evidence refs (result level + per-target level).
+        let mut refs: Vec<Value> = Vec::new();
+        if let Some(r) = result.get("evidenceRefs").and_then(|v| v.as_array()) {
+            refs.extend(r.iter().cloned());
+        }
+        if let Some(r) = entry.get("evidenceRefs").and_then(|v| v.as_array()) {
+            refs.extend(r.iter().cloned());
+        }
+        let mut target_evidence: Vec<String> = Vec::new();
+        for r in &refs {
+            let kind = r.get("kind").and_then(|k| k.as_str()).unwrap_or("output");
+            let filename = r.get("filename").and_then(|f| f.as_str()).unwrap_or("");
+            let expected_sha = r.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
+            if filename.is_empty()
+                || filename.contains('/')
+                || filename.contains('\\')
+                || filename.contains("..")
+            {
+                continue;
+            }
+            let path = buffer_dir.join(filename);
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if crypto::sha256_hex(&String::from_utf8_lossy(&bytes)) != expected_sha {
+                // Evidence that does not match its hash is not
+                // evidence: the target fails (protocol-response).
+                job_failed = true;
+                if first_failure.is_none() {
+                    first_failure = Some((
+                        "protocol-response".to_string(),
+                        "EVIDENCE_HASH_MISMATCH".to_string(),
+                    ));
+                }
+                continue;
+            }
+            total_evidence_bytes += bytes.len() as u64;
+            if total_evidence_bytes > MAX_EVIDENCE_BYTES_PER_JOB {
+                job_failed = true;
+                if first_failure.is_none() {
+                    first_failure = Some((
+                        "protocol-response".to_string(),
+                        "EVIDENCE_TOO_LARGE".to_string(),
+                    ));
+                }
+                continue;
+            }
+            let meta = store_evidence(
+                engine,
+                actor,
+                "ci",
+                &t.ci_id,
+                Some(&job.id),
+                kind,
+                &bytes,
+                "internal",
+                "standard",
+                Some(&t.credential_value),
+            )?;
+            if job.capability == "config.backup" && kind == "backup" && backup_evidence_id.is_none()
+            {
+                backup_evidence_id = Some(meta.clone());
+            }
+            target_evidence.push(meta.clone());
+            evidence_ids.push(meta);
+        }
+        // inventory.collect writes platform facts (source:
+        // inventory.collect) and emits the facts event.
+        if job.capability == "inventory.collect" && status == "completed" {
+            if let Some(facts) = entry.get("facts").and_then(|f| f.as_object()) {
+                let platform = facts
+                    .get("platform")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("unknown");
+                let version = facts
+                    .get("platformVersion")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("");
+                let model = facts.get("model").and_then(|p| p.as_str()).unwrap_or("");
+                let serial = facts.get("serial").and_then(|p| p.as_str()).unwrap_or("");
+                let now = now_str();
+                let platform_o = platform.to_string();
+                let version_o = if version.is_empty() {
+                    None
+                } else {
+                    Some(version.to_string())
+                };
+                let model_o = if model.is_empty() {
+                    None
+                } else {
+                    Some(model.to_string())
+                };
+                let serial_o = if serial.is_empty() {
+                    None
+                } else {
+                    Some(serial.to_string())
+                };
+                let actor_o = actor.clone();
+                let ci_o = t.ci_id.clone();
+                in_tx(engine, |engine| {
+                    engine
+                        .conn
+                        .execute(
+                            "INSERT INTO device_platform_facts(ci_id, platform, platform_version, model, serial_from_device, source, collected_at, confidence, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'inventory.collect', ?6, 'single-source', ?7, ?6) ON CONFLICT(ci_id) DO UPDATE SET platform = excluded.platform, platform_version = excluded.platform_version, model = excluded.model, serial_from_device = excluded.serial_from_device, source = 'inventory.collect', collected_at = excluded.collected_at, confidence = 'single-source', updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                            params![ci_o, platform_o, version_o, model_o, serial_o, now, actor_o.username],
+                        )
+                        .map_err(ApiError::from)?;
+                    emit_relay_event(
+                        &engine.conn,
+                        CMDB_PLATFORM_FACTS_UPDATED,
+                        "ci",
+                        &ci_o,
+                        &ci_o,
+                        &actor_o,
+                        json!({"ciId": ci_o, "platform": platform_o, "source": "inventory.collect"}),
+                    )?;
+                    Ok(())
+                })?;
+            }
+        }
+        // Authentication failures suspend the endpoint's credential
+        // after 3 consecutive failures (Relay Design §9); a success
+        // resets the counter.
+        let cred_id = t.credential_id.clone();
+        if failure_kind.as_deref() == Some("authentication") {
+            let actor_o = actor.clone();
+            let ci_o = t.ci_id.clone();
+            in_tx(engine, |engine| {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE device_credentials SET auth_failures = auth_failures + 1, updated_at = ?1 WHERE id = ?2",
+                        params![now_str(), cred_id],
+                    )
+                    .map_err(ApiError::from)?;
+                let failures: i64 = engine
+                    .conn
+                    .query_row(
+                        "SELECT auth_failures FROM device_credentials WHERE id = ?1",
+                        params![cred_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(ApiError::from)?;
+                if failures >= AUTH_FAILURE_SUSPEND_THRESHOLD {
+                    engine
+                        .conn
+                        .execute(
+                            "UPDATE device_credentials SET state = 'suspended', updated_at = ?1 WHERE id = ?2",
+                            params![now_str(), cred_id],
+                        )
+                        .map_err(ApiError::from)?;
+                    emit_relay_event(
+                        &engine.conn,
+                        CMDB_CREDENTIAL_SUSPENDED,
+                        "ci",
+                        &ci_o,
+                        &ci_o,
+                        &actor_o,
+                        json!({"ciId": ci_o, "credentialId": cred_id, "state": "suspended"}),
+                    )?;
+                    audit_row(
+                        &engine.conn,
+                        &actor_o.username,
+                        "relay.credential.suspended",
+                        &cred_id,
+                        "success",
+                        &format!("device credential suspended after {failures} consecutive authentication failures"),
+                    )?;
+                }
+                Ok(())
+            })?;
+        } else if status == "completed" {
+            let _ = engine.conn.execute(
+                "UPDATE device_credentials SET auth_failures = 0, last_used_at = ?1 WHERE id = ?2",
+                params![now_str(), cred_id],
+            );
+        }
+        // A host-key mismatch is a security signal, recorded as
+        // connectivity with the distinct code — and its own event.
+        if failure_code.as_deref() == Some("HOST_KEY_MISMATCH") {
+            let actor_o = actor.clone();
+            let ep_o = t.endpoint_id.clone();
+            let job_o = job.clone_for_event();
+            in_tx(engine, |engine| {
+                emit_relay_event(
+                    &engine.conn,
+                    RELAY_HOST_KEY_MISMATCH,
+                    "endpoint",
+                    &ep_o,
+                    &ep_o,
+                    &actor_o,
+                    json!({"endpointId": ep_o, "failureCode": "HOST_KEY_MISMATCH", "jobId": job_o.id}),
+                )?;
+                Ok(())
+            })?;
+        }
+        target_outcomes.push(json!({
+            "ciId": t.ci_id,
+            "status": status,
+            "failureKind": failure_kind,
+            "failureCode": failure_code,
+            "summary": entry.get("summary").cloned().unwrap_or(Value::Null),
+            "evidenceIds": target_evidence,
+            "facts": entry.get("facts").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let (job_status, fk, fc) = if job_failed {
+        let (k, c) =
+            first_failure.unwrap_or(("protocol-response".to_string(), "UNKNOWN".to_string()));
+        ("failed", Some(k), Some(c))
+    } else {
+        ("completed", None, None)
+    };
+    let mut result_doc = json!({"targets": target_outcomes});
+    if let Some(b) = backup_evidence_id {
+        result_doc["backupEvidenceId"] = json!(b);
+    }
+    finish_job(
+        engine,
+        actor,
+        job,
+        job_status,
+        fk.as_deref(),
+        fc.as_deref(),
+        &result_doc,
+        &evidence_ids,
+        targets,
+        buffer_dir,
+    )
+}
+
+/// Close a job out: record the outcome (failed/completed), emit
+/// the outcome event, then evaluated + closed + lease revocation,
+/// and signal a waiting workflow instance. `targets` is unused
+/// here except for signature symmetry with `evaluate_result`.
+#[allow(clippy::too_many_arguments)]
+fn finish_job(
+    engine: &Engine,
+    actor: &SessionCtx,
+    job: &JobRow,
+    job_status: &str,
+    failure_kind: Option<&str>,
+    failure_code: Option<&str>,
+    result_doc: &Value,
+    evidence_ids: &[String],
+    _targets: &[ResolvedTarget],
+    _buffer_dir: &Path,
+) -> Result<JobRow, ApiError> {
+    let result_str = result_doc.to_string();
+    let evidence_str = serde_json::to_string(evidence_ids).unwrap_or_default();
+    let outcome_event = if job_status == "failed" {
+        RELAY_JOB_FAILED
+    } else {
+        RELAY_JOB_COMPLETED
+    };
+    let job_o = job.clone_for_event();
+    let actor_o = actor.clone();
+    let fk_o = failure_kind.map(|s| s.to_string());
+    let fc_o = failure_code.map(|s| s.to_string());
+    in_tx(engine, |engine| {
+        transition_job(
+            &engine.conn,
+            &job_o,
+            job_status,
+            &actor_o,
+            outcome_event,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id, "failureKind": fk_o, "failureCode": fc_o}),
+            fk_o.as_deref(),
+            fc_o.as_deref(),
+            Some(&result_str),
+            Some(&evidence_str),
+            false,
+        )?;
+        transition_job(
+            &engine.conn,
+            &job_o,
+            "evaluated",
+            &actor_o,
+            RELAY_JOB_EVALUATED,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id, "failureKind": fk_o, "failureCode": fc_o}),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        transition_job(
+            &engine.conn,
+            &job_o,
+            "closed",
+            &actor_o,
+            RELAY_JOB_CLOSED,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id}),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )?;
+        revoke_lease(&engine.conn, &job_o, &actor_o)?;
+        Ok(())
+    })?;
+    let finished = load_job(&engine.conn, &job.id)?.ok_or_else(|| {
+        ApiError::unknown(format!("relay job {} vanished after evaluation", job.id))
+    })?;
+    if let Some(instance_id) = &job.workflow_instance_id {
+        let _ = signal_workflow_instance(engine, instance_id, &finished);
+    }
+    Ok(finished)
+}
+
+/// Terminal path for jobs that never got a result (expired /
+/// timed_out): mark terminal, emit the terminal event + lease
+/// revocation, signal the workflow instance. No evaluation —
+// Core never saw a result to evaluate.
+fn terminate_without_result(
+    engine: &Engine,
+    actor: &SessionCtx,
+    job: &JobRow,
+    terminal_status: &str,
+    event_type: &str,
+    failure_kind: Option<&str>,
+    failure_code: Option<&str>,
+) -> Result<JobRow, ApiError> {
+    let job_o = job.clone_for_event();
+    let actor_o = actor.clone();
+    let fk_o = failure_kind.map(|s| s.to_string());
+    let fc_o = failure_code.map(|s| s.to_string());
+    in_tx(engine, |engine| {
+        transition_job(
+            &engine.conn,
+            &job_o,
+            terminal_status,
+            &actor_o,
+            event_type,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id, "failureKind": fk_o, "failureCode": fc_o}),
+            fk_o.as_deref(),
+            fc_o.as_deref(),
+            None,
+            None,
+            true,
+        )?;
+        revoke_lease(&engine.conn, &job_o, &actor_o)?;
+        Ok(())
+    })?;
+    let finished = load_job(&engine.conn, &job.id)?.ok_or_else(|| {
+        ApiError::unknown(format!("relay job {} vanished after termination", job.id))
+    })?;
+    if let Some(instance_id) = &job.workflow_instance_id {
+        let _ = signal_workflow_instance(engine, instance_id, &finished);
+    }
+    Ok(finished)
+}
+
+impl JobRow {
+    /// Cheap clone of the fields transition helpers need (the row
+    /// is re-loaded after each transaction anyway).
+    fn clone_for_event(&self) -> JobRow {
+        JobRow {
+            id: self.id.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+            capability: self.capability.clone(),
+            ci_id: self.ci_id.clone(),
+            target_ci_ids_json: self.target_ci_ids_json.clone(),
+            group_id: self.group_id.clone(),
+            relay_id: self.relay_id.clone(),
+            change_id: self.change_id.clone(),
+            workflow_instance_id: self.workflow_instance_id.clone(),
+            step_ref: self.step_ref.clone(),
+            status: self.status.clone(),
+            phase: self.phase.clone(),
+            nonce: self.nonce.clone(),
+            expires_at: self.expires_at.clone(),
+            failure_kind: self.failure_kind.clone(),
+            failure_code: self.failure_code.clone(),
+            result_json: self.result_json.clone(),
+            evidence_ids_json: self.evidence_ids_json.clone(),
+            authorized_by: self.authorized_by.clone(),
+            created_by: self.created_by.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+            started_at: self.started_at.clone(),
+            finished_at: self.finished_at.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job submission core (D5)
+// ---------------------------------------------------------------------------
+
+/// The full `relay.job.submit` flow, shared by the JSON-RPC method
+/// (Admin, `relay:submit`) and the workflow step action (delegated
+/// executor). Refusals create NO job row (a refused dispatch is
+/// audited, not stored as a job — Relay Design §6 `created`).
+fn submit_job_inner(
+    engine: &Engine,
+    actor: &SessionCtx,
+    req: SubmitRequest,
+) -> Result<Value, ApiError> {
+    // 1. Capability: Step 16 dispatches read-only capabilities
+    // only. `config.diff` is OUT (it needs a plan — Step 17);
+    // `relay.device.compareBaseline` is the read-only
+    // baseline-compare instead (D6).
+    if !READ_ONLY_CAPABILITIES.contains(&req.capability.as_str()) {
+        let reason = if req.capability == "config.diff" {
+            "config.diff is out of scope for Step 16 (it needs a plan — Step 17); use relay.device.compareBaseline for a read-only baseline comparison instead"
+        } else if [
+            "config.apply",
+            "config.rollback",
+            "config.dryrun",
+            "plan.render",
+            "precheck.run",
+            "verify.run",
+            "interface.status",
+        ]
+        .contains(&req.capability.as_str())
+        {
+            "this capability is not dispatched in Step 16 (Step 16 dispatches inventory.collect, config.fetch, config.backup only — read-only, lab-only)"
+        } else {
+            "unknown capability (Step 16 dispatches inventory.collect, config.fetch, config.backup only)"
+        };
+        return Err(ApiError::unsupported(format!(
+            "UNSUPPORTED_CAPABILITY: {}",
+            reason
+        )));
+    }
+    // 2. Targets: 1..=20, de-duplicated, order preserved.
+    let mut targets: Vec<String> = Vec::new();
+    for ci in &req.target_ci_ids {
+        if !targets.contains(ci) {
+            targets.push(ci.clone());
+        }
+    }
+    if targets.is_empty() {
+        return Err(ApiError::validation(
+            "relay.job.submit needs at least one target CI (ciId or targetCiIds)",
+        ));
+    }
+    if targets.len() > MAX_TARGETS_PER_JOB {
+        return Err(ApiError::validation(format!(
+            "OVER_LIMIT: relay.job.submit accepts at most {MAX_TARGETS_PER_JOB} targets per job (got {})",
+            targets.len()
+        )));
+    }
+    // 3. Lab-only allow-list: every target CI must belong to a
+    // Relay Group, the group must be active and lab_only=1, and
+    // all targets must share one group (one job, one group).
+    let mut group_id: Option<String> = None;
+    for ci in &targets {
+        let lifecycle = ci_lifecycle(&engine.conn, ci)?;
+        match lifecycle.as_deref() {
+            None => {
+                return Err(ApiError::validation(format!(
+                    "relay target CI '{ci}' does not exist"
+                )));
+            }
+            Some("decommissioned") => {
+                return Err(ApiError::validation(format!(
+                    "relay target CI '{ci}' is decommissioned and cannot receive jobs"
+                )));
+            }
+            _ => {}
+        }
+        let g = group_for_ci(&engine.conn, ci)?.ok_or_else(|| {
+            ApiError::validation(format!(
+                "NO_RELAY_GROUP: relay target CI '{ci}' belongs to no Relay Group (assign it with relay.group.addMember first); a CI in no group cannot receive Relay jobs (fail closed)"
+            ))
+        })?;
+        let (gid, rollout_stage, lab_only) = g;
+        if lab_only != 1 {
+            return Err(ApiError::validation(format!(
+                "NOT_LAB_GROUP: relay target CI '{ci}' is in Relay Group '{gid}', which is not lab-only (lab_only=0); Step 16 is lab-only and production devices are out of scope — never a target"
+            )));
+        }
+        if !["canary", "site", "region"].contains(&rollout_stage.as_str()) {
+            return Err(ApiError::validation(format!(
+                "Relay Group '{gid}' has an unknown rollout_stage '{rollout_stage}' (canary/site/region required)"
+            )));
+        }
+        match &group_id {
+            None => group_id = Some(gid),
+            Some(g) if *g == gid => {}
+            Some(_) => {
+                return Err(ApiError::validation(
+                    "relay.job.submit targets must all belong to one Relay Group (one job, one group)",
+                ));
+            }
+        }
+    }
+    let group_id = group_id.unwrap();
+    if let Some(want) = &req.group_id {
+        if *want != group_id {
+            return Err(ApiError::validation(format!(
+                "relay.job.submit groupId '{want}' does not match the targets' Relay Group '{group_id}'"
+            )));
+        }
+    }
+    let (group_state, _, _) = group_state(&engine.conn, &group_id)?
+        .ok_or_else(|| ApiError::validation(format!("Relay Group '{group_id}' does not exist")))?;
+    if group_state != "active" {
+        return Err(ApiError::validation(format!(
+            "Relay Group '{group_id}' is '{group_state}', not active; jobs are refused until it is active"
+        )));
+    }
+    // 4. Per-group concurrency: 5 jobs in flight at most.
+    let in_flight: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM relay_jobs WHERE group_id = ?1 AND status IN ('created','validated','dispatched','acknowledged','running','evaluated')",
+            params![group_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if in_flight >= MAX_CONCURRENT_JOBS_PER_GROUP {
+        return Err(ApiError::validation(format!(
+            "GROUP_CONCURRENCY_LIMIT: Relay Group '{group_id}' already has {in_flight} jobs in flight (max {MAX_CONCURRENT_JOBS_PER_GROUP})"
+        )));
+    }
+    // 5. Change state (direct calls with a changeId; the workflow
+    // path already validated this, and re-validating here is
+    // defense in depth — read-only).
+    if let Some(change_id) = &req.change_id {
+        validate_change_state_direct(engine, change_id)?;
+    }
+    // 6. Expiry: default now + the 10 min wall-clock.
+    let expires_at = match &req.expires_at {
+        Some(e) => e.clone(),
+        None => {
+            let exp = chrono::Utc::now() + chrono::Duration::seconds(JOB_WALL_CLOCK_SECS as i64);
+            exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        }
+    };
+    if let Some(exp) = parse_rfc3339(&expires_at) {
+        if chrono::Utc::now() > exp {
+            return Err(ApiError::validation(
+                "relay.job.submit refused: expiresAt is already past (a job dispatched after its expiry is refused)",
+            ));
+        }
+    } else {
+        return Err(ApiError::validation(
+            "relay.job.submit needs expiresAt as an RFC 3339 timestamp",
+        ));
+    }
+    // 7. Idempotency: a redelivered dispatch with the same key
+    // returns the existing job instead of creating a second one.
+    let idempotency_key = match &req.idempotency_key {
+        Some(k) if !k.is_empty() => k.clone(),
+        _ => match &req.change_id {
+            Some(change_id) => {
+                let n: i64 = engine
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM relay_jobs WHERE change_id = ?1",
+                        params![change_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(ApiError::from)?;
+                format!("chg:{change_id}:execute:{}", n + 1)
+            }
+            None => format!("manual:{}", crypto::new_uuid()),
+        },
+    };
+    if let Some(existing) = load_job_by_idempotency(&engine.conn, &idempotency_key)? {
+        return Ok(job_json(&existing));
+    }
+    // 8. Resolve every target (endpoint + credential + platform
+    // facts). Any refusal here creates no job row.
+    let mut resolved: Vec<ResolvedTarget> = Vec::new();
+    for ci in &targets {
+        resolved.push(resolve_target(
+            engine,
+            ci,
+            &req.capability,
+            req.endpoint_id.as_deref(),
+        )?);
+    }
+    // 9. Runtime readiness BEFORE creating the row: while the
+    // worker is down, submit refuses — never a queued job that
+    // looks dispatched.
+    {
+        let mut sup = match engine.relay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        sup.ensure_ready(engine)?;
+    }
+    // 10. Create the job (status created) + job.created event.
+    let job_id = new_id("job");
+    let nonce_bytes: [u8; 16] = rand::rng().random();
+    let nonce = data_encoding::HEXLOWER.encode(&nonce_bytes);
+    let now = now_str();
+    let target_json = serde_json::to_string(&targets).unwrap_or_default();
+    let actor_o = actor.clone();
+    let job_id_o = job_id.clone();
+    let key_o = idempotency_key.clone();
+    let cap_o = req.capability.clone();
+    let ci_o = targets[0].clone();
+    let group_o = group_id.clone();
+    let change_o = req.change_id.clone();
+    let instance_o = req.workflow_instance_id.clone();
+    let step_o = req.step_ref.clone();
+    let nonce_o = nonce.clone();
+    let expires_o = expires_at.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, change_id, workflow_instance_id, step_ref, status, nonce, expires_at, authorized_by, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'created', ?10, ?11, ?12, ?13, ?14, ?14)",
+                params![job_id_o, key_o, cap_o, ci_o, target_json, group_o, change_o, instance_o, step_o, nonce_o, expires_o, actor_o.username.clone(), actor_o.username, now]
+            )
+            .map_err(ApiError::from)?;
+        // Existence check: the job must be readable back in the
+        // same transaction (the row is used for the event below).
+        load_job(&engine.conn, &job_id_o)?
+            .ok_or_else(|| ApiError::unknown("relay job vanished after insert"))?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_JOB_CREATED,
+            "relay_job",
+            &job_id_o,
+            &job_id_o,
+            &actor_o,
+            json!({"jobId": job_id_o, "capability": cap_o, "ciId": ci_o, "groupId": group_o, "changeId": change_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &actor_o.username,
+            "relay.job.submit",
+            &job_id_o,
+            "success",
+            &format!(
+                "relay job created (capability {cap_o}, {} targets)",
+                targets.len()
+            ),
+        )?;
+        Ok(())
+    })?;
+    let job = load_job(&engine.conn, &job_id)?
+        .ok_or_else(|| ApiError::unknown("relay job vanished after insert"))?;
+    // 11. Envelope validation (Core side) + credential-lease
+    // issuance: the per-job credential handoff starts here and
+    // ends when the job reaches a terminal state.
+    let actor_c = actor.clone();
+    let job_c = job.clone_for_event();
+    in_tx(engine, |engine| {
+        transition_job(
+            &engine.conn,
+            &job_c,
+            "validated",
+            &actor_c,
+            RELAY_JOB_VALIDATED,
+            json!({"jobId": job_c.id, "capability": job_c.capability, "ciId": job_c.ci_id, "groupId": job_c.group_id}),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_JOB_LEASE_ISSUED,
+            "relay_job",
+            &job_c.id,
+            &job_c.id,
+            &actor_c,
+            json!({"jobId": job_c.id, "capability": job_c.capability, "ciId": job_c.ci_id, "groupId": job_c.group_id}),
+        )?;
+        Ok(())
+    })?;
+    let job = load_job(&engine.conn, &job_id)?
+        .ok_or_else(|| ApiError::unknown("relay job vanished after validation"))?;
+    // 12. Dispatch: one envelope per target, sequentially, under
+    // a single 10 min wall-clock. The supervisor lock is held for
+    // the whole dispatch (the engine is single-threaded; no other
+    // caller can interleave).
+    let buffer_dir = engine.data_dir.join("evidence-buffer").join(&job.id);
+    let _ = std::fs::create_dir_all(&buffer_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&buffer_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let actor_d = actor.clone();
+    let job_d = job.clone_for_event();
+    in_tx(engine, |engine| {
+        transition_job(
+            &engine.conn,
+            &job_d,
+            "dispatched",
+            &actor_d,
+            RELAY_JOB_DISPATCHED,
+            json!({"jobId": job_d.id, "capability": job_d.capability, "ciId": job_d.ci_id, "groupId": job_d.group_id}),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(JOB_WALL_CLOCK_SECS);
+    let key = {
+        let sup = match engine.relay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match sup.signing_key() {
+            Some(k) => k,
+            None => {
+                // ensure_ready succeeded but the worker is gone:
+                // expire the job rather than dispatching nowhere.
+                let finished = terminate_without_result(
+                    engine,
+                    actor,
+                    &job,
+                    "expired",
+                    RELAY_JOB_EXPIRED,
+                    Some("protocol-response"),
+                    Some("WORKER_GONE"),
+                )?;
+                let _ = std::fs::remove_dir_all(&buffer_dir);
+                return Ok(job_json(&finished));
+            }
+        }
+    };
+    let mut combined_results: Vec<Value> = Vec::new();
+    let mut combined_refs: Vec<Value> = Vec::new();
+    let mut outcome: Option<JobRunOutcome> = None;
+    for target in &resolved {
+        let line = build_job_message(
+            &job,
+            target,
+            key.as_slice(),
+            buffer_dir.to_str().unwrap_or(""),
+        );
+        let job_id_c = job.id.clone();
+        let actor_c = actor.clone();
+        let mut acked_once = false;
+        let mut on_ack = || {
+            if acked_once {
+                return;
+            }
+            acked_once = true;
+            if let Ok(Some(j)) = load_job(&engine.conn, &job_id_c) {
+                if j.status == "dispatched" {
+                    let _ = in_tx(engine, |engine| {
+                        transition_job(
+                            &engine.conn,
+                            &j,
+                            "acknowledged",
+                            &actor_c,
+                            RELAY_JOB_ACKNOWLEDGED,
+                            json!({"jobId": j.id, "capability": j.capability, "ciId": j.ci_id, "groupId": j.group_id}),
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        )
+                    });
+                }
+            }
+        };
+        let job_id_p = job.id.clone();
+        let actor_p = actor.clone();
+        let mut started_once = false;
+        let mut on_progress = |phase: &str| {
+            if !started_once {
+                started_once = true;
+                if let Ok(Some(j)) = load_job(&engine.conn, &job_id_p) {
+                    if j.status == "acknowledged" {
+                        let _ = in_tx(engine, |engine| {
+                            transition_job(
+                                &engine.conn,
+                                &j,
+                                "running",
+                                &actor_p,
+                                RELAY_JOB_STARTED,
+                                json!({"jobId": j.id, "capability": j.capability, "ciId": j.ci_id, "groupId": j.group_id, "phase": phase}),
+                                None,
+                                None,
+                                None,
+                                None,
+                                false,
+                            )
+                        });
+                    }
+                }
+            }
+            let _ = engine.conn.execute(
+                "UPDATE relay_jobs SET phase = ?1, updated_at = ?2 WHERE id = ?3",
+                params![phase, now_str(), job_id_p],
+            );
+        };
+        let run = {
+            let mut sup = match engine.relay.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            sup.run_job(
+                engine,
+                &line,
+                &job.id,
+                deadline,
+                &mut on_ack,
+                &mut on_progress,
+            )
+        };
+        match run {
+            JobRunOutcome::Result { result, .. } => {
+                if let Some(arr) = result.get("capabilityResults").and_then(|v| v.as_array()) {
+                    combined_results.extend(arr.iter().cloned());
+                }
+                if let Some(arr) = result.get("evidenceRefs").and_then(|v| v.as_array()) {
+                    combined_refs.extend(arr.iter().cloned());
+                }
+            }
+            other => {
+                outcome = Some(other);
+                break;
+            }
+        }
+    }
+    let job = load_job(&engine.conn, &job.id)?
+        .ok_or_else(|| ApiError::unknown("relay job vanished after dispatch"))?;
+    let finished = match outcome {
+        None => {
+            // Every target answered: mark running if the worker
+            // never sent progress (the started event still fires),
+            // then evaluate.
+            if job.status == "acknowledged" {
+                let job_m = job.clone_for_event();
+                let actor_m = actor.clone();
+                let _ = in_tx(engine, |engine| {
+                    transition_job(
+                        &engine.conn,
+                        &job_m,
+                        "running",
+                        &actor_m,
+                        RELAY_JOB_STARTED,
+                        json!({"jobId": job_m.id, "capability": job_m.capability, "ciId": job_m.ci_id, "groupId": job_m.group_id}),
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                });
+            }
+            let combined =
+                json!({"capabilityResults": combined_results, "evidenceRefs": combined_refs});
+            let job_e = load_job(&engine.conn, &job.id)?
+                .ok_or_else(|| ApiError::unknown("relay job vanished before evaluation"))?;
+            evaluate_result(engine, actor, &job_e, &resolved, &combined, &buffer_dir)?
+        }
+        Some(JobRunOutcome::AckTimeout) => terminate_without_result(
+            engine,
+            actor,
+            &job,
+            "expired",
+            RELAY_JOB_EXPIRED,
+            Some("protocol-response"),
+            Some("ACK_TIMEOUT"),
+        )?,
+        Some(JobRunOutcome::WorkerDied) => terminate_without_result(
+            engine,
+            actor,
+            &job,
+            "expired",
+            RELAY_JOB_EXPIRED,
+            Some("protocol-response"),
+            Some("WORKER_DIED"),
+        )?,
+        Some(JobRunOutcome::TimedOut) => terminate_without_result(
+            engine,
+            actor,
+            &job,
+            "timed_out",
+            RELAY_JOB_TIMED_OUT,
+            Some("protocol-response"),
+            Some("JOB_TIMEOUT"),
+        )?,
+        Some(JobRunOutcome::Malformed(reason)) => {
+            let result_doc = json!({"targets": [], "malformed": reason});
+            finish_job(
+                engine,
+                actor,
+                &job,
+                "failed",
+                Some("protocol-response"),
+                Some("MALFORMED_RESULT"),
+                &result_doc,
+                &[],
+                &resolved,
+                &buffer_dir,
+            )?
+        }
+        Some(JobRunOutcome::Result { .. }) => unreachable!(),
+    };
+    // The worker's per-job evidence buffer is Core's to clean up:
+    // evidence that was stored lives in the evidence store now.
+    let _ = std::fs::remove_dir_all(&buffer_dir);
+    // A top-level worker rejection (status "rejected" in a result)
+    // is handled inside evaluate_result's per-target mapping; a
+    // job the worker refused outright never reaches evaluation —
+    // the submit path above covers it via the malformed/expired
+    // branches, and `rejected` stays available for a worker that
+    // reports it per target.
+    Ok(job_json(&finished))
+}
+
+/// The workflow step action `relay.job.submit`: the workflow has
+/// already validated the delegation (fail closed) and the change
+/// state; this runs the real job under the delegated executor's
+/// authority. `params` must name a read-only `capability` and the
+/// target CI(s) (`ciId` / `targetCiIds`, or the change's steps'
+/// CIs when neither is given).
+pub(crate) fn submit_for_workflow(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    change_id: &str,
+    params: &Value,
+    executor: &SessionCtx,
+) -> Result<Value, ApiError> {
+    let capability = p_opt_str(params, "capability").unwrap_or("").to_string();
+    if capability.is_empty() {
+        return Err(ApiError::validation(
+            "relay.job.submit step needs a capability in the step params (inventory.collect, config.fetch, or config.backup)",
+        ));
+    }
+    let mut target_ci_ids: Vec<String> = Vec::new();
+    if let Some(ci) = p_opt_str(params, "ciId") {
+        target_ci_ids.push(ci.to_string());
+    }
+    if let Some(arr) = params.get("targetCiIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                target_ci_ids.push(s.to_string());
+            }
+        }
+    }
+    if target_ci_ids.is_empty() {
+        // Derive the targets from the change's steps (each step
+        // names one CI).
+        let mut stmt = engine.conn.prepare(
+            "SELECT DISTINCT ci_id FROM itsm_change_steps WHERE change_id = ?1 AND ci_id IS NOT NULL AND ci_id != ''",
+        )?;
+        let rows = stmt
+            .query_map(params![change_id], |r| r.get::<_, String>(0))
+            .map_err(ApiError::from)?;
+        for row in rows {
+            target_ci_ids.push(row.map_err(ApiError::from)?);
+        }
+        if target_ci_ids.is_empty() {
+            return Err(ApiError::validation(format!(
+                "relay.job.submit step for change '{change_id}' names no target CI (pass ciId/targetCiIds in the step params, or give the change steps a ciId)"
+            )));
+        }
+    }
+    submit_job_inner(
+        engine,
+        executor,
+        SubmitRequest {
+            capability,
+            target_ci_ids,
+            endpoint_id: None,
+            group_id: p_opt_str(params, "groupId").map(|s| s.to_string()),
+            change_id: Some(change_id.to_string()),
+            workflow_instance_id: Some(instance.id.clone()),
+            step_ref: p_opt_str(params, "stepRef").map(|s| s.to_string()),
+            idempotency_key: p_opt_str(params, "idempotencyKey").map(|s| s.to_string()),
+            expires_at: p_opt_str(params, "expiresAt").map(|s| s.to_string()),
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC method layer (Step 16 engine wiring).
+//
+// Every `rpc_*` function below is one `relay.*` JSON-RPC method: it
+// validates the session + permission first (fail-closed), then
+// performs the domain write, the event emission and the audit row in
+// ONE transaction (the event mandate). Result shapes are the GIVEN
+// types in src/shared/ipc.ts — the engine is the authority, so where
+// the stored row differs from the GIVEN shape the mapping lives
+// here (e.g. the row's `status` is the GIVEN `state`; the row id is
+// both GIVEN `id` and `jobId`).
+//
+// Permission map (migration v18 grants, authoritative):
+//   relay:read — health, job get/list, group list/get, node list/get,
+//     hostkey list, endpoint list/get, device getPlatformFacts,
+//     device listCredentials, platform listCapabilities, compareBaseline
+//   relay:manage — group create/addMember/removeMember/suspend/revoke,
+//     node register/suspend/revoke, endpoint create/update/retire,
+//     device setPlatformFacts/setCredential/revokeCredential,
+//     platform setCapability
+//   relay:submit — job submit + cancel (a change-linked submit also
+//     needs itsm.change:execute — the W2 delegation rule, enforced
+//     here as well as in the workflow step)
+//   relay:hostkey_trust — hostkey trust + rotate
+//   relay:evidence_read — evidence list/get/getChunk/delete
+// Approver holds none of these.
+// ---------------------------------------------------------------------------
+
+/// Required string parameter (non-empty).
+fn p_req<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::validation(format!("Missing or empty parameter: {key}")))
+}
+
+/// Optional string parameter; empty counts as absent.
+fn p_opt(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Limit parameter: default 100, clamped to 1..=500.
+fn p_limit(params: &Value) -> i64 {
+    params
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100)
+        .clamp(1, 500)
+}
+
+fn p_offset(params: &Value) -> i64 {
+    params
+        .get("offset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// Primary active endpoint id for a CI (the job's endpoint when the
+/// caller did not name one). None when the CI has no active endpoint.
+fn primary_endpoint_id(conn: &Connection, ci_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM device_endpoints WHERE ci_id = ?1 AND state = 'active' ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+        params![ci_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// The GIVEN `RelayJob` shape for a stored job row. The row's
+/// `status` is the GIVEN `state`; the row id is both GIVEN `id` and
+/// `jobId`; `completedAt` is the row's `finished_at`.
+fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
+    json!({
+        "id": row.id,
+        "jobId": row.id,
+        "capability": row.capability,
+        "state": row.status,
+        "targetCiId": row.ci_id,
+        "endpointId": primary_endpoint_id(&engine.conn, &row.ci_id),
+        "groupId": row.group_id,
+        "changeId": row.change_id,
+        "idempotencyKey": row.idempotency_key,
+        "failureKind": row.failure_kind,
+        "failureCode": row.failure_code,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+        "completedAt": row.finished_at,
+    })
+}
+
+/// `relay.health` — the GIVEN `RelayHealth` shape. Worker state is
+/// mapped from the supervisor: ready (fresh heartbeat) -> running,
+/// ready (stale heartbeat) -> unresponsive, not-started -> stopped,
+/// degraded -> degraded, down with a missing runtime ->
+/// not-installed, down otherwise -> stopped. `version` is omitted:
+/// the worker reports no version on the protocol. `venvReady` is
+/// reported only when the packaged venv python exists (true); with
+/// a system python there is no venv to report on, so the field is
+/// omitted rather than misreported.
+pub fn rpc_health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.health", Some(PERM_RELAY_READ))?;
+    let view = {
+        let mut sup = match engine.relay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        sup.health_view(engine)
+    };
+    let worker_state = match view["state"].as_str().unwrap_or("") {
+        "ready" => {
+            let stale = view["detail"]
+                .as_str()
+                .map(|d| d.contains("heartbeat is stale"))
+                .unwrap_or(false);
+            if stale {
+                "unresponsive"
+            } else {
+                "running"
+            }
+        }
+        "not-started" => "stopped",
+        "degraded" => "degraded",
+        "down" if view["runtime"].as_str() == Some("relay-runtime-not-installed") => {
+            "not-installed"
+        }
+        "down" => "stopped",
+        _ => "stopped",
+    };
+    let pid = view["worker"]["pid"].clone();
+    let python_path: Option<String> = {
+        let mut sup = match engine.relay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match sup.resolve_runtime(engine) {
+            Ok(r) => Some(r.python.to_string_lossy().into_owned()),
+            Err(_) => None,
+        }
+    };
+    let venv_python = engine
+        .data_dir
+        .join("relay-venv")
+        .join("bin")
+        .join("python");
+    let venv_ready = if venv_python.exists() {
+        Some(true)
+    } else {
+        None
+    };
+    let active: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM relay_jobs WHERE status IN ('created','validated','dispatched','acknowledged','running','evaluated')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let total: i64 = engine
+        .conn
+        .query_row("SELECT COUNT(*) FROM relay_jobs", [], |r| r.get(0))
+        .map_err(ApiError::from)?;
+    let mut runtime = json!({
+        "state": view["runtime"],
+    });
+    if let Some(p) = python_path {
+        runtime["pythonPath"] = json!(p);
+    }
+    if let Some(v) = venv_ready {
+        runtime["venvReady"] = json!(v);
+    }
+    Ok(json!({
+        "worker": {"state": worker_state, "pid": pid},
+        "runtime": runtime,
+        "jobs": {"active": active, "total": total},
+    }))
+}
+
+/// `relay.job.submit` — direct (non-workflow) submission. The
+/// caller needs `relay:submit`; a change-linked submit ALSO needs
+/// `itsm.change:execute` (W2: the delegation rule applies at
+/// dispatch, not only in the workflow step). The heavy lifting
+/// (capability, lab-only, concurrency, change-state, idempotency,
+/// dispatch, evaluation) lives in `submit_job_inner`; this wrapper
+/// only maps params and re-shapes the result to the GIVEN `RelayJob`.
+pub fn rpc_job_submit(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.job.submit", Some(PERM_RELAY_SUBMIT))?;
+    let capability = p_req(params, "capability")?.to_string();
+    let mut target_ci_ids: Vec<String> = Vec::new();
+    if let Some(ci) = p_opt(params, "targetCiId") {
+        target_ci_ids.push(ci);
+    }
+    if let Some(arr) = params.get("targetCiIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() {
+                    target_ci_ids.push(s.to_string());
+                }
+            }
+        }
+    }
+    let change_id = p_opt(params, "changeId");
+    if change_id.is_some() && !ctx.has("itsm.change:execute") {
+        return Err(ApiError::denied(
+            "relay.job.submit with a changeId needs itsm.change:execute as well as relay:submit (W2 delegated execution authorization, fail-closed)",
+        ));
+    }
+    // D7: a job can be linked to a waiting workflow instance
+    // (workflowInstanceId) so its result is delivered as a
+    // `relay-job-result` signal to that instance (finish_job calls
+    // signal_workflow_instance). The link is validated up front,
+    // fail-closed: the instance must exist AND be waiting right
+    // now — the submit is synchronous and the engine is
+    // single-threaded, so an instance that is not waiting at submit
+    // time cannot become waiting before the job finishes, and the
+    // signal would silently never land. (relay:submit is
+    // Admin-only in the v18 grants, and Admin already holds the
+    // workflow permissions, so no extra permission check applies.)
+    let workflow_instance_id = p_opt(params, "workflowInstanceId");
+    if let Some(inst_id) = &workflow_instance_id {
+        let status: Option<String> = engine
+            .conn
+            .query_row(
+                "SELECT status FROM workflow_instances WHERE id = ?1",
+                params![inst_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        match status.as_deref() {
+            Some("waiting") => {}
+            Some(other) => {
+                return Err(ApiError::validation(format!(
+                    "relay.job.submit with workflowInstanceId '{inst_id}' needs a waiting instance (it is '{other}'); job results are delivered as signals only to a waiting instance"
+                )));
+            }
+            None => {
+                return Err(ApiError::validation(format!(
+                    "relay.job.submit workflowInstanceId '{inst_id}' names no workflow instance"
+                )));
+            }
+        }
+    }
+    let out = submit_job_inner(
+        engine,
+        &ctx,
+        SubmitRequest {
+            capability,
+            target_ci_ids,
+            endpoint_id: p_opt(params, "endpointId"),
+            group_id: p_opt(params, "groupId"),
+            change_id,
+            workflow_instance_id,
+            step_ref: p_opt(params, "stepRef"),
+            idempotency_key: p_opt(params, "idempotencyKey"),
+            expires_at: p_opt(params, "expiresAt"),
+        },
+    )?;
+    let job_id = out
+        .get("jobId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let row = load_job(&engine.conn, &job_id)?
+        .ok_or_else(|| ApiError::unknown("relay job vanished after submit"))?;
+    Ok(job_public_json(engine, &row))
+}
+
+/// `relay.job.get` — the GIVEN `RelayJobDetail` shape. Targets come
+/// from the stored result document when the job finished; before
+/// that, one pending target per target CI is synthesized (never
+/// invented results). Events come from the outbox (the job's own
+/// lifecycle events), with the GIVEN `eventType` / `createdAt`
+/// fields (the UI tolerates `type` / `at` aliases, but the engine
+/// emits the canonical names).
+pub fn rpc_job_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.job.get", Some(PERM_RELAY_READ))?;
+    let job_id = p_req(params, "jobId").or_else(|_| p_req(params, "id"))?;
+    let row = load_job(&engine.conn, job_id)?
+        .ok_or_else(|| ApiError::validation(format!("Relay job not found: {job_id}")))?;
+    let result: Value = serde_json::from_str(&row.result_json).unwrap_or(json!({}));
+    let mut targets: Vec<Value> = Vec::new();
+    if let Some(arr) = result.get("targets").and_then(|v| v.as_array()) {
+        for t in arr {
+            let ci = t.get("ciId").and_then(|v| v.as_str()).unwrap_or("");
+            let evidence: Vec<String> = t
+                .get("evidenceIds")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            targets.push(json!({
+                "ciId": ci,
+                "status": t.get("status").and_then(|v| v.as_str()).unwrap_or("failed"),
+                "failureKind": t.get("failureKind").cloned().unwrap_or(Value::Null),
+                "failureCode": t.get("failureCode").cloned().unwrap_or(Value::Null),
+                "evidenceRefs": evidence,
+                "timing": {"startedAt": row.started_at, "completedAt": row.finished_at, "durationMs": Value::Null},
+                "summary": t.get("summary").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    if targets.is_empty() {
+        let cis: Vec<String> = serde_json::from_str(&row.target_ci_ids_json).unwrap_or_default();
+        for ci in cis {
+            targets.push(json!({
+                "ciId": ci,
+                "status": row.status,
+                "failureKind": row.failure_kind,
+                "failureCode": row.failure_code,
+                "evidenceRefs": [],
+                "timing": {"startedAt": row.started_at, "completedAt": row.finished_at, "durationMs": Value::Null},
+                "summary": Value::Null,
+            }));
+        }
+    }
+    let mut stmt = engine.conn.prepare(
+        "SELECT event_type, occurred_at, payload_json FROM itsm_outbox WHERE entity_type = 'relay_job' AND entity_id = ?1 ORDER BY aggregate_sequence ASC",
+    )?;
+    let event_rows = stmt
+        .query_map(params![job_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut events: Vec<Value> = Vec::new();
+    for er in event_rows {
+        let (event_type, occurred_at, payload_json) = er.map_err(ApiError::from)?;
+        let detail: Value = serde_json::from_str(&payload_json).unwrap_or(json!({}));
+        events.push(json!({"eventType": event_type, "createdAt": occurred_at, "detail": detail}));
+    }
+    Ok(json!({
+        "job": job_public_json(engine, &row),
+        "targets": targets,
+        "events": events,
+    }))
+}
+
+/// `relay.job.list` — the GIVEN `{ jobs, total }` shape. Filters:
+/// `groupId`, `ciId`, `state` (alias `status`). `total` counts all
+/// matches, ignoring limit/offset.
+pub fn rpc_job_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.job.list", Some(PERM_RELAY_READ))?;
+    let limit = p_limit(params);
+    let offset = p_offset(params);
+    let group_id = p_opt(params, "groupId");
+    let ci_id = p_opt(params, "ciId");
+    let state = p_opt(params, "state").or_else(|| p_opt(params, "status"));
+    let mut conds: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if let Some(g) = &group_id {
+        conds.push("group_id = ?".to_string());
+        args.push(g.clone());
+    }
+    if let Some(c) = &ci_id {
+        conds.push("ci_id = ?".to_string());
+        args.push(c.clone());
+    }
+    if let Some(s) = &state {
+        conds.push("status = ?".to_string());
+        args.push(s.clone());
+    }
+    let where_sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    let total: i64 = engine
+        .conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM relay_jobs{where_sql}"),
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let mut stmt = engine.conn.prepare(&format!(
+        "SELECT {JOB_COLS} FROM relay_jobs{where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    ))?;
+    let mut query_args: Vec<rusqlite::types::Value> = args
+        .iter()
+        .map(|a| rusqlite::types::Value::Text(a.clone()))
+        .collect();
+    query_args.push(rusqlite::types::Value::Integer(limit));
+    query_args.push(rusqlite::types::Value::Integer(offset));
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(query_args.iter()), job_row_from)
+        .map_err(ApiError::from)?;
+    let mut jobs: Vec<Value> = Vec::new();
+    for r in rows {
+        jobs.push(job_public_json(engine, &r.map_err(ApiError::from)?));
+    }
+    Ok(json!({"jobs": jobs, "total": total}))
+}
+
+/// `relay.job.cancel` — best-effort cancel line to a live worker,
+/// then the terminal transition. A cancel that arrives after the
+/// job reached a terminal state is a no-op returning the job as-is
+/// (Relay Design §6). Emits `cancel_requested` + `cancelled` + the
+/// credential-lease revocation in one transaction, audits, and
+/// signals a waiting workflow instance (the outcome arrives as a
+/// signal, never a trigger hop).
+pub fn rpc_job_cancel(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.job.cancel", Some(PERM_RELAY_SUBMIT))?;
+    let job_id = p_req(params, "jobId").or_else(|_| p_req(params, "id"))?;
+    let reason = p_req(params, "reason")?.to_string();
+    let row = load_job(&engine.conn, job_id)?
+        .ok_or_else(|| ApiError::validation(format!("Relay job not found: {job_id}")))?;
+    if is_terminal_status(&row.status) {
+        return Ok(job_public_json(engine, &row));
+    }
+    {
+        let mut sup = match engine.relay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        sup.send_cancel(&row.id);
+    }
+    let job_o = row.clone_for_event();
+    let actor_o = ctx.clone();
+    let reason_o = reason.clone();
+    in_tx(engine, |engine| {
+        emit_relay_event(
+            &engine.conn,
+            RELAY_JOB_CANCEL_REQUESTED,
+            "relay_job",
+            &job_o.id,
+            &job_o.id,
+            &actor_o,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id, "reason": reason_o}),
+        )?;
+        transition_job(
+            &engine.conn,
+            &job_o,
+            "cancelled",
+            &actor_o,
+            RELAY_JOB_CANCELLED,
+            json!({"jobId": job_o.id, "capability": job_o.capability, "ciId": job_o.ci_id, "groupId": job_o.group_id, "reason": reason_o}),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )?;
+        revoke_lease(&engine.conn, &job_o, &actor_o)?;
+        Ok(())
+    })?;
+    let finished = load_job(&engine.conn, &row.id)?
+        .ok_or_else(|| ApiError::unknown("relay job vanished after cancel"))?;
+    if let Some(instance_id) = &finished.workflow_instance_id {
+        let _ = signal_workflow_instance(engine, instance_id, &finished);
+    }
+    Ok(job_public_json(engine, &finished))
+}
+
+// ---------------------------------------------------------------------------
+// Groups + nodes
+// ---------------------------------------------------------------------------
+
+/// The GIVEN `RelayGroup` shape. `memberCount` counts member CIs;
+/// `memberNodeIds` lists those CI ids (the group's members ARE its
+/// devices — `relay_group_members` links group to CI; the `relays`
+/// table holds the enrolled worker nodes, which are a different
+/// population and are listed by `relay.node.list`).
+fn group_public_json(engine: &Engine, group_id: &str) -> Result<Value, ApiError> {
+    let row = engine
+        .conn
+        .query_row(
+            "SELECT id, name, rollout_stage, lab_only, state, created_at, updated_at FROM relay_groups WHERE id = ?1",
+            params![group_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Relay group not found: {group_id}")))?;
+    let (id, name, rollout_stage, lab_only, state, created_at, updated_at) = row;
+    let mut stmt = engine.conn.prepare(
+        "SELECT ci_id FROM relay_group_members WHERE group_id = ?1 ORDER BY assigned_at ASC",
+    )?;
+    let members = stmt
+        .query_map(params![group_id], |r| r.get::<_, String>(0))
+        .map_err(ApiError::from)?;
+    let mut member_ids: Vec<String> = Vec::new();
+    for m in members {
+        member_ids.push(m.map_err(ApiError::from)?);
+    }
+    Ok(json!({
+        "id": id,
+        "name": name,
+        "rolloutStage": rollout_stage,
+        "labOnly": lab_only == 1,
+        "state": state,
+        "memberCount": member_ids.len(),
+        "memberNodeIds": member_ids,
+        "createdAt": created_at,
+        "updatedAt": updated_at,
+    }))
+}
+
+fn load_group_state(engine: &Engine, group_id: &str) -> Result<String, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT state FROM relay_groups WHERE id = ?1",
+            params![group_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Relay group not found: {group_id}")))
+}
+
+/// `relay.group.create` — Admin only (`relay:manage`). The group
+/// starts `active`. `labOnly` is a plain boolean: only a lab-only
+/// group may ever receive jobs (enforced at submit, fail-closed).
+pub fn rpc_group_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.group.create", Some(PERM_RELAY_MANAGE))?;
+    let name = p_req(params, "name")?.to_string();
+    if name.len() > 128 {
+        return Err(ApiError::validation(
+            "Relay group name must be at most 128 characters",
+        ));
+    }
+    let rollout_stage = p_opt(params, "rolloutStage").unwrap_or_else(|| "canary".to_string());
+    if !["canary", "site", "region"].contains(&rollout_stage.as_str()) {
+        return Err(ApiError::validation(format!(
+            "rolloutStage must be canary, site, or region (got '{rollout_stage}')"
+        )));
+    }
+    let lab_only = params
+        .get("labOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let site = p_opt(params, "site");
+    let description = p_opt(params, "description").unwrap_or_default();
+    let id = new_id("grp");
+    let now = now_str();
+    let id_o = id.clone();
+    let name_o = name.clone();
+    let stage_o = rollout_stage.clone();
+    let lab_o = if lab_only { 1 } else { 0 };
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relay_groups(id, name, site, description, rollout_stage, lab_only, state, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?7, ?8)",
+                params![id_o, name_o, site, description, stage_o, lab_o, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_GROUP_CREATED,
+            "relay_group",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"groupId": id_o, "rolloutStage": stage_o, "labOnly": lab_only, "state": "active"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.group.create",
+            &id_o,
+            "success",
+            &format!("relay group created (rollout_stage {stage_o}, lab_only {lab_only})"),
+        )?;
+        Ok(())
+    })?;
+    group_public_json(engine, &id)
+}
+
+/// `relay.group.list` — bare array (the UI assumes this shape).
+pub fn rpc_group_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.group.list", Some(PERM_RELAY_READ))?;
+    let state = p_opt(params, "state");
+    let mut stmt = engine.conn.prepare(
+        "SELECT id FROM relay_groups WHERE (?1 IS NULL OR state = ?1) ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![state], |r| r.get::<_, String>(0))
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        out.push(group_public_json(engine, &r.map_err(ApiError::from)?)?);
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.group.get`.
+pub fn rpc_group_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.group.get", Some(PERM_RELAY_READ))?;
+    let group_id = p_req(params, "groupId").or_else(|_| p_req(params, "id"))?;
+    group_public_json(engine, group_id)
+}
+
+/// `relay.group.addMember` — Admin only. One group per device
+/// (UNIQUE(ci_id) on the members table): a CI already in another
+/// group is refused, never silently moved.
+pub fn rpc_group_add_member(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.group.addMember", Some(PERM_RELAY_MANAGE))?;
+    let group_id = p_req(params, "groupId")?.to_string();
+    let ci_id = p_req(params, "ciId")?.to_string();
+    let state = load_group_state(engine, &group_id)?;
+    if state == "revoked" {
+        return Err(ApiError::validation(format!(
+            "Relay group '{group_id}' is revoked; members cannot be added"
+        )));
+    }
+    if !ci_exists(&engine.conn, &ci_id)? {
+        return Err(ApiError::validation(format!(
+            "CI not found: {ci_id} (relay group members must be real CMDB CIs)"
+        )));
+    }
+    let other: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT group_id FROM relay_group_members WHERE ci_id = ?1",
+            params![ci_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(g) = other {
+        if g != group_id {
+            return Err(ApiError::validation(format!(
+                "CI '{ci_id}' already belongs to Relay group '{g}' (one group per device); remove it there first"
+            )));
+        }
+        return group_public_json(engine, &group_id);
+    }
+    let gid_o = group_id.clone();
+    let ci_o = ci_id.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relay_group_members(group_id, ci_id, assigned_by, assigned_at) VALUES (?1, ?2, ?3, ?4)",
+                params![gid_o, ci_o, ctx_o.username, now_str()],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_GROUP_MEMBER_ADDED,
+            "relay_group",
+            &gid_o,
+            &gid_o,
+            &ctx_o,
+            json!({"groupId": gid_o, "ciId": ci_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.group.addMember",
+            &gid_o,
+            "success",
+            &format!("CI {ci_o} added to relay group"),
+        )?;
+        Ok(())
+    })?;
+    group_public_json(engine, &group_id)
+}
+
+/// `relay.group.removeMember` — Admin only.
+pub fn rpc_group_remove_member(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx =
+        engine.require_session(params, "relay.group.removeMember", Some(PERM_RELAY_MANAGE))?;
+    let group_id = p_req(params, "groupId")?.to_string();
+    let ci_id = p_req(params, "ciId")?.to_string();
+    let _ = load_group_state(engine, &group_id)?;
+    let gid_o = group_id.clone();
+    let ci_o = ci_id.clone();
+    let ctx_o = ctx.clone();
+    let removed = in_tx(engine, |engine| {
+        let removed = engine
+            .conn
+            .execute(
+                "DELETE FROM relay_group_members WHERE group_id = ?1 AND ci_id = ?2",
+                params![gid_o, ci_o],
+            )
+            .map_err(ApiError::from)?;
+        if removed == 0 {
+            return Err(ApiError::validation(format!(
+                "CI '{ci_o}' is not a member of relay group '{gid_o}'"
+            )));
+        }
+        emit_relay_event(
+            &engine.conn,
+            RELAY_GROUP_MEMBER_REMOVED,
+            "relay_group",
+            &gid_o,
+            &gid_o,
+            &ctx_o,
+            json!({"groupId": gid_o, "ciId": ci_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.group.removeMember",
+            &gid_o,
+            "success",
+            &format!("CI {ci_o} removed from relay group"),
+        )?;
+        Ok(removed)
+    })?;
+    let _ = removed;
+    group_public_json(engine, &group_id)
+}
+
+/// Set a group's state: the state change, the `group_updated`
+/// event, the audit row — and, for a suspension, the `suspended`
+/// event too — all in ONE transaction (the event mandate).
+fn set_group_state(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    group_id: &str,
+    new_state: &str,
+    action: &str,
+    extra_event: Option<&str>,
+) -> Result<(), ApiError> {
+    let gid_o = group_id.to_string();
+    let state_o = new_state.to_string();
+    let ctx_o = ctx.clone();
+    let action_o = action.to_string();
+    let extra_o = extra_event.map(|s| s.to_string());
+    in_tx(engine, |engine| {
+        if let Some(ev) = &extra_o {
+            emit_relay_event(
+                &engine.conn,
+                ev,
+                "relay_group",
+                &gid_o,
+                &gid_o,
+                &ctx_o,
+                json!({"groupId": gid_o, "state": state_o}),
+            )?;
+        }
+        engine
+            .conn
+            .execute(
+                "UPDATE relay_groups SET state = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![state_o, ctx_o.username, now_str(), gid_o],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_GROUP_UPDATED,
+            "relay_group",
+            &gid_o,
+            &gid_o,
+            &ctx_o,
+            json!({"groupId": gid_o, "state": state_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            &action_o,
+            &gid_o,
+            "success",
+            &format!("relay group state -> {state_o}"),
+        )?;
+        Ok(())
+    })
+}
+
+/// `relay.group.suspend` — Admin only. A suspended group refuses
+/// new jobs (submit requires an active group) but keeps its members.
+pub fn rpc_group_suspend(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.group.suspend", Some(PERM_RELAY_MANAGE))?;
+    let group_id = p_req(params, "groupId")?.to_string();
+    let state = load_group_state(engine, &group_id)?;
+    if state == "revoked" {
+        return Err(ApiError::validation(format!(
+            "Relay group '{group_id}' is revoked and cannot be suspended"
+        )));
+    }
+    if state == "suspended" {
+        return group_public_json(engine, &group_id);
+    }
+    set_group_state(
+        engine,
+        &ctx,
+        &group_id,
+        "suspended",
+        "relay.group.suspend",
+        Some(RELAY_SUSPENDED),
+    )?;
+    group_public_json(engine, &group_id)
+}
+
+/// `relay.group.revoke` — Admin only. Terminal: a revoked group
+/// refuses new members and new jobs.
+pub fn rpc_group_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.group.revoke", Some(PERM_RELAY_MANAGE))?;
+    let group_id = p_req(params, "groupId")?.to_string();
+    let state = load_group_state(engine, &group_id)?;
+    if state == "revoked" {
+        return group_public_json(engine, &group_id);
+    }
+    set_group_state(
+        engine,
+        &ctx,
+        &group_id,
+        "revoked",
+        "relay.group.revoke",
+        None,
+    )?;
+    group_public_json(engine, &group_id)
+}
+
+// ---------------------------------------------------------------------------
+// Nodes (`relays` table)
+// ---------------------------------------------------------------------------
+
+/// The GIVEN `RelayNode` shape. There is no per-node capability
+/// column in v18, so `capabilities` is always the empty list (never
+/// invented); a node's last heartbeat is null until it checks in.
+fn node_public_json(
+    id: String,
+    display_name: String,
+    state: String,
+    group_id: Option<String>,
+    last_heartbeat: Option<String>,
+    version: String,
+    created_at: String,
+) -> Value {
+    json!({
+        "id": id,
+        "name": display_name,
+        "state": state,
+        "groupId": group_id,
+        "lastHeartbeat": last_heartbeat,
+        "version": if version.is_empty() { Value::Null } else { json!(version) },
+        "capabilities": [],
+        "createdAt": created_at,
+    })
+}
+
+fn load_node(engine: &Engine, node_id: &str) -> Result<Value, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at FROM relays WHERE id = ?1",
+            params![node_id],
+            |r| {
+                Ok(node_public_json(
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Relay node not found: {node_id}")))
+}
+
+/// `relay.node.register` — Admin only. The node starts `enrolled`
+/// (it has never checked in, so `lastHeartbeat` is null).
+pub fn rpc_node_register(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.node.register", Some(PERM_RELAY_MANAGE))?;
+    let group_id = p_req(params, "groupId")?.to_string();
+    let _ = load_group_state(engine, &group_id)?;
+    let display_name = p_opt(params, "displayName")
+        .or_else(|| p_opt(params, "name"))
+        .ok_or_else(|| ApiError::validation("Missing or empty parameter: displayName"))?;
+    if display_name.len() > 128 {
+        return Err(ApiError::validation(
+            "Relay node name must be at most 128 characters",
+        ));
+    }
+    let identity_ref = p_opt(params, "identityRef").unwrap_or_default();
+    let version = p_opt(params, "version").unwrap_or_default();
+    let id = new_id("node");
+    let now = now_str();
+    let id_o = id.clone();
+    let gid_o = group_id.clone();
+    let name_o = display_name.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relays(id, group_id, display_name, identity_ref, state, version, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, 'enrolled', ?5, ?6, ?7, ?6, ?7)",
+                params![id_o, gid_o, name_o, identity_ref, version, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_NODE_ENROLLED,
+            "relay_node",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"relayNodeId": id_o, "groupId": gid_o, "state": "enrolled"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.node.register",
+            &id_o,
+            "success",
+            "relay node enrolled",
+        )?;
+        Ok(())
+    })?;
+    load_node(engine, &id)
+}
+
+/// `relay.node.list` — bare array (the UI assumes this shape).
+pub fn rpc_node_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.node.list", Some(PERM_RELAY_READ))?;
+    let group_id = p_opt(params, "groupId");
+    let state = p_opt(params, "state");
+    let mut stmt = engine.conn.prepare(
+        "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at FROM relays WHERE (?1 IS NULL OR group_id = ?1) AND (?2 IS NULL OR state = ?2) ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![group_id, state], |r| {
+            Ok(node_public_json(
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.node.get`.
+pub fn rpc_node_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.node.get", Some(PERM_RELAY_READ))?;
+    let node_id = p_req(params, "nodeId").or_else(|_| p_req(params, "id"))?;
+    load_node(engine, node_id)
+}
+
+fn set_node_state(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    node_id: &str,
+    new_state: &str,
+    event_type: &str,
+    action: &str,
+) -> Result<Value, ApiError> {
+    let current: String = engine
+        .conn
+        .query_row(
+            "SELECT state FROM relays WHERE id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Relay node not found: {node_id}")))?;
+    if current == "revoked" {
+        return Err(ApiError::validation(format!(
+            "Relay node '{node_id}' is revoked and cannot change state"
+        )));
+    }
+    if current == new_state {
+        return load_node(engine, node_id);
+    }
+    let id_o = node_id.to_string();
+    let state_o = new_state.to_string();
+    let event_o = event_type.to_string();
+    let action_o = action.to_string();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE relays SET state = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![state_o, ctx_o.username, now_str(), id_o],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            &event_o,
+            "relay_node",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"relayNodeId": id_o, "state": state_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            &action_o,
+            &id_o,
+            "success",
+            &format!("relay node state -> {state_o}"),
+        )?;
+        Ok(())
+    })?;
+    load_node(engine, node_id)
+}
+
+/// `relay.node.suspend` — Admin only. A suspended node is not
+/// dispatched to (it holds no jobs in Step 16 — the local worker is
+/// the only executor — but the state is recorded honestly).
+pub fn rpc_node_suspend(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.node.suspend", Some(PERM_RELAY_MANAGE))?;
+    let node_id = p_req(params, "nodeId").or_else(|_| p_req(params, "id"))?;
+    // The suspension event is the shared relay suspended event;
+    // there is no separate node.suspended event in v18.
+    set_node_state(
+        engine,
+        &ctx,
+        node_id,
+        "suspended",
+        RELAY_SUSPENDED,
+        "relay.node.suspend",
+    )
+}
+
+/// `relay.node.revoke` — Admin only. Terminal.
+pub fn rpc_node_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.node.revoke", Some(PERM_RELAY_MANAGE))?;
+    let node_id = p_req(params, "nodeId").or_else(|_| p_req(params, "id"))?;
+    set_node_state(
+        engine,
+        &ctx,
+        node_id,
+        "revoked",
+        RELAY_NODE_REVOKED,
+        "relay.node.revoke",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Host keys (`relay_host_keys`)
+// ---------------------------------------------------------------------------
+
+/// The GIVEN `RelayHostKey` shape. The table holds no host column —
+/// the host is the linked endpoint's address (a host key is trusted
+/// FOR an endpoint, never for a bare hostname).
+fn hostkey_public_json(
+    id: String,
+    endpoint_id: String,
+    host: String,
+    fingerprint: String,
+    algorithm: String,
+    trusted_by: String,
+    trusted_at: String,
+) -> Value {
+    json!({
+        "id": id,
+        "host": host,
+        "fingerprint": fingerprint,
+        "algorithm": algorithm,
+        "trustedBy": trusted_by,
+        "trustedAt": trusted_at,
+        "endpointId": endpoint_id,
+    })
+}
+
+fn load_hostkey(engine: &Engine, key_id: &str) -> Result<Value, ApiError> {
+    let row = engine
+        .conn
+        .query_row(
+            "SELECT h.id, h.endpoint_id, h.fingerprint, h.algorithm, h.created_by, h.created_at, e.address FROM relay_host_keys h LEFT JOIN device_endpoints e ON e.id = h.endpoint_id WHERE h.id = ?1",
+            params![key_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Host key not found: {key_id}")))?;
+    let (id, endpoint_id, fingerprint, algorithm, trusted_by, trusted_at, address) = row;
+    Ok(hostkey_public_json(
+        id,
+        endpoint_id,
+        address.unwrap_or_default(),
+        fingerprint,
+        algorithm,
+        trusted_by,
+        trusted_at,
+    ))
+}
+
+/// Resolve the endpoint a host-key trust is for: the caller's
+/// `endpointId` when given (validated), else the primary active
+/// endpoint whose address is the given host. A host with no endpoint
+/// is refused — a key is trusted for an endpoint, and trusting a
+/// key for a host the engine has no endpoint for would leave the
+/// trust unusable (the worker checks the key per endpoint).
+fn resolve_hostkey_endpoint(
+    engine: &Engine,
+    host: &str,
+    endpoint_id: Option<String>,
+) -> Result<(String, String), ApiError> {
+    if let Some(ep) = endpoint_id {
+        let address: Option<String> = engine
+            .conn
+            .query_row(
+                "SELECT address FROM device_endpoints WHERE id = ?1",
+                params![ep],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        return match address {
+            Some(a) => Ok((ep, a)),
+            None => Err(ApiError::validation(format!("Endpoint not found: {ep}"))),
+        };
+    }
+    engine
+        .conn
+        .query_row(
+            "SELECT id, address FROM device_endpoints WHERE address = ?1 AND state = 'active' ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+            params![host],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "No endpoint exists for host '{host}': pass endpointId, or create the endpoint with relay.endpoint.create first (a host key is trusted for an endpoint, never for a bare hostname)"
+            ))
+        })
+}
+
+fn valid_fingerprint(fp: &str) -> bool {
+    !fp.is_empty()
+        && fp.len() <= 128
+        && !fp.chars().any(|c| c.is_whitespace())
+        && (fp.starts_with("SHA256:") || fp.chars().all(|c| c.is_ascii_hexdigit() || c == ':'))
+}
+
+/// `relay.hostkey.trust` — Admin only, via the dedicated
+/// `relay:hostkey_trust` permission (NOT `relay:manage`: trusting a
+/// host key is a security decision of its own). Type-to-confirm in
+/// the UI: the fingerprint must be typed exactly; a host key is
+/// never auto-accepted. Trusting an already-trusted identical key
+/// for the endpoint returns the existing row (idempotent).
+pub fn rpc_hostkey_trust(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.hostkey.trust",
+        Some(PERM_RELAY_HOSTKEY_TRUST),
+    )?;
+    let host = p_req(params, "host")?.trim().to_string();
+    let fingerprint = p_req(params, "fingerprint")?.trim().to_string();
+    if !valid_fingerprint(&fingerprint) {
+        return Err(ApiError::validation(
+            "fingerprint must be a SHA256:<base64> or hex (optionally colon-separated) fingerprint with no whitespace",
+        ));
+    }
+    let algorithm = p_opt(params, "algorithm").unwrap_or_else(|| "ssh-ed25519".to_string());
+    let (endpoint_id, _address) =
+        resolve_hostkey_endpoint(engine, &host, p_opt(params, "endpointId"))?;
+    let existing: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT id FROM relay_host_keys WHERE endpoint_id = ?1 AND fingerprint = ?2 AND state = 'trusted'",
+            params![endpoint_id, fingerprint],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(id) = existing {
+        return load_hostkey(engine, &id);
+    }
+    let id = new_id("hk");
+    let now = now_str();
+    let id_o = id.clone();
+    let ep_o = endpoint_id.clone();
+    let fp_o = fingerprint.clone();
+    let alg_o = algorithm.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relay_host_keys(id, endpoint_id, fingerprint, algorithm, state, created_by, created_at) VALUES (?1, ?2, ?3, ?4, 'trusted', ?5, ?6)",
+                params![id_o, ep_o, fp_o, alg_o, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_HOST_KEY_TRUSTED,
+            "endpoint",
+            &ep_o,
+            &ep_o,
+            &ctx_o,
+            json!({"endpointId": ep_o, "fingerprint": fp_o, "algorithm": alg_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.hostkey.trust",
+            &id_o,
+            "success",
+            &format!("host key trusted for endpoint {ep_o} (fingerprint {fp_o})"),
+        )?;
+        Ok(())
+    })?;
+    load_hostkey(engine, &id)
+}
+
+/// `relay.hostkey.list` — bare array (the UI assumes this shape).
+/// Trusted keys only; revoked keys are gone from the trust list
+/// (they remain rows, queryable by id, but are never trusted).
+pub fn rpc_hostkey_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.hostkey.list", Some(PERM_RELAY_READ))?;
+    let host = p_opt(params, "host");
+    let endpoint_id = p_opt(params, "endpointId");
+    let mut stmt = engine.conn.prepare(
+        "SELECT h.id, h.endpoint_id, h.fingerprint, h.algorithm, h.created_by, h.created_at, e.address FROM relay_host_keys h LEFT JOIN device_endpoints e ON e.id = h.endpoint_id WHERE h.state = 'trusted' AND (?1 IS NULL OR e.address = ?1) AND (?2 IS NULL OR h.endpoint_id = ?2) ORDER BY h.created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![host, endpoint_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        let (id, ep, fp, alg, by, at, address) = r.map_err(ApiError::from)?;
+        out.push(hostkey_public_json(
+            id,
+            ep,
+            address.unwrap_or_default(),
+            fp,
+            alg,
+            by,
+            at,
+        ));
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.hostkey.rotate` — Admin only (`relay:hostkey_trust`).
+/// Revokes the old trusted key for the endpoint and trusts the new
+/// fingerprint in the same transaction. The old key is revoked,
+/// never deleted: revocation is audit history.
+pub fn rpc_hostkey_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.hostkey.rotate",
+        Some(PERM_RELAY_HOSTKEY_TRUST),
+    )?;
+    let fingerprint = p_req(params, "fingerprint")?.trim().to_string();
+    if !valid_fingerprint(&fingerprint) {
+        return Err(ApiError::validation(
+            "fingerprint must be a SHA256:<base64> or hex (optionally colon-separated) fingerprint with no whitespace",
+        ));
+    }
+    let algorithm = p_opt(params, "algorithm").unwrap_or_else(|| "ssh-ed25519".to_string());
+    let old_id: Option<String> = match p_opt(params, "id").or_else(|| p_opt(params, "hostKeyId")) {
+        Some(id) => {
+            let state: Option<String> = engine
+                .conn
+                .query_row(
+                    "SELECT state FROM relay_host_keys WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?;
+            match state.as_deref() {
+                Some("trusted") => Some(id),
+                Some(_) => {
+                    return Err(ApiError::validation(format!(
+                        "Host key '{id}' is not trusted (cannot rotate a revoked key)"
+                    )))
+                }
+                None => return Err(ApiError::validation(format!("Host key not found: {id}"))),
+            }
+        }
+        None => {
+            let endpoint_id = p_req(params, "endpointId")?;
+            let found: Option<String> = engine
+                .conn
+                .query_row(
+                    "SELECT id FROM relay_host_keys WHERE endpoint_id = ?1 AND state = 'trusted' ORDER BY created_at DESC LIMIT 1",
+                    params![endpoint_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?;
+            Some(found.ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Endpoint '{endpoint_id}' has no trusted host key to rotate"
+                ))
+            })?)
+        }
+    };
+    let old_id = old_id.unwrap();
+    let (endpoint_id, old_fp): (String, String) = engine
+        .conn
+        .query_row(
+            "SELECT endpoint_id, fingerprint FROM relay_host_keys WHERE id = ?1",
+            params![old_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(ApiError::from)?;
+    if old_fp == fingerprint {
+        return load_hostkey(engine, &old_id);
+    }
+    let id = new_id("hk");
+    let now = now_str();
+    let id_o = id.clone();
+    let old_o = old_id.clone();
+    let ep_o = endpoint_id.clone();
+    let fp_o = fingerprint.clone();
+    let alg_o = algorithm.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE relay_host_keys SET state = 'revoked', revoked_at = ?1, revoked_by = ?2 WHERE id = ?3",
+                params![now, ctx_o.username, old_o],
+            )
+            .map_err(ApiError::from)?;
+        engine
+            .conn
+            .execute(
+                "INSERT INTO relay_host_keys(id, endpoint_id, fingerprint, algorithm, state, created_by, created_at) VALUES (?1, ?2, ?3, ?4, 'trusted', ?5, ?6)",
+                params![id_o, ep_o, fp_o, alg_o, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_HOST_KEY_ROTATED,
+            "endpoint",
+            &ep_o,
+            &ep_o,
+            &ctx_o,
+            json!({"endpointId": ep_o, "fingerprint": fp_o, "algorithm": alg_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.hostkey.rotate",
+            &id_o,
+            "success",
+            &format!("host key rotated for endpoint {ep_o}"),
+        )?;
+        Ok(())
+    })?;
+    load_hostkey(engine, &id)
+}
+
+// ---------------------------------------------------------------------------
+// Evidence (`device_evidence`)
+// ---------------------------------------------------------------------------
+
+/// The GIVEN `RelayEvidence` shape for a list row (no content:
+/// content is fetched per artifact via `relay.evidence.get`, which
+/// enforces the 512 KiB inline limit).
+fn evidence_list_json(row: &EvidenceRow) -> Value {
+    json!({
+        "id": row.id,
+        "sha256": row.sha256,
+        "kind": row.kind,
+        "recordType": row.record_type,
+        "recordId": row.record_id,
+        "sizeBytes": row.size_bytes,
+        "content": Value::Null,
+        "requiresChunked": row.size_bytes > EVIDENCE_INLINE_MAX_BYTES as i64,
+        "redacted": row.redacted,
+        "createdAt": row.created_at,
+    })
+}
+
+/// `relay.evidence.list` — the GIVEN `{ evidence, total }` shape.
+pub fn rpc_evidence_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.evidence.list",
+        Some(PERM_RELAY_EVIDENCE_READ),
+    )?;
+    let limit = p_limit(params);
+    let offset = p_offset(params);
+    let record_type = p_opt(params, "recordType");
+    let record_id = p_opt(params, "recordId");
+    let job_id = p_opt(params, "jobId");
+    let mut conds: Vec<String> = vec!["deleted_at IS NULL".to_string()];
+    let mut args: Vec<String> = Vec::new();
+    if let Some(t) = &record_type {
+        conds.push("record_type = ?".to_string());
+        args.push(t.clone());
+    }
+    if let Some(r) = &record_id {
+        conds.push("record_id = ?".to_string());
+        args.push(r.clone());
+    }
+    if let Some(j) = &job_id {
+        conds.push("job_id = ?".to_string());
+        args.push(j.clone());
+    }
+    let where_sql = format!(" WHERE {}", conds.join(" AND "));
+    let total: i64 = engine
+        .conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM device_evidence{where_sql}"),
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let mut stmt = engine.conn.prepare(&format!(
+        "SELECT {EVIDENCE_COLS} FROM device_evidence{where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    ))?;
+    let mut query_args: Vec<rusqlite::types::Value> = args
+        .iter()
+        .map(|a| rusqlite::types::Value::Text(a.clone()))
+        .collect();
+    query_args.push(rusqlite::types::Value::Integer(limit));
+    query_args.push(rusqlite::types::Value::Integer(offset));
+    let rows = stmt
+        .query_map(
+            rusqlite::params_from_iter(query_args.iter()),
+            evidence_row_from,
+        )
+        .map_err(ApiError::from)?;
+    let mut evidence: Vec<Value> = Vec::new();
+    for r in rows {
+        evidence.push(evidence_list_json(&r.map_err(ApiError::from)?));
+    }
+    Ok(json!({"evidence": evidence, "total": total}))
+}
+
+/// `relay.evidence.get` — the GIVEN `RelayEvidence` shape.
+/// `content` is the artifact text for artifacts at or under 512 KiB
+/// and null when `requiresChunked` is true (fetch via
+/// `relay.evidence.getChunk`). A redacted artifact returns null
+/// content: the UI shows it as redacted and never renders raw
+/// secret material — and the chunked path refuses redacted
+/// artifacts for the same reason.
+pub fn rpc_evidence_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx =
+        engine.require_session(params, "relay.evidence.get", Some(PERM_RELAY_EVIDENCE_READ))?;
+    let evidence_id = p_req(params, "evidenceId").or_else(|_| p_req(params, "id"))?;
+    let row = load_evidence(&engine.conn, evidence_id)?
+        .ok_or_else(|| ApiError::validation(format!("Evidence not found: {evidence_id}")))?;
+    let mut out = evidence_list_json(&row);
+    if !row.redacted && row.size_bytes <= EVIDENCE_INLINE_MAX_BYTES as i64 {
+        let bytes = read_evidence_bytes(engine, &row)?;
+        out["content"] = json!(String::from_utf8_lossy(&bytes).into_owned());
+        out["requiresChunked"] = json!(false);
+    }
+    Ok(out)
+}
+
+/// `relay.evidence.getChunk` — the GIVEN `RelayEvidenceChunk`
+/// shape. `base64` is the chunk bytes base64-encoded; the caller
+/// advances by the returned `length`, never by the request.
+/// Redacted artifacts are refused (chunked fetch would reassemble
+/// the artifact the UI must never render).
+pub fn rpc_evidence_get_chunk(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.evidence.getChunk",
+        Some(PERM_RELAY_EVIDENCE_READ),
+    )?;
+    let evidence_id = p_req(params, "evidenceId").or_else(|_| p_req(params, "id"))?;
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let length = params
+        .get("length")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(EVIDENCE_CHUNK_MAX_BYTES as i64)
+        .clamp(1, EVIDENCE_CHUNK_MAX_BYTES as i64);
+    let row = load_evidence(&engine.conn, evidence_id)?
+        .ok_or_else(|| ApiError::validation(format!("Evidence not found: {evidence_id}")))?;
+    if row.redacted {
+        return Err(ApiError::validation(
+            "Evidence is redacted at store time; chunked fetch is not offered for redacted artifacts",
+        ));
+    }
+    if offset >= row.size_bytes {
+        return Err(ApiError::validation(format!(
+            "offset {offset} is past the end of the artifact ({} bytes)",
+            row.size_bytes
+        )));
+    }
+    let bytes = read_evidence_bytes(engine, &row)?;
+    let start = offset as usize;
+    let end = ((offset + length) as usize).min(bytes.len());
+    let chunk = &bytes[start..end];
+    Ok(json!({
+        "evidenceId": row.id,
+        "offset": offset,
+        "length": chunk.len(),
+        "base64": data_encoding::BASE64.encode(chunk),
+    }))
+}
+
+/// `relay.evidence.delete` — Admin only (`relay:evidence_read`).
+/// Soft-delete: the row is marked deleted (audited); the
+/// content-addressed file is removed only when no other live row
+/// references the same hash (several rows may share one file).
+/// There is no `evidence_deleted` event in v18, so no event is
+/// emitted — the audit row is the record of the deletion.
+pub fn rpc_evidence_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.evidence.delete",
+        Some(PERM_RELAY_EVIDENCE_READ),
+    )?;
+    let evidence_id = p_req(params, "evidenceId").or_else(|_| p_req(params, "id"))?;
+    let row = load_evidence(&engine.conn, evidence_id)?
+        .ok_or_else(|| ApiError::validation(format!("Evidence not found: {evidence_id}")))?;
+    let id_o = row.id.clone();
+    let sha_o = row.sha256.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE device_evidence SET deleted_at = ?1, deleted_by = ?2 WHERE id = ?3",
+                params![now_str(), ctx_o.username, id_o],
+            )
+            .map_err(ApiError::from)?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.evidence.delete",
+            &id_o,
+            "success",
+            &format!("evidence deleted (sha256 {sha_o})"),
+        )?;
+        Ok(())
+    })?;
+    let remaining: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE sha256 = ?1 AND deleted_at IS NULL",
+            params![sha_o],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if remaining == 0 {
+        let path = evidence_path(&engine.data_dir, &sha_o);
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(json!({"id": id_o, "deleted": true}))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints (`device_endpoints`)
+// ---------------------------------------------------------------------------
+
+/// The GIVEN `RelayEndpoint` shape. `platform` comes from the CI's
+/// platform facts and `groupId` from the CI's relay group — the
+/// endpoint row itself holds neither.
+fn endpoint_public_json(engine: &Engine, endpoint_id: &str) -> Result<Value, ApiError> {
+    let row = engine
+        .conn
+        .query_row(
+            "SELECT id, ci_id, kind, address, port, transport, is_primary, state, created_at FROM device_endpoints WHERE id = ?1",
+            params![endpoint_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Endpoint not found: {endpoint_id}")))?;
+    let (id, ci_id, kind, address, port, transport, is_primary, state, created_at) = row;
+    let platform: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT platform FROM device_platform_facts WHERE ci_id = ?1",
+            params![ci_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let group_id: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT group_id FROM relay_group_members WHERE ci_id = ?1",
+            params![ci_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    Ok(json!({
+        "id": id,
+        "ciId": ci_id,
+        "kind": kind,
+        "host": address,
+        "port": port,
+        "transport": transport,
+        "isPrimary": is_primary == 1,
+        "platform": platform,
+        "groupId": group_id,
+        "state": state,
+        "createdAt": created_at,
+    }))
+}
+
+/// `relay.endpoint.create` — Admin only. Emits both the CMDB
+/// endpoint event and the relay endpoint event in one transaction.
+pub fn rpc_endpoint_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.endpoint.create", Some(PERM_RELAY_MANAGE))?;
+    let ci_id = p_req(params, "ciId")?.to_string();
+    if !ci_exists(&engine.conn, &ci_id)? {
+        return Err(ApiError::validation(format!(
+            "CI not found: {ci_id} (endpoints attach to real CMDB CIs)"
+        )));
+    }
+    let kind = p_req(params, "kind")?.to_string();
+    let address = p_req(params, "address")?.trim().to_string();
+    let port = params.get("port").and_then(|v| v.as_i64()).unwrap_or(22);
+    if !(1..=65535).contains(&port) {
+        return Err(ApiError::validation(format!(
+            "port must be 1-65535 (got {port})"
+        )));
+    }
+    let transport = p_opt(params, "transport").unwrap_or_else(|| "ssh".to_string());
+    let is_primary = params
+        .get("isPrimary")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let id = new_id("ep");
+    let now = now_str();
+    let id_o = id.clone();
+    let ci_o = ci_id.clone();
+    let kind_o = kind.clone();
+    let addr_o = address.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        if is_primary {
+            engine
+                .conn
+                .execute(
+                    "UPDATE device_endpoints SET is_primary = 0 WHERE ci_id = ?1 AND kind = ?2",
+                    params![ci_o, kind_o],
+                )
+                .map_err(ApiError::from)?;
+        }
+        engine
+            .conn
+            .execute(
+                "INSERT INTO device_endpoints(id, ci_id, kind, address, port, transport, is_primary, state, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?8, ?9)",
+                params![id_o, ci_o, kind_o, addr_o, port, transport, if is_primary { 1 } else { 0 }, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            CMDB_ENDPOINT_CREATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "endpointId": id_o, "kind": kind_o, "state": "active"}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_ENDPOINT_CHANGED,
+            "endpoint",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"endpointId": id_o, "ciId": ci_o, "kind": kind_o, "state": "active"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.endpoint.create",
+            &id_o,
+            "success",
+            &format!("endpoint created for CI {ci_o} ({addr_o}:{port})"),
+        )?;
+        Ok(())
+    })?;
+    endpoint_public_json(engine, &id)
+}
+
+/// `relay.endpoint.list` — bare array (the UI assumes this shape).
+pub fn rpc_endpoint_list(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.endpoint.list", Some(PERM_RELAY_READ))?;
+    let ci_id = p_opt(params, "ciId");
+    let kind = p_opt(params, "kind");
+    let state = p_opt(params, "state");
+    let mut stmt = engine.conn.prepare(
+        "SELECT id FROM device_endpoints WHERE (?1 IS NULL OR ci_id = ?1) AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR state = ?3) ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![ci_id, kind, state], |r| r.get::<_, String>(0))
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        out.push(endpoint_public_json(engine, &r.map_err(ApiError::from)?)?);
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.endpoint.get`.
+pub fn rpc_endpoint_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "relay.endpoint.get", Some(PERM_RELAY_READ))?;
+    let endpoint_id = p_req(params, "endpointId").or_else(|_| p_req(params, "id"))?;
+    endpoint_public_json(engine, endpoint_id)
+}
+
+/// `relay.endpoint.update` — Admin only. `state` may move between
+/// `active` and `suspended` here; retiring goes through
+/// `relay.endpoint.retire` (it emits the retired event).
+pub fn rpc_endpoint_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.endpoint.update", Some(PERM_RELAY_MANAGE))?;
+    let endpoint_id = p_req(params, "endpointId")
+        .or_else(|_| p_req(params, "id"))?
+        .to_string();
+    let current: (String, String) = engine
+        .conn
+        .query_row(
+            "SELECT ci_id, kind FROM device_endpoints WHERE id = ?1",
+            params![endpoint_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Endpoint not found: {endpoint_id}")))?;
+    let (ci_id, kind) = current;
+    let address = p_opt(params, "address").map(|a| a.trim().to_string());
+    let port = params.get("port").and_then(|v| v.as_i64());
+    if let Some(p) = port {
+        if !(1..=65535).contains(&p) {
+            return Err(ApiError::validation(format!(
+                "port must be 1-65535 (got {p})"
+            )));
+        }
+    }
+    let transport = p_opt(params, "transport");
+    let new_kind = p_opt(params, "kind");
+    let is_primary = params.get("isPrimary").and_then(|v| v.as_bool());
+    let state = p_opt(params, "state");
+    if let Some(s) = &state {
+        if !["active", "suspended"].contains(&s.as_str()) {
+            return Err(ApiError::validation(
+                "endpoint state may only move between active and suspended here; retire via relay.endpoint.retire",
+            ));
+        }
+    }
+    if address.is_none()
+        && port.is_none()
+        && transport.is_none()
+        && new_kind.is_none()
+        && is_primary.is_none()
+        && state.is_none()
+    {
+        return Err(ApiError::validation(
+            "relay.endpoint.update needs at least one field to change (address, port, transport, kind, isPrimary, state)",
+        ));
+    }
+    let id_o = endpoint_id.clone();
+    let ci_o = ci_id.clone();
+    let kind_o = new_kind.clone().unwrap_or_else(|| kind.clone());
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        if is_primary == Some(true) {
+            engine
+                .conn
+                .execute(
+                    "UPDATE device_endpoints SET is_primary = 0 WHERE ci_id = ?1 AND kind = ?2 AND id != ?3",
+                    params![ci_o, kind_o, id_o],
+                )
+                .map_err(ApiError::from)?;
+        }
+        // One UPDATE per supplied field (rusqlite has no dynamic
+        // SET builder; each field is its own statement, all inside
+        // this transaction).
+        if let Some(a) = &address {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET address = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![a, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        if let Some(p) = port {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET port = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![p, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        if let Some(t) = &transport {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET transport = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![t, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        if let Some(k) = &new_kind {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET kind = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![k, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        if let Some(ip) = is_primary {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET is_primary = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![if ip { 1 } else { 0 }, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        if let Some(s) = &state {
+            engine.conn.execute(
+                "UPDATE device_endpoints SET state = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![s, ctx_o.username, now_str(), id_o],
+            ).map_err(ApiError::from)?;
+        }
+        emit_relay_event(
+            &engine.conn,
+            CMDB_ENDPOINT_UPDATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "endpointId": id_o, "kind": kind_o, "state": state}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_ENDPOINT_CHANGED,
+            "endpoint",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"endpointId": id_o, "ciId": ci_o, "kind": kind_o, "state": state}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.endpoint.update",
+            &id_o,
+            "success",
+            "endpoint updated",
+        )?;
+        Ok(())
+    })?;
+    endpoint_public_json(engine, &endpoint_id)
+}
+
+/// `relay.endpoint.retire` — Admin only. Terminal for the endpoint
+/// (jobs resolve to active endpoints only, so a retired endpoint is
+/// never dispatched to again).
+pub fn rpc_endpoint_retire(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.endpoint.retire", Some(PERM_RELAY_MANAGE))?;
+    let endpoint_id = p_req(params, "endpointId")
+        .or_else(|_| p_req(params, "id"))?
+        .to_string();
+    let current: (String, String, String) = engine
+        .conn
+        .query_row(
+            "SELECT ci_id, kind, state FROM device_endpoints WHERE id = ?1",
+            params![endpoint_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Endpoint not found: {endpoint_id}")))?;
+    let (ci_id, kind, state) = current;
+    if state == "retired" {
+        return endpoint_public_json(engine, &endpoint_id);
+    }
+    let id_o = endpoint_id.clone();
+    let ci_o = ci_id.clone();
+    let kind_o = kind.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE device_endpoints SET state = 'retired', is_primary = 0, updated_by = ?1, updated_at = ?2 WHERE id = ?3",
+                params![ctx_o.username, now_str(), id_o],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            CMDB_ENDPOINT_RETIRED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "endpointId": id_o, "kind": kind_o, "state": "retired"}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_ENDPOINT_CHANGED,
+            "endpoint",
+            &id_o,
+            &id_o,
+            &ctx_o,
+            json!({"endpointId": id_o, "ciId": ci_o, "kind": kind_o, "state": "retired"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.endpoint.retire",
+            &id_o,
+            "success",
+            "endpoint retired",
+        )?;
+        Ok(())
+    })?;
+    endpoint_public_json(engine, &endpoint_id)
+}
+
+// ---------------------------------------------------------------------------
+// Device facts / credentials / baseline
+// ---------------------------------------------------------------------------
+
+fn platform_facts_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "ciId": r.get::<_, String>(0)?,
+        "platform": r.get::<_, String>(1)?,
+        "facts": {
+            "platform": r.get::<_, String>(1)?,
+            "platformVersion": r.get::<_, Option<String>>(2)?,
+            "model": r.get::<_, Option<String>>(3)?,
+            "serial": r.get::<_, Option<String>>(4)?,
+            "source": r.get::<_, String>(5)?,
+            "confidence": r.get::<_, String>(6)?,
+        },
+        "updatedAt": r.get::<_, String>(7)?,
+    }))
+}
+
+/// `relay.device.setPlatformFacts` — Admin only. Upserts the facts
+/// row (source defaults to `manual`); emits the CMDB facts event.
+pub fn rpc_device_set_platform_facts(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.device.setPlatformFacts",
+        Some(PERM_RELAY_MANAGE),
+    )?;
+    let ci_id = p_req(params, "ciId")?.to_string();
+    if !ci_exists(&engine.conn, &ci_id)? {
+        return Err(ApiError::validation(format!(
+            "CI not found: {ci_id} (platform facts attach to real CMDB CIs)"
+        )));
+    }
+    let platform = p_req(params, "platform")?.to_string();
+    let platform_version = p_opt(params, "platformVersion");
+    let model = p_opt(params, "model");
+    let serial = p_opt(params, "serial").or_else(|| p_opt(params, "serialFromDevice"));
+    let source = p_opt(params, "source").unwrap_or_else(|| "manual".to_string());
+    let confidence = p_opt(params, "confidence").unwrap_or_else(|| "unverified".to_string());
+    if !["unverified", "single-source", "multi-source", "verified"].contains(&confidence.as_str()) {
+        return Err(ApiError::validation(format!(
+            "confidence must be unverified, single-source, multi-source, or verified (got '{confidence}')"
+        )));
+    }
+    let ci_o = ci_id.clone();
+    let plat_o = platform.clone();
+    let ctx_o = ctx.clone();
+    let now = now_str();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO device_platform_facts(ci_id, platform, platform_version, model, serial_from_device, source, collected_at, confidence, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?7) ON CONFLICT(ci_id) DO UPDATE SET platform = excluded.platform, platform_version = excluded.platform_version, model = excluded.model, serial_from_device = excluded.serial_from_device, source = excluded.source, collected_at = excluded.collected_at, confidence = excluded.confidence, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                params![ci_o, plat_o, platform_version, model, serial, source, now, confidence, ctx_o.username],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            CMDB_PLATFORM_FACTS_UPDATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "platform": plat_o, "source": source}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.device.setPlatformFacts",
+            &ci_o,
+            "success",
+            &format!("platform facts set for CI (platform {plat_o})"),
+        )?;
+        Ok(())
+    })?;
+    rpc_device_get_platform_facts(engine, params)
+}
+
+/// `relay.device.getPlatformFacts`.
+pub fn rpc_device_get_platform_facts(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.device.getPlatformFacts",
+        Some(PERM_RELAY_READ),
+    )?;
+    let ci_id = p_req(params, "ciId")?;
+    engine
+        .conn
+        .query_row(
+            "SELECT ci_id, platform, platform_version, model, serial_from_device, source, confidence, updated_at FROM device_platform_facts WHERE ci_id = ?1",
+            params![ci_id],
+            platform_facts_json,
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "No platform facts for CI '{ci_id}' (run inventory.collect first, or set them with relay.device.setPlatformFacts)"
+            ))
+        })
+}
+
+fn credential_public_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "ciId": r.get::<_, String>(1)?,
+        "endpointId": r.get::<_, Option<String>>(2)?,
+        "credentialRef": r.get::<_, String>(3)?,
+        "kind": r.get::<_, String>(4)?,
+        "privilege": r.get::<_, String>(5)?,
+        "state": r.get::<_, String>(6)?,
+        "createdAt": r.get::<_, String>(7)?,
+        "revokedAt": Value::Null,
+    }))
+}
+
+fn load_credential(engine: &Engine, credential_id: &str) -> Result<Value, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at FROM device_credentials WHERE id = ?1",
+            params![credential_id],
+            credential_public_json,
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Device credential not found: {credential_id}")))
+}
+
+/// `relay.device.setCredential` — Admin only. Binds a credential
+/// reference to a CI: either `secretRef` (an existing secret id,
+/// validated) or `value` (stored as a new AES-256-GCM secret row in
+/// the same transaction — the plaintext is encrypted immediately
+/// and is never logged, evented, or returned). The response names
+/// the reference only; the value is never returned.
+pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.device.setCredential",
+        Some(PERM_RELAY_MANAGE),
+    )?;
+    let ci_id = p_req(params, "ciId")?.to_string();
+    if !ci_exists(&engine.conn, &ci_id)? {
+        return Err(ApiError::validation(format!(
+            "CI not found: {ci_id} (credentials attach to real CMDB CIs)"
+        )));
+    }
+    let endpoint_id = p_opt(params, "endpointId");
+    if let Some(ep) = &endpoint_id {
+        let owner: Option<String> = engine
+            .conn
+            .query_row(
+                "SELECT ci_id FROM device_endpoints WHERE id = ?1",
+                params![ep],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        if owner.as_deref() != Some(ci_id.as_str()) {
+            return Err(ApiError::validation(format!(
+                "Endpoint '{ep}' does not belong to CI '{ci_id}'"
+            )));
+        }
+    }
+    let secret_ref_opt = p_opt(params, "secretRef");
+    let value_opt = p_opt(params, "value");
+    if secret_ref_opt.is_some() && value_opt.is_some() {
+        return Err(ApiError::validation(
+            "relay.device.setCredential takes either secretRef or value, not both",
+        ));
+    }
+    let kind = p_opt(params, "kind").unwrap_or_else(|| "password".to_string());
+    let privilege = p_opt(params, "privilege").unwrap_or_else(|| "read-only".to_string());
+    let username = p_opt(params, "username").unwrap_or_default();
+    let expires_at = p_opt(params, "expiresAt");
+    // Resolve the secret reference BEFORE the transaction: an
+    // existing ref is validated; a value is encrypted now (the
+    // ciphertext is what the transaction stores).
+    let secret_ref: String;
+    let new_secret: Option<(String, String)> = match (secret_ref_opt, value_opt) {
+        (Some(r), None) => {
+            let exists: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM secrets WHERE id = ?1",
+                    params![r],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if exists == 0 {
+                return Err(ApiError::validation(format!(
+                    "Secret not found: {r} (pass an existing secret id as secretRef, or a value to store)"
+                )));
+            }
+            secret_ref = r;
+            None
+        }
+        (None, Some(v)) => {
+            let enc = engine.encrypt_value(v.as_bytes()).map_err(ApiError::from)?;
+            let id = crypto::new_uuid();
+            secret_ref = id.clone();
+            Some((id, enc))
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "relay.device.setCredential needs secretRef (an existing secret id) or value (stored as a new encrypted secret)",
+            ))
+        }
+    };
+    let id = new_id("cred");
+    let now = now_str();
+    let id_o = id.clone();
+    let ci_o = ci_id.clone();
+    let ep_o = endpoint_id.clone();
+    let ref_o = secret_ref.clone();
+    let kind_o = kind.clone();
+    let priv_o = privilege.clone();
+    let user_o = username.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        if let Some((sid, enc)) = &new_secret {
+            engine
+                .conn
+                .execute(
+                    "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, 'device-credential', ?3, ?4, ?5, ?6, ?6)",
+                    params![sid, format!("relay-credential-{sid}"), ci_o, enc, ctx_o.username, now],
+                )
+                .map_err(ApiError::from)?;
+        }
+        engine
+            .conn
+            .execute(
+                "INSERT INTO device_credentials(id, ci_id, endpoint_id, secret_ref, kind, privilege, username, state, expires_at, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?9, ?10)",
+                params![id_o, ci_o, ep_o, ref_o, kind_o, priv_o, user_o, expires_at, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            CMDB_CREDENTIAL_CREATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": id_o, "endpointId": ep_o, "kind": kind_o, "state": "active"}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_CREDENTIAL_REF_CHANGED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": id_o, "endpointId": ep_o, "kind": kind_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.device.setCredential",
+            &id_o,
+            "success",
+            &format!("device credential bound to CI {ci_o} (reference only; value never stored in clear)"),
+        )?;
+        Ok(())
+    })?;
+    load_credential(engine, &id)
+}
+
+/// `relay.device.listCredentials` — bare array. References only;
+/// values are never returned.
+pub fn rpc_device_list_credentials(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.device.listCredentials",
+        Some(PERM_RELAY_READ),
+    )?;
+    let ci_id = p_req(params, "ciId")?;
+    let mut stmt = engine.conn.prepare(
+        "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at FROM device_credentials WHERE ci_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![ci_id], credential_public_json)
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.device.revokeCredential` — Admin only. Terminal for the
+/// reference (jobs resolve to active credentials only). The secret
+/// row itself is untouched — revocation is about the binding, not
+/// the secret's lifecycle. `revokedAt` is null in the response:
+/// the v18 table has no revoked_at column, so no timestamp is
+/// invented; the audit row carries the revocation time.
+pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.device.revokeCredential",
+        Some(PERM_RELAY_MANAGE),
+    )?;
+    let credential_id = p_req(params, "credentialId")
+        .or_else(|_| p_req(params, "id"))?
+        .to_string();
+    let current: (String, Option<String>, String) = engine
+        .conn
+        .query_row(
+            "SELECT ci_id, endpoint_id, state FROM device_credentials WHERE id = ?1",
+            params![credential_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!("Device credential not found: {credential_id}"))
+        })?;
+    let (ci_id, endpoint_id, state) = current;
+    if state == "revoked" {
+        return load_credential(engine, &credential_id);
+    }
+    let id_o = credential_id.clone();
+    let ci_o = ci_id.clone();
+    let ctx_o = ctx.clone();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE device_credentials SET state = 'revoked', updated_by = ?1, updated_at = ?2 WHERE id = ?3",
+                params![ctx_o.username, now_str(), id_o],
+            )
+            .map_err(ApiError::from)?;
+        emit_relay_event(
+            &engine.conn,
+            CMDB_CREDENTIAL_REVOKED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": id_o, "endpointId": endpoint_id, "state": "revoked"}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_CREDENTIAL_REF_CHANGED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": id_o, "endpointId": endpoint_id, "state": "revoked"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.device.revokeCredential",
+            &id_o,
+            "success",
+            "device credential revoked",
+        )?;
+        Ok(())
+    })?;
+    load_credential(engine, &credential_id)
+}
+
+/// `relay.device.compareBaseline` — read-only. There is no stored
+/// baseline table in Step 16, so the baseline is the CI's latest
+/// completed `inventory.collect` job (or the job named by
+/// `baselineId`, validated): the stored platform facts are compared
+/// field-by-field against the facts that job collected. A CI whose
+/// facts were edited after collection (via
+/// `relay.device.setPlatformFacts`) shows up here as drift — which
+/// is exactly what a baseline comparison is for. `matches` is true
+/// only when every compared field agrees; `differences` names the
+/// field and both sides (ids/codes only, never free text).
+pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.device.compareBaseline",
+        Some(PERM_RELAY_READ),
+    )?;
+    let ci_id = p_req(params, "ciId")?.to_string();
+    let stored: (String, Option<String>, Option<String>, Option<String>) = engine
+        .conn
+        .query_row(
+            "SELECT platform, platform_version, model, serial_from_device FROM device_platform_facts WHERE ci_id = ?1",
+            params![ci_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "No platform facts for CI '{ci_id}' (run inventory.collect first, or set them with relay.device.setPlatformFacts)"
+            ))
+        })?;
+    let baseline_job_id: String = match p_opt(params, "baselineId") {
+        Some(id) => {
+            let row: Option<(String, String)> = engine
+                .conn
+                .query_row(
+                    "SELECT capability, status FROM relay_jobs WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(ApiError::from)?;
+            match row {
+                Some((cap, status)) if cap == "inventory.collect" && status == "closed" => id,
+                Some((cap, status)) => {
+                    return Err(ApiError::validation(format!(
+                        "baselineId '{id}' is not a completed inventory.collect job (capability {cap}, status {status})"
+                    )))
+                }
+                None => {
+                    return Err(ApiError::validation(format!(
+                        "Baseline job not found: {id}"
+                    )))
+                }
+            }
+        }
+        None => engine
+            .conn
+            .query_row(
+                "SELECT id FROM relay_jobs WHERE ci_id = ?1 AND capability = 'inventory.collect' AND status = 'closed' ORDER BY finished_at DESC, created_at DESC LIMIT 1",
+                params![ci_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::validation(format!(
+                    "No inventory baseline for CI '{ci_id}' yet (run inventory.collect first)"
+                ))
+            })?,
+    };
+    let result_json: String = engine
+        .conn
+        .query_row(
+            "SELECT result_json FROM relay_jobs WHERE id = ?1",
+            params![baseline_job_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let result: Value = serde_json::from_str(&result_json).unwrap_or(json!({}));
+    let facts = result
+        .get("targets")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("ciId").and_then(|c| c.as_str()) == Some(ci_id.as_str()))
+        })
+        .and_then(|t| t.get("facts"))
+        .cloned()
+        .unwrap_or(json!({}));
+    let (platform, platform_version, model, serial) = stored;
+    let mut differences: Vec<Value> = Vec::new();
+    let compare =
+        |field: &str, expected: Option<&str>, actual: Option<&str>, out: &mut Vec<Value>| {
+            let e = expected.unwrap_or("");
+            let a = actual.unwrap_or("");
+            if e != a {
+                out.push(json!({"field": field, "expected": e, "actual": a}));
+            }
+        };
+    compare(
+        "platform",
+        facts.get("platform").and_then(|v| v.as_str()),
+        Some(platform.as_str()),
+        &mut differences,
+    );
+    compare(
+        "platformVersion",
+        facts.get("platformVersion").and_then(|v| v.as_str()),
+        platform_version.as_deref(),
+        &mut differences,
+    );
+    compare(
+        "model",
+        facts.get("model").and_then(|v| v.as_str()),
+        model.as_deref(),
+        &mut differences,
+    );
+    compare(
+        "serial",
+        facts.get("serial").and_then(|v| v.as_str()),
+        serial.as_deref(),
+        &mut differences,
+    );
+    let matches = differences.is_empty();
+    Ok(json!({
+        "ciId": ci_id,
+        "baselineId": baseline_job_id,
+        "matches": matches,
+        "comparedAt": now_str(),
+        "differences": differences,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Platform capabilities (`device_platform_capabilities`)
+// ---------------------------------------------------------------------------
+
+const CAPABILITY_COLUMNS: &[&str] = &[
+    "dry_run",
+    "commit_confirm",
+    "config_replace",
+    "rollback",
+    "candidate_config",
+    "netconf",
+];
+
+fn capability_json(platform: &str, capability: &str, value: &str, updated_at: &str) -> Value {
+    json!({
+        "platform": platform,
+        "capability": capability,
+        "supported": value == "supported",
+        "updatedAt": updated_at,
+    })
+}
+
+/// `relay.platform.listCapabilities` — bare array. One entry per
+/// (platform, capability) pair — six per platform row.
+pub fn rpc_platform_list_capabilities(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(
+        params,
+        "relay.platform.listCapabilities",
+        Some(PERM_RELAY_READ),
+    )?;
+    let platform = p_opt(params, "platform");
+    let mut stmt = engine.conn.prepare(&format!(
+        "SELECT platform, {}, updated_at FROM device_platform_capabilities WHERE (?1 IS NULL OR platform = ?1) ORDER BY platform ASC",
+        CAPABILITY_COLUMNS.join(", ")
+    ))?;
+    let rows = stmt
+        .query_map(params![platform], |r| {
+            let platform: String = r.get(0)?;
+            let mut values: Vec<String> = Vec::new();
+            for i in 0..CAPABILITY_COLUMNS.len() {
+                values.push(r.get(1 + i)?);
+            }
+            let updated_at: String = r.get(1 + CAPABILITY_COLUMNS.len())?;
+            Ok((platform, values, updated_at))
+        })
+        .map_err(ApiError::from)?;
+    let mut out: Vec<Value> = Vec::new();
+    for r in rows {
+        let (platform, values, updated_at) = r.map_err(ApiError::from)?;
+        for (i, col) in CAPABILITY_COLUMNS.iter().enumerate() {
+            out.push(capability_json(&platform, col, &values[i], &updated_at));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+/// `relay.platform.setCapability` — Admin only. `value` is the
+/// stored text (`supported` / `not-supported` / `via-backup-only`);
+/// a boolean `supported` is accepted as a shorthand
+/// (true -> `supported`, false -> `not-supported`). Upserts the
+/// platform row (a new platform starts from the table defaults).
+/// `supported` in the response is true only for the exact value
+/// `supported` — `via-backup-only` (rollback without archive) is
+/// partial support, reported as false rather than overstated.
+pub fn rpc_platform_set_capability(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.platform.setCapability",
+        Some(PERM_RELAY_MANAGE),
+    )?;
+    let platform = p_req(params, "platform")?.to_string();
+    let capability = p_req(params, "capability")?.to_string();
+    if !CAPABILITY_COLUMNS.contains(&capability.as_str()) {
+        return Err(ApiError::validation(format!(
+            "capability must be one of {} (got '{capability}')",
+            CAPABILITY_COLUMNS.join(", ")
+        )));
+    }
+    let value: String = match p_opt(params, "value") {
+        Some(v) => {
+            if !["supported", "not-supported", "via-backup-only"].contains(&v.as_str()) {
+                return Err(ApiError::validation(format!(
+                    "value must be supported, not-supported, or via-backup-only (got '{v}')"
+                )));
+            }
+            v
+        }
+        None => match params.get("supported").and_then(|v| v.as_bool()) {
+            Some(true) => "supported".to_string(),
+            Some(false) => "not-supported".to_string(),
+            None => {
+                return Err(ApiError::validation(
+                    "relay.platform.setCapability needs value (supported / not-supported / via-backup-only) or supported (boolean)",
+                ))
+            }
+        },
+    };
+    let plat_o = platform.clone();
+    let cap_o = capability.clone();
+    let val_o = value.clone();
+    let ctx_o = ctx.clone();
+    let now = now_str();
+    in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "INSERT INTO device_platform_capabilities(platform, updated_by, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(platform) DO NOTHING",
+                params![plat_o, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        let changed = engine
+            .conn
+            .execute(
+                &format!(
+                    "UPDATE device_platform_capabilities SET {cap_o} = ?1, updated_by = ?2, updated_at = ?3 WHERE platform = ?4"
+                ),
+                params![val_o, ctx_o.username, now, plat_o],
+            )
+            .map_err(ApiError::from)?;
+        if changed == 0 {
+            return Err(ApiError::unknown(format!(
+                "platform capability row vanished for '{plat_o}'"
+            )));
+        }
+        emit_relay_event(
+            &engine.conn,
+            RELAY_CAPABILITY_CHANGED,
+            "relay_node",
+            "local",
+            "local",
+            &ctx_o,
+            json!({"platform": plat_o, "capability": cap_o, "supported": val_o == "supported"}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.platform.setCapability",
+            &plat_o,
+            "success",
+            &format!("platform capability {cap_o} -> {val_o} for {plat_o}"),
+        )?;
+        Ok(())
+    })?;
+    Ok(capability_json(&platform, &capability, &value, &now))
+}

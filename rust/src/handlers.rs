@@ -563,6 +563,44 @@ pub fn is_known_method(method: &str) -> bool {
             | "intel.changerisk.gate"
             | "intel.changerisk.gate.list"
             | "intel.changerisk.gate.get"
+            // ----- ITSM Step 16: local Relay (migration v18) -----
+            | "relay.health"
+            | "relay.job.submit"
+            | "relay.job.get"
+            | "relay.job.list"
+            | "relay.job.cancel"
+            | "relay.group.create"
+            | "relay.group.list"
+            | "relay.group.get"
+            | "relay.group.addMember"
+            | "relay.group.removeMember"
+            | "relay.group.suspend"
+            | "relay.group.revoke"
+            | "relay.node.register"
+            | "relay.node.list"
+            | "relay.node.get"
+            | "relay.node.suspend"
+            | "relay.node.revoke"
+            | "relay.hostkey.trust"
+            | "relay.hostkey.list"
+            | "relay.hostkey.rotate"
+            | "relay.evidence.list"
+            | "relay.evidence.get"
+            | "relay.evidence.getChunk"
+            | "relay.evidence.delete"
+            | "relay.endpoint.create"
+            | "relay.endpoint.list"
+            | "relay.endpoint.get"
+            | "relay.endpoint.update"
+            | "relay.endpoint.retire"
+            | "relay.device.setPlatformFacts"
+            | "relay.device.getPlatformFacts"
+            | "relay.device.setCredential"
+            | "relay.device.listCredentials"
+            | "relay.device.revokeCredential"
+            | "relay.device.compareBaseline"
+            | "relay.platform.listCapabilities"
+            | "relay.platform.setCapability"
     )
 }
 
@@ -591,6 +629,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             let search = crate::search::search_health_entry(&engine.conn);
             let es_search = crate::elasticsearch::health_entry(&engine.conn);
             let workflow = crate::workflow::health_entry(&engine.conn);
+            let relay = crate::relay::health_entry(engine);
             Ok(json!([
                 {"service": "engine", "state": "running", "detail": "Molecule AAA engine (Rust) is running.", "lastCheckedAt": now_str()},
                 {"service": "database", "state": "running", "detail": "SQLite database is reachable.", "lastCheckedAt": now_str()},
@@ -603,6 +642,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 {"service": "search-index", "state": search["state"], "detail": search["detail"], "lastCheckedAt": now_str()},
                 {"service": "search-elasticsearch", "state": es_search["state"], "detail": es_search["detail"], "lastCheckedAt": now_str()},
                 {"service": "workflow-engine", "state": workflow["state"], "detail": workflow["detail"], "lastCheckedAt": now_str()},
+                {"service": "relay-worker", "state": relay["state"], "detail": relay["detail"], "lastCheckedAt": now_str()},
             ]))
         }
 
@@ -893,6 +933,57 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "workflow.start" => crate::workflow::WorkflowService::new(engine).start(params),
         "workflow.signal" => crate::workflow::WorkflowService::new(engine).signal(params),
         "workflow.cancel" => crate::workflow::WorkflowService::new(engine).cancel(params),
+
+        // ----- ITSM Step 16: local Relay (migration v18) -----
+        // Permissions are enforced inside each relay.rs method
+        // (relay:read / relay:manage / relay:submit /
+        // relay:hostkey_trust / relay:evidence_read per the v18
+        // grants); the dispatch arms only route.
+        "relay.health" => crate::relay::rpc_health(engine, params),
+        "relay.job.submit" => crate::relay::rpc_job_submit(engine, params),
+        "relay.job.get" => crate::relay::rpc_job_get(engine, params),
+        "relay.job.list" => crate::relay::rpc_job_list(engine, params),
+        "relay.job.cancel" => crate::relay::rpc_job_cancel(engine, params),
+        "relay.group.create" => crate::relay::rpc_group_create(engine, params),
+        "relay.group.list" => crate::relay::rpc_group_list(engine, params),
+        "relay.group.get" => crate::relay::rpc_group_get(engine, params),
+        "relay.group.addMember" => crate::relay::rpc_group_add_member(engine, params),
+        "relay.group.removeMember" => crate::relay::rpc_group_remove_member(engine, params),
+        "relay.group.suspend" => crate::relay::rpc_group_suspend(engine, params),
+        "relay.group.revoke" => crate::relay::rpc_group_revoke(engine, params),
+        "relay.node.register" => crate::relay::rpc_node_register(engine, params),
+        "relay.node.list" => crate::relay::rpc_node_list(engine, params),
+        "relay.node.get" => crate::relay::rpc_node_get(engine, params),
+        "relay.node.suspend" => crate::relay::rpc_node_suspend(engine, params),
+        "relay.node.revoke" => crate::relay::rpc_node_revoke(engine, params),
+        "relay.hostkey.trust" => crate::relay::rpc_hostkey_trust(engine, params),
+        "relay.hostkey.list" => crate::relay::rpc_hostkey_list(engine, params),
+        "relay.hostkey.rotate" => crate::relay::rpc_hostkey_rotate(engine, params),
+        "relay.evidence.list" => crate::relay::rpc_evidence_list(engine, params),
+        "relay.evidence.get" => crate::relay::rpc_evidence_get(engine, params),
+        "relay.evidence.getChunk" => crate::relay::rpc_evidence_get_chunk(engine, params),
+        "relay.evidence.delete" => crate::relay::rpc_evidence_delete(engine, params),
+        "relay.endpoint.create" => crate::relay::rpc_endpoint_create(engine, params),
+        "relay.endpoint.list" => crate::relay::rpc_endpoint_list(engine, params),
+        "relay.endpoint.get" => crate::relay::rpc_endpoint_get(engine, params),
+        "relay.endpoint.update" => crate::relay::rpc_endpoint_update(engine, params),
+        "relay.endpoint.retire" => crate::relay::rpc_endpoint_retire(engine, params),
+        "relay.device.setPlatformFacts" => {
+            crate::relay::rpc_device_set_platform_facts(engine, params)
+        }
+        "relay.device.getPlatformFacts" => {
+            crate::relay::rpc_device_get_platform_facts(engine, params)
+        }
+        "relay.device.setCredential" => crate::relay::rpc_device_set_credential(engine, params),
+        "relay.device.listCredentials" => crate::relay::rpc_device_list_credentials(engine, params),
+        "relay.device.revokeCredential" => {
+            crate::relay::rpc_device_revoke_credential(engine, params)
+        }
+        "relay.device.compareBaseline" => crate::relay::rpc_device_compare_baseline(engine, params),
+        "relay.platform.listCapabilities" => {
+            crate::relay::rpc_platform_list_capabilities(engine, params)
+        }
+        "relay.platform.setCapability" => crate::relay::rpc_platform_set_capability(engine, params),
         "workflow.describe" => crate::workflow::WorkflowService::new(engine).describe(params),
         "workflow.getInstance" => crate::workflow::get_instance(engine, params),
         "workflow.listInstances" => crate::workflow::list_instances(engine, params),

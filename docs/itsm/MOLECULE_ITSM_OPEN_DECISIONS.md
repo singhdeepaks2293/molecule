@@ -1853,21 +1853,24 @@ authorization (same discipline as the 2026-12-01 resolution).
   allowed to use, at which exact pins?
 - **Status:** CONDITIONALLY APPROVED — 4 packages
   (user decision, 2026-12-02): `nornir==3.6.1`
-  (Apache-2.0), `nornir-netmiko==1.0.1` (Apache-2.0,
-  verified 2026-12-02 via PyPI; stale since Dec 2023),
+  (Apache-2.0), `nornir-netmiko==1.1.0` (Apache-2.0,
+  verified 2026-12-02 via PyPI; released 2026-11-29,
+  requires netmiko>=4.8.0 + nornir>=3.5.0, py ≥3.11),
   `netmiko==4.8.0` (MIT), `paramiko==5.1.0` (LGPL-2.1 —
-  needs the written LGPL record). Approval is conditional
-  on: the dependency security + licence review at build
-  time, the resolved lockfile + hashes, and the advisory
-  check on the exact resolved tree. Jinja2, NAPALM,
-  `nornir-napalm`, `ncclient`, and `nornir-utils` remain
-  unapproved (Step 17 / deferred). NOTE: `nornir-netmiko`
-  1.1.0 was released 2026-11-29 (after the Step 15 review)
-  — the 1.0.1 → 1.1.0 pin question is with the user; do
-  NOT substitute 1.1.0 until confirmed.
-- **What would resolve it:** the conditions above, plus the
-  pin decision on `nornir-netmiko` 1.1.0. The remaining
-  packages (`napalm==5.2.0`, `nornir-napalm==0.6.0`,
+  needs the written LGPL record). The 1.1.0 pin AMENDS the
+  originally approved `nornir-netmiko==1.0.1` pin (user
+  decision 2026-12-02); the 1.0.1 staleness flag (no release
+  since Dec 2023) is resolved by the 1.1.0 release.
+  Approval is conditional on: the dependency security +
+  licence review at build time, the resolved lockfile +
+  hashes, and the advisory check on the exact resolved
+  tree. Jinja2, NAPALM, `nornir-napalm`, `ncclient`, and
+  `nornir-utils` remain unapproved (Step 17 / deferred).
+- **What would resolve it:** the conditions above. The pin
+  decision is DONE (1.1.0, 2026-12-02); what remains is the
+  hash-pinned lockfile + the full-tree advisory check on the
+  exact resolved tree. The remaining packages
+  (`napalm==5.2.0`, `nornir-napalm==0.6.0`,
   `Jinja2==3.1.6`, `ncclient==0.7.1`,
   `nornir-utils==0.3.0`) keep their Step 15 review status
   (licences for `nornir-napalm` / `nornir-utils` still NOT
@@ -1906,7 +1909,7 @@ authorization (same discipline as the 2026-12-01 resolution).
 | R6 | PKI / rotation / revocation | OPEN | CA + rotation + revocation mechanics decided |
 | R7 | Windows / gNMI / Redfish scope | OPEN | Scope decision (separate review per transport) |
 | P2 | Python distribution | DECIDED (Docker-first, 2026-12-02) | Interpreter pin (OPEN-15-P2-2) |
-| P3 | Per-package approvals (9 packages) | CONDITIONALLY APPROVED (4 packages; 1.1.0 pin question open) | Lockfile + advisory check; pin decision |
+| P3 | Per-package approvals (9 packages) | CONDITIONALLY APPROVED (4 packages; pin 1.1.0 decided 2026-12-02) | Lockfile + full-tree advisory check |
 | P4 | Scrapli adoption | OPEN (defer recommended) | Re-evaluation after the 2.0 transition stabilises |
 
 ## Part D — Kafka event catalogue expansion (2026-12-02)

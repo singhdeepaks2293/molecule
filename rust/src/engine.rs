@@ -8,6 +8,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -72,6 +73,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "integration:admin",
     "itsm.sync:manage",
     "intel:admin",
+    "relay:read",
+    "relay:manage",
+    "relay:submit",
+    "relay:hostkey_trust",
+    "relay:evidence_read",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -108,6 +114,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "events:read",
             "workflow:read",
             "workflow:signal",
+            "relay:read",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
@@ -127,6 +134,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "itsm.knowledge:read",
             "events:read",
             "workflow:read",
+            "relay:read",
         ],
         "Read-only access to intents, audit, backups, and ITSM incidents, changes, problems, requests, CMDB, catalog, SLA policies, and knowledge (D-01; Step 4 reads added).",
     ),
@@ -271,6 +279,16 @@ pub struct Engine {
     /// Versions newly applied by this startup's migration run (empty on a
     /// no-op run, e.g. an already-current database).
     pub migrations_applied: Vec<u32>,
+    /// Step 16 Relay supervisor (D4 engine-side supervision): owns the
+    /// Python worker child process — 5 s startup budget, 30 s heartbeat
+    /// watchdog, ONE auto-restart per failure episode, then an honest
+    /// down state. Held behind a Mutex because handlers take `&Engine`;
+    /// the engine's stdio loop is single-threaded, so the lock is never
+    /// contended. The Step 13 watchdog lives in the Electron main and
+    /// `scripts/web-server.mjs` has no restart logic, so in the
+    /// Docker-first topology the ENGINE must supervise the worker —
+    /// this field is that supervision.
+    pub relay: Mutex<crate::relay::RelaySupervisor>,
     dummy_hash: String,
 }
 
@@ -357,6 +375,11 @@ impl Engine {
         // wrong-password login (no account-enumeration timing leak).
         let dummy_hash = crypto::hash_password("molecule-dummy-unknown-user-password")?;
 
+        // Step 16: evidence orphan sweep (best-effort, never aborts
+        // startup): files under the evidence dir with no row, older
+        // than 24 h, are deleted and audited as a count.
+        crate::relay::orphan_sweep(&conn, data_dir);
+
         Ok(Self {
             conn,
             dek,
@@ -366,6 +389,7 @@ impl Engine {
             instance_id,
             schema_version,
             migrations_applied,
+            relay: Mutex::new(crate::relay::RelaySupervisor::new()),
             dummy_hash,
         })
     }

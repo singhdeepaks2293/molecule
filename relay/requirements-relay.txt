@@ -1,0 +1,12 @@
+# Molecule Relay worker — Step 16 requirements (relay/requirements-relay.txt)
+#
+# Pins decided by the user 2026-12-02 (P3, as amended):
+# nornir 3.6.1, nornir-netmiko 1.1.0 (amending the approved 1.0.1 pin),
+# netmiko 4.8.0, paramiko 5.1.0. The hash-pinned lockfile is
+# relay/requirements-relay.lock (generated from this file).
+#
+# Direct pins (user-approved, P3): exact pins, not ranges.
+nornir==3.6.1
+netmiko==4.8.0
+nornir-netmiko==1.1.0
+paramiko==5.1.0

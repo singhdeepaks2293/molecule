@@ -123,9 +123,13 @@ impl KafkaProducer for NoopProducer {
 /// topics — there are no live streams to migrate. Four previously
 /// unmapped families gain topics: knowledge, customfields,
 /// notifications, webhooks. 11 topics -> 17; zero registered events
-/// are unmapped. §5 proposed families (relay, discovery, monitoring,
-/// topology, automation, assets, identity, PAM, securityops) are
-/// catalogue-only and are NOT mapped here.
+/// are unmapped. Step 16 (migration v18) registers the Relay family
+/// (58 events) and maps it: molecule.relay.job.* ->
+/// molecule.relay.jobs.v1, all other molecule.relay.* ->
+/// molecule.relay.events.v1. 17 topics -> 19. The remaining §5
+/// proposed families (discovery, monitoring, topology, automation,
+/// assets, identity, PAM, securityops) are catalogue-only and are
+/// NOT mapped here.
 pub fn topic_for(event_type: &str) -> Option<&'static str> {
     if event_type.starts_with("itsm.incident.") {
         Some("molecule.itsm.incidents.v1")
@@ -164,6 +168,13 @@ pub fn topic_for(event_type: &str) -> Option<&'static str> {
         Some("molecule.security.events.v1")
     } else if event_type.starts_with("molecule.network.") {
         Some("molecule.network.events.v1")
+    } else if event_type.starts_with("molecule.relay.job.") {
+        // Step 16 (D7): job lifecycle events have their own topic.
+        Some("molecule.relay.jobs.v1")
+    } else if event_type.starts_with("molecule.relay.") {
+        // Step 16 (D7): node/group/worker/runtime/evidence relay
+        // events share the relay events topic.
+        Some("molecule.relay.events.v1")
     } else {
         None
     }
@@ -270,8 +281,8 @@ mod tests {
             Some("molecule.itsm.webhooks.v1")
         );
         // §5 proposed families are catalogue-only: NOT mapped here.
-        assert_eq!(topic_for("molecule.relay.job.created"), None);
-        assert_eq!(topic_for("molecule.relay.node.enrolled"), None);
+        // (Relay left this list in Step 16: v18 registers it and
+        // topic_for maps it — see the relay arms above.)
         assert_eq!(topic_for("molecule.discovery.run.started"), None);
         assert_eq!(topic_for("molecule.monitoring.alert.created"), None);
         assert_eq!(topic_for("molecule.topology.graph.rebuild_started"), None);
@@ -280,6 +291,46 @@ mod tests {
         assert_eq!(topic_for("molecule.identity.joiner_started"), None);
         assert_eq!(topic_for("molecule.pam.requested"), None);
         assert_eq!(topic_for("molecule.securityops.finding.created"), None);
+    }
+
+    #[test]
+    fn topic_mapping_relay_2026_12_02() {
+        // Step 16 (D7): the v18 Relay family is registered and
+        // mapped — job lifecycle events on their own topic, every
+        // other relay event on the relay events topic.
+        assert_eq!(
+            topic_for("molecule.relay.job.created"),
+            Some("molecule.relay.jobs.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.job.cancelled"),
+            Some("molecule.relay.jobs.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.node.enrolled"),
+            Some("molecule.relay.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.group_created"),
+            Some("molecule.relay.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.evidence_stored"),
+            Some("molecule.relay.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.worker_crashed"),
+            Some("molecule.relay.events.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.relay.host_key_mismatch"),
+            Some("molecule.relay.events.v1")
+        );
+        // The itsm.cmdb.* relay-side events stay on the CMDB topic.
+        assert_eq!(
+            topic_for("itsm.cmdb.endpoint_created"),
+            Some("molecule.itsm.cmdb.v1")
+        );
     }
 
     /// Aggregate derivation, mirroring scripts/generate-event-catalogue.py
@@ -364,6 +415,26 @@ mod tests {
             "relay_group"
         } else if event_type.starts_with("molecule.relay.job.") {
             "relay_job"
+        } else if event_type.starts_with("molecule.relay.group_") {
+            // Step 16 (v18 underscore forms): group_created,
+            // group_updated, group_member_added, group_member_removed.
+            "relay_group"
+        } else if event_type == "molecule.relay.evidence_stored" {
+            "relay_job"
+        } else if event_type.starts_with("molecule.relay.worker_")
+            || event_type.starts_with("molecule.relay.runtime_")
+        {
+            "relay_node"
+        } else if event_type == "molecule.relay.capability_changed" {
+            "relay_node"
+        } else if event_type == "molecule.relay.suspended" || event_type == "molecule.relay.resumed"
+        {
+            "relay_group"
+        } else if event_type == "molecule.relay.endpoint_changed"
+            || event_type == "molecule.relay.credential_ref_changed"
+            || event_type.starts_with("molecule.relay.host_key_")
+        {
+            "ci"
         } else if event_type.starts_with("molecule.discovery.scope.") {
             "discovery_scope"
         } else if event_type.starts_with("molecule.discovery.run.") {
@@ -465,11 +536,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 502, "catalogue must hold 502 entries");
+        assert_eq!(catalogue.len(), 532, "catalogue must hold 532 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 17);
+        assert_eq!(crate::migrations::latest_version(), 18);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -478,13 +549,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 349, "registry must hold 349 types");
+        assert_eq!(registry.len(), 407, "registry must hold 407 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 502, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 532, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -546,11 +617,11 @@ mod tests {
                 "{event_type}: partition key must be set"
             );
         }
-        assert_eq!(topics.len(), 17, "17 topics for registered events");
-        assert_eq!(emitted, 156, "156 registered events are emitted");
+        assert_eq!(topics.len(), 19, "19 topics for registered events");
+        assert_eq!(emitted, 199, "199 registered events are emitted");
         assert_eq!(
-            not_yet, 193,
-            "193 registered events are registered, not yet emitted"
+            not_yet, 208,
+            "208 registered events are registered, not yet emitted"
         );
 
         for entry in &catalogue {
@@ -577,7 +648,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(proposed, 153, "153 §5 proposed entries");
+        assert_eq!(proposed, 125, "125 §5 proposed entries");
 
         // Audit decisions (§1–§2): the 4 drops are in neither the
         // registry nor the catalogue; step_skipped is registered but

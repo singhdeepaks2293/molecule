@@ -1,5 +1,6 @@
 //! Integration tests for the Kafka event catalogue expansion
-//! (2026-12-02): migration v17 registry (349 types), schema
+//! (2026-12-02): migration v17 registry (349 types at the time;
+//! 407 now with the 58 v18 Relay additions), schema
 //! compatibility (unknown type / unsupported version refused),
 //! the 9 wired emissions, the new envelope columns, and idempotent
 //! outbox replay. Each test spawns a fresh engine binary with its own
@@ -159,15 +160,15 @@ impl Drop for Rpc {
 }
 
 #[test]
-fn registry_counts_349_and_v17_drops_absent() {
+fn registry_counts_407_and_v17_drops_absent() {
     let mut rpc = Rpc::new();
     let (admin, _op, _appr, _ro) = rpc.users();
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        349,
-        "registry must seed 349 event types at v1"
+        407,
+        "registry must seed 407 event types at v1"
     );
     // New §4 registrations are present at v1.
     for event_type in [
@@ -210,8 +211,10 @@ fn registry_counts_349_and_v17_drops_absent() {
         );
     }
     // §5 proposed names are catalogue-only: not registered.
+    // (molecule.relay.job.created was §5 proposed at v17 time but
+    // is registered by v18 now, so it is not listed here.)
     for proposed in [
-        "molecule.relay.job.created",
+        "molecule.relay.job.progressed",
         "molecule.discovery.run.started",
         "molecule.monitoring.alert.created",
         "itsm.asset.created",

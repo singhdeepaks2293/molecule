@@ -127,3 +127,14 @@ impl From<serde_json::Error> for ApiError {
         ApiError::unknown("Internal engine error")
     }
 }
+
+/// Step 16: the Relay supervisor and evidence store do filesystem
+/// I/O directly (spawning the worker, writing evidence files). An
+/// I/O failure there is an internal engine error, never a user-safe
+/// detail (paths can name the data dir) — same mapping as the
+/// `EngineError::Io` arm above.
+impl From<std::io::Error> for ApiError {
+    fn from(_: std::io::Error) -> Self {
+        ApiError::unknown("Internal engine error")
+    }
+}

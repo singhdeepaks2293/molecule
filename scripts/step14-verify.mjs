@@ -4,14 +4,17 @@
  * Engine-only (Step 14 ships no UI): drives the BUILT binary over
  * stdio JSON-RPC with fresh throwaway data dirs. Covers: migration
  * v16 on a fresh DB (9 seed definitions, 20 molecule.workflow.*
- * event types, 349 registry rows, workflow grants); workflow
+ * event types, 407 registry rows, workflow grants); workflow
  * permissions (Operator/Read-Only/Approver); definition create +
  * start + signal + cancel happy path; idempotent re-start (same
  * trigger event id returns duplicate:true, one instance);
  * wait.timer via workflow.processTimers; the NEVER list
  * (approve / verify / secrets.read refused PERMISSION_DENIED at
- * save time); relay.job.submit honest refusal (RELAY_NOT_IMPLEMENTED,
- * no execution evidence in the change record, no
+ * save time); relay.job.submit dispatch validation (Step 16: the
+ * Step 14 RELAY_NOT_IMPLEMENTED refusal is gone — the step now
+ * attempts a real submit, and this fixture's step params carry no
+ * capability, so it fails closed with VALIDATION_FAILED, no
+ * execution evidence in the change record, no
  * itsm.change.execution_completed event) with a valid delegation on
  * an approved+scheduled change; delegation failure closing the step
  * (executor suspended between start and dispatch -> step
@@ -186,7 +189,7 @@ try {
   ok("all seeds version 1 and enabled", defList.every((d) => d.version === 1 && d.enabled === true));
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 349 types at v1 (168 baseline + 181 Kafka expansion)", schemas.ok && schemaList.length === 349, `${schemaList.length} types`);
+  ok("event registry holds 407 types at v1 (168 baseline + 181 Kafka expansion + 58 Step 16 relay)", schemas.ok && schemaList.length === 407, `${schemaList.length} types`);
   ok("molecule.workflow.started registered at v1", schemaList.some((s) => s.eventType === "molecule.workflow.started" && s.schemaId === "molecule.workflow.started/v1"));
   const health = await engA.api("health.list", { sessionId: admin });
   const healthList = health.ok ? health.data : [];
@@ -278,7 +281,7 @@ try {
   const sched = await engA.api("itsm.change.schedule", { sessionId: op, id: chId, version: decided.data.version });
   ok("change scheduled", sched.ok && sched.data.lifecycleState === "scheduled");
   const relayDef = await engA.api("workflow.definition.create", {
-    sessionId: admin, id: "wf-relay-honest", name: "Relay honest refusal",
+    sessionId: admin, id: "wf-relay-honest", name: "Relay dispatch validation",
     trigger: { eventType: "itsm.incident.created", condition: null },
     steps: [{ key: "relay", type: "relay.job.submit", params: { changeId: chId } }],
   });
@@ -287,10 +290,10 @@ try {
     sessionId: admin, definitionId: "wf-relay-honest", triggerEventId: "evt-relay-1",
     delegation: { executor: "op1", changeId: chId, expiresAt: futureTs() },
   });
-  ok("relay instance fails (no real Relay)", relayStarted.ok && relayStarted.data.status === "failed", relayStarted.data?.status ?? relayStarted.message);
+  ok("relay instance fails (dispatch validation, no capability in step params)", relayStarted.ok && relayStarted.data.status === "failed", relayStarted.data?.status ?? relayStarted.message);
   const relayDesc = await engA.api("workflow.describe", { sessionId: admin, instanceId: relayStarted.data.id });
   const relayStep = relayDesc.data.steps?.[0];
-  ok("relay step error is RELAY_NOT_IMPLEMENTED", relayStep?.status === "failed" && relayStep?.errorCode === "RELAY_NOT_IMPLEMENTED", relayStep?.errorCode ?? "no step");
+  ok("relay step error is VALIDATION_FAILED, not RELAY_NOT_IMPLEMENTED (Step 16: real submit attempted)", relayStep?.status === "failed" && relayStep?.errorCode === "VALIDATION_FAILED", relayStep?.errorCode ?? "no step");
   const chAfter = await engA.api("itsm.change.get", { sessionId: admin, id: chId });
   ok("refused relay writes no execution evidence (change still not-executed, scheduled)", chAfter.ok && chAfter.data.executionState === "not-executed" && chAfter.data.lifecycleState === "scheduled", chAfter.data?.executionState ?? "");
   ok("no itsm.change.execution_completed event", !(await hasEvent(engA.api, admin, "itsm.change.execution_completed")));

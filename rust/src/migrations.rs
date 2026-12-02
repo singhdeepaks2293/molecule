@@ -2475,6 +2475,269 @@ INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibilit
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.delivery_failed', 1, 'itsm.webhook.delivery_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
 "#;
 
+/// Step 16 — Local Relay (LAB-ONLY). Tables per the Device Model doc §9
+/// (migration v18 — v17 was taken by the Kafka catalogue expansion, so
+/// this content renumbered from the doc's original v17; see the doc §9)
+/// and the Evidence Design doc §3 (`device_evidence`). NO
+/// `render_templates` / `rendered_plans` (Step 17) and NO new columns
+/// on `itsm_cmdb_cis` (Device Model §9). `relay_groups` carries
+/// `rollout_stage` (canary/site/region, A-8 data model) and `lab_only`
+/// (Step 16 scope: a job's target CI must belong to a group with
+/// `lab_only = 1`; production devices are out of scope, never a target).
+/// Job events flow through the existing outbox — there is no separate
+/// `relay_job_events` table (Device Model §9).
+///
+/// Permission grants mirror the Step 14 workflow seeding in v16:
+/// `relay:read` Admin / Network Engineer-Operator / Read-Only;
+/// `relay:manage`, `relay:submit`, `relay:hostkey_trust`,
+/// `relay:evidence_read` Admin only; Approver none. (`relay:evidence_read`
+/// is Admin-only even though Evidence Design §7 says evidence reads
+/// inherit the record's permission — the Relay-page read path additionally
+/// requires it; see `relay.rs`.)
+///
+/// `device_platform_capabilities` seeds IOS-XE ONLY, with a vendor-doc
+/// source and `verified_at` NULL until verified against a lab device —
+/// never seed an unverified capability as fact. Other platforms get a
+/// row ONLY when verified from vendor docs; no row means not-supported.
+/// IOS-XE values (declared from vendor documentation, unverified):
+/// NETCONF is supported (Cisco IOS XE Programmability Configuration
+/// Guide — NETCONF/YANG, port 830); the candidate datastore exists only
+/// when the `netconf-yang feature candidate-datastore` feature is enabled
+/// (off by default), so `candidate_config` is `not-supported` and
+/// `commit_confirm` (confirmed-commit) is `supported` only via that
+/// feature; `config_replace` is `supported` (`configure replace` —
+/// Cisco IOS Configuration Replace and Configuration Rollback); rollback
+/// is `via-backup-only` (no native rollback without archive configured);
+/// there is no native CLI dry-run, so `dry_run` is `not-supported`.
+/// Never edit this string: its SHA-256 is recorded in
+/// `schema_migrations`, and a mismatch aborts startup.
+pub const MIGRATION_V18_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS device_endpoints (
+    id TEXT PRIMARY KEY,
+    ci_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    address TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    transport TEXT NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active',
+    last_reachable_at TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_endpoints_ci ON device_endpoints(ci_id, kind);
+CREATE TABLE IF NOT EXISTS device_platform_facts (
+    ci_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'unknown',
+    platform_version TEXT,
+    model TEXT,
+    serial_from_device TEXT,
+    source TEXT NOT NULL DEFAULT 'manual',
+    collected_at TEXT,
+    confidence TEXT NOT NULL DEFAULT 'unverified',
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_credentials (
+    id TEXT PRIMARY KEY,
+    ci_id TEXT NOT NULL,
+    endpoint_id TEXT,
+    secret_ref TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'password',
+    privilege TEXT NOT NULL DEFAULT 'read-only',
+    username TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'active',
+    expires_at TEXT,
+    last_used_at TEXT,
+    auth_failures INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_credentials_ci ON device_credentials(ci_id, state);
+CREATE TABLE IF NOT EXISTS device_platform_capabilities (
+    platform TEXT PRIMARY KEY,
+    dry_run TEXT NOT NULL DEFAULT 'not-supported',
+    commit_confirm TEXT NOT NULL DEFAULT 'not-supported',
+    config_replace TEXT NOT NULL DEFAULT 'not-supported',
+    rollback TEXT NOT NULL DEFAULT 'via-backup-only',
+    candidate_config TEXT NOT NULL DEFAULT 'not-supported',
+    netconf TEXT NOT NULL DEFAULT 'not-supported',
+    notes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    verified_at TEXT,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    site TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    rollout_stage TEXT NOT NULL DEFAULT 'canary',
+    lab_only INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_group_members (
+    group_id TEXT NOT NULL,
+    ci_id TEXT NOT NULL,
+    assigned_by TEXT NOT NULL,
+    assigned_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, ci_id),
+    UNIQUE (ci_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relay_group_members_ci ON relay_group_members(ci_id);
+CREATE TABLE IF NOT EXISTS relays (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    identity_ref TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'enrolled',
+    last_heartbeat_at TEXT,
+    version TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_relays_group ON relays(group_id, state);
+CREATE TABLE IF NOT EXISTS relay_jobs (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    capability TEXT NOT NULL,
+    ci_id TEXT NOT NULL,
+    target_ci_ids_json TEXT NOT NULL DEFAULT '[]',
+    group_id TEXT NOT NULL,
+    relay_id TEXT,
+    change_id TEXT,
+    workflow_instance_id TEXT,
+    step_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'created',
+    phase TEXT,
+    nonce TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    failure_kind TEXT,
+    failure_code TEXT,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    authorized_by TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_relay_jobs_group_status ON relay_jobs(group_id, status);
+CREATE INDEX IF NOT EXISTS idx_relay_jobs_ci ON relay_jobs(ci_id, created_at);
+CREATE TABLE IF NOT EXISTS relay_host_keys (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    algorithm TEXT NOT NULL DEFAULT 'ssh-ed25519',
+    state TEXT NOT NULL DEFAULT 'trusted',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_relay_host_keys_endpoint ON relay_host_keys(endpoint_id, state);
+CREATE TABLE IF NOT EXISTS device_evidence (
+    id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    job_id TEXT,
+    storage_ref TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    retention_class TEXT NOT NULL DEFAULT 'standard',
+    sensitivity TEXT NOT NULL DEFAULT 'internal',
+    redacted INTEGER NOT NULL DEFAULT 0,
+    redaction_log TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT,
+    UNIQUE (sha256, kind, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_device_evidence_record ON device_evidence(record_type, record_id);
+CREATE INDEX IF NOT EXISTS idx_device_evidence_hash ON device_evidence(sha256);
+CREATE INDEX IF NOT EXISTS idx_device_evidence_job ON device_evidence(job_id);
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'relay:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'relay:manage');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'relay:submit');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'relay:hostkey_trust');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'relay:evidence_read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Network Engineer-Operator', 'relay:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Read-Only', 'relay:read');
+INSERT OR IGNORE INTO device_platform_capabilities(platform, dry_run, commit_confirm, config_replace, rollback, candidate_config, netconf, notes, source, verified_at, updated_by, updated_at) VALUES ('ios-xe', 'not-supported', 'supported', 'supported', 'via-backup-only', 'not-supported', 'supported', 'dry_run: no native CLI dry-run on IOS-XE (show archive config differences is a diff, not a dry-run). commit_confirm: NETCONF confirmed-commit, only when the candidate-datastore feature is enabled (netconf-yang feature candidate-datastore). config_replace: configure replace (Configuration Replace and Configuration Rollback). rollback: via-backup-only — no native rollback without archive configured; Step 16 rollback is restoring the stored backup. candidate_config: not-supported by default — IOS-XE has no candidate datastore unless the candidate-datastore feature is enabled. netconf: supported (port 830). Row declared from vendor documentation; verified_at is NULL until verified against a lab device.', 'Cisco IOS XE Programmability Configuration Guide - NETCONF/YANG (candidate-datastore feature); Cisco IOS Configuration Fundamentals - Configuration Replace and Configuration Rollback', NULL, 'migration-v18', '2026-12-02T00:00:00Z');
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.created', 1, 'molecule.relay.job.created/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.validated', 1, 'molecule.relay.job.validated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.dispatched', 1, 'molecule.relay.job.dispatched/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.acknowledged', 1, 'molecule.relay.job.acknowledged/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.rejected', 1, 'molecule.relay.job.rejected/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.started', 1, 'molecule.relay.job.started/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.completed', 1, 'molecule.relay.job.completed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.failed', 1, 'molecule.relay.job.failed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.expired', 1, 'molecule.relay.job.expired/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.timed_out', 1, 'molecule.relay.job.timed_out/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.cancelled', 1, 'molecule.relay.job.cancelled/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.cancel_requested', 1, 'molecule.relay.job.cancel_requested/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.approved', 1, 'molecule.relay.job.approved/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.evaluated', 1, 'molecule.relay.job.evaluated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.closed', 1, 'molecule.relay.job.closed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.offline_buffered', 1, 'molecule.relay.job.offline_buffered/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.reconciled', 1, 'molecule.relay.job.reconciled/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.credential_lease_issued', 1, 'molecule.relay.job.credential_lease_issued/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.job.credential_lease_revoked', 1, 'molecule.relay.job.credential_lease_revoked/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.evidence_stored', 1, 'molecule.relay.evidence_stored/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.enrollment_requested', 1, 'molecule.relay.node.enrollment_requested/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.enrolled', 1, 'molecule.relay.node.enrolled/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.enrollment_rejected', 1, 'molecule.relay.node.enrollment_rejected/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.identity_rotated', 1, 'molecule.relay.node.identity_rotated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.revoked', 1, 'molecule.relay.node.revoked/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.connected', 1, 'molecule.relay.node.connected/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.disconnected', 1, 'molecule.relay.node.disconnected/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.heartbeat_missed', 1, 'molecule.relay.node.heartbeat_missed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.health_changed', 1, 'molecule.relay.node.health_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.version_changed', 1, 'molecule.relay.node.version_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.capabilities_reported', 1, 'molecule.relay.node.capabilities_reported/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.node.capability_changed', 1, 'molecule.relay.node.capability_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.group_created', 1, 'molecule.relay.group_created/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.group_updated', 1, 'molecule.relay.group_updated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.group_member_added', 1, 'molecule.relay.group_member_added/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.group_member_removed', 1, 'molecule.relay.group_member_removed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.worker_started', 1, 'molecule.relay.worker_started/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.worker_stopped', 1, 'molecule.relay.worker_stopped/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.worker_crashed', 1, 'molecule.relay.worker_crashed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.worker_restarted', 1, 'molecule.relay.worker_restarted/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.worker_unresponsive', 1, 'molecule.relay.worker_unresponsive/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.runtime_unavailable', 1, 'molecule.relay.runtime_unavailable/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.runtime_recovered', 1, 'molecule.relay.runtime_recovered/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.capability_changed', 1, 'molecule.relay.capability_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.suspended', 1, 'molecule.relay.suspended/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.resumed', 1, 'molecule.relay.resumed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.endpoint_changed', 1, 'molecule.relay.endpoint_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.credential_ref_changed', 1, 'molecule.relay.credential_ref_changed/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.host_key_trusted', 1, 'molecule.relay.host_key_trusted/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.host_key_rotated', 1, 'molecule.relay.host_key_rotated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.host_key_mismatch', 1, 'molecule.relay.host_key_mismatch/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.endpoint_created', 1, 'itsm.cmdb.endpoint_created/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.endpoint_updated', 1, 'itsm.cmdb.endpoint_updated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.endpoint_retired', 1, 'itsm.cmdb.endpoint_retired/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.device_platform_facts_updated', 1, 'itsm.cmdb.device_platform_facts_updated/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.device_credential_created', 1, 'itsm.cmdb.device_credential_created/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.device_credential_revoked', 1, 'itsm.cmdb.device_credential_revoked/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.device_credential_suspended', 1, 'itsm.cmdb.device_credential_suspended/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2562,6 +2825,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 17,
         description: "Kafka event catalogue expansion (proposal §4): 181 new event_schemas rows (185 proposed minus 4 audit drops — ci.discovered, ci.reconciliation_conflict, record_quarantined, definition_deprecated), 3 nullable outbox envelope columns (trace_id, idempotency_key, data_classification); Relay Step 16's migration becomes v18",
         sql: MIGRATION_V17_SQL,
+    },
+    Migration {
+        version: 18,
+        description: "ITSM Step 16: Local Relay (lab-only) — device_endpoints / device_platform_facts / device_credentials / device_platform_capabilities (IOS-XE seed only, verified_at NULL) / relay_groups (+ rollout_stage, lab_only) / relay_group_members / relays / relay_jobs / relay_host_keys / device_evidence, 58 molecule.relay.* + itsm.cmdb.* event_schemas rows, relay:* permission grants.",
+        sql: MIGRATION_V18_SQL,
     },
 ];
 
@@ -2764,18 +3032,22 @@ mod tests {
 
     #[test]
     fn v17_adds_kafka_expansion_registry_and_envelope_columns() {
-        // Fresh DB: v17 is the latest migration; the 181 §4 event
-        // types are registered (185 proposed minus the 4 audit drops),
-        // the 4 dropped names are absent, and the outbox gains the 3
-        // nullable envelope columns (no backfill, no NOT NULL).
+        // Fresh DB: v18 is now the latest migration, so this test
+        // asserts the v17 effects against the full run — the 181 §4
+        // event types are registered (185 proposed minus the 4 audit
+        // drops), the 4 dropped names are absent, and the outbox gains
+        // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&17));
-        assert_eq!(latest_version(), 17);
+        assert_eq!(applied.last(), Some(&18));
+        assert_eq!(latest_version(), 18);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(registry, 349, "168 baseline + 181 expansion");
+        assert_eq!(
+            registry, 407,
+            "168 baseline + 181 expansion + 58 relay (v18)"
+        );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
             let n: i64 = conn
                 .query_row(
@@ -2835,8 +3107,10 @@ mod tests {
             assert_eq!(n, 0, "dropped event {dropped} must not be registered");
         }
         // §5 proposed names are catalogue-only: not registered.
+        // (molecule.relay.job.created was §5 proposed at v17 time
+        // but is registered by v18 now, so it is not listed here.)
         for proposed in [
-            "molecule.relay.job.created",
+            "molecule.relay.job.progressed",
             "molecule.discovery.run.started",
             "molecule.monitoring.alert.created",
             "itsm.asset.created",
@@ -2868,6 +3142,16 @@ mod tests {
             "workflow_steps",
             "workflow_timers",
             "workflow_signals",
+            "device_endpoints",
+            "device_platform_facts",
+            "device_credentials",
+            "device_platform_capabilities",
+            "relay_groups",
+            "relay_group_members",
+            "relays",
+            "relay_jobs",
+            "relay_host_keys",
+            "device_evidence",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -2963,7 +3247,7 @@ mod tests {
     #[test]
     fn v15_db_upgrades_to_latest_with_user_data_intact() {
         // Simulate a Step 13 database: v1–v15 applied, with a real
-        // user row; only v16 and v17 are newly applied and the row survives.
+        // user row; only v16, v17 and v18 are newly applied and the row survives.
         let mut conn = Connection::open_in_memory().unwrap();
         let upto15: Vec<Migration> = MIGRATIONS[..15].to_vec();
         run_migrations_with(&mut conn, &upto15).unwrap();
@@ -2973,7 +3257,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![16, 17]);
+        assert_eq!(applied, vec![16, 17, 18]);
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
                 r.get(0)
@@ -2982,16 +3266,16 @@ mod tests {
         assert_eq!(status, "active");
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
     }
 
     #[test]
     fn v14_db_upgrades_to_latest_with_user_data_intact() {
         // Simulate a Step 12 database: v1–v14 applied, with a real
-        // user row and a security event; only v15, v16 and v17 are newly
-        // applied and both rows survive, with the new columns defaulted
-        // (must_change_password 0, acknowledgement NULL).
+        // user row and a security event; only v15, v16, v17 and v18 are
+        // newly applied and both rows survive, with the new columns
+        // defaulted (must_change_password 0, acknowledgement NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let upto14: Vec<Migration> = MIGRATIONS[..14].to_vec();
         run_migrations_with(&mut conn, &upto14).unwrap();
@@ -3006,7 +3290,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15, 16, 17]);
+        assert_eq!(applied, vec![15, 16, 17, 18]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -3027,7 +3311,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
     }
 
@@ -3037,13 +3321,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
-        assert_eq!(latest_version(), 17);
+        assert_eq!(latest_version(), 18);
         for t in [
             "users",
             "roles",
@@ -3114,6 +3398,16 @@ mod tests {
             "workflow_steps",
             "workflow_timers",
             "workflow_signals",
+            "device_endpoints",
+            "device_platform_facts",
+            "device_credentials",
+            "device_platform_capabilities",
+            "relay_groups",
+            "relay_group_members",
+            "relays",
+            "relay_jobs",
+            "relay_host_keys",
+            "device_evidence",
         ] {
             assert!(table_exists(&conn, t).unwrap(), "missing table {t}");
         }
@@ -3216,7 +3510,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -3270,11 +3564,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         let title: String = conn
             .query_row(
@@ -3304,11 +3598,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         let title: String = conn
             .query_row(
@@ -3344,10 +3638,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            applied,
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -3398,10 +3695,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            applied,
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         let title: String = conn
             .query_row(
@@ -3451,10 +3751,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -3489,8 +3789,9 @@ mod tests {
         // mapping_changed, review_required) + 4 Step 13 additions
         // (user_deleted, password_reset, mfa_reset,
         // security_event_acknowledged) + 20 Step 14 additions
-        // (molecule.workflow.*) + 181 Kafka-expansion additions in v17.
-        assert_eq!(registry, 349);
+        // (molecule.workflow.*) + 181 Kafka-expansion additions in v17
+        // + 58 Relay additions in v18.
+        assert_eq!(registry, 407);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -3536,10 +3837,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         for t in [
             "search_documents",
@@ -3655,10 +3956,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         for t in [
             "integration_adapters",
@@ -3755,10 +4056,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         for key in [
             "servicenow",
@@ -3850,10 +4151,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3992,7 +4293,7 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=17).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=18).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -4069,21 +4370,21 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 18, not 17 — v17 is the
-        // real Kafka-expansion migration (MIGRATIONS[16]), so reusing 17
-        // would collide with its recorded checksum instead of exercising
-        // the abort path. (Relay Step 16's migration becomes v18 in
-        // production; this test's throwaway 18 is in-memory only.)
+        // NOTE: the throwaway version here is 19, not 18 — v18 is the
+        // real Relay migration (MIGRATIONS[17]), so reusing 18 would
+        // collide with its recorded checksum instead of exercising
+        // the abort path. (v17 is the real Kafka-expansion migration,
+        // MIGRATIONS[16].)
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 18,
+            version: 19,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -4104,25 +4405,27 @@ mod tests {
             MIGRATIONS[13],
             MIGRATIONS[14],
             MIGRATIONS[15],
+            MIGRATIONS[16],
+            MIGRATIONS[17],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v18") && msg.contains("rolled back"),
+            msg.contains("migration v19") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v18, no partial objects, v1-v17 untouched.
-        // (The failed v18 is NOT recorded: applied stays [1..17].)
+        // Clean abort: no record for v19, no partial objects, v1-v18 untouched.
+        // (The failed v19 is NOT recorded: applied stays [1..18].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 18,
+            version: 19,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -4137,11 +4440,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![18]);
+        assert_eq!(applied, vec![19]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 
@@ -4162,7 +4465,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
     }
 

@@ -6,8 +6,145 @@
 # a browser — no Electron window needed. The Electron app itself is
 # untouched; this image only adds the browser path alongside it.
 #
+# Step 16 adds the local Relay runtime to the same container (one
+# container, no new port, loopback-only — see the relay-runtime stage
+# below): a pinned python-build-standalone interpreter + a pre-built
+# venv at /app/relay-venv, the Python worker code at /app/relay, and
+# Paramiko's LGPL-2.1 licence text at /app/licenses/paramiko-LICENSE
+# and scp's LGPL-2.1-or-later licence text at /app/licenses/scp-LICENSE.
+# The venv lives in the image (read-only), NOT in the molecule-data
+# volume — the volume holds the data dir (DB + evidence), and the
+# runtime is part of the image, so a container rebuild updates the
+# runtime cleanly.
+#
 # Data persists in the molecule-data volume (docker-compose.web.yml);
 # without it, first-admin setup would repeat on every container start.
+
+# ---------------------------------------------------------------------------
+# Relay Python runtime (Step 16, Docker-first — Packaging doc §5,
+# Decision 5). Build-time choice, decided-by-build (OPEN-15-P2-2):
+#
+# Interpreter pin: python-build-standalone release 20261110
+# (published 2026-11-11), CPython 3.13.18, flavour
+# install_only_stripped, x86_64-unknown-linux-gnu.
+#   Asset: cpython-3.13.18+20261110-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+#   Size: 35,596,130 bytes
+#   SHA-256: f2d2199eb25880e07863b391cf7124e7ffa1338b0d65600dfcec117c4223a7fb
+#     (verified 2026-12-02 against the release's SHA256SUMS, and
+#     re-verified by downloading the asset and hashing it locally;
+#     the Dockerfile re-verifies the hash at build time and refuses
+#     a mismatch — a download whose hash does not match is refused,
+#     not retried with a different source.)
+#   Why 3.13.x from a 2026-11 release: Packaging doc §3 — the
+#   version every Oct–Nov 2026 check in the Dependency Review used,
+#   and the version whose wheels exist for cryptography/lxml.
+#   CPython 3.14/3.15 are available in newer releases, but the
+#   dependency tree was verified against 3.12/3.13-era wheels.
+#
+# Lockfile: relay/requirements-relay.lock — hash-pinned, generated
+# 2026-12-02 with pip-compile on CPython 3.13.18 (this same
+# interpreter) from relay/requirements-relay.txt (the direct-pin
+# source: nornir 3.6.1, nornir-netmiko 1.1.0, netmiko 4.8.0,
+# paramiko 5.1.0). The Dockerfile installs the .lock with
+# --require-hashes and does NOT change any pin; regenerate the
+# .lock with pip-compile after any pin change, never hand-edit it.
+# The image build REQUIRES relay/ to
+# exist in the build context: until the engine worker lands the
+# worker code + lockfile, `docker compose -f docker-compose.web.yml
+# up --build` fails at the COPY below. That is a prerequisite, not
+# a Dockerfile defect.
+#
+# LGPL-2.1 (paramiko — Dependency Review §2.6 checklist; scp is
+# LGPL-2.1-or-later, second copyleft-family licence in the tree,
+# Dependency Review §4.2 — the same checklist applies in kind):
+#   L1 licence text: copied from each installed wheel's dist-info
+#     into /app/licenses/paramiko-LICENSE and /app/licenses/scp-LICENSE,
+#     and asserted present + naming the LGPL below (a missing licence
+#     file fails the build).
+#   L2 source availability: paramiko==5.1.0 sdist recorded in
+#     DOCKER_CHECK.md (PyPI sdist URL + SHA-256); the image is built
+#     FROM the released wheel, not from a private fork.
+#   L3 replaceability: paramiko is imported as an ordinary Python
+#     library from the venv (site-packages/paramiko) — not statically
+#     linked, not vendored into Molecule's code; replaceable by
+#     rebuilding the image with a new pin.
+#   L4 no further restrictions: the venv is not locked down, the
+#     library is not obfuscated, the user may replace it by
+#     rebuilding the image.
+#   L5 modified versions: Step 16 ships paramiko unmodified.
+#
+# Layout: the standalone interpreter is extracted to
+# /app/relay-python and the venv is created from it at
+# /app/relay-venv. Both directories are copied into the final image
+# at the SAME absolute paths, so the venv's pyvenv.cfg `home`
+# pointer stays valid. Do not move either directory in the final
+# image without rebuilding the venv.
+# ---------------------------------------------------------------------------
+FROM node:24-bookworm AS relay-runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+
+# Pinned interpreter (see the stage header): release + CPython
+# version + SHA-256. Bump all three together, never one alone.
+ARG PBS_RELEASE=20261110
+ARG PBS_CPYTHON=3.13.18
+ARG PBS_SHA256=f2d2199eb25880e07863b391cf7124e7ffa1338b0d65600dfcec117c4223a7fb
+
+RUN set -eux; \
+  curl -fsSL -o /tmp/cpython.tar.gz \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_RELEASE}/cpython-${PBS_CPYTHON}+${PBS_RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"; \
+  echo "${PBS_SHA256}  /tmp/cpython.tar.gz" | sha256sum -c -; \
+  mkdir -p /app/relay-python; \
+  tar xzf /tmp/cpython.tar.gz -C /app/relay-python --strip-components=1; \
+  rm /tmp/cpython.tar.gz; \
+  /app/relay-python/bin/python --version; \
+  /app/relay-python/bin/python -m venv /app/relay-venv; \
+  /app/relay-venv/bin/python --version; \
+  /app/relay-venv/bin/python -c "import sys; print(sys.executable)"
+
+# The hash-pinned lockfile is the only install source: exact pins
+# + SHA-256 per file, installed with --require-hashes (a hash
+# mismatch refuses the install). relay/requirements-relay.txt is
+# the direct-pin source the lockfile was generated from; it is NOT
+# installed directly. No `pip install <name>`.
+COPY relay/requirements-relay.lock /tmp/requirements-relay.lock
+RUN set -eux; \
+  /app/relay-venv/bin/python -m pip install --no-cache-dir --disable-pip-version-check \
+    --require-hashes -r /tmp/requirements-relay.lock; \
+  /app/relay-venv/bin/python -c "import paramiko; print('paramiko', paramiko.__version__)"; \
+  /app/relay-venv/bin/python -c "import nornir_netmiko; print('nornir-netmiko', nornir_netmiko.__version__ if hasattr(nornir_netmiko, '__version__') else 'installed')"; \
+  rm /tmp/requirements-relay.lock
+
+# LGPL-2.1 L1: copy Paramiko's AND scp's licence texts into the
+# image and assert each is present and names the LGPL. A missing
+# licence file fails the build — it is a release blocker for the
+# Relay image, not a warning. scp is LGPL-2.1-or-later (second
+# copyleft-family licence in the Step 16 tree after paramiko;
+# Dependency Review §4.2) — the §2.6 checklist applies in kind.
+RUN set -eux; \
+  mkdir -p /app/licenses; \
+  lic=""; \
+  for f in /app/relay-venv/lib/python3.13/site-packages/paramiko-*.dist-info/LICENSE*; do \
+    if [ -f "$f" ]; then lic="$f"; break; fi; \
+  done; \
+  test -n "$lic"; \
+  cp "$lic" /app/licenses/paramiko-LICENSE; \
+  grep -qi "GNU LESSER GENERAL PUBLIC LICENSE" /app/licenses/paramiko-LICENSE; \
+  lic=""; \
+  for f in /app/relay-venv/lib/python3.13/site-packages/scp-*.dist-info/LICENSE*; do \
+    if [ -f "$f" ]; then lic="$f"; break; fi; \
+  done; \
+  test -n "$lic"; \
+  cp "$lic" /app/licenses/scp-LICENSE; \
+  grep -qi "GNU LESSER GENERAL PUBLIC LICENSE" /app/licenses/scp-LICENSE; \
+  ls -l /app/licenses/
+
+# ---------------------------------------------------------------------------
+# Final image: Electron app + Rust engine + web server (unchanged
+# shape) + the Relay runtime copied in from the stage above.
+# ---------------------------------------------------------------------------
 FROM node:24-bookworm
 
 # Rust toolchain + native build tools + Electron runtime deps + Xvfb.
@@ -44,6 +181,17 @@ COPY index.html vite.config.ts tsconfig.json tsconfig.node.json ./
 COPY python-sdk ./python-sdk
 COPY docs ./docs
 COPY README.md DOCKER_CHECK.md ./
+# Relay worker code (Step 16 engine worker). Requires relay/ in the
+# build context — see the relay-runtime stage header.
+COPY relay ./relay
+
+# Relay runtime from the build stage: same absolute paths as built
+# (the venv's pyvenv.cfg points at /app/relay-python), plus the
+# LGPL licence text. The venv lives in the image (read-only), NOT
+# in the molecule-data volume.
+COPY --from=relay-runtime /app/relay-python /app/relay-python
+COPY --from=relay-runtime /app/relay-venv /app/relay-venv
+COPY --from=relay-runtime /app/licenses /app/licenses
 
 # Build the Rust engine, then the Electron app (copy-engine embeds the
 # engine binary into dist/engine/).
@@ -55,6 +203,11 @@ RUN cargo build --release --manifest-path rust/Cargo.toml \
 # container; the compose file maps it to 127.0.0.1 on the host only.
 ENV MOLECULE_DATA_DIR=/app/data
 ENV MOLECULE_WEB_PORT=8080
+# Relay worker: the engine spawns the worker from this venv, exactly
+# as on the desktop (stdio, HMAC per-launch key) — no new container,
+# no new port, no new network surface.
+ENV MOLECULE_RELAY_PYTHON=/app/relay-venv/bin/python
+ENV MOLECULE_RELAY_DIR=/app/relay
 EXPOSE 8080
 
 CMD ["node", "scripts/web-server.mjs"]

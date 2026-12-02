@@ -656,7 +656,7 @@ per target:
   "ciId": "CI-…",
   "status": "completed | failed | not-supported",
   "failureKind": null | "connectivity | protocol-response | authentication | authorization | command-acceptance | resulting-state",
-  "failureCode": "NETMIKO_TIMEOUT",   // driver error code, if any — the class name mapping is §9 (NOT VERIFIED)
+  "failureCode": "NETMIKO_TIMEOUT",   // driver error code, if any — the class name mapping is §9 (VERIFIED in Step 16, D10)
   "evidenceRefs": [ { "evidenceId": "ev_…", "sha256": "…", "kind": "config | diff | output | dry-run-report | backup" } ],
   "configHashes": { "before": "sha256:…", "after": "sha256:…" },  // config.apply / config.rollback only; nulls elsewhere
   "timing": { "connectMs": 1234, "runMs": 5678 },
@@ -898,12 +898,12 @@ output and hostnames).
 
 ### 6.2 Methods — PROPOSED (Step 16, not this doc)
 
-`relay.job.submit` (the Step 14 step action becomes a real
+`relay.job:submit` (the Step 14 step action becomes a real
 method), `relay.job.get`, `relay.job.list`, `relay.job.cancel`,
 `relay.group.create/list/enroll/suspend/revoke`,
 `relay.health`. Permissions PROPOSED: `relay:read` (Admin /
 Operator / Read-Only), `relay:manage` (Admin),
-`relay.job:submit` (Admin / Operator holding
+`relay:submit` (Admin / Operator holding
 `itsm.change:execute` — the method re-checks the delegation,
 it does not replace it). These are proposals for the Step 16
 brief to confirm; this doc does not mint them.
@@ -1022,30 +1022,41 @@ layered, because any single layer will have a bug one day.
 
 ## 9. Failure mapping: driver exceptions → the six failure kinds
 
-**STATUS: NOT VERIFIED.** The Netmiko exception class names in
-the table below are the commonly documented names, but they
-were NOT verified against the pinned Netmiko version (4.8.0)
-in this pass. Step 16 MUST verify every class name against the
-installed version's source (and record the verification) before
-relying on the mapping. Until then, treat the right-hand column
-as a proposal and the left-hand column (the six kinds, which
-are engine-defined and verified in the change model) as the
-contract. A driver exception that matches NO row maps to
-`protocol-response` with the driver's error code preserved —
-never silently to `connectivity`, and never to a success.
+**STATUS: VERIFIED (Step 16, D10).** The class names below were
+verified 2026-12-02 against the real netmiko 4.8.0 source
+(`netmiko/exceptions.py` + `netmiko/base_connection.py`, read from
+the 4.8.0 sdist) and the nornir-netmiko 1.1.0 / paramiko 5.1.0
+sdists (1.1.0's API surface relied on by the design verified
+from its sdist, SHA-256
+`e734cc6fa3870145eaede574cd984f20a2467905f3cd8e61f0feb79aaed368f5`). The verified record lives in code:
+`relay/molecule_relay/failures.py` (worker-side code mapping) and
+`rust/src/relay.rs` `failure_kind_for_code` (Core-side authoritative
+mapping — Core re-maps from the worker's code and ignores the
+worker's own `failureKind` field). Three corrections to the
+pre-Step-16 draft of this section: (1) there is NO class named
+`NetmikoReadTimeoutException` — the per-command read timeout is
+`ReadTimeout`, a subclass of `ReadException`; (2) there is NO
+enable/privilege-escalation exception class — `enable()` raises a
+plain `ValueError("Failed to enter enable mode...")`, detected by
+message; (3) there is NO Netmiko-specific SSH exception class —
+SSH failures surface as paramiko's `SSHException`.
 
-| Driver signal (PROPOSED mapping — verify in Step 16) | Failure kind | Notes |
-|---|---|---|
-| TCP connect refused / timeout / DNS failure / host unreachable | `connectivity` | The device or path is down. The execution gate's reachability check (§6.4 of the Change doc) should have caught a persistently unreachable target; a failure here means it became unreachable after the gate. |
-| SSH negotiation failure / host-key mismatch / banner timeout | `connectivity` | Transport-level, not credential-level. A host-key mismatch is a security signal: it is recorded as `connectivity` with a distinct code (`HOST_KEY_MISMATCH`) so it is not confused with a network outage. |
-| Netmiko authentication exception (class name NOT VERIFIED) | `authentication` | Wrong credential, expired credential, account locked, or AAA-side rejection. The credential reference is flagged for review (not the value — the value is never logged); repeated `authentication` failures against the same endpoint suspend the job, not the credential, and an operator reviews it. |
-| Netmiko authorization / privilege-escalation failure (class name NOT VERIFIED — e.g. enable-password failure) | `authorization` | The credential authenticated but the device refused the privilege level the capability needs. Distinct from `authentication`: the fix is a different credential or a different privilege, not a retry with the same one. |
-| Device rejects a command (invalid input, unknown command, command not permitted in this mode) | `command-acceptance` | The plan contained something the device would not accept. This is a plan/render defect as often as a device defect — Core's evaluation (§6) routes it back to the plan author, not to a blind retry. |
-| Config applied but the resulting state does not match the plan (post-apply verification read-back differs) | `resulting-state` | The apply "succeeded" at the CLI but the device is not in the intended state. This is the most serious non-crash outcome: the change is `executed` but NOT `verified`, and rollback is considered (Change doc §6.5). The worker must not report `completed` when its own read-back disagrees — it reports `failed` / `resulting-state` with the hashes. |
-| NAPALM `commit_config` / `discard_config` error, NETCONF `<rpc-error>` | `command-acceptance` or `resulting-state` | Mapped by the RPC error tag where the driver provides one; otherwise `command-acceptance`. The RPC error text goes to evidence, never to the event. |
-| Driver timeout mid-command (read timeout, class name NOT VERIFIED) | `protocol-response` | The device stopped responding mid-operation. The job is `expired`/`failed` and the workflow step goes to `state-check` — the device's state is UNKNOWN, and nothing re-runs blindly. |
-| Worker-side bug (unhandled exception, inventory build failure, plan re-validation failure) | `protocol-response` | A worker bug is a Relay failure, not a device failure. It is reported as such, with the traceback to the worker's stderr log (redacted) and never to the change record's `failure_note` in full. |
-| Evidence hash mismatch on upload | `protocol-response` | §6 — evidence that does not match its hash is not evidence. |
+| Driver signal (VERIFIED against netmiko 4.8.0) | Worker code | Failure kind | Notes |
+|---|---|---|---|
+| TCP connect refused / timeout / DNS failure / host unreachable | `NETMIKO_TIMEOUT` (connect phase) / `NETMIKO_SSH_FAILED` | `connectivity` | The device or path is down. The execution gate's reachability check (§6.4 of the Change doc) should have caught a persistently unreachable target; a failure here means it became unreachable after the gate. `NetmikoTimeoutException` (+ alias `NetMikoTimeoutException`, subclass of paramiko `SSHException`) is the connect/session timeout — phase-aware in Core: connect phase → `connectivity`, mid-command → `protocol-response`. |
+| SSH negotiation failure / banner timeout | `NETMIKO_SSH_FAILED` | `connectivity` | Transport-level, not credential-level. Paramiko `SSHException` / netmiko `ConnectionException`. |
+| Host-key mismatch | `HOST_KEY_MISMATCH` | `connectivity` | A host-key mismatch is a security signal: recorded as `connectivity` with the distinct code (`HOST_KEY_MISMATCH`) so it is not confused with a network outage. Paramiko `BadHostKeyException`; `RejectPolicy` raises `SSHException` ("Server … not found in known_hosts"). |
+| Netmiko authentication exception: `NetmikoAuthenticationException` (+ alias `NetMikoAuthenticationException`, subclass of paramiko `AuthenticationException`) | `NETMIKO_AUTH_FAILED` | `authentication` | Wrong credential, expired credential, account locked, or AAA-side rejection. The credential reference is flagged for review (not the value — the value is never logged); repeated `authentication` failures against the same endpoint suspend the job, not the credential, and an operator reviews it. |
+| Device rejects a command (invalid input, unknown command, command not permitted in this mode) | `COMMAND_REJECTED` | `command-acceptance` | `ConfigInvalidException` (raised by `send_config_set` when the device rejects a config line) or inline `% Invalid input` etc. in `send_command` output (which does NOT raise). This is a plan/render defect as often as a device defect — Core's evaluation (§6) routes it back to the plan author, not to a blind retry. |
+| Privilege escalation fails (`enable()` raises plain `ValueError`, message-detected) or config applied but the resulting state does not match the plan (post-apply verification read-back differs) | `STATE_MISMATCH` | `resulting-state` | Per the D10 correction, both signals share `STATE_MISMATCH` → `resulting-state`; no worker code maps to the `authorization` kind in Step 16. The apply "succeeded" at the CLI but the device is not in the intended state: the change is `executed` but NOT `verified`, and rollback is considered (Change doc §6.5). The worker must not report `completed` when its own read-back disagrees — it reports `failed` / `resulting-state` with the hashes. |
+| NAPALM `commit_config` / `discard_config` error, NETCONF `<rpc-error>` | — (Step 17) | `command-acceptance` or `resulting-state` | Mapped by the RPC error tag where the driver provides one; otherwise `command-acceptance`. The RPC error text goes to evidence, never to the event. NAPALM is Step 17, not Step 16. |
+| Driver timeout mid-command: `ReadTimeout` (subclass of `ReadException`, raised when a pattern is not seen within `read_timeout`) | `NETMIKO_TIMEOUT` (command phase) | `protocol-response` | The device stopped responding mid-operation. The job is `expired`/`failed` and the workflow step goes to `state-check` — the device's state is UNKNOWN, and nothing re-runs blindly. |
+| Worker-side bug (unhandled exception, inventory build failure, plan re-validation failure) | `WORKER_ERROR` | `protocol-response` | A worker bug is a Relay failure, not a device failure. It is reported as such, with the traceback to the worker's stderr log (redacted) and never to the change record's `failure_note` in full. |
+| Evidence hash mismatch on upload | `WORKER_ERROR` | `protocol-response` | §6 — evidence that does not match its hash is not evidence. |
+
+A driver exception that matches NO row maps to `WORKER_ERROR` /
+`protocol-response` with the driver's error code preserved — never
+silently to `connectivity`, and never to a success.
 
 **Mapping rules that hold regardless of the class names:**
 

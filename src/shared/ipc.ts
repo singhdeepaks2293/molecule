@@ -1002,7 +1002,55 @@ export type MoleculeMethod =
   | "workflow.listInstances"
   | "workflow.advance"
   | "workflow.processTimers"
-  | "workflow.checkStep";
+  | "workflow.checkStep"
+  // ITSM Step 16 — local Relay (migration v18). 37 methods,
+  // additive under apiVersion "1". Permissions per the migration
+  // v18 grants (authoritative; Relay Design §6.2 as built):
+  // `relay:read` (Admin / Operator / Read-Only) reads health,
+  // jobs, groups, nodes, host keys and evidence; `relay:manage`
+  // (Admin only) administers groups, nodes, endpoints, host keys,
+  // credentials and platform capabilities; `relay:submit` (Admin
+  // only) submits and cancels jobs — when a `changeId` is given
+  // the method also re-checks `itsm.change:execute`. The engine
+  // is the authority; these names are the Step 16 method contract
+  // the engine worker implements.
+  | "relay.health"
+  | "relay.job.submit"
+  | "relay.job.get"
+  | "relay.job.list"
+  | "relay.job.cancel"
+  | "relay.group.create"
+  | "relay.group.list"
+  | "relay.group.get"
+  | "relay.group.addMember"
+  | "relay.group.removeMember"
+  | "relay.group.suspend"
+  | "relay.group.revoke"
+  | "relay.node.register"
+  | "relay.node.list"
+  | "relay.node.get"
+  | "relay.node.suspend"
+  | "relay.node.revoke"
+  | "relay.hostkey.trust"
+  | "relay.hostkey.list"
+  | "relay.hostkey.rotate"
+  | "relay.evidence.list"
+  | "relay.evidence.get"
+  | "relay.evidence.getChunk"
+  | "relay.evidence.delete"
+  | "relay.endpoint.create"
+  | "relay.endpoint.list"
+  | "relay.endpoint.get"
+  | "relay.endpoint.update"
+  | "relay.endpoint.retire"
+  | "relay.device.setPlatformFacts"
+  | "relay.device.getPlatformFacts"
+  | "relay.device.setCredential"
+  | "relay.device.listCredentials"
+  | "relay.device.revokeCredential"
+  | "relay.device.compareBaseline"
+  | "relay.platform.listCapabilities"
+  | "relay.platform.setCapability";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -1291,6 +1339,49 @@ export interface MoleculeApi {
   advanceWorkflow(req: { sessionId: string; instanceId: string }): Promise<ApiResult<WorkflowInstance>>;
   processWorkflowTimers(req: { sessionId: string; limit?: number }): Promise<ApiResult<WorkflowProcessTimersResult>>;
   checkWorkflowStep(req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }): Promise<ApiResult<WorkflowInstance>>;
+  // ----- ITSM Step 16: local Relay (migration v18; Relay Design
+  // §6.2 PROPOSED methods + permissions). The engine is the sole
+  // authority; the UI only calls these through getApi() and shows
+  // the engine's refusal when a call is refused or unimplemented.
+  // Param shapes are the Step 16 brief's contract — adapt to the
+  // engine's actual shape if it differs; never invent fields. -----
+  getRelayHealth(req: { sessionId: string }): Promise<ApiResult<RelayHealth>>;
+  submitRelayJob(req: { sessionId: string; capability: string; targetCiId: string; endpointId?: string; groupId?: string; changeId?: string; idempotencyKey?: string }): Promise<ApiResult<RelayJob>>;
+  getRelayJob(req: { sessionId: string; jobId: string }): Promise<ApiResult<RelayJobDetail>>;
+  listRelayJobs(req: { sessionId: string; state?: string; capability?: string; limit?: number; offset?: number }): Promise<ApiResult<RelayJobListResponse>>;
+  cancelRelayJob(req: { sessionId: string; jobId: string; reason: string }): Promise<ApiResult<RelayJob>>;
+  createRelayGroup(req: { sessionId: string; name: string; rolloutStage?: string; labOnly?: boolean }): Promise<ApiResult<RelayGroup>>;
+  listRelayGroups(req: { sessionId: string }): Promise<ApiResult<RelayGroup[]>>;
+  getRelayGroup(req: { sessionId: string; groupId: string }): Promise<ApiResult<RelayGroup>>;
+  addRelayGroupMember(req: { sessionId: string; groupId: string; nodeId: string }): Promise<ApiResult<RelayGroup>>;
+  removeRelayGroupMember(req: { sessionId: string; groupId: string; nodeId: string }): Promise<ApiResult<RelayGroup>>;
+  suspendRelayGroup(req: { sessionId: string; groupId: string; reason?: string }): Promise<ApiResult<RelayGroup>>;
+  revokeRelayGroup(req: { sessionId: string; groupId: string; reason?: string }): Promise<ApiResult<RelayGroup>>;
+  registerRelayNode(req: { sessionId: string; name: string; endpointId?: string; groupId?: string }): Promise<ApiResult<RelayNode>>;
+  listRelayNodes(req: { sessionId: string; groupId?: string; state?: string }): Promise<ApiResult<RelayNode[]>>;
+  getRelayNode(req: { sessionId: string; nodeId: string }): Promise<ApiResult<RelayNode>>;
+  suspendRelayNode(req: { sessionId: string; nodeId: string; reason?: string }): Promise<ApiResult<RelayNode>>;
+  revokeRelayNode(req: { sessionId: string; nodeId: string; reason?: string }): Promise<ApiResult<RelayNode>>;
+  trustRelayHostKey(req: { sessionId: string; host: string; fingerprint: string; endpointId?: string }): Promise<ApiResult<RelayHostKey>>;
+  listRelayHostKeys(req: { sessionId: string; host?: string }): Promise<ApiResult<RelayHostKey[]>>;
+  rotateRelayHostKey(req: { sessionId: string; hostKeyId: string; fingerprint: string }): Promise<ApiResult<RelayHostKey>>;
+  listRelayEvidence(req: { sessionId: string; jobId?: string; recordType?: string; recordId?: string; limit?: number; offset?: number }): Promise<ApiResult<RelayEvidenceListResponse>>;
+  getRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<RelayEvidence>>;
+  getRelayEvidenceChunk(req: { sessionId: string; evidenceId: string; offset: number; length?: number }): Promise<ApiResult<RelayEvidenceChunk>>;
+  deleteRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<{ id: string; deleted: boolean }>>;
+  createRelayEndpoint(req: { sessionId: string; host: string; port?: number; platform?: string; groupId?: string }): Promise<ApiResult<RelayEndpoint>>;
+  listRelayEndpoints(req: { sessionId: string; groupId?: string }): Promise<ApiResult<RelayEndpoint[]>>;
+  getRelayEndpoint(req: { sessionId: string; endpointId: string }): Promise<ApiResult<RelayEndpoint>>;
+  updateRelayEndpoint(req: { sessionId: string; endpointId: string; host?: string; port?: number; platform?: string }): Promise<ApiResult<RelayEndpoint>>;
+  retireRelayEndpoint(req: { sessionId: string; endpointId: string; reason?: string }): Promise<ApiResult<RelayEndpoint>>;
+  setRelayPlatformFacts(req: { sessionId: string; ciId: string; facts: Record<string, unknown> }): Promise<ApiResult<RelayPlatformFacts>>;
+  getRelayPlatformFacts(req: { sessionId: string; ciId: string }): Promise<ApiResult<RelayPlatformFacts>>;
+  setRelayCredential(req: { sessionId: string; ciId: string; credentialRef: string }): Promise<ApiResult<RelayCredentialRef>>;
+  listRelayCredentials(req: { sessionId: string; ciId: string }): Promise<ApiResult<RelayCredentialRef[]>>;
+  revokeRelayCredential(req: { sessionId: string; credentialId: string; reason?: string }): Promise<ApiResult<RelayCredentialRef>>;
+  compareRelayBaseline(req: { sessionId: string; ciId: string; baselineId?: string }): Promise<ApiResult<RelayBaselineComparison>>;
+  listRelayCapabilities(req: { sessionId: string; platform?: string }): Promise<ApiResult<RelayPlatformCapability[]>>;
+  setRelayCapability(req: { sessionId: string; platform: string; capability: string; supported: boolean }): Promise<ApiResult<RelayPlatformCapability>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -3194,6 +3285,214 @@ export interface WorkflowInstanceDetail extends WorkflowInstance {
 export interface WorkflowProcessTimersResult {
   fired: string[];
   firedCount: number;
+}
+
+// ---------------------------------------------------------------------------
+// ITSM Step 16 — local Relay (migration v18; Relay Design §6).
+// Shapes below are the Step 16 method contract as briefed to the
+// engine worker. Result shapes marked GIVEN come from the Step 16
+// brief verbatim (relay.health / relay.job.submit / relay.job.list /
+// relay.job.get / relay.evidence.get / relay.evidence.getChunk);
+// the rest are the brief's stated fields plus the minimal
+// surrounding fields a list/detail page needs, and MUST be adapted
+// to the engine's actual shape if it differs — never by inventing
+// data in the UI. The engine is the authority; this file must
+// match it exactly once it lands.
+// ---------------------------------------------------------------------------
+
+/** `relay.health` result (GIVEN shape). `runtime.state` is one of
+ *  `bundled` / `provisioning` / `relay-runtime-not-installed` /
+ *  `degraded` (Packaging doc §3): `relay-runtime-not-installed`
+ *  means no Python runtime is available and no job can run — the
+ *  UI reports it honestly, never as a green health. */
+export interface RelayHealth {
+  worker: { state: string; pid?: number | null; version?: string | null };
+  runtime: { state: string; pythonPath?: string | null; venvReady?: boolean };
+  jobs: { active: number; total: number };
+}
+
+/** One Relay job row (GIVEN shape for `relay.job.submit`).
+ *  `id` is the row id; `jobId` is the job's public id. */
+export interface RelayJob {
+  id: string;
+  jobId: string;
+  capability: string;
+  state: string;
+  targetCiId: string;
+  endpointId?: string | null;
+  groupId?: string | null;
+  changeId?: string | null;
+  idempotencyKey: string;
+  failureKind?: string | null;
+  failureCode?: string | null;
+  createdAt: string;
+  updatedAt?: string | null;
+  completedAt?: string | null;
+}
+
+/** `relay.job.list` result (GIVEN shape). */
+export interface RelayJobListResponse {
+  jobs: RelayJob[];
+  total: number;
+}
+
+/** One per-target result inside `relay.job.get` (GIVEN shape).
+ *  `timing` fields are optional: the engine may report only the
+ *  fields it records. */
+export interface RelayJobTarget {
+  ciId: string;
+  status: string;
+  failureKind?: string | null;
+  failureCode?: string | null;
+  evidenceRefs: string[];
+  timing?: {
+    startedAt?: string | null;
+    completedAt?: string | null;
+    durationMs?: number | null;
+  } | null;
+  summary?: string | null;
+}
+
+/** One lifecycle event inside `relay.job.get` (GIVEN shape:
+ *  `events: [...]`). `type` / `at` are tolerated aliases for
+ *  `eventType` / `createdAt` — the engine's exact field names
+ *  are confirmed when it lands; the UI renders whichever is
+ *  present and never invents an event. */
+export interface RelayJobEvent {
+  eventType?: string;
+  type?: string;
+  createdAt?: string;
+  at?: string;
+  detail?: Record<string, unknown> | null;
+}
+
+/** `relay.job.get` result (GIVEN shape). */
+export interface RelayJobDetail {
+  job: RelayJob;
+  targets: RelayJobTarget[];
+  events: RelayJobEvent[];
+}
+
+/** One Relay group. `rolloutStage` is one of `canary` / `site` /
+ *  `region`; `labOnly` marks a lab-only group (Step 16 jobs run
+ *  against lab targets only). */
+export interface RelayGroup {
+  id: string;
+  name: string;
+  rolloutStage: string;
+  labOnly: boolean;
+  state?: string;
+  memberCount?: number;
+  memberNodeIds?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** One Relay node. `lastHeartbeat` is null when the node has
+ *  never checked in. */
+export interface RelayNode {
+  id: string;
+  name?: string;
+  state: string;
+  groupId?: string | null;
+  lastHeartbeat?: string | null;
+  version?: string | null;
+  capabilities?: string[];
+  createdAt?: string;
+}
+
+/** One trusted host key. Trusting is type-to-confirm in the UI;
+ *  the fingerprint is shown, never hidden. */
+export interface RelayHostKey {
+  id: string;
+  host: string;
+  fingerprint: string;
+  algorithm?: string;
+  trustedBy?: string | null;
+  trustedAt?: string;
+  endpointId?: string | null;
+}
+
+/** One evidence record (GIVEN shape for `relay.evidence.get`).
+ *  `content` is the text for artifacts ≤ 512 KiB and null when
+ *  `requiresChunked` is true — the UI then fetches chunks via
+ *  `relay.evidence.getChunk`. `redacted` means the artifact was
+ *  redacted at store time: the UI shows it as redacted and never
+ *  renders raw secret material. */
+export interface RelayEvidence {
+  id: string;
+  sha256: string;
+  kind: string;
+  recordType: string;
+  recordId: string;
+  sizeBytes: number;
+  content: string | null;
+  requiresChunked: boolean;
+  redacted?: boolean;
+  createdAt?: string;
+}
+
+/** `relay.evidence.list` result — mirrors the `relay.job.list`
+ *  `{ jobs, total }` shape. */
+export interface RelayEvidenceListResponse {
+  evidence: RelayEvidence[];
+  total: number;
+}
+
+/** One evidence chunk (GIVEN shape). `base64` is the chunk bytes
+ *  base64-encoded; the UI decodes sequentially from `offset`. */
+export interface RelayEvidenceChunk {
+  evidenceId: string;
+  offset: number;
+  length: number;
+  base64: string;
+}
+
+/** One Relay endpoint (device connection record). */
+export interface RelayEndpoint {
+  id: string;
+  host: string;
+  port?: number | null;
+  platform?: string | null;
+  groupId?: string | null;
+  state?: string;
+  createdAt?: string;
+}
+
+/** Platform facts recorded for a CI. */
+export interface RelayPlatformFacts {
+  ciId: string;
+  platform?: string | null;
+  facts: Record<string, unknown>;
+  updatedAt?: string;
+}
+
+/** A credential reference bound to a CI. The reference names the
+ *  secret; the value is never returned to the renderer. */
+export interface RelayCredentialRef {
+  id: string;
+  ciId: string;
+  credentialRef: string;
+  state?: string;
+  createdAt?: string;
+  revokedAt?: string | null;
+}
+
+/** Baseline comparison result for a CI. */
+export interface RelayBaselineComparison {
+  ciId: string;
+  baselineId?: string | null;
+  matches: boolean;
+  comparedAt?: string;
+  differences: Array<Record<string, unknown>>;
+}
+
+/** One platform capability entry. */
+export interface RelayPlatformCapability {
+  platform: string;
+  capability: string;
+  supported: boolean;
+  updatedAt?: string;
 }
 
 export interface OutboxRetryResult {

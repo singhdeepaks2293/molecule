@@ -214,6 +214,21 @@ import {
   type WorkflowInstance,
   type WorkflowInstanceDetail,
   type WorkflowProcessTimersResult,
+  type RelayBaselineComparison,
+  type RelayCredentialRef,
+  type RelayEndpoint,
+  type RelayEvidence,
+  type RelayEvidenceChunk,
+  type RelayEvidenceListResponse,
+  type RelayGroup,
+  type RelayHealth,
+  type RelayHostKey,
+  type RelayJob,
+  type RelayJobDetail,
+  type RelayJobListResponse,
+  type RelayNode,
+  type RelayPlatformCapability,
+  type RelayPlatformFacts,
 } from "../../shared/ipc";
 import {
   normalizeDlqList,
@@ -648,6 +663,52 @@ export interface RendererApi {
   advanceWorkflow(instanceId: string): Promise<ApiResult<WorkflowInstance>>;
   processWorkflowTimers(limit?: number): Promise<ApiResult<WorkflowProcessTimersResult>>;
   checkWorkflowStep(req: Omit<Parameters<MoleculeApi["checkWorkflowStep"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
+  // ----- ITSM Step 16: local Relay. The engine is the authority
+  // (migration v18 grants); `relay:read`
+  // (Admin/Operator/Read-Only) reads health, jobs, groups, nodes,
+  // host keys and evidence, `relay:manage` (Admin only)
+  // administers them, `relay:submit` (Admin only) submits and
+  // cancels jobs. Preview
+  // defaults are honest: health reports the runtime as not
+  // installed (no engine runs in design preview) and every list
+  // is empty — never a fake job, node or evidence row. -----
+  getRelayHealth(): Promise<ApiResult<RelayHealth>>;
+  submitRelayJob(req: Omit<Parameters<MoleculeApi["submitRelayJob"]>[0], "sessionId">): Promise<ApiResult<RelayJob>>;
+  getRelayJob(jobId: string): Promise<ApiResult<RelayJobDetail>>;
+  listRelayJobs(filters?: Omit<Parameters<MoleculeApi["listRelayJobs"]>[0], "sessionId">): Promise<ApiResult<RelayJobListResponse>>;
+  cancelRelayJob(req: Omit<Parameters<MoleculeApi["cancelRelayJob"]>[0], "sessionId">): Promise<ApiResult<RelayJob>>;
+  createRelayGroup(req: Omit<Parameters<MoleculeApi["createRelayGroup"]>[0], "sessionId">): Promise<ApiResult<RelayGroup>>;
+  listRelayGroups(): Promise<ApiResult<RelayGroup[]>>;
+  getRelayGroup(groupId: string): Promise<ApiResult<RelayGroup>>;
+  addRelayGroupMember(req: Omit<Parameters<MoleculeApi["addRelayGroupMember"]>[0], "sessionId">): Promise<ApiResult<RelayGroup>>;
+  removeRelayGroupMember(req: Omit<Parameters<MoleculeApi["removeRelayGroupMember"]>[0], "sessionId">): Promise<ApiResult<RelayGroup>>;
+  suspendRelayGroup(req: Omit<Parameters<MoleculeApi["suspendRelayGroup"]>[0], "sessionId">): Promise<ApiResult<RelayGroup>>;
+  revokeRelayGroup(req: Omit<Parameters<MoleculeApi["revokeRelayGroup"]>[0], "sessionId">): Promise<ApiResult<RelayGroup>>;
+  registerRelayNode(req: Omit<Parameters<MoleculeApi["registerRelayNode"]>[0], "sessionId">): Promise<ApiResult<RelayNode>>;
+  listRelayNodes(filters?: Omit<Parameters<MoleculeApi["listRelayNodes"]>[0], "sessionId">): Promise<ApiResult<RelayNode[]>>;
+  getRelayNode(nodeId: string): Promise<ApiResult<RelayNode>>;
+  suspendRelayNode(req: Omit<Parameters<MoleculeApi["suspendRelayNode"]>[0], "sessionId">): Promise<ApiResult<RelayNode>>;
+  revokeRelayNode(req: Omit<Parameters<MoleculeApi["revokeRelayNode"]>[0], "sessionId">): Promise<ApiResult<RelayNode>>;
+  trustRelayHostKey(req: Omit<Parameters<MoleculeApi["trustRelayHostKey"]>[0], "sessionId">): Promise<ApiResult<RelayHostKey>>;
+  listRelayHostKeys(host?: string): Promise<ApiResult<RelayHostKey[]>>;
+  rotateRelayHostKey(req: Omit<Parameters<MoleculeApi["rotateRelayHostKey"]>[0], "sessionId">): Promise<ApiResult<RelayHostKey>>;
+  listRelayEvidence(filters?: Omit<Parameters<MoleculeApi["listRelayEvidence"]>[0], "sessionId">): Promise<ApiResult<RelayEvidenceListResponse>>;
+  getRelayEvidence(evidenceId: string): Promise<ApiResult<RelayEvidence>>;
+  getRelayEvidenceChunk(req: Omit<Parameters<MoleculeApi["getRelayEvidenceChunk"]>[0], "sessionId">): Promise<ApiResult<RelayEvidenceChunk>>;
+  deleteRelayEvidence(evidenceId: string): Promise<ApiResult<{ id: string; deleted: boolean }>>;
+  createRelayEndpoint(req: Omit<Parameters<MoleculeApi["createRelayEndpoint"]>[0], "sessionId">): Promise<ApiResult<RelayEndpoint>>;
+  listRelayEndpoints(filters?: Omit<Parameters<MoleculeApi["listRelayEndpoints"]>[0], "sessionId">): Promise<ApiResult<RelayEndpoint[]>>;
+  getRelayEndpoint(endpointId: string): Promise<ApiResult<RelayEndpoint>>;
+  updateRelayEndpoint(req: Omit<Parameters<MoleculeApi["updateRelayEndpoint"]>[0], "sessionId">): Promise<ApiResult<RelayEndpoint>>;
+  retireRelayEndpoint(req: Omit<Parameters<MoleculeApi["retireRelayEndpoint"]>[0], "sessionId">): Promise<ApiResult<RelayEndpoint>>;
+  setRelayPlatformFacts(req: Omit<Parameters<MoleculeApi["setRelayPlatformFacts"]>[0], "sessionId">): Promise<ApiResult<RelayPlatformFacts>>;
+  getRelayPlatformFacts(ciId: string): Promise<ApiResult<RelayPlatformFacts>>;
+  setRelayCredential(req: Omit<Parameters<MoleculeApi["setRelayCredential"]>[0], "sessionId">): Promise<ApiResult<RelayCredentialRef>>;
+  listRelayCredentials(ciId: string): Promise<ApiResult<RelayCredentialRef[]>>;
+  revokeRelayCredential(req: Omit<Parameters<MoleculeApi["revokeRelayCredential"]>[0], "sessionId">): Promise<ApiResult<RelayCredentialRef>>;
+  compareRelayBaseline(req: Omit<Parameters<MoleculeApi["compareRelayBaseline"]>[0], "sessionId">): Promise<ApiResult<RelayBaselineComparison>>;
+  listRelayCapabilities(platform?: string): Promise<ApiResult<RelayPlatformCapability[]>>;
+  setRelayCapability(req: Omit<Parameters<MoleculeApi["setRelayCapability"]>[0], "sessionId">): Promise<ApiResult<RelayPlatformCapability>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -2894,6 +2955,242 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     checkWorkflowStep: (req) =>
       authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
         const res = await bridge!.checkWorkflowStep({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- ITSM Step 16: local Relay (pass-throughs; the engine
+    // returns the shapes in src/shared/ipc.ts). Preview defaults
+    // are honest: health reports the runtime as not installed and
+    // every list is empty. -----
+    getRelayHealth: () =>
+      authed<RelayHealth>(
+        {
+          worker: { state: "not-installed" },
+          runtime: { state: "relay-runtime-not-installed" },
+          jobs: { active: 0, total: 0 },
+        },
+        async (s) => {
+          const res = await bridge!.getRelayHealth({ sessionId: s });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    submitRelayJob: (req) =>
+      authed<RelayJob>(null as unknown as RelayJob, async (s) => {
+        const res = await bridge!.submitRelayJob({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayJob: (jobId) =>
+      authed<RelayJobDetail>(null as unknown as RelayJobDetail, async (s) => {
+        const res = await bridge!.getRelayJob({ sessionId: s, jobId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayJobs: (filters) =>
+      authed<RelayJobListResponse>({ jobs: [], total: 0 }, async (s) => {
+        const res = await bridge!.listRelayJobs({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    cancelRelayJob: (req) =>
+      authed<RelayJob>(null as unknown as RelayJob, async (s) => {
+        const res = await bridge!.cancelRelayJob({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    createRelayGroup: (req) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.createRelayGroup({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayGroups: () =>
+      authed<RelayGroup[]>([], async (s) => {
+        const res = await bridge!.listRelayGroups({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayGroup: (groupId) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.getRelayGroup({ sessionId: s, groupId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    addRelayGroupMember: (req) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.addRelayGroupMember({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    removeRelayGroupMember: (req) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.removeRelayGroupMember({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    suspendRelayGroup: (req) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.suspendRelayGroup({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    revokeRelayGroup: (req) =>
+      authed<RelayGroup>(null as unknown as RelayGroup, async (s) => {
+        const res = await bridge!.revokeRelayGroup({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    registerRelayNode: (req) =>
+      authed<RelayNode>(null as unknown as RelayNode, async (s) => {
+        const res = await bridge!.registerRelayNode({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayNodes: (filters) =>
+      authed<RelayNode[]>([], async (s) => {
+        const res = await bridge!.listRelayNodes({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayNode: (nodeId) =>
+      authed<RelayNode>(null as unknown as RelayNode, async (s) => {
+        const res = await bridge!.getRelayNode({ sessionId: s, nodeId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    suspendRelayNode: (req) =>
+      authed<RelayNode>(null as unknown as RelayNode, async (s) => {
+        const res = await bridge!.suspendRelayNode({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    revokeRelayNode: (req) =>
+      authed<RelayNode>(null as unknown as RelayNode, async (s) => {
+        const res = await bridge!.revokeRelayNode({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    trustRelayHostKey: (req) =>
+      authed<RelayHostKey>(null as unknown as RelayHostKey, async (s) => {
+        const res = await bridge!.trustRelayHostKey({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayHostKeys: (host) =>
+      authed<RelayHostKey[]>([], async (s) => {
+        const res = await bridge!.listRelayHostKeys({ sessionId: s, host });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    rotateRelayHostKey: (req) =>
+      authed<RelayHostKey>(null as unknown as RelayHostKey, async (s) => {
+        const res = await bridge!.rotateRelayHostKey({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayEvidence: (filters) =>
+      authed<RelayEvidenceListResponse>({ evidence: [], total: 0 }, async (s) => {
+        const res = await bridge!.listRelayEvidence({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayEvidence: (evidenceId) =>
+      authed<RelayEvidence>(null as unknown as RelayEvidence, async (s) => {
+        const res = await bridge!.getRelayEvidence({ sessionId: s, evidenceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayEvidenceChunk: (req) =>
+      authed<RelayEvidenceChunk>(
+        { evidenceId: req.evidenceId, offset: req.offset, length: 0, base64: "" },
+        async (s) => {
+          const res = await bridge!.getRelayEvidenceChunk({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    deleteRelayEvidence: (evidenceId) =>
+      authed<{ id: string; deleted: boolean }>({ id: evidenceId, deleted: false }, async (s) => {
+        const res = await bridge!.deleteRelayEvidence({ sessionId: s, evidenceId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    createRelayEndpoint: (req) =>
+      authed<RelayEndpoint>(null as unknown as RelayEndpoint, async (s) => {
+        const res = await bridge!.createRelayEndpoint({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayEndpoints: (filters) =>
+      authed<RelayEndpoint[]>([], async (s) => {
+        const res = await bridge!.listRelayEndpoints({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayEndpoint: (endpointId) =>
+      authed<RelayEndpoint>(null as unknown as RelayEndpoint, async (s) => {
+        const res = await bridge!.getRelayEndpoint({ sessionId: s, endpointId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    updateRelayEndpoint: (req) =>
+      authed<RelayEndpoint>(null as unknown as RelayEndpoint, async (s) => {
+        const res = await bridge!.updateRelayEndpoint({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    retireRelayEndpoint: (req) =>
+      authed<RelayEndpoint>(null as unknown as RelayEndpoint, async (s) => {
+        const res = await bridge!.retireRelayEndpoint({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    setRelayPlatformFacts: (req) =>
+      authed<RelayPlatformFacts>(null as unknown as RelayPlatformFacts, async (s) => {
+        const res = await bridge!.setRelayPlatformFacts({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getRelayPlatformFacts: (ciId) =>
+      authed<RelayPlatformFacts>(null as unknown as RelayPlatformFacts, async (s) => {
+        const res = await bridge!.getRelayPlatformFacts({ sessionId: s, ciId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    setRelayCredential: (req) =>
+      authed<RelayCredentialRef>(null as unknown as RelayCredentialRef, async (s) => {
+        const res = await bridge!.setRelayCredential({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayCredentials: (ciId) =>
+      authed<RelayCredentialRef[]>([], async (s) => {
+        const res = await bridge!.listRelayCredentials({ sessionId: s, ciId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    revokeRelayCredential: (req) =>
+      authed<RelayCredentialRef>(null as unknown as RelayCredentialRef, async (s) => {
+        const res = await bridge!.revokeRelayCredential({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    compareRelayBaseline: (req) =>
+      authed<RelayBaselineComparison>(null as unknown as RelayBaselineComparison, async (s) => {
+        const res = await bridge!.compareRelayBaseline({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listRelayCapabilities: (platform) =>
+      authed<RelayPlatformCapability[]>([], async (s) => {
+        const res = await bridge!.listRelayCapabilities({ sessionId: s, platform });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    setRelayCapability: (req) =>
+      authed<RelayPlatformCapability>(null as unknown as RelayPlatformCapability, async (s) => {
+        const res = await bridge!.setRelayCapability({ sessionId: s, ...req });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

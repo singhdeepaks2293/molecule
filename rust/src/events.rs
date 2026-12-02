@@ -430,6 +430,16 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "className",
         "parentClass",
         "version",
+        // Step 16 Relay device records (itsm.cmdb.endpoint_* /
+        // device_platform_facts_updated / device_credential_*):
+        // endpoint + credential references and platform facts are
+        // CMDB data; ids/states/codes only, never secret values.
+        "endpointId",
+        "credentialId",
+        "platform",
+        "source",
+        "kind",
+        "privilege",
     ];
     const SLA_APPROVAL_KNOWLEDGE: &[&str] = &[
         "policyId",
@@ -552,6 +562,42 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "aggregateId",
         "aggregateType",
     ];
+    // Step 16: Relay (local/lab-only) lifecycle events. Ids, states,
+    // codes, counts, hashes and booleans only — never secrets,
+    // configs, command text, device output, or free text. Every key
+    // below is one the engine actually emits (relay.rs emit sites);
+    // a key nobody emits cannot slip into an event by accident.
+    // NOTE: no `secretRef` / `password` / `*key` key may ever be
+    // added here — the secret scan refuses those at emission time.
+    const RELAY: &[&str] = &[
+        "jobId",
+        "capability",
+        "ciId",
+        "groupId",
+        "relayNodeId",
+        "relayId",
+        "endpointId",
+        "credentialId",
+        "platform",
+        "source",
+        "phase",
+        "failureKind",
+        "failureCode",
+        "restarts",
+        "rolloutStage",
+        "labOnly",
+        "fingerprint",
+        "algorithm",
+        "host",
+        "sha256",
+        "evidenceId",
+        "kind",
+        "sizeBytes",
+        "redacted",
+        "privilege",
+        "confidence",
+        "supported",
+    ];
     // Per-type additions are folded into the family list; the match
     // below is the per-type declaration point (a new event type adds
     // an arm here, never a silent fallback).
@@ -582,6 +628,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("itsm.customfield.") => CUSTOMFIELD,
         // Step 14: workflow lifecycle events (ids/states/codes only).
         _ if event_type.starts_with("molecule.workflow.") => WORKFLOW,
+        // Step 16: Relay lifecycle events (ids/states/codes/hashes only).
+        _ if event_type.starts_with("molecule.relay.") => RELAY,
         // Step 7: integration/sync events carry ids, states, codes and
         // counts only — never secrets, never free-text bodies, never
         // Layer-3 snapshots, attachments by reference only (S-05).
