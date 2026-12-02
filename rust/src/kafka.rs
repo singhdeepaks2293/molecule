@@ -423,9 +423,8 @@ mod tests {
             "relay_job"
         } else if event_type.starts_with("molecule.relay.worker_")
             || event_type.starts_with("molecule.relay.runtime_")
+            || event_type == "molecule.relay.capability_changed"
         {
-            "relay_node"
-        } else if event_type == "molecule.relay.capability_changed" {
             "relay_node"
         } else if event_type == "molecule.relay.suspended" || event_type == "molecule.relay.resumed"
         {
