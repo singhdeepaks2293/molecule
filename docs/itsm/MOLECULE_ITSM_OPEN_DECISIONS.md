@@ -1701,8 +1701,11 @@ authorization (same discipline as the 2026-12-01 resolution).
 - **Question:** which vendor platform is the first Relay
   platform, and which intent (which change type) is the
   first end-to-end Relay execution?
-- **Status:** OPEN.
-- **What would resolve it:** the user's pick. Candidates are
+- **Status:** PARTIALLY DECIDED — platform: **IOS-XE**
+  (user decision, 2026-12-02). Intent still OPEN.
+- **What would resolve it:** the user's pick of the first
+  intent (which change type is the first end-to-end Relay
+  execution). Platform is decided: IOS-XE. Candidates are
   the seven Molecule AAA vendors (IOS, IOS-XE, NX-OS, EOS,
   Junos, Fortinet, Palo Alto). The pick should weigh: driver
   maturity (Netmiko 4.8.0's regularly-tested tier is 8
@@ -1822,7 +1825,14 @@ authorization (same discipline as the 2026-12-01 resolution).
   distributed — venv created on first run (system Python)
   vs. bundled interpreter (`python-build-standalone`) vs.
   system Python with distro packages?
-- **Status:** OPEN.
+- **Status:** DECIDED — **Docker-first** (user decision 5,
+  2026-12-02): the Docker web container is the first
+  execution environment — pinned Python runtime + locked
+  dependencies baked into `Dockerfile.web`, no duplicate
+  execution environments initially. Option B's mechanism
+  (bundled interpreter + pre-built venv) applies to the
+  Docker image first, the Electron package second (deferred,
+  not dropped).
 - **Recommendation (not a decision):** bundled interpreter
   (Option B) — pinned `python-build-standalone` release as
   an `extraResources` artifact, venv pre-built at package
@@ -1832,28 +1842,37 @@ authorization (same discipline as the 2026-12-01 resolution).
   electron-builder + `extraResources` decision (D-22), one
   runtime for the Electron app and the Docker image. Cost:
   ~150–250 MB added (PROPOSED estimate, to measure in Step 16).
-- **What would resolve it:** the user's pick of A, B, or C.
+- **What would resolve it:** resolved 2026-12-02 (Docker-
+  first). The exact interpreter pin remains OPEN-15-P2-2 —
+  a Step 16 build-time choice for the Docker image.
 - **Design doc:** `MOLECULE_ITSM_STEP15_PACKAGING.md`.
 
 ### P3 — Per-package approvals (Relay shortlist)
 
 - **Question:** which Python packages is the Relay worker
   allowed to use, at which exact pins?
-- **Status:** OPEN — nothing is approved by the Step 15
-  review.
-- **What would resolve it:** one approval per package from
-  the decision-record table in the Dependency Review doc §7:
-  `nornir==3.6.1` (Apache-2.0), `netmiko==4.8.0` (MIT),
-  `nornir-netmiko==1.0.1` (licence NOT VERIFIED; stale since
-  Dec 2023), `napalm==5.2.0` (Apache-2.0),
-  `nornir-napalm==0.6.0` (licence NOT VERIFIED),
-  `Jinja2==3.1.6` (BSD-3-Clause), `paramiko==5.1.0`
-  (LGPL-2.1 — needs the written LGPL record),
-  `ncclient==0.7.1` (Apache-2.0), `nornir-utils==0.3.0`
-  (licence NOT VERIFIED; low priority / deferrable).
-  Conditions at approval time: re-verify version + licence +
-  advisories for the exact pin; record the resolved
-  `pip freeze` + hashes; confirm the licence sign-off.
+- **Status:** CONDITIONALLY APPROVED — 4 packages
+  (user decision, 2026-12-02): `nornir==3.6.1`
+  (Apache-2.0), `nornir-netmiko==1.0.1` (Apache-2.0,
+  verified 2026-12-02 via PyPI; stale since Dec 2023),
+  `netmiko==4.8.0` (MIT), `paramiko==5.1.0` (LGPL-2.1 —
+  needs the written LGPL record). Approval is conditional
+  on: the dependency security + licence review at build
+  time, the resolved lockfile + hashes, and the advisory
+  check on the exact resolved tree. Jinja2, NAPALM,
+  `nornir-napalm`, `ncclient`, and `nornir-utils` remain
+  unapproved (Step 17 / deferred). NOTE: `nornir-netmiko`
+  1.1.0 was released 2026-11-29 (after the Step 15 review)
+  — the 1.0.1 → 1.1.0 pin question is with the user; do
+  NOT substitute 1.1.0 until confirmed.
+- **What would resolve it:** the conditions above, plus the
+  pin decision on `nornir-netmiko` 1.1.0. The remaining
+  packages (`napalm==5.2.0`, `nornir-napalm==0.6.0`,
+  `Jinja2==3.1.6`, `ncclient==0.7.1`,
+  `nornir-utils==0.3.0`) keep their Step 15 review status
+  (licences for `nornir-napalm` / `nornir-utils` still NOT
+  VERIFIED) and need their own approvals when their steps
+  come.
 - **Design doc:** `MOLECULE_ITSM_PYTHON_DEPENDENCY_REVIEW.md`.
 
 ### P4 — Scrapli (deferred)
@@ -1878,7 +1897,7 @@ authorization (same discipline as the 2026-12-01 resolution).
 | W3 | Workflow scheduler mechanism | OPEN | Scheduler design + permission decided |
 | W4 | Workflow notification topic / fan-out | OPEN | Reconciled with `molecule.itsm.notifications.v1` + OPEN-10 |
 | W5 | `sla_breached` alias | OPEN | Alias-or-leave-superseded decided |
-| A1 | First platform / first intent | OPEN | User picks platform + intent |
+| A1 | First platform / first intent | PARTIALLY DECIDED (platform IOS-XE; intent open) | Intent pick |
 | A4 | Drift baseline rule | OPEN | Baseline record + promotion rule decided |
 | R1 | Gateway shape | OPEN | Step 17 brief decides |
 | R2 | Where Core runs | OPEN | Deployment decision (Core stays listener-free) |
@@ -1886,8 +1905,8 @@ authorization (same discipline as the 2026-12-01 resolution).
 | R4 | Credential delivery (remote) | OPEN | Encrypted-to-Relay construction decided |
 | R6 | PKI / rotation / revocation | OPEN | CA + rotation + revocation mechanics decided |
 | R7 | Windows / gNMI / Redfish scope | OPEN | Scope decision (separate review per transport) |
-| P2 | Python distribution | OPEN | User picks A, B (recommended), or C |
-| P3 | Per-package approvals (9 packages) | OPEN | One approval per package, conditions met |
+| P2 | Python distribution | DECIDED (Docker-first, 2026-12-02) | Interpreter pin (OPEN-15-P2-2) |
+| P3 | Per-package approvals (9 packages) | CONDITIONALLY APPROVED (4 packages; 1.1.0 pin question open) | Lockfile + advisory check; pin decision |
 | P4 | Scrapli adoption | OPEN (defer recommended) | Re-evaluation after the 2.0 transition stabilises |
 
 ## Part D — Kafka event catalogue expansion (2026-12-02)

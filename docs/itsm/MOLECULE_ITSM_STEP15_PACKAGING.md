@@ -176,6 +176,23 @@ at build time rather than at first run); (c) a target platform
 appears for which no `python-build-standalone` build exists —
 then that platform gets Option A until a build exists.
 
+### Decision 5 (2026-12-02) — Docker-first
+
+**DECIDED by the user:** the Docker web container is the
+FIRST execution environment for Step 16 — pinned Python
+runtime + locked dependencies baked into `Dockerfile.web`,
+no duplicate execution environments initially. This
+reconciles with the Option B recommendation as follows:
+Option B's mechanism (bundled interpreter + pre-built venv)
+applies to the **Docker image first** (§5), and to the
+**Electron package second** (interpreter as an
+`extraResources` artifact + the OPEN-D22-1 bridge change,
+deferred, not dropped). The Electron path is sequenced
+after the Docker path; it is not an alternative runtime and
+not a second worker implementation. The exact interpreter
+pin stays OPEN-15-P2-2 — a Step 16 build-time choice for
+the Docker image.
+
 ## 3. Details of the recommended shape
 
 - **Interpreter pin:** one `python-build-standalone` release
@@ -249,6 +266,12 @@ then that platform gets Option A until a build exists.
 
 ## 5. What the Docker web image would need
 
+**Decision 5 (2026-12-02) makes this section the FIRST
+application of Option B.** The Docker image gets the
+bundled interpreter + pre-built venv in Step 16; the
+Electron package gets the same mechanism second (deferred,
+not dropped).
+
 - The Docker web image (`Dockerfile.web` +
   `docker-compose.web.yml`, commit `8800c6d`) builds the
   frontend + a Node proxy + the Rust engine in one container.
@@ -275,8 +298,15 @@ then that platform gets Option A until a build exists.
 
 ## 6. Open items from this document
 
-- **P2** — The packaging decision itself (this doc's
-  recommendation: Option B). The user decides.
+- **P2** — The packaging decision itself. **DECIDED
+  2026-12-02 (user decision 5): Docker-first** — Docker web
+  container first, pinned Python runtime + locked
+  dependencies, no duplicate execution environments
+  initially; Option B's mechanism (bundled interpreter +
+  pre-built venv) applies to the Docker image first,
+  Electron package second (deferred, not dropped). Exact
+  interpreter pin remains OPEN-15-P2-2 (Step 16 build-time
+  choice for the Docker image).
 - **OPEN-15-P2-1** — Pre-built venv in the package vs.
   built at first run from the bundled interpreter (§3).
 - **OPEN-15-P2-2** — Exact interpreter pin (CPython version

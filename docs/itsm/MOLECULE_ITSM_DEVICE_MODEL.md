@@ -7,9 +7,14 @@ facts and per-platform capabilities are stored.
 
 **How to read the exists-vs-new claims.** Every statement below
 about what exists today was checked against the actual tree at
-commit `39e8a00` — `rust/src/migrations.rs` (the schema) and
+commit `39e8a00` and RE-BASELINED 2026-12-02 to commit
+`deaec11` (Kafka expansion, migration v17) — re-checked at
+`deaec11`: no device, endpoint, or Relay tables exist; no
+`platform` / `management_ip` / `credential_ref` column exists
+on `itsm_cmdb_cis`; the CMDB tables cited are unchanged by
+the expansion. `rust/src/migrations.rs` (the schema) and
 `rust/src/itsm_step4.rs` (the CMDB code). Anything labelled
-**PROPOSED (migration v17)** does not exist and is not asserted
+**PROPOSED (migration v18)** does not exist and is not asserted
 as existing. If a later reader finds a claim here that does not
 match the code, the code wins and this document is wrong.
 
@@ -147,7 +152,7 @@ what this document designs (§8).
 - No `device`, `device_endpoint`, `management_endpoint`,
   `device_credential`, `device_platform`, `relay_group`, or
   `relay` table in `rust/src/migrations.rs` (checked: the
-  full CREATE TABLE list, v1–v16).
+  full CREATE TABLE list, v1–v17).
 - No `platform`, `os_version`, `management_ip`, `transport`,
   or `credential_ref` column on `itsm_cmdb_cis`.
 - No per-platform capability record of any kind.
@@ -169,7 +174,7 @@ what this document designs (§8).
   AAA client keeps its AAA client record AND its CI; the two
   link (see §3.4 of the CMDB doc: the CI's `attributes_json`
   may carry `aaaClientId` as a reference — a link, not a copy).
-  PROPOSED (v17): the link becomes a first-class nullable
+  PROPOSED (v18): the link becomes a first-class nullable
   column (§9), because a link buried in `attributes_json`
   cannot be queried or permission-checked.
 - **Identity facts that must be recorded on the CI:**
@@ -202,7 +207,7 @@ NETCONF port alongside an SSH port), and because the endpoint
 has its own lifecycle (an address changes; the device does
 not).
 
-**PROPOSED (migration v17) — `device_endpoints`:**
+**PROPOSED (migration v18) — `device_endpoints`:**
 
 | Field | Type | Notes |
 |---|---|---|
@@ -248,7 +253,7 @@ let Core decide whether a capability is supported. They are
 stored as facts with provenance, not as free text — because a
 wrong platform fact sends a Junos command to an IOS box.
 
-**PROPOSED (migration v17) — `device_platform_facts`:**
+**PROPOSED (migration v18) — `device_platform_facts`:**
 
 | Field | Type | Notes |
 |---|---|---|
@@ -295,7 +300,7 @@ wrong platform fact sends a Junos command to an IOS box.
   (AES-256-GCM, keyring DEK), is resolved by Core at dispatch
   time (Relay Design §3.5), and is never stored in the CMDB,
   never in an endpoint row, never in an event, never in a log.
-- **PROPOSED (migration v17) — `device_credentials`:**
+- **PROPOSED (migration v18) — `device_credentials`:**
 
 | Field | Type | Notes |
 |---|---|---|
@@ -333,7 +338,7 @@ branch in the worker. The worker reads the declaration for
 the target's platform and reports `not-supported` where the
 platform cannot do it.
 
-**PROPOSED (migration v17) — `device_platform_capabilities`
+**PROPOSED (migration v18) — `device_platform_capabilities`
 (seeded data, not per-device rows):**
 
 | Field | Type | Notes |
@@ -372,7 +377,7 @@ invent a capability Cisco does not document.
   site (or a network segment): `rg-site-b` serves Site B's
   devices. Devices are assigned to a Relay Group, and jobs
   are dispatched to a Relay in the device's group.
-- **PROPOSED (migration v17) — `relay_groups` +
+- **PROPOSED (migration v18) — `relay_groups` +
   `relay_group_members`:**
 
 | Table | Fields | Notes |
@@ -436,7 +441,7 @@ worker never resolves scope.
    support makes the target `not-supported` for that step —
    recorded in the step row (`dryRunSupported` /
    `backupSupported` already exist on `itsm_change_steps`;
-   a per-step capability-support record is PROPOSED for v17
+   a per-step capability-support record is PROPOSED for v18
    if the existing two flags prove insufficient — see gap
    A3-G8).
 6. **Relay Group routing:** Core reads the device's group
@@ -449,12 +454,15 @@ worker never resolves scope.
    Relay Design doc) because the envelope crossed a trust
    boundary.
 
-## 9. PROPOSED migration v17 — table list
+## 9. PROPOSED migration v18 — table list
 
 All of the following are PROPOSED. None exists. The migration
-number (v17) follows v16 (Step 14 workflows); if another step
-lands a v17 first, this content renumbers — the tables are the
-contract, the number is a sequence detail.
+number (v18) follows v17 (Kafka event catalogue expansion,
+2026-12-02). This section previously read "if another step
+lands a v17 first, this content renumbers" — that has now
+happened: the Kafka expansion landed v17 first, so this
+content renumbered to v18. The tables are the contract, the
+number is a sequence detail.
 
 | Table | Purpose | Section |
 |---|---|---|
@@ -472,7 +480,7 @@ contract, the number is a sequence detail.
 | `rendered_plans` | Stored rendered plans (planRef, template + version, inputs hash, whitelist-schema version, validation result) | Relay Design §12 |
 
 Also PROPOSED (columns, not tables): `itsm_cmdb_cis` gains
-no new columns in v17 — device facts live in the new tables,
+no new columns in v18 — device facts live in the new tables,
 not as columns on the CI row, so that the CI table's shape
 (and its existing indexes) is untouched. The one exception
 under consideration is a nullable `aaa_client_id` link column
@@ -528,4 +536,4 @@ be registered in `event_schemas` by the Step 16 migration.
   register, Part C.
 - **OPEN-15-A3** — see §10 above.
 - All of §10's gaps (A3-G1–A3-G8) are open until migration
-  v17 lands and the seed data is verified.
+  v18 lands and the seed data is verified.

@@ -327,7 +327,7 @@ preference alone.
   `MOLECULE_ITSM_DEVICE_MODEL.md` (OPEN-A3: device identity,
   endpoints, platform facts, credential references,
   per-platform capabilities, Relay Groups, scope resolution —
-  verified against the actual schema; v17 tables PROPOSED),
+  verified against the actual schema; v18 tables PROPOSED),
   `MOLECULE_ITSM_STEP15_EVIDENCE_DESIGN.md` (OPEN-R5:
   content-addressed, hash-referenced, append-only evidence;
   files under the data dir recommended),
@@ -363,7 +363,7 @@ preference alone.
 ### Step 16 — Relay implementation (local first; prerequisites)
 
 - **Scope (proposed, needs the Step 16 brief):** migration
-  v17 (Device Model §9 tables); the Python worker (stdlib +
+  v18 (Device Model §9 tables); the Python worker (stdlib +
   approved packages only) as a Core child over stdio NDJSON
   with the HMAC per-launch key; `relay.job.submit` made real
   (the Step 14 `RELAY_NOT_IMPLEMENTED` refusal replaced by
@@ -375,21 +375,39 @@ preference alone.
   verification of a real job against a lab device with Core
   evaluation of the evidence. Remote Relay (gateway +
   supervisor + mTLS) comes AFTER the local Relay is verified.
-- **Entry (all required):** Step 15 design accepted; P1
-  implementation approval (Python as a runtime for
-  automation); P2 packaging decision (bundled interpreter
-  recommended); P3 per-package approvals (each package
-  individually, with the licence re-checks and the LGPL-2.1
-  record for Paramiko); A1 first platform + first intent
-  decided; R4 credential-delivery shape decided for local
-  mode (pipe-only is designed; confirm it); the Step 16 brief
-  confirming the `relay.*` permission names and the timeout /
-  limit numbers (PROPOSED in the Step 15 design, §2.3–§2.4).
+- **Entry (all required):** Step 15 design accepted — the
+  Step 15 review returned CHANGES REQUIRED (2026-12-02) and
+  its 10 amendments were applied to the six design docs
+  before Step 16 started; P1 implementation approval (Python
+  as a runtime for automation); P2 packaging decision —
+  DECIDED 2026-12-02 (decision 5: Docker-first, Docker web
+  container first, pinned Python + locked deps); P3
+  per-package approvals — CONDITIONALLY APPROVED 2026-12-02
+  (`nornir==3.6.1`, `nornir-netmiko==1.0.1`,
+  `netmiko==4.8.0`, `paramiko==5.1.0`, subject to the
+  security + licence review and the LGPL-2.1 record for
+  Paramiko; the `nornir-netmiko` 1.1.0 pin question is with
+  the user — do not substitute until confirmed); A1 first
+  platform DECIDED (IOS-XE, 2026-12-02), first intent still
+  open; R4 credential-delivery shape decided for local mode
+  (decision 6: just-in-time from Core over the authenticated
+  pipe; the Vault-backed / AWX half is out of scope for
+  Step 16); the Step 16 brief confirming the `relay.*`
+  permission names (single-colon forms) and the timeout /
+  limit numbers (Recommended Plan limits: target cap 20,
+  auth-failure suspension 3, connect timeout 15 s,
+  per-command read 60 s, job wall-clock 10 min, per-group
+  concurrency 5, max evidence 5 MiB).
 - **Exit (proposed):** a real job runs end to end against a
   lab device; evidence is evaluated by Core; the canary test
   passes; `cargo test --release`, clippy, fmt, and the verify
   script pass; no simulated success remains in production
-  code.
+  code. Test sequencing (decision 4, 2026-12-02): Linux SSH
+  host first (proves the worker end to end), then Drones
+  virtual routers (proves the read-only capabilities against
+  a real SSH server speaking the vendor CLI), then the IOS-XE
+  lab device (proves against real hardware/OS; UNVERIFIED
+  unless the user provides one).
 - **Risks:** a first-platform driver gap; a supply-chain
   issue in the pinned tree (advisory check before ship);
   timeout/limit numbers proving wrong against real device

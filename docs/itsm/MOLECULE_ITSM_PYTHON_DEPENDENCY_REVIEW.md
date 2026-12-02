@@ -72,7 +72,7 @@ reviewed here.
 | | |
 |---|---|
 | Checked version | **1.0.1** (released 7 Dec 2023, PyPI). No release since. |
-| Licence | **NOT VERIFIED in this pass.** (By Kirk Byers; the licence was not confirmed against PyPI in the sources checked on 2026-12-02. Re-check at approval time — do not assume MIT.) |
+| Licence | **Apache-2.0** (CORRECTED 2026-12-02: verified via PyPI metadata for the released artifact — the Step 15 review's "NOT VERIFIED" flag is resolved. The staleness flag below still stands: no release since 7 Dec 2023.) |
 | Maintenance | **STALE — the sharpest maintenance flag in this review.** No release in ~3 years (Dec 2023 → Dec 2026). It still installed cleanly next to Netmiko 4.8.0 and Nornir 3.6.0 in independent Oct 2026 checks, and its job is thin (a connection plugin + task wrappers around Netmiko's API), which is why staleness has not broken it — but "thin and currently working" is not "maintained". If Netmiko 5 changes the API surface this plugin wraps, there is no evidence anyone will release a fix promptly. |
 | What it is for in Molecule | The glue between Nornir's inventory/runner and Netmiko's connection: `netmiko_send_command` / `netmiko_send_config` tasks. Without it, Step 16 would write its own (small) glue — which is the fallback if this plugin is rejected. |
 | Known risks | Staleness (above); the plugin is the thinnest layer in the stack, so the fallback (own glue, ~100 lines, calling Netmiko directly from a Nornir task function) is cheap and should be kept in mind as the alternative if approval is withheld. |
@@ -113,6 +113,23 @@ reviewed here.
 | Transitive deps of note | `bcrypt`, `cryptography`, `pynacl`, `invoke` (all per the 5.0.0 dependency closure). `cryptography` is a compiled (Rust) package — the one native-code dependency in the Python stack, and the reason the venv's platform wheel matters (see the Packaging doc). |
 | Known risks | (a) **CVE-2026-44405** (LOW, published 6 May 2026): SHA-1 use compromising data integrity in < 5.0.0, fixed in 5.0.0. Pinning ≥ 5.0.0 is mandatory; anything older is refused. (b) **Logging:** Paramiko logs authentication details at debug level — same mitigation as Netmiko (§8 of the Relay Design doc). (c) **Host-key policy:** Paramiko's default `AutoAddPolicy` (accept any host key) is NEVER acceptable for Molecule. The worker must use `RejectPolicy` + a known-hosts check against the stored endpoint record (or `WarningPolicy` + a recorded mismatch that fails the job — the exact policy is a Step 16 detail, but "accept anything" is refused here, in advance). A host-key mismatch maps to `connectivity` with code `HOST_KEY_MISMATCH` (Relay Design §9). (d) LGPL-2.1 (above). |
 | Proposed pin | `paramiko==5.1.0` (minimum 5.0.0 — the CVE floor). |
+
+#### LGPL-2.1 obligations checklist (Step 15 review, 2026-12-02 — mapped to the Docker build)
+
+LGPL-2.1 permits use as a library in a larger work without
+imposing copyleft on the work, provided the library is
+dynamically linked / replaceable and the LGPL terms are
+honoured. Step 16 must satisfy each item below and record
+the evidence in the lockfile review; an item left undone is
+a release blocker for the Relay image.
+
+| # | Obligation | How Step 16 satisfies it (Docker build) |
+|---|---|---|
+| L1 | Include the licence text | Paramiko's `LICENSE` text is copied into the image (e.g. `/app/licenses/paramiko-LICENSE`) by the Dockerfile build stage, and the file's presence is asserted by the Step 16 verify script. |
+| L2 | Source availability for the library | The exact source distribution used is recorded in the lockfile review (PyPI sdist URL + SHA-256 hash for `paramiko==5.1.0`); the sdist reference is retained in the repo so the corresponding source can be produced on request. The image is built FROM the released sdist/wheel, not from a private fork. |
+| L3 | Replaceability (no static linking) | Paramiko is imported as an ordinary Python library from the venv (`site-packages/paramiko`); it is not statically linked into any binary and not vendored into Molecule's code. It is replaceable by rebuilding the image with a new pin — no Molecule code change is needed to swap the Paramiko version, and no mechanism in the image prevents that rebuild. |
+| L4 | No further restrictions | Molecule imposes no additional restrictions on Paramiko's use: the venv is not locked down, the library is not obfuscated, and the user may replace it by rebuilding the image. The Relay worker's use (SSH transport under Netmiko) is an ordinary library use. |
+| L5 | Modified versions (if any) | Step 16 ships Paramiko unmodified. If a future step ever patches it, the patch + the modified source must be published under LGPL-2.1 alongside the image — recorded here now so the rule is not rediscovered later. |
 
 ### 2.7 `ncclient` — NETCONF
 
@@ -194,7 +211,7 @@ no install was run for this review):
 | `Jinja2` 3.1.6 | BSD-3-Clause | Yes |
 | `paramiko` 5.1.0 | **LGPL-2.1** | Yes, with the LGPL record (§2.6) — the only copyleft-family licence here |
 | `ncclient` 0.7.1 | Apache-2.0 | Yes |
-| `nornir-netmiko` 1.0.1 | NOT VERIFIED | Cannot say — re-check |
+| `nornir-netmiko` 1.0.1 | Apache-2.0 (verified 2026-12-02 via PyPI) | Yes — staleness flag (§2.3) still stands |
 | `nornir-napalm` 0.6.0 | NOT VERIFIED | Cannot say — re-check |
 | `nornir-utils` 0.3.0 | NOT VERIFIED | Cannot say — re-check |
 | `scrapli` / `scrapli2` / `nornir-scrapli` | NOT VERIFIED | Deferred in any case (§2.8) |
@@ -228,7 +245,7 @@ does not approve the others.
 |---|---|---|---|---|---|
 | P3-a | `nornir` | ==3.6.1 | Apache-2.0 | Approve — the runner | User (P3) |
 | P3-b | `netmiko` | ==4.8.0 | MIT | Approve — the CLI driver | User (P3) |
-| P3-c | `nornir-netmiko` | ==1.0.1 | NOT VERIFIED | Approve with the staleness flag (§2.3), or reject and write the thin glue instead | User (P3) |
+| P3-c | `nornir-netmiko` | ==1.0.1 | Apache-2.0 (verified 2026-12-02 via PyPI) | Approve with the staleness flag (§2.3), or reject and write the thin glue instead. NOTE: `nornir-netmiko` 1.1.0 was released 2026-11-29 (after the Step 15 review) — the 1.0.1 → 1.1.0 pin question is with the user; do NOT substitute 1.1.0 until confirmed. | User (P3) |
 | P3-d | `napalm` | ==5.2.0 | Apache-2.0 | Approve — the vendor-neutral layer (or defer to the second platform, §2.4) | User (P3) |
 | P3-e | `nornir-napalm` | ==0.6.0 | NOT VERIFIED | Approve (licence re-check first) | User (P3) |
 | P3-f | `Jinja2` | ==3.1.6 | BSD-3-Clause | Approve — the renderer | User (P3) |

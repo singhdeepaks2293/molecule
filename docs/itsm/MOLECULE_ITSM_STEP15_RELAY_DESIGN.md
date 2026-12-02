@@ -28,8 +28,27 @@ runs R2, credential delivery R4, and PKI R6).
   consumer; Kafka mirrors events outward, never on a workflow's
   critical path.**
 
-**Ground truth this design builds on (all verified against the
-tree at commit `39e8a00`, 2026-12-02):**
+**Step 16 scope — LAB-ONLY (user decision, 2026-12-02).**
+Step 16's Nornir worker is a separate LOCAL/LAB-ONLY
+execution mode: it runs jobs against lab targets only (a
+Linux SSH host, the Drones virtual routers, an IOS-XE lab
+device). Production device execution remains AWX-exclusive
+per the standing architecture constraint (AWX + Ansible is
+the exclusive network-device execution layer) — Step 16
+must not create a parallel production device-access engine,
+and production devices are out of scope for Step 16, never
+a target. The Vault-backed / AWX half of user decision 6
+(Vault-backed credentials for server-side AWX execution) is
+out of scope for Step 16 and needs a future
+AWX-backed-collection design; it is not built here.
+
+**Ground truth this design builds on (verified against the
+tree at commit `39e8a00`, 2026-12-02; RE-BASELINED
+2026-12-02 to commit `deaec11`, the Kafka expansion at
+migration v17 — re-checked at `deaec11`: `relay.job.submit`
+still refuses `RELAY_NOT_IMPLEMENTED`; no device, endpoint,
+or Relay tables exist; 358 JSON-RPC methods; the event
+mandate is unchanged by the expansion):**
 
 - Step 14 (`rust/src/workflow.rs`, migration v16, 15
   `workflow.*` methods, 358 total): `system:workflow` identity
@@ -137,6 +156,48 @@ its supervisor and its transport do.
   worker is down, `relay.job.submit` refuses with
   `relay-runtime-not-installed` / `relay-unavailable` — never
   with a queued job that looks dispatched.
+
+### 1.1a Docker-first topology (Step 16 — decided 2026-12-02)
+
+User decision 5: the Docker web container is the FIRST
+execution environment for Step 16; the Electron
+bundled-interpreter path is deferred, not dropped. The
+topology in the Docker-first shape is:
+
+```
+browser → Node proxy (scripts/web-server.mjs) → engine as a
+stdio child of web-server.mjs → worker as a stdio child of
+the engine
+```
+
+- No new container, no new port, no new network surface.
+  The worker runs inside the same container as the engine
+  and the Node proxy; the container stays loopback-only (the
+  existing posture).
+- **Supervision gap — RESOLVED in Step 16 (not just in this
+  doc):** the Step 13 one-auto-restart watchdog lives in the
+  Electron main (`src/main/bridge.ts:114–121`);
+  `scripts/web-server.mjs` has NO restart logic — if the
+  engine crashes in Docker, `/health` just reports down. In
+  the Docker-first shape the ENGINE itself must supervise
+  and restart the worker (heartbeat + one auto-restart, then
+  an honest down state, the same discipline as §1.1). That
+  supervision is part of Step 16 deliverable D4; the doc
+  does not leave it as a note.
+- **Sequencing:** Docker image first (pinned Python runtime
+  + locked dependencies baked into `Dockerfile.web`, per the
+  Packaging doc §5). The Electron bundled-interpreter path
+  (interpreter as an `extraResources` artifact + OPEN-D22-1
+  bridge change) is deferred to a later packaging step, not
+  dropped — it is the same Option B mechanism applied
+  second. No duplicate execution environments are maintained
+  in Step 16: one worker path (Docker), one lockfile.
+- **Electron remains the desktop UI; in the Docker shape the
+  UI is the browser.** The UI is the same React app either
+  way (`src/renderer`, served by the Electron window on the
+  desktop or by the Node proxy in the container). Electron
+  main does not spawn Python and does not manage the venv;
+  the engine owns the worker child process in both shapes.
 
 ### 1.2 Remote Relay (later — design only here)
 
@@ -484,6 +545,30 @@ inventory (§5) and contact a device.
   evidence buffer. The secret scan (§8) is the backstop that
   catches a driver that echoes it.
 
+**What makes the pipe "authenticated" (Step 15 review,
+2026-12-02).** The pipe is authenticated by three facts
+together: (1) the envelope is HMAC-signed with the
+per-launch key (§1.1, §3.2) and carries a nonce Core
+records — the worker verifies the signature and the nonce
+before any device contact (§3.4); (2) the worker's stdin
+pipe is inherited from Core at spawn, and only the parent
+process holds the write end — no other process can write a
+job or a credential into it (pipe inheritance by a
+parent-only writer); (3) the credential is delivered in the
+same write sequence as its envelope, on the same pipe, for
+the same `jobId`. **The credential object is NOT separately
+HMAC-bound to the envelope in Step 16: its authenticity
+rests on pipe inheritance alone.** That is a deliberate
+decision, not an omission: binding it would mean putting a
+hash of the credential value into the signed envelope, and
+that hash would be an offline-guessing oracle for a weak
+device password to anyone who captures an envelope (§3.2).
+The envelope's nonce ties the job to the credential
+delivery; the pipe's parent-only write end ties the
+delivery to Core. If a future step needs a stronger
+binding, it must solve the oracle problem first — it is not
+assumed away here.
+
 ## 4. Capability + task contract
 
 One Nornir task function per capability. The worker's job is to
@@ -666,6 +751,10 @@ Rules:
 
 ## 6. Job lifecycle
 
+Lab-only scope (§1): every transition below runs against
+lab targets only in Step 16. A job naming a production
+device is refused at `created` — it never reaches dispatch.
+
 ```
 created → validated(Core) → dispatched → acknowledged → validated(worker)
   → running → completed | failed | expired | cancelled | rejected
@@ -693,31 +782,119 @@ to every other mutating method.
 | `evaluated(Core)` | Core | Core evaluates the result against the change record: does the `failureKind` map to the change's `failure_kind` field? Do the config hashes show the expected change? Does the evidence support the step's `expectedOutcome` (`itsm_change_steps.expected_outcome`)? Evaluation is a Core decision, recorded in `itsm_change_execution_log` (existing table, `rust/src/migrations.rs`) and in the change's `execution_state`. The worker's `completed` is an input to evaluation, not the evaluation itself. |
 | `closed` | Core | Terminal. The job row is retained per the retention policy (Evidence Design doc); the nonce is retained for the same window, then purged. |
 
-### 6.1 Events — PROPOSED `molecule.relay.*` types (v1)
+### 6.1 Events — `molecule.relay.*` types (v1)
+
+**Status: REWRITTEN 2026-12-02 (Step 15 review, CHANGES
+REQUIRED) against the post-expansion audit.** The list below
+replaces the pre-expansion draft. Every name is stated in
+FULL — no bare suffixes. Canonical names follow the Kafka
+expansion audit (`rust/event_catalogue.json`
+`canonical_event` fields; catalogue doc §18.1). Step 16
+registers exactly the events it actually emits, from this
+list; §5 proposed names not listed here stay proposed and
+are NOT registered.
 
 New event types to register in `event_schemas` (additive, same
-pattern as the 20 `molecule.workflow.*` types in Step 14):
+pattern as the 20 Step 14 `molecule.workflow.*` types — 34
+`molecule.workflow.*` types registered at v17):
 
-`job_created`, `job_validated`, `job_dispatched`,
-`job_acknowledged`, `job_rejected`, `job_started`,
-`job_progress` (rate-limited: at most one per phase change,
-not one per progress line), `job_completed`, `job_failed`,
-`job_expired`, `job_cancelled`, `job_evidence_uploaded`,
-`job_evaluated`, `job_closed`, `relay_registered`,
-`relay_enrolled`, `relay_suspended`, `relay_revoked`,
-`relay_heartbeat_lost`, `relay_heartbeat_restored`.
+**Job family** (`molecule.relay.job.*` → topic
+`molecule.relay.jobs.v1`, keyed by `job_id`):
 
-Kafka topic (PROPOSED, to reconcile with the catalogue before
-shipping — the same gate as the Kafka producer, Open
-Decisions): `molecule.relay.events.v1`, keyed by job id.
-Kafka mirrors these events outward and is never on a job's
-critical path (W1).
+- `molecule.relay.job.created`, `molecule.relay.job.validated`,
+  `molecule.relay.job.dispatched`, `molecule.relay.job.acknowledged`,
+  `molecule.relay.job.rejected`, `molecule.relay.job.started`,
+  `molecule.relay.job.completed`, `molecule.relay.job.failed`,
+  `molecule.relay.job.expired` (the job's `expiresAt` or its
+  delegation passed), `molecule.relay.job.timed_out` (the
+  wall-clock job timeout of §2.3 fired — distinct from
+  `expired`: a timeout means the device's state is UNKNOWN
+  and the workflow step goes to `state-check`),
+  `molecule.relay.job.cancelled`,
+  `molecule.relay.job.cancel_requested`,
+  `molecule.relay.job.approved`, `molecule.relay.job.evaluated`
+  (Core evaluated the result against the change record, §6),
+  `molecule.relay.job.closed`, `molecule.relay.job.offline_buffered`,
+  `molecule.relay.job.reconciled`,
+  `molecule.relay.job.credential_lease_issued`,
+  `molecule.relay.job.credential_lease_revoked`.
+
+**Evidence:** `molecule.relay.evidence_stored` (NOT
+`job_evidence_uploaded` — the audit did not adopt that name;
+it is covered by the plan name `evidence_stored`).
+
+**NOT registered (audit decisions, do not reintroduce):**
+`molecule.relay.job.progressed` (no canonical counterpart;
+the plan's volume rule — progress lines are not events, and
+there is no per-progress event: phase changes are visible
+via the job row and the lifecycle events);
+`molecule.relay.job.result_received` (covered by
+`molecule.relay.job.evaluated`);
+`molecule.relay.job.result_rejected` stays PROPOSED in the
+catalogue and is not registered by Step 16 — a malformed
+worker result is recorded as `molecule.relay.job.failed`
+with `failureKind: protocol-response`, not as a separate
+event.
+
+**Relay / node / group family** (`molecule.relay.*` →
+topic `molecule.relay.events.v1`, keyed by `relay_node_id`
+or `group_id`):
+
+- Node lifecycle (dotted family, per the expansion
+  proposal Table 14):
+  `molecule.relay.node.enrollment_requested`,
+  `molecule.relay.node.enrolled`,
+  `molecule.relay.node.enrollment_rejected`,
+  `molecule.relay.node.identity_rotated`,
+  `molecule.relay.node.revoked`,
+  `molecule.relay.node.connected`,
+  `molecule.relay.node.disconnected`,
+  `molecule.relay.node.heartbeat_missed`,
+  `molecule.relay.node.health_changed`,
+  `molecule.relay.node.version_changed`,
+  `molecule.relay.node.capabilities_reported`,
+  `molecule.relay.node.capability_changed`.
+- Group lifecycle (plan underscore names win over the
+  proposal's dotted names — proposal
+  `molecule.relay.group.created` and
+  `molecule.relay.group.membership_changed` NOT adopted):
+  `molecule.relay.group_created`,
+  `molecule.relay.group_updated`,
+  `molecule.relay.group_member_added`,
+  `molecule.relay.group_member_removed`.
+- Worker / runtime (plan names):
+  `molecule.relay.worker_started`,
+  `molecule.relay.worker_stopped`,
+  `molecule.relay.worker_crashed`,
+  `molecule.relay.worker_restarted`,
+  `molecule.relay.worker_unresponsive`,
+  `molecule.relay.runtime_unavailable`,
+  `molecule.relay.runtime_recovered`,
+  `molecule.relay.capability_changed` (the worker's
+  capability set changed — distinct from
+  `molecule.relay.node.capability_changed`, which is a
+  node-reported capability change; both stand with
+  distinct meanings per the audit),
+  `molecule.relay.suspended`, `molecule.relay.resumed`,
+  `molecule.relay.endpoint_changed`,
+  `molecule.relay.credential_ref_changed`,
+  `molecule.relay.host_key_trusted`,
+  `molecule.relay.host_key_rotated`,
+  `molecule.relay.host_key_mismatch`.
+
+**Kafka topics — TWO, not one:** `molecule.relay.events.v1`
+(node + group + worker/runtime events) and
+`molecule.relay.jobs.v1` (job events). Kafka mirrors these
+events outward and is never on a job's critical path (W1).
+No Kafka producer is built by Step 16 (OPEN-13 stands);
+registration + topic mapping only.
 
 Payloads: ids, states, codes, hashes only — no configs,
 command text, device output, credentials or free text (the
-event mandate). The `job_failed` payload carries `failureKind`
-and a driver error *code*, not the driver's message text
-(driver messages can contain device output and hostnames).
+event mandate). The `molecule.relay.job.failed` payload
+carries `failureKind` and a driver error *code*, not the
+driver's message text (driver messages can contain device
+output and hostnames).
 
 ### 6.2 Methods — PROPOSED (Step 16, not this doc)
 
@@ -1073,7 +1250,7 @@ never be applied.
 
 ## 13. What Step 16 must build (checklist, not code)
 
-1. Migration v17 (see the Device Model doc for the table list;
+1. Migration v18 (see the Device Model doc for the table list;
    Relay job tables live there too, so the schema lands in one
    migration, not two).
 2. The Python worker (stdlib + the approved packages from the
@@ -1094,10 +1271,23 @@ never be applied.
 7. The gateway binary + supervisor + mTLS (remote) — AFTER
    the local Relay is verified; remote is not a Day 1
    requirement and must not block the local Relay.
-8. Verification on the host: a real job against a lab device
-   (or the approved lab target), end to end, with evidence
-   evaluated by Core — the same honesty bar as every step
-   before it.
+8. Verification, in the user's decided order (decision 4,
+2026-12-02) — each stage proves something the previous one
+does not, and a stage is not skipped because a later one
+passed: **(a) Linux SSH host first** — proves the worker
+end to end (spawn, envelope, HMAC, Nornir/Netmiko SSH
+session, result, evidence) with no device CLI involved; if
+no SSH server is reachable in the sandbox, the closest
+honest equivalent is used and the real-host leg is recorded
+UNVERIFIED, never faked. **(b) Drones virtual routers**
+(IOS-XE flavour first, SSH 2223) — proves the read-only
+capabilities against a real SSH server speaking the vendor
+CLI. **(c) IOS-XE lab device** — proves the same against
+real hardware and OS; this leg is UNVERIFIED unless the
+user provides a device — it is recorded as such, never
+invented. Every stage runs a real job end to end with
+evidence evaluated by Core — the same honesty bar as every
+step before it.
 
 ## 14. Open items from this design
 

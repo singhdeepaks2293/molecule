@@ -5,7 +5,13 @@ This document closes OPEN-R5: the evidence store design — what
 is stored, how it is addressed, what goes in events, how it is
 classified, retained, permissioned, and deleted.
 
-**Ground truth (verified against the tree at commit `39e8a00`):**
+**Ground truth (verified against the tree at commit `39e8a00`;
+RE-BASELINED 2026-12-02 to commit `deaec11`, the Kafka
+expansion at migration v17 — re-checked at `deaec11`: the
+tables cited below are unchanged by the expansion; no
+content-addressed store, no `device_evidence` table, no
+evidence retention class, no evidence permission rule, and
+no secret-scan-on-persist step exist yet):**
 
 - Evidence already exists in scattered forms, and this design
   unifies them rather than replacing them silently:
@@ -54,6 +60,12 @@ classified, retained, permissioned, and deleted.
    append-only in the same sense as the audit chain: rows are
    added, never edited; deletion is the only removal, and it
    is explicit, permission-gated, and audited (D-21).
+   **Reconciliation (Step 15 review, 2026-12-02):**
+   append-only vs. retention deletion — content is never
+   updated in place; deletion is a lifecycle transition
+   (soft-delete + file sweep, §8), audited, whole-object.
+   Deletion does not edit history; it ends the object's
+   lifecycle.
 2. **Events carry ids + hashes only.** An event that says
    "evidence was stored" carries `evidenceId` + `sha256` +
    `kind`. It never carries the content, a fragment of the
@@ -120,11 +132,11 @@ pointer; the store is the content.
   produced by the Relay as evidence is content-addressed
   store content, and the two are not interchangeable.
 
-## 3. The record (PROPOSED migration v17 — `device_evidence`)
+## 3. The record (PROPOSED migration v18 — `device_evidence`)
 
 ```sql
 -- PROPOSED, not applied. Table name and columns are the design;
--- the migration number follows the Device Model doc's v17 list.
+-- the migration number follows the Device Model doc's v18 list.
 CREATE TABLE device_evidence (
     id TEXT PRIMARY KEY,              -- ev_… (Core-assigned)
     sha256 TEXT NOT NULL,             -- SHA-256 of the stored (post-redaction) content
