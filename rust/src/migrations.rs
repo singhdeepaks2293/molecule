@@ -2288,6 +2288,193 @@ INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_j
 INSERT OR IGNORE INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-drift-remediation-proposal', 1, 'Drift remediation proposal', 1, '{"eventType":"itsm.cmdb.ci_conflict_detected","condition":null}', '{"steps":[{"key":"notify-owner","type":"notification.send","params":{"to":["payload.ownerId"]},"maxAttempts":3}],"compensation":[]}', 'migration-v16', '2026-12-02T00:00:00Z');
 "#;
 
+pub const MIGRATION_V17_SQL: &str = r#"
+ALTER TABLE itsm_outbox ADD COLUMN trace_id TEXT;
+ALTER TABLE itsm_outbox ADD COLUMN idempotency_key TEXT;
+ALTER TABLE itsm_outbox ADD COLUMN data_classification TEXT;
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.login_challenge_started', 1, 'molecule.security.login_challenge_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.mfa_challenge_succeeded', 1, 'molecule.security.mfa_challenge_succeeded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.mfa_challenge_failed', 1, 'molecule.security.mfa_challenge_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.session_created', 1, 'molecule.security.session_created/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.session_expired', 1, 'molecule.security.session_expired/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.session_reauthenticated', 1, 'molecule.security.session_reauthenticated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.session_suspicious_activity_detected', 1, 'molecule.security.session_suspicious_activity_detected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.permission_granted', 1, 'molecule.security.permission_granted/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.permission_revoked', 1, 'molecule.security.permission_revoked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.role_membership_changed', 1, 'molecule.security.role_membership_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.api_credential_created', 1, 'molecule.security.api_credential_created/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.api_credential_rotated', 1, 'molecule.security.api_credential_rotated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.api_credential_revoked', 1, 'molecule.security.api_credential_revoked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_access_denied', 1, 'molecule.security.secret_access_denied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.policy_evaluation_denied', 1, 'molecule.security.policy_evaluation_denied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.user_disabled', 1, 'molecule.security.user_disabled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.user_enabled', 1, 'molecule.security.user_enabled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 2', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_intent_created', 1, 'molecule.network.aaa_intent_created/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_intent_validated', 1, 'molecule.network.aaa_intent_validated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_intent_rejected', 1, 'molecule.network.aaa_intent_rejected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_rendered', 1, 'molecule.network.aaa_config_rendered/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_approved', 1, 'molecule.network.aaa_config_approved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_apply_started', 1, 'molecule.network.aaa_config_apply_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_apply_succeeded', 1, 'molecule.network.aaa_config_apply_succeeded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_apply_failed', 1, 'molecule.network.aaa_config_apply_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_verified', 1, 'molecule.network.aaa_config_verified/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.network.aaa_config_drift_detected', 1, 'molecule.network.aaa_config_drift_detected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 3', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.impact_assessed', 1, 'itsm.incident.impact_assessed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.urgency_changed', 1, 'itsm.incident.urgency_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.category_changed', 1, 'itsm.incident.category_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.assignment_group_changed', 1, 'itsm.incident.assignment_group_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.owner_changed', 1, 'itsm.incident.owner_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.investigation_started', 1, 'itsm.incident.investigation_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.diagnosis_recorded', 1, 'itsm.incident.diagnosis_recorded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.workaround_applied', 1, 'itsm.incident.workaround_applied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.customer_impact_started', 1, 'itsm.incident.customer_impact_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.customer_impact_ended', 1, 'itsm.incident.customer_impact_ended/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.communication_issued', 1, 'itsm.incident.communication_issued/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.pending_started', 1, 'itsm.incident.pending_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.pending_ended', 1, 'itsm.incident.pending_ended/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.resolution_verified', 1, 'itsm.incident.resolution_verified/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.postmortem_requested', 1, 'itsm.incident.postmortem_requested/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.incident.postmortem_completed', 1, 'itsm.incident.postmortem_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 4', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.type_changed', 1, 'itsm.change.type_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.risk_assessed', 1, 'itsm.change.risk_assessed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.impact_assessed', 1, 'itsm.change.impact_assessed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.conflict_detected', 1, 'itsm.change.conflict_detected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.window_reserved', 1, 'itsm.change.window_reserved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.window_changed', 1, 'itsm.change.window_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.window_released', 1, 'itsm.change.window_released/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.freeze_override_requested', 1, 'itsm.change.freeze_override_requested/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.freeze_override_approved', 1, 'itsm.change.freeze_override_approved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.freeze_override_denied', 1, 'itsm.change.freeze_override_denied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_step_started', 1, 'itsm.change.execution_step_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_step_completed', 1, 'itsm.change.execution_step_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_step_failed', 1, 'itsm.change.execution_step_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_paused', 1, 'itsm.change.execution_paused/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.execution_resumed', 1, 'itsm.change.execution_resumed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.evidence_attached', 1, 'itsm.change.evidence_attached/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rollback_required', 1, 'itsm.change.rollback_required/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rollback_not_supported', 1, 'itsm.change.rollback_not_supported/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.rollback_failed', 1, 'itsm.change.rollback_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.revalidation_required', 1, 'itsm.change.revalidation_required/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.revalidated', 1, 'itsm.change.revalidated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.outcome_recorded', 1, 'itsm.change.outcome_recorded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.change.review_completed', 1, 'itsm.change.review_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 5', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.investigation_started', 1, 'itsm.problem.investigation_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.incident_linked', 1, 'itsm.problem.incident_linked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.incident_unlinked', 1, 'itsm.problem.incident_unlinked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.root_cause_revised', 1, 'itsm.problem.root_cause_revised/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.permanent_fix_proposed', 1, 'itsm.problem.permanent_fix_proposed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.permanent_fix_approved', 1, 'itsm.problem.permanent_fix_approved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.permanent_fix_applied', 1, 'itsm.problem.permanent_fix_applied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.known_error_updated', 1, 'itsm.problem.known_error_updated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.problem.review_completed', 1, 'itsm.problem.review_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 6', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.submitted', 1, 'itsm.request.submitted/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.returned_for_information', 1, 'itsm.request.returned_for_information/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.withdrawn', 1, 'itsm.request.withdrawn/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.priority_changed', 1, 'itsm.request.priority_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.assignment_changed', 1, 'itsm.request.assignment_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilment_paused', 1, 'itsm.request.fulfilment_paused/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilment_resumed', 1, 'itsm.request.fulfilment_resumed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.request.fulfilment_cancelled', 1, 'itsm.request.fulfilment_cancelled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.assigned', 1, 'itsm.task.assigned/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.started', 1, 'itsm.task.started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.blocked', 1, 'itsm.task.blocked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.unblocked', 1, 'itsm.task.unblocked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.failed', 1, 'itsm.task.failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.cancelled', 1, 'itsm.task.cancelled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.task.reassigned', 1, 'itsm.task.reassigned/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 7', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.identification_started', 1, 'itsm.cmdb.ci.identification_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.identified', 1, 'itsm.cmdb.ci.identified/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.reconciliation_started', 1, 'itsm.cmdb.ci.reconciliation_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.reconciliation_resolved', 1, 'itsm.cmdb.ci.reconciliation_resolved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.source_added', 1, 'itsm.cmdb.ci.source_added/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.source_removed', 1, 'itsm.cmdb.ci.source_removed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.owner_changed', 1, 'itsm.cmdb.ci.owner_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.location_changed', 1, 'itsm.cmdb.ci.location_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.relationship_discovered', 1, 'itsm.cmdb.ci.relationship_discovered/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.relationship_verified', 1, 'itsm.cmdb.ci.relationship_verified/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.ci.relationship_rejected', 1, 'itsm.cmdb.ci.relationship_rejected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.class_updated', 1, 'itsm.cmdb.class_updated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.class_deprecated', 1, 'itsm.cmdb.class_deprecated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.catalog.item.published', 1, 'itsm.catalog.item.published/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.catalog.item.retired', 1, 'itsm.catalog.item.retired/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.catalog.item.versioned', 1, 'itsm.catalog.item.versioned/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 8', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.started', 1, 'itsm.sla.started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.paused', 1, 'itsm.sla.paused/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.resumed', 1, 'itsm.sla.resumed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.target_recalculated', 1, 'itsm.sla.target_recalculated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.exemption_applied', 1, 'itsm.sla.exemption_applied/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.exemption_revoked', 1, 'itsm.sla.exemption_revoked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.calendar_changed', 1, 'itsm.sla.calendar_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sla.policy_version_activated', 1, 'itsm.sla.policy_version_activated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 9', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.assigned', 1, 'itsm.approval.assigned/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.delegated', 1, 'itsm.approval.delegated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.reassigned', 1, 'itsm.approval.reassigned/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.vote_recorded', 1, 'itsm.approval.vote_recorded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.quorum_reached', 1, 'itsm.approval.quorum_reached/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.quorum_failed', 1, 'itsm.approval.quorum_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.expiry_warning', 1, 'itsm.approval.expiry_warning/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.revalidation_required', 1, 'itsm.approval.revalidation_required/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.revalidated', 1, 'itsm.approval.revalidated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.approval.sod_violation_blocked', 1, 'itsm.approval.sod_violation_blocked/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 10', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.instance_created', 1, 'itsm.integration.instance_created/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.instance_updated', 1, 'itsm.integration.instance_updated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.instance_disabled', 1, 'itsm.integration.instance_disabled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.instance_deleted', 1, 'itsm.integration.instance_deleted/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.authentication_succeeded', 1, 'itsm.integration.authentication_succeeded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.authentication_failed', 1, 'itsm.integration.authentication_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.rate_limited', 1, 'itsm.integration.rate_limited/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.circuit_opened', 1, 'itsm.integration.circuit_opened/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.circuit_closed', 1, 'itsm.integration.circuit_closed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.webhook_subscription_created', 1, 'itsm.integration.webhook_subscription_created/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.integration.webhook_subscription_failed', 1, 'itsm.integration.webhook_subscription_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.batch_started', 1, 'itsm.sync.batch_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.batch_completed', 1, 'itsm.sync.batch_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.batch_failed', 1, 'itsm.sync.batch_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.record_skipped', 1, 'itsm.sync.record_skipped/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.record_rejected', 1, 'itsm.sync.record_rejected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.field_conflict_detected', 1, 'itsm.sync.field_conflict_detected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.field_conflict_resolved', 1, 'itsm.sync.field_conflict_resolved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.retry_scheduled', 1, 'itsm.sync.retry_scheduled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.retry_exhausted', 1, 'itsm.sync.retry_exhausted/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.sync.checkpoint_saved', 1, 'itsm.sync.checkpoint_saved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 11', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.definition_published', 1, 'molecule.workflow.definition_published/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.definition_archived', 1, 'molecule.workflow.definition_archived/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.definition_validation_failed', 1, 'molecule.workflow.definition_validation_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.version_activated', 1, 'molecule.workflow.version_activated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.instance_paused', 1, 'molecule.workflow.instance_paused/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.instance_resumed', 1, 'molecule.workflow.instance_resumed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.instance_timed_out', 1, 'molecule.workflow.instance_timed_out/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_timed_out', 1, 'molecule.workflow.step_timed_out/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_skipped', 1, 'molecule.workflow.step_skipped/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.step_compensated', 1, 'molecule.workflow.step_compensated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.manual_intervention_required', 1, 'molecule.workflow.manual_intervention_required/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.manual_intervention_completed', 1, 'molecule.workflow.manual_intervention_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.concurrency_limit_reached', 1, 'molecule.workflow.concurrency_limit_reached/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.dead_lettered', 1, 'molecule.workflow.dead_lettered/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 12', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.submitted_for_review', 1, 'itsm.knowledge.submitted_for_review/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.review_approved', 1, 'itsm.knowledge.review_approved/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.review_rejected', 1, 'itsm.knowledge.review_rejected/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.expired', 1, 'itsm.knowledge.expired/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.archived', 1, 'itsm.knowledge.archived/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.knowledge.feedback_recorded', 1, 'itsm.knowledge.feedback_recorded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.customfield.definition_published', 1, 'itsm.customfield.definition_published/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.customfield.validation_changed', 1, 'itsm.customfield.validation_changed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.requested', 1, 'itsm.notification.requested/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.delivery.started', 1, 'itsm.notification.delivery.started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.delivery.completed', 1, 'itsm.notification.delivery.completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.delivery.failed', 1, 'itsm.notification.delivery.failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.delivery.retry_scheduled', 1, 'itsm.notification.delivery.retry_scheduled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.notification.delivery.cancelled', 1, 'itsm.notification.delivery.cancelled/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.validated', 1, 'itsm.webhook.validated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.deduplicated', 1, 'itsm.webhook.deduplicated/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.processing_started', 1, 'itsm.webhook.processing_started/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.processing_completed', 1, 'itsm.webhook.processing_completed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.processing_failed', 1, 'itsm.webhook.processing_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.delivery_attempted', 1, 'itsm.webhook.delivery_attempted/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.delivery_succeeded', 1, 'itsm.webhook.delivery_succeeded/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.webhook.delivery_failed', 1, 'itsm.webhook.delivery_failed/v1', 'Kafka expansion 2026-12-02: proposal §4 Table 13', '2026-12-02T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2370,6 +2557,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 16,
         description: "ITSM Step 14: workflow foundation — workflow_definitions (versioned) / workflow_instances (idempotent start) / workflow_steps / workflow_timers / workflow_signals, 20 molecule.workflow.* event_schemas rows, workflow:* permission grants, 9 seeded workflow definitions.",
         sql: MIGRATION_V16_SQL,
+    },
+    Migration {
+        version: 17,
+        description: "Kafka event catalogue expansion (proposal §4): 181 new event_schemas rows (185 proposed minus 4 audit drops — ci.discovered, ci.reconciliation_conflict, record_quarantined, definition_deprecated), 3 nullable outbox envelope columns (trace_id, idempotency_key, data_classification); Relay Step 16's migration becomes v18",
+        sql: MIGRATION_V17_SQL,
     },
 ];
 
@@ -2571,6 +2763,97 @@ mod tests {
     }
 
     #[test]
+    fn v17_adds_kafka_expansion_registry_and_envelope_columns() {
+        // Fresh DB: v17 is the latest migration; the 181 §4 event
+        // types are registered (185 proposed minus the 4 audit drops),
+        // the 4 dropped names are absent, and the outbox gains the 3
+        // nullable envelope columns (no backfill, no NOT NULL).
+        let mut conn = Connection::open_in_memory().unwrap();
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied.last(), Some(&17));
+        assert_eq!(latest_version(), 17);
+        let registry: i64 = conn
+            .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(registry, 349, "168 baseline + 181 expansion");
+        for col in ["trace_id", "idempotency_key", "data_classification"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('itsm_outbox') WHERE name = ?1",
+                    params![col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing itsm_outbox.{col}");
+            let notnull: i64 = conn
+                .query_row(
+                    "SELECT \"notnull\" FROM pragma_table_info('itsm_outbox') WHERE name = ?1",
+                    params![col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(notnull, 0, "itsm_outbox.{col} must be nullable");
+        }
+        for event_type in [
+            "itsm.sla.paused",
+            "itsm.sla.resumed",
+            "itsm.knowledge.submitted_for_review",
+            "itsm.knowledge.archived",
+            "itsm.knowledge.expired",
+            "itsm.knowledge.feedback_recorded",
+            "molecule.security.session_created",
+            "itsm.approval.delegated",
+            "itsm.integration.instance_updated",
+            "molecule.workflow.step_skipped",
+            "itsm.notification.delivery.cancelled",
+            "molecule.network.aaa_config_verified",
+            "itsm.sync.batch_started",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1 AND version = 1",
+                    params![event_type],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing event_schemas row for {event_type}");
+        }
+        // The 4 audit drops are in neither the registry nor v17.
+        for dropped in [
+            "itsm.cmdb.ci.discovered",
+            "itsm.cmdb.ci.reconciliation_conflict",
+            "itsm.sync.record_quarantined",
+            "itsm.customfield.definition_deprecated",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1",
+                    params![dropped],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "dropped event {dropped} must not be registered");
+        }
+        // §5 proposed names are catalogue-only: not registered.
+        for proposed in [
+            "molecule.relay.job.created",
+            "molecule.discovery.run.started",
+            "molecule.monitoring.alert.created",
+            "itsm.asset.created",
+            "molecule.securityops.finding.created",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_schemas WHERE event_type = ?1",
+                    params![proposed],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "proposed §5 event {proposed} must not be registered");
+        }
+    }
+
+    #[test]
     fn v16_adds_workflow_tables_events_grants_and_seeds() {
         // Fresh DB: the five workflow tables exist, all 20
         // molecule.workflow.* event types are registered (fail-closed
@@ -2595,9 +2878,12 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
+        // v16 seeded 20 workflow types; v17 (Kafka expansion) adds 14
+        // more (step_skipped, step_timed_out, instance_paused/resumed,
+        // definition_archived/published, version_activated, and others).
         assert_eq!(
-            n, 20,
-            "expected 20 molecule.workflow.* event types, got {n}"
+            n, 34,
+            "expected 34 molecule.workflow.* event types, got {n}"
         );
         for (role, perm) in [
             ("Admin", "workflow:read"),
@@ -2675,9 +2961,9 @@ mod tests {
     }
 
     #[test]
-    fn v15_db_upgrades_to_v16_with_user_data_intact() {
+    fn v15_db_upgrades_to_latest_with_user_data_intact() {
         // Simulate a Step 13 database: v1–v15 applied, with a real
-        // user row; only v16 is newly applied and the row survives.
+        // user row; only v16 and v17 are newly applied and the row survives.
         let mut conn = Connection::open_in_memory().unwrap();
         let upto15: Vec<Migration> = MIGRATIONS[..15].to_vec();
         run_migrations_with(&mut conn, &upto15).unwrap();
@@ -2687,7 +2973,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![16]);
+        assert_eq!(applied, vec![16, 17]);
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
                 r.get(0)
@@ -2696,15 +2982,15 @@ mod tests {
         assert_eq!(status, "active");
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
     #[test]
-    fn v14_db_upgrades_to_v15_with_user_data_intact() {
+    fn v14_db_upgrades_to_latest_with_user_data_intact() {
         // Simulate a Step 12 database: v1–v14 applied, with a real
-        // user row and a security event; only v15 is newly applied
-        // and both rows survive, with the new columns defaulted
+        // user row and a security event; only v15, v16 and v17 are newly
+        // applied and both rows survive, with the new columns defaulted
         // (must_change_password 0, acknowledgement NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let upto14: Vec<Migration> = MIGRATIONS[..14].to_vec();
@@ -2720,7 +3006,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15, 16]);
+        assert_eq!(applied, vec![15, 16, 17]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -2741,7 +3027,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
@@ -2751,13 +3037,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
-        assert_eq!(latest_version(), 16);
+        assert_eq!(latest_version(), 17);
         for t in [
             "users",
             "roles",
@@ -2930,7 +3216,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -2984,11 +3270,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         let title: String = conn
             .query_row(
@@ -3016,10 +3302,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(
+            applied,
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         let title: String = conn
             .query_row(
@@ -3055,10 +3344,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -3109,10 +3398,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         let title: String = conn
             .query_row(
@@ -3162,10 +3451,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -3200,8 +3489,8 @@ mod tests {
         // mapping_changed, review_required) + 4 Step 13 additions
         // (user_deleted, password_reset, mfa_reset,
         // security_event_acknowledged) + 20 Step 14 additions
-        // (molecule.workflow.*).
-        assert_eq!(registry, 168);
+        // (molecule.workflow.*) + 181 Kafka-expansion additions in v17.
+        assert_eq!(registry, 349);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -3247,10 +3536,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         for t in [
             "search_documents",
@@ -3366,10 +3655,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         for t in [
             "integration_adapters",
@@ -3466,10 +3755,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         for key in [
             "servicenow",
@@ -3561,10 +3850,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -3703,7 +3992,7 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=16).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=17).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -3780,20 +4069,21 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 17, not 16 — v16 is the
-        // real Step 14 migration (MIGRATIONS[15]), so reusing 16 would
-        // collide with its recorded checksum instead of exercising
-        // the abort path.
+        // NOTE: the throwaway version here is 18, not 17 — v17 is the
+        // real Kafka-expansion migration (MIGRATIONS[16]), so reusing 17
+        // would collide with its recorded checksum instead of exercising
+        // the abort path. (Relay Step 16's migration becomes v18 in
+        // production; this test's throwaway 18 is in-memory only.)
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 17,
+            version: 18,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -3819,19 +4109,20 @@ mod tests {
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v17") && msg.contains("rolled back"),
+            msg.contains("migration v18") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v17, no partial objects, v1-v16 untouched.
+        // Clean abort: no record for v18, no partial objects, v1-v17 untouched.
+        // (The failed v18 is NOT recorded: applied stays [1..17].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 17,
+            version: 18,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -3846,11 +4137,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![17]);
+        assert_eq!(applied, vec![18]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
     }
 
@@ -3871,7 +4162,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 

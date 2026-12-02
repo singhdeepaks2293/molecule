@@ -2107,6 +2107,17 @@ open items" section below, not deleted.
   on P1/P2/P3 approvals + the A1 pick. The `relay.job.submit`
   refusal (`RELAY_NOT_IMPLEMENTED`) still stands — there is
   still no real Relay.
+- **Kafka event catalogue expansion (2026-12-02, migration v17
+  taken):** registry 168 → 349 (181 new §4 registrations; 4
+  audit drops not registered), topics 11 → 17 (sync, catalog,
+  knowledge, customfields, notifications, webhooks), 9 newly
+  wired emissions, 153 §5 entries catalogue-only in
+  `rust/event_catalogue.json` (502 entries total). Relay Step
+  16's migration becomes v18. Still open: the §5 domain gate
+  (state-machine approval before any §5 domain is built),
+  retention classes as approved policy (catalogue values are
+  recommendations), and the Kafka producer itself (OPEN-13
+  unchanged — no producer, no broker, no rdkafka).
 
 ## What is implemented vs explicitly not-implemented
 

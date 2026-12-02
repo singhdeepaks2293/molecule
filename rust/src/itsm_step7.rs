@@ -1210,95 +1210,117 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Missing permission: {PERM_INTEGRATION_ADMIN} or {PERM_SYNC_MANAGE}"
         )));
     }
-    let mut changes: Vec<String> = Vec::new();
-    if let Some(name) = params.get("displayName").and_then(|v| v.as_str()) {
-        let name = itsm::valid_text(name, "displayName", 128)?;
-        engine.conn.execute(
-            "UPDATE integration_instances SET display_name = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![name, ctx.username, now_str(), id],
-        ).map_err(ApiError::from)?;
-        changes.push("displayName".to_string());
-    }
-    if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
-        engine.conn.execute(
-            "UPDATE integration_instances SET enabled = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![enabled as i64, ctx.username, now_str(), id],
-        ).map_err(ApiError::from)?;
-        changes.push(if enabled {
-            "enabled".to_string()
-        } else {
-            "disabled".to_string()
-        });
-    }
-    if let Some(v) = params
-        .get("allowPlaintextLoopback")
-        .and_then(|v| v.as_bool())
-    {
-        engine.conn.execute(
-            "UPDATE integration_instances SET allow_plaintext_loopback = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![v as i64, ctx.username, now_str(), id],
-        ).map_err(ApiError::from)?;
-        changes.push(format!("allowPlaintextLoopback={v}"));
-    }
-    if let Some(v) = params.get("trustedAutoImport").and_then(|v| v.as_bool()) {
-        if v {
-            // S-02 trust criteria: named instance + approved versioned
-            // mapping + successful tenant verification + recorded
-            // opt-in. The opt-in itself is this call; the other three
-            // are checked here.
-            let tested_ok = inst
-                .get("lastTestResult")
-                .and_then(|r| r.get("outcome"))
-                .and_then(|o| o.as_str())
-                == Some("success");
-            if !tested_ok {
-                return Err(ApiError::validation(
-                    "Trusted auto-import requires a successful tenant verification first (S-02): run integration.instance.testConnection until it succeeds".to_string(),
-                ));
-            }
-            let mapping: i64 = engine.conn.query_row(
-                "SELECT COUNT(*) FROM integration_mappings WHERE instance_id = ?1 AND status = 'active'",
-                params![id],
-                |r| r.get(0),
+    // Kafka expansion (2026-12-02): the field updates and the
+    // itsm.integration.instance_updated event commit or roll back
+    // together (same-transaction rule). Previously each UPDATE ran in
+    // its own autocommit and a later validation failure left earlier
+    // field changes applied; the transaction also fixes that. No event
+    // was emitted here before, so there is no double-emission.
+    let adapter_key = inst
+        .get("adapterKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let changes = itsm::in_tx(engine, |engine| {
+        let mut changes: Vec<String> = Vec::new();
+        if let Some(name) = params.get("displayName").and_then(|v| v.as_str()) {
+            let name = itsm::valid_text(name, "displayName", 128)?;
+            engine.conn.execute(
+                "UPDATE integration_instances SET display_name = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![name, ctx.username, now_str(), id],
             ).map_err(ApiError::from)?;
-            if mapping == 0 {
-                return Err(ApiError::validation(
-                    "Trusted auto-import requires an approved, active mapping version first (S-02)"
-                        .to_string(),
-                ));
+            changes.push("displayName".to_string());
+        }
+        if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
+            engine.conn.execute(
+                "UPDATE integration_instances SET enabled = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![enabled as i64, ctx.username, now_str(), id],
+            ).map_err(ApiError::from)?;
+            changes.push(if enabled {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            });
+        }
+        if let Some(v) = params
+            .get("allowPlaintextLoopback")
+            .and_then(|v| v.as_bool())
+        {
+            engine.conn.execute(
+                "UPDATE integration_instances SET allow_plaintext_loopback = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![v as i64, ctx.username, now_str(), id],
+            ).map_err(ApiError::from)?;
+            changes.push(format!("allowPlaintextLoopback={v}"));
+        }
+        if let Some(v) = params.get("trustedAutoImport").and_then(|v| v.as_bool()) {
+            if v {
+                // S-02 trust criteria: named instance + approved versioned
+                // mapping + successful tenant verification + recorded
+                // opt-in. The opt-in itself is this call; the other three
+                // are checked here.
+                let tested_ok = inst
+                    .get("lastTestResult")
+                    .and_then(|r| r.get("outcome"))
+                    .and_then(|o| o.as_str())
+                    == Some("success");
+                if !tested_ok {
+                    return Err(ApiError::validation(
+                        "Trusted auto-import requires a successful tenant verification first (S-02): run integration.instance.testConnection until it succeeds".to_string(),
+                    ));
+                }
+                let mapping: i64 = engine.conn.query_row(
+                    "SELECT COUNT(*) FROM integration_mappings WHERE instance_id = ?1 AND status = 'active'",
+                    params![id],
+                    |r| r.get(0),
+                ).map_err(ApiError::from)?;
+                if mapping == 0 {
+                    return Err(ApiError::validation(
+                        "Trusted auto-import requires an approved, active mapping version first (S-02)"
+                            .to_string(),
+                    ));
+                }
             }
+            engine.conn.execute(
+                "UPDATE integration_instances SET trusted_auto_import = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![v as i64, ctx.username, now_str(), id],
+            ).map_err(ApiError::from)?;
+            changes.push(format!("trustedAutoImport={v}"));
         }
-        engine.conn.execute(
-            "UPDATE integration_instances SET trusted_auto_import = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![v as i64, ctx.username, now_str(), id],
-        ).map_err(ApiError::from)?;
-        changes.push(format!("trustedAutoImport={v}"));
-    }
-    if let Some(secret_id) = params.get("authSecretId").and_then(|v| v.as_str()) {
-        let exists: i64 = engine
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM secrets WHERE id = ?1",
-                params![secret_id],
-                |r| r.get(0),
-            )
-            .map_err(ApiError::from)?;
-        if exists == 0 {
-            return Err(ApiError::validation(format!(
-                "Auth secret '{secret_id}' does not exist"
-            )));
+        if let Some(secret_id) = params.get("authSecretId").and_then(|v| v.as_str()) {
+            let exists: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM secrets WHERE id = ?1",
+                    params![secret_id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if exists == 0 {
+                return Err(ApiError::validation(format!(
+                    "Auth secret '{secret_id}' does not exist"
+                )));
+            }
+            engine.conn.execute(
+                "UPDATE integration_instances SET auth_secret_id = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![secret_id, ctx.username, now_str(), id],
+            ).map_err(ApiError::from)?;
+            changes.push("authSecretId".to_string());
         }
-        engine.conn.execute(
-            "UPDATE integration_instances SET auth_secret_id = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![secret_id, ctx.username, now_str(), id],
-        ).map_err(ApiError::from)?;
-        changes.push("authSecretId".to_string());
-    }
-    if changes.is_empty() {
-        return Err(ApiError::validation(
-            "Nothing to update: supply displayName, enabled, allowPlaintextLoopback, trustedAutoImport, or authSecretId".to_string(),
-        ));
-    }
+        if changes.is_empty() {
+            return Err(ApiError::validation(
+                "Nothing to update: supply displayName, enabled, allowPlaintextLoopback, trustedAutoImport, or authSecretId".to_string(),
+            ));
+        }
+        emit_integration(
+            engine,
+            "itsm.integration.instance_updated",
+            "integration_instance",
+            &id,
+            &ctx,
+            json!({"instanceId": id, "adapterKey": adapter_key, "changes": changes}),
+        )?;
+        Ok(changes)
+    })?;
     audit_integration(
         engine,
         &ctx,

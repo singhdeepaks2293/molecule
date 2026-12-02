@@ -1199,14 +1199,20 @@ against exactly these names.
     already-in-chain loop guard IS integration-tested
     (`eca_loop_guard_same_rule_fires_once_per_chain`). The Kafka
     10-attempt retry exhaustion path is not wall-clock driven in tests
-    (backoff would take ~4 minutes); the DLQ is reached via a terminal
-    delivery failure instead, and the backoff schedule (60 s cap) is
-    unit-tested (`backoff_delay_secs`).
+    (backoff would take ~4 minutes); the DLQ is reached via
+    retry+dispatch cycles instead (retry resets `next_attempt_at`, so
+    each cycle adds one attempt — `dlq_retry_discard_replay`). Before
+    the Kafka expansion (2026-12-02) the DLQ was reached via a
+    terminal delivery failure instead (notification events had no
+    Kafka topic); that path no longer exists for notifications.
   - A seeded default SLA policy (`sla-incident-default`, 15/240 min)
     wins the applicable-policy lookup (`ORDER BY name ASC`) unless the
     record pins `slaPolicyId` — the Step 5 breach test pins it.
-  - `itsm.notification.sent` has no Kafka topic (catalogue §11 assigns
-    none) — see Kafka above.
+  - `itsm.notification.sent` has a Kafka topic since the Kafka
+    expansion (2026-12-02): `molecule.itsm.notifications.v1`
+    (catalogue §11 / §18.2); with a broker configured but no client
+    crate, notification deliveries fail retryably and dead-letter
+    only after 10 attempts — see Kafka above.
   - The `OutboxEvent` TypeScript type is camelCase while the engine
     envelope is snake_case (Step 2 heritage) — see envelope bullet.
   - Step 2 "no dead-letter producer" open item: **CLOSED** by this step.
@@ -1234,11 +1240,12 @@ against exactly these names.
   payload carries `scheduledStart`, `exists` treats null as absent;
   only `itsm.sla.breached` is emitted; `itsm.knowledge.publish` emits
   `itsm.knowledge.published`); OPEN-10 narrowed to fan-out/inbox.
-  `itsm.notification.*` still has no Kafka topic (§11 assigns none) —
-  with a broker configured, notification deliveries dead-letter
-  terminally; needs a topic decision (add
-  `molecule.itsm.notifications.v1` vs exclude notification events from
-  Kafka) — open item, behaviour kept visible rather than silenced.
+  `itsm.notification.*` gained its Kafka topic in the Kafka
+  expansion (2026-12-02, `molecule.itsm.notifications.v1`) — with a
+  broker configured, notification deliveries fail retryably (no
+  client crate) and dead-letter after 10 attempts, not terminally.
+  The topic decision is closed by that expansion; the producer
+  itself is still OPEN-13.
 
 TypeScript types for all of the above live in `src/shared/ipc.ts`
 (`EventSchema`, `EventsListResponse`, `DlqEntry`, `EcaRule`,

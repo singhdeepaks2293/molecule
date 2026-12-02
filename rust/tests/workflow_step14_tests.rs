@@ -313,8 +313,8 @@ fn workflow_seeds_permissions_and_registry() {
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        168,
-        "registry must seed all 168 event types at v1"
+        349,
+        "registry must seed all 349 event types at v1"
     );
     assert!(schemas
         .iter()

@@ -15,6 +15,17 @@
 > Companion: `MOLECULE_ITSM_EVENT_DRIVEN_ARCHITECTURE.md` (envelope,
 > guarantees, workflows), `MOLECULE_ITSM_SYNCHRONIZATION_ENGINE.md`
 > (what sync does with these events), `MOLECULE_ITSM_ADAPTER_FRAMEWORK.md`.
+>
+> **Amendment 2026-12-02 (Kafka event catalogue expansion, §18):**
+> the header above is now stale for the *registered* set. The outbox,
+> dispatcher, and 349-row `event_schemas` registry exist in code
+> (migration v17); 156 of the 349 registered types are emitted, 193
+> are registered but not yet emitted, and every registered type maps
+> to exactly one of 17 topics in `kafka.rs::topic_for()`. The
+> machine-checkable source is `rust/event_catalogue.json`. What
+> remains "research only" is §5's 153 proposed entries (catalogue
+> only, awaiting domain state-machine approval) and the Kafka
+> producer itself (OPEN-13 — not built, no broker).
 
 ## 1. How to read the catalogue
 
@@ -301,10 +312,14 @@ audit rows where listed, reusing the audit action vocabulary.
 | `molecule.itsm.sla.v1` | §8 SLA | `entity id` | 30 days |
 | `molecule.itsm.approvals.v1` | §8 approvals | `approval id` | 90 days (approval records are audit-adjacent) |
 | `molecule.itsm.integrations.v1` | §9 | `instance id` | 30 days |
-| `molecule.itsm.sync.v1` | §9 sync | `sync_run id` / record id | 30 days |
+| `molecule.itsm.sync.v1` | §9 sync | `sync_run id` / record id | 30 days — **Kafka expansion (2026-12-02, §18)**: split from integrations; mapped in `kafka.rs::topic_for` |
+| `molecule.itsm.catalog.v1` | §18 catalog | `catalog_item id` | 30 days — **Kafka expansion (2026-12-02, §18)**: split from CMDB; mapped in `kafka.rs::topic_for` |
+| `molecule.itsm.knowledge.v1` | §18 knowledge | `article id` | 30 days — **Kafka expansion (2026-12-02, §18)**: previously unmapped; mapped in `kafka.rs::topic_for` |
+| `molecule.itsm.customfields.v1` | §18 custom fields | `definition id` | 30 days — **Kafka expansion (2026-12-02, §18)**: previously unmapped; mapped in `kafka.rs::topic_for` |
 | `molecule.network.events.v1` | §10 network | `device/CI id` | 30 days |
 | `molecule.security.events.v1` | §10 security | `actor id` / aggregate | **90 days** (security retention; never compacted away — deletion only by retention policy) |
-| `molecule.itsm.notifications.v1` | §16 notification events | `notification id` | 30 days — **APPROVED DIRECTION (2026-12-01 resolution, decision 8); topic named, producer NOT built, implementation NOT authorized** |
+| `molecule.itsm.notifications.v1` | §16 notification events | `notification id` | 30 days — **APPROVED DIRECTION (2026-12-01 resolution, decision 8); topic named, producer NOT built, implementation NOT authorized; mapped in `kafka.rs::topic_for` by the Kafka expansion (2026-12-02, §18) — registration only, no notification service emits yet** |
+| `molecule.itsm.webhooks.v1` | §18 webhooks | `webhook_event id` | 30 days — **Kafka expansion (2026-12-02, §18)**: previously unmapped; mapped in `kafka.rs::topic_for`; no webhook listener in v1 |
 | `molecule.workflow.events.v1` | §17 workflow events | `instance id` | 30 days — **Step 14 (DONE 2026-12-02)**: mapped in `kafka.rs::topic_for`; Kafka mirrors workflow events outward and is never on a workflow's critical path |
 
 Rules:
@@ -614,3 +629,158 @@ id. Design doc: `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md`.
   (`step_failed`, `errorCode: RELAY_NOT_IMPLEMENTED`); the
   `#[cfg(test)]` simulated relay is labelled SIMULATED in every
   result it produces and is unreachable from production RPC.
+
+## 18. Kafka event catalogue expansion (DONE 2026-12-02)
+
+**Status: IMPLEMENTED.** Source: migration v17 seeds 181 new
+types at v1 in `event_schemas` (registry total 168 → 349) and adds
+three nullable envelope columns to `itsm_outbox` (`trace_id`,
+`idempotency_key`, `data_classification` — NULL = absent /
+unclassified, no backfill). The machine-checkable source is
+`rust/event_catalogue.json` (502 entries: 349 registered + 153
+§5 proposed), generated mechanically by
+`scripts/generate-event-catalogue.py`; the Rust test
+`kafka::tests::catalogue_matches_registry_and_topics` fails if the
+registry and the catalogue diverge. Proposal: the Kafka expansion
+proposal (2026-12-02); audit decisions: the coordinator's
+`kafka-expansion-audit.md` (the authority — deviations are
+recorded at the end of this section, none so far).
+
+### 18.1 Audit decisions applied
+
+- **4 drops (NOT registered):** `itsm.cmdb.ci.discovered` →
+  keep `itsm.cmdb.ci_discovered`; `itsm.cmdb.ci.reconciliation_conflict`
+  → keep `itsm.cmdb.ci_conflict_detected`;
+  `itsm.sync.record_quarantined` → keep `itsm.sync.quarantined`;
+  `itsm.customfield.definition_deprecated` → keep
+  `itsm.customfield.deprecated`. Each drop is asserted absent from
+  both the registry and the catalogue by the Rust test.
+- **Keep-both records** (same words, different concepts): incident
+  vs problem workaround; change execution-step vs whole-execution;
+  task lifecycle vs created/completed; CMDB reconciliation
+  started/resolved vs completed; catalog item published/retired/
+  versioned vs created/updated; approval vs change revalidation;
+  change rollback decision/outcome vs execution; API credential
+  vs engine secret; knowledge lifecycle vs CRUD; webhook
+  processing stages vs receipt.
+- **§5 canonical names:** the 8 Relay job names are ONE family
+  with the Step 15/16 plan; plan underscore group names win
+  (`group_created/updated/member_added/member_removed` —
+  proposal `group.created` and `membership_changed` NOT adopted);
+  `molecule.relay.node.capability_changed` and plan
+  `molecule.relay.capability_changed` BOTH stand with distinct
+  meanings; `job.progressed` NOT adopted (plan volume rule);
+  `job.result_received` NOT adopted (covered by plan
+  `job.evaluated`); `job.evidence_uploaded` NOT adopted (covered
+  by plan `evidence_stored`); `job.result_rejected`,
+  `job.offline_buffered`, `job.reconciled`,
+  `job.credential_lease_issued/revoked` KEEP as proposed;
+  `molecule.automation.diff_computed` wins over `diff.generated`;
+  `drift.detected/accepted` are catalogue-only awaiting the A4
+  baseline-rule decision (plan E-5); the monitoring topic is
+  `molecule.observability.events.v1` carrying
+  `molecule.monitoring.*` (alerts only, not metric samples).
+  §5 entries keep their proposal name as `event` with
+  `canonical_event` recorded where a decision renames or does
+  not adopt it (e.g. `diff.generated` → `canonical_event:
+  molecule.automation.diff_computed`; `job.progressed` has no
+  `canonical_event`, note "Not adopted"); plan-only names are NOT
+  separate entries, so the §5 count stays 153.
+
+### 18.2 New topic map (11 → 17 topics)
+
+| Topic | Family | Notes |
+|---|---|---|
+| `molecule.itsm.sync.v1` | `itsm.sync.*` | Split from integrations |
+| `molecule.itsm.catalog.v1` | `itsm.catalog.*` | Split from CMDB |
+| `molecule.itsm.knowledge.v1` | `itsm.knowledge.*` | Previously unmapped |
+| `molecule.itsm.customfields.v1` | `itsm.customfield.*` | Previously unmapped |
+| `molecule.itsm.notifications.v1` | `itsm.notification.*` | Previously explicit `None` in `topic_for()`; now mapped — registration only, no notification service emits yet |
+| `molecule.itsm.webhooks.v1` | `itsm.webhook.*` | Previously unmapped; no webhook listener in v1 |
+
+All existing topic names are unchanged. The splits move 6
+already-registered events to new topics: sync `quarantined`,
+`record_created`, `record_synchronized`, `conflict_resolved`;
+catalog `created`, `updated`. This is safe because no producer
+and no broker exist yet — nothing has ever published those
+events to a topic, so no consumer can be broken by the move.
+After this step every registered event maps to exactly one topic
+(`local_only` is empty — asserted by the Rust test); the 10
+§5 families are NOT in `topic_for()`.
+
+### 18.3 Envelope mapping (proposal §7 Table 23)
+
+Only the three new nullable columns were added (see the status
+line above). Every other proposed field already has a current
+equivalent; no field was renamed:
+
+| Proposed field | Current equivalent |
+|---|---|
+| `event_id` | `event_id` |
+| `event_type` | `event_type` |
+| `schema_version` | `event_version` + `schema_id` (`"<type>/v1"`) |
+| `occurred_at` | `occurred_at` |
+| `recorded_at` | `created_at` |
+| `workspace_id` | `workspace` |
+| `aggregate_type` | `entity_type` |
+| `aggregate_id` | `entity_id` |
+| `aggregate_version` | `aggregate_sequence` |
+| `actor` | `actor_json` |
+| `source` | `source` + `producer` |
+| `correlation_id` | `correlation_id` |
+| `causation_id` | `causation_id` |
+| `payload` | `payload_json` |
+| `trace_id` | **NEW** nullable column (v17) |
+| `idempotency_key` | **NEW** nullable column (v17) |
+| `data_classification` | **NEW** nullable column (v17) |
+
+### 18.4 Emission-status summary counts
+
+| Set | Emitted | Registered, not yet emitted | Proposed (catalogue only) | Total |
+|---|---|---|---|---|
+| Baseline (pre-expansion) | 147 | 21 | — | 168 |
+| New §4 registrations | 9 | 172 | — | 181 |
+| **Registered total** | **156** | **193** | — | **349** |
+| §5 proposed | — | — | 153 | 153 |
+| **Catalogue total** | | | | **502** |
+
+The 9 newly wired emissions (each replaces the broad event it
+refines for that call — never both for the same call):
+
+| Event | Backing operation |
+|---|---|
+| `itsm.sla.paused` / `itsm.sla.resumed` | `itsm.sla.pause` / `resume` (replaces `itsm.sla.updated`) |
+| `itsm.knowledge.submitted_for_review` / `archived` / `expired` | `submitForReview` / `archive` / `expire` via `set_kb_revision_state` (replaces `itsm.knowledge.updated`) |
+| `itsm.knowledge.feedback_recorded` | `itsm.knowledge.addFeedback` (replaces `itsm.knowledge.updated`) |
+| `molecule.security.session_created` | `auth.login` and the pending-password-change completion (session issuance is its own fact, distinct from `login_succeeded`) |
+| `itsm.approval.delegated` | `itsm.approval.decide` `delegateTo` branch, in the same transaction |
+| `itsm.integration.instance_updated` | `integration.instance.update` (field updates wrapped in `itsm::in_tx`; empty-changes check inside the tx before the emit) |
+
+Not wired, with reasons in the catalogue entries: all
+`molecule.network.aaa_*` (no device AAA execution exists); all
+`itsm.webhook.*` new (no webhook listener in v1); all 6
+notification events (no notification service emits yet);
+`itsm.sync.batch_*` (sync runs already emit
+`itsm.integration.sync_started/completed/failed`); incident
+field-change events (covered by `itsm.incident.updated`);
+`itsm.task.*` lifecycle (task state changes go through
+`update_request_task`, which emits `itsm.request.updated`);
+`molecule.security.user_disabled/user_enabled` (status change
+covered by `molecule.security.user_updated`); change execution
+steps (no distinct step ops); CMDB/catalog/sync remainder (no
+distinct backing ops found). `molecule.workflow.step_skipped`
+is registered but NEVER wired (OPEN-14-5: no skip outcome
+exists in the engine).
+
+### 18.5 What is still open
+
+- §5 (153 proposed entries): awaiting domain state-machine
+  approval — the gate note on every §5 entry. No §5 domain
+  model was built.
+- Retention classes in the catalogue are RECOMMENDATIONS, not
+  approved policy (same standing position as §11).
+- Kafka producer is NOT built (OPEN-13 stands); no broker, no
+  rdkafka, no producer code. The registry and topics are a
+  contract the future producer will honour.
+- Migration v17 is taken by this expansion; Relay Step 16's
+  migration becomes v18.

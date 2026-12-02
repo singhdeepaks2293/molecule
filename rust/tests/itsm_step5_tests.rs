@@ -297,13 +297,14 @@ fn envelope_and_schema_registry() {
     // review_required, plus 4 Step 13 additions in migration v15:
     // molecule.security.user_deleted / password_reset / mfa_reset /
     // security_event_acknowledged, plus 20 Step 14 additions in
-    // migration v16: molecule.workflow.*).
+    // migration v16: molecule.workflow.*, plus 181 Kafka-expansion
+    // additions in migration v17).
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        168,
-        "registry must seed all 168 event types at v1"
+        349,
+        "registry must seed all 349 event types at v1"
     );
     assert!(schemas
         .iter()
@@ -1004,19 +1005,39 @@ fn dlq_retry_discard_replay() {
         "events.kafka.configure",
         json!({"sessionId": admin, "broker": "localhost:9092", "saslMechanism": "none"}),
     );
-    // Drive seed rule 3 to produce a notification event. Notification
-    // events have no Kafka topic (catalogue §11 assigns none), so the
-    // kafka delivery fails TERMINALLY and lands in the DLQ at once.
+    // Drive seed rule 3 to produce a notification event. Since the
+    // Kafka expansion (2026-12-02) notification events HAVE a Kafka
+    // topic (molecule.itsm.notifications.v1), so the kafka delivery
+    // fails RETRYABLE (NoopProducer refuses: no client crate) rather
+    // than terminally, and dead-letters only after MAX_DELIVERY_ATTEMPTS
+    // (10). Drive it there with retry+dispatch cycles: retry resets
+    // next_attempt_at, so no wall-clock backoff wait is needed.
     let mut p = full_change_params(&op);
     p.as_object_mut().unwrap().remove("scheduledStart");
     p.as_object_mut().unwrap().remove("scheduledEnd");
     let ch = rpc.ok("itsm.change.create", p);
     let ch = request_and_approve(&mut rpc, &op, &appr, &ch);
     rpc.dispatch(&admin);
-    rpc.dispatch(&admin); // notification's kafka delivery -> dead_letter
+    rpc.dispatch(&admin); // attempt 1: failed (retryable); 2nd dispatch skips it (backoff not due)
     let notes = rpc.events(&admin, json!({"eventType": "itsm.notification.sent"}));
     assert_eq!(notes.len(), 1);
     let notif_id = notes[0]["event_id"].as_str().unwrap().to_string();
+    let ev = rpc.ok(
+        "events.get",
+        json!({"sessionId": admin, "eventId": notif_id}),
+    );
+    assert_eq!(
+        ev["status"], "failed",
+        "after 2 dispatches the notification kafka delivery must be failed (retryable), not dead_letter yet"
+    );
+    for _ in 0..9 {
+        rpc.ok(
+            "itsm.outbox.retry",
+            json!({"sessionId": admin, "eventId": notif_id, "reason": "drive kafka delivery to exhaustion"}),
+        );
+        rpc.dispatch(&admin);
+    }
+    // attempts now 10: dead_letter.
 
     let dlq = rpc.ok(
         "events.dlq.list",

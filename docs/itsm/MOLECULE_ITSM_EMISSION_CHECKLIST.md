@@ -40,8 +40,8 @@ that mutates state without an event is a defect — fix it, don't note it.
 | Operation (IPC method) | Event(s) emitted | Verified by |
 |---|---|---|
 | `auth.setupFirstAdmin` | `molecule.security.user_created` | Step 5 direct (`aaa_emission_checklist`) |
-| `auth.login` — success (no MFA) | `molecule.security.login_succeeded` (`mfaMethod: "password"`) | Step 5 direct |
-| `auth.login` — success via MFA | `molecule.security.login_succeeded` (`mfaMethod: "totp"` / `"recovery-code"`, at `mfa_challenge`) | Step 5 direct (login path) |
+| `auth.login` — success (no MFA) | `molecule.security.login_succeeded` (`mfaMethod: "password"`) + `molecule.security.session_created` (`sessionId`) — session issuance is its own fact, in the same tx | Step 5 direct (login) + Kafka-expansion test (`wired_session_created_on_login_and_envelope_fields_present`) |
+| `auth.login` — success via MFA | `molecule.security.session_created` at login (pending session row issued) + `molecule.security.login_succeeded` (`mfaMethod: "totp"` / `"recovery-code"`, at `mfa_challenge`) | Step 5 direct (login path) + Kafka-expansion test |
 | `auth.login` — wrong password | `molecule.security.login_failed` (`reasonCode: "invalid-credentials"`, `failedAttempts`) — best-effort, audit is authoritative | Step 5 direct |
 | `auth.login` — unknown user / disabled / locked attempt | `molecule.security.login_failed` (`reasonCode: "invalid-credentials"` / `"account-disabled"` / `"account-locked"`) — best-effort, no state change to transact with | Step 5 direct |
 | `auth.login` — lockout threshold reached | `molecule.security.login_failed` + `molecule.security.account_locked` (`reasonCode: "lockout-threshold"`, `failedAttempts`, `threshold`, `lockoutMinutes`), same tx | Step 5 direct (`lockout_emits_account_locked`) |
@@ -185,7 +185,7 @@ effect emits `itsm.change.updated` (`changedFields: ["conflictCheckedAt"]`).
 | `itsm.sla.updateCalendar` | `itsm.sla.updated` — Step 5 gap fill | Call-site audit |
 | `itsm.sla.evaluate` (direct call) | `itsm.sla.warning` / `breached` / `met` — only on transition into the state; re-evaluation never re-emits | Module suite; Step 5 direct (via rule 1) |
 | `itsm.sla.evaluate` (as ECA `sla.evaluate` action) | same three events, with `causation_id` = triggering event and the triggering correlation_id | Step 5 direct (`eca_seed_rule_1…`) |
-| `itsm.sla.pause` / `resume` | `itsm.sla.updated` (`slaPaused`) on the incident/request aggregate — Step 5 gap fill | Call-site audit |
+| `itsm.sla.pause` / `resume` | `itsm.sla.paused` / `itsm.sla.resumed` (replaces `itsm.sla.updated` for these calls — Kafka expansion 2026-12-02) | Kafka-expansion test (`wired_sla_pause_resume_replace_updated`) |
 
 ## Knowledge (`itsm_step4.rs`)
 
@@ -193,10 +193,10 @@ effect emits `itsm.change.updated` (`changedFields: ["conflictCheckedAt"]`).
 |---|---|---|
 | `itsm.knowledge.create` | `itsm.knowledge.created` | Module suite |
 | `itsm.knowledge.update` | `itsm.knowledge.updated` | Module suite |
-| `itsm.knowledge.submitForReview` / `archive` / `expire` | `itsm.knowledge.updated` (`fromState`/`toState`) — Step 5 gap fill | Call-site audit |
+| `itsm.knowledge.submitForReview` / `archive` / `expire` | `itsm.knowledge.submitted_for_review` / `archived` / `expired` (`fromState`/`toState`) — replaces `itsm.knowledge.updated` (Kafka expansion 2026-12-02) | Kafka-expansion test (`wired_knowledge_lifecycle_events`) |
 | `itsm.knowledge.publish` | `itsm.knowledge.published` (`authorId`, `linkedRecordIds`) | Step 5 direct (`eca_seed_rule_4…`) |
 | `itsm.knowledge.requestApproval` | `itsm.approval.requested` | Module suite |
-| `itsm.knowledge.addFeedback` | `itsm.knowledge.updated` (`feedbackId`, `helpful`) — Step 5 gap fill | Call-site audit |
+| `itsm.knowledge.addFeedback` | `itsm.knowledge.feedback_recorded` (`feedbackId`, `helpful`) — replaces `itsm.knowledge.updated` (Kafka expansion 2026-12-02) | Kafka-expansion test (`wired_knowledge_lifecycle_events`) |
 | `itsm.knowledge.linkRecord` | `itsm.knowledge.updated` (`linkedRecordIds`, `targetType`) — Step 5 gap fill | Call-site audit |
 | `itsm.knowledge.delete` | `itsm.knowledge.deleted` | Module suite |
 
@@ -207,7 +207,7 @@ effect emits `itsm.change.updated` (`changedFields: ["conflictCheckedAt"]`).
 | `itsm.approval.request` (generic, incl. request/knowledge flows) | `itsm.approval.requested` | Module suite |
 | `itsm.approval.decide` (approve, quorum met) | the record-specific approved event (`itsm.request.approved`, `itsm.change.approved`, …) — there is no generic `decided` event | Module suite |
 | `itsm.approval.decide` (deny) | `itsm.approval.decide.denied` | Call-site audit |
-| `itsm.approval.decide` (delegate to another decider) | `itsm.approval.delegate` | Call-site audit |
+| `itsm.approval.decide` (delegate to another decider) | `itsm.approval.delegated` (`approvalId`, `from`, `to`) in the same tx as the delegation row (Kafka expansion 2026-12-02; `itsm.approval.delegate` is the audit action, not an event) | Kafka-expansion test (`wired_approval_delegated`) |
 | `itsm.approval.revoke` | `itsm.approval.revoked` | Call-site audit |
 
 ## ECA rule actions (emitted by the dispatcher, not by IPC)
@@ -261,3 +261,363 @@ reason lives in the audit row, not the payload.
 - **Outbox housekeeping itself** (`dispatch`/`retry`/`discard`/`replay`)
   emits no outbox event; the three mutations are permission-gated
   (`events:manage`) and written to the **audit trail** with the reason.
+
+## Kafka event catalogue expansion (2026-12-02, migration v17)
+
+Registry 168 → 349 (181 new §4 registrations). 9 are wired to real
+backing operations (status `emitted`); the other 172 are registered,
+not yet emitted — no fake emission, no invented domain operation.
+The machine-checkable source is `rust/event_catalogue.json`
+(generated by `scripts/generate-event-catalogue.py`); this table is
+generated from the same source. Wiring decisions per event are in
+the catalogue entries' `notes` and in the audit brief
+(`~/workspace/kafka-expansion-audit.md` §6).
+
+| New registered event type | Emission status | Backing operation / reason not wired |
+|---|---|---|
+| `molecule.security.login_challenge_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.mfa_challenge_succeeded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.mfa_challenge_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.session_created` | emitted | auth.login / pending password-change completion (handlers.rs create_session) |
+| `molecule.security.session_expired` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.session_reauthenticated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.session_suspicious_activity_detected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.permission_granted` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.permission_revoked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.role_membership_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.api_credential_created` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.api_credential_rotated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.api_credential_revoked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.secret_access_denied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.policy_evaluation_denied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.user_disabled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.security.user_enabled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_intent_created` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_intent_validated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_intent_rejected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_rendered` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_approved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_apply_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_apply_succeeded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_apply_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_verified` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.network.aaa_config_drift_detected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.impact_assessed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.urgency_changed` | registered, not yet emitted | Covered by itsm.incident.updated today; specific emission is a future refinement |
+| `itsm.incident.category_changed` | registered, not yet emitted | Covered by itsm.incident.updated today; specific emission is a future refinement |
+| `itsm.incident.assignment_group_changed` | registered, not yet emitted | Covered by itsm.incident.updated today; specific emission is a future refinement |
+| `itsm.incident.owner_changed` | registered, not yet emitted | Covered by itsm.incident.updated today; specific emission is a future refinement |
+| `itsm.incident.investigation_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.diagnosis_recorded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.workaround_applied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.customer_impact_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.customer_impact_ended` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.communication_issued` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.pending_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.pending_ended` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.resolution_verified` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.postmortem_requested` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.incident.postmortem_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.type_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.risk_assessed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.impact_assessed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.conflict_detected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.window_reserved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.window_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.window_released` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.freeze_override_requested` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.freeze_override_approved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.freeze_override_denied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.execution_step_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.execution_step_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.execution_step_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.execution_paused` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.execution_resumed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.evidence_attached` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.rollback_required` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.rollback_not_supported` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.rollback_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.revalidation_required` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.revalidated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.outcome_recorded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.change.review_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.investigation_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.incident_linked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.incident_unlinked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.root_cause_revised` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.permanent_fix_proposed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.permanent_fix_approved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.permanent_fix_applied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.known_error_updated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.problem.review_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.submitted` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.returned_for_information` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.withdrawn` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.priority_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.assignment_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.fulfilment_paused` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.fulfilment_resumed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.request.fulfilment_cancelled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.assigned` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.blocked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.unblocked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.cancelled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.task.reassigned` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.identification_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.identified` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.reconciliation_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.reconciliation_resolved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.source_added` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.source_removed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.owner_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.location_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.relationship_discovered` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.relationship_verified` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.ci.relationship_rejected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.class_updated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.cmdb.class_deprecated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.catalog.item.published` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.catalog.item.retired` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.catalog.item.versioned` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.paused` | emitted | pause_sla (itsm_step4.rs) — replaces itsm.sla.updated |
+| `itsm.sla.resumed` | emitted | resume_sla (itsm_step4.rs) — replaces itsm.sla.updated |
+| `itsm.sla.target_recalculated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.exemption_applied` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.exemption_revoked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.calendar_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sla.policy_version_activated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.assigned` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.delegated` | emitted | itsm.approval.decide delegateTo branch (itsm_step4.rs) |
+| `itsm.approval.reassigned` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.vote_recorded` | registered, not yet emitted | No vote rows in code — no backing operation |
+| `itsm.approval.quorum_reached` | registered, not yet emitted | No vote rows in code — no backing operation |
+| `itsm.approval.quorum_failed` | registered, not yet emitted | No vote rows in code — no backing operation |
+| `itsm.approval.expiry_warning` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.revalidation_required` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.revalidated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.approval.sod_violation_blocked` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.instance_created` | registered, not yet emitted | instance_created/instance_deleted already recorded by itsm.integration.connected/disconnected — no double-emission |
+| `itsm.integration.instance_updated` | emitted | integration.instance.update (itsm_step7.rs), now in the same transaction |
+| `itsm.integration.instance_disabled` | registered, not yet emitted | instance_created/instance_deleted already recorded by itsm.integration.connected/disconnected — no double-emission |
+| `itsm.integration.instance_deleted` | registered, not yet emitted | instance_created/instance_deleted already recorded by itsm.integration.connected/disconnected — no double-emission |
+| `itsm.integration.authentication_succeeded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.authentication_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.rate_limited` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.circuit_opened` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.circuit_closed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.webhook_subscription_created` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.integration.webhook_subscription_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.batch_started` | registered, not yet emitted | Sync runs already emit itsm.integration.sync_started/completed/failed — no double-emission |
+| `itsm.sync.batch_completed` | registered, not yet emitted | Sync runs already emit itsm.integration.sync_started/completed/failed — no double-emission |
+| `itsm.sync.batch_failed` | registered, not yet emitted | Sync runs already emit itsm.integration.sync_started/completed/failed — no double-emission |
+| `itsm.sync.record_skipped` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.record_rejected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.field_conflict_detected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.field_conflict_resolved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.retry_scheduled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.retry_exhausted` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.sync.checkpoint_saved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.definition_published` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.definition_archived` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.definition_validation_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.version_activated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.instance_paused` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.instance_resumed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.instance_timed_out` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.step_timed_out` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.step_skipped` | registered, not yet emitted | NEVER wire: skip semantics are OPEN-14-5 |
+| `molecule.workflow.step_compensated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.manual_intervention_required` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.manual_intervention_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.concurrency_limit_reached` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `molecule.workflow.dead_lettered` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.knowledge.submitted_for_review` | emitted | submit_knowledge_for_review via set_kb_revision_state — replaces itsm.knowledge.updated |
+| `itsm.knowledge.review_approved` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.knowledge.review_rejected` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.knowledge.expired` | emitted | expire_knowledge via set_kb_revision_state — replaces itsm.knowledge.updated |
+| `itsm.knowledge.archived` | emitted | archive_knowledge via set_kb_revision_state — replaces itsm.knowledge.updated |
+| `itsm.knowledge.feedback_recorded` | emitted | add_knowledge_feedback — replaces itsm.knowledge.updated |
+| `itsm.customfield.definition_published` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.customfield.validation_changed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.requested` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.delivery.started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.delivery.completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.delivery.failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.delivery.retry_scheduled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.notification.delivery.cancelled` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.validated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.deduplicated` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.processing_started` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.processing_completed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.processing_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.delivery_attempted` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.delivery_succeeded` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+| `itsm.webhook.delivery_failed` | registered, not yet emitted | No backing operation wired in this step — see catalogue entry notes |
+
+### §5 proposed events (catalogue only — NOT registered, NOT emitted)
+
+153 entries, all `proposed` with gate "awaiting domain state-machine
+approval". They are listed here so the checklist never mistakes a
+proposed name for an emitted one; §5 domains must not be built from
+this list until their state machines are approved. Canonical-name
+decisions (audit §2) are recorded per entry in
+`rust/event_catalogue.json`.
+
+| Proposed event type | Emission status | Gate / canonical-name note |
+|---|---|---|
+| `molecule.relay.node.enrollment_requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.enrolled` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.enrollment_rejected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.identity_rotated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.revoked` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.connected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.disconnected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.heartbeat_missed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.health_changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.version_changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.capabilities_reported` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.node.capability_changed` | proposed (catalogue only) | awaiting domain state-machine approval; Both stand with distinct meanings: the plan's molecule.relay.capability_changed is Core-side capability enable/disable (relay/group scope); this is a node-reported capability change. |
+| `molecule.relay.group.created` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted as proposed; canonical name is the Step 15/16 plan's molecule.relay.group_created (underscore form). |
+| `molecule.relay.group.membership_changed` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted as proposed; covered by the plan's group_member_added / group_member_removed. |
+| `molecule.relay.job.created` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.validated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.rejected` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.approved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.dispatched` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.acknowledged` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.started` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.progressed` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted; the plan's volume rule wins (no event per progress tick). Progress is visible via job state + evidence, not events. |
+| `molecule.relay.job.completed` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.failed` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.timed_out` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.cancel_requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.cancelled` | proposed (catalogue only) | awaiting domain state-machine approval; shared canonical name with the Step 15/16 plan |
+| `molecule.relay.job.result_received` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted; covered by the plan's job.evaluated. |
+| `molecule.relay.job.result_rejected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.evidence_uploaded` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted; covered by the plan's evidence_stored. |
+| `molecule.relay.job.offline_buffered` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.reconciled` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.credential_lease_issued` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.relay.job.credential_lease_revoked` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.scope.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.scope.updated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.scope.approved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.queued` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.failed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.run.cancelled` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.target.started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.target.reached` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.target.unreachable` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.credential_reference_selected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.protocol_detected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.device_fingerprint_created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.observation_recorded` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.observation_conflict_detected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.inventory_candidate_created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.discovery.rate_limit_applied` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.source_registered` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.source_health_changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.polling_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.polling_failed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.updated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.acknowledged` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.suppressed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.unsuppressed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.correlated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.escalated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.alert.resolved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.threshold.changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.maintenance_suppression.started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.monitoring.maintenance_suppression.ended` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.graph.rebuild_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.graph.rebuild_completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.graph.rebuild_failed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.relationship.proposed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.relationship.confirmed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.relationship.rejected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.relationship.expired` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.dependency.changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.service.impact_assessed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.service.degraded` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.topology.service.restored` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.validated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.denied` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.approval_requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.approved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.scheduled` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.dispatched` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.failed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.run.cancelled` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.plan.generated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.diff.generated` | proposed (catalogue only) | awaiting domain state-machine approval; Not adopted as proposed; canonical name is the plan's diff_computed. |
+| `molecule.automation.drift.detected` | proposed (catalogue only) | awaiting domain state-machine approval; Awaiting the A4 baseline-rule decision (plan E-5: drift_detected deferred until A4 decided). |
+| `molecule.automation.drift.accepted` | proposed (catalogue only) | awaiting domain state-machine approval; Awaiting the A4 baseline-rule decision (plan E-5). |
+| `molecule.automation.remediation.proposed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.remediation.approved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.remediation.completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.automation.remediation.failed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.discovered` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.identified` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.procurement_requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.received` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.tagged` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.assigned` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.transferred` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.checked_out` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.checked_in` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.maintenance_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.maintenance_completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.warranty_changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.lost` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.stolen` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.retired` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.disposed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.license_assigned` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `itsm.asset.license_reclaimed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.source_connected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.import_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.import_completed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.account_correlated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.joiner_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.mover_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.leaver_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.access_review_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.access_review_decided` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.entitlement_granted` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.identity.entitlement_revoked` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.approved` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.denied` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.lease_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.lease_expired` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.lease_revoked` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.session_started` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.session_ended` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.pam.session_recording_sealed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.severity_changed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.assigned` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.acknowledged` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.dismissed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.finding.confirmed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.case.created` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.case.contained` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.case.eradicated` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.case.recovered` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.case.closed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.indicator.observed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.policy_violation.detected` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.response.approval_requested` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.response.executed` | proposed (catalogue only) | awaiting domain state-machine approval |
+| `molecule.securityops.response.failed` | proposed (catalogue only) | awaiting domain state-machine approval |

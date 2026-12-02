@@ -4,7 +4,7 @@
  * Engine-only (Step 14 ships no UI): drives the BUILT binary over
  * stdio JSON-RPC with fresh throwaway data dirs. Covers: migration
  * v16 on a fresh DB (9 seed definitions, 20 molecule.workflow.*
- * event types, 168 registry rows, workflow grants); workflow
+ * event types, 349 registry rows, workflow grants); workflow
  * permissions (Operator/Read-Only/Approver); definition create +
  * start + signal + cancel happy path; idempotent re-start (same
  * trigger event id returns duplicate:true, one instance);
@@ -186,7 +186,7 @@ try {
   ok("all seeds version 1 and enabled", defList.every((d) => d.version === 1 && d.enabled === true));
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 168 types at v1", schemas.ok && schemaList.length === 168, `${schemaList.length} types`);
+  ok("event registry holds 349 types at v1 (168 baseline + 181 Kafka expansion)", schemas.ok && schemaList.length === 349, `${schemaList.length} types`);
   ok("molecule.workflow.started registered at v1", schemaList.some((s) => s.eventType === "molecule.workflow.started" && s.schemaId === "molecule.workflow.started/v1"));
   const health = await engA.api("health.list", { sessionId: admin });
   const healthList = health.ok ? health.data : [];

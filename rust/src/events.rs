@@ -112,9 +112,15 @@ pub(crate) struct OutboxRow {
     pub attempts: i64,
     pub dispatched_at: Option<String>,
     pub last_error: Option<String>,
+    /// Kafka-expansion envelope fields (migration v17, all nullable).
+    /// `None` for rows written before v17 and for emitters that do
+    /// not set them; no backfill, no NOT NULL.
+    pub trace_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub data_classification: Option<String>,
 }
 
-pub(crate) const OUTBOX_COLS: &str = "event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, dispatched_at, last_error";
+pub(crate) const OUTBOX_COLS: &str = "event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, dispatched_at, last_error, trace_id, idempotency_key, data_classification";
 
 pub(crate) fn outbox_row_from(r: &rusqlite::Row) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -138,6 +144,9 @@ pub(crate) fn outbox_row_from(r: &rusqlite::Row) -> rusqlite::Result<OutboxRow> 
         attempts: r.get(17)?,
         dispatched_at: r.get(18)?,
         last_error: r.get(19)?,
+        trace_id: r.get(20)?,
+        idempotency_key: r.get(21)?,
+        data_classification: r.get(22)?,
     })
 }
 
@@ -159,6 +168,11 @@ pub(crate) fn outbox_envelope(row: &OutboxRow, instance_id: &str) -> Value {
         "causation_id": row.causation_id,
         "aggregate_sequence": row.aggregate_sequence,
         "payload": payload,
+        // Kafka-expansion envelope fields (v17, nullable): null for
+        // old rows and for emitters that do not set them.
+        "trace_id": row.trace_id,
+        "idempotency_key": row.idempotency_key,
+        "data_classification": row.data_classification,
         "metadata": {
             "schema_id": row.schema_id,
             "instance_id": instance_id,
@@ -2738,4 +2752,83 @@ pub fn outbox_health_detail(conn: &Connection) -> String {
         "ITSM local outbox: {pending} pending events, {dead_letter} dead-letter. Oldest pending age: {}s.",
         age.unwrap_or(0)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_shaped_payload_refused_fail_closed() {
+        // A secret-named key is refused, never stripped silently —
+        // for every spelling the scanner knows (bare key, *_key,
+        // password/secret/token/seed/apikey substrings), including
+        // nested objects and arrays.
+        for payload in [
+            json!({"username": "alice", "apiKey": "x"}),
+            json!({"username": "alice", "password": "x"}),
+            json!({"username": "alice", "token": "x"}),
+            json!({"username": "alice", "secretId": "sec_1"}),
+            json!({"username": "alice", "key": "x"}),
+            json!({"username": "alice", "auth_key": "x"}),
+            json!({"username": "alice", "nested": {"seed": "x"}}),
+            json!({"username": "alice", "items": [{"token": "x"}]}),
+        ] {
+            let err = validate_payload("molecule.security.login_succeeded", &payload).unwrap_err();
+            assert!(
+                err.message.contains("Refused to emit"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+        // The new §4 session_created event is scanned the same way.
+        assert!(validate_payload(
+            "molecule.security.session_created",
+            &json!({"username": "alice", "sessionId": "sess_1"}),
+        )
+        .is_ok());
+        assert!(validate_payload(
+            "molecule.security.session_created",
+            &json!({"username": "alice", "sessionId": "sess_1", "token": "x"}),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn payload_allow_list_and_size_cap() {
+        // Declared fields pass; an undeclared field is refused.
+        assert!(validate_payload(
+            "itsm.sla.paused",
+            &json!({"entityType": "incident", "entityId": "INC-1", "slaPaused": true, "reason": "vendor"}),
+        )
+        .is_ok());
+        assert!(validate_payload(
+            "itsm.sla.paused",
+            &json!({"entityType": "incident", "entityId": "INC-1", "slaPaused": true, "body": "free text"}),
+        )
+        .is_err());
+        // Additive optional changes are accepted: a payload with an
+        // extra *declared* optional field still validates (schema
+        // compatibility is additive-only).
+        assert!(validate_payload(
+            "itsm.knowledge.feedback_recorded",
+            &json!({"number": "KB-1", "version": 1, "feedbackId": "fb_1", "helpful": true}),
+        )
+        .is_ok());
+        // Over the 256 KiB cap is refused fail-closed.
+        let big = "x".repeat(MAX_PAYLOAD_BYTES + 1);
+        assert!(validate_payload("itsm.incident.created", &json!({"title": big}),).is_err());
+        // A non-object payload is refused.
+        assert!(validate_payload("itsm.incident.created", &json!("nope")).is_err());
+    }
+
+    #[test]
+    fn backoff_caps_at_sixty_seconds() {
+        // Deterministic per (event, attempt); the cap holds for large
+        // attempt counts so a sweep never waits unboundedly.
+        for attempts in [1, 5, 10, 100] {
+            assert!(backoff_delay_secs("evt_x", attempts) <= BACKOFF_CAP_SECS + 2);
+        }
+        assert!(backoff_delay_secs("evt_x", 1) >= 1);
+    }
 }

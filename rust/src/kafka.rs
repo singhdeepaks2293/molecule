@@ -108,10 +108,24 @@ impl KafkaProducer for NoopProducer {
     }
 }
 
-/// Topic mapping, exactly per catalogue §11: one topic per family,
-/// keyed by aggregate ID. Unknown families fall back to the incidents
+/// Topic mapping, exactly per catalogue §11 as expanded 2026-12-02
+/// (Kafka catalogue expansion): one topic per family, keyed by
+/// aggregate ID. Unknown families fall back to the incidents
 /// topic only when the event type starts with `itsm.`; anything else
 /// has no topic and is refused by the caller (never guessed).
+///
+/// The 2026-12-02 expansion splits two previously shared topics:
+/// `itsm.sync.*` moves from `molecule.itsm.integrations.v1` to
+/// `molecule.itsm.sync.v1`, and `itsm.catalog.*` moves from
+/// `molecule.itsm.cmdb.v1` to `molecule.itsm.catalog.v1` (4 sync + 2
+/// catalog already-registered events change topic). This is safe
+/// because no producer exists and no broker has ever carried these
+/// topics — there are no live streams to migrate. Four previously
+/// unmapped families gain topics: knowledge, customfields,
+/// notifications, webhooks. 11 topics -> 17; zero registered events
+/// are unmapped. §5 proposed families (relay, discovery, monitoring,
+/// topology, automation, assets, identity, PAM, securityops) are
+/// catalogue-only and are NOT mapped here.
 pub fn topic_for(event_type: &str) -> Option<&'static str> {
     if event_type.starts_with("itsm.incident.") {
         Some("molecule.itsm.incidents.v1")
@@ -121,21 +135,31 @@ pub fn topic_for(event_type: &str) -> Option<&'static str> {
         Some("molecule.itsm.problems.v1")
     } else if event_type.starts_with("itsm.request.") || event_type.starts_with("itsm.task.") {
         Some("molecule.itsm.requests.v1")
-    } else if event_type.starts_with("itsm.cmdb.") || event_type.starts_with("itsm.catalog.") {
+    } else if event_type.starts_with("itsm.cmdb.") {
         Some("molecule.itsm.cmdb.v1")
+    } else if event_type.starts_with("itsm.catalog.") {
+        Some("molecule.itsm.catalog.v1")
     } else if event_type.starts_with("itsm.sla.") {
         Some("molecule.itsm.sla.v1")
     } else if event_type.starts_with("itsm.approval.") {
         Some("molecule.itsm.approvals.v1")
-    } else if event_type.starts_with("itsm.integration.") || event_type.starts_with("itsm.sync.") {
+    } else if event_type.starts_with("itsm.integration.") {
         Some("molecule.itsm.integrations.v1")
+    } else if event_type.starts_with("itsm.sync.") {
+        Some("molecule.itsm.sync.v1")
+    } else if event_type.starts_with("itsm.knowledge.") {
+        Some("molecule.itsm.knowledge.v1")
+    } else if event_type.starts_with("itsm.customfield.") {
+        Some("molecule.itsm.customfields.v1")
+    } else if event_type.starts_with("itsm.notification.") {
+        // Approved direction (2026-12-01 resolution, decision 8):
+        // notifications have their own topic. Registration only —
+        // no notification service emits yet and no producer exists.
+        Some("molecule.itsm.notifications.v1")
+    } else if event_type.starts_with("itsm.webhook.") {
+        Some("molecule.itsm.webhooks.v1")
     } else if event_type.starts_with("molecule.workflow.") {
         Some("molecule.workflow.events.v1")
-    } else if event_type.starts_with("itsm.notification.") {
-        // Catalogue §11 assigns no topic to notification events; no
-        // topic is guessed for them — the dispatcher treats a missing
-        // topic as a terminal delivery failure, not a silent drop.
-        None
     } else if event_type.starts_with("molecule.security.") {
         Some("molecule.security.events.v1")
     } else if event_type.starts_with("molecule.network.") {
@@ -195,5 +219,426 @@ mod tests {
             Some("molecule.workflow.events.v1")
         );
         assert_eq!(topic_for("something.else"), None);
+    }
+
+    #[test]
+    fn topic_mapping_expansion_2026_12_02() {
+        // Sync/catalog splits: 6 already-registered events move topics
+        // (safe: no producer exists, no broker ever carried them).
+        // The 4 sync movers: quarantined, record_created,
+        // record_synchronized, conflict_resolved. The 2 catalog
+        // movers: created, updated.
+        assert_eq!(
+            topic_for("itsm.sync.quarantined"),
+            Some("molecule.itsm.sync.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.sync.record_synchronized"),
+            Some("molecule.itsm.sync.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.integration.sync_started"),
+            Some("molecule.itsm.integrations.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.catalog.created"),
+            Some("molecule.itsm.catalog.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.catalog.updated"),
+            Some("molecule.itsm.catalog.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.cmdb.ci.created"),
+            Some("molecule.itsm.cmdb.v1")
+        );
+        // Previously unmapped families now map to exactly one topic.
+        assert_eq!(
+            topic_for("itsm.knowledge.submitted_for_review"),
+            Some("molecule.itsm.knowledge.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.customfield.definition_published"),
+            Some("molecule.itsm.customfields.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.notification.delivery.started"),
+            Some("molecule.itsm.notifications.v1")
+        );
+        assert_eq!(
+            topic_for("itsm.webhook.validated"),
+            Some("molecule.itsm.webhooks.v1")
+        );
+        // §5 proposed families are catalogue-only: NOT mapped here.
+        assert_eq!(topic_for("molecule.relay.job.created"), None);
+        assert_eq!(topic_for("molecule.relay.node.enrolled"), None);
+        assert_eq!(topic_for("molecule.discovery.run.started"), None);
+        assert_eq!(topic_for("molecule.monitoring.alert.created"), None);
+        assert_eq!(topic_for("molecule.topology.graph.rebuild_started"), None);
+        assert_eq!(topic_for("molecule.automation.run.created"), None);
+        assert_eq!(topic_for("itsm.asset.created"), None);
+        assert_eq!(topic_for("molecule.identity.joiner_started"), None);
+        assert_eq!(topic_for("molecule.pam.requested"), None);
+        assert_eq!(topic_for("molecule.securityops.finding.created"), None);
+    }
+
+    /// Aggregate derivation, mirroring scripts/generate-event-catalogue.py
+    /// `aggregate_for` exactly. The catalogue test below fails if the
+    /// generator and this function ever disagree about an event.
+    fn expected_aggregate(event_type: &str) -> &'static str {
+        if event_type.starts_with("itsm.incident.") {
+            "incident"
+        } else if event_type.starts_with("itsm.change.") {
+            "change"
+        } else if event_type.starts_with("itsm.problem.") {
+            "problem"
+        } else if event_type.starts_with("itsm.request.") {
+            "request"
+        } else if event_type.starts_with("itsm.task.") {
+            "task"
+        } else if event_type.starts_with("itsm.cmdb.ci.") {
+            "ci"
+        } else if event_type.starts_with("itsm.cmdb.class_") {
+            "cmdb_class"
+        } else if event_type.starts_with("itsm.cmdb.relationship") {
+            "cmdb_relationship"
+        } else if event_type.starts_with("itsm.cmdb.") {
+            "ci"
+        } else if event_type.starts_with("itsm.catalog.") {
+            "catalog_item"
+        } else if event_type.starts_with("itsm.sla.") {
+            if event_type.contains("policy") {
+                "sla_policy"
+            } else {
+                "sla_instance"
+            }
+        } else if event_type.starts_with("itsm.approval.") {
+            "approval"
+        } else if event_type.starts_with("itsm.integration.") {
+            "integration_instance"
+        } else if event_type.starts_with("itsm.sync.record_")
+            || event_type.starts_with("itsm.sync.field_conflict")
+        {
+            "sync_record"
+        } else if event_type.starts_with("itsm.sync.") {
+            "sync_run"
+        } else if event_type.starts_with("itsm.knowledge.") {
+            "article"
+        } else if event_type.starts_with("itsm.customfield.") {
+            "definition"
+        } else if event_type.starts_with("itsm.notification.") {
+            "notification"
+        } else if event_type.starts_with("itsm.webhook.") {
+            "webhook_event"
+        } else if event_type.starts_with("molecule.workflow.definition_")
+            || event_type == "molecule.workflow.version_activated"
+        {
+            "definition"
+        } else if event_type.starts_with("molecule.workflow.") {
+            "instance"
+        } else if event_type.starts_with("molecule.security.session_") {
+            "session"
+        } else if event_type.starts_with("molecule.security.user_") {
+            "user"
+        } else if event_type.starts_with("molecule.security.role_") {
+            "role"
+        } else if event_type.starts_with("molecule.security.secret_") {
+            "secret"
+        } else if event_type.starts_with("molecule.security.policy_") {
+            "policy"
+        } else if event_type.starts_with("molecule.security.api_credential_") {
+            "api_credential"
+        } else if event_type.starts_with("molecule.security.permission_") {
+            "permission"
+        } else if event_type.starts_with("molecule.security.") {
+            "user"
+        } else if event_type.starts_with("molecule.network.aaa_intent_") {
+            "aaa_intent"
+        } else if event_type.starts_with("molecule.network.aaa_") {
+            "aaa_config"
+        } else if event_type.starts_with("molecule.network.") {
+            "device"
+        } else if event_type.starts_with("molecule.relay.node.") {
+            "relay_node"
+        } else if event_type.starts_with("molecule.relay.group.") {
+            "relay_group"
+        } else if event_type.starts_with("molecule.relay.job.") {
+            "relay_job"
+        } else if event_type.starts_with("molecule.discovery.scope.") {
+            "discovery_scope"
+        } else if event_type.starts_with("molecule.discovery.run.") {
+            "discovery_run"
+        } else if event_type.starts_with("molecule.discovery.target.") {
+            "discovery_target"
+        } else if event_type.starts_with("molecule.discovery.") {
+            "discovery_run"
+        } else if event_type.starts_with("molecule.monitoring.source_") {
+            "monitoring_source"
+        } else if event_type.starts_with("molecule.monitoring.alert.") {
+            "alert"
+        } else if event_type.starts_with("molecule.monitoring.threshold.") {
+            "monitoring_threshold"
+        } else if event_type.starts_with("molecule.monitoring.maintenance_suppression.") {
+            "maintenance_suppression"
+        } else if event_type.starts_with("molecule.monitoring.") {
+            "monitoring_source"
+        } else if event_type.starts_with("molecule.topology.graph.") {
+            "graph_revision"
+        } else if event_type.starts_with("molecule.topology.relationship.") {
+            "topology_relationship"
+        } else if event_type.starts_with("molecule.topology.dependency.") {
+            "service_dependency"
+        } else if event_type.starts_with("molecule.topology.service.") {
+            "service"
+        } else if event_type.starts_with("molecule.topology.") {
+            "graph_revision"
+        } else if event_type.starts_with("molecule.automation.run.") {
+            "automation_run"
+        } else if event_type.starts_with("molecule.automation.plan.")
+            || event_type.starts_with("molecule.automation.diff.")
+        {
+            "automation_plan"
+        } else if event_type.starts_with("molecule.automation.remediation.") {
+            "remediation"
+        } else if event_type.starts_with("molecule.automation.") {
+            "automation_run"
+        } else if event_type.starts_with("itsm.asset.") {
+            "asset"
+        } else if event_type.starts_with("molecule.identity.") {
+            "identity"
+        } else if event_type.starts_with("molecule.pam.session_") {
+            "pam_session"
+        } else if event_type.starts_with("molecule.pam.") {
+            "pam_request"
+        } else if event_type.starts_with("molecule.securityops.finding.") {
+            "finding"
+        } else if event_type.starts_with("molecule.securityops.case.") {
+            "case"
+        } else if event_type.starts_with("molecule.securityops.indicator.") {
+            "indicator"
+        } else if event_type.starts_with("molecule.securityops.policy_violation.") {
+            "policy_violation"
+        } else if event_type.starts_with("molecule.securityops.response.") {
+            "response_action"
+        } else if event_type.starts_with("molecule.securityops.") {
+            "finding"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// A catalogue payload field is forbidden when it names secret
+    /// material (same rule as events::is_secret_key) or is a free-text
+    /// / config / command marker. Mirrors the generator's filter.
+    fn catalogue_field_forbidden(field: &str) -> bool {
+        let k = field.to_ascii_lowercase();
+        k.contains("password")
+            || k.contains("secret")
+            || k.contains("token")
+            || k.contains("seed")
+            || k.contains("apikey")
+            || k == "key"
+            || k.ends_with("_key")
+            || k.ends_with("key_id")
+            || matches!(
+                k.as_str(),
+                "body"
+                    | "description"
+                    | "notes"
+                    | "command"
+                    | "commandtext"
+                    | "output"
+                    | "deviceoutput"
+                    | "config"
+                    | "fullconfig"
+                    | "freetext"
+            )
+    }
+
+    #[test]
+    fn catalogue_matches_registry_and_topics() {
+        // The committed machine-checkable catalogue
+        // (rust/event_catalogue.json, generated by
+        // scripts/generate-event-catalogue.py) must agree with the
+        // registry and with topic_for() — this test fails on any
+        // divergence, so the catalogue can never silently drift.
+        let raw = include_str!("../event_catalogue.json");
+        let catalogue: Vec<serde_json::Value> =
+            serde_json::from_str(raw).expect("event_catalogue.json must parse");
+        assert_eq!(catalogue.len(), 502, "catalogue must hold 502 entries");
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&mut conn).unwrap();
+        assert_eq!(crate::migrations::latest_version(), 17);
+        let mut stmt = conn
+            .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
+            .unwrap();
+        let registry: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(registry.len(), 349, "registry must hold 349 types");
+
+        let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
+            .iter()
+            .map(|e| (e["event"].as_str().unwrap(), e))
+            .collect();
+        assert_eq!(by_event.len(), 502, "catalogue event names must be unique");
+
+        let mut emitted = 0usize;
+        let mut not_yet = 0usize;
+        let mut proposed = 0usize;
+        let mut topics = std::collections::HashSet::new();
+        for event_type in &registry {
+            let entry = by_event
+                .get(event_type.as_str())
+                .unwrap_or_else(|| panic!("registered event {event_type} has no catalogue entry"));
+            let status = entry["emission_status"].as_str().unwrap();
+            assert!(
+                matches!(status, "emitted" | "registered_not_yet_emitted"),
+                "{event_type}: registered entries must be emitted or registered_not_yet_emitted, got {status}"
+            );
+            match status {
+                "emitted" => emitted += 1,
+                _ => not_yet += 1,
+            }
+            assert_eq!(
+                entry["topic"].as_str().unwrap(),
+                topic_for(event_type).unwrap_or_else(|| panic!(
+                    "{event_type}: registered event has no topic in topic_for()"
+                )),
+                "{event_type}: catalogue topic must match topic_for()"
+            );
+            topics.insert(entry["topic"].as_str().unwrap().to_string());
+            assert_eq!(
+                entry["aggregate"].as_str().unwrap(),
+                expected_aggregate(event_type),
+                "{event_type}: catalogue aggregate disagrees with the derivation rule"
+            );
+            assert_eq!(
+                entry["schema_id"].as_str().unwrap(),
+                format!("{event_type}/v1"),
+                "{event_type}: schema_id must be <event>/v1"
+            );
+            assert!(
+                !entry["local_only"].as_bool().unwrap(),
+                "{event_type}: no registered event may be local_only after the expansion"
+            );
+            assert!(
+                entry["exportable"].as_bool().unwrap(),
+                "{event_type}: registered events are exportable"
+            );
+            let allowlist = entry["payload_allowlist"].as_array().unwrap();
+            assert!(
+                !allowlist.is_empty(),
+                "{event_type}: payload allowlist must not be empty"
+            );
+            for f in allowlist {
+                let f = f.as_str().unwrap();
+                assert!(
+                    !catalogue_field_forbidden(f),
+                    "{event_type}: payload allowlist contains forbidden field '{f}'"
+                );
+            }
+            assert!(
+                !entry["partition_key"].as_str().unwrap().is_empty(),
+                "{event_type}: partition key must be set"
+            );
+        }
+        assert_eq!(topics.len(), 17, "17 topics for registered events");
+        assert_eq!(emitted, 156, "156 registered events are emitted");
+        assert_eq!(
+            not_yet, 193,
+            "193 registered events are registered, not yet emitted"
+        );
+
+        for entry in &catalogue {
+            let status = entry["emission_status"].as_str().unwrap();
+            let event_type = entry["event"].as_str().unwrap();
+            if status == "proposed" {
+                proposed += 1;
+                assert!(
+                    !registry.iter().any(|r| r == event_type),
+                    "{event_type}: proposed entries must NOT exist in event_schemas"
+                );
+                assert!(
+                    !entry["exportable"].as_bool().unwrap(),
+                    "{event_type}: proposed entries are not exportable yet"
+                );
+                assert_eq!(
+                    entry["gate"].as_str().unwrap(),
+                    "awaiting domain state-machine approval",
+                    "{event_type}: proposed entries carry the domain gate"
+                );
+                assert!(
+                    !entry["topic"].as_str().unwrap().is_empty(),
+                    "{event_type}: proposed entries still name their proposed topic"
+                );
+            }
+        }
+        assert_eq!(proposed, 153, "153 §5 proposed entries");
+
+        // Audit decisions (§1–§2): the 4 drops are in neither the
+        // registry nor the catalogue; step_skipped is registered but
+        // never wired; the 9 wired §4 events are emitted; the §5
+        // canonical names are recorded, not silently renamed.
+        for dropped in [
+            "itsm.cmdb.ci.discovered",
+            "itsm.cmdb.ci.reconciliation_conflict",
+            "itsm.sync.record_quarantined",
+            "itsm.customfield.definition_deprecated",
+        ] {
+            assert!(
+                !registry.iter().any(|r| r == dropped),
+                "dropped event {dropped} must not be registered"
+            );
+            assert!(
+                !by_event.contains_key(dropped),
+                "dropped event {dropped} must not be in the catalogue"
+            );
+        }
+        assert_eq!(
+            by_event["molecule.workflow.step_skipped"]["emission_status"]
+                .as_str()
+                .unwrap(),
+            "registered_not_yet_emitted",
+            "step_skipped is registered but never wired (OPEN-14-5)"
+        );
+        for wired in [
+            "itsm.sla.paused",
+            "itsm.sla.resumed",
+            "itsm.knowledge.submitted_for_review",
+            "itsm.knowledge.archived",
+            "itsm.knowledge.expired",
+            "itsm.knowledge.feedback_recorded",
+            "molecule.security.session_created",
+            "itsm.approval.delegated",
+            "itsm.integration.instance_updated",
+        ] {
+            assert_eq!(
+                by_event[wired]["emission_status"].as_str().unwrap(),
+                "emitted",
+                "wired event {wired} must be marked emitted"
+            );
+        }
+        assert_eq!(
+            by_event["molecule.automation.diff.generated"]["canonical_event"]
+                .as_str()
+                .unwrap(),
+            "molecule.automation.diff_computed"
+        );
+        assert!(
+            by_event["molecule.relay.job.progressed"]
+                .get("canonical_event")
+                .is_none(),
+            "job.progressed is not adopted — no canonical event"
+        );
+        assert_eq!(
+            by_event["molecule.relay.group.created"]["canonical_event"]
+                .as_str()
+                .unwrap(),
+            "molecule.relay.group_created"
+        );
     }
 }

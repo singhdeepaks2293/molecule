@@ -572,6 +572,47 @@ pub(crate) fn enqueue_event_for_actor(
     causation_id: Option<&str>,
     payload: Value,
 ) -> Result<String, ApiError> {
+    enqueue_event_for_actor_with_envelope(
+        conn,
+        instance_id,
+        entity_type,
+        event_type,
+        entity_id,
+        aggregate_id,
+        actor_json,
+        correlation_id,
+        causation_id,
+        payload,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Like [`enqueue_event_for_actor`] but also accepts the three
+/// Kafka-expansion envelope fields (migration v17, all nullable).
+/// Every field is optional and defaults to `None` (stored NULL):
+/// `trace_id` is an observability trace correlation, `idempotency_key`
+/// a stable deduplication key for external requests/retries, and
+/// `data_classification` the export-policy label. Existing callers
+/// keep passing nothing — no emitter is required to set them, and
+/// old rows read back as `None`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_event_for_actor_with_envelope(
+    conn: &Connection,
+    instance_id: &str,
+    entity_type: &str,
+    event_type: &str,
+    entity_id: &str,
+    aggregate_id: &str,
+    actor_json: Value,
+    correlation_id: Option<&str>,
+    causation_id: Option<&str>,
+    payload: Value,
+    trace_id: Option<&str>,
+    idempotency_key: Option<&str>,
+    data_classification: Option<&str>,
+) -> Result<String, ApiError> {
     // Registry lookup, fail-closed: an event type with no v1 row in
     // `event_schemas` is refused. (Pre-v7 databases cannot reach this
     // code — Engine::open runs migrations first.)
@@ -603,7 +644,7 @@ pub(crate) fn enqueue_event_for_actor(
     let schema_id = format!("{event_type}/v1");
     let now = now_str();
     conn.execute(
-        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at) VALUES (?1, ?2, 1, ?3, 'molecule-engine', 'molecule', 'default', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', 0, ?3)",
+        "INSERT INTO itsm_outbox(event_id, event_type, event_version, occurred_at, producer, source, workspace, schema_id, entity_type, entity_id, aggregate_id, actor_json, correlation_id, causation_id, aggregate_sequence, payload_json, status, attempts, created_at, trace_id, idempotency_key, data_classification) VALUES (?1, ?2, 1, ?3, 'molecule-engine', 'molecule', 'default', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', 0, ?3, ?13, ?14, ?15)",
         params![
             event_id,
             event_type,
@@ -617,6 +658,9 @@ pub(crate) fn enqueue_event_for_actor(
             causation_id,
             seq,
             payload.to_string(),
+            trace_id,
+            idempotency_key,
+            data_classification,
         ],
     )
     .map_err(ApiError::from)?;

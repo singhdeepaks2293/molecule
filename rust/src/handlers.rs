@@ -1439,6 +1439,18 @@ fn login(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 &policy,
             )
             .map_err(ApiError::from)?;
+        // Kafka expansion (2026-12-02): issuing the session row is
+        // its own fact (session_created), distinct from
+        // login_succeeded. It fires for the pending session too — the
+        // row exists either way; MFA completion only flips it active.
+        emit_aaa_actor(
+            engine,
+            "molecule.security.session_created",
+            "session",
+            &created.0,
+            actor_for_username(&username),
+            json!({"username": username, "sessionId": created.0.clone()}),
+        )?;
         if !mfa_pending && !must_change {
             emit_aaa_actor(
                 engine,
@@ -1800,10 +1812,21 @@ fn try_pending_password_change(
         let created = engine
             .create_session(&username, "password", false, mfa_pending, policy)
             .map_err(ApiError::from)?;
-        // The new session's actor is the user themselves (no session
-        // existed yet); the password change and the completion of the
-        // login commit together.
+        // Kafka expansion (2026-12-02): the fresh session issued when
+        // the pending password change completes the login is a
+        // session_created (same rule as auth.login above). The new
+        // session's actor is the user themselves (no session existed
+        // yet); the password change and the completion of the login
+        // commit together.
         let actor = actor_for_username(&username);
+        emit_aaa_actor(
+            engine,
+            "molecule.security.session_created",
+            "session",
+            &created.0,
+            actor.clone(),
+            json!({"username": username, "sessionId": created.0.clone()}),
+        )?;
         emit_aaa_actor(
             engine,
             "molecule.security.password_changed",

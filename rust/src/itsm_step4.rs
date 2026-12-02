@@ -933,6 +933,9 @@ fn decide_approval_inner(
             "from": ctx.username, "to": delegate, "at": now_str(),
         }));
         let row_id = row.id.clone();
+        let approval_id_for_event = approval_id.clone();
+        let delegate_for_event = delegate.clone();
+        let delegator_username = ctx.username.clone();
         in_tx(engine, |engine| {
             engine
                 .conn
@@ -944,6 +947,18 @@ fn decide_approval_inner(
                     ],
                 )
                 .map_err(ApiError::from)?;
+            // Kafka expansion (2026-12-02): delegation is a distinct
+            // transition with its own event, in the same transaction
+            // as the delegation row. No event was emitted here before.
+            enqueue(
+                &engine.conn,
+                "approval",
+                "itsm.approval.delegated",
+                &approval_id_for_event,
+                ctx,
+                params,
+                json!({"approvalId": approval_id_for_event, "from": delegator_username, "to": delegate_for_event}),
+            )?;
             Ok(())
         })?;
         audit(
@@ -8740,7 +8755,7 @@ pub fn pause_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         enqueue(
             &engine.conn,
             &entity_type,
-            "itsm.sla.updated",
+            "itsm.sla.paused",
             &entity_id,
             &ctx,
             params,
@@ -8868,7 +8883,7 @@ pub fn resume_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         enqueue(
             &engine.conn,
             &entity_type,
-            "itsm.sla.updated",
+            "itsm.sla.resumed",
             &entity_id,
             &ctx,
             params,
@@ -9389,10 +9404,22 @@ fn set_kb_revision_state(
                 params![to, ctx_username, now_str(), article_id, version],
             )
             .map_err(ApiError::from)?;
+        // Kafka expansion (2026-12-02): the revision-state transition
+        // emits its own specific event, not the broad .updated — the
+        // transition is the fact (submit for review / archive /
+        // expire), and .updated is not also emitted for the same call
+        // (no double-emission). Any future state falls back to
+        // .updated so a new state can never silently emit nothing.
+        let event_type = match to {
+            "review" => "itsm.knowledge.submitted_for_review",
+            "archived" => "itsm.knowledge.archived",
+            "expired" => "itsm.knowledge.expired",
+            _ => "itsm.knowledge.updated",
+        };
         enqueue(
             &engine.conn,
             "knowledge",
-            "itsm.knowledge.updated",
+            event_type,
             &article_id,
             ctx,
             params,
@@ -9648,10 +9675,12 @@ pub fn add_knowledge_feedback(engine: &Engine, params: &Value) -> Result<Value, 
                 params![feedback_id, article_id, version, helpful as i64, note, ctx_username, now_str()],
             )
             .map_err(ApiError::from)?;
+        // Kafka expansion (2026-12-02): feedback is its own event,
+        // not a broad .updated — the article itself did not change.
         enqueue(
             &engine.conn,
             "knowledge",
-            "itsm.knowledge.updated",
+            "itsm.knowledge.feedback_recorded",
             &article_id,
             &ctx,
             params,
