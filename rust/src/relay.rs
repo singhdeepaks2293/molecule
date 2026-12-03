@@ -2708,6 +2708,31 @@ fn evaluate_result(
                 refs.extend(r.iter().cloned());
             }
         }
+        // Step 17 release FIX 2: the worker emits the same ref at
+        // BOTH levels (result-level `evidenceRefs` AND per-target
+        // `capabilityResults[].evidenceRefs`), so the concatenation
+        // above holds each ref twice. Dedupe by (filename, sha256)
+        // BEFORE the store loop: the second occurrence is skipped
+        // entirely — not stored twice, not pushed twice. The
+        // guards below (empty filename, separators, `..`, missing
+        // file, hash mismatch, size cap) still apply to the first
+        // occurrence. The worker protocol is unchanged: the engine
+        // tolerates refs at either or both levels.
+        let mut seen_refs: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        refs.retain(|r| {
+            let filename = r
+                .get("filename")
+                .and_then(|f| f.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sha = r
+                .get("sha256")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            seen_refs.insert((filename, sha))
+        });
         let mut target_evidence: Vec<String> = Vec::new();
         for r in &refs {
             let kind = r.get("kind").and_then(|k| k.as_str()).unwrap_or("output");
@@ -2764,8 +2789,17 @@ fn evaluate_result(
             {
                 backup_evidence_id = Some(meta.clone());
             }
-            target_evidence.push(meta.clone());
-            evidence_ids.push(meta);
+            // FIX 2 (defense in depth): two different refs can still
+            // resolve to the same stored id — same bytes under a
+            // different filename map to the same (sha256, kind,
+            // record_id) row — so each list holds an id at most
+            // once per target, and at most once per job.
+            if !target_evidence.contains(&meta) {
+                target_evidence.push(meta.clone());
+            }
+            if !evidence_ids.contains(&meta) {
+                evidence_ids.push(meta);
+            }
         }
         // inventory.collect writes platform facts (source:
         // inventory.collect) and emits the facts event.

@@ -1175,3 +1175,472 @@ fn credential_rotation_revoke_policy_and_supersede_existing() {
     let job = submit_inventory(&mut rpc, &admin, &lab, "rot-8-a");
     assert_eq!(job["credentialId"], new_id);
 }
+
+// ---------------------------------------------------------------------------
+// Step 17 release FIX 2: unique evidence references per target.
+// The bug (since Step 16, commit 8477b5f): the worker emits the same
+// ref at BOTH levels — result-level `evidenceRefs` AND per-target
+// `capabilityResults[].evidenceRefs` (the fake worker does this
+// exactly like the real worker) — and evaluate_result concatenated
+// both lists, so each evidence id landed TWICE in the stored
+// per-target `evidenceIds` and TWICE in the job-level
+// `evidence_ids_json`. The fix is engine-side only (evaluate_result
+// dedupes refs by (filename, sha256) before storing, plus defensive
+// uniqueness on both lists); the worker protocol is unchanged.
+// ---------------------------------------------------------------------------
+
+/// Per-target evidence ids from a `relay.job.get` detail, for one CI.
+fn target_evidence(detail: &Value, ci_id: &str) -> Vec<String> {
+    let targets = detail["targets"].as_array().unwrap();
+    let t = targets
+        .iter()
+        .find(|t| t["ciId"].as_str() == Some(ci_id))
+        .unwrap_or_else(|| panic!("job detail has no target {ci_id}: {detail}"));
+    t["evidenceRefs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The stored job-level evidence list (`relay_jobs.evidence_ids_json`).
+fn stored_job_evidence_ids(db: &Connection, job_id: &str) -> Vec<String> {
+    let raw: String = db
+        .query_row(
+            "SELECT evidence_ids_json FROM relay_jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// Assert a list holds each id at most once (and, when `exact` is
+/// given, exactly that many entries).
+fn assert_unique(ids: &[String], exact: Option<usize>, what: &str) {
+    let mut seen: Vec<&String> = Vec::new();
+    for id in ids {
+        assert!(
+            !seen.contains(&id),
+            "{what} lists evidence id {id} more than once: {ids:?}"
+        );
+        seen.push(id);
+    }
+    if let Some(n) = exact {
+        assert_eq!(
+            ids.len(),
+            n,
+            "{what} must hold exactly {n} evidence id(s), got {ids:?}"
+        );
+    }
+}
+
+/// One lab target inside an EXISTING group (shared-group variant
+/// of `lab_target`, for multi-target jobs: all targets must share
+/// one Relay Group).
+fn lab_target_in_group(
+    rpc: &mut Rpc,
+    admin: &str,
+    op: &str,
+    group_id: &str,
+    name: &str,
+    address: &str,
+) -> LabTarget {
+    let ci = make_ci(rpc, op, "switch", name, json!({"managementIp": address}));
+    let ci_id = ci["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.group.addMember",
+        json!({"sessionId": admin, "groupId": group_id, "ciId": ci_id}),
+    );
+    let endpoint = rpc.ok(
+        "relay.endpoint.create",
+        json!({"sessionId": admin, "ciId": ci_id, "kind": "ssh", "address": address, "port": 22, "transport": "ssh", "isPrimary": true}),
+    );
+    let endpoint_id = endpoint["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.device.setPlatformFacts",
+        json!({"sessionId": admin, "ciId": ci_id, "platform": "ios-xe", "platformVersion": "17.9.1", "model": "PRE-SET-MODEL", "serial": "PRE-SET-SERIAL", "source": "manual", "confidence": "unverified"}),
+    );
+    let cred = rpc.ok(
+        "relay.device.setCredential",
+        json!({"sessionId": admin, "ciId": ci_id, "endpointId": endpoint_id, "kind": "password", "privilege": "read-only", "username": "labuser", "value": "lab-secret-password"}),
+    );
+    let credential_id = cred["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.hostkey.trust",
+        json!({"sessionId": admin, "host": address, "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "endpointId": endpoint_id}),
+    );
+    LabTarget {
+        ci_id,
+        group_id: group_id.to_string(),
+        endpoint_id,
+        credential_id,
+    }
+}
+
+/// Two lab targets sharing ONE Relay Group, for a two-target job.
+fn lab_target_pair(
+    rpc: &mut Rpc,
+    admin: &str,
+    op: &str,
+    name_a: &str,
+    addr_a: &str,
+    name_b: &str,
+    addr_b: &str,
+) -> (LabTarget, LabTarget) {
+    let group = rpc.ok(
+        "relay.group.create",
+        json!({"sessionId": admin, "name": format!("lab-{name_a}-{name_b}"), "rolloutStage": "canary", "labOnly": true}),
+    );
+    let group_id = group["id"].as_str().unwrap().to_string();
+    let a = lab_target_in_group(rpc, admin, op, &group_id, name_a, addr_a);
+    let b = lab_target_in_group(rpc, admin, op, &group_id, name_b, addr_b);
+    (a, b)
+}
+
+#[test]
+fn evidence_fix2_single_target_unique() {
+    // (a) Same evidence attached twice to one target: the fake
+    // worker emits the ref at both levels, as the real worker
+    // does. The stored target list and the stored job-level list
+    // must each hold the id EXACTLY once.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-fix2-a", "10.0.99.21");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "fix2-a");
+    assert_eq!(job["state"], "closed");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let refs = target_evidence(&detail, &lab.ci_id);
+    assert_unique(&refs, Some(1), "single-target job target list");
+    let evidence_id = refs[0].clone();
+
+    // The stored job-level list is the same single id, once.
+    let db = rpc.db();
+    assert_unique(
+        &stored_job_evidence_ids(&db, &job_id),
+        Some(1),
+        "single-target job-level list",
+    );
+    assert_eq!(stored_job_evidence_ids(&db, &job_id)[0], evidence_id);
+
+    // Exactly one evidence row for the job, and it resolves.
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "one evidence row expected for the job");
+    drop(db);
+
+    let ev = rpc.ok(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": evidence_id}),
+    );
+    assert!(ev["content"]
+        .as_str()
+        .unwrap()
+        .contains("inventory.collect"));
+}
+
+#[test]
+fn evidence_fix2_two_target_job_unique() {
+    // (b) Two-target job: the fake worker's content embeds the CI
+    // id, so the two targets produce DIFFERENT artifacts (two
+    // files, two shas) — the "same content -> one row" property
+    // is covered by evidence_fix2_same_content_repeat_is_one_row.
+    // What this job pins: result-level refs are job-level, so
+    // each target's stored list holds both artifacts — but each
+    // id EXACTLY once per target, and the job-level list holds
+    // each id EXACTLY once. (Per-target attribution of the
+    // other target's artifact is the pre-existing combined_refs
+    // design, out of scope for Fix 2; only uniqueness is
+    // asserted here.)
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-fix2-b1",
+        "10.0.99.22",
+        "sw-fix2-b2",
+        "10.0.99.23",
+    );
+
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "fix2-b1"}),
+    );
+    assert_eq!(job["state"], "closed");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert_eq!(detail["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["targets"][0]["status"], "completed");
+    assert_eq!(detail["targets"][1]["status"], "completed");
+    let refs_a = target_evidence(&detail, &a.ci_id);
+    let refs_b = target_evidence(&detail, &b.ci_id);
+    assert!(!refs_a.is_empty() && !refs_b.is_empty());
+    assert_unique(&refs_a, None, "two-target job target A list");
+    assert_unique(&refs_b, None, "two-target job target B list");
+
+    // Two files (two shas) x two records = 4 rows, one per
+    // (sha256, kind, record_id); the union across targets is
+    // those 4 ids, each once.
+    let mut union: Vec<String> = refs_a.clone();
+    union.extend(refs_b.iter().cloned());
+    union.sort();
+    union.dedup();
+    assert_eq!(
+        union.len(),
+        4,
+        "two files x two records = 4 ids, got {union:?}"
+    );
+    assert_eq!(
+        refs_a.len(),
+        2,
+        "target A list holds both artifacts once: {refs_a:?}"
+    );
+    assert_eq!(
+        refs_b.len(),
+        2,
+        "target B list holds both artifacts once: {refs_b:?}"
+    );
+
+    let db = rpc.db();
+    let job_ids = stored_job_evidence_ids(&db, &job_id);
+    assert_unique(&job_ids, Some(4), "two-target job-level list");
+    let mut sorted_job = job_ids.clone();
+    sorted_job.sort();
+    assert_eq!(
+        sorted_job, union,
+        "job-level list must be the union of the target lists"
+    );
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 4, "one row per (sha256, kind, record_id)");
+    let shas: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT sha256) FROM device_evidence WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(shas, 2, "two distinct files on disk for the two targets");
+}
+
+#[test]
+fn evidence_fix2_same_content_repeat_is_one_row() {
+    // (b, continued) Same content, same record, two separate jobs:
+    // inventory.collect is deterministic per CI, so the second job
+    // re-stores byte-identical evidence. store_evidence's
+    // UNIQUE(sha256, kind, record_id) makes it ONE row, and each
+    // job's lists hold that one id exactly once.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-fix2-b3", "10.0.99.24");
+
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "fix2-b2-a");
+    let job2 = submit_inventory(&mut rpc, &admin, &lab, "fix2-b2-b");
+    assert_eq!(job1["state"], "closed");
+    assert_eq!(job2["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+    let job2_id = job2["jobId"].as_str().unwrap().to_string();
+    assert_ne!(job1_id, job2_id, "different keys must be different jobs");
+
+    let detail1 = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job1_id}),
+    );
+    let detail2 = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job2_id}),
+    );
+    let refs1 = target_evidence(&detail1, &lab.ci_id);
+    let refs2 = target_evidence(&detail2, &lab.ci_id);
+    assert_unique(&refs1, Some(1), "first repeat job target list");
+    assert_unique(&refs2, Some(1), "second repeat job target list");
+    assert_eq!(
+        refs1, refs2,
+        "identical content for the same record must resolve to the same evidence row"
+    );
+    let evidence_id = refs1[0].clone();
+
+    let db = rpc.db();
+    assert_unique(
+        &stored_job_evidence_ids(&db, &job1_id),
+        Some(1),
+        "first repeat job-level list",
+    );
+    assert_unique(
+        &stored_job_evidence_ids(&db, &job2_id),
+        Some(1),
+        "second repeat job-level list",
+    );
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE record_type = 'ci' AND record_id = ?1",
+            params![lab.ci_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "one device_evidence row for the repeated content");
+    drop(db);
+
+    // The single row's bytes are the inventory output, once.
+    let ev = rpc.ok(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": evidence_id}),
+    );
+    assert!(ev["content"]
+        .as_str()
+        .unwrap()
+        .contains("inventory.collect"));
+}
+
+#[test]
+fn evidence_fix2_idempotent_resubmit_stays_unique() {
+    // (c) Same idempotency key twice: the second submit returns
+    // the EXISTING job (no second row, no re-run), and the stored
+    // evidence lists stay unique — no accumulation across the
+    // repeat.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-fix2-c", "10.0.99.25");
+
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "fix2-c");
+    assert_eq!(job1["state"], "closed");
+    let job_id = job1["jobId"].as_str().unwrap().to_string();
+    let job2 = submit_inventory(&mut rpc, &admin, &lab, "fix2-c");
+    assert_eq!(
+        job2["jobId"].as_str().unwrap(),
+        job_id,
+        "idempotent resubmit must return the existing job"
+    );
+    assert_eq!(job2["state"], "closed");
+
+    let db = rpc.db();
+    let jobs: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM relay_jobs WHERE idempotency_key = 'fix2-c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1, "one job row for the idempotency key");
+    assert_unique(
+        &stored_job_evidence_ids(&db, &job_id),
+        Some(1),
+        "resubmitted job-level list",
+    );
+    drop(db);
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert_unique(
+        &target_evidence(&detail, &lab.ci_id),
+        Some(1),
+        "resubmitted job target list",
+    );
+}
+
+#[test]
+fn evidence_fix2_delete_removes_bytes_not_history() {
+    // (d) relay.evidence.delete is a SOFT delete (rust/src/relay.rs
+    // doc comment): the row is marked deleted_at/deleted_by and
+    // audited; the content-addressed file is removed only when no
+    // other live row references the same hash. load_evidence
+    // filters deleted rows, so relay.evidence.get must fail
+    // afterwards — while the stored job result (job history) still
+    // lists the id: deletion never rewrites history.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-fix2-d", "10.0.99.26");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "fix2-d");
+    assert_eq!(job["state"], "closed");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let refs = target_evidence(&detail, &lab.ci_id);
+    assert_unique(&refs, Some(1), "job target list before delete");
+    let evidence_id = refs[0].clone();
+
+    let ev = rpc.ok(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": evidence_id}),
+    );
+    let sha = ev["sha256"].as_str().unwrap().to_string();
+    let path = rpc.dir.join("evidence").join(&sha[..2]).join(&sha);
+    assert!(path.exists(), "evidence file must exist before delete");
+
+    let deleted = rpc.ok(
+        "relay.evidence.delete",
+        json!({"sessionId": admin, "evidenceId": evidence_id}),
+    );
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["id"], evidence_id);
+
+    // get fails (not found): load_evidence filters deleted rows.
+    let (code, msg) = rpc.err(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": evidence_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("Evidence not found"),
+        "unexpected message: {msg}"
+    );
+
+    // Artifact bytes are gone (single live row for this hash).
+    assert!(!path.exists(), "evidence file must be removed after delete");
+
+    // The row survives as a soft-deleted record, stamped.
+    let db = rpc.db();
+    let deleted_at: Option<String> = db
+        .query_row(
+            "SELECT deleted_at FROM device_evidence WHERE id = ?1",
+            params![evidence_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(deleted_at.is_some(), "deleted_at must be stamped");
+    // Job history is immutable: the stored lists still name the id.
+    assert_unique(
+        &stored_job_evidence_ids(&db, &job_id),
+        Some(1),
+        "job-level list after delete",
+    );
+    assert_eq!(stored_job_evidence_ids(&db, &job_id)[0], evidence_id);
+    drop(db);
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert_eq!(
+        target_evidence(&detail, &lab.ci_id),
+        vec![evidence_id],
+        "job history must still list the deleted evidence id"
+    );
+}
