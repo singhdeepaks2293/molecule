@@ -121,7 +121,13 @@ pub const SUPPORTED_COLLECTS: &[&str] = &[
 
 /// Commands whose raw text is secret-bearing (§7.4): evidence
 /// stores parsed rows + raw_sha256 only, never the raw text.
-pub const SENSITIVE_COMMANDS: &[&str] = &["show running-config", "show startup-config"];
+/// `show full-configuration` is the FortiOS running-config
+/// equivalent (issue #17) — same treatment as `show running-config`.
+pub const SENSITIVE_COMMANDS: &[&str] = &[
+    "show running-config",
+    "show startup-config",
+    "show full-configuration",
+];
 
 /// Value-name denylist (§7.4 rule 1), case-insensitive.
 pub const TEMPLATE_VALUE_DENYLIST: &[&str] = &[
@@ -1406,11 +1412,38 @@ fn command_on_allowlist(engine: &Engine, platform: &str, command: &str) -> Resul
 
 /// Commands a `collect` gathers, in order (§2.4). `reachability`
 /// runs no command — it judges the worker's auth result.
-fn commands_for_collect(collect: &str) -> Vec<&'static str> {
+/// Platform-aware (issue #17): FortiOS collects use FortiOS
+/// commands (`show full-configuration` for the running config,
+/// `get system status` + `get system interface` for inventory) —
+/// never the Cisco ones. `config.backup` lists the content-bearing
+/// command only (the worker also runs the device-side snapshot
+/// command for fortios; it is a side effect of the collect, not an
+/// evaluated command — same convention as ios-xe/eos, where the
+/// worker runs `show startup-config` too but the engine lists the
+/// running config only).
+fn commands_for_collect(collect: &str, platform: &str) -> Vec<&'static str> {
     match collect {
-        "config.running" => vec!["show running-config"],
-        "config.backup" => vec!["show running-config"],
-        "inventory" => vec!["show version", "show inventory", "show ip interface brief"],
+        "config.running" => {
+            if platform == "fortios" {
+                vec!["show full-configuration"]
+            } else {
+                vec!["show running-config"]
+            }
+        }
+        "config.backup" => {
+            if platform == "fortios" {
+                vec!["show full-configuration"]
+            } else {
+                vec!["show running-config"]
+            }
+        }
+        "inventory" => {
+            if platform == "fortios" {
+                vec!["get system status", "get system interface"]
+            } else {
+                vec!["show version", "show inventory", "show ip interface brief"]
+            }
+        }
         "reachability" => vec![],
         _ => vec![],
     }
@@ -1443,8 +1476,8 @@ fn is_line_matcher_assert(assert: &Value) -> bool {
 /// The sensitive command a check's line matcher would judge, if
 /// any (Step 17 implementation amendment, 2026-12-03). Sensitive
 /// means the command is in [`SENSITIVE_COMMANDS`] (§7.4 — `show
-/// running-config`, `show startup-config`) or the pack marks the
-/// check `sensitive: true` (Design §7.4: "any command the pack
+/// running-config`, `show startup-config`, `show full-configuration`
+/// on FortiOS) or the pack marks the check `sensitive: true` (Design §7.4: "any command the pack
 /// marks `sensitive: true`"). The command is reached via the
 /// check's `collect`, or via its resolved parse template's
 /// command. Returns the command to name in the refusal, or `None`
@@ -1452,13 +1485,14 @@ fn is_line_matcher_assert(assert: &Value) -> bool {
 fn sensitive_command_for_check(
     check: &Value,
     collect: &str,
+    platform: &str,
     parse_command: Option<&str>,
 ) -> Option<String> {
     let marked = check
         .get("sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    for cmd in commands_for_collect(collect) {
+    for cmd in commands_for_collect(collect, platform) {
         if marked || is_sensitive_command(cmd) {
             return Some(cmd.to_string());
         }
@@ -1677,7 +1711,7 @@ fn validate_pack_version(
             // (the seeded pack's `encryption-service-on` check).
             if (on_fail == "block" || on_fail == "halt") && is_line_matcher_assert(assert) {
                 if let Some(cmd) =
-                    sensitive_command_for_check(check, &collect, parse_command.as_deref())
+                    sensitive_command_for_check(check, &collect, platform, parse_command.as_deref())
                 {
                     return Err(ApiError::validation(format!(
                         "Check '{name}': a {on_fail} check must not use a line matcher over the sensitive command '{cmd}' — the worker never sends raw text for sensitive commands (§7.4), so the check could never be judged; use a row assertion over a parsed template instead"
@@ -4997,7 +5031,7 @@ pub fn template_coverage(
                         .unwrap_or("")
                         .to_string();
                     let collect = check.get("collect").and_then(|v| v.as_str()).unwrap_or("");
-                    for cmd in commands_for_collect(collect) {
+                    for cmd in commands_for_collect(collect, platform) {
                         used_commands.insert(cmd.to_string());
                         checks_by_command
                             .entry(cmd.to_string())
@@ -5395,6 +5429,191 @@ mod tests {
         let post = version.post.as_array().expect("post is an array");
         assert_eq!(post[1]["assert"], json!("no record.type in [0]"));
         assert_eq!(post[1]["parse"], json!("passwords"));
+    }
+
+    // ------------------------------------------------- FortiOS seeds (issue #17, v21)
+    #[test]
+    fn seeded_fortios_templates_pack_allowlist_and_capabilities_exist() {
+        let engine = fresh_engine();
+        // Templates: both builtin v1, published, and the stored hash
+        // matches the stored body (a seed whose hash does not match
+        // its body would refuse every precheck job fail-closed).
+        for (name, command) in [
+            ("get_system_status", "get system status"),
+            ("get_system_interface", "get system interface"),
+        ] {
+            let (row, ver) = resolve_template_by_name(&engine, "fortios", name)
+                .expect("template lookup")
+                .unwrap_or_else(|| panic!("seeded fortios template '{name}' missing"));
+            assert_eq!(row.command, command);
+            assert_eq!(row.scope, "builtin");
+            assert_eq!(ver.command, command);
+            assert_eq!(ver.status, "published");
+            assert_eq!(ver.body_sha256, sha256_hex(&ver.body));
+            assert!(
+                ver.source.contains("Drones DRN-FGT v7.4.1"),
+                "template source must record the provenance: {}",
+                ver.source
+            );
+        }
+        // Pack: fortios-device-health v1, published, device-health.
+        let pack = load_pack(&engine, "pack_fortios-device-health")
+            .expect("load seeded fortios pack")
+            .expect("seeded fortios pack exists");
+        assert_eq!(pack.platform, "fortios");
+        assert_eq!(pack.change_type, "device-health");
+        let version = load_pack_version(&engine, &pack.id, 1)
+            .expect("load seeded fortios pack version")
+            .expect("seeded fortios pack v1 exists");
+        assert_eq!(version.status, "published");
+        let pre = version.pre.as_array().expect("pre is an array");
+        assert_eq!(pre.len(), 5);
+        assert_eq!(pre[0]["name"], json!("login-works"));
+        assert_eq!(pre[1]["parse"], json!("get_system_status"));
+        assert_eq!(pre[4]["parse"], json!("get_system_interface"));
+        let post = version.post.as_array().expect("post is an array");
+        assert_eq!(post.len(), 2);
+        // Allowlist: the three FortiOS check commands.
+        for command in [
+            "get system status",
+            "get system interface",
+            "show full-configuration",
+        ] {
+            let n: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM check_command_allowlist WHERE platform = 'fortios' AND command = ?1",
+                    params![command],
+                    |r| r.get(0),
+                )
+                .expect("allowlist query");
+            assert_eq!(n, 1, "allowlist row missing for fortios / {command}");
+        }
+        // Capabilities row: everything not-supported except netconf
+        // (FortiOS 6.2+ exposes a NETCONF server; the row records
+        // device capability only), verified_at NULL, EXPERIMENTAL.
+        let (dry_run, commit_confirm, config_replace, rollback, candidate, netconf, notes, verified_at): (
+            String, String, String, String, String, String, String, Option<String>,
+        ) = engine
+            .conn
+            .query_row(
+                "SELECT dry_run, commit_confirm, config_replace, rollback, candidate_config, netconf, notes, verified_at FROM device_platform_capabilities WHERE platform = 'fortios'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .expect("fortios capabilities row");
+        assert_eq!(dry_run, "not-supported");
+        assert_eq!(commit_confirm, "not-supported");
+        assert_eq!(config_replace, "not-supported");
+        assert_eq!(rollback, "not-supported");
+        assert_eq!(candidate, "not-supported");
+        assert_eq!(netconf, "supported");
+        assert!(
+            verified_at.is_none(),
+            "verified_at must be NULL until a lab device verifies it"
+        );
+        assert!(
+            notes.contains("EXPERIMENTAL"),
+            "capabilities notes must carry the EXPERIMENTAL marking"
+        );
+        // The v21 column exists and is NULL for enrolled nodes until
+        // one advertises (nothing writes it in v0).
+        let n: i64 = engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('relays') WHERE name = 'capabilities_json'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("relays column query");
+        assert_eq!(n, 1, "relays.capabilities_json column missing");
+    }
+
+    #[test]
+    fn seeded_fortios_pack_validates() {
+        // The gates are exercised, not bypassed: validate_pack_version
+        // passes on the seeded pack (templates resolve for fortios,
+        // row asserts need a parse template, no block/halt line
+        // matcher over a sensitive command).
+        let engine = fresh_engine();
+        let pack = load_pack(&engine, "pack_fortios-device-health")
+            .expect("load seeded fortios pack")
+            .expect("seeded fortios pack exists");
+        let version = load_pack_version(&engine, &pack.id, 1)
+            .expect("load seeded fortios pack version")
+            .expect("seeded fortios pack v1 exists");
+        let out = validate_pack_version(
+            &engine,
+            "fortios",
+            &version.parameters,
+            &version.pre,
+            &version.post,
+        );
+        assert!(
+            out.is_ok(),
+            "seeded fortios pack must validate: {:?}",
+            out.err()
+        );
+    }
+
+    #[test]
+    fn fortios_template_resolution_is_platform_scoped() {
+        // Templates resolve by (platform, name) — never by command
+        // text: a fortios template name does not resolve for ios-xe,
+        // and an ios-xe template name does not resolve for fortios.
+        let engine = fresh_engine();
+        assert!(
+            resolve_template_by_name(&engine, "fortios", "get_system_status")
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(
+            resolve_template_by_name(&engine, "ios-xe", "get_system_status")
+                .expect("lookup")
+                .is_none(),
+            "fortios template must not resolve for ios-xe"
+        );
+        assert!(
+            resolve_template_by_name(&engine, "fortios", "show_version")
+                .expect("lookup")
+                .is_none(),
+            "ios-xe template must not resolve for fortios"
+        );
+    }
+
+    #[test]
+    fn commands_for_collect_is_platform_aware() {
+        assert_eq!(
+            commands_for_collect("inventory", "fortios"),
+            vec!["get system status", "get system interface"]
+        );
+        assert_eq!(
+            commands_for_collect("config.running", "fortios"),
+            vec!["show full-configuration"]
+        );
+        assert_eq!(
+            commands_for_collect("config.backup", "fortios"),
+            vec!["show full-configuration"]
+        );
+        // ios-xe/eos behaviour is unchanged.
+        assert_eq!(
+            commands_for_collect("inventory", "ios-xe"),
+            vec!["show version", "show inventory", "show ip interface brief"]
+        );
+        assert_eq!(
+            commands_for_collect("config.running", "ios-xe"),
+            vec!["show running-config"]
+        );
+    }
+
+    #[test]
+    fn show_full_configuration_is_sensitive() {
+        // The FortiOS running-config equivalent gets the same §7.4
+        // treatment as `show running-config`: rows + raw_sha256 only,
+        // never raw text.
+        assert!(SENSITIVE_COMMANDS.contains(&"show full-configuration"));
+        assert!(is_sensitive_command("show full-configuration"));
+        assert!(is_sensitive_command("show running-config"));
     }
 
     /// Realistic running-config with a `line vty` section carrying

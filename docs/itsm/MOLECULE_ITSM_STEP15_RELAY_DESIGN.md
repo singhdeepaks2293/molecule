@@ -348,6 +348,51 @@ health signal, not a job failure: Core marks the worker
 `degraded` and does not dispatch new jobs until a heartbeat
 returns or the worker is restarted.
 
+**Capability advertisement (issue #17, migration v21).** The
+worker advertises what it can do, and Core validates jobs
+against the advertisement before dispatch — the worker's word
+about its own build, checked, not assumed. Each heartbeat
+carries `workerVersion` (the worker build string, e.g.
+`0.1.0-step17-fortios`) and `capabilities`, an object mapping
+each platform the worker serves to its sorted capability list
+(e.g. `{"fortios": ["config.backup", "config.diff",
+"config.fetch", "inventory.collect", "precheck.run"], "eos":
+[…], "ios-xe": […]}`). The advertisement is validated by Core
+on receipt: the platform must be a known Relay platform, every
+capability must be a known worker capability, and the
+serialized capabilities object is capped at 4 KiB. A malformed
+payload never clears the last good advertisement silently — it
+is kept, the error is recorded, and `relay.health` surfaces it
+as `advertisementError`. The advertisement is scoped to the
+worker launch: it lives on the supervisor's per-launch child
+record (the per-launch identity already exists as the child's
+HMAC key) and dies with the child, so a downgraded or
+restarted worker cannot inherit the previous build's
+capabilities. `relay.job.submit` validates the (platform,
+capability) of every resolved target against the advertisement
+for THIS launch, BEFORE any job row is created: no
+advertisement at all (an older worker build that never
+advertises) fails closed, and an unadvertised (platform,
+capability) is refused with `UNSUPPORTED_CAPABILITY` naming
+the platform, the capability and the worker version. The
+worker-side envelope check 5 stays authoritative per job
+(defense in depth). For enrolled (remote) relay nodes the
+advertisement is stored in `relays.capabilities_json` (v21,
+nullable; nothing writes it in v0 — it is the Step 19 remote
+surface) and `relay.node.get` flattens it to the sorted unique
+capability list the `RelayNode` contract carries (null /
+unparseable → `[]`, never invented). The local worker has no
+`relays` row, so its advertisement is surfaced via
+`relay.health` only (`worker.workerVersion`,
+`worker.capabilities` as the platform → list map — the map
+preserves per-platform attribution, unlike the flat node
+list — and `worker.advertisementError`). Group rule: a relay
+group served by several workers aggregates by INTERSECTION
+(fail-closed); union would re-create the misleading-job
+symptom the advertisement exists to prevent, via envelope
+check 5. (Implemented 2026-12-04; verified by the fortios
+engine tests and the §14.3 live test.)
+
 ### 2.3 Timeouts — PROPOSED numbers (justify or revise in Step 16)
 
 These numbers are proposals, not measurements. They are
@@ -761,6 +806,24 @@ Rules:
   only, so completed inventories stored `"facts": null` and every
   `compareBaseline` refused with VALIDATION_FAILED; verified live
   on Drones EOS + IOS-XE, 2026-12-03.)
+- **FortiOS facts producer (issue #17, v0).** The
+  `fortinet.fortios` vendor-specific namespace carries
+  `get_system_status` (operation mode, current virtual domain,
+  max virtual domains, virtual-domains status, VDOM
+  configuration, FIPS-CC mode, HA mode + role, branch point,
+  release version, BIOS version) and `get_system_interface`
+  (one row per interface, including the CONFIGURED `speed` —
+  see §4.6). Identity is first-token (§4.6). Common-facts
+  parity, verified against the ios-xe/eos producers:
+  `protocol` is `""` (canonical N/A); `management_addresses`
+  are every assigned L3 address except `unassigned` and
+  `0.0.0.0`; `source.vdom_scope` is `"global-only"`;
+  `source.raw_inventory.get_system_status` carries the regex
+  facts with `ntc_rows: null` (no ntc template exists for
+  FortiOS status). A regex (facts) / TextFSM (checks) parser
+  agreement test asserts both parse the same bytes, so a
+  precheck cannot pass while the identity gate fails on the
+  same output.
 - Timing is measured by the worker and reported for
   observability (job duration percentiles, slow-device
   detection). It is never used to authorize anything.
@@ -787,6 +850,170 @@ Rules:
   the job's expiry, then deleted by the supervisor; the job is
   marked `expired` with the evidence marked `unconfirmed`, and
   the workflow step goes to `state-check`.
+
+### 4.6 FortiOS as a Relay platform — v0 (issue #17, EXPERIMENTAL)
+
+FortiOS is a distinct Relay platform (`fortios`, vendor
+`fortinet`), not another SSH command profile. It reuses the
+extension architecture (§4.1–§4.5): the same envelope, the
+same capability dispatch, the same approval gates. v0 is
+read-only and EXPERIMENTAL — see the lifting criteria below.
+(Implemented 2026-12-04, migration v21; verified against the
+Drones DRN-FGT emulator only, §14.3 live test 48/0.)
+
+**Capability matrix (v0).** Supported: SSH connectivity,
+identity, `inventory.collect`, `config.fetch`,
+`config.backup`, `config.diff`, `precheck.run`, parsing.
+NOT supported (reported honestly, never faked):
+`config.apply` / `config.rollback` / `config.dryrun`,
+commit-confirm, config replace, rollback, candidate config,
+NETCONF as a Relay transport (the device capability row
+records `netconf: supported` — FortiOS 6.2+ exposes a NETCONF
+server on port 830 — but v0 has no NETCONF client; the row
+records device capability only, same convention as the
+ios-xe/eos rows), per-VDOM collection, arbitrary CLI. The
+worker advertises the same read-only lab set as ios-xe/eos
+(including `config.diff`, which the worker can run but the
+engine never dispatches in Step 17 — a pre-existing
+asymmetry, not a FortiOS invention); submit refuses
+`config.apply` at step 1, before any job row.
+
+**Commands (read-only, FortiOS 7.4.x only).**
+`inventory.collect`: `get system status` + `get system
+interface`. `config.fetch` / `config.diff`:
+`show full-configuration` (FortiOS has no `show
+startup-config`). `config.backup`: `execute backup config
+flash molecule-backup.conf` (fixed filename) + `show
+full-configuration`. The backup command is the ONE
+device-mutating command in v0 — a review-approved exception
+(it writes a file to the device's flash), not a
+classification; its authorization path is the normal submit
+gate (`config.backup` in the read-only capabilities, no
+engine-side guard refuses `execute …` on the job path because
+the engine gates capability only and never sees command
+strings). Backup-command availability varies by model/storage
+on real hardware — a lifting item.
+
+**Driver (Netmiko `fortinet`, §7 validated).** Session
+preparation against the live DRN-FGT sends only read
+commands (`get system status | grep Virtual`, `get system
+status | grep Version`, `get system console`) and
+`disable_paging()` is a no-op when the output mode is
+`standard` (the Drones default) — no config-mode entry, no
+mutation. No driver override in v0: overriding
+`disable_paging` to a no-op would break long-output commands
+on `more`-mode devices (ReadTimeout). More-mode behaviour is
+a documented limitation, re-validated on hardware as a
+lifting item. FortiOS apply paths must use `send_config_set`,
+never plain `send_command("config …")` — plain
+`send_command` times out in FortiOS config mode (prompt
+changes); no apply path exists in v0, so this is a design
+note for any future apply work.
+
+**Identity (§3.1, first-token model).** `get system status`
+`Version: DRN-FGT v7.4.1,build2463,230830 (GA.F)` → model
+`DRN-FGT` (first token), `os_version`
+`v7.4.1,build2463,230830 (GA.F)` (remainder). The model is
+never inferred or fabricated: a missing/unparseable Version
+line yields a partial facts object that fails closed
+(`FACTS_INVALID`). HA mode is parsed as a mode token
+(`standalone` | `a-p` | `a-a`) plus a separate role
+(`master` | `backup` | null) — the raw field carries a `,
+master` / `, backup` suffix on clustered units, so the
+assert domain applies to the parsed token, not the raw
+field. Operation mode domain: `NAT` | `Transparent`.
+
+**Facts producer (§4.4, plan §3.2).** `vendor_specific`
+namespace `fortinet.fortios` with `get_system_status` (the
+parsed status fields) and `get_system_interface` (one row
+per interface: name, mode, ip, netmask, status, type, mtu,
+configured `speed`, allowaccess, role). `speed` is the
+CONFIGURED speed (`set speed` value; the negotiated speed is
+shown by `get system interface physical`, not collected), so
+link renegotiation cannot become false drift. Common-facts
+rules, verified for parity with the ios-xe/eos producers:
+`protocol` is `""` (the contract's canonical N/A);
+`management_addresses` are every assigned L3 address except
+`unassigned` and `0.0.0.0` (port3's `0.0.0.0` is excluded);
+`source.vdom_scope` is `"global-only"`; `source.raw_inventory`
+carries the regex facts with `ntc_rows: null` for status
+(no ntc template exists for FortiOS status — regex only).
+VDOM scope is root/global only in v0; per-VDOM collection is
+explicitly unsupported, and a device with VDOMs enabled is
+flagged in the facts (`virtual_domain_configuration:
+"enable"` → details `per_vdom_collection: "unsupported"`),
+not silently collected.
+
+**Redaction (§6, review finding 1).** The FortiOS-anchored
+pattern (`set <key> [ENC] <value>`, keys: password, secret,
+preshared-key/psksecret, private-key, community,
+auth-password/priv-password, key) runs FIRST in
+`SECRET_PATTERNS`, before the generic assignment patterns —
+the generic patterns match the type token (`ENC`) as the
+value and leave the hash visible. Verified on the real
+captured config: `set password ENC sha256$drones$…` is fully
+redacted, and `set force-password-change disable` survives
+the WORKER scan. (The engine's layer-4 scan,
+`scan_and_redact`, still over-redacts that line to `set
+force-[REDACTED]` — a pre-existing engine false positive,
+all platforms, filed as its own issue; see the §14.3 live
+test report.)
+
+**Failure classification (§10).** Only verified FortiOS
+shapes map to `COMMAND_REJECTED`: `command parse error
+before …`, `value parse error before …`, `Command fail.
+Return code -61`, `Command fail. … is not available on this
+lab device.`, `Command fail. Not implemented in this build:`.
+An unknown `Command fail. Return code -N` variant falls to a
+generic failure, never auto-`COMMAND_REJECTED`.
+
+**Driver-setup failures are attributed to the target.**
+When driver construction fails (host-key pre-check raising
+`HostKeyMismatch` before any auth, driver unavailable), the
+worker emits a per-target failed entry with the mapped code
+(`HOST_KEY_MISMATCH`, kind `connectivity`), no evidence, no
+facts — the target still fails closed, but the diagnosis is
+preserved. Before this fix the worker returned an empty
+`capabilityResults` and the engine reported the misleading
+`MISSING_TARGET_RESULT`. (Found by the §14.3 live test;
+fixed in the worker, all platforms.)
+
+**Config details pass through.** The worker's config-job
+`details` (`runningSha256`, `startupSha256`, `isBackup`,
+`backupSha256`, and for a fortios backup `deviceBackupFile`
++ `deviceBackupConfirmation`) are stored on the job outcome
+and surfaced by `relay.job.get`. Before this fix Core
+dropped non-precheck details in `evaluate_result` AND
+`rpc_job_get` rebuilt targets without them, so no API
+consumer could ever see them — for every platform, not just
+fortios. (Found by the §14.3 live test.) Note:
+`runningSha256` is the hash of the RAW device output as the
+worker received it; the stored evidence bytes are the
+post-redaction bytes, so the two hashes differ whenever a
+secret is redacted — a pre-existing contract wart, all
+platforms, recorded as a finding (own issue), not silently
+changed here.
+
+**EXPERIMENTAL — lifting criteria (§13).** FortiOS support
+stays experimental until ALL of these pass: (1) at least one
+physical FortiGate test passes against a recorded FortiOS
+version (a Drones emulator test alone is NOT sufficient
+evidence of production support); (2) the §7 session-prep
+decision is re-validated on hardware (incl. `more`-mode
+behaviour); (3) backup-command availability is verified on
+real hardware (model/storage variance); (4) redaction is
+verified against a real config's secret shapes; (5) HA /
+operation-mode assert domains are verified against real HA
+hardware (false-failure risk, not unsafe passage); (6) the
+NETCONF device-capability row is verified against the
+FortiOS CLI reference; (7) version coverage is recorded
+(currently FortiOS 7.4.x only — templates are version-aware
+and must refuse untested versions rather than parse them
+wrong); (8) the per-command evidence-hash contract item is
+decided (future work, out of v0 scope). Until then, no claim
+of production FortiOS support may be made anywhere — not in
+the UI, not in release notes, not in the capability row
+(`verified_at` stays NULL).
 
 ## 5. Inventory-per-job
 

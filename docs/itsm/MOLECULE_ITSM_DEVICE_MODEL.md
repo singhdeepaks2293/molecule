@@ -371,6 +371,34 @@ reference. That rule governs the *interpretation* of a
 capability where the vendor doc is ambiguous — it does not
 invent a capability Cisco does not document.
 
+**Seeded row — `fortios` (migration v21, issue #17,
+EXPERIMENTAL).** The Relay platform identifier is `fortios`
+(vendor `fortinet`); the doc's §4 enum lists vendor families
+(`fortinet`), the Relay's platform vocabulary is the OS
+identifier (`ios-xe`, `eos`, `fortios`) — the two are mapped
+by the worker (`VENDOR_BY_PLATFORM`), not conflated.
+
+| Field | Value |
+|---|---|
+| `platform` | `fortios` |
+| `dry_run` | `not-supported` |
+| `commit_confirm` | `not-supported` (CLI `end` commits immediately; no evidence for FortiOS NETCONF confirmed-commit) |
+| `config_replace` | `not-supported` |
+| `rollback` | `not-supported` |
+| `candidate_config` | `not-supported` |
+| `netconf` | `supported` — FortiOS 6.2+ exposes a NETCONF server (`config system global` / `set netconf enable`, SSH port 830, limited YANG). The row records DEVICE capability only: v0 has no NETCONF client, and the Relay uses CLI/SSH. Verify against the FortiOS CLI reference before production use. |
+| `notes` | EXPERIMENTAL (issue #17 v0): read-only lab support only, verified against the Drones DRN-FGT emulator (FortiOS 7.4.1); no production support until the Relay Design §4.6 lifting criteria pass. Root/global VDOM only; per-VDOM collection unsupported. Backup uses the review-approved flash-write exception (`execute backup config flash molecule-backup.conf`). |
+| `source` | FortiOS 7.4 CLI Reference + Drones DRN-FGT lab target |
+| `verified_at` | NULL (unverified against a physical device) |
+| `updated_by` | `migration-v21` |
+
+Read-only Relay capabilities for fortios (`inventory.collect`,
+`config.fetch`, `config.backup`, `config.diff`,
+`precheck.run`) are supported in v0; `config.apply` /
+`config.rollback` / `config.dryrun` are not dispatched at
+all. See Relay Design §4.6 for the full v0 matrix, commands,
+driver notes, facts producer, and lifting criteria.
+
 ## 7. Relay Group assignment
 
 - A **Relay Group** is a named set of Relays that serve a

@@ -17,10 +17,11 @@
  * fast if that venv Python is absent, so a happy-path parse never
  * silently degrades.
  *
- * Covers: schema v19 on a fresh DB (16 v19 event types, 424
+ * Covers: schema v21 on a fresh DB (16 v19 event types, 424
  * registry rows, 549 catalogue entries, 20 topics, 8 v19 tables,
- * EOS capability row, 7 seeded templates, Appendix A pack v1,
- * allow-list rows, checks:* grants, search mappings 14); all 19
+ * EOS capability row, 9 seeded templates (7 v19 + 2 fortios v21),
+ * fortios capability row, Appendix A pack v1, fortios-device-health
+ * pack v1, allow-list rows (13), checks:* grants, search mappings 14); all 19
  * checks/textfsm methods reachable with the UI-agreed shapes
  * (bare-array lists, pack.get embeds the version, template.get
  * returns body, precheck.run returns exactly
@@ -287,10 +288,10 @@ try {
     ok("catalogue spans 20 topics (registered events)", topics.size === 20, `${topics.size} topics`);
   }
 
-  // --- Schema v19 on disk ---
+  // --- Schema v21 on disk (v19 tables + v20 rotation + v21 fortios) ---
   let db = new DatabaseSync(join(dirA, "molecule.db"), { readOnly: true });
   const maxVer = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-  ok("schema_migrations latest version is 20", maxVer === 20, `v${maxVer}`);
+  ok("schema_migrations latest version is 21", maxVer === 21, `v${maxVer}`);
   for (const table of ["check_packs", "check_pack_versions", "check_runs", "check_results", "check_snapshots", "textfsm_templates", "textfsm_template_versions", "check_command_allowlist"]) {
     const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     ok(`v19 table exists: ${table}`, row.n === 1);
@@ -305,13 +306,13 @@ try {
   ok("EOS capability row: verified_at NULL (unverified in the lab)", eos?.verified_at === null, String(eos?.verified_at));
   ok("EOS capability row cites an Arista source", typeof eos?.source === "string" && eos.source.includes("Arista"), String(eos?.source ?? "").slice(0, 60));
   const tmplCount = db.prepare("SELECT COUNT(*) AS n FROM textfsm_templates").get().n;
-  ok("7 built-in templates seeded", tmplCount === 7, `${tmplCount}`);
+  ok("9 built-in templates seeded (7 v19 + 2 fortios v21)", tmplCount === 9, `${tmplCount}`);
   const packRow = db.prepare("SELECT id, name, platform, current_version FROM check_packs WHERE name = 'password-encryption'").get();
   ok("Appendix A password-encryption pack seeded (v1, ios-xe)", Boolean(packRow) && packRow.current_version === 1 && packRow.platform === "ios-xe", JSON.stringify(packRow ?? null));
   const packVer = db.prepare("SELECT status FROM check_pack_versions WHERE pack_id = ? AND version = 1").get(packRow.id);
   ok("seeded pack v1 is published", packVer?.status === "published", packVer?.status);
   const allowCount = db.prepare("SELECT COUNT(*) AS n FROM check_command_allowlist").get().n;
-  ok("command allow-list seeded (2 platforms x 5 commands)", allowCount === 10, `${allowCount}`);
+  ok("command allow-list seeded (ios-xe 5 + eos 5 + fortios 3)", allowCount === 13, `${allowCount}`);
   const grants = db.prepare("SELECT permission, COUNT(*) AS n FROM role_permissions WHERE permission LIKE 'checks:%' GROUP BY permission").all();
   const grantMap = Object.fromEntries(grants.map((g) => [g.permission, g.n]));
   ok("checks:read granted to Admin/Operator/Read-Only", grantMap["checks:read"] === 3, JSON.stringify(grantMap));

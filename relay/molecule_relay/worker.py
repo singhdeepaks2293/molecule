@@ -44,6 +44,7 @@ from typing import Any, Callable, Optional, TextIO
 # without the PYTHONPATH the earlier repro had set by hand).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from molecule_relay import __version__ as WORKER_VERSION
 from molecule_relay import canonical
 from molecule_relay.capabilities import (
     CAPABILITIES_BY_PLATFORM,
@@ -168,7 +169,26 @@ class Worker:
         )
 
     def _emit_heartbeat(self) -> None:
-        self._emit({"protocol": PROTOCOL, "kind": "heartbeat", "at": utc_now_iso()})
+        # Capability advertisement (issue #17, plan §5.2): the worker
+        # tells the engine what THIS build implements, derived directly
+        # from CAPABILITIES_BY_PLATFORM (single source of truth — no
+        # second table to drift). The engine validates the payload
+        # (known platforms/capabilities, size cap) and scopes it to
+        # this launch; a stale or mismatched advertisement can only
+        # cause a submit-time refusal, never an unsupported job (the
+        # worker-side envelope check 5 stays authoritative per job).
+        self._emit(
+            {
+                "protocol": PROTOCOL,
+                "kind": "heartbeat",
+                "at": utc_now_iso(),
+                "workerVersion": WORKER_VERSION,
+                "capabilities": {
+                    platform: sorted(caps)
+                    for platform, caps in sorted(CAPABILITIES_BY_PLATFORM.items())
+                },
+            }
+        )
 
     # ------------------------------------------------------------- results
     def _new_result(self, job_id: str, started_at: str) -> dict[str, Any]:
@@ -328,6 +348,26 @@ class Worker:
             result["failureCode"] = code
             result["summary"] = "driver setup failed: %s" % detail
             result["details"] = {"phase": "connect"}
+            # Attribute the failure to the target: without a
+            # capabilityResults entry the engine reports the job as
+            # MISSING_TARGET_RESULT and the real cause (e.g.
+            # HOST_KEY_MISMATCH, raised by the host-key pre-check
+            # before any auth) is lost. Found by the #17 live test:
+            # a wrong host key closed the job as MISSING_TARGET_RESULT
+            # instead of HOST_KEY_MISMATCH. The entry carries no
+            # evidence and no facts, so the target still fails
+            # closed — only the diagnosis is preserved.
+            result["capabilityResults"] = [
+                {
+                    "ciId": ci_id,
+                    "status": "failed",
+                    "failureKind": kind,
+                    "failureCode": code,
+                    "summary": "driver setup failed: %s" % detail,
+                    "evidenceRefs": [],
+                    "facts": None,
+                }
+            ]
             return self._complete_result(result, evidence, started_at)
         try:
             if time.monotonic() - job_started > self.wall_clock_seconds:

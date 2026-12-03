@@ -762,6 +762,57 @@ receives free-form commands"). Adding a command to the
 allow-list is a deliberate, audited act, not something a
 template author can do by writing a template.
 
+### §7.10 FortiOS templates (issue #17, v0, EXPERIMENTAL)
+
+FortiOS templates are Molecule-written (there is no ntc
+template for FortiOS `get system status` / `get system
+interface`), version-aware, and platform-associated — never
+reused from IOS-XE/EOS. Version coverage is FortiOS 7.4.x
+only; the templates must refuse untested versions rather
+than parse them wrong (a lifting item for production
+support). Provenance is recorded on the seeded version row:
+"Molecule-written for FortiOS 7.4 output, verified against
+Drones DRN-FGT v7.4.1,build2463 (emulator only); not
+ntc-templates". Bodies are byte-identical between the worker
+constants (`textfsm_parse.py`) and the v21 seed rows, with
+matching SHA-256 hashes (status
+`7f95f2fe17202489884c73859beda95b3b835dd3394d523290aadd71e1faee35`,
+interface
+`c653a6f131446d7336f6e77311041118087b2242bff8bb458f940f8e261e32b2`).
+
+- **`get_system_status`** (`get system status`, builtin v1):
+  11 Values (all rules `Continue`, one row recorded at
+  end-of-input — the same shape as the ntc `show version`
+  templates). Captures model, version, serial, hostname,
+  operation mode, current virtual domain, max virtual
+  domains, virtual-domains status, VDOM configuration,
+  FIPS-CC mode, HA mode (mode token only) + HA role, branch
+  point, release version, BIOS version. HA rules are ordered
+  role-suffix first, so `Current HA mode: a-a, master` parses
+  to `HA_MODE: a-a`, `HA_ROLE: master`. Volatile fields
+  (system time, uptime, last reboot reason) are never
+  captured. No Value is named `password`/`secret`/`key` —
+  the template passes §7.4 by construction.
+- **`get_system_interface`** (`get system interface`,
+  builtin v1): one row per interface (name, mode, ip,
+  netmask, status, type, mtu, configured speed, allowaccess,
+  role). The `speed` Value is optional in the base rule (an
+  interface without a speed still parses, `SPEED` empty);
+  `allowaccess` and `role` are optional per record (port3
+  has no `allowaccess` on the lab device). The `speed`
+  captured is the CONFIGURED speed (`set speed` value) —
+  see Relay Design §4.6.
+
+The seeded pack that exercises them is
+`fortios-device-health` (Appendix B). The FortiOS
+allow-list rows are the three check commands (`get system
+status`, `get system interface`, `show full-configuration`).
+Parser agreement: the worker's regex facts parsers and
+these TextFSM templates are asserted to agree on the same
+fixtures (model/serial/version/HA mode; interface
+name/status/speed), so a precheck cannot pass while the
+identity gate fails on the same bytes.
+
 ## §8 — Authoring
 
 ### §8.1 Dual editor
@@ -1154,6 +1205,112 @@ pack carries one more check: `count(lines matching
 > and the `passwords` template has a bare-password rule for
 > `line vty` sections; the `warn` line matcher stays as written.
 > This appendix's text is otherwise unchanged.
+
+## Appendix B — FortiOS device-health pack (issue #17, v0)
+
+The minimal v0 check pack for FortiOS (migration v21,
+`pack_fortios-device-health`, `change_type: "device-health"`,
+platform `fortios`, v1, published). Scope is deliberately
+minimal (review condition 9): connectivity/identity, HA
+state, resource status — inventory + reachability collects
+only. No admin-hardening pack, no per-VDOM checks, no apply
+path. Verified live against the Drones DRN-FGT (precheck
+verdict `pass`, 5 pre results, fortios templates only —
+§14.3 live test 48/0).
+
+```yaml
+id: fortios-device-health
+name: FortiOS device health — identity, HA/operation state, interfaces up
+platform: fortios
+version: 1
+
+parameters: []
+
+pre:
+  - name: login-works
+    collect: reachability
+    assert: auth == true
+    on_fail: block
+
+  - name: identity-present
+    collect: inventory
+    parse: get_system_status
+    assert:
+      test: all_rows
+      expect:
+        field: serial
+        op: exists
+        value: true
+    on_fail: block
+
+  - name: operation-mode-known
+    collect: inventory
+    parse: get_system_status
+    assert: every record.operation_mode in ["NAT", "Transparent"]
+    on_fail: block
+
+  - name: ha-mode-known
+    collect: inventory
+    parse: get_system_status
+    assert: every record.ha_mode in ["standalone", "a-p", "a-a"]
+    on_fail: block
+
+  - name: interfaces-up
+    collect: inventory
+    parse: get_system_interface
+    assert:
+      test: count
+      where:
+        status: ^up$
+      op: gte
+      value: 1
+    on_fail: block
+
+post:
+  - name: login-still-works
+    collect: reachability
+    assert: auth == true
+    on_fail: halt
+
+  - name: identity-still-present
+    collect: inventory
+    parse: get_system_status
+    assert:
+      test: all_rows
+      expect:
+        field: serial
+        op: exists
+        value: true
+    on_fail: halt
+```
+
+Notes, all decided at review (2026-12-04):
+
+- The `ha-mode-known` domain applies to the PARSED mode
+  token (`standalone` | `a-p` | `a-a`), not the raw field —
+  the raw `Current HA mode` value carries a `, master` /
+  `, backup` role suffix on clustered units, which the
+  template captures separately as `HA_ROLE` (§7.10). The
+  domain must be verified against real HA hardware before
+  production use (false-failure risk, not unsafe passage).
+- `interfaces-up` uses the object count form (`{"test":
+  "count", "where": {"status": "^up$"}, "op": "gte",
+  "value": 1}`) — the string form `count(...) >= 1` is NOT
+  valid assert DSL (`parse_count_tail` supports only `== N`
+  or `in [a, b]`). The lower bound is `>= 1` with NO upper
+  ceiling: a `[1, 100]` ceiling was a real-device
+  false-failure (a FortiGate with >100 up VLAN interfaces).
+- The `identity-present` object `all_rows` assert passes
+  vacuously over zero rows in the evaluator (the loop never
+  runs) — but the pack still cannot pass with a broken
+  template, because `operation-mode-known` /
+  `ha-mode-known` (string `every_record_in`) return
+  UNEVALUATED on zero rows. The hole is noted, not
+  redesigned, in v0.
+- `reachability` for fortios probes with `get system
+  status` (the probe command name is the record's command —
+  the fake worker's synthetic `"reachability"` command name
+  is a pre-existing inconsistency, out of scope for #17).
 
 ## §14 — Build order for Steps 17/18
 

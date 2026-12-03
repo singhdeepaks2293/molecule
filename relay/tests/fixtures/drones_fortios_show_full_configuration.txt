@@ -1,0 +1,149 @@
+config system global
+    set hostname DRN-FGT
+end
+config system interface
+edit "port1"
+    set mode static
+    set ip 10.0.0.1 255.255.255.0
+    set allowaccess ping https ssh
+    set status up
+    set type physical
+    set speed auto
+    set role wan
+    next
+edit "port2"
+    set mode static
+    set ip 10.0.1.1 255.255.255.0
+    set allowaccess ping https ssh
+    set status up
+    set type physical
+    set speed auto
+    set role lan
+    next
+edit "port3"
+    set mode static
+    set status up
+    set type physical
+    set speed auto
+    set role dmz
+    next
+end
+config system console
+    set output standard
+    set login enable
+    set fortiexplorer disable
+end
+config system admin
+edit "admin"
+    set accprofile super_admin
+    set password ENC sha256$drones$9be45b2940e464ce2b28cfb1f4f6b365375fd18cd187936ad3959d02b271d3db
+    set vdom root
+    set wildcard disable
+    set remote-auth disable
+    set force-password-change disable
+    set two-factor disable
+    set accprofile-override disable
+    next
+end
+config system accprofile
+edit "super_admin"
+    set secfabgrp read-write
+    set ftviewgrp read-write
+    set authgrp read-write
+    set sysgrp read-write
+    set netgrp read-write
+    set loggrp read-write
+    set fwgrp read-write
+    set vpngrp read-write
+    set utmgrp read-write
+    set wanoptgrp read-write
+    set wifi read-write
+    set admintimeout-override disable
+    set cli-diagnose disable
+    set cli-get disable
+    set cli-show disable
+    set cli-exec disable
+    set cli-config disable
+    next
+edit "prof_admin"
+    set secfabgrp none
+    set ftviewgrp none
+    set authgrp read
+    set sysgrp read-write
+    set netgrp read-write
+    set loggrp read
+    set fwgrp read
+    set vpngrp none
+    set utmgrp none
+    set wanoptgrp none
+    set wifi none
+    set admintimeout-override disable
+    set cli-diagnose disable
+    set cli-get disable
+    set cli-show disable
+    set cli-exec disable
+    set cli-config disable
+    next
+end
+config user radius
+end
+config user tacacs+
+end
+config user group
+end
+config firewall address
+edit "all"
+    set type ipmask
+    set subnet 0.0.0.0 0.0.0.0
+    set visibility enable
+    next
+end
+config firewall addrgrp
+end
+config firewall service custom
+edit "ALL"
+    set protocol ALL
+    set visibility enable
+    next
+edit "HTTP"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 80
+    set visibility enable
+    next
+edit "HTTPS"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 443
+    set visibility enable
+    next
+edit "DNS"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 53
+    set udp-portrange 53
+    set visibility enable
+    next
+edit "PING"
+    set protocol ICMP
+    set icmptype 8
+    set icmpcode 0
+    set visibility enable
+    next
+edit "FTP"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 21
+    set visibility enable
+    next
+edit "SSH"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 22
+    set visibility enable
+    next
+edit "TELNET"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 23
+    set visibility enable
+    next
+end
+config firewall service group
+end
+config firewall policy
+end

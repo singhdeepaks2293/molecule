@@ -1,0 +1,6 @@
+== [ port1 ]
+name: port1 mode: static ip: 10.0.0.1 255.255.255.0 status: up type: physical mtu: 1500 speed: auto allowaccess: ping https ssh role: wan netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable
+== [ port2 ]
+name: port2 mode: static ip: 10.0.1.1 255.255.255.0 status: up type: physical mtu: 1500 speed: auto allowaccess: ping https ssh role: lan netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable
+== [ port3 ]
+name: port3 mode: static ip: 0.0.0.0 0.0.0.0 status: up type: physical mtu: 1500 speed: auto role: dmz netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable

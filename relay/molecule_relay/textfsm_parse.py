@@ -53,6 +53,67 @@ Start
   ^\\s+password ${TYPE} \\S+ -> Record
 """
 
+# Built-in FortiOS templates (issue #17, v0). Molecule-written for
+# FortiOS 7.4 output, verified against the real Drones DRN-FGT
+# v7.4.1,build2463 output (relay/tests/fixtures/
+# drones_fortios_get_system_status.txt and
+# drones_fortios_get_system_interface.txt, captured live 2026-12-04);
+# not ntc-templates. Coverage is FortiOS 7.4.x only as rendered by
+# DRN-FGT; 7.0/7.2/7.6 are untested. No secret is ever captured:
+# the values are identity/state fields only (same rule as the
+# passwords template). The get_system_status template records its
+# single row at end-of-input (no explicit Record action — the same
+# shape as the ntc-templates show-version template): every rule is
+# Continue, and TextFSM returns the pending row when the input is
+# exhausted. HA_MODE is the mode token only (the raw field carries a
+# ", <role>" suffix on clustered units — "a-a, master"); HA_ROLE is
+# captured separately. In get_system_interface, `speed` is optional
+# (virtual interfaces may not render it) and `allowaccess` may be
+# absent (port3 has none); a name-line with neither allowaccess nor
+# role still records (last rule) with those fields empty.
+BUILTIN_FORTIOS_GET_SYSTEM_STATUS_TEMPLATE = """Value MODEL (\\S+)
+Value VERSION (.+)
+Value SERIAL (\\S+)
+Value HOSTNAME (\\S+)
+Value OPERATION_MODE (\\S+)
+Value VIRTUAL_DOMAIN (\\S+)
+Value HA_MODE ([a-z-]+)
+Value HA_ROLE (\\w+)
+Value RELEASE_VERSION (\\S+)
+Value BIOS_VERSION (\\S+)
+Value FIPS_CC_MODE (\\S+)
+
+Start
+  ^Version:\\s+${MODEL}\\s+${VERSION} -> Continue
+  ^Serial-Number:\\s+${SERIAL} -> Continue
+  ^BIOS version:\\s+${BIOS_VERSION} -> Continue
+  ^Hostname:\\s+${HOSTNAME} -> Continue
+  ^Operation Mode:\\s+${OPERATION_MODE} -> Continue
+  ^Current virtual domain:\\s+${VIRTUAL_DOMAIN} -> Continue
+  ^Current HA mode:\\s+${HA_MODE},\\s+${HA_ROLE} -> Continue
+  ^Current HA mode:\\s+${HA_MODE} -> Continue
+  ^Release Version Information:\\s+${RELEASE_VERSION} -> Continue
+  ^FIPS-CC mode:\\s+${FIPS_CC_MODE} -> Continue
+"""
+
+BUILTIN_FORTIOS_GET_SYSTEM_INTERFACE_TEMPLATE = """Value NAME (\\S+)
+Value MODE (\\S+)
+Value IP_ADDRESS (\\S+)
+Value NETMASK (\\S+)
+Value STATUS (\\S+)
+Value TYPE (\\S+)
+Value MTU (\\d+)
+Value SPEED (\\S+)
+Value ALLOWACCESS (.+?)
+Value ROLE (\\S+)
+
+Start
+  ^name:\\s+${NAME}\\s+mode:\\s+${MODE}\\s+ip:\\s+${IP_ADDRESS}\\s+${NETMASK}\\s+status:\\s+${STATUS}\\s+type:\\s+${TYPE}\\s+mtu:\\s+${MTU}(?:\\s+speed:\\s+${SPEED})? -> Continue
+  ^name:.*allowaccess:\\s+${ALLOWACCESS}\\s+role:\\s+${ROLE} -> Record
+  ^name:.*role:\\s+${ROLE} -> Record
+  ^name: -> Record
+"""
+
 # Compiled-template cache: (template_id, template_version,
 # template_sha256) -> compiled TextFSM object. Keyed by the triple,
 # never by name alone.

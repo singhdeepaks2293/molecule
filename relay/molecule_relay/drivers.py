@@ -38,6 +38,25 @@ from molecule_relay.hostkey import HostKeyMismatch, HostKeyUnavailable, precheck
 DEVICE_TYPE_BY_PLATFORM = {
     "ios-xe": "cisco_ios",
     "eos": "arista_eos",
+    # FortiOS (issue #17, v0, EXPERIMENTAL — Drones emulator only):
+    # Netmiko device_type "fortinet". Session preparation (netmiko
+    # 4.8.0 fortinet_ssh.session_preparation) sends only read commands
+    # against DRN-FGT (verified empirically 2026-12-04, session log
+    # mol-f17/session-prep.log): `get system status | grep Virtual`,
+    # `get system status | grep Version`, `get system console`, then
+    # disable_paging() is a NO-OP because the Drones target defaults
+    # console output to "standard" — no `config system console` /
+    # `set output standard` / `end` is sent. No driver override in v0.
+    # On a real device whose output mode is "more", Netmiko WOULD send
+    # `config system console` / `set output standard` / `end` (and
+    # restore it on cleanup) — a config change the v0 read-only
+    # boundary does not cover; re-validate session prep on hardware
+    # before lifting EXPERIMENTAL (plan §13 criterion 7).
+    # Design note (verified in the Drones FortiGate work): a future
+    # FortiOS apply path must use send_config_set, never
+    # send_command("config …") — plain send_command times out on the
+    # FortiOS prompt change in config mode. No apply path exists in v0.
+    "fortios": "fortinet",
 }
 
 # nornir-netmiko platform map (1.1.0, connections/netmiko.py) maps

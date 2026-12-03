@@ -3223,6 +3223,147 @@ ALTER TABLE relay_jobs ADD COLUMN credential_id TEXT;
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.relay.credential_rotated', 1, 'molecule.relay.credential_rotated/v1', 'Step 17 release: explicit credential rotation', '2026-12-03T00:00:00Z', NULL);
 "#;
 
+/// Migration v21: issue #17 — FortiOS as a Relay platform (v0,
+/// EXPERIMENTAL, Drones emulator only). Pure seeds + one additive
+/// column; no stored-facts migration; no new event types (registry
+/// stays 424). Seeds: 2 builtin FortiOS TextFSM templates + versions
+/// (7.4.x only, as rendered by Drones DRN-FGT), the minimal
+/// fortios-device-health pack v1 (published), 3 allowlist rows, the
+/// fortios device_platform_capabilities row (verified_at NULL,
+/// netconf supported — FortiOS 6.2+ `set netconf enable`, port 830;
+/// the row records device capability only), and the nullable
+/// relays.capabilities_json column for worker capability
+/// advertisement (plan §5.2). The template bodies are the worker
+/// constants in relay/molecule_relay/textfsm_parse.py; the hashes
+/// were computed over the exact seeded bodies by
+/// ~/workspace/mol-f17/gen-v21-sql.py.
+pub const MIGRATION_V21_SQL: &str = r#"-- ITSM Step 17 / issue #17: FortiOS as a Relay platform (v0, EXPERIMENTAL).
+-- Pure seeds + one small additive column; no stored-facts migration.
+-- 2 builtin TextFSM templates + versions (FortiOS 7.4.x only, as rendered
+-- by Drones DRN-FGT v7.4.1,build2463; bodies are the worker constants in
+-- relay/molecule_relay/textfsm_parse.py, hashes computed over the exact
+-- seeded bodies), the minimal fortios-device-health pack v1 (published,
+-- inventory + reachability collects only), 3 allowlist rows, the fortios
+-- device_platform_capabilities row (verified_at NULL), and the nullable
+-- relays.capabilities_json column for worker capability advertisement
+-- (plan §5.2; the local worker's advertisement is surfaced via
+-- relay.health — it has no relays row, so nothing writes this column
+-- in v0; enrolled remote nodes will report it from Step 19).
+ALTER TABLE relays ADD COLUMN capabilities_json TEXT;
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('fortios', 'get system status');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('fortios', 'get system interface');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('fortios', 'show full-configuration');
+INSERT OR IGNORE INTO device_platform_capabilities(platform, dry_run, commit_confirm, config_replace, rollback, candidate_config, netconf, notes, source, verified_at, updated_by, updated_at) VALUES ('fortios', 'not-supported', 'not-supported', 'not-supported', 'not-supported', 'not-supported', 'supported', 'EXPERIMENTAL — Drones emulator only (DRN-FGT v7.4.1,build2463); NOT verified against a physical FortiGate; production support requires real-device verification (issue #17, plan §13). dry_run: no native on-device dry-run/preview on FortiOS (applies on end). commit_confirm: no commit-confirm timer on FortiOS; end commits immediately. config_replace: device-native execute restore config needs a file-transfer path (TFTP/FTP/USB); no CLI-text replace path exists; Drones target does not implement restore (Phase 1). rollback: on-device config revisions exist on real FortiOS but no Relay-exercised restore path exists; Drones target does not implement revision restore. candidate_config: no candidate/commit model on the FortiOS device CLI. netconf: supported (FortiOS 6.2+ exposes a NETCONF server — config system global / set netconf enable, SSH port 830, limited YANG; the row records device capability only — Relay v0 has no NETCONF client). Row declared from vendor documentation + Drones lab target; verified_at is NULL until verified against a lab device.', 'FortiOS 7.4 CLI Reference (config system global / set netconf enable; get system status / get system interface; execute backup config flash); Drones DRN-FGT lab target v7.4.1,build2463', NULL, 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_fortios_get_system_status', 'get_system_status', 'fortios', 'get system status', 'builtin', 'builtin', 1, 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_fortios_get_system_status_v1', 'tmpl_builtin_fortios_get_system_status', 1, 'fortios', 'get system status', 'builtin', 'builtin', 'Value MODEL (\S+)
+Value VERSION (.+)
+Value SERIAL (\S+)
+Value HOSTNAME (\S+)
+Value OPERATION_MODE (\S+)
+Value VIRTUAL_DOMAIN (\S+)
+Value HA_MODE ([a-z-]+)
+Value HA_ROLE (\w+)
+Value RELEASE_VERSION (\S+)
+Value BIOS_VERSION (\S+)
+Value FIPS_CC_MODE (\S+)
+
+Start
+  ^Version:\s+${MODEL}\s+${VERSION} -> Continue
+  ^Serial-Number:\s+${SERIAL} -> Continue
+  ^BIOS version:\s+${BIOS_VERSION} -> Continue
+  ^Hostname:\s+${HOSTNAME} -> Continue
+  ^Operation Mode:\s+${OPERATION_MODE} -> Continue
+  ^Current virtual domain:\s+${VIRTUAL_DOMAIN} -> Continue
+  ^Current HA mode:\s+${HA_MODE},\s+${HA_ROLE} -> Continue
+  ^Current HA mode:\s+${HA_MODE} -> Continue
+  ^Release Version Information:\s+${RELEASE_VERSION} -> Continue
+  ^FIPS-CC mode:\s+${FIPS_CC_MODE} -> Continue
+', '7f95f2fe17202489884c73859beda95b3b835dd3394d523290aadd71e1faee35', 'Molecule-written for FortiOS 7.4 output, verified against Drones DRN-FGT v7.4.1,build2463 (emulator only); not ntc-templates', NULL, 0, 'published', 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_fortios_get_system_interface', 'get_system_interface', 'fortios', 'get system interface', 'builtin', 'builtin', 1, 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_fortios_get_system_interface_v1', 'tmpl_builtin_fortios_get_system_interface', 1, 'fortios', 'get system interface', 'builtin', 'builtin', 'Value NAME (\S+)
+Value MODE (\S+)
+Value IP_ADDRESS (\S+)
+Value NETMASK (\S+)
+Value STATUS (\S+)
+Value TYPE (\S+)
+Value MTU (\d+)
+Value SPEED (\S+)
+Value ALLOWACCESS (.+?)
+Value ROLE (\S+)
+
+Start
+  ^name:\s+${NAME}\s+mode:\s+${MODE}\s+ip:\s+${IP_ADDRESS}\s+${NETMASK}\s+status:\s+${STATUS}\s+type:\s+${TYPE}\s+mtu:\s+${MTU}(?:\s+speed:\s+${SPEED})? -> Continue
+  ^name:.*allowaccess:\s+${ALLOWACCESS}\s+role:\s+${ROLE} -> Record
+  ^name:.*role:\s+${ROLE} -> Record
+  ^name: -> Record
+', 'c653a6f131446d7336f6e77311041118087b2242bff8bb458f940f8e261e32b2', 'Molecule-written for FortiOS 7.4 output, verified against Drones DRN-FGT v7.4.1,build2463 (emulator only); not ntc-templates', NULL, 0, 'published', 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO check_packs(id, name, change_type, platform, current_version, created_by, created_at) VALUES ('pack_fortios-device-health', 'fortios-device-health', 'device-health', 'fortios', 1, 'migration-v21', '2026-12-04T00:00:00Z');
+INSERT OR IGNORE INTO check_pack_versions(id, pack_id, version, parameters_json, pre_json, post_json, source_yaml, created_by, created_at, status) VALUES ('packver_fortios-device-health_v1', 'pack_fortios-device-health', 1, '[]', '[{"name":"login-works","collect":"reachability","assert":"auth == true","on_fail":"block"},{"name":"identity-present","collect":"inventory","parse":"get_system_status","assert":{"test":"all_rows","expect":{"field":"serial","op":"exists","value":true}},"on_fail":"block"},{"name":"operation-mode-known","collect":"inventory","parse":"get_system_status","assert":"every record.operation_mode in [\"NAT\", \"Transparent\"]","on_fail":"block"},{"name":"ha-mode-known","collect":"inventory","parse":"get_system_status","assert":"every record.ha_mode in [\"standalone\", \"a-p\", \"a-a\"]","on_fail":"block"},{"name":"interfaces-up","collect":"inventory","parse":"get_system_interface","assert":{"test":"count","where":{"status":"^up$"},"op":"gte","value":1},"on_fail":"block"}]', '[{"name":"login-still-works","collect":"reachability","assert":"auth == true","on_fail":"halt"},{"name":"identity-still-present","collect":"inventory","parse":"get_system_status","assert":{"test":"all_rows","expect":{"field":"serial","op":"exists","value":true}},"on_fail":"halt"}]', 'id: fortios-device-health
+name: FortiOS device health — identity, HA/operation state, interfaces up
+platform: fortios
+version: 1
+
+parameters: []
+
+pre:
+  - name: login-works
+    collect: reachability
+    assert: auth == true
+    on_fail: block
+
+  - name: identity-present
+    collect: inventory
+    parse: get_system_status
+    assert:
+      test: all_rows
+      expect:
+        field: serial
+        op: exists
+        value: true
+    on_fail: block
+
+  - name: operation-mode-known
+    collect: inventory
+    parse: get_system_status
+    assert: every record.operation_mode in ["NAT", "Transparent"]
+    on_fail: block
+
+  - name: ha-mode-known
+    collect: inventory
+    parse: get_system_status
+    assert: every record.ha_mode in ["standalone", "a-p", "a-a"]
+    on_fail: block
+
+  - name: interfaces-up
+    collect: inventory
+    parse: get_system_interface
+    assert:
+      test: count
+      where:
+        status: ^up$
+      op: gte
+      value: 1
+    on_fail: block
+
+post:
+  - name: login-still-works
+    collect: reachability
+    assert: auth == true
+    on_fail: halt
+
+  - name: identity-still-present
+    collect: inventory
+    parse: get_system_status
+    assert:
+      test: all_rows
+      expect:
+        field: serial
+        op: exists
+        value: true
+    on_fail: halt
+', 'migration-v21', '2026-12-04T00:00:00Z', 'published');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -3325,6 +3466,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 20,
         description: "Step 17 release: explicit credential rotation — device_credentials gains superseded_by / revoked_at / superseded_at, relay_jobs gains credential_id (nullable, no backfill), molecule.relay.credential_rotated v1 registered. No new permission (relay:manage covers relay.device.rotateCredential).",
         sql: MIGRATION_V20_SQL,
+    },
+    Migration {
+        version: 21,
+        description: "Issue #17: FortiOS as a Relay platform (v0, EXPERIMENTAL — Drones emulator only) — 2 builtin FortiOS TextFSM templates + versions (7.4.x, Drones DRN-FGT), fortios-device-health pack v1 (published), 3 allowlist rows, fortios device_platform_capabilities row (verified_at NULL), relays.capabilities_json TEXT (nullable) for worker capability advertisement. No new event types.",
+        sql: MIGRATION_V21_SQL,
     },
 ];
 
@@ -3527,15 +3673,15 @@ mod tests {
 
     #[test]
     fn v17_adds_kafka_expansion_registry_and_envelope_columns() {
-        // Fresh DB: v20 is now the latest migration, so this test
+        // Fresh DB: v21 is now the latest migration, so this test
         // asserts the v17 effects against the full run — the 181 §4
         // event types are registered (185 proposed minus the 4 audit
         // drops), the 4 dropped names are absent, and the outbox gains
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&20));
-        assert_eq!(latest_version(), 20);
+        assert_eq!(applied.last(), Some(&21));
+        assert_eq!(latest_version(), 21);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
@@ -3624,14 +3770,15 @@ mod tests {
 
     #[test]
     fn v20_adds_credential_rotation_columns_and_event() {
-        // Fresh DB: v20 is the latest migration. The three
+        // Fresh DB: v21 is now the latest migration, so this test
+        // asserts the v20 effects against the full run. The three
         // device_credentials lineage columns and relay_jobs.
         // credential_id are all nullable with no backfill, and
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&20));
-        assert_eq!(latest_version(), 20);
+        assert_eq!(applied.last(), Some(&21));
+        assert_eq!(latest_version(), 21);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -3798,7 +3945,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![16, 17, 18, 19, 20]);
+        assert_eq!(applied, vec![16, 17, 18, 19, 20, 21]);
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
                 r.get(0)
@@ -3807,7 +3954,7 @@ mod tests {
         assert_eq!(status, "active");
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 
@@ -3831,7 +3978,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15, 16, 17, 18, 19, 20]);
+        assert_eq!(applied, vec![15, 16, 17, 18, 19, 20, 21]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -3852,7 +3999,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 
@@ -3862,13 +4009,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
-        assert_eq!(latest_version(), 20);
+        assert_eq!(latest_version(), 21);
         for t in [
             "users",
             "roles",
@@ -4051,7 +4198,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -4105,11 +4252,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         let title: String = conn
             .query_row(
@@ -4139,11 +4286,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         let title: String = conn
             .query_row(
@@ -4181,11 +4328,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -4238,11 +4385,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         let title: String = conn
             .query_row(
@@ -4294,11 +4441,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -4384,11 +4531,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         for t in [
             "search_documents",
@@ -4504,10 +4651,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        assert_eq!(
+            applied,
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         for t in [
             "integration_adapters",
@@ -4604,10 +4754,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        assert_eq!(
+            applied,
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         for key in [
             "servicenow",
@@ -4699,10 +4852,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -4841,7 +4994,7 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=20).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=21).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -4918,23 +5071,24 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 21, not 20 — v20 is the
-        // real credential-rotation migration (MIGRATIONS[19]), so
-        // reusing 20 would collide with its recorded checksum instead
-        // of exercising the abort path. (v19 is the real Checks
-        // migration, MIGRATIONS[18]; v18 is the real Relay migration,
+        // NOTE: the throwaway version here is 22, not 21 — v21 is the
+        // real FortiOS migration (MIGRATIONS[20]), so reusing 21 would
+        // collide with its recorded checksum instead of exercising the
+        // abort path. (v20 is the real credential-rotation migration,
+        // MIGRATIONS[19]; v19 is the real Checks migration,
+        // MIGRATIONS[18]; v18 is the real Relay migration,
         // MIGRATIONS[17]; v17 is the real Kafka-expansion migration,
         // MIGRATIONS[16].)
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 21,
+            version: 22,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -4958,25 +5112,27 @@ mod tests {
             MIGRATIONS[16],
             MIGRATIONS[17],
             MIGRATIONS[18],
+            MIGRATIONS[19],
+            MIGRATIONS[20],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v21") && msg.contains("rolled back"),
+            msg.contains("migration v22") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v21, no partial objects, v1-v20 untouched.
-        // (The failed v21 is NOT recorded: applied stays [1..20].)
+        // Clean abort: no record for v22, no partial objects, v1-v21 untouched.
+        // (The failed v22 is NOT recorded: applied stays [1..21].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 21,
+            version: 22,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -4991,11 +5147,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![21]);
+        assert_eq!(applied, vec![22]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
         );
     }
 
@@ -5016,7 +5172,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 

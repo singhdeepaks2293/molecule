@@ -27,10 +27,34 @@ from typing import Any, Iterable, Optional, TextIO
 
 REDACTED = "[REDACTED]"
 
-# (pattern name, compiled regex). Order matters only for reporting:
-# the first matching pattern name is recorded per span; scrubbing
-# replaces every match of every pattern.
+# (pattern name, compiled regex). Order matters: the first matching
+# pattern name is recorded per span, AND scrubbing applies patterns
+# in list order — a FortiOS span must be matched by the FortiOS
+# pattern BEFORE the generic assignment patterns see it (below).
 SECRET_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    (
+        "fortios-set-secret",
+        # FortiOS config form: "set <key> [ENC] <value>". The value
+        # may carry a TYPE TOKEN (ENC) between the key and the secret,
+        # which the generic password/secret-assignment patterns match
+        # as the value and leave the hash visible — verified on the
+        # real Drones config: `set password ENC sha256$drones$…`
+        # kept the hash (issue #17, plan §6, review finding 1). This
+        # FortiOS-anchored pattern runs FIRST so the whole span — key
+        # + optional type token + value — is replaced. Keys (plan §6):
+        # password, secret (RADIUS/TACACS+ shared secrets under
+        # `config user radius` / `config user tacacs+`), preshared-key
+        # / psksecret, private-key, community (SNMP), auth-password /
+        # priv-password (SNMPv3), key (IPsec / misc). A benign line
+        # such as `set force-password-change disable` does not match
+        # (the key must follow `set ` immediately, then whitespace +
+        # a value). The generic one-token gap is NOT fixed here: the
+        # same class of gap is pre-existing for EOS (`secret sha512
+        # <hash>`) and belongs to its own issue — see the #17 handoff.
+        re.compile(
+            r"(?i)\bset\s+(password|secret|preshared-key|psksecret|private-key|community|auth-password|priv-password|key)(\s+\S+)?\s+\S+"
+        ),
+    ),
     (
         "pem-private-key",
         re.compile(

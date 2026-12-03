@@ -2413,3 +2413,560 @@ fn compare_baseline_vendor_incompatible_skips_vendor_specific() {
         "vendor-specific must not be compared across vendors: {fields:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FortiOS as a distinct Relay platform (issue #17, migration v21):
+// capabilities, commands, templates, pack, parsing. The platform is
+// EXPERIMENTAL until a physical FortiGate test passes against a
+// recorded FortiOS version (plan §13); the fake worker emulates the
+// Drones DRN-FGT v7.4.1 outputs here, and the live Drones test is
+// the separate §14.3 evidence. Read-only only: no apply path exists
+// in v0, and submit refuses it before any job row is created.
+// ---------------------------------------------------------------------------
+
+/// A fortios lab target, mirroring `lab_target` but with platform
+/// facts fortios / 7.4.1 and a pre-set placeholder identity the job
+/// must replace from the device.
+fn fortios_lab_target(
+    rpc: &mut Rpc,
+    admin: &str,
+    op: &str,
+    name: &str,
+    address: &str,
+) -> LabTarget {
+    let ci = make_ci(rpc, op, "switch", name, json!({"managementIp": address}));
+    let ci_id = ci["id"].as_str().unwrap().to_string();
+    let group = rpc.ok(
+        "relay.group.create",
+        json!({"sessionId": admin, "name": format!("lab-{name}"), "rolloutStage": "canary", "labOnly": true}),
+    );
+    let group_id = group["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.group.addMember",
+        json!({"sessionId": admin, "groupId": group_id, "ciId": ci_id}),
+    );
+    let endpoint = rpc.ok(
+        "relay.endpoint.create",
+        json!({"sessionId": admin, "ciId": ci_id, "kind": "ssh", "address": address, "port": 22, "transport": "ssh", "isPrimary": true}),
+    );
+    let endpoint_id = endpoint["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.device.setPlatformFacts",
+        json!({"sessionId": admin, "ciId": ci_id, "platform": "fortios", "platformVersion": "7.4.1", "model": "PRE-SET-MODEL", "serial": "PRE-SET-SERIAL", "source": "manual", "confidence": "unverified"}),
+    );
+    let cred = rpc.ok(
+        "relay.device.setCredential",
+        json!({"sessionId": admin, "ciId": ci_id, "endpointId": endpoint_id, "kind": "password", "privilege": "read-only", "username": "labuser", "value": "lab-secret-password"}),
+    );
+    let credential_id = cred["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "relay.hostkey.trust",
+        json!({"sessionId": admin, "host": address, "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "endpointId": endpoint_id}),
+    );
+    LabTarget {
+        ci_id,
+        group_id,
+        endpoint_id,
+        credential_id,
+    }
+}
+
+/// The fake worker in fortios mode (FAKE_WORKER_PLATFORM=fortios):
+/// it emulates DRN-FGT v7.4.1 and advertises all three platforms.
+fn fortios_rpc() -> Rpc {
+    Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_PLATFORM".to_string(),
+        "fortios".to_string(),
+    )])
+}
+
+/// A three-layer fortios facts object for seeding, mirroring the
+/// shape the worker builds (plan §3.2): common identity, Fortinet
+/// vendor_specific with the configured `speed` on each interface
+/// row, source.vdom_scope "global-only".
+fn three_layer_facts_fortios() -> Value {
+    json!({
+        "schema_version": 1,
+        "vendor": "fortinet",
+        "platform": "fortios",
+        "common": {
+            "model": "DRN-FGT",
+            "serial_number": "DRN-FGT-000001",
+            "os_version": "v7.4.1,build2463,230830 (GA.F)",
+            "hostname": "DRN-FGT",
+            "interfaces": [
+                {"name": "port1", "ip_address": "10.0.0.1", "status": "up", "protocol": ""},
+                {"name": "port2", "ip_address": "10.0.1.1", "status": "up", "protocol": ""},
+                {"name": "port3", "ip_address": "0.0.0.0", "status": "up", "protocol": ""},
+            ],
+            "management_addresses": ["10.0.0.1", "10.0.1.1"],
+            "hardware_inventory": [{"model": "DRN-FGT", "serial_number": "DRN-FGT-000001"}],
+            "software_inventory": [{"name": "fortios", "version": "v7.4.1,build2463,230830 (GA.F)"}],
+        },
+        "vendor_specific": {"fortinet": {"fortios": {
+            "get_system_status": {
+                "operation_mode": "NAT",
+                "current_virtual_domain": "root",
+                "max_virtual_domains": "10",
+                "virtual_domains_status": "1 in NAT mode, 0 in TP mode",
+                "virtual_domain_configuration": "disable",
+                "fips_cc_mode": "disable",
+                "ha_mode": "standalone",
+                "branch_point": "2463",
+                "release_version": "7.4.1",
+                "bios_version": "05000000",
+            },
+            "get_system_interface": [
+                {"name": "port1", "mode": "static", "type": "physical", "mtu": "1500", "speed": "auto", "role": "wan", "allowaccess": "ping https ssh"},
+                {"name": "port2", "mode": "static", "type": "physical", "mtu": "1500", "speed": "auto", "role": "lan", "allowaccess": "ping https ssh"},
+                {"name": "port3", "mode": "static", "type": "physical", "mtu": "1500", "speed": "auto", "role": "dmz", "allowaccess": ""},
+            ],
+        }}},
+        "source": {
+            "collection_method": "ssh",
+            "commands": ["get system status", "get system interface"],
+            "vdom_scope": "global-only",
+            "raw_inventory": {},
+        },
+    })
+}
+
+fn job_count(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM relay_jobs", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn fortios_inventory_collect_stores_three_layer_facts_and_baseline_eligible() {
+    let mut rpc = fortios_rpc();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-01", "10.0.99.61");
+
+    // Health before any job: no advertisement yet (the worker has
+    // not started), so capabilities are null, never invented.
+    let health = rpc.ok("relay.health", json!({"sessionId": admin}));
+    assert_eq!(health["worker"]["state"], "stopped");
+    assert!(health["worker"]["capabilities"].is_null());
+    assert!(health["worker"]["workerVersion"].is_null());
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "fgt-1-a");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    // Health after the job: the worker advertises, for this launch,
+    // with its build version — fortios included.
+    let health = rpc.ok("relay.health", json!({"sessionId": admin}));
+    assert_eq!(health["worker"]["state"], "running");
+    assert_eq!(health["worker"]["workerVersion"], "0.1.0-fake");
+    let caps = &health["worker"]["capabilities"];
+    // The advertised set is the same read-only lab set as ios-xe /
+    // eos — including `config.diff`, which the worker can run but
+    // the engine never dispatches in Step 17 (it needs a plan —
+    // Step 18). That asymmetry is pre-existing, not a FortiOS
+    // invention; submit still refuses config.diff at step 1.
+    assert_eq!(
+        caps["fortios"].as_array().unwrap(),
+        &vec![
+            json!("config.backup"),
+            json!("config.diff"),
+            json!("config.fetch"),
+            json!("inventory.collect"),
+            json!("precheck.run"),
+        ]
+    );
+    assert!(health["worker"]["advertisementError"].is_null());
+
+    // Stored facts: the §3.2 three-layer shape, Fortinet-specific
+    // fields namespaced, source + vdom_scope retained.
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["status"], "completed");
+    let stored = &targets[0]["facts"];
+    assert_eq!(stored["schema_version"], 1);
+    assert_eq!(stored["vendor"], "fortinet");
+    assert_eq!(stored["platform"], "fortios");
+    assert_eq!(stored["common"]["model"], "DRN-FGT");
+    // The fake worker's serial is a fake value (FAKE-FGT-001, same
+    // convention as ios-xe's FAKE-SERIAL-001) — the live test uses
+    // the real DRN-FGT-000001.
+    assert_eq!(stored["common"]["serial_number"], "FAKE-FGT-001");
+    assert_eq!(
+        stored["common"]["os_version"],
+        "v7.4.1,build2463,230830 (GA.F)"
+    );
+    assert_eq!(stored["common"]["hostname"], "DRN-FGT");
+    // management_addresses: every assigned L3 address except
+    // "unassigned" and "0.0.0.0" — port3's 0.0.0.0 is excluded.
+    assert_eq!(
+        stored["common"]["management_addresses"],
+        json!(["10.0.0.1", "10.0.1.1"])
+    );
+    assert_eq!(stored["common"]["interfaces"][2]["ip_address"], "0.0.0.0");
+    let vs = &stored["vendor_specific"]["fortinet"]["fortios"];
+    assert_eq!(vs["get_system_status"]["operation_mode"], "NAT");
+    assert_eq!(vs["get_system_status"]["ha_mode"], "standalone");
+    assert_eq!(vs["get_system_status"]["current_virtual_domain"], "root");
+    assert_eq!(
+        vs["get_system_status"]["virtual_domain_configuration"],
+        "disable"
+    );
+    // Configured speed (finding 4): present in both the template
+    // rows and the §3.2 example, so a link renegotiation on real
+    // hardware cannot become false drift.
+    assert_eq!(vs["get_system_interface"][0]["speed"], "auto");
+    assert_eq!(vs["get_system_interface"][2]["allowaccess"], "");
+    assert_eq!(stored["source"]["vdom_scope"], "global-only");
+    assert_eq!(
+        stored["source"]["commands"],
+        json!(["get system status", "get system interface"])
+    );
+
+    // device_platform_facts was written from the device.
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["platform"], "fortios");
+    assert_eq!(
+        facts["facts"]["platformVersion"],
+        "v7.4.1,build2463,230830 (GA.F)"
+    );
+    assert_eq!(facts["facts"]["model"], "DRN-FGT");
+    assert_eq!(facts["facts"]["serial"], "FAKE-FGT-001");
+    assert_eq!(facts["facts"]["source"], "inventory.collect");
+
+    // Baseline: eligible, matches, vendor-specific compared.
+    let compared = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(compared["baselineId"], job_id);
+    assert_eq!(compared["eligible"], true);
+    assert_eq!(compared["matches"], true);
+    assert_eq!(compared["vendorSpecificCompared"], true);
+    assert_eq!(compared["differences"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn fortios_compare_baseline_cross_platform_skips_vendor_specific() {
+    // Seeded fortios baseline (job A) + a newer EOS inventory (job
+    // B) with EOS stored facts: the explicit older fortios baseline
+    // is eligible, the common fields differ (drift), but the
+    // vendor-specific facts are NOT compared across platforms.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-fgt-xplat", "10.0.99.62");
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-facts-fgt-a",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, three_layer_facts_fortios(), json!([]))]}),
+        &ts_plus(0),
+        None,
+        None,
+    );
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-facts-eos-b",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, three_layer_facts("arista", "eos", "DRN-7050X", "DRN7050X000001"), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    db.execute(
+        "UPDATE device_platform_facts SET platform = 'eos', platform_version = '17.12.1', model = 'DRN-7050X', serial_from_device = 'DRN7050X000001' WHERE ci_id = ?1",
+        params![lab.ci_id],
+    )
+    .unwrap();
+    drop(db);
+
+    // Default: newest eligible baseline is the EOS job, matching.
+    let current = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(current["baselineId"], "job-seed-facts-eos-b");
+    assert_eq!(current["eligible"], true);
+    assert_eq!(current["matches"], true);
+    assert_eq!(current["vendorSpecificCompared"], true);
+
+    // Explicit fortios baseline against EOS current facts.
+    let drifted = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "baselineId": "job-seed-facts-fgt-a"}),
+    );
+    assert_eq!(drifted["baselineId"], "job-seed-facts-fgt-a");
+    assert_eq!(drifted["eligible"], true);
+    assert_eq!(drifted["matches"], false);
+    assert_eq!(drifted["vendorSpecificCompared"], false);
+    let fields: Vec<&str> = drifted["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["field"].as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"model"), "differences: {fields:?}");
+    assert!(fields.contains(&"serial"), "differences: {fields:?}");
+    assert!(
+        fields.iter().all(|f| !f.starts_with("vendor_specific")),
+        "vendor-specific must not be compared across platforms: {fields:?}"
+    );
+}
+
+#[test]
+fn fortios_submit_validation_refuses_apply_and_unknown_platform() {
+    let mut rpc = fortios_rpc();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-02", "10.0.99.63");
+    let before = job_count(&rpc.db());
+
+    // config.apply is not dispatched at all (v0 has no apply path):
+    // refused at step 1, before any job row is created.
+    let (code, msg) = rpc.err(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "config.apply", "targetCiId": lab.ci_id, "groupId": lab.group_id}),
+    );
+    assert_eq!(code, "UNSUPPORTED_CAPABILITY");
+    assert!(msg.contains("not dispatched"), "unexpected message: {msg}");
+    assert_eq!(
+        job_count(&rpc.db()),
+        before,
+        "refused submit must not create a job row"
+    );
+
+    // An unknown platform is refused at the advertisement check
+    // (step 9b), naming the platform — also with no job row.
+    let junos = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-03", "10.0.99.64");
+    rpc.ok(
+        "relay.device.setPlatformFacts",
+        json!({"sessionId": admin, "ciId": junos.ci_id, "platform": "junos", "platformVersion": "23.4", "model": "SRX", "serial": "JNPR-1", "source": "manual", "confidence": "unverified"}),
+    );
+    let (code, msg) = rpc.err(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": junos.ci_id, "groupId": junos.group_id}),
+    );
+    assert_eq!(code, "UNSUPPORTED_CAPABILITY");
+    assert!(
+        msg.contains("not supported on platform 'junos'"),
+        "unexpected message: {msg}"
+    );
+    assert_eq!(
+        job_count(&rpc.db()),
+        before,
+        "refused submit must not create a job row"
+    );
+
+    // And the fortios target itself still submits fine afterwards.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "fgt-3-a");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+}
+
+#[test]
+fn fortios_node_capabilities_from_stored_advertisement() {
+    // relay.node.get reports the enrolled node's stored
+    // advertisement (v21 relays.capabilities_json), flattened to
+    // the sorted unique list the RelayNode contract carries — and
+    // empty, never invented, when nothing was ever advertised.
+    let mut rpc = fortios_rpc();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-04", "10.0.99.65");
+
+    let node = rpc.ok(
+        "relay.node.register",
+        json!({"sessionId": admin, "groupId": lab.group_id, "displayName": "fgt-node-01", "version": "0.1.0-fake"}),
+    );
+    let node_id = node["id"].as_str().unwrap().to_string();
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": node_id}),
+    );
+    assert_eq!(got["capabilities"], json!([]));
+
+    // Nothing in v0 writes the column; a stored advertisement (as
+    // a future remote node would carry) is flattened on read.
+    let db = rpc.db();
+    db.execute(
+        "UPDATE relays SET capabilities_json = ?1 WHERE id = ?2",
+        params![
+            serde_json::to_string(&json!({
+                "fortios": ["inventory.collect", "config.fetch"],
+                "ios-xe": ["inventory.collect"],
+            }))
+            .unwrap(),
+            node_id
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": node_id}),
+    );
+    assert_eq!(
+        got["capabilities"],
+        json!(["config.fetch", "inventory.collect"])
+    );
+
+    // An unparseable stored value fails closed to empty, never to
+    // an invented capability set.
+    let db = rpc.db();
+    db.execute(
+        "UPDATE relays SET capabilities_json = 'not-json{' WHERE id = ?1",
+        params![node_id],
+    )
+    .unwrap();
+    drop(db);
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": node_id}),
+    );
+    assert_eq!(got["capabilities"], json!([]));
+}
+
+#[test]
+fn fortios_malformed_facts_fail_closed() {
+    // A three-layer object with an unknown schema_version is not a
+    // usable snapshot — same fail-closed path as ios-xe, distinct
+    // code, and the pre-set placeholder facts stand.
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        ("FAKE_WORKER_PLATFORM".to_string(), "fortios".to_string()),
+        (
+            "FAKE_WORKER_FACTS_SHAPE".to_string(),
+            "malformed".to_string(),
+        ),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-05", "10.0.99.66");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "fgt-5-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "FACTS_INVALID");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let target = &detail["targets"].as_array().unwrap()[0];
+    assert_eq!(target["status"], "failed");
+    assert_eq!(target["failureCode"], "FACTS_INVALID");
+    assert!(target["facts"].is_null());
+
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["facts"]["model"], "PRE-SET-MODEL");
+    assert_eq!(facts["facts"]["serial"], "PRE-SET-SERIAL");
+
+    let (_code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert!(
+        msg.contains("No eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+}
+
+#[test]
+fn fortios_config_fetch_and_backup_complete() {
+    // Read-only config jobs against the fortios target complete
+    // with evidence; the backup is the review-approved flash-write
+    // exception (execute backup config flash molecule-backup.conf),
+    // exercised live against the Drones FortiGate in §14.3.
+    let mut rpc = fortios_rpc();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = fortios_lab_target(&mut rpc, &admin, &op, "fgt-lab-06", "10.0.99.67");
+
+    let fetch = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "config.fetch", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "fgt-6-fetch"}),
+    );
+    assert_eq!(fetch["state"], "closed");
+    assert!(fetch["failureCode"].is_null());
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": fetch["jobId"].as_str().unwrap()}),
+    );
+    // evidenceRefs are evidence ID strings; resolve one and check
+    // the stored bytes hash == the reported sha256.
+    let refs = detail["targets"][0]["evidenceRefs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1);
+    let ev = rpc.ok(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": refs[0].as_str().unwrap()}),
+    );
+    let content = ev["content"].as_str().unwrap();
+    assert!(
+        content.contains("config.fetch"),
+        "unexpected content: {content}"
+    );
+    assert_eq!(
+        sha256_hex(content.as_bytes()),
+        ev["sha256"].as_str().unwrap(),
+        "API content hash must match"
+    );
+    // The worker's config details pass through to the stored
+    // outcome (hashes + flags — no raw config text, no secrets):
+    // runningSha256 is the evidence sha, startup is null for
+    // fortios (no startup-config), isBackup false.
+    assert_eq!(
+        detail["targets"][0]["details"]["runningSha256"],
+        ev["sha256"]
+    );
+    assert_eq!(detail["targets"][0]["details"]["isBackup"], false);
+    assert!(detail["targets"][0]["details"]["startupSha256"].is_null());
+
+    let backup = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "config.backup", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "fgt-6-backup"}),
+    );
+    assert_eq!(backup["state"], "closed");
+    assert!(backup["failureCode"].is_null());
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": backup["jobId"].as_str().unwrap()}),
+    );
+    let refs = detail["targets"][0]["evidenceRefs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1);
+    let ev = rpc.ok(
+        "relay.evidence.get",
+        json!({"sessionId": admin, "evidenceId": refs[0].as_str().unwrap()}),
+    );
+    let content = ev["content"].as_str().unwrap();
+    assert!(
+        content.contains("config.backup"),
+        "unexpected content: {content}"
+    );
+    assert_eq!(
+        sha256_hex(content.as_bytes()),
+        ev["sha256"].as_str().unwrap(),
+        "API content hash must match"
+    );
+    // Backup details: the fixed device filename + the device's
+    // confirmation line, and backupSha256 == the evidence sha.
+    assert_eq!(detail["targets"][0]["details"]["isBackup"], true);
+    assert_eq!(
+        detail["targets"][0]["details"]["backupSha256"],
+        ev["sha256"]
+    );
+    assert_eq!(
+        detail["targets"][0]["details"]["deviceBackupFile"],
+        "molecule-backup.conf"
+    );
+    assert_eq!(
+        detail["targets"][0]["details"]["deviceBackupConfirmation"],
+        "Configuration saved to flash:molecule-backup.conf."
+    );
+}

@@ -54,13 +54,42 @@ PROTOCOL = "molecule.relay/1"
 # The real worker's capability table for ios-xe (Relay Design §3 /
 # relay/molecule_relay/envelope.py CAPABILITIES_BY_PLATFORM). The
 # fake worker knows ios-xe only — the integration tests use ios-xe.
+# Issue #17: the fake worker also advertises + serves eos and
+# fortios (the same read-only lab set as the real worker), so the
+# engine's submit-time advertisement validation (plan §5.2) is
+# exercised for real — a fake worker that never advertised would
+# make every submit fail closed. FAKE_WORKER_PLATFORM selects the
+# platform the fake worker emulates for facts + canned outputs
+# ("ios-xe" default, "fortios" for the FortiOS engine tests); the
+# advertised set always covers all three platforms, exactly like
+# the real worker's CAPABILITIES_BY_PLATFORM.
 CAPABILITIES_BY_PLATFORM = {
     # precheck.run is Step 17: the engine dispatches it the same way
     # as the Step 16 read-only capabilities, with planRef = the pack
     # version id (non-null) and a precheck payload of checks[] +
     # templates[] (see run_precheck below).
     "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "fortios": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
 }
+
+# Fake worker version, advertised on every heartbeat (the engine
+# validates the advertisement payload and surfaces the version in
+# relay.health; the value only needs to identify this test double).
+FAKE_WORKER_VERSION = "0.1.0-fake"
+
+
+def advertisement():
+    """The heartbeat capability advertisement (issue #17, plan §5.2):
+    workerVersion + the platform -> sorted capability list map,
+    derived from CAPABILITIES_BY_PLATFORM (single source of truth)."""
+    return {
+        "workerVersion": FAKE_WORKER_VERSION,
+        "capabilities": {
+            platform: sorted(caps)
+            for platform, caps in sorted(CAPABILITIES_BY_PLATFORM.items())
+        },
+    }
 
 FACTS = {
     "platform": "ios-xe",
@@ -69,10 +98,97 @@ FACTS = {
     "serial": "FAKE-SERIAL-001",
 }
 
+# FortiOS facts (issue #17): the §3.2 three-layer shape, canned from
+# the real Drones DRN-FGT values (serial is a fake-worker value, not
+# a real device serial — the live test uses the real DRN-FGT-000001).
+FORTIOS_FACTS = {
+    "platform": "fortios",
+    "platformVersion": "v7.4.1,build2463,230830 (GA.F)",
+    "model": "DRN-FGT",
+    "serial": "FAKE-FGT-001",
+}
+
+
+def fake_platform():
+    """The platform this fake worker emulates (FAKE_WORKER_PLATFORM
+    env; "ios-xe" default). Only the facts + canned outputs change —
+    the advertised set always covers all three platforms."""
+    return os.environ.get("FAKE_WORKER_PLATFORM", "ios-xe") or "ios-xe"
+
+
+def three_layer_facts_fortios():
+    """The v1 three-layer facts object for fortios (plan §3.2),
+    canned from FORTIOS_FACTS — the shape the real worker builds."""
+    return {
+        "schema_version": 1,
+        "vendor": "fortinet",
+        "platform": "fortios",
+        "common": {
+            "model": FORTIOS_FACTS["model"],
+            "serial_number": FORTIOS_FACTS["serial"],
+            "os_version": FORTIOS_FACTS["platformVersion"],
+            "hostname": "DRN-FGT",
+            "interfaces": [
+                {"name": "port1", "ip_address": "10.0.0.1", "status": "up", "protocol": ""},
+                {"name": "port2", "ip_address": "10.0.1.1", "status": "up", "protocol": ""},
+                {"name": "port3", "ip_address": "0.0.0.0", "status": "up", "protocol": ""},
+            ],
+            "management_addresses": ["10.0.0.1", "10.0.1.1"],
+            "hardware_inventory": [
+                {"model": FORTIOS_FACTS["model"], "serial_number": FORTIOS_FACTS["serial"]}
+            ],
+            "software_inventory": [
+                {"name": "fortios", "version": FORTIOS_FACTS["platformVersion"]}
+            ],
+        },
+        "vendor_specific": {"fortinet": {"fortios": {
+            "get_system_status": {
+                "operation_mode": "NAT",
+                "current_virtual_domain": "root",
+                "max_virtual_domains": "10",
+                "virtual_domains_status": "1 in NAT mode, 0 in TP mode",
+                "virtual_domain_configuration": "disable",
+                "fips_cc_mode": "disable",
+                "ha_mode": "standalone",
+                "branch_point": "2463",
+                "release_version": "7.4.1",
+                "bios_version": "05000000",
+            },
+            "get_system_interface": [
+                {"name": "port1", "mode": "static", "type": "physical", "mtu": "1500",
+                 "speed": "auto", "role": "wan", "allowaccess": "ping https ssh"},
+                {"name": "port2", "mode": "static", "type": "physical", "mtu": "1500",
+                 "speed": "auto", "role": "lan", "allowaccess": "ping https ssh"},
+                {"name": "port3", "mode": "static", "type": "physical", "mtu": "1500",
+                 "speed": "auto", "role": "dmz", "allowaccess": ""},
+            ],
+        }}},
+        "source": {
+            "collection_method": "ssh",
+            "commands": ["get system status", "get system interface"],
+            "vdom_scope": "global-only",
+            "raw_inventory": {
+                "get_system_status": {
+                    "regex_facts": {
+                        "model": FORTIOS_FACTS["model"],
+                        "version": FORTIOS_FACTS["platformVersion"],
+                        "serial": FORTIOS_FACTS["serial"],
+                        "hostname": "DRN-FGT",
+                    },
+                    "ntc_rows": None,
+                },
+                "get_system_interface": [],
+            },
+        },
+    }
+
 
 def three_layer_facts():
     """The v1 three-layer facts object (Relay Design §4.4, issue
-    #13), canned from FACTS — the shape the real worker builds."""
+    #13), canned from FACTS — the shape the real worker builds.
+    Dispatches on FAKE_WORKER_PLATFORM (fortios -> the §3.2 shape)."""
+    if fake_platform() == "fortios":
+        return three_layer_facts_fortios()
     return {
         "schema_version": 1,
         "vendor": "cisco",
@@ -149,7 +265,7 @@ def read_key():
 
 def heartbeat_loop(stop):
     while not stop.is_set():
-        emit({"protocol": PROTOCOL, "kind": "heartbeat", "state": "idle"})
+        emit({"protocol": PROTOCOL, "kind": "heartbeat", "state": "idle", **advertisement()})
         stop.wait(5.0)
 
 
@@ -278,17 +394,209 @@ end
 
 SHOW_STARTUP_CONFIG = "No startup-config saved yet. Use 'write memory'.\n"
 
+
+
+# FortiOS canned outputs (issue #17): the REAL Drones DRN-FGT
+# outputs captured live 2026-12-04 (mol-f17/get-system-status.txt,
+# mol-f17/get-system-interface.txt, and the device backup file).
+# The precheck path parses these with the seeded FortiOS templates.
+FORTIOS_GET_SYSTEM_STATUS = """Version: DRN-FGT v7.4.1,build2463,230830 (GA.F)
+Virus-DB: 0.00000(2001-01-01 00:00)
+Extended DB: 0.00000(2001-01-01 00:00)
+IPS-DB: 0.00000(2001-01-01 00:00)
+FortiClient application signature package: 0.00000(2001-01-01 00:00)
+Serial-Number: DRN-FGT-000001
+BIOS version: 05000000
+Log hard disk: Not available
+Hostname: DRN-FGT
+Operation Mode: NAT
+Current virtual domain: root
+Max number of virtual domains: 10
+Virtual domains status: 1 in NAT mode, 0 in TP mode
+Virtual domain configuration: disable
+FIPS-CC mode: disable
+Current HA mode: standalone
+Branch point: 2463
+Release Version Information: 7.4.1
+System time: Thu Dec 3 19:18:40 2026
+Security Level: Low
+Firmware Signature: certified
+Last reboot reason: power on
+Uptime: 0d 0h 0m 9s
+Firewall policies: 0"""
+
+FORTIOS_GET_SYSTEM_INTERFACE = """== [ port1 ]
+name: port1 mode: static ip: 10.0.0.1 255.255.255.0 status: up type: physical mtu: 1500 speed: auto allowaccess: ping https ssh role: wan netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable
+== [ port2 ]
+name: port2 mode: static ip: 10.0.1.1 255.255.255.0 status: up type: physical mtu: 1500 speed: auto allowaccess: ping https ssh role: lan netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable
+== [ port3 ]
+name: port3 mode: static ip: 0.0.0.0 0.0.0.0 status: up type: physical mtu: 1500 speed: auto role: dmz netbios-forward: disable ring-rx: 0 ring-tx: 0 netflow-sampler: disable sflow-sampler: disable src-check: enable explicit-web-proxy: disable wccp: disable drop-fragment: disable mtu-override: disable"""
+
+FORTIOS_SHOW_FULL_CONFIGURATION = """config system global
+    set hostname DRN-FGT
+end
+config system interface
+edit "port1"
+    set mode static
+    set ip 10.0.0.1 255.255.255.0
+    set allowaccess ping https ssh
+    set status up
+    set type physical
+    set speed auto
+    set role wan
+    next
+edit "port2"
+    set mode static
+    set ip 10.0.1.1 255.255.255.0
+    set allowaccess ping https ssh
+    set status up
+    set type physical
+    set speed auto
+    set role lan
+    next
+edit "port3"
+    set mode static
+    set status up
+    set type physical
+    set speed auto
+    set role dmz
+    next
+end
+config system console
+    set output standard
+    set login enable
+    set fortiexplorer disable
+end
+config system admin
+edit "admin"
+    set accprofile super_admin
+    set password ENC sha256$drones$9be45b2940e464ce2b28cfb1f4f6b365375fd18cd187936ad3959d02b271d3db
+    set vdom root
+    set wildcard disable
+    set remote-auth disable
+    set force-password-change disable
+    set two-factor disable
+    set accprofile-override disable
+    next
+end
+config system accprofile
+edit "super_admin"
+    set secfabgrp read-write
+    set ftviewgrp read-write
+    set authgrp read-write
+    set sysgrp read-write
+    set netgrp read-write
+    set loggrp read-write
+    set fwgrp read-write
+    set vpngrp read-write
+    set utmgrp read-write
+    set wanoptgrp read-write
+    set wifi read-write
+    set admintimeout-override disable
+    set cli-diagnose disable
+    set cli-get disable
+    set cli-show disable
+    set cli-exec disable
+    set cli-config disable
+    next
+edit "prof_admin"
+    set secfabgrp none
+    set ftviewgrp none
+    set authgrp read
+    set sysgrp read-write
+    set netgrp read-write
+    set loggrp read
+    set fwgrp read
+    set vpngrp none
+    set utmgrp none
+    set wanoptgrp none
+    set wifi none
+    set admintimeout-override disable
+    set cli-diagnose disable
+    set cli-get disable
+    set cli-show disable
+    set cli-exec disable
+    set cli-config disable
+    next
+end
+config user radius
+end
+config user tacacs+
+end
+config user group
+end
+config firewall address
+edit "all"
+    set type ipmask
+    set subnet 0.0.0.0 0.0.0.0
+    set visibility enable
+    next
+end
+config firewall addrgrp
+end
+config firewall service custom
+edit "ALL"
+    set protocol ALL
+    set visibility enable
+    next
+edit "HTTP"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 80
+    set visibility enable
+    next
+edit "HTTPS"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 443
+    set visibility enable
+    next
+edit "DNS"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 53
+    set udp-portrange 53
+    set visibility enable
+    next
+edit "PING"
+    set protocol ICMP
+    set icmptype 8
+    set icmpcode 0
+    set visibility enable
+    next
+edit "FTP"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 21
+    set visibility enable
+    next
+edit "SSH"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 22
+    set visibility enable
+    next
+edit "TELNET"
+    set protocol TCP/UDP/SCTP
+    set tcp-portrange 23
+    set visibility enable
+    next
+end
+config firewall service group
+end
+config firewall policy
+end
+"""
+
 CANNED_OUTPUTS = {
     "show version": SHOW_VERSION,
     "show ip interface brief": SHOW_IP_INTERFACE_BRIEF,
     "show running-config": SHOW_RUNNING_CONFIG,
     "show startup-config": SHOW_STARTUP_CONFIG,
+    "get system status": FORTIOS_GET_SYSTEM_STATUS,
+    "get system interface": FORTIOS_GET_SYSTEM_INTERFACE,
+    "show full-configuration": FORTIOS_SHOW_FULL_CONFIGURATION,
 }
 
 # Commands whose raw text is sensitive: the worker OMITS the rawText
 # key entirely (never an empty string) and the engine stores rows +
 # raw_sha256 only. Mirrors checks.SENSITIVE_COMMANDS in the engine.
-SENSITIVE_COMMANDS = {"show running-config", "show startup-config"}
+SENSITIVE_COMMANDS = {"show running-config", "show startup-config", "show full-configuration"}
 
 # collect value -> commands, mirroring the engine's collect_commands.
 COLLECT_COMMANDS = {
@@ -297,6 +605,22 @@ COLLECT_COMMANDS = {
     "inventory": ["show version", "show inventory", "show ip interface brief"],
     "reachability": [],
 }
+
+# FortiOS collect mapping (issue #17): the same collects, FortiOS
+# commands — `show full-configuration` is the running-config
+# equivalent; there is no `show inventory` on FortiOS.
+FORTIOS_COLLECT_COMMANDS = {
+    "config.running": ["show full-configuration"],
+    "config.backup": ["show full-configuration"],
+    "inventory": ["get system status", "get system interface"],
+    "reachability": [],
+}
+
+
+def collect_commands(collect):
+    """collect value -> commands for the emulated platform."""
+    table = FORTIOS_COLLECT_COMMANDS if fake_platform() == "fortios" else COLLECT_COMMANDS
+    return table.get(collect)
 
 
 def parse_with_template(body, output):
@@ -388,7 +712,7 @@ def run_precheck(key, msg, envelope, ci_id):
         collect = check.get("collect") or ""
         parse = check.get("parse") or "raw"
         parse_name = parse[8:] if isinstance(parse, str) and parse.startswith("textfsm:") else parse
-        commands = COLLECT_COMMANDS.get(collect)
+        commands = collect_commands(collect)
         if commands is None:
             collections.append({
                 "checkName": name, "command": collect, "status": "collection_failed",
@@ -398,10 +722,11 @@ def run_precheck(key, msg, envelope, ci_id):
             continue
         if collect == "reachability":
             # auth/facts appear only on reachability records.
+            facts = FORTIOS_FACTS if fake_platform() == "fortios" else FACTS
             collections.append({
                 "checkName": name, "command": "reachability", "status": "collected",
                 "rawSha256": hashlib.sha256(b"").hexdigest(),
-                "auth": True, "facts": dict(FACTS),
+                "auth": True, "facts": dict(facts),
             })
             continue
         for command in commands:
@@ -506,17 +831,21 @@ def run_job(key, msg):
     emit({"protocol": PROTOCOL, "kind": "acknowledged", "jobId": job_id})
     emit({"protocol": PROTOCOL, "kind": "progress", "jobId": job_id, "phase": "connecting"})
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The platform this fake worker emulates (FAKE_WORKER_PLATFORM):
+    # the evidence text + flat facts follow it; the three-layer
+    # facts object dispatches the same way (three_layer_facts).
+    pfacts = FORTIOS_FACTS if fake_platform() == "fortios" else FACTS
     if capability == "inventory.collect":
         content = (
             f"inventory.collect for {ci_id}\n"
-            f"platform: {FACTS['platform']}\n"
-            f"version: {FACTS['platformVersion']}\n"
-            f"model: {FACTS['model']}\n"
-            f"serial: {FACTS['serial']}\n"
+            f"platform: {pfacts['platform']}\n"
+            f"version: {pfacts['platformVersion']}\n"
+            f"model: {pfacts['model']}\n"
+            f"serial: {pfacts['serial']}\n"
         )
         filename = f"inventory-{sanitize(ci_id)}.txt"
         kind = "output"
-        facts = dict(FACTS)
+        facts = dict(pfacts)
     elif capability == "config.fetch":
         content = f"config.fetch for {ci_id}\n! canned running-config (fake worker)\nhostname {sanitize(ci_id)}\n"
         filename = f"config-{sanitize(ci_id)}.txt"
@@ -544,6 +873,24 @@ def run_job(key, msg):
         "evidenceRefs": [ref],
         "summary": f"{capability} completed (fake worker, no device contacted)",
     }
+    if capability in ("config.fetch", "config.backup"):
+        # Mirror the real worker's _finish_config details (the
+        # engine passes config details through to relay.job.get):
+        # hashes + flags, and for a fortios backup the fixed
+        # device filename + the device's confirmation line.
+        details = {
+            "runningSha256": digest,
+            "startupSha256": None,
+            "isBackup": capability == "config.backup",
+        }
+        if capability == "config.backup":
+            details["backupSha256"] = digest
+            if fake_platform() == "fortios":
+                details["deviceBackupFile"] = "molecule-backup.conf"
+                details["deviceBackupConfirmation"] = (
+                    "Configuration saved to flash:molecule-backup.conf."
+                )
+        target_result["details"] = details
     if facts is not None:
         # Test modes (facts-fix regression tests, issue #13):
         # FAKE_WORKER_FACTS_SHAPE selects the emitted facts shape:
@@ -595,7 +942,7 @@ def main():
     key = read_key()
     stop = threading.Event()
     beat = threading.Thread(target=heartbeat_loop, args=(stop,), daemon=True)
-    emit({"protocol": PROTOCOL, "kind": "heartbeat", "state": "starting"})
+    emit({"protocol": PROTOCOL, "kind": "heartbeat", "state": "starting", **advertisement()})
     beat.start()
     # readline() in a loop, NOT `for line in sys.stdin`: iterating
     # a pipe-backed stdin can block on readahead buffering.

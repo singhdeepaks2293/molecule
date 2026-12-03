@@ -1,0 +1,24 @@
+Version: DRN-FGT v7.4.1,build2463,230830 (GA.F)
+Virus-DB: 0.00000(2001-01-01 00:00)
+Extended DB: 0.00000(2001-01-01 00:00)
+IPS-DB: 0.00000(2001-01-01 00:00)
+FortiClient application signature package: 0.00000(2001-01-01 00:00)
+Serial-Number: DRN-FGT-000001
+BIOS version: 05000000
+Log hard disk: Not available
+Hostname: DRN-FGT
+Operation Mode: NAT
+Current virtual domain: root
+Max number of virtual domains: 10
+Virtual domains status: 1 in NAT mode, 0 in TP mode
+Virtual domain configuration: disable
+FIPS-CC mode: disable
+Current HA mode: standalone
+Branch point: 2463
+Release Version Information: 7.4.1
+System time: Thu Dec 3 19:18:40 2026
+Security Level: Low
+Firmware Signature: certified
+Last reboot reason: power on
+Uptime: 0d 0h 0m 9s
+Firewall policies: 0

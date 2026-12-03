@@ -119,6 +119,21 @@ COMMAND_REJECTED_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
     ("incomplete-command", re.compile(r"% Incomplete command", re.IGNORECASE)),
     ("ambiguous-command", re.compile(r"% Ambiguous command", re.IGNORECASE)),
     ("invalid-command", re.compile(r"% Invalid command", re.IGNORECASE)),
+    # FortiOS / Drones DRN-FGT rejection shapes (issue #17, plan §10;
+    # verified against the live Drones output 2026-12-03/04 — e.g.
+    # `show inventory` -> "command parse error before 'inventory'\n
+    # Command fail. Return code -61"; bare `execute backup config
+    # flash` (no filename) -> parse error before 'flash'). All map to
+    # COMMAND_REJECTED / command-acceptance (the seven-code set does
+    # not change). Deliberately NOT mapped: a bare `Command fail.
+    # Return code -N` with no recognised prefix (e.g. the datasource
+    # -3 shape) — an unknown variant falls to a generic failure, never
+    # auto-COMMAND_REJECTED (review verify-during item).
+    ("fortios-parse-error", re.compile(r"command parse error before", re.IGNORECASE)),
+    ("fortios-value-error", re.compile(r"value parse error before", re.IGNORECASE)),
+    ("fortios-command-fail", re.compile(r"Command fail\. Return code -61")),
+    ("fortios-not-available", re.compile(r"Command fail\. .* is not available on this lab device\.")),
+    ("fortios-not-implemented", re.compile(r"Command fail\. Not implemented in this build:")),
 ]
 
 

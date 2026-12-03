@@ -98,6 +98,127 @@ pub const READ_ONLY_CAPABILITIES: &[&str] = &[
     "config.backup",
     "precheck.run",
 ];
+
+/// Worker capability advertisement (issue #17, plan §5.2 + review
+/// finding 3). The worker advertises, on every heartbeat, what THIS
+/// build implements (platform -> capability list), derived from its
+/// own CAPABILITIES_BY_PLATFORM. The engine validates the payload
+/// itself — never stores it as-is:
+///
+/// * vocabulary: platform keys must be known platforms, capability
+///   values must be known capabilities (the worker's vocabulary);
+/// * size cap: the serialized `capabilities` object must fit in
+///   [`MAX_ADVERTISEMENT_BYTES`];
+/// * malformed payload: keep the last good advertisement + record
+///   the error, never clear silently;
+/// * launch scoping: the advertisement lives on the [`RelayChild`]
+///   and dies with it, so a downgraded/restarted worker can never
+///   inherit the previous build's capabilities;
+/// * group aggregation: a single local worker serves all groups in
+///   v0; if multiple workers ever serve one group, the group
+///   capability is the INTERSECTION of their advertisements
+///   (fail-closed — a union would re-create the misleading-job
+///   symptom via envelope check 5).
+///
+/// A stale or mismatched advertisement can only cause a submit-time
+/// refusal, never an unsupported job: the worker-side envelope check
+/// 5 stays authoritative per job (defense in depth). An engine
+/// running v21 against an OLD worker (no advertisement) fails every
+/// submit closed — never assumes support.
+pub const KNOWN_RELAY_PLATFORMS: &[&str] = &["ios-xe", "eos", "fortios"];
+pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
+    "inventory.collect",
+    "config.fetch",
+    "config.backup",
+    "config.diff",
+    "precheck.run",
+];
+pub const MAX_ADVERTISEMENT_BYTES: usize = 4096;
+
+/// The running worker's validated capability advertisement, scoped
+/// to its launch (stored on the [`RelayChild`]).
+#[derive(Clone, Debug, Default)]
+pub struct AdvertisedCapabilities {
+    pub worker_version: Option<String>,
+    /// platform -> sorted, de-duplicated capability list.
+    pub capabilities: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl AdvertisedCapabilities {
+    /// True when this advertisement covers (platform, capability).
+    pub fn supports(&self, platform: &str, capability: &str) -> bool {
+        self.capabilities
+            .get(platform)
+            .map(|caps| caps.iter().any(|c| c == capability))
+            .unwrap_or(false)
+    }
+
+    /// The advertisement as JSON (platform -> capability list), for
+    /// `relay.health` and the `relays.capabilities_json` column.
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        for (platform, caps) in &self.capabilities {
+            obj.insert(platform.clone(), json!(caps));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Validate a worker heartbeat's capability advertisement (finding
+/// 3). Returns the normalized advertisement, or a human-readable
+/// reason the payload is malformed.
+pub fn validate_advertisement(v: &Value) -> Result<AdvertisedCapabilities, String> {
+    let caps = match v.get("capabilities") {
+        None => return Err("heartbeat carries no capabilities payload".to_string()),
+        Some(c) => c,
+    };
+    let serialized = serde_json::to_string(caps).unwrap_or_default();
+    if serialized.len() > MAX_ADVERTISEMENT_BYTES {
+        return Err(format!(
+            "capabilities payload exceeds the {MAX_ADVERTISEMENT_BYTES}-byte cap ({} bytes)",
+            serialized.len()
+        ));
+    }
+    let obj = caps
+        .as_object()
+        .ok_or_else(|| "capabilities is not an object".to_string())?;
+    let worker_version = match v.get("workerVersion") {
+        None => None,
+        Some(w) => Some(
+            w.as_str()
+                .ok_or_else(|| "workerVersion is not a string".to_string())?
+                .to_string(),
+        ),
+    };
+    let mut capabilities: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (platform, list) in obj {
+        if !KNOWN_RELAY_PLATFORMS.contains(&platform.as_str()) {
+            return Err(format!("unknown platform in advertisement: {platform}"));
+        }
+        let arr = list
+            .as_array()
+            .ok_or_else(|| format!("capabilities for platform {platform} is not a list"))?;
+        let mut caps_vec: Vec<String> = Vec::new();
+        for c in arr {
+            let s = c
+                .as_str()
+                .ok_or_else(|| format!("capability for platform {platform} is not a string"))?;
+            if !KNOWN_WORKER_CAPABILITIES.contains(&s) {
+                return Err(format!("unknown capability in advertisement: {s}"));
+            }
+            if !caps_vec.iter().any(|x| x == s) {
+                caps_vec.push(s.to_string());
+            }
+        }
+        caps_vec.sort();
+        capabilities.insert(platform.clone(), caps_vec);
+    }
+    Ok(AdvertisedCapabilities {
+        worker_version,
+        capabilities,
+    })
+}
 pub const MAX_TARGETS_PER_JOB: usize = 20;
 pub const MAX_EVIDENCE_BYTES_PER_JOB: u64 = 5 * 1024 * 1024;
 pub const CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -637,6 +758,38 @@ struct RelayChild {
     pid: u32,
     /// Monotonic counter for cancel lines from this child.
     seq: u64,
+    /// The worker's validated capability advertisement for THIS
+    /// launch (issue #17, plan §5.2). None until the first heartbeat
+    /// carrying a payload arrives; dies with the child, so a
+    /// downgraded/restarted worker never inherits the previous
+    /// build's capabilities.
+    advertised_capabilities: Option<AdvertisedCapabilities>,
+    /// The last malformed-advertisement error, if any (the last good
+    /// advertisement is kept, never cleared silently).
+    advertised_error: Option<String>,
+}
+
+impl RelayChild {
+    /// Process one heartbeat line's advertisement payload: validate
+    /// and store it, or record the error keeping the last good set.
+    /// A heartbeat with NO `capabilities` key (an older worker build)
+    /// leaves the stored set untouched — None then means "never
+    /// advertised", and submit fails closed rather than assuming
+    /// support.
+    fn note_heartbeat_payload(&mut self, v: &Value) {
+        if v.get("capabilities").is_none() {
+            return;
+        }
+        match validate_advertisement(v) {
+            Ok(ad) => {
+                self.advertised_capabilities = Some(ad);
+                self.advertised_error = None;
+            }
+            Err(e) => {
+                self.advertised_error = Some(e);
+            }
+        }
+    }
 }
 
 /// The supervisor state, held in `Engine.relay` behind a Mutex.
@@ -679,7 +832,9 @@ impl RelaySupervisor {
     }
 
     /// Observe one worker stdout line for heartbeat purposes.
-    /// Returns true when the line was a heartbeat.
+    /// Returns true when the line was a heartbeat. A heartbeat
+    /// carrying a capability advertisement has its payload validated
+    /// and stored (launch-scoped) here.
     fn observe_line(&mut self, line: &str) -> bool {
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -687,6 +842,9 @@ impl RelaySupervisor {
         };
         if v.get("kind").and_then(|k| k.as_str()) == Some("heartbeat") {
             self.note_heartbeat(Instant::now());
+            if let Some(c) = self.child.as_mut() {
+                c.note_heartbeat_payload(&v);
+            }
             return true;
         }
         false
@@ -763,6 +921,15 @@ impl RelaySupervisor {
         self.child.as_ref().map(|c| c.key.clone())
     }
 
+    /// The running worker's validated capability advertisement for
+    /// this launch (None when the worker never advertised — e.g. an
+    /// older build — or no worker is running).
+    pub fn advertised_capabilities(&self) -> Option<&AdvertisedCapabilities> {
+        self.child
+            .as_ref()
+            .and_then(|c| c.advertised_capabilities.as_ref())
+    }
+
     /// Non-spawning health view: resolution + supervisor status,
     /// draining any heartbeat lines already in the pipe. Never
     /// starts or restarts the worker.
@@ -810,10 +977,23 @@ impl RelaySupervisor {
             SupervisorStatus::NotStarted => ("not-started", "relay worker has not started yet"),
             SupervisorStatus::Down { reason, .. } => ("down", reason.as_str()),
         };
-        let (running, pid, last_heartbeat) = match &self.child {
-            Some(c) => (child_alive, json!(c.pid), Some(c.last_heartbeat)),
-            None => (false, Value::Null, None),
-        };
+        let (running, pid, last_heartbeat, worker_version, advertised, advertised_error) =
+            match &self.child {
+                Some(c) => (
+                    child_alive,
+                    json!(c.pid),
+                    Some(c.last_heartbeat),
+                    c.advertised_capabilities
+                        .as_ref()
+                        .and_then(|a| a.worker_version.clone()),
+                    c.advertised_capabilities
+                        .as_ref()
+                        .map(|a| a.to_json())
+                        .unwrap_or(Value::Null),
+                    c.advertised_error.clone(),
+                ),
+                None => (false, Value::Null, None, None, Value::Null, None),
+            };
         json!({
             "state": state,
             "runtime": runtime,
@@ -828,6 +1008,14 @@ impl RelaySupervisor {
                     let since = t.elapsed().as_secs();
                     format!("{since}s ago")
                 }),
+                // The running worker's validated capability
+                // advertisement for this launch (issue #17, plan
+                // §5.2): platform -> capability list, null when the
+                // worker never advertised. `advertisementError` is
+                // the last malformed-payload reason, if any.
+                "workerVersion": worker_version.map(Value::String).unwrap_or(Value::Null),
+                "capabilities": advertised,
+                "advertisementError": advertised_error.map(Value::String).unwrap_or(Value::Null),
             },
             "schemaVersion": engine.schema_version,
         })
@@ -1063,6 +1251,8 @@ fn try_spawn(engine: &Engine, sup: &mut RelaySupervisor) -> Result<RelayChild, S
         last_heartbeat: Instant::now(),
         pid,
         seq: 0,
+        advertised_capabilities: None,
+        advertised_error: None,
     };
     loop {
         match rel.reader.read_line(deadline) {
@@ -1070,6 +1260,10 @@ fn try_spawn(engine: &Engine, sup: &mut RelaySupervisor) -> Result<RelayChild, S
                 let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
                 if v.get("kind").and_then(|k| k.as_str()) == Some("heartbeat") {
                     rel.last_heartbeat = Instant::now();
+                    // Capture the FIRST heartbeat's advertisement
+                    // payload — it would otherwise be lost (the
+                    // supervisor only drains later heartbeats).
+                    rel.note_heartbeat_payload(&v);
                     return Ok(rel);
                 }
                 // Any other first line is ignored; the heartbeat is
@@ -3171,6 +3365,21 @@ fn evaluate_result(
             if let Some(details) = entry.get("details") {
                 outcome["details"] = sanitize_precheck_details(details);
             }
+        } else if job.capability == "config.fetch" || job.capability == "config.backup" {
+            // Config jobs: the worker's details are hashes, flags,
+            // the backup filename and the device's own backup
+            // confirmation — no raw config text, no secrets — so
+            // they pass through unchanged, making the backup
+            // traceable via the API. (Found by the #17 live test:
+            // the FortiOS deviceBackupFile +
+            // deviceBackupConfirmation were computed by the worker
+            // but silently dropped here — for every platform, not
+            // just fortios — so relay.job.get could never show them.)
+            // Inventory details are NOT passed through: they are
+            // the facts object, already surfaced as `facts`.
+            if let Some(details) = entry.get("details") {
+                outcome["details"] = details.clone();
+            }
         }
         target_outcomes.push(outcome);
     }
@@ -3551,12 +3760,41 @@ pub(crate) fn submit_job_inner(
     // 9. Runtime readiness BEFORE creating the row: while the
     // worker is down, submit refuses — never a queued job that
     // looks dispatched.
+    // 9b. Per-platform validation against the worker's advertised
+    // capabilities (issue #17, plan §5.2 + review finding 3): the
+    // (platform, capability) must be in the running worker's
+    // validated advertisement for THIS launch. Refusal is
+    // UNSUPPORTED_CAPABILITY naming platform + capability, BEFORE
+    // any job row is created (fail-closed). No advertisement at
+    // all — e.g. an older worker build that never advertises — fails
+    // closed with a clear error, never assumes support. The
+    // worker-side envelope check 5 stays authoritative per job
+    // (defense in depth).
     {
         let mut sup = match engine.relay.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         sup.ensure_ready(engine)?;
+        match sup.advertised_capabilities() {
+            None => {
+                return Err(ApiError::unsupported(
+                    "UNSUPPORTED_CAPABILITY: the relay worker has not advertised its capabilities (older worker build, or no heartbeat payload yet); relay.job.submit refuses rather than assuming support — restart the worker with a build that advertises capabilities",
+                ));
+            }
+            Some(ad) => {
+                for target in &resolved {
+                    if !ad.supports(&target.platform, &req.capability) {
+                        return Err(ApiError::unsupported(format!(
+                            "UNSUPPORTED_CAPABILITY: capability '{}' is not supported on platform '{}' by the running relay worker (worker version {})",
+                            req.capability,
+                            target.platform,
+                            ad.worker_version.as_deref().unwrap_or("unknown"),
+                        )));
+                    }
+                }
+            }
+        }
     }
     // 10. Create the job (status created) + job.created event.
     let job_id = new_id("job");
@@ -4131,7 +4369,21 @@ pub fn rpc_health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         runtime["venvReady"] = json!(v);
     }
     Ok(json!({
-        "worker": {"state": worker_state, "pid": pid},
+        // The running worker's validated capability advertisement
+        // for this launch (issue #17, plan §5.2), passed through
+        // from the supervisor's health view: workerVersion (null
+        // before any advertisement), capabilities as the
+        // platform -> capability-list map (null when never
+        // advertised — the map preserves per-platform attribution,
+        // unlike the flat list relay.node.get carries), and
+        // advertisementError (the last malformed-payload reason).
+        "worker": {
+            "state": worker_state,
+            "pid": pid,
+            "workerVersion": view["worker"]["workerVersion"].clone(),
+            "capabilities": view["worker"]["capabilities"].clone(),
+            "advertisementError": view["worker"]["advertisementError"].clone(),
+        },
         "runtime": runtime,
         "jobs": {"active": active, "total": total},
     }))
@@ -4266,6 +4518,12 @@ pub fn rpc_job_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 // The stored facts (three-layer, issue #13) — the
                 // persistence contract is readable, not write-only.
                 "facts": t.get("facts").cloned().unwrap_or(Value::Null),
+                // The worker's per-target details, when stored
+                // (precheck collections, config hashes + backup
+                // filename/confirmation — issue #17). Null when the
+                // job stored none (e.g. inventory, whose details
+                // are the facts object, already surfaced above).
+                "details": t.get("details").cloned().unwrap_or(Value::Null),
             }));
         }
     }
@@ -4798,6 +5056,10 @@ pub fn rpc_group_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiErr
 /// The GIVEN `RelayNode` shape. There is no per-node capability
 /// column in v18, so `capabilities` is always the empty list (never
 /// invented); a node's last heartbeat is null until it checks in.
+/// A node's public JSON (one field per parameter; the 9th,
+/// `capabilities_json`, is the v21 advertisement column — a struct
+/// would only move the same fields, so the arity is allowed here).
+#[allow(clippy::too_many_arguments)]
 fn node_public_json(
     id: String,
     display_name: String,
@@ -4806,6 +5068,7 @@ fn node_public_json(
     last_heartbeat: Option<String>,
     version: String,
     created_at: String,
+    capabilities_json: Option<String>,
 ) -> Value {
     json!({
         "id": id,
@@ -4814,16 +5077,48 @@ fn node_public_json(
         "groupId": group_id,
         "lastHeartbeat": last_heartbeat,
         "version": if version.is_empty() { Value::Null } else { json!(version) },
-        "capabilities": [],
+        // The node's advertised capabilities, as stored in
+        // relays.capabilities_json (issue #17, plan §5.2): a JSON
+        // object platform -> capability list, flattened here to the
+        // sorted unique capability list the RelayNode contract
+        // carries. Empty only when nothing has ever been advertised
+        // — never invented. (The local worker has no relays row, so
+        // its advertisement is surfaced via relay.health instead.)
+        "capabilities": flatten_capabilities_json(capabilities_json.as_deref()),
         "createdAt": created_at,
     })
+}
+
+/// Flatten a stored `relays.capabilities_json` value (platform ->
+/// capability list) to the sorted unique capability list the
+/// RelayNode contract carries. Null / unparseable / wrong-shaped
+/// values flatten to [] — never invented.
+fn flatten_capabilities_json(raw: Option<&str>) -> Value {
+    let mut flat: Vec<String> = Vec::new();
+    if let Some(text) = raw {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) {
+            for (_platform, list) in obj {
+                if let Value::Array(items) = list {
+                    for item in items {
+                        if let Value::String(s) = item {
+                            if !flat.contains(&s) {
+                                flat.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flat.sort();
+    json!(flat)
 }
 
 fn load_node(engine: &Engine, node_id: &str) -> Result<Value, ApiError> {
     engine
         .conn
         .query_row(
-            "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at FROM relays WHERE id = ?1",
+            "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at, capabilities_json FROM relays WHERE id = ?1",
             params![node_id],
             |r| {
                 Ok(node_public_json(
@@ -4834,6 +5129,7 @@ fn load_node(engine: &Engine, node_id: &str) -> Result<Value, ApiError> {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
@@ -4900,7 +5196,7 @@ pub fn rpc_node_list(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     let group_id = p_opt(params, "groupId");
     let state = p_opt(params, "state");
     let mut stmt = engine.conn.prepare(
-        "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at FROM relays WHERE (?1 IS NULL OR group_id = ?1) AND (?2 IS NULL OR state = ?2) ORDER BY created_at ASC",
+        "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at, capabilities_json FROM relays WHERE (?1 IS NULL OR group_id = ?1) AND (?2 IS NULL OR state = ?2) ORDER BY created_at ASC",
     )?;
     let rows = stmt
         .query_map(params![group_id, state], |r| {
@@ -4912,6 +5208,7 @@ pub fn rpc_node_list(engine: &Engine, params: &Value) -> Result<Value, ApiError>
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .map_err(ApiError::from)?;

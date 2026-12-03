@@ -19,7 +19,7 @@ lab targets only. No plans, no writes, no free-form commands.
 
 from __future__ import annotations
 
-__version__ = "0.1.0-step16"
+__version__ = "0.1.0-step17-fortios"
 __protocol__ = "molecule.relay/1"
 
 from molecule_relay.canonical import canonical_json_bytes, hmac_sign, hmac_verify

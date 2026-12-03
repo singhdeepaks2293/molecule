@@ -63,11 +63,37 @@ from molecule_relay.textfsm_parse import (
 
 # Step 16 capability set, per platform (Device Model §6 — IOS-XE row
 # is the only seeded one), plus Step 17 ``precheck.run`` (Checks
-# Design §6.1) on both seeded platforms.
+# Design §6.1) on both seeded platforms, plus FortiOS (issue #17, v0,
+# EXPERIMENTAL — Drones emulator only, NOT verified against a physical
+# FortiGate; see EXPERIMENTAL_PLATFORMS below and plan §13).
 CAPABILITIES_BY_PLATFORM: dict[str, set[str]] = {
     "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
     "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    # FortiOS v0: the same read-only lab set as ios-xe/eos.
+    # `config.diff` is in the worker set (as for ios-xe/eos) but the
+    # engine's submit gate excludes it from dispatch in Step 17 (it
+    # needs a plan — Step 18); that asymmetry is pre-existing.
+    "fortios": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
 }
+
+# Platforms whose support is EXPERIMENTAL: lab-verified only, never
+# production evidence. The marking is informational — it does not
+# block lab jobs — but the verification report and the
+# device_platform_capabilities row must state it plainly (plan §13).
+EXPERIMENTAL_PLATFORMS: set[str] = {"fortios"}
+
+# FortiOS backup: `execute backup config flash <file>` writes a file
+# to device flash — the backup itself, but under the "no
+# configuration-changing commands" boundary it is an explicit,
+# recorded exception (review-approved 2026-12-04), not a
+# classification. Fixed filename: one file per device flash,
+# overwritten per backup (the FortiOS-native behaviour for a fixed
+# name); the content evidence + sha are what the engine stores and
+# compares, so the fixed name does not affect correctness. The
+# filename argument is MANDATORY — the bare command is a parse error
+# on FortiOS (verified live against DRN-FGT).
+FORTIOS_BACKUP_FILENAME = "molecule-backup.conf"
+FORTIOS_BACKUP_COMMAND = "execute backup config flash " + FORTIOS_BACKUP_FILENAME
 
 # Fixed command tables per capability per platform. There is no
 # capability that takes arbitrary CLI text.
@@ -83,6 +109,19 @@ COMMANDS: dict[str, dict[str, list[str]]] = {
         "config.fetch": ["show running-config", "show startup-config"],
         "config.backup": ["show running-config", "show startup-config"],
         "config.diff": ["show running-config"],
+    },
+    # FortiOS (issue #17, v0): `get system status` + `get system
+    # interface` are the inventory pair (FortiOS has no `show
+    # inventory` / `show version`); `show full-configuration` is the
+    # running-config equivalent (no `show startup-config` on FortiOS).
+    # config.backup runs the device-side snapshot FIRST (the
+    # recorded flash-write exception, see FORTIOS_BACKUP_COMMAND),
+    # then fetches the content for the evidence + sha.
+    "fortios": {
+        "inventory.collect": ["get system status", "get system interface"],
+        "config.fetch": ["show full-configuration"],
+        "config.backup": [FORTIOS_BACKUP_COMMAND, "show full-configuration"],
+        "config.diff": ["show full-configuration"],
     },
 }
 
@@ -134,6 +173,148 @@ _MODEL_DRONES_RE = re.compile(r"^Drones\s+(DRN-\S+)\s+\(revision", re.MULTILINE)
 _IP_BRIEF_EOS_RE = re.compile(
     r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)(?:\s+(\S+))?\s*$", re.MULTILINE
 )
+
+
+# ---------------------------------------------------------------- FortiOS
+# (issue #17, v0). Verified against the real Drones DRN-FGT output
+# (relay/tests/fixtures/drones_fortios_get_system_status.txt and
+# drones_fortios_get_system_interface.txt, captured live 2026-12-04):
+#   Version: DRN-FGT v7.4.1,build2463,230830 (GA.F)
+#   Serial-Number: DRN-FGT-000001
+#   Hostname: DRN-FGT
+#   Operation Mode: NAT
+#   Current virtual domain: root
+#   Max number of virtual domains: 10
+#   Virtual domains status: 1 in NAT mode, 0 in TP mode
+#   Virtual domain configuration: disable
+#   FIPS-CC mode: disable
+#   Current HA mode: standalone          (clustered: "a-a, master" / "a-p, backup")
+#   Branch point: 2463
+#   Release Version Information: 7.4.1
+#   BIOS version: 05000000
+# Volatile lines (System time, Uptime, Firewall policies, Last reboot
+# reason) are NEVER parsed into facts — they would report drift on
+# every re-run. They remain in the raw evidence text only.
+_FORTIOS_VERSION_RE = re.compile(r"^Version:\s+(\S+)\s+(.+?)\s*$", re.MULTILINE)
+_FORTIOS_VERSION_SINGLE_RE = re.compile(r"^Version:\s+(\S+)\s*$", re.MULTILINE)
+_FORTIOS_SERIAL_RE = re.compile(r"^Serial-Number:\s+(\S+)", re.MULTILINE)
+_FORTIOS_HOSTNAME_RE = re.compile(r"^Hostname:\s+(\S+)", re.MULTILINE)
+_FORTIOS_OPERATION_MODE_RE = re.compile(r"^Operation Mode:\s+(\S+)", re.MULTILINE)
+_FORTIOS_VDOM_CURRENT_RE = re.compile(r"^Current virtual domain:\s+(\S+)", re.MULTILINE)
+_FORTIOS_VDOM_MAX_RE = re.compile(r"^Max number of virtual domains:\s+(\d+)", re.MULTILINE)
+_FORTIOS_VDOM_STATUS_RE = re.compile(r"^Virtual domains status:\s+(.+?)\s*$", re.MULTILINE)
+_FORTIOS_VDOM_CONFIG_RE = re.compile(r"^Virtual domain configuration:\s+(\S+)", re.MULTILINE)
+_FORTIOS_FIPS_RE = re.compile(r"^FIPS-CC mode:\s+(\S+)", re.MULTILINE)
+# HA mode: the raw field carries a ", <role>" suffix on clustered
+# units ("a-a, master"); the MODE token only is the parsed value
+# (the pack's ha-mode-known assert domain applies to it); the role
+# is captured separately. "standalone" has no suffix.
+_FORTIOS_HA_MODE_RE = re.compile(r"^Current HA mode:\s+([a-z-]+)(?:,\s+(\w+))?\s*$", re.MULTILINE)
+_FORTIOS_BRANCH_RE = re.compile(r"^Branch point:\s+(\d+)", re.MULTILINE)
+_FORTIOS_RELEASE_RE = re.compile(r"^Release Version Information:\s+(\S+)", re.MULTILINE)
+_FORTIOS_BIOS_RE = re.compile(r"^BIOS version:\s+(\S+)", re.MULTILINE)
+# get system interface: one "== [ <name> ]" header line, then a single
+# long "name: … mode: … ip: … status: …" line per interface.
+# `allowaccess` may be ABSENT (port3 has none) — the field is
+# optional. `speed` is the CONFIGURED speed (FortiOS `set speed` is a
+# config setting; the negotiated speed lives in `get system interface
+# physical` / `get hardware nic`, which v0 never collects — so it
+# cannot become false drift on link renegotiation).
+_FORTIOS_IFACE_BLOCK_RE = re.compile(r"^== \[\s*(\S+)\s*\]\s*\n(name:.*)$", re.MULTILINE)
+_FORTIOS_IFACE_FIELD_RES = {
+    "name": re.compile(r"(?:^|\s)name:\s+(\S+)"),
+    "mode": re.compile(r"(?:^|\s)mode:\s+(\S+)"),
+    "ip": re.compile(r"(?:^|\s)ip:\s+(\S+)\s+(\S+)"),
+    "status": re.compile(r"(?:^|\s)status:\s+(\S+)"),
+    "type": re.compile(r"(?:^|\s)type:\s+(\S+)"),
+    "mtu": re.compile(r"(?:^|\s)mtu:\s+(\d+)"),
+    "speed": re.compile(r"(?:^|\s)speed:\s+(\S+)"),
+    "allowaccess": re.compile(r"(?:^|\s)allowaccess:\s+(.+?)(?:\s+role:|\s*$)"),
+    "role": re.compile(r"(?:^|\s)role:\s+(\S+)"),
+}
+
+
+def parse_get_system_status(output: str) -> dict[str, Any]:
+    """Facts from FortiOS ``get system status`` (issue #17).
+
+    Identity decision (plan §3.1, review-confirmed): the model is the
+    FIRST token of the ``Version:`` line (FortiOS renders
+    ``<model> v<version>,build<build>`` by vendor format); ``os_version``
+    is the remainder of the line after the model token, so a firmware
+    upgrade shows up as facts drift. The serial comes only from
+    ``Serial-Number:``. A field the device did not report is ABSENT
+    (partial collection) — never invented; the engine refuses a facts
+    object without identity fail-closed (FACTS_INVALID). If the
+    Version line is absent or unparseable, model and os_version are
+    both omitted.
+    """
+    facts: dict[str, Any] = {}
+    match = _FORTIOS_VERSION_RE.search(output)
+    if match:
+        first, rest = match.group(1), match.group(2)
+        if re.match(r"^v\d", first):
+            # No model token — the line starts with the version itself.
+            facts["version"] = first
+        else:
+            facts["model"] = first
+            facts["version"] = rest
+    else:
+        single = _FORTIOS_VERSION_SINGLE_RE.search(output)
+        if single:
+            facts["version"] = single.group(1)
+    for key, pattern in (
+        ("serial", _FORTIOS_SERIAL_RE),
+        ("hostname", _FORTIOS_HOSTNAME_RE),
+        ("operation_mode", _FORTIOS_OPERATION_MODE_RE),
+        ("current_virtual_domain", _FORTIOS_VDOM_CURRENT_RE),
+        ("max_virtual_domains", _FORTIOS_VDOM_MAX_RE),
+        ("virtual_domains_status", _FORTIOS_VDOM_STATUS_RE),
+        ("virtual_domain_configuration", _FORTIOS_VDOM_CONFIG_RE),
+        ("fips_cc_mode", _FORTIOS_FIPS_RE),
+        ("branch_point", _FORTIOS_BRANCH_RE),
+        ("release_version", _FORTIOS_RELEASE_RE),
+        ("bios_version", _FORTIOS_BIOS_RE),
+    ):
+        found = pattern.search(output)
+        if found:
+            facts[key] = found.group(1)
+    ha = _FORTIOS_HA_MODE_RE.search(output)
+    if ha:
+        facts["ha_mode"] = ha.group(1)
+        if ha.group(2):
+            facts["ha_role"] = ha.group(2)
+    return facts
+
+
+def parse_get_system_interface(output: str) -> list[dict[str, Any]]:
+    """Interfaces from FortiOS ``get system interface`` (issue #17).
+
+    One row per interface: name, mode, ip_address (+ netmask),
+    status, type, mtu, speed (configured), role, allowaccess ("" when
+    the device reports none — port3 has no allowaccess field).
+    """
+    interfaces: list[dict[str, Any]] = []
+    for block in _FORTIOS_IFACE_BLOCK_RE.finditer(output):
+        _header_name, line = block.groups()
+        row: dict[str, Any] = {"name": "", "ip_address": "", "netmask": "", "status": ""}
+
+        def _field(key: str) -> Optional[str]:
+            found = _FORTIOS_IFACE_FIELD_RES[key].search(line)
+            return found.group(1) if found else None
+
+        name = _field("name")
+        if name:
+            row["name"] = name
+        ip = _FORTIOS_IFACE_FIELD_RES["ip"].search(line)
+        if ip:
+            row["ip_address"] = ip.group(1)
+            row["netmask"] = ip.group(2)
+        for key in ("mode", "status", "type", "mtu", "speed", "role"):
+            value = _field(key)
+            row[key] = value if value is not None else ""
+        row["allowaccess"] = _field("allowaccess") or ""
+        interfaces.append(row)
+    return interfaces
 
 
 def _try_ntc_parse(platform: str, command: str, output: str) -> Optional[Any]:
@@ -542,8 +723,15 @@ def _finish_guarded(finish, ctx, result, outputs, **kwargs):
 # without identity is refused there, fail-closed).
 # ---------------------------------------------------------------------------
 FACTS_SCHEMA_VERSION = 1
-VENDOR_BY_PLATFORM = {"ios-xe": "cisco", "eos": "arista"}
-FACTS_COMMANDS = ["show version", "show inventory", "show ip interface brief"]
+VENDOR_BY_PLATFORM = {"ios-xe": "cisco", "eos": "arista", "fortios": "fortinet"}
+# Per-platform inventory commands (issue #17: FortiOS collects
+# `get system status` + `get system interface` — FortiOS has no
+# `show version` / `show inventory` / `show ip interface brief`).
+FACTS_COMMANDS_BY_PLATFORM: dict[str, list[str]] = {
+    "ios-xe": ["show version", "show inventory", "show ip interface brief"],
+    "eos": ["show version", "show inventory", "show ip interface brief"],
+    "fortios": ["get system status", "get system interface"],
+}
 
 
 def _as_str(value: Any) -> Optional[str]:
@@ -576,6 +764,8 @@ def _leftover_fields(row: dict[str, Any], consumed: set[str]) -> dict[str, Any]:
 def build_inventory_facts(platform: str, outputs: dict[str, str], device_type: str) -> dict[str, Any]:
     """Build the three-layer inventory facts object (schema v1) from
     the collected command outputs."""
+    if platform == "fortios":
+        return _build_inventory_facts_fortios(outputs)
     version_facts = parse_show_version(outputs.get("show version", ""), device_type)
     inventory_facts = parse_show_inventory(outputs.get("show inventory", ""))
     interfaces = parse_ip_interface_brief(outputs.get("show ip interface brief", ""), device_type)
@@ -604,13 +794,16 @@ def build_inventory_facts(platform: str, outputs: dict[str, str], device_type: s
         for i in interfaces
     ]
     # Management addresses are derived from the interface brief: the
-    # device-reported address tokens, excluding "unassigned". CIDR
-    # form is kept as reported, never stripped.
+    # device-reported address tokens, excluding "unassigned" and
+    # "0.0.0.0" (FortiOS reports 0.0.0.0 for an interface with no
+    # address configured; ios-xe/eos briefs never emit that token, so
+    # the extension has no effect on them). CIDR form is kept as
+    # reported, never stripped.
     common["management_addresses"] = sorted(
         {
             i["ip_address"]
             for i in common["interfaces"]
-            if i["ip_address"] and i["ip_address"] != "unassigned"
+            if i["ip_address"] and i["ip_address"] not in ("unassigned", "0.0.0.0")
         }
     )
     # Hardware inventory: the ntc inventory rows when available
@@ -683,7 +876,7 @@ def build_inventory_facts(platform: str, outputs: dict[str, str], device_type: s
         "vendor_specific": vendor_specific,
         "source": {
             "collection_method": "ssh",
-            "commands": list(FACTS_COMMANDS),
+            "commands": list(FACTS_COMMANDS_BY_PLATFORM.get(platform, [])),
             "raw_inventory": {
                 "show_version": {"regex_facts": version_facts, "ntc_rows": version_rows},
                 "show_inventory": {"regex_facts": inventory_facts, "ntc_rows": inventory_rows},
@@ -691,6 +884,127 @@ def build_inventory_facts(platform: str, outputs: dict[str, str], device_type: s
             },
         },
     }
+
+
+def _build_inventory_facts_fortios(outputs: dict[str, str]) -> dict[str, Any]:
+    """The FortiOS producer of the three-layer facts contract (issue
+    #17, plan §3.2). Same contract, different producer: identity from
+    ``get system status`` (first-token model, remainder os_version,
+    Serial-Number only), interfaces from ``get system interface``.
+    ``common.interfaces[].protocol`` is ``""`` — FortiOS interfaces
+    have no protocol concept; role/mode/type/mtu/speed/allowaccess
+    live in ``vendor_specific``, never forced into ``common``.
+    ``ntc_rows`` is ``None``: there is no ntc-templates fortinet row
+    to use and regex is the deterministic source (EOS ``show version``
+    precedent). ``source.vdom_scope`` records the §3.3 scope on every
+    collection (v0 is root/global VDOM only).
+    """
+    status = parse_get_system_status(outputs.get("get system status", ""))
+    interfaces = parse_get_system_interface(outputs.get("get system interface", ""))
+    model = status.get("model")
+    serial = status.get("serial")
+    os_version = status.get("version")
+
+    common: dict[str, Any] = {}
+    if model:
+        common["model"] = model
+    if serial:
+        common["serial_number"] = serial
+    if os_version:
+        common["os_version"] = os_version
+    if status.get("hostname"):
+        common["hostname"] = status["hostname"]
+    common["interfaces"] = [
+        {
+            "name": i.get("name", ""),
+            "ip_address": i.get("ip_address", ""),
+            "status": i.get("status", ""),
+            "protocol": "",
+        }
+        for i in interfaces
+    ]
+    common["management_addresses"] = sorted(
+        {
+            i["ip_address"]
+            for i in common["interfaces"]
+            if i["ip_address"] and i["ip_address"] not in ("unassigned", "0.0.0.0")
+        }
+    )
+    hardware: list[dict[str, Any]] = []
+    if model or serial:
+        entry: dict[str, Any] = {}
+        if model:
+            entry["model"] = model
+        if serial:
+            entry["serial_number"] = serial
+        hardware.append(entry)
+    if hardware:
+        common["hardware_inventory"] = hardware
+    if os_version:
+        common["software_inventory"] = [{"name": "fortios", "version": os_version}]
+
+    # Vendor-specific: the status fields NOT normalized into common,
+    # plus the full per-interface rows (including the configured
+    # `speed` — review finding 4: the template and the §3.2 example
+    # agree on it). Volatile fields (System time, Uptime, Firewall
+    # policies, Last reboot reason) never enter facts.
+    status_vs: dict[str, Any] = {}
+    for key in (
+        "operation_mode",
+        "current_virtual_domain",
+        "max_virtual_domains",
+        "virtual_domains_status",
+        "virtual_domain_configuration",
+        "fips_cc_mode",
+        "ha_mode",
+        "ha_role",
+        "branch_point",
+        "release_version",
+        "bios_version",
+    ):
+        if status.get(key):
+            status_vs[key] = status[key]
+    iface_vs = [
+        {
+            "name": i.get("name", ""),
+            "mode": i.get("mode", ""),
+            "type": i.get("type", ""),
+            "mtu": i.get("mtu", ""),
+            "speed": i.get("speed", ""),
+            "role": i.get("role", ""),
+            "allowaccess": i.get("allowaccess", ""),
+        }
+        for i in interfaces
+    ]
+    vendor_specific = {"fortinet": {"fortios": {
+        "get_system_status": status_vs,
+        "get_system_interface": iface_vs,
+    }}}
+
+    return {
+        "schema_version": FACTS_SCHEMA_VERSION,
+        "vendor": "fortinet",
+        "platform": "fortios",
+        "common": common,
+        "vendor_specific": vendor_specific,
+        "source": {
+            "collection_method": "ssh",
+            "commands": list(FACTS_COMMANDS_BY_PLATFORM["fortios"]),
+            "vdom_scope": "global-only",
+            "raw_inventory": {
+                "get_system_status": {"regex_facts": status, "ntc_rows": None},
+                "get_system_interface": interfaces,
+            },
+        },
+    }
+
+
+def _running_config_command(platform: str) -> str:
+    """The platform's running-config command (the first command of its
+    config.fetch table): ``show running-config`` on ios-xe/eos,
+    ``show full-configuration`` on FortiOS."""
+    fetch = COMMANDS.get(platform, {}).get("config.fetch") or ["show running-config"]
+    return fetch[0]
 
 
 def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str]) -> dict[str, Any]:
@@ -701,6 +1015,21 @@ def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: d
     for command, output in outputs.items():
         name = command.replace(" ", "_") + ".txt"
         result["evidenceRefs"].append(ctx.evidence.write("output", name, output.encode("utf-8")))
+    # FortiOS v0 is root/global VDOM only (plan §3.3): if a device
+    # reports VDOM configuration ENABLED, the global-context
+    # collection still completes, but the limitation is stated on the
+    # result — never silently partial. Per-VDOM collection is
+    # not-supported in v0.
+    if ctx.platform == "fortios":
+        vdom_config = (
+            facts.get("vendor_specific", {})
+            .get("fortinet", {})
+            .get("fortios", {})
+            .get("get_system_status", {})
+            .get("virtual_domain_configuration")
+        )
+        if vdom_config == "enable":
+            result["details"] = {"per_vdom_collection": "unsupported"}
     # The three-layer facts object is the contract (Relay Design
     # §4.4, issue #13): top-level only. The pre-fix shape
     # (details.facts) is NOT emitted — the engine's details fallback
@@ -720,12 +1049,18 @@ def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: d
 def _finish_config(
     ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str], is_backup: bool
 ) -> dict[str, Any]:
-    running = outputs.get("show running-config", "")
-    startup = outputs.get("show startup-config", "")
+    # Platform-aware running-config key: FortiOS has no
+    # `show startup-config` — its fetch table is a single command.
+    running_cmd = _running_config_command(ctx.platform)
+    running = outputs.get(running_cmd, "")
+    startup = outputs.get("show startup-config", "") if ctx.platform != "fortios" else ""
     running_sha = hashlib.sha256(running.encode("utf-8")).hexdigest()
     startup_sha = hashlib.sha256(startup.encode("utf-8")).hexdigest()
     kind = "backup" if is_backup else "config"
-    result["evidenceRefs"].append(ctx.evidence.write(kind, "running-config.txt", running.encode("utf-8")))
+    # Evidence file name follows the command actually run, so a
+    # FortiOS artifact is recognisably `full-configuration.txt`.
+    running_name = "full-configuration.txt" if ctx.platform == "fortios" else "running-config.txt"
+    result["evidenceRefs"].append(ctx.evidence.write(kind, running_name, running.encode("utf-8")))
     if startup:
         result["evidenceRefs"].append(ctx.evidence.write(kind, "startup-config.txt", startup.encode("utf-8")))
     result["details"] = {
@@ -735,6 +1070,11 @@ def _finish_config(
     }
     if is_backup:
         result["details"]["backupSha256"] = running_sha
+    if is_backup and ctx.platform == "fortios":
+        # The device-side snapshot (plan §4): record the fixed
+        # filename and the device's own confirmation in details.
+        result["details"]["deviceBackupFile"] = FORTIOS_BACKUP_FILENAME
+        result["details"]["deviceBackupConfirmation"] = outputs.get(FORTIOS_BACKUP_COMMAND, "")
     result["summary"] = "running config fetched (%d bytes)" % len(running.encode("utf-8"))
     if startup:
         result["summary"] += "; startup config fetched (%d bytes)" % len(startup.encode("utf-8"))
@@ -747,8 +1087,9 @@ def _finish_config(
 def _finish_diff(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str]) -> dict[str, Any]:
     from molecule_relay.protocol import MAX_INLINE_BACKUP_BYTES
 
-    running = outputs.get("show running-config", "")
-    result["evidenceRefs"].append(ctx.evidence.write("config", "running-config.txt", running.encode("utf-8")))
+    running = outputs.get(_running_config_command(ctx.platform), "")
+    running_name = "full-configuration.txt" if ctx.platform == "fortios" else "running-config.txt"
+    result["evidenceRefs"].append(ctx.evidence.write("config", running_name, running.encode("utf-8")))
     previous = ctx.previous_backup
     if not previous:
         result["details"] = {"differs": None, "note": "no-baseline"}
@@ -798,11 +1139,15 @@ def _precheck_commands_for_collect(ctx: CapabilityContext, collect: Optional[str
     invents a command.
     """
     if collect == "config.running":
-        return ["show running-config"]
+        # FortiOS has no `show running-config`; the equivalent is
+        # `show full-configuration` (sensitive — rawText withheld).
+        return ["show full-configuration"] if ctx.platform == "fortios" else ["show running-config"]
     if collect == "reachability":
         # The driver is already built (connect + auth done at
-        # construction); ``show version`` is the probe command.
-        return ["show version"]
+        # construction); the probe command is the platform's identity
+        # command: `show version` on ios-xe/eos, `get system status`
+        # on FortiOS.
+        return ["get system status"] if ctx.platform == "fortios" else ["show version"]
     if collect == "inventory":
         return list(COMMANDS.get(ctx.platform, {}).get("inventory.collect") or [])
     if collect == "config.backup":
@@ -814,10 +1159,11 @@ def _is_sensitive_command(command: str, template: Optional[dict[str, Any]]) -> b
     """True when a command's raw text must never leave the worker.
 
     Sensitive means the template entry says ``sensitive: true`` OR the
-    command is ``show running-config`` (Design §7.4). A sensitive
+    command is ``show running-config`` (Design §7.4) — or its FortiOS
+    equivalent ``show full-configuration`` (issue #17). A sensitive
     collection carries rows + rawSha256 ONLY — never rawText.
     """
-    if command == "show running-config":
+    if command in ("show running-config", "show full-configuration"):
         return True
     return bool(template is not None and template.get("sensitive") is True)
 
@@ -989,7 +1335,12 @@ def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float
                 records.append(record)
                 continue
             # state == "ok"
-            facts = parse_show_version(raw, device_type) if is_reachability else None
+            if is_reachability and ctx.platform == "fortios":
+                # FortiOS reachability facts come from the identity
+                # parse, not `show version` (which does not exist).
+                facts = parse_get_system_status(raw)
+            else:
+                facts = parse_show_version(raw, device_type) if is_reachability else None
             auth = True if is_reachability else None
             if isinstance(parse, str) and parse not in ("raw", ""):
                 # `textfsm:<name>` (design §3.2) or a bare template
