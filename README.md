@@ -91,9 +91,9 @@ vs the supervisor timeout.
   Windows GUI run never verified; host DB upgrades v16→v19 unverified.
 - EOS live test re-run 2026-12-03: 14/14 PASS (arista_eos connect +
   config.fetch/backup with real evidence). `inventory.collect` still
-  closes COMMAND_REJECTED — Drones has no `show inventory`; the
-  three-way choice (worker tolerates / Drones implements / Drones
-  excluded) is open — see issue #11.
+  closes COMMAND_REJECTED — Drones has no `show inventory` yet; the
+  user chose Drones implements it (both flavours), implementation
+  commissioned 2026-12-03 — see issue #11.
 
 ## Open items — living register
 
@@ -112,7 +112,7 @@ lives in the referenced doc; this table is the index, not the decision.
 | Step 15-C | W3/W4/W5, A1 intent, A4, R1/R3/R4/R6/R7, P4 | Docs only | Relay/pipeline/device-model/evidence/threat-model/dependency-review/packaging follow-ups. | [#8](https://github.com/singhdeepaks2293/molecule/issues/8) |
 | Step 16 gaps | compareBaseline UI, evidence-delete event, job status, node capabilities | Open | No UI trigger for `compareBaseline`; evidence delete emits no event; job status `closed` for both outcomes; node capabilities always `[]`. | [#9](https://github.com/singhdeepaks2293/molecule/issues/9) |
 | Unverified legs | Linux SSH host, lab IOS-XE, Docker image, DB upgrades v16→v19, live Kafka, live-tenant adapters | Unverified | Live verification still owed on a real host. | [#10](https://github.com/singhdeepaks2293/molecule/issues/10) |
-| EOS re-test | Molecule EOS live test | Re-tested 14/14; inventory open | Drones terminal-width fix landed 2026-12-03; re-test 14/14 PASS (arista_eos connect + config.fetch/backup with real evidence). `inventory.collect` still COMMAND_REJECTED — Drones has no `show inventory`; three-way choice open (worker tolerates / Drones implements / Drones excluded). | [#11](https://github.com/singhdeepaks2293/molecule/issues/11) |
+| EOS re-test | Molecule EOS live test | Decision: Drones implements it | User chose option 2 (2026-12-03): Drones implements `show inventory` in both flavours; implementation commissioned in the Drones tree. Re-test 14/14 PASS for connect + config jobs; `inventory.collect` still COMMAND_REJECTED until the command lands. | [#11](https://github.com/singhdeepaks2293/molecule/issues/11) |
 | FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. | [#12](https://github.com/singhdeepaks2293/molecule/issues/12) |
 
 ### Recently resolved (2026-12-03)
