@@ -31,6 +31,13 @@ capability (inventory.collect reports ios-xe / DRN-9300 facts;
 config.fetch / config.backup report canned output). Cancel lines
 are ignored — fake jobs complete instantly, so there is never an
 in-flight job to cancel.
+
+Test modes: FAKE_WORKER_FACTS_SHAPE selects the emitted facts
+shape — three-layer (default, the v1 contract), details-only
+(legacy flat facts under details.facts only), none (no facts:
+engine must fail the target closed), malformed (unknown
+schema_version: engine must fail the target closed). See
+three_layer_facts() and run_job().
 """
 
 import hashlib
@@ -61,6 +68,35 @@ FACTS = {
     "model": "DRN-9300",
     "serial": "FAKE-SERIAL-001",
 }
+
+
+def three_layer_facts():
+    """The v1 three-layer facts object (Relay Design §4.4, issue
+    #13), canned from FACTS — the shape the real worker builds."""
+    return {
+        "schema_version": 1,
+        "vendor": "cisco",
+        "platform": "ios-xe",
+        "common": {
+            "model": FACTS["model"],
+            "serial_number": FACTS["serial"],
+            "os_version": FACTS["platformVersion"],
+            "interfaces": [],
+            "management_addresses": [],
+            "hardware_inventory": [
+                {"model": FACTS["model"], "serial_number": FACTS["serial"]}
+            ],
+            "software_inventory": [
+                {"name": "ios-xe", "version": FACTS["platformVersion"]}
+            ],
+        },
+        "vendor_specific": {"cisco": {"ios-xe": {}}},
+        "source": {
+            "collection_method": "ssh",
+            "commands": ["show version", "show inventory", "show ip interface brief"],
+            "raw_inventory": {},
+        },
+    }
 
 OUT_LOCK = threading.Lock()
 SEQ = [0]
@@ -509,7 +545,30 @@ def run_job(key, msg):
         "summary": f"{capability} completed (fake worker, no device contacted)",
     }
     if facts is not None:
-        target_result["facts"] = facts
+        # Test modes (facts-fix regression tests, issue #13):
+        # FAKE_WORKER_FACTS_SHAPE selects the emitted facts shape:
+        #  three-layer (default) — the v1 contract;
+        #  details-only — legacy flat facts under details.facts
+        #    only (the pre-fix real-worker shape), exercising the
+        #    engine's legacy normalization;
+        #  none — no facts anywhere: the engine must fail the
+        #    target closed (FACTS_NOT_COLLECTED);
+        #  malformed — a three-layer object with an unknown
+        #    schema_version: the engine must fail the target
+        #    closed (FACTS_INVALID).
+        # The mode is per-engine (set on the engine spawn's env),
+        # never process-global, so parallel tests cannot leak it.
+        shape = os.environ.get("FAKE_WORKER_FACTS_SHAPE", "three-layer")
+        if shape == "details-only":
+            target_result["details"] = {"facts": dict(FACTS)}
+        elif shape == "none":
+            pass
+        elif shape == "malformed":
+            bad = three_layer_facts()
+            bad["schema_version"] = 99
+            target_result["facts"] = bad
+        else:
+            target_result["facts"] = three_layer_facts()
     result = {
         "protocol": PROTOCOL,
         "kind": "result",

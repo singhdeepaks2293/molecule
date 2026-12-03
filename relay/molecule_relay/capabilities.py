@@ -519,26 +519,199 @@ def _finish_guarded(finish, ctx, result, outputs, **kwargs):
         raise
 
 
-def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str]) -> dict[str, Any]:
-    facts: dict[str, Any] = {"platform": ctx.platform}
-    # The parsers need the platform's Netmiko device_type: the EOS
-    # regex/ntc variants (arista_eos) never run under the cisco_ios
-    # default, and inventory.collect on EOS returned no version and
-    # no interfaces before this (Step 17 fix).
-    device_type = DEVICE_TYPE_BY_PLATFORM.get(ctx.platform, "cisco_ios")
-    facts.update(parse_show_version(outputs.get("show version", ""), device_type))
-    facts.update(parse_show_inventory(outputs.get("show inventory", "")))
+# ---------------------------------------------------------------------------
+# Three-layer inventory facts (Relay Design §4.4, issue #13).
+# The facts object is a versioned envelope plus three layers:
+#   common — normalized fields with genuinely cross-vendor semantics
+#     (hostname, model, serial_number, os_version, interfaces and
+#     state, management addresses, hardware + software inventory);
+#   vendor_specific — fields that only exist on particular
+#     vendors/platforms, namespaced by vendor and platform
+#     (cisco.ios-xe, arista.eos; future juniper.junos, nokia.srlinux,
+#     fortinet.fortios), never forced into artificial common fields;
+#   source — the original collected data (per-command parser outputs)
+#     plus collection provenance, so nothing is lost when new
+#     platforms or parser capabilities arrive. Raw command TEXT stays
+#     in evidence, never in facts.
+# Stages are separate: collection (the ``outputs`` dict, gathered by
+# run_capability) -> parsing (regex + ntc rows per command) ->
+# normalization (common) -> namespacing (vendor_specific leftovers)
+# -> retention (source.raw_inventory). Nothing is invented: a field
+# the device did not report is absent (partial collection), and the
+# engine — not the worker — validates the result (a facts object
+# without identity is refused there, fail-closed).
+# ---------------------------------------------------------------------------
+FACTS_SCHEMA_VERSION = 1
+VENDOR_BY_PLATFORM = {"ios-xe": "cisco", "eos": "arista"}
+FACTS_COMMANDS = ["show version", "show inventory", "show ip interface brief"]
+
+
+def _as_str(value: Any) -> Optional[str]:
+    """A parser value as a non-empty string (ntc rows sometimes wrap
+    a scalar in a one-element list); None when absent/empty."""
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _leftover_fields(row: dict[str, Any], consumed: set[str]) -> dict[str, Any]:
+    """Fields of a parser row that were NOT normalized into common:
+    preserved verbatim under vendor_specific (unknown-field
+    preservation). Empty strings/lists carry no information and are
+    dropped."""
+    out: dict[str, Any] = {}
+    for key, val in row.items():
+        if key in consumed:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        if isinstance(val, list) and not val:
+            continue
+        out[key] = val
+    return out
+
+
+def build_inventory_facts(platform: str, outputs: dict[str, str], device_type: str) -> dict[str, Any]:
+    """Build the three-layer inventory facts object (schema v1) from
+    the collected command outputs."""
+    version_facts = parse_show_version(outputs.get("show version", ""), device_type)
+    inventory_facts = parse_show_inventory(outputs.get("show inventory", ""))
     interfaces = parse_ip_interface_brief(outputs.get("show ip interface brief", ""), device_type)
-    facts["interfaces"] = interfaces
+    version_rows = _try_ntc_parse(device_type, "show version", outputs.get("show version", ""))
+    inventory_rows = _try_ntc_parse(device_type, "show inventory", outputs.get("show inventory", ""))
+
+    vendor = VENDOR_BY_PLATFORM.get(platform, platform)
+    model = inventory_facts.get("model") or version_facts.get("model")
+    serial = inventory_facts.get("serial") or version_facts.get("serial")
+    os_version = version_facts.get("version")
+
+    common: dict[str, Any] = {}
+    if model:
+        common["model"] = model
+    if serial:
+        common["serial_number"] = serial
+    if os_version:
+        common["os_version"] = os_version
+    common["interfaces"] = [
+        {
+            "name": i.get("name", ""),
+            "ip_address": i.get("ipAddress", ""),
+            "status": i.get("status", ""),
+            "protocol": i.get("protocol", ""),
+        }
+        for i in interfaces
+    ]
+    # Management addresses are derived from the interface brief: the
+    # device-reported address tokens, excluding "unassigned". CIDR
+    # form is kept as reported, never stripped.
+    common["management_addresses"] = sorted(
+        {
+            i["ip_address"]
+            for i in common["interfaces"]
+            if i["ip_address"] and i["ip_address"] != "unassigned"
+        }
+    )
+    # Hardware inventory: the ntc inventory rows when available
+    # (name/pid/vid/sn/descr), else one entry from the flat facts.
+    hardware: list[dict[str, Any]] = []
+    if isinstance(inventory_rows, list):
+        for row in inventory_rows:
+            if not isinstance(row, dict):
+                continue
+            entry: dict[str, Any] = {}
+            if _as_str(row.get("name")):
+                entry["name"] = _as_str(row.get("name"))
+            if _as_str(row.get("pid")):
+                entry["model"] = _as_str(row.get("pid"))
+            if _as_str(row.get("sn")):
+                entry["serial_number"] = _as_str(row.get("sn"))
+            if _as_str(row.get("vid")):
+                entry["hardware_revision"] = _as_str(row.get("vid"))
+            if _as_str(row.get("descr")):
+                entry["description"] = _as_str(row.get("descr"))
+            if entry:
+                hardware.append(entry)
+    if not hardware and (model or serial):
+        entry = {}
+        if model:
+            entry["model"] = model
+        if serial:
+            entry["serial_number"] = serial
+        hardware.append(entry)
+    if hardware:
+        common["hardware_inventory"] = hardware
+    if os_version:
+        common["software_inventory"] = [{"name": platform, "version": os_version}]
+    # Hostname: the ntc show-version row carries it on classic Cisco
+    # output; Drones output has none, so it stays absent (partial
+    # collection) rather than invented.
+    if isinstance(version_rows, list) and version_rows:
+        row0 = version_rows[0]
+        if isinstance(row0, dict) and _as_str(row0.get("hostname")):
+            common["hostname"] = _as_str(row0.get("hostname"))
+
+    # Vendor-specific: ntc row fields NOT consumed into common,
+    # namespaced by vendor + platform. Empty today on platforms
+    # whose rows decompose fully into common (e.g. EOS); the
+    # namespace is still present so parsers can grow into it
+    # without reshaping the contract.
+    vendor_ns: dict[str, Any] = {}
+    if isinstance(version_rows, list) and version_rows:
+        row0 = version_rows[0]
+        if isinstance(row0, dict):
+            left = _leftover_fields(row0, {"version", "hardware", "serial", "hostname"})
+            if left:
+                vendor_ns["show_version"] = left
+    if isinstance(inventory_rows, list):
+        left_rows = [
+            _leftover_fields(row, {"name", "pid", "vid", "sn", "descr"})
+            for row in inventory_rows
+            if isinstance(row, dict)
+        ]
+        left_rows = [r for r in left_rows if r]
+        if left_rows:
+            vendor_ns["show_inventory"] = left_rows
+    vendor_specific = {vendor: {platform: vendor_ns}}
+
+    return {
+        "schema_version": FACTS_SCHEMA_VERSION,
+        "vendor": vendor,
+        "platform": platform,
+        "common": common,
+        "vendor_specific": vendor_specific,
+        "source": {
+            "collection_method": "ssh",
+            "commands": list(FACTS_COMMANDS),
+            "raw_inventory": {
+                "show_version": {"regex_facts": version_facts, "ntc_rows": version_rows},
+                "show_inventory": {"regex_facts": inventory_facts, "ntc_rows": inventory_rows},
+                "show_ip_interface_brief": interfaces,
+            },
+        },
+    }
+
+
+def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str]) -> dict[str, Any]:
+    device_type = DEVICE_TYPE_BY_PLATFORM.get(ctx.platform, "cisco_ios")
+    facts = build_inventory_facts(ctx.platform, outputs, device_type)
+    interfaces = facts["common"].get("interfaces", [])
     up, down = count_interfaces_up(interfaces)
     for command, output in outputs.items():
         name = command.replace(" ", "_") + ".txt"
         result["evidenceRefs"].append(ctx.evidence.write("output", name, output.encode("utf-8")))
-    result["details"] = {"facts": facts}
+    # The three-layer facts object is the contract (Relay Design
+    # §4.4, issue #13): top-level only. The pre-fix shape
+    # (details.facts) is NOT emitted — the engine's details fallback
+    # exists for old workers, not for this one. Validation lives in
+    # the engine: a facts object without identity (model +
+    # serial_number) is refused there, fail-closed.
+    result["facts"] = facts
     result["summary"] = "%d interfaces up, %d down" % (up, down)
-    if facts.get("version"):
-        result["summary"] += "; version %s" % facts["version"]
-    if facts.get("serial"):
+    if facts["common"].get("os_version"):
+        result["summary"] += "; version %s" % facts["common"]["os_version"]
+    if facts["common"].get("serial_number"):
         result["summary"] += "; serial present"
     oversize = _check_structured_size(result)
     return oversize if oversize is not None else result

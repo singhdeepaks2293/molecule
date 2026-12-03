@@ -218,11 +218,57 @@ def test_inventory_collect_eos_facts_with_canned_inventory():
     ctx, driver, _evidence = _cap_ctx("eos", outputs)
     result = run_capability("inventory.collect", ctx)
     assert result["status"] == "completed"
-    facts = result["details"]["facts"]
-    assert facts["model"] == "DRN-7050X"
-    assert facts["serial"] == "DRN7050X738138"
-    assert facts["version"] == "1.0.0"
-    assert len(facts["interfaces"]) == 4
+    facts = result["facts"]
+    assert facts["schema_version"] == 1
+    assert facts["vendor"] == "arista"
+    assert facts["platform"] == "eos"
+    assert facts["common"]["model"] == "DRN-7050X"
+    assert facts["common"]["serial_number"] == "DRN7050X738138"
+    assert facts["common"]["os_version"] == "1.0.0"
+    assert len(facts["common"]["interfaces"]) == 4
+    assert facts["common"]["management_addresses"] == []
+    assert facts["common"]["hardware_inventory"] == [
+        {"model": "DRN-7050X", "serial_number": "DRN7050X738138"}
+    ]
+
+
+def test_inventory_collect_eos_arista_table_inventory():
+    # The real Drones EOS `show inventory` shape (Arista System/Model
+    # table, not the Cisco-shaped text): the ntc arista_eos rows feed
+    # the hardware inventory, and the vendor namespace stays empty —
+    # the rows decompose fully into common.
+    outputs = {
+        "show version": EOS_VERSION,
+        "show inventory": (
+            "System DRN-7050X\n"
+            "      Model\n"
+            "      ---------------------------------------------------------\n"
+            "      Description\n"
+            "      ---------------------------------------------------------\n"
+            "      DRN-7050X\n"
+            "      Drones DRN-7050X Chassis\n"
+            "      HW: 01.01\n"
+            "      1.0 DRN7050X738138 2026-12-03\n"
+        ),
+        "show ip interface brief": EOS_BRIEF,
+    }
+    ctx, driver, _evidence = _cap_ctx("eos", outputs)
+    result = run_capability("inventory.collect", ctx)
+    assert result["status"] == "completed"
+    facts = result["facts"]
+    assert facts["vendor"] == "arista"
+    assert facts["platform"] == "eos"
+    assert facts["common"]["model"] == "DRN-7050X"
+    assert facts["common"]["serial_number"] == "DRN7050X738138"
+    assert facts["common"]["hardware_inventory"] == [
+        {
+            "model": "DRN-7050X",
+            "serial_number": "DRN7050X738138",
+            "hardware_revision": "1.0",
+            "description": "Drones DRN-7050X Chassis",
+        }
+    ]
+    assert facts["vendor_specific"] == {"arista": {"eos": {}}}
 
 
 def test_ntc_parse_actually_runs():

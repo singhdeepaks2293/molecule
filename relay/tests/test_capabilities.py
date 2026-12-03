@@ -81,11 +81,13 @@ def test_inventory_collect_returns_facts_and_evidence():
     ctx, driver, evidence = _ctx("inventory.collect")
     result = run_capability("inventory.collect", ctx)
     assert result["status"] == "completed"
-    facts = result["details"]["facts"]
+    facts = result["facts"]
+    assert facts["schema_version"] == 1
+    assert facts["vendor"] == "cisco"
     assert facts["platform"] == "ios-xe"
-    assert facts["version"] == "17.06.05"
-    assert facts["serial"] == "FOC1234A5B6"
-    assert len(facts["interfaces"]) == 3
+    assert facts["common"]["os_version"] == "17.06.05"
+    assert facts["common"]["serial_number"] == "FOC1234A5B6"
+    assert len(facts["common"]["interfaces"]) == 3
     assert result["summary"].startswith("2 interfaces up, 1 down")
     assert len(result["evidenceRefs"]) == 3
     assert result["configHashes"] == {"before": None, "after": None}
@@ -95,6 +97,70 @@ def test_inventory_collect_returns_facts_and_evidence():
         "show inventory",
         "show ip interface brief",
     ]
+
+
+def test_inventory_collect_three_layer_contract():
+    # Facts contract (Relay Design §4.4, issue #13): inventory.collect
+    # returns a versioned three-layer facts object — common normalized
+    # facts, vendor-specific facts namespaced by vendor + platform,
+    # and the original parser outputs retained under source. The
+    # pre-fix shape (details.facts, flat) is NOT emitted.
+    ctx, driver, evidence = _ctx("inventory.collect")
+    result = run_capability("inventory.collect", ctx)
+    assert result["status"] == "completed"
+    assert "facts" not in result.get("details", {})
+    facts = result["facts"]
+    assert facts["schema_version"] == 1
+    assert facts["vendor"] == "cisco"
+    assert facts["platform"] == "ios-xe"
+    common = facts["common"]
+    assert common["model"] == "C9300-24T"
+    assert common["serial_number"] == "FOC1234A5B6"
+    assert common["os_version"] == "17.06.05"
+    assert "hostname" not in common  # the fixture reports no hostname
+    assert common["management_addresses"] == ["10.0.0.1", "192.168.1.1"]
+    assert common["hardware_inventory"] == [
+        {
+            "name": "Switch 01",
+            "model": "C9300-24T",
+            "serial_number": "FOC1234A5B6",
+            "hardware_revision": "V01",
+            "description": "Cisco Catalyst 9300 Switch",
+        }
+    ]
+    assert common["software_inventory"] == [{"name": "ios-xe", "version": "17.06.05"}]
+    # Vendor-specific namespace exists: the ntc show-version row has
+    # fields common does not normalize (software image, release).
+    # The inventory row decomposes fully into common, so it leaves
+    # nothing behind.
+    ns = facts["vendor_specific"]["cisco"]["ios-xe"]
+    assert ns["show_version"] == {"software_image": "CAT3K_CAA-UNIVERSALK9-M", "release": "fc2"}
+    assert "show_inventory" not in ns
+    # Source retains the parser outputs + provenance; raw command
+    # text stays in evidence, never in facts.
+    source = facts["source"]
+    assert source["collection_method"] == "ssh"
+    assert source["commands"] == ["show version", "show inventory", "show ip interface brief"]
+    assert source["raw_inventory"]["show_version"]["regex_facts"]["serial"] == "FOC1234A5B6"
+    assert len(source["raw_inventory"]["show_ip_interface_brief"]) == 3
+
+
+def test_inventory_collect_partial_collection_keeps_what_was_collected():
+    # Partial collection: the device answered show version but the
+    # inventory text is empty — the worker still emits the three-layer
+    # object with what was collected (serial from version) and no
+    # invented fields: the model came from the inventory PID line,
+    # so with no inventory text it is absent, not guessed.
+    # Refusing it is the engine's job, not the worker's: the worker
+    # reports, the engine validates.
+    ctx, driver, evidence = _ctx("inventory.collect")
+    driver.outputs["show inventory"] = ""
+    result = run_capability("inventory.collect", ctx)
+    assert result["status"] == "completed"
+    facts = result["facts"]
+    assert facts["common"]["serial_number"] == "FOC1234A5B6"
+    assert "model" not in facts["common"]
+    assert facts["common"]["hardware_inventory"] == [{"serial_number": "FOC1234A5B6"}]
 
 
 def test_config_fetch_stores_running_and_startup():

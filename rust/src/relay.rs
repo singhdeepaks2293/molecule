@@ -2557,6 +2557,175 @@ pub(crate) fn store_check_evidence(
 
 /// Evaluate one worker result (already signature-verified):
 /// re-map every failure code through Core's table, store evidence,
+/// The three-layer inventory facts contract (issue #13, Relay
+/// Design §4.4). Canonical shape (schema_version 1):
+/// {"schema_version": 1, "vendor": "cisco", "platform": "ios-xe",
+///  "common": {"model": ..., "serial_number": ..., ...},
+///  "vendor_specific": {...}, "source": {...}}.
+/// Identity gate: schema_version 1 + non-empty vendor + platform +
+/// common.model + common.serial_number. Anything else is not a
+/// usable facts snapshot (fail closed).
+///
+/// Also accepts the legacy flat shape (v19/v20 stored + pre-fix
+/// workers): {"platform": "ios-xe", "platformVersion"/"version":
+/// ..., "model": ..., "serial": ..., "interfaces": [...]} — it is
+/// normalized into the three-layer shape (vendor derived from the
+/// platform, vendor_specific empty, source records the legacy
+/// normalization with the original object retained). This is the
+/// migration/compatibility handling for already-stored facts: old
+/// baselines keep working, and no stored row is rewritten.
+/// A flat object without model + serial is not identifiable and is
+/// refused, as is any other shape (null, non-object, unknown
+/// schema_version, missing identity fields).
+/// Names the first defect that makes a stored facts value
+/// unnormalizable, in the same vocabulary the eligibility errors
+/// used before the three-layer contract ("missing required field
+/// 'serial'"). Used only for the human-readable ineligibility
+/// reason; the pass/fail decision is normalize_inventory_facts'.
+fn describe_facts_defect(value: Option<&Value>) -> String {
+    let Some(v) = value else {
+        return "facts is null".to_string();
+    };
+    let Some(obj) = v.as_object() else {
+        return "facts is not an object".to_string();
+    };
+    let non_empty = |o: &serde_json::Map<String, Value>, k: &str| -> bool {
+        o.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    };
+    if obj.contains_key("schema_version") {
+        if obj.get("schema_version").and_then(|x| x.as_u64()) != Some(1) {
+            return format!(
+                "unsupported facts schema_version {}",
+                obj.get("schema_version")
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "missing".to_string())
+            );
+        }
+        if !non_empty(obj, "vendor") {
+            return "missing required field 'vendor'".to_string();
+        }
+        if !non_empty(obj, "platform") {
+            return "missing required field 'platform'".to_string();
+        }
+        let Some(common) = obj.get("common").and_then(|x| x.as_object()) else {
+            return "missing required field 'common'".to_string();
+        };
+        if !non_empty(common, "model") {
+            return "missing required field 'model'".to_string();
+        }
+        if !non_empty(common, "serial_number") {
+            return "missing required field 'serial'".to_string();
+        }
+        return "facts failed validation".to_string();
+    }
+    // Legacy flat shape.
+    if !non_empty(obj, "model") {
+        return "missing required field 'model'".to_string();
+    }
+    if !non_empty(obj, "serial") {
+        return "missing required field 'serial'".to_string();
+    }
+    if !non_empty(obj, "platform") {
+        return "missing required field 'platform'".to_string();
+    }
+    "facts failed validation".to_string()
+}
+
+fn normalize_inventory_facts(value: &Value) -> Option<Value> {
+    // v1 three-layer shape: validate, return as-is.
+    if let Some(obj) = value.as_object() {
+        if obj.get("schema_version").and_then(|v| v.as_u64()) == Some(1) {
+            let vendor = obj.get("vendor").and_then(|v| v.as_str()).unwrap_or("");
+            let platform = obj.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+            let common = obj.get("common").and_then(|v| v.as_object());
+            let model = common
+                .and_then(|c| c.get("model"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let serial = common
+                .and_then(|c| c.get("serial_number"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !vendor.is_empty() && !platform.is_empty() && !model.is_empty() && !serial.is_empty()
+            {
+                return Some(value.clone());
+            }
+            return None;
+        }
+    }
+    // Legacy flat shape: normalize. The vendor is derived from the
+    // platform (the only platforms that ever emitted flat facts);
+    // an unmapped platform keeps its own string as the vendor so
+    // the snapshot is preserved, not dropped.
+    let obj = value.as_object()?;
+    let platform = obj.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    if platform.is_empty() {
+        return None;
+    }
+    let vendor = match platform {
+        "ios-xe" => "cisco",
+        "eos" => "arista",
+        _ => platform,
+    };
+    let model = obj.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let serial = obj.get("serial").and_then(|v| v.as_str()).unwrap_or("");
+    if model.is_empty() || serial.is_empty() {
+        return None;
+    }
+    let version = obj
+        .get("platformVersion")
+        .or_else(|| obj.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut common = json!({
+        "model": model,
+        "serial_number": serial,
+    });
+    if !version.is_empty() {
+        common["os_version"] = json!(version);
+    }
+    if let Some(arr) = obj.get("interfaces").and_then(|v| v.as_array()) {
+        let norm: Vec<Value> = arr
+            .iter()
+            .map(|i| {
+                json!({
+                    "name": i.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "ip_address": i.get("ipAddress").and_then(|v| v.as_str()).unwrap_or(""),
+                    "status": i.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                    "protocol": i.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
+                })
+            })
+            .collect();
+        let mgmt: Vec<Value> = norm
+            .iter()
+            .filter_map(|i| i.get("ip_address").and_then(|v| v.as_str()))
+            .filter(|a| !a.is_empty() && *a != "unassigned")
+            .map(|a| json!(a))
+            .collect();
+        common["interfaces"] = json!(norm);
+        common["management_addresses"] = json!(mgmt);
+    }
+    let mut vs_inner = serde_json::Map::new();
+    vs_inner.insert(platform.to_string(), json!({}));
+    let mut vs_outer = serde_json::Map::new();
+    vs_outer.insert(vendor.to_string(), Value::Object(vs_inner));
+    Some(json!({
+        "schema_version": 1,
+        "vendor": vendor,
+        "platform": platform,
+        "common": common,
+        "vendor_specific": Value::Object(vs_outer),
+        "source": {
+            "collection_method": "ssh",
+            "commands": ["show version", "show inventory", "show ip interface brief"],
+            "raw_inventory": {"legacy_flat": value.clone()},
+        },
+    }))
+}
+
 /// update platform facts / credential suspension, and close the
 /// job (evaluated -> closed) with its events. Returns the finished
 /// job row.
@@ -2648,7 +2817,7 @@ fn evaluate_result(
             .to_string();
         // Core re-maps from the code; the worker's failureKind is
         // ignored. A failed target without a code is malformed.
-        let (status, failure_kind, failure_code) = match worker_status {
+        let (mut status, mut failure_kind, mut failure_code) = match worker_status {
             "completed" => ("completed".to_string(), None, None),
             "not-supported" => {
                 job_failed = true;
@@ -2693,6 +2862,47 @@ fn evaluate_result(
                 }
             }
         };
+        // Facts contract (three-layer, issue #13): a completed
+        // inventory.collect MUST persist a populated, normalized
+        // three-layer facts object (schema_version 1), never
+        // facts:null. The worker emits the three-layer shape
+        // top-level; a legacy worker's flat facts (top-level or
+        // details.facts) are normalized into it. If no usable facts
+        // resolve, the target FAILS closed with a named code — a
+        // completed collection with no identity facts is not a
+        // success, it can never become a baseline, and it never
+        // overwrites the stored facts.
+        let normalized_facts: Option<Value> = entry
+            .get("facts")
+            .and_then(normalize_inventory_facts)
+            .or_else(|| {
+                entry
+                    .get("details")
+                    .and_then(|d| d.get("facts"))
+                    .and_then(normalize_inventory_facts)
+            });
+        if job.capability == "inventory.collect"
+            && status == "completed"
+            && normalized_facts.is_none()
+        {
+            let code = if entry.get("facts").is_some_and(|f| !f.is_null())
+                || entry
+                    .get("details")
+                    .and_then(|d| d.get("facts"))
+                    .is_some_and(|f| !f.is_null())
+            {
+                "FACTS_INVALID"
+            } else {
+                "FACTS_NOT_COLLECTED"
+            };
+            job_failed = true;
+            if first_failure.is_none() {
+                first_failure = Some(("protocol-response".to_string(), code.to_string()));
+            }
+            status = "failed".to_string();
+            failure_kind = Some("protocol-response".to_string());
+            failure_code = Some(code.to_string());
+        }
         // Evidence refs (result level + per-target level). For
         // `precheck.run` there are none to store: the worker returns
         // snapshots INLINE in `details.collections`, and the checks
@@ -2802,19 +3012,32 @@ fn evaluate_result(
             }
         }
         // inventory.collect writes platform facts (source:
-        // inventory.collect) and emits the facts event.
+        // inventory.collect) and emits the facts event. The stored
+        // facts are the normalized three-layer object; the flat
+        // device_platform_facts row carries the common identity
+        // (platform / os_version / model / serial_number). This only
+        // runs for completed targets — a target failed closed above
+        // for missing facts never reaches here, so a failed
+        // collection never overwrites the last known-good facts.
         if job.capability == "inventory.collect" && status == "completed" {
-            if let Some(facts) = entry.get("facts").and_then(|f| f.as_object()) {
+            if let Some(facts) = normalized_facts.as_ref().and_then(|f| f.as_object()) {
                 let platform = facts
                     .get("platform")
                     .and_then(|p| p.as_str())
                     .unwrap_or("unknown");
-                let version = facts
-                    .get("platformVersion")
+                let common = facts.get("common").and_then(|c| c.as_object());
+                let version = common
+                    .and_then(|c| c.get("os_version"))
                     .and_then(|p| p.as_str())
                     .unwrap_or("");
-                let model = facts.get("model").and_then(|p| p.as_str()).unwrap_or("");
-                let serial = facts.get("serial").and_then(|p| p.as_str()).unwrap_or("");
+                let model = common
+                    .and_then(|c| c.get("model"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("");
+                let serial = common
+                    .and_then(|c| c.get("serial_number"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("");
                 let now = now_str();
                 let platform_o = platform.to_string();
                 let version_o = if version.is_empty() {
@@ -2938,7 +3161,7 @@ fn evaluate_result(
             "failureCode": failure_code,
             "summary": entry.get("summary").cloned().unwrap_or(Value::Null),
             "evidenceIds": target_evidence,
-            "facts": entry.get("facts").cloned().unwrap_or(Value::Null),
+            "facts": normalized_facts.clone().unwrap_or(Value::Null),
         });
         // Step 17 `precheck.run`: pass the worker's per-(check,
         // command) collections through to the checks module, with
@@ -4040,6 +4263,9 @@ pub fn rpc_job_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 "evidenceRefs": evidence,
                 "timing": {"startedAt": row.started_at, "completedAt": row.finished_at, "durationMs": Value::Null},
                 "summary": t.get("summary").cloned().unwrap_or(Value::Null),
+                // The stored facts (three-layer, issue #13) — the
+                // persistence contract is readable, not write-only.
+                "facts": t.get("facts").cloned().unwrap_or(Value::Null),
             }));
         }
     }
@@ -4054,6 +4280,7 @@ pub fn rpc_job_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 "evidenceRefs": [],
                 "timing": {"startedAt": row.started_at, "completedAt": row.finished_at, "durationMs": Value::Null},
                 "summary": Value::Null,
+                "facts": Value::Null,
             }));
         }
     }
@@ -6415,17 +6642,19 @@ fn baseline_eligibility(engine: &Engine, job_id: &str, ci_id: &str) -> (bool, Op
             },
         ));
     }
-    let Some(facts) = entry.get("facts").and_then(|f| f.as_object()) else {
-        return ineligible("target entry has no facts object".to_string());
+    // Facts contract (three-layer, issue #13): the stored facts
+    // must normalize to a valid three-layer object (schema_version
+    // 1 with vendor + platform + common.model + common.serial_number).
+    // Legacy flat stored facts normalize too, so v19/v20 baselines
+    // stay eligible; a null, malformed or identity-less facts value
+    // is never eligible. The identity fields are guaranteed by the
+    // normalization itself, so there is no separate field loop.
+    let Some(_facts) = entry.get("facts").and_then(normalize_inventory_facts) else {
+        return ineligible(format!(
+            "target entry has no valid facts object (three-layer schema_version 1 with model + serial_number, or a normalizable legacy flat shape): {}",
+            describe_facts_defect(entry.get("facts")),
+        ));
     };
-    for field in ["platform", "model", "serial"] {
-        match facts.get(field).and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => {}
-            _ => {
-                return ineligible(format!("facts are missing required field '{field}'"));
-            }
-        }
-    }
     if let Some(ids) = entry.get("evidenceIds").and_then(|v| v.as_array()) {
         for id in ids {
             let Some(id) = id.as_str() else {
@@ -6494,6 +6723,16 @@ fn baseline_eligibility(engine: &Engine, job_id: &str, ci_id: &str) -> (bool, Op
 /// an explicit `baselineId` naming an ineligible job is refused
 /// with the same reason. `eligible: true` in the success response
 /// marks that the chosen baseline passed the check.
+///
+/// Facts contract (three-layer, issue #13): both sides are
+/// normalized to the three-layer shape before comparison. Common
+/// facts (platform / os_version / model / serial_number) are always
+/// compared. Vendor-specific facts are compared ONLY when the
+/// baseline snapshot and the current snapshot (the newest eligible
+/// inventory job's stored facts) share vendor, platform and
+/// schema_version; otherwise `vendorSpecificCompared` is false and
+/// no vendor difference is reported. Legacy flat stored facts
+/// normalize on read, so v19/v20 baselines keep working.
 pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(
         params,
@@ -6611,6 +6850,10 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
         )
         .map_err(ApiError::from)?;
     let result: Value = serde_json::from_str(&result_json).unwrap_or(json!({}));
+    // The baseline job passed eligibility, so its stored facts
+    // normalize to a valid three-layer object; normalize defensively
+    // here too — an unnormalizable snapshot compares as empty
+    // (every field differs, matches=false), never as a pass.
     let facts = result
         .get("targets")
         .and_then(|t| t.as_array())
@@ -6619,7 +6862,7 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
                 .find(|t| t.get("ciId").and_then(|c| c.as_str()) == Some(ci_id.as_str()))
         })
         .and_then(|t| t.get("facts"))
-        .cloned()
+        .and_then(normalize_inventory_facts)
         .unwrap_or(json!({}));
     let (platform, platform_version, model, serial) = stored;
     let mut differences: Vec<Value> = Vec::new();
@@ -6631,6 +6874,9 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
                 out.push(json!({"field": field, "expected": e, "actual": a}));
             }
         };
+    // Common facts: compared whenever both sides carry them (the
+    // stored row is the flat device_platform_facts identity).
+    let common = facts.get("common").and_then(|c| c.as_object());
     compare(
         "platform",
         facts.get("platform").and_then(|v| v.as_str()),
@@ -6639,22 +6885,35 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
     );
     compare(
         "platformVersion",
-        facts.get("platformVersion").and_then(|v| v.as_str()),
+        common
+            .and_then(|c| c.get("os_version"))
+            .and_then(|v| v.as_str()),
         platform_version.as_deref(),
         &mut differences,
     );
     compare(
         "model",
-        facts.get("model").and_then(|v| v.as_str()),
+        common.and_then(|c| c.get("model")).and_then(|v| v.as_str()),
         model.as_deref(),
         &mut differences,
     );
     compare(
         "serial",
-        facts.get("serial").and_then(|v| v.as_str()),
+        common
+            .and_then(|c| c.get("serial_number"))
+            .and_then(|v| v.as_str()),
         serial.as_deref(),
         &mut differences,
     );
+    // Vendor-specific facts: compared ONLY when the baseline
+    // snapshot and the current snapshot share vendor, platform and
+    // schema_version. The current snapshot is the newest eligible
+    // inventory job's stored facts (the device-observed state);
+    // when there is none (facts set by hand), the comparison is
+    // skipped, never assumed.
+    let (vendor_specific_compared, vendor_differences) =
+        compare_vendor_specific(engine, &ci_id, &facts);
+    differences.extend(vendor_differences);
     let matches = differences.is_empty();
     Ok(json!({
         "ciId": ci_id,
@@ -6662,8 +6921,141 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
         "eligible": true,
         "matches": matches,
         "comparedAt": now_str(),
+        "vendorSpecificCompared": vendor_specific_compared,
         "differences": differences,
     }))
+}
+
+/// Newest eligible inventory.collect job's stored facts for a CI,
+/// normalized to the three-layer shape — the "current" snapshot for
+/// vendor-specific comparison. None when no eligible inventory
+/// exists (facts set by hand, or only failed/incomplete jobs).
+fn newest_eligible_inventory_facts(engine: &Engine, ci_id: &str) -> Option<Value> {
+    let ids: Vec<String> = {
+        let mut stmt = engine
+            .conn
+            .prepare(
+                "SELECT id FROM relay_jobs WHERE ci_id = ?1 AND capability = 'inventory.collect' AND status = 'closed' ORDER BY finished_at DESC, created_at DESC",
+            )
+            .ok()?;
+        let rows = stmt.query_map(params![ci_id], |r| r.get(0)).ok()?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.ok()?);
+        }
+        out
+    };
+    for id in ids {
+        let (eligible, _) = baseline_eligibility(engine, &id, ci_id);
+        if !eligible {
+            continue;
+        }
+        let result_json: String = engine
+            .conn
+            .query_row(
+                "SELECT result_json FROM relay_jobs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let result: Value = serde_json::from_str(&result_json).ok()?;
+        let facts = result
+            .get("targets")
+            .and_then(|t| t.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t.get("ciId").and_then(|c| c.as_str()) == Some(ci_id))
+            })
+            .and_then(|t| t.get("facts"))
+            .and_then(normalize_inventory_facts);
+        if let Some(facts) = facts {
+            return Some(facts);
+        }
+    }
+    None
+}
+
+/// Deep-diff two JSON values, appending leaf differences as
+/// {"field": dotted.path, "expected": ..., "actual": ...}. Objects
+/// recurse key by key (union of keys); arrays and scalars compare
+/// as a whole — a differing array is one difference, not a row-by-row
+/// diff (vendor_specific arrays are small and row-shaped).
+fn deep_diff_vendor(expected: &Value, actual: &Value, path: &str, out: &mut Vec<Value>) {
+    if expected == actual {
+        return;
+    }
+    match (expected.as_object(), actual.as_object()) {
+        (Some(e), Some(a)) => {
+            let mut keys: Vec<&String> = e.keys().chain(a.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let ep = e.get(k).unwrap_or(&Value::Null);
+                let ap = a.get(k).unwrap_or(&Value::Null);
+                deep_diff_vendor(ep, ap, &format!("{path}.{k}"), out);
+            }
+        }
+        _ => {
+            out.push(
+                json!({"field": path, "expected": expected.clone(), "actual": actual.clone()}),
+            );
+        }
+    }
+}
+
+/// Compare vendor_specific between a baseline snapshot and the
+/// current snapshot. Returns (compared, differences): compared is
+/// false — with no differences — whenever the two snapshots do not
+/// share vendor, platform and schema_version, or there is no
+/// current snapshot at all.
+fn compare_vendor_specific(
+    engine: &Engine,
+    ci_id: &str,
+    baseline_facts: &Value,
+) -> (bool, Vec<Value>) {
+    let Some(current) = newest_eligible_inventory_facts(engine, ci_id) else {
+        return (false, vec![]);
+    };
+    let get3 = |v: &Value| {
+        (
+            v.get("vendor")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            v.get("platform")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            v.get("schema_version")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+        )
+    };
+    let (bv, bp, bs) = get3(baseline_facts);
+    let (cv, cp, cs) = get3(&current);
+    if bv.is_empty() || bp.is_empty() || bs == 0 || bv != cv || bp != cp || bs != cs {
+        return (false, vec![]);
+    }
+    let b_sub = baseline_facts
+        .get("vendor_specific")
+        .and_then(|v| v.get(bv.as_str()))
+        .and_then(|v| v.get(bp.as_str()))
+        .cloned()
+        .unwrap_or(json!({}));
+    let c_sub = current
+        .get("vendor_specific")
+        .and_then(|v| v.get(cv.as_str()))
+        .and_then(|v| v.get(cp.as_str()))
+        .cloned()
+        .unwrap_or(json!({}));
+    let mut diffs = vec![];
+    deep_diff_vendor(
+        &b_sub,
+        &c_sub,
+        &format!("vendor_specific.{bv}.{bp}"),
+        &mut diffs,
+    );
+    (true, diffs)
 }
 
 // ---------------------------------------------------------------------------

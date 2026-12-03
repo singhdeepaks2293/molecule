@@ -685,6 +685,7 @@ per target:
   "failureKind": null | "connectivity | protocol-response | authentication | authorization | command-acceptance | resulting-state",
   "failureCode": "NETMIKO_TIMEOUT",   // driver error code, if any — the class name mapping is §9 (VERIFIED in Step 16, D10)
   "evidenceRefs": [ { "evidenceId": "ev_…", "sha256": "…", "kind": "config | diff | output | dry-run-report | backup" } ],
+  "facts": { "schema_version": 1, "vendor": "cisco", "platform": "ios-xe", "common": { "model": "…", "serial_number": "…" }, "vendor_specific": { "cisco": { "ios-xe": {} } }, "source": { "collection_method": "ssh", "commands": [ "…" ], "raw_inventory": {} } },  // inventory.collect only; absent elsewhere
   "configHashes": { "before": "sha256:…", "after": "sha256:…" },  // config.apply / config.rollback only; nulls elsewhere
   "timing": { "connectMs": 1234, "runMs": 5678 },
   "summary": "2 interfaces up, 1 down"   // short, structured, enumerated — never free-form device output
@@ -714,6 +715,52 @@ Rules:
   that lets Core — and a later auditor — confirm what changed
   without trusting the worker's word alone. For read-only
   capabilities they are null, not faked.
+- **`facts` is a versioned three-layer object, mandatory for
+  `inventory.collect`** (issue #13). The per-target result MUST
+  carry the collected inventory facts at the top level as:
+  `{"schema_version": 1, "vendor": "cisco", "platform": "ios-xe",
+  "common": {...}, "vendor_specific": {...}, "source": {...}}`.
+  The three layers are: (a) `common` — normalized fields with
+  genuinely cross-vendor semantics (hostname, model,
+  `serial_number`, `os_version`, interfaces and state, management
+  addresses, hardware + software inventory); (b)
+  `vendor_specific` — fields that only exist on particular
+  vendors/platforms, namespaced by vendor and platform
+  (`cisco.ios-xe`, `arista.eos`; future `juniper.junos`,
+  `nokia.srlinux`, `fortinet.fortios`), never forced into
+  artificial common fields; (c) `source` — the original collected
+  data (per-command parser outputs under `raw_inventory`) plus
+  provenance (`collection_method`, `commands`), so nothing is
+  lost when new platforms or parser capabilities arrive. Raw
+  command TEXT stays in evidence, never in facts.
+  Identity gate: `schema_version` 1 + non-empty `vendor` +
+  `platform` + `common.model` + `common.serial_number`. Core
+  validates the shape when it stores the job outcome and updates
+  `device_platform_facts`; a completed collection with no usable
+  facts FAILS closed (named code `FACTS_NOT_COLLECTED` /
+  `FACTS_INVALID`) — it is never stored as a successful
+  collection with `facts: null`, and it can never become a
+  baseline or overwrite the last known-good facts.
+  `baseline_eligibility` enforces the same validation on the
+  stored outcome. Legacy flat facts (`{"platform": "ios-xe",
+  "model": ..., "serial": ...}`, top-level or under
+  `details.facts`) are normalized into the three-layer shape on
+  ingest and on read, so v19/v20 stored facts keep working and no
+  stored row is rewritten; the original flat object is retained
+  under `source.raw_inventory.legacy_flat`. `compareBaseline`
+  normalizes both sides, always compares the common facts, and
+  compares vendor-specific facts ONLY when the baseline and the
+  current snapshot share vendor, platform and schema_version
+  (reported as `vendorSpecificCompared`); it NEVER accepts
+  null/missing facts to make a comparison pass.
+  Partial collection: a field the device did not report is absent,
+  not invented; collection, parsing and normalization are separate
+  stages in the worker, so a new parser or platform extends the
+  contract without redesigning the common model. (Facts fix,
+  Step 17 release: the pre-fix real worker emitted `details.facts`
+  only, so completed inventories stored `"facts": null` and every
+  `compareBaseline` refused with VALIDATION_FAILED; verified live
+  on Drones EOS + IOS-XE, 2026-12-03.)
 - Timing is measured by the worker and reported for
   observability (job duration percentiles, slow-device
   detection). It is never used to authorize anything.

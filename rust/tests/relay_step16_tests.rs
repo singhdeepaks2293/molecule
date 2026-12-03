@@ -46,10 +46,18 @@ struct Rpc {
     reader: Option<BufReader<std::process::ChildStdout>>,
     next_id: u64,
     dir: std::path::PathBuf,
+    /// Extra env vars set on the engine spawn only (per-engine,
+    /// never process-global) — e.g. the fake worker's
+    /// FAKE_WORKER_FACTS_SHAPE test mode.
+    extra_env: Vec<(String, String)>,
 }
 
 impl Rpc {
     fn new() -> Self {
+        Self::new_with_extra_env(vec![])
+    }
+
+    fn new_with_extra_env(extra_env: Vec<(String, String)>) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("molecule-relay-test-{}-{}", std::process::id(), n));
@@ -61,6 +69,7 @@ impl Rpc {
             reader: None,
             next_id: 1,
             dir,
+            extra_env,
         };
         rpc.spawn();
         rpc
@@ -77,6 +86,7 @@ impl Rpc {
             .env("MOLECULE_LOG", "error")
             .env("MOLECULE_RELAY_WORKER", &worker)
             .env("MOLECULE_RELAY_PYTHON", python3_path())
+            .envs(self.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2047,4 +2057,359 @@ fn compare_baseline_dangling_evidence_not_eligible() {
     );
     assert_eq!(kept["baselineId"], job1_id);
     assert_eq!(kept["eligible"], true);
+}
+
+// ---------------------------------------------------------------------------
+// Three-layer inventory facts (issue #13): the worker/engine facts
+// contract. The bug (Drones live E2E 2026-12-03): the real worker
+// put facts ONLY under details.facts, while the engine read
+// top-level facts, so inventory.collect closed completed but stored
+// `"facts": null`, device_platform_facts never updated, and
+// compareBaseline refused every job with VALIDATION_FAILED.
+// The contract (Relay Design §4.4): a versioned three-layer facts
+// object — common normalized facts, vendor-specific facts namespaced
+// by vendor + platform, original parser outputs under source. The
+// worker builds it; the engine validates it, normalizes legacy flat
+// facts into it, and fails a completed collection with no usable
+// facts closed (never facts:null). compareBaseline never accepts
+// null/missing facts, and an incomplete collection never replaces
+// the last known-good baseline or facts.
+// ---------------------------------------------------------------------------
+
+/// A three-layer facts object for seeding, mirroring what the
+/// worker builds (schema_version 1, vendor + platform, common
+/// identity, namespaced vendor_specific, source provenance).
+fn three_layer_facts(vendor: &str, platform: &str, model: &str, serial: &str) -> Value {
+    let mut vs_inner = serde_json::Map::new();
+    vs_inner.insert(platform.to_string(), json!({}));
+    let mut vs_outer = serde_json::Map::new();
+    vs_outer.insert(vendor.to_string(), Value::Object(vs_inner));
+    json!({
+        "schema_version": 1,
+        "vendor": vendor,
+        "platform": platform,
+        "common": {
+            "model": model,
+            "serial_number": serial,
+            "os_version": "17.12.1",
+            "interfaces": [],
+            "management_addresses": [],
+        },
+        "vendor_specific": Value::Object(vs_outer),
+        "source": {
+            "collection_method": "ssh",
+            "commands": ["show version", "show inventory", "show ip interface brief"],
+            "raw_inventory": {},
+        },
+    })
+}
+
+#[test]
+fn inventory_collect_three_layer_facts_stored_and_baseline_eligible() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-01", "10.0.99.41");
+
+    // Successful IOS-XE collection via the fake worker (three-layer).
+    let job = submit_inventory(&mut rpc, &admin, &lab, "facts-1-a");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    // Persistence: the STORED target entry carries the populated
+    // three-layer object (reload via relay.job.get).
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["status"], "completed");
+    let stored = &targets[0]["facts"];
+    assert_eq!(stored["schema_version"], 1);
+    assert_eq!(stored["vendor"], "cisco");
+    assert_eq!(stored["platform"], "ios-xe");
+    assert_eq!(stored["common"]["model"], "DRN-9300");
+    assert_eq!(stored["common"]["serial_number"], "FAKE-SERIAL-001");
+    assert_eq!(stored["common"]["os_version"], "17.12.1");
+    assert_eq!(stored["vendor_specific"]["cisco"]["ios-xe"], json!({}));
+    assert_eq!(stored["source"]["collection_method"], "ssh");
+
+    // device_platform_facts was written from the device (not the
+    // pre-set placeholder), source inventory.collect.
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["platform"], "ios-xe");
+    assert_eq!(facts["facts"]["platformVersion"], "17.12.1");
+    assert_eq!(facts["facts"]["model"], "DRN-9300");
+    assert_eq!(facts["facts"]["serial"], "FAKE-SERIAL-001");
+    assert_eq!(facts["facts"]["source"], "inventory.collect");
+
+    // Comparison against the valid baseline: eligible, matches.
+    let compared = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(compared["baselineId"], job_id);
+    assert_eq!(compared["eligible"], true);
+    assert_eq!(compared["matches"], true);
+    assert_eq!(compared["vendorSpecificCompared"], true);
+    assert_eq!(compared["differences"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn inventory_collect_legacy_flat_details_facts_normalized() {
+    // A legacy worker (pre-fix shape: flat facts under details.facts
+    // only) — the engine normalizes them into the three-layer shape
+    // and stores that, so old workers and v19/v20 stored rows keep
+    // working without rewriting history.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_FACTS_SHAPE".to_string(),
+        "details-only".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-02", "10.0.99.42");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "facts-2-a");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let stored = &detail["targets"].as_array().unwrap()[0]["facts"];
+    assert_eq!(stored["schema_version"], 1);
+    assert_eq!(stored["vendor"], "cisco");
+    assert_eq!(stored["platform"], "ios-xe");
+    assert_eq!(stored["common"]["model"], "DRN-9300");
+    assert_eq!(stored["common"]["serial_number"], "FAKE-SERIAL-001");
+    assert_eq!(stored["common"]["os_version"], "17.12.1");
+    // The original flat object is retained under source, so the
+    // normalization is traceable, not silent.
+    assert_eq!(
+        stored["source"]["raw_inventory"]["legacy_flat"]["serial"],
+        "FAKE-SERIAL-001"
+    );
+
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["facts"]["model"], "DRN-9300");
+    assert_eq!(facts["facts"]["serial"], "FAKE-SERIAL-001");
+
+    let compared = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(compared["baselineId"], job_id);
+    assert_eq!(compared["eligible"], true);
+    assert_eq!(compared["matches"], true);
+}
+
+#[test]
+fn inventory_collect_no_facts_fails_closed() {
+    // The worker completed but carried no facts at all: the target
+    // fails closed (FACTS_NOT_COLLECTED), no facts are written, and
+    // compareBaseline refuses — there is no baseline to compare.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_FACTS_SHAPE".to_string(),
+        "none".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-03", "10.0.99.43");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "facts-3-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "FACTS_NOT_COLLECTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let target = &detail["targets"].as_array().unwrap()[0];
+    assert_eq!(target["status"], "failed");
+    assert_eq!(target["failureCode"], "FACTS_NOT_COLLECTED");
+    assert!(target["facts"].is_null());
+
+    // The failed collection did NOT overwrite the pre-set placeholder
+    // facts (lab_target seeds them as manual PRE-SET-*): the last
+    // known-good facts stand until a successful collection replaces
+    // them.
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["facts"]["model"], "PRE-SET-MODEL");
+    assert_eq!(facts["facts"]["serial"], "PRE-SET-SERIAL");
+    assert_eq!(facts["facts"]["source"], "manual");
+
+    let (_code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert!(
+        msg.contains("No eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+}
+
+#[test]
+fn inventory_collect_malformed_facts_fails_closed() {
+    // A three-layer object with an unknown schema_version is not a
+    // usable snapshot: same fail-closed path, distinct code.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_FACTS_SHAPE".to_string(),
+        "malformed".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-04", "10.0.99.44");
+
+    let job = submit_inventory(&mut rpc, &admin, &lab, "facts-4-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "FACTS_INVALID");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let target = &detail["targets"].as_array().unwrap()[0];
+    assert_eq!(target["status"], "failed");
+    assert_eq!(target["failureCode"], "FACTS_INVALID");
+    assert!(target["facts"].is_null());
+
+    let (_code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert!(
+        msg.contains("No eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+}
+
+#[test]
+fn compare_baseline_malformed_and_null_stored_facts_do_not_displace_baseline() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-05", "10.0.99.45");
+
+    // Real inventory first: the eligible baseline.
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "facts-5-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    // A NEWER inventory whose stored facts are malformed
+    // (schema_version 99) — seeded, since the worker never emits
+    // one. It must not qualify, and must not displace the baseline.
+    let db = rpc.db();
+    let mut bad = three_layer_facts("cisco", "ios-xe", "DRN-9300", "FAKE-SERIAL-001");
+    bad["schema_version"] = json!(99);
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-facts-5-malformed",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, bad, json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    // An EVEN NEWER inventory with facts:null — the exact shape of
+    // the original bug. Also ineligible, also not displacing.
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-facts-5-null",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, Value::Null, json!([]))]}),
+        &ts_plus(120),
+        None,
+        None,
+    );
+    drop(db);
+
+    // The previous eligible baseline is kept, and the comparison
+    // still matches the stored platform facts.
+    let kept = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(kept["baselineId"], job1_id);
+    assert_eq!(kept["eligible"], true);
+    assert_eq!(kept["matches"], true);
+}
+
+#[test]
+fn compare_baseline_vendor_incompatible_skips_vendor_specific() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-facts-06", "10.0.99.46");
+
+    // Real IOS-XE inventory: baseline job A (cisco/ios-xe).
+    let job_a = submit_inventory(&mut rpc, &admin, &lab, "facts-6-a");
+    assert_eq!(job_a["state"], "closed");
+    let job_a_id = job_a["jobId"].as_str().unwrap().to_string();
+
+    // The device was replaced by an EOS box: a NEWER EOS inventory
+    // (job B, seeded) and the stored platform facts now say EOS.
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-facts-6-eos",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, three_layer_facts("arista", "eos", "DRN-7050X", "DRN7050X000001"), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    db.execute(
+        "UPDATE device_platform_facts SET platform = 'eos', platform_version = '17.12.1', model = 'DRN-7050X', serial_from_device = 'DRN7050X000001' WHERE ci_id = ?1",
+        params![lab.ci_id],
+    )
+    .unwrap();
+    drop(db);
+
+    // Default: the newest eligible baseline is the EOS job, and the
+    // comparison matches the (EOS) stored facts.
+    let current = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(current["baselineId"], "job-seed-facts-6-eos");
+    assert_eq!(current["eligible"], true);
+    assert_eq!(current["matches"], true);
+    assert_eq!(current["vendorSpecificCompared"], true);
+
+    // Explicit older IOS-XE baseline against EOS current facts:
+    // the snapshot itself is valid (eligible), the common fields
+    // differ (drift), but vendor-specific facts are NOT compared
+    // across vendors — no vendor difference is reported.
+    let drifted = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "baselineId": job_a_id}),
+    );
+    assert_eq!(drifted["baselineId"], job_a_id);
+    assert_eq!(drifted["eligible"], true);
+    assert_eq!(drifted["matches"], false);
+    assert_eq!(drifted["vendorSpecificCompared"], false);
+    let fields: Vec<&str> = drifted["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["field"].as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"model"), "differences: {fields:?}");
+    assert!(fields.contains(&"serial"), "differences: {fields:?}");
+    assert!(
+        fields.iter().all(|f| !f.starts_with("vendor_specific")),
+        "vendor-specific must not be compared across vendors: {fields:?}"
+    );
 }
