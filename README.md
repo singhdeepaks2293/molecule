@@ -1,5 +1,133 @@
 # Molecule
 
+Molecule is a local-first, offline-capable network orchestrator. An Electron
+app (React/TypeScript, restricted preload) talks to a real Rust engine over
+stdio JSON-RPC; the engine is the ONLY authority for auth, authz, policy,
+accounting and ITSM domain logic, backed by a single local SQLite file.
+A supervised Python Relay worker executes read-only jobs against lab devices
+over SSH/Netmiko. No cloud service, no external database, no hosted AI and
+no broker is required to run it.
+
+> **Status — 2026-12-03: Step 17 + Step 17 release fixes.** HEAD `6a254e9`,
+> schema v20, 415 JSON-RPC methods, 424 registered event types, 20 Kafka
+> topics, 548-entry event catalogue, 52 Admin permissions. Engine tests
+> 291/0; Relay worker tests 113 passed / 3 skipped (last verified
+> 2026-12-03). **Step 18 (`verify.run`) is gated — it does not start
+> without explicit approval.**
+
+## Architecture
+
+Five layers; each one is real or honestly labelled not-implemented — nothing
+is simulated and presented as real. Full detail:
+`docs/itsm/MOLECULE_ITSM_ARCHITECTURE.md`; an interactive diagram is in
+the Molecule Architecture page (artifact `molecule-architecture`).
+
+1. **Clients** — Electron desktop app (React/TS, restricted preload,
+   sessions held in memory only) and Docker web serving (same frontend,
+   JSON-RPC proxied to the engine, loopback-only on port 8080).
+2. **Rust engine** (`rust/`) — the sole authority for AAA (Argon2id, TOTP,
+   sessions, RBAC, hash-chained audit, AES-256-GCM secrets), ITSM
+   (incidents, changes with SoD + execution gate, problems, requests,
+   catalog, CMDB, SLA, knowledge, approvals), the in-engine workflow
+   engine (Step 14: `system:workflow` + NEVER list, delegated
+   authorization fail-closed), shared events (versioned envelope,
+   transactional outbox + DLQ, in-engine ECA rules), FTS5 search, and
+   the Relay supervisor. stdio JSON-RPC 2.0 (NDJSON), `apiVersion: "1"`.
+   Schema migrations v1–v20, applied in place on startup.
+3. **Persistence** — one SQLite file: domain tables, outbox, hash-chained
+   audit log, FTS5 index, SHA-256 evidence store. No Postgres/Redis/
+   Keycloak/Vault/Temporal/Docker as mandatory dependencies.
+4. **Relay worker** (`relay/`, Python: Nornir/Netmiko/TextFSM, hash-locked
+   pins) — supervised by the engine; LAB-ONLY device execution. Jobs:
+   `inventory.collect`, `config.fetch`, `config.backup`, `precheck.run`
+   (Step 17, TextFSM templates, IOS-XE + EOS). AWX + Ansible remains the
+   designated production device-access layer; no parallel production
+   Nornir engine.
+5. **Optional side integrations** — Kafka transport (operator-managed
+   broker only; producer NOT built, no broker bundled ever),
+   Elasticsearch provider (Model B, gated), 7 platform ITSM adapters
+   (polling-only; SMAX gated, no live tenant tested), Laya suggestions
+   (prototype/evaluation only, no live inference).
+
+Design rules: local-first/offline; dry-run default; backup before apply;
+diff + review; lockout-risk detection; REAL or NOT-IMPLEMENTED, never
+simulated.
+
+## How to run
+
+```bash
+npm install && npm run build && npm start
+```
+
+Docker (web): `docker compose -f docker-compose.web.yml up --build` →
+http://localhost:8080 (loopback-only, named volume `molecule-data`).
+First run is first-admin setup; login supports MFA (TOTP + recovery codes).
+
+## How to verify
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --release          # engine (run in rust/)
+cargo clippy --release --all-targets
+npm run build                 # frontend + typecheck
+pytest relay/tests/           # Relay worker (venv)
+```
+
+Verify the exact artifact before claiming anything complete: fresh extract,
+cold build, real entry point (never a test double), real startup handshake
+vs the supervisor timeout.
+
+## Honest limits
+
+- TACACS+/RADIUS are config/registry only — the protocol servers are
+  honestly not-implemented.
+- Kafka producer not built; with a broker configured but no client crate,
+  status is honestly `not-configured` / `configured-no-client`.
+- Laya is a prototype for evaluation; no live inference. Elasticsearch is
+  `not-configured` (Model B gated).
+- No live-device execution outside the Relay lab worker; execution /
+  verification in ITSM record real reports only, never simulated success.
+- Docker runs were verified for the web image build path only; native
+  Windows GUI run never verified; host DB upgrades v16→v19 unverified.
+- EOS live test was blocked by a Drones-side gap (fixed 2026-12-03);
+  re-test queued. `inventory.collect` can never pass against Drones
+  (no `show inventory`).
+
+## Open items — living register
+
+Update this section when an item is decided, built, or verified. Detail
+lives in the referenced doc; this table is the index, not the decision.
+
+| ID | Item | Status | Detail / reference |
+|----|------|--------|--------------------|
+| Step 18 | `verify.run` | GATED | No start without explicit approval. |
+| OPEN-C-1–C-8 | Checks design §15 | Undecided | Do not guess. `docs/itsm/MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md` §15 |
+| OPEN-D22-1–5, R-13-1–R-13-5 | Packaging | Open | electron-builder recommended; D22-1 bridge `resourcesPath` fix still open. `docs/itsm/MOLECULE_ITSM_STEP15_PACKAGING.md` |
+| OPEN-14-1–6 | Workflow engine | Open | `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md` |
+| OPEN-9-1 | Live Laya | Gated | Production wiring needs a second approval. |
+| OPEN-11-1 | Live Elasticsearch | Gated | Model B gated on licence sign-off + OpenSearch evaluation. |
+| Kafka | Producer | Not built | rdkafka 0.39.0 conditional approval only; no broker bundled ever. `docs/itsm/MOLECULE_ITSM_KAFKA_EVALUATION.md` |
+| Step 15-C | W3/W4/W5, A1 intent, A4, R1/R3/R4/R6/R7, P4 | Docs only | Relay/pipeline/device-model/evidence/threat-model/dependency-review/packaging follow-ups. |
+| Step 16 gaps | compareBaseline UI, evidence-delete event, job status, node capabilities | Open | No UI trigger for `compareBaseline`; evidence delete emits no event; job status `closed` for both outcomes; node capabilities always `[]`. |
+| Unverified legs | Linux SSH host, lab IOS-XE, Docker image, DB upgrades v16→v19, live Kafka, live-tenant adapters | Unverified | Live verification still owed on a real host. |
+| EOS re-test | Molecule EOS live test | Queued | Drones terminal-width fix landed 2026-12-03; re-run raw Netmiko arista_eos connect + Relay jobs + precheck via the real worker/production path. |
+| FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. |
+
+### Recently resolved (2026-12-03)
+
+- Credential rotation — explicit `relay.device.rotateCredential`, atomic
+  switchover, jobs pin their credential (`9a0ce92`, schema v20).
+- Evidence-id duplication — unique evidence references per target
+  (`1a15828`).
+- `compareBaseline` eligibility — failed/incomplete inventory no longer
+  qualifies (`6a254e9`).
+
+---
+
+## Build history (per-step record, kept as written)
+
+# Molecule
+
 Molecule is a lightweight, local-first, Electron-based network orchestrator.
 This repository is the Phase C build: **Electron integration with the real
 Rust AAA engine** — first-admin setup, login + MFA, and all 24 AAA
