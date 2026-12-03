@@ -67,6 +67,10 @@ _VERSION_FALLBACK_RE = re.compile(r"Version\s+(\S+)", re.IGNORECASE)
 _SERIAL_INVENTORY_RE = re.compile(r"SN:\s*(\S+)", re.IGNORECASE)
 _SERIAL_BOARD_RE = re.compile(r"Processor board ID\s+(\S+)", re.IGNORECASE)
 _MODEL_RE = re.compile(r"Model Number\s*:\s*(\S+)", re.IGNORECASE)
+# Inventory PID line, e.g. `PID: DRN-9300, VID: 1.0, SN: ...` — the
+# model fallback when no "Model Number:" line is present (Drones
+# routers never emit one; classic Cisco inventory uses PID too).
+_MODEL_PID_RE = re.compile(r"PID:\s*(\S+)", re.IGNORECASE)
 # show ip interface brief: Interface IP-Address OK? Method Status Protocol
 _IP_BRIEF_RE = re.compile(
     r"^(\S+)\s+(\S+)\s+YES\s+\S+\s+(\S+(?:\s+\S+)?)\s+(\S+)\s*$", re.MULTILINE
@@ -127,6 +131,12 @@ def parse_show_inventory(output: str) -> dict[str, Any]:
     match = _MODEL_RE.search(output)
     if match:
         facts["model"] = match.group(1)
+    else:
+        # PID carries the model on Drones and classic Cisco output;
+        # the trailing comma separates it from the VID field.
+        pid = _MODEL_PID_RE.search(output)
+        if pid:
+            facts["model"] = pid.group(1).rstrip(",")
     return facts
 
 

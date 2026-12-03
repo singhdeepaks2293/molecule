@@ -36,6 +36,14 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional, TextIO
 
+# The engine spawns this file directly (`python worker.py`), so the
+# package parent must be on sys.path before any `molecule_relay`
+# import: no launcher (engine supervisor, Docker image, desktop)
+# sets PYTHONPATH, and without this the worker dies at import with
+# ModuleNotFoundError (found while re-running the Drones live test
+# without the PYTHONPATH the earlier repro had set by hand).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from molecule_relay import canonical
 from molecule_relay.capabilities import (
     CAPABILITIES_BY_PLATFORM,
@@ -440,6 +448,11 @@ class Worker:
     def run_forever(self) -> int:
         """Read stdin until EOF; heartbeat every 30 s while idle."""
         self._log.info("relay worker started (group %s)", self.relay_group)
+        # First heartbeat immediately: the supervisor allows only 5 s
+        # for it (Drones live test 2026-12-03 — the worker used to
+        # wait out the full 30 s idle interval first). The 30 s
+        # interval below is for idle heartbeats after this one.
+        self._emit_heartbeat()
         try:
             stdin_fd = self.stdin.fileno()
         except Exception:
@@ -486,3 +499,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         for i in range(len(key_holder)):
             key_holder[i] = 0
+
+
+if __name__ == "__main__":
+    # Direct-script entry point: the engine supervisor spawns the
+    # worker as `python worker.py` (see rust/src/relay.rs try_spawn).
+    # Without this guard the script defined main() but ran nothing
+    # and exited 0 silently (Drones live test 2026-12-03).
+    sys.exit(main())

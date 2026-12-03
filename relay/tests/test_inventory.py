@@ -10,9 +10,29 @@ import tempfile
 
 import pytest
 
-nornir = pytest.importorskip("nornir")
+nornir_netmiko = pytest.importorskip("nornir_netmiko")
 
+from molecule_relay.drivers import ensure_netmiko_registered
 from molecule_relay.inventory import build_inventory, drop_inventory_credentials
+
+
+def test_netmiko_connection_plugin_registered():
+    """Importing nornir_netmiko does NOT register its connection
+    plugin (Nornir 3.6.1 loads entry points only via
+    ConnectionPluginRegister.auto_register(), normally inside
+    InitNornir — which this driver never calls). Without the
+    explicit registration every job failed at run_command with
+    PluginNotRegistered, surfaced as WORKER_ERROR (Drones live
+    test 2026-12-03). Deregister first so the test is meaningful
+    even when an earlier test already registered it."""
+    from nornir.core.plugins.connections import ConnectionPluginRegister
+
+    assert nornir_netmiko is not None  # the plugin package is installed
+    if "netmiko" in ConnectionPluginRegister.available:
+        ConnectionPluginRegister.deregister("netmiko")
+    assert "netmiko" not in ConnectionPluginRegister.available
+    ensure_netmiko_registered()
+    assert "netmiko" in ConnectionPluginRegister.available
 
 
 def _endpoint():

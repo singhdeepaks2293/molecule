@@ -900,6 +900,27 @@ fn resolve_worker_script(engine: &Engine) -> Option<PathBuf> {
             return None;
         }
     }
+    // MOLECULE_RELAY_DIR names the directory holding the worker
+    // package (Dockerfile.web sets it to /app/relay). The worker
+    // script is <dir>/molecule_relay/worker.py; a flat
+    // <dir>/worker.py is accepted first for single-file
+    // deployments, mirroring the data-dir/exe-dir fallbacks. A
+    // set directory holding neither is a misconfiguration: fail
+    // fast instead of silently falling back to another worker.
+    if let Ok(d) = std::env::var("MOLECULE_RELAY_DIR") {
+        if !d.is_empty() {
+            let dir = PathBuf::from(&d);
+            for candidate in [
+                dir.join("worker.py"),
+                dir.join("molecule_relay").join("worker.py"),
+            ] {
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+            return None;
+        }
+    }
     let under_data = engine.data_dir.join("relay").join("worker.py");
     if under_data.exists() {
         return Some(under_data);
@@ -2263,6 +2284,23 @@ fn resolve_target(
     })
 }
 
+/// The Relay (worker) group this engine's local worker belongs to.
+///
+/// Mirrors the worker's default: the worker reads MOLECULE_RELAY_GROUP
+/// (default "rg-lab") from the environment it inherits at spawn, so
+/// the envelope must name that group — NOT the job's CI rollout group
+/// (relay_groups.grp_…), which is a different concept sharing the
+/// word "group". Sending the rollout-group id made the worker reject
+/// every job with wrong-relay-group (Drones live test 2026-12-03),
+/// which the engine then reported as MISSING_TARGET_RESULT.
+fn worker_relay_group() -> String {
+    std::env::var("MOLECULE_RELAY_GROUP")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rg-lab".to_string())
+}
+
 fn build_job_message(
     job: &JobRow,
     target: &ResolvedTarget,
@@ -2273,7 +2311,7 @@ fn build_job_message(
         "protocol": "molecule.relay/1",
         "jobId": job.id,
         "idempotencyKey": job.idempotency_key,
-        "relayGroup": job.group_id,
+        "relayGroup": worker_relay_group(),
         "capability": job.capability,
         "target": {"ciId": target.ci_id, "managementEndpointRef": target.endpoint_id},
         "planRef": null,

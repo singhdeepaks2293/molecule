@@ -37,7 +37,17 @@ class EvidenceBuffer:
     def __init__(self, evidence_dir: str, job_id: str, secrets: Optional[list[str]] = None) -> None:
         self.job_id = job_id
         self.base_dir = evidence_dir
-        self.dir = os.path.join(evidence_dir, job_id)
+        # The dir IS the per-job buffer dir the engine passes in the
+        # job message (<data-dir>/evidence-buffer/<job-id>). Do NOT
+        # append a job-id subdirectory: the engine resolves each
+        # ref by buffer_dir.join(ref["filename"]), and the fake
+        # worker (the protocol reference) writes directly into
+        # evidenceDir. Appending the subdir made every file
+        # unfindable, so the engine silently stored no evidence
+        # (Drones live test 2026-12-03). Artifact filenames already
+        # embed the job id (ev_<job>_<nn>_<name>), so no collision
+        # is possible if a caller ever shares a dir across jobs.
+        self.dir = evidence_dir
         self.secrets = list(secrets or [])
         self._counter = 0
         self._total_bytes = 0
@@ -71,6 +81,14 @@ class EvidenceBuffer:
             "sha256": sha256,
             "kind": kind,
             "name": name,
+            # The engine resolves evidence by this literal filename
+            # in the job's buffer dir (relay.rs evaluate_result
+            # reads ref["filename"]). The display name alone is not
+            # enough: the file on disk is <evidenceId>_<safe_name>.
+            # Without this field the engine silently skipped every
+            # ref and stored no evidence (Drones live test 2026-12-03:
+            # jobs completed, 0 device_evidence rows).
+            "filename": filename,
             "size": len(scanned),
         }
         self._refs.append(ref)

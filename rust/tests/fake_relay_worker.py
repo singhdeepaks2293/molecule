@@ -128,6 +128,18 @@ def validate_job_message(key, msg):
     unsigned = {k: v for k, v in envelope.items() if k != "sig"}
     if not hmac.compare_digest(sign(key, unsigned), sig):
         fail_validation("envelope signature verification failed")
+    # Check 4 (envelope.py): relayGroup must be this worker's group.
+    # The worker reads MOLECULE_RELAY_GROUP (default "rg-lab") from
+    # the environment it inherits at spawn; the engine must name
+    # that group in the envelope — NOT the job's CI rollout group
+    # (grp_…). Missing this check is what let the engine's
+    # wrong-relay-group bug pass every verify run (Drones live test
+    # 2026-12-03).
+    worker_group = os.environ.get("MOLECULE_RELAY_GROUP", "rg-lab") or "rg-lab"
+    if envelope.get("relayGroup") != worker_group:
+        fail_validation(
+            f"envelope relayGroup {envelope.get('relayGroup')!r} is not this worker's group {worker_group!r}"
+        )
     for field in ("jobId", "idempotencyKey", "capability", "target", "expiresAt", "nonce"):
         if envelope.get(field) in (None, ""):
             fail_validation(f"envelope missing required field {field}")

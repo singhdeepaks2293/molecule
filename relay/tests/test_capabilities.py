@@ -53,6 +53,19 @@ def test_parse_show_version():
 def test_parse_show_inventory():
     facts = parse_show_inventory(SHOW_INVENTORY)
     assert facts["serial"] == "FOC1234A5B6"
+    # Classic Cisco inventory carries the model as PID.
+    assert facts["model"] == "C9300-24T"
+
+
+def test_parse_show_inventory_drones_pid_fallback():
+    # Drones routers never emit "Model Number:"; the PID line is
+    # the only model source (Drones live test 2026-12-03).
+    facts = parse_show_inventory(
+        'NAME: "Chassis", DESCR: "Drones DRN-9300 Chassis"\n'
+        "PID: DRN-9300, VID: 1.0, SN: DRN93001411999\n"
+    )
+    assert facts["model"] == "DRN-9300"
+    assert facts["serial"] == "DRN93001411999"
 
 
 def test_parse_ip_interface_brief_regex_fallback():
@@ -93,6 +106,28 @@ def test_config_fetch_stores_running_and_startup():
     assert result["details"]["startupSha256"] == hashlib.sha256(STARTUP_CONFIG.encode()).hexdigest()
     assert result["details"]["isBackup"] is False
     assert driver.commands_run == ["show running-config", "show startup-config"]
+
+
+def test_evidence_refs_carry_resolvable_filenames():
+    # Engine contract (rust/src/relay.rs evaluate_result): it
+    # resolves each ref by ref["filename"] joined to the job's
+    # buffer dir and verifies the sha256. The worker used to emit
+    # only "name" (the display name), so the engine silently
+    # skipped every ref and stored no evidence even though the
+    # capability completed (Drones live test 2026-12-03).
+    ctx, driver, evidence = _ctx("config.fetch")
+    result = run_capability("config.fetch", ctx)
+    assert result["status"] == "completed"
+    for ref in result["evidenceRefs"]:
+        filename = ref.get("filename")
+        assert filename, "evidence ref must carry the on-disk filename"
+        assert "/" not in filename and ".." not in filename
+        path = os.path.join(evidence.dir, filename)
+        assert os.path.isfile(path), f"ref filename {filename!r} not in evidence dir"
+        with open(path, "rb") as fh:
+            body = fh.read()
+        assert hashlib.sha256(body).hexdigest() == ref["sha256"]
+        assert ref["name"] in ("running-config.txt", "startup-config.txt")
 
 
 def test_config_backup_flagged_as_backup():

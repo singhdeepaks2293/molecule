@@ -42,6 +42,24 @@ class DriverUnavailable(Exception):
     """The driver libraries are not installed (relay-runtime gap)."""
 
 
+def ensure_netmiko_registered() -> None:
+    """Register the nornir-netmiko connection plugin with Nornir.
+
+    Importing ``nornir_netmiko`` does NOT register it: Nornir 3.6.1
+    loads connection plugins from entry points only when
+    ``ConnectionPluginRegister.auto_register()`` runs, which normally
+    happens inside ``InitNornir`` — and this driver constructs
+    ``Nornir(...)`` directly. Without this call every job failed at
+    ``run_command`` with ``PluginNotRegistered: plugin 'netmiko' is
+    not registered``, surfaced as WORKER_ERROR (Drones live test
+    2026-12-03). Re-registering the same plugin under the same name
+    is a no-op, so this is safe to call per driver construction.
+    """
+    from nornir.core.plugins.connections import ConnectionPluginRegister
+
+    ConnectionPluginRegister.auto_register()
+
+
 class CommandRejected(Exception):
     """The device rejected a command inline (output contained % ...)."""
 
@@ -139,9 +157,19 @@ class NetmikoDriver(Driver):
         except ImportError as exc:
             raise DriverUnavailable("nornir is not installed: %s" % exc) from exc
         try:
-            import nornir_netmiko  # noqa: F401  (registers the plugin)
+            import nornir_netmiko  # noqa: F401
         except ImportError as exc:
             raise DriverUnavailable("nornir-netmiko is not installed: %s" % exc) from exc
+        # Importing the package does NOT register the connection
+        # plugin: Nornir 3.6.1 only loads entry points when
+        # ConnectionPluginRegister.auto_register() runs, which
+        # normally happens inside InitNornir — and this driver
+        # constructs Nornir(...) directly, so 'netmiko' was never
+        # registered and every job failed at run_command with
+        # PluginNotRegistered, surfaced as WORKER_ERROR (Drones
+        # live test 2026-12-03). Register explicitly; re-registering
+        # the same plugin under the same name is a no-op.
+        ensure_netmiko_registered()
         platform = self.endpoint.get("platform")
         device_type = DEVICE_TYPE_BY_PLATFORM.get(str(platform))
         if device_type is None:

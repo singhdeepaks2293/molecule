@@ -72,10 +72,24 @@ relay/
 The engine spawns the worker and passes the 32-byte per-launch HMAC
 key on fd 3 (inherited pipe — never argv, never env). The worker's
 relay group comes from `MOLECULE_RELAY_GROUP` (default `rg-lab`).
+The engine finds `worker.py` in this order (see
+`rust/src/relay.rs` `resolve_worker_script`): `MOLECULE_RELAY_WORKER`
+(exact script path, explicit override), then `MOLECULE_RELAY_DIR`
+(directory holding the worker package — Dockerfile.web sets `/app/relay`,
+resolved as `<dir>/molecule_relay/worker.py`, or a flat `<dir>/worker.py`
+for single-file deployments), then `<data-dir>/relay/worker.py`, then
+`<exe-dir>/relay/worker.py`.
+A set variable that does not resolve is a misconfiguration and the
+engine fails fast instead of silently using another worker. The
+worker must emit its first heartbeat immediately on startup: the
+supervisor allows only 5 s for it (the 30 s interval is for idle
+heartbeats after the first).
 
 ```sh
 # inside the venv (see PIN HOLD below):
 python -m molecule_relay
+# equivalent direct-script entry (what the supervisor runs):
+python molecule_relay/worker.py
 ```
 
 Exit code 2 if fd 3 is absent or the key is short. The worker exits

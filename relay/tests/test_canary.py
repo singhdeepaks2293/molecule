@@ -110,7 +110,9 @@ def test_canary_never_leaves_the_evidence_body():
     assert CANARY_CONFIG not in json.dumps(result["evidenceRefs"])
 
     # 5. The credential canary is redacted out of the evidence BODIES too.
-    buffer_dir = os.path.join(evidence_dir, "job_001")
+    # Bodies live directly in the per-job buffer dir (the engine
+    # resolves ref["filename"] there; no job-id subdirectory).
+    buffer_dir = evidence_dir
     bodies = ""
     for name in os.listdir(buffer_dir):
         with open(os.path.join(buffer_dir, name), "rb") as fh:
