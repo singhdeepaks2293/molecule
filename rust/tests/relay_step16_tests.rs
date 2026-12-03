@@ -1644,3 +1644,407 @@ fn evidence_fix2_delete_removes_bytes_not_history() {
         "job history must still list the deleted evidence id"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Step 17 release FIX 3 — compareBaseline eligibility. A failed or
+// incomplete inventory job must NEVER qualify as a baseline; the
+// default lookup takes the newest ELIGIBLE closed inventory.collect
+// job, and an explicit baselineId naming an ineligible job is
+// refused. `platformVersion` is deliberately NOT a required field
+// (a device may legitimately lack a version); platform/model/serial
+// are the identity fields and ARE required.
+// ---------------------------------------------------------------------------
+
+/// Timestamp `minutes` in the future, RFC 3339 seconds — used to
+/// make a seeded job sort newer than the real job that just ran.
+fn ts_plus(minutes: i64) -> String {
+    (Utc::now() + Duration::minutes(minutes)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Seed a closed `inventory.collect` job row straight into the DB.
+///
+/// The fake worker has NO failure-injection hook — it always returns
+/// a completed inventory.collect with the same canned facts — so a
+/// failed, malformed, or different-facts inventory can only be
+/// produced by seeding the row the engine would have written
+/// (status `closed`, the stored `result_json` shape from
+/// `evaluate_result`, job-level failure kind/code for a failed
+/// target). This is honest about what it exercises: the eligibility
+/// + lookup logic in `compareBaseline`, not the worker path.
+///
+/// The first (good) inventory in each test below goes through the
+/// real fake worker, so its evidence rows and platform-facts update
+/// are real engine behaviour.
+#[allow(clippy::too_many_arguments)]
+fn seed_closed_inventory_job(
+    db: &Connection,
+    job_id: &str,
+    ci_id: &str,
+    group_id: &str,
+    result: &Value,
+    finished_at: &str,
+    failure_kind: Option<&str>,
+    failure_code: Option<&str>,
+) {
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.execute(
+        "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, nonce, expires_at, failure_kind, failure_code, result_json, evidence_ids_json, authorized_by, created_by, created_at, updated_at, started_at, finished_at, status) VALUES (?1, ?2, 'inventory.collect', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '[]', 'admin', 'admin', ?11, ?11, ?11, ?11, 'closed')",
+        params![
+            job_id,
+            format!("seed-{job_id}"),
+            ci_id,
+            serde_json::to_string(&[ci_id]).unwrap(),
+            group_id,
+            format!("nonce-{job_id}"),
+            "2999-01-01T00:00:00Z",
+            failure_kind,
+            failure_code,
+            result.to_string(),
+            finished_at,
+        ],
+    )
+    .unwrap();
+}
+
+/// A failed inventory target entry, as `evaluate_result` would store
+/// it: outcome `failed`, no facts, no evidence.
+fn failed_target(ci_id: &str) -> Value {
+    json!({
+        "ciId": ci_id, "status": "failed",
+        "failureKind": "connectivity", "failureCode": "NETMIKO_TIMEOUT",
+        "summary": "seeded failed inventory", "evidenceIds": [], "facts": null,
+    })
+}
+
+/// A completed inventory target entry with the given facts.
+fn completed_target(ci_id: &str, facts: Value, evidence_ids: Value) -> Value {
+    json!({
+        "ciId": ci_id, "status": "completed",
+        "failureKind": null, "failureCode": null,
+        "summary": "seeded inventory", "evidenceIds": evidence_ids, "facts": facts,
+    })
+}
+
+#[test]
+fn compare_baseline_failed_inventory_keeps_previous_baseline() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-01", "10.0.99.21");
+
+    // Real inventory via the fake worker: the eligible baseline.
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "base-1-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+    let first = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(first["baselineId"], job1_id);
+    assert_eq!(first["eligible"], true);
+    assert_eq!(first["matches"], true);
+
+    // A NEWER failed inventory (seeded — the fake worker cannot fail
+    // a job). Its target outcome is failed, so it must not qualify.
+    let failed_id = "job-seed-base-1-failed";
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        failed_id,
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [failed_target(&lab.ci_id)]}),
+        &ts_plus(60),
+        Some("connectivity"),
+        Some("NETMIKO_TIMEOUT"),
+    );
+    drop(db);
+
+    // The baseline is still the first job — the failed inventory did
+    // not replace it, and the comparison still uses its facts.
+    let again = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(again["baselineId"], job1_id);
+    assert_ne!(again["baselineId"], failed_id);
+    assert_eq!(again["eligible"], true);
+    assert_eq!(again["matches"], true);
+    assert_eq!(again["differences"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn compare_baseline_newest_successful_inventory_wins() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-02", "10.0.99.22");
+
+    // Real inventory via the fake worker (facts A: DRN-9300 /
+    // FAKE-SERIAL-001); the stored facts become A.
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "base-2-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    // A NEWER successful inventory with DIFFERENT facts B (seeded —
+    // the fake worker returns the same canned facts every run, so a
+    // second distinct-facts inventory is a seeded closed row).
+    let job2_id = "job-seed-base-2-newer";
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        job2_id,
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, json!({
+            "platform": "ios-xe", "platformVersion": "17.12.2",
+            "model": "DRN-9400", "serial": "FAKE-SERIAL-002",
+        }), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    drop(db);
+
+    // The baseline is the NEWEST job, and the comparison reflects
+    // its facts: expected = B (baseline), actual = A (stored).
+    let baseline = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(baseline["baselineId"], job2_id);
+    assert_ne!(baseline["baselineId"], job1_id);
+    assert_eq!(baseline["eligible"], true);
+    assert_eq!(baseline["matches"], false);
+    let diffs = baseline["differences"].as_array().unwrap();
+    assert!(
+        diffs.iter().any(|d| d["field"] == "model"
+            && d["expected"] == "DRN-9400"
+            && d["actual"] == "DRN-9300"),
+        "model drift missing in {diffs:?}"
+    );
+    assert!(
+        diffs.iter().any(|d| d["field"] == "serial"
+            && d["expected"] == "FAKE-SERIAL-002"
+            && d["actual"] == "FAKE-SERIAL-001"),
+        "serial drift missing in {diffs:?}"
+    );
+    assert!(
+        diffs.iter().any(|d| d["field"] == "platformVersion"
+            && d["expected"] == "17.12.2"
+            && d["actual"] == "17.12.1"),
+        "platformVersion drift missing in {diffs:?}"
+    );
+}
+
+#[test]
+fn compare_baseline_missing_required_field_not_eligible() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-03", "10.0.99.23");
+
+    // Real inventory first: the eligible baseline.
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "base-3-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    // A NEWER inventory whose facts lack the required `serial`
+    // (seeded): completed outcome, but not eligible.
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-base-3-no-serial",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, json!({
+            "platform": "ios-xe", "platformVersion": "17.12.1",
+            "model": "DRN-9300", "serial": "",
+        }), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    drop(db);
+
+    // The previous eligible baseline is kept.
+    let kept = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(kept["baselineId"], job1_id);
+    assert_eq!(kept["eligible"], true);
+
+    // And with NO eligible baseline at all (fresh CI, only the bad
+    // job), the call fails naming the ineligibility reason.
+    let lab2 = lab_target(&mut rpc, &admin, &op, "sw-base-03b", "10.0.99.24");
+    let bad_id = "job-seed-base-3b-no-serial";
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        bad_id,
+        &lab2.ci_id,
+        &lab2.group_id,
+        &json!({"targets": [completed_target(&lab2.ci_id, json!({
+            "platform": "ios-xe", "platformVersion": "17.12.1",
+            "model": "DRN-9300", "serial": "",
+        }), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    drop(db);
+    let (code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab2.ci_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("No eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains(bad_id),
+        "message must name the latest job: {msg}"
+    );
+    assert!(
+        msg.contains("missing required field 'serial'"),
+        "message must name the reason: {msg}"
+    );
+}
+
+#[test]
+fn compare_baseline_explicit_ineligible_baseline_id_refused() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-04", "10.0.99.25");
+
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "base-4-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    // A failed inventory (seeded) — eligible as neither default nor
+    // explicit baseline.
+    let failed_id = "job-seed-base-4-failed";
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        failed_id,
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [failed_target(&lab.ci_id)]}),
+        &ts_plus(60),
+        Some("connectivity"),
+        Some("NETMIKO_TIMEOUT"),
+    );
+    drop(db);
+
+    let (code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "baselineId": failed_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("not an eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains("NETMIKO_TIMEOUT"),
+        "message must name the ineligibility reason: {msg}"
+    );
+
+    // The explicit GOOD job still works.
+    let ok = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "baselineId": job1_id}),
+    );
+    assert_eq!(ok["baselineId"], job1_id);
+    assert_eq!(ok["eligible"], true);
+}
+
+#[test]
+fn compare_baseline_result_for_other_ci_not_eligible() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-05", "10.0.99.26");
+
+    // A second CI, so the seeded job's result can target somebody
+    // else: the job row names this CI, but its result entry names
+    // the other CI — the entry find IS the identity check, so this
+    // job must not qualify as this CI's baseline.
+    let other = make_ci(
+        &mut rpc,
+        &op,
+        "switch",
+        "sw-base-05-other",
+        json!({"managementIp": "10.0.99.27"}),
+    );
+    let other_id = other["id"].as_str().unwrap().to_string();
+    let job_id = "job-seed-base-5-wrong-ci";
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        job_id,
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&other_id, json!({
+            "platform": "ios-xe", "platformVersion": "17.12.1",
+            "model": "DRN-9300", "serial": "FAKE-SERIAL-001",
+        }), json!([]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    drop(db);
+
+    let (code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("No eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains("result has no target entry for this CI"),
+        "message must name the identity reason: {msg}"
+    );
+}
+
+#[test]
+fn compare_baseline_dangling_evidence_not_eligible() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-base-06", "10.0.99.28");
+
+    // Real inventory first: the eligible baseline (its evidence row
+    // + file are real, so the integrity check passes for it).
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "base-6-a");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    // A NEWER inventory with complete facts but an evidenceIds entry
+    // naming an evidence row that does not exist (seeded): the
+    // integrity check fails, so it is not eligible.
+    let db = rpc.db();
+    seed_closed_inventory_job(
+        &db,
+        "job-seed-base-6-dangling-evidence",
+        &lab.ci_id,
+        &lab.group_id,
+        &json!({"targets": [completed_target(&lab.ci_id, json!({
+            "platform": "ios-xe", "platformVersion": "17.12.1",
+            "model": "DRN-9300", "serial": "FAKE-SERIAL-001",
+        }), json!(["ev-does-not-exist"]))]}),
+        &ts_plus(60),
+        None,
+        None,
+    );
+    drop(db);
+
+    // The previous eligible baseline is kept.
+    let kept = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(kept["baselineId"], job1_id);
+    assert_eq!(kept["eligible"], true);
+}

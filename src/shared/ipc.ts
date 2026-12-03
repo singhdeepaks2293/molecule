@@ -3533,10 +3533,14 @@ export interface RelayCredentialRef {
   revokedAt?: string | null;
 }
 
-/** Baseline comparison result for a CI. */
+/** Baseline comparison result for a CI. `eligible` is true when
+ *  the chosen baseline passed the eligibility check (Step 17
+ *  release FIX 3: a failed or incomplete inventory never qualifies).
+ */
 export interface RelayBaselineComparison {
   ciId: string;
   baselineId?: string | null;
+  eligible: boolean;
   matches: boolean;
   comparedAt?: string;
   differences: Array<Record<string, unknown>>;

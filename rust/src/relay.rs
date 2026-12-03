@@ -6320,16 +6320,180 @@ pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<V
     load_credential(engine, &new_id)
 }
 
+/// Baseline eligibility for `relay.device.compareBaseline` (Step 17
+/// release FIX 3). A failed or incomplete inventory job must NEVER
+/// qualify as a baseline: `closed` covers both outcomes, so the job
+/// row's status alone says nothing about whether the facts it
+/// collected are usable. Returns `(eligible, reason)` — `reason` is
+/// `None` when eligible, else the human-readable ineligibility
+/// reason (ids/codes only, never free text from a device).
+///
+/// Checks, in order:
+/// 1. The job exists, is `inventory.collect`, is `closed`, and the
+///    stored result's target entry for this CI has outcome status
+///    `completed` with no failureKind/failureCode. Finding the entry
+///    by `ciId` IS the target-identity-match check: a job whose
+///    result targets a different CI has no entry for this CI.
+/// 2. Valid inventory result: `result_json` parses and the matched
+///    entry carries a `facts` object.
+/// 3. Required fields present: `facts.platform`, `facts.model` and
+///    `facts.serial` are non-empty strings.
+/// 4. Evidence integrity: every id in the entry's `evidenceIds`
+///    resolves to a live `device_evidence` row (`deleted_at IS
+///    NULL`) whose sha256 matches the stored content-addressed
+///    bytes (the same hash-on-read the evidence store applies in
+///    `read_evidence_bytes`). An entry with no evidence references
+///    passes vacuously — the inventory evidence is the facts
+///    themselves.
+///
+/// DECISION (Step 17 release, user-ordered): `platformVersion` is
+/// NOT required for eligibility. It is compared when present on
+/// both sides, but a device may legitimately lack a version;
+/// platform/model/serial are the identity fields and ARE required.
+fn baseline_eligibility(engine: &Engine, job_id: &str, ci_id: &str) -> (bool, Option<String>) {
+    let ineligible = |reason: String| (false, Some(reason));
+    let row: Option<(String, String, String)> = match engine
+        .conn
+        .query_row(
+            "SELECT capability, status, result_json FROM relay_jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+    {
+        Ok(r) => r,
+        Err(e) => return ineligible(format!("baseline job {job_id} could not be read: {e}")),
+    };
+    let Some((capability, status, result_json)) = row else {
+        return ineligible(format!("baseline job {job_id} not found"));
+    };
+    if capability != "inventory.collect" {
+        return ineligible(format!(
+            "job {job_id} has capability {capability}, not inventory.collect"
+        ));
+    }
+    if status != "closed" {
+        return ineligible(format!("job {job_id} has status {status}, not closed"));
+    }
+    let result: Value = match serde_json::from_str(&result_json) {
+        Ok(v) => v,
+        Err(_) => {
+            return ineligible(format!("job {job_id} has an unparsable stored result"));
+        }
+    };
+    let entry = result
+        .get("targets")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("ciId").and_then(|c| c.as_str()) == Some(ci_id))
+        });
+    let Some(entry) = entry else {
+        return ineligible("result has no target entry for this CI".to_string());
+    };
+    let outcome = entry.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    let failure_kind = entry
+        .get("failureKind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let failure_code = entry
+        .get("failureCode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if outcome != "completed" || !failure_kind.is_empty() || !failure_code.is_empty() {
+        return ineligible(format!(
+            "target outcome for this CI is '{outcome}' (failureKind {}, failureCode {})",
+            if failure_kind.is_empty() {
+                "none"
+            } else {
+                failure_kind
+            },
+            if failure_code.is_empty() {
+                "none"
+            } else {
+                failure_code
+            },
+        ));
+    }
+    let Some(facts) = entry.get("facts").and_then(|f| f.as_object()) else {
+        return ineligible("target entry has no facts object".to_string());
+    };
+    for field in ["platform", "model", "serial"] {
+        match facts.get(field).and_then(|v| v.as_str()) {
+            Some(s) if !s.is_empty() => {}
+            _ => {
+                return ineligible(format!("facts are missing required field '{field}'"));
+            }
+        }
+    }
+    if let Some(ids) = entry.get("evidenceIds").and_then(|v| v.as_array()) {
+        for id in ids {
+            let Some(id) = id.as_str() else {
+                return ineligible("target entry has a malformed evidence reference".to_string());
+            };
+            let row: Option<(String, String)> = match engine
+                .conn
+                .query_row(
+                    "SELECT sha256, storage_ref FROM device_evidence WHERE id = ?1 AND deleted_at IS NULL",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return ineligible(format!("evidence {id} could not be read: {e}"));
+                }
+            };
+            let Some((sha256, storage_ref)) = row else {
+                return ineligible(format!(
+                    "evidence {id} referenced by the baseline is missing or deleted"
+                ));
+            };
+            if sha256.is_empty() {
+                return ineligible(format!("evidence {id} has no recorded sha256"));
+            }
+            let path = engine.data_dir.join(&storage_ref);
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => {
+                    return ineligible(format!(
+                        "evidence {id} file is missing from the evidence store"
+                    ));
+                }
+            };
+            if crypto::sha256_hex(&String::from_utf8_lossy(&bytes)) != sha256 {
+                return ineligible(format!(
+                    "evidence {id} file hash does not match its recorded sha256"
+                ));
+            }
+        }
+    }
+    (true, None)
+}
+
 /// `relay.device.compareBaseline` — read-only. There is no stored
 /// baseline table in Step 16, so the baseline is the CI's latest
-/// completed `inventory.collect` job (or the job named by
-/// `baselineId`, validated): the stored platform facts are compared
-/// field-by-field against the facts that job collected. A CI whose
-/// facts were edited after collection (via
+/// ELIGIBLE `inventory.collect` job (or the job named by
+/// `baselineId`, validated for eligibility too): the stored platform
+/// facts are compared field-by-field against the facts that job
+/// collected. A CI whose facts were edited after collection (via
 /// `relay.device.setPlatformFacts`) shows up here as drift — which
 /// is exactly what a baseline comparison is for. `matches` is true
 /// only when every compared field agrees; `differences` names the
 /// field and both sides (ids/codes only, never free text).
+///
+/// Eligibility (Step 17 release FIX 3 — see `baseline_eligibility`):
+/// a failed or incomplete inventory job NEVER qualifies as a
+/// baseline. The default lookup walks the CI's closed
+/// `inventory.collect` jobs newest-first and takes the first
+/// eligible one, so a failed inventory leaves the previous valid
+/// baseline unchanged instead of comparing against its (empty)
+/// facts. When no closed job is eligible the call fails with
+/// VALIDATION_FAILED naming the latest job's ineligibility reason;
+/// an explicit `baselineId` naming an ineligible job is refused
+/// with the same reason. `eligible: true` in the success response
+/// marks that the chosen baseline passed the check.
 pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(
         params,
@@ -6363,7 +6527,19 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
                 .optional()
                 .map_err(ApiError::from)?;
             match row {
-                Some((cap, status)) if cap == "inventory.collect" && status == "closed" => id,
+                Some((cap, status)) if cap == "inventory.collect" && status == "closed" => {
+                    // FIX 3: capability + status are necessary, not
+                    // sufficient — the named job must also be
+                    // eligible (a failed inventory is closed too).
+                    let (eligible, reason) = baseline_eligibility(engine, &id, &ci_id);
+                    if !eligible {
+                        return Err(ApiError::validation(format!(
+                            "baselineId '{id}' is not an eligible inventory baseline: {}",
+                            reason.unwrap_or_else(|| "unknown reason".to_string())
+                        )));
+                    }
+                    id
+                }
                 Some((cap, status)) => {
                     return Err(ApiError::validation(format!(
                         "baselineId '{id}' is not a completed inventory.collect job (capability {cap}, status {status})"
@@ -6376,20 +6552,55 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
                 }
             }
         }
-        None => engine
-            .conn
-            .query_row(
-                "SELECT id FROM relay_jobs WHERE ci_id = ?1 AND capability = 'inventory.collect' AND status = 'closed' ORDER BY finished_at DESC, created_at DESC LIMIT 1",
-                params![ci_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(ApiError::from)?
-            .ok_or_else(|| {
-                ApiError::validation(format!(
+        None => {
+            // FIX 3: walk the CI's closed inventory.collect jobs
+            // newest-first and take the FIRST eligible one — a
+            // failed or incomplete inventory never qualifies, and
+            // the previous valid baseline is kept instead.
+            let ids: Vec<String> = {
+                let mut stmt = engine
+                    .conn
+                    .prepare(
+                        "SELECT id FROM relay_jobs WHERE ci_id = ?1 AND capability = 'inventory.collect' AND status = 'closed' ORDER BY finished_at DESC, created_at DESC",
+                    )
+                    .map_err(ApiError::from)?;
+                let rows = stmt
+                    .query_map(params![ci_id], |r| r.get(0))
+                    .map_err(ApiError::from)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(ApiError::from)?);
+                }
+                out
+            };
+            if ids.is_empty() {
+                return Err(ApiError::validation(format!(
                     "No inventory baseline for CI '{ci_id}' yet (run inventory.collect first)"
-                ))
-            })?,
+                )));
+            }
+            let mut latest: Option<(String, String)> = None;
+            let mut chosen: Option<String> = None;
+            for id in ids {
+                let (eligible, reason) = baseline_eligibility(engine, &id, &ci_id);
+                if eligible {
+                    chosen = Some(id);
+                    break;
+                }
+                if latest.is_none() {
+                    latest = Some((id, reason.unwrap_or_else(|| "unknown reason".to_string())));
+                }
+            }
+            match chosen {
+                Some(id) => id,
+                None => {
+                    let (latest_id, latest_reason) =
+                        latest.expect("ids non-empty, so latest is set");
+                    return Err(ApiError::validation(format!(
+                        "No eligible inventory baseline for CI '{ci_id}': latest inventory.collect job {latest_id} is not eligible ({latest_reason}); no earlier eligible baseline exists"
+                    )));
+                }
+            }
+        }
     };
     let result_json: String = engine
         .conn
@@ -6448,6 +6659,7 @@ pub fn rpc_device_compare_baseline(engine: &Engine, params: &Value) -> Result<Va
     Ok(json!({
         "ciId": ci_id,
         "baselineId": baseline_job_id,
+        "eligible": true,
         "matches": matches,
         "comparedAt": now_str(),
         "differences": differences,
