@@ -1,0 +1,11 @@
+Drones DRN-7050X
+Hardware version:    01.01
+Serial number:       DRN7050X738138
+System MAC address:  001c.73d1.971a
+Software image version: Drones EOS-flavour 1.0.0
+Architecture:           x86_64
+Internal build version: 1.0.0
+Internal build ID:      drones-1.0.0
+Uptime:                 0 minutes
+Total memory:           8124612 kB
+Free memory:            135716 kB

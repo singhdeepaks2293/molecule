@@ -106,6 +106,12 @@ const NAV_SECTIONS: NavSection[] = [
         icon: "⇪",
         permission: "relay:read",
       },
+      {
+        path: "/app/checks",
+        label: "Checks",
+        icon: "◍",
+        permission: "checks:read",
+      },
     ],
   },
   {

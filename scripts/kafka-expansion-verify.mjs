@@ -14,8 +14,8 @@
  * never emitted (OPEN-14-5); replay idempotence (same event_ids).
  *
  * STEP 16 UPDATE (2026-12-02): migration v18 registers 58 relay
- * event types (registry 349 -> 407; catalogue 502 -> 532 entries:
- * 407 registered + 125 §5 proposed — 28 formerly-proposed relay
+ * event types (registry 349 -> 423; catalogue 502 -> 548 entries:
+ * 423 registered + 125 §5 proposed — 28 formerly-proposed relay
  * events are now registered, so the proposed count falls 153 -> 125
  * and `molecule.relay.job.created` moves from the §5-proposed list
  * to registered). The assertions below track the Step 16 numbers;
@@ -137,10 +137,10 @@ try {
   const { admin, op, appr } = await setupUsers(engA.api);
   ok("first admin + operator + approver + read-only logins", Boolean(admin && op && appr));
 
-  // --- Registry: 407 types (349 expansion baseline + 58 Step 16 relay), drops absent, §5 unregistered ---
+  // --- Registry: 423 types (349 expansion baseline + 58 Step 16 relay + 16 Step 17 checks), drops absent, §5 unregistered ---
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 407 types at v1 (168 baseline + 181 expansion + 58 Step 16 relay)", schemas.ok && schemaList.length === 407, `${schemaList.length} types`);
+  ok("event registry holds 423 types at v1 (168 baseline + 181 expansion + 58 Step 16 relay + 16 Step 17 checks)", schemas.ok && schemaList.length === 423, `${schemaList.length} types`);
   for (const t of ["itsm.sla.paused", "itsm.knowledge.submitted_for_review", "molecule.security.session_created", "itsm.approval.delegated", "itsm.integration.instance_updated", "molecule.workflow.step_skipped", "itsm.sync.batch_started", "itsm.catalog.item.published"]) {
     ok(`${t} registered at v1`, schemaList.some((s) => s.eventType === t && s.schemaId === `${t}/v1`));
   }
@@ -162,7 +162,7 @@ try {
 
   // --- Catalogue file counts agree with the live registry ---
   const catalogue = JSON.parse(readFileSync(join(ROOT, "rust", "event_catalogue.json"), "utf8"));
-  ok("catalogue file holds 532 entries", catalogue.length === 532, `${catalogue.length} entries`);
+  ok("catalogue file holds 548 entries", catalogue.length === 548, `${catalogue.length} entries`);
   ok("catalogue holds 125 proposed §5 entries", catalogue.filter((e) => e.emission_status === "proposed").length === 125);
   ok("catalogue registered entries match the live registry count", catalogue.filter((e) => e.emission_status !== "proposed").length === schemaList.length);
   ok("catalogue has no local_only entries", catalogue.every((e) => e.local_only === false));
@@ -255,9 +255,9 @@ try {
   {
     const db = new DatabaseSync(join(dirA, "molecule.db"));
     const maxVersion = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-    ok("schema version is 18 (migration v18 applied)", maxVersion === 18, `version ${maxVersion}`);
+    ok("schema version is 19 (migration v19 applied)", maxVersion === 19, `version ${maxVersion}`);
     const registryCount = db.prepare("SELECT COUNT(*) AS n FROM event_schemas").get().n;
-    ok("event_schemas holds 407 rows", registryCount === 407, `${registryCount} rows`);
+    ok("event_schemas holds 423 rows", registryCount === 423, `${registryCount} rows`);
     for (const col of ["trace_id", "idempotency_key", "data_classification"]) {
       const row = db.prepare("SELECT \"notnull\" AS nn FROM pragma_table_info('itsm_outbox') WHERE name = ?").get(col);
       ok(`itsm_outbox.${col} exists and is nullable`, Boolean(row) && row.nn === 0);

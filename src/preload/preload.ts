@@ -192,6 +192,16 @@ import type {
   RelayNode,
   RelayPlatformCapability,
   RelayPlatformFacts,
+  CheckPack,
+  CheckPackTestResult,
+  CheckParameter,
+  CheckRun,
+  CheckSpec,
+  TextFsmCoverage,
+  TextFsmParseResult,
+  TextFsmTemplate,
+  TextFsmTemplateScope,
+  TextFsmValidateResult,
   CreateIntegrationInstanceRequest,
   UpdateIntegrationInstanceRequest,
   RadiusConfig,
@@ -774,6 +784,47 @@ const api: MoleculeApi = {
     invoke<RelayPlatformCapability[]>("relay.platform.listCapabilities", { ...req }),
   setRelayCapability: (req: { sessionId: string; platform: string; capability: string; supported: boolean }) =>
     invoke<RelayPlatformCapability>("relay.platform.setCapability", { ...req }),
+  // ----- ITSM Step 17: pre/post checks + TextFSM templates
+  // (pass-throughs only; the Rust engine is the sole authority
+  // — see src/shared/ipc.ts). -----
+  createCheckPack: (req: { sessionId: string; name: string; changeType: string; platform: string; parameters?: CheckParameter[]; pre?: CheckSpec[]; post?: CheckSpec[]; sourceYaml?: string }) =>
+    invoke<CheckPack>("checks.pack.create", { ...req }),
+  getCheckPack: (req: { sessionId: string; packId: string; version?: number }) =>
+    invoke<CheckPack>("checks.pack.get", { ...req }),
+  listCheckPacks: (req: { sessionId: string; platform?: string; changeType?: string; status?: string }) =>
+    invoke<CheckPack[]>("checks.pack.list", { ...req }),
+  updateCheckPack: (req: { sessionId: string; packId: string; version: number; parameters?: CheckParameter[]; pre?: CheckSpec[]; post?: CheckSpec[]; sourceYaml?: string }) =>
+    invoke<CheckPack>("checks.pack.update", { ...req }),
+  publishCheckPack: (req: { sessionId: string; packId: string; version: number }) =>
+    invoke<CheckPack>("checks.pack.publish", { ...req }),
+  retireCheckPack: (req: { sessionId: string; packId: string; version: number; reason?: string }) =>
+    invoke<CheckPack>("checks.pack.retire", { ...req }),
+  testCheckPack: (req: { sessionId: string; packId: string; version: number; targetCiId: string; parameters?: Record<string, unknown> }) =>
+    invoke<CheckPackTestResult>("checks.pack.test", { ...req }),
+  runPrecheck: (req: { sessionId: string; packId: string; packVersion: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }) =>
+    invoke<CheckRun>("checks.precheck.run", { ...req }),
+  getCheckRun: (req: { sessionId: string; runId: string }) =>
+    invoke<CheckRun>("checks.run.get", { ...req }),
+  listCheckRuns: (req: { sessionId: string; changeId?: string; packId?: string; limit?: number; offset?: number }) =>
+    invoke<CheckRun[]>("checks.run.list", { ...req }),
+  createTextFsmTemplate: (req: { sessionId: string; name: string; platform: string; command: string; scope: TextFsmTemplateScope; scopeId?: string; body: string; baseBuiltinVersion?: number }) =>
+    invoke<TextFsmTemplate>("textfsm.template.create", { ...req }),
+  getTextFsmTemplate: (req: { sessionId: string; templateId: string; version?: number }) =>
+    invoke<TextFsmTemplate>("textfsm.template.get", { ...req }),
+  listTextFsmTemplates: (req: { sessionId: string; platform?: string; command?: string; scope?: string; status?: string }) =>
+    invoke<TextFsmTemplate[]>("textfsm.template.list", { ...req }),
+  updateTextFsmTemplate: (req: { sessionId: string; templateId: string; version: number; body?: string; name?: string; command?: string; scopeId?: string; baseBuiltinVersion?: number }) =>
+    invoke<TextFsmTemplate>("textfsm.template.update", { ...req }),
+  publishTextFsmTemplate: (req: { sessionId: string; templateId: string; version: number }) =>
+    invoke<TextFsmTemplate>("textfsm.template.publish", { ...req }),
+  retireTextFsmTemplate: (req: { sessionId: string; templateId: string; version: number; reason?: string }) =>
+    invoke<TextFsmTemplate>("textfsm.template.retire", { ...req }),
+  validateTextFsmTemplate: (req: { sessionId: string; body: string; platform?: string; command?: string }) =>
+    invoke<TextFsmValidateResult>("textfsm.template.validate", { ...req }),
+  testParseTextFsmTemplate: (req: { sessionId: string; platform: string; command: string; output: string; body?: string }) =>
+    invoke<TextFsmParseResult>("textfsm.template.testParse", { ...req }),
+  getTextFsmCoverage: (req: { sessionId: string; platform: string }) =>
+    invoke<TextFsmCoverage>("textfsm.coverage", { ...req }),
   // ----- ITSM Step 3: native change management (pass-throughs only;
   // the Rust engine is the sole authority — see src/shared/ipc.ts). -----
   listChanges: (req: ListChangesRequest) =>

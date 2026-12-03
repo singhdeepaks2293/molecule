@@ -275,6 +275,11 @@ class Worker:
                 platform=platform,
                 evidence=evidence,
                 previous_backup=msg.get("previousBackup"),
+                # Step 17 precheck.run only (validated by
+                # validate_job_message; absent for Step 16 jobs).
+                checks=msg.get("checks"),
+                templates=msg.get("templates"),
+                parameters=msg.get("parameters"),
             )
         finally:
             REGISTRY.clear()
@@ -300,6 +305,9 @@ class Worker:
         platform: str,
         evidence: EvidenceBuffer,
         previous_backup: Optional[dict[str, Any]],
+        checks: Optional[list[dict[str, Any]]] = None,
+        templates: Optional[list[dict[str, Any]]] = None,
+        parameters: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         result = self._new_result(job_id, started_at)
         work_dir = evidence.dir
@@ -337,6 +345,9 @@ class Worker:
                 read_timeout=float(limits["perCommandReadTimeoutS"]),
                 previous_backup=previous_backup,
                 cancel_check=lambda: job_id in self._cancelled_jobs,
+                checks=checks if isinstance(checks, list) else None,
+                templates=templates if isinstance(templates, list) else None,
+                parameters=parameters if isinstance(parameters, dict) else None,
             )
             cap_result = run_capability(capability, ctx)
             self._emit_progress(job_id, "uploading-evidence", "evidence staged")

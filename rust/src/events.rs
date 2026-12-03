@@ -598,6 +598,31 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "confidence",
         "supported",
     ];
+    // Step 17: Checks (pre/post check packs, check runs, TextFSM
+    // templates). Ids, names, versions, verdicts, codes and counts
+    // only — never secrets, configs, command text, template bodies
+    // or device output. NOTE: the field is `templateCommand`, never
+    // `command` — `command` is forbidden in catalogue payload
+    // allow-lists (kafka.rs catalogue_field_forbidden).
+    const CHECKS: &[&str] = &[
+        "packId",
+        "packVersion",
+        "phase",
+        "changeId",
+        "verdict",
+        "checkName",
+        "name",
+        "platform",
+        "templateCommand",
+        "scope",
+        "scopeId",
+        "baseBuiltinVersion",
+        "newBuiltinVersion",
+        "failureCode",
+        "error",
+        "testRunId",
+        "evidenceIds",
+    ];
     // Per-type additions are folded into the family list; the match
     // below is the per-type declaration point (a new event type adds
     // an arm here, never a silent fallback).
@@ -630,6 +655,12 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("molecule.workflow.") => WORKFLOW,
         // Step 16: Relay lifecycle events (ids/states/codes/hashes only).
         _ if event_type.starts_with("molecule.relay.") => RELAY,
+        // Step 17: Checks events (ids/names/versions/verdicts/codes only).
+        _ if event_type.starts_with("molecule.checks.")
+            || event_type.starts_with("molecule.textfsm.") =>
+        {
+            CHECKS
+        }
         // Step 7: integration/sync events carry ids, states, codes and
         // counts only — never secrets, never free-text bodies, never
         // Layer-3 snapshots, attachments by reference only (S-05).

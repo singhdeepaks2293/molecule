@@ -66,6 +66,8 @@ import { EcaRulesPage } from "./pages/EcaRules";
 import { WorkflowsPage } from "./pages/Workflows";
 import { WorkflowInstancesPage } from "./pages/WorkflowInstances";
 import { RelayPage } from "./pages/Relay";
+import { ChecksPage } from "./pages/Checks";
+import { TextFsmTemplatesPage } from "./pages/TextFsmTemplates";
 import { SearchPage } from "./pages/Search";
 import { SearchStatusPage } from "./pages/SearchStatus";
 import { DecisionIntelligencePage } from "./pages/DecisionIntelligence";
@@ -137,6 +139,8 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/workflows": () => <WorkflowsPage />,
   "/app/workflow-instances": () => <WorkflowInstancesPage />,
   "/app/relay": () => <RelayPage />,
+  "/app/checks": () => <ChecksPage />,
+  "/app/textfsm-templates": () => <TextFsmTemplatesPage />,
   "/app/intelligence": () => <DecisionIntelligencePage />,
 };
 

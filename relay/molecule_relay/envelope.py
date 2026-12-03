@@ -19,6 +19,9 @@ Check order:
   6. plan re-validation — Step 16 has no plans: planRef must be null
      (read-only capabilities). A non-null planRef is rejected with
      ``plan-unexpected``; a null planRef records the note ``"no plan"``.
+     Step 17 ``precheck.run`` inverts this: planRef is the pack
+     version id and MUST be non-null; a null planRef is rejected with
+     ``plan-required`` and the pack version id is recorded in the note.
 
 The job MESSAGE (separate from the envelope) carries the resolved
 endpoint, the pipe-only credential, the expected host key, the
@@ -47,6 +50,7 @@ REASON_NONCE_REPLAY = "nonce-replay"
 REASON_WRONG_GROUP = "wrong-relay-group"
 REASON_UNSUPPORTED_CAPABILITY = "unsupported-capability"
 REASON_PLAN_UNEXPECTED = "plan-unexpected"
+REASON_PLAN_REQUIRED = "plan-required"
 REASON_MALFORMED_ENVELOPE = "malformed-envelope"
 
 ENVELOPE_REQUIRED_FIELDS = (
@@ -136,6 +140,14 @@ class EnvelopeValidator:
             return False, REASON_UNSUPPORTED_CAPABILITY, {"platform": platform}
         # 6. Plan re-validation — Step 16: plan is null for read-only
         # capabilities, so this is a no-op that records "no plan".
+        # Step 17 precheck.run inverts it: planRef is the pack version
+        # id and must be non-null (it pins the pack version the change
+        # was approved with — Checks Design §2.1, §6.2).
+        if envelope.get("capability") == "precheck.run":
+            if envelope.get("planRef") is None:
+                return False, REASON_PLAN_REQUIRED, {}
+            self.seen_nonces.add(nonce)
+            return True, None, {"plan": envelope.get("planRef")}
         if envelope.get("planRef") is not None:
             return False, REASON_PLAN_UNEXPECTED, {}
         # All six checks passed: record the nonce as seen now.
@@ -188,6 +200,34 @@ def validate_job_message(msg: Any) -> tuple[bool, Optional[str], dict[str, Any]]
     evidence_dir = msg.get("evidenceDir")
     if not isinstance(evidence_dir, str) or not evidence_dir:
         return False, "missing-field", {"missingField": "evidenceDir"}
+    # Step 17 precheck.run: the job message must carry the check specs
+    # and the engine-resolved templates (parameters were already
+    # substituted by the engine). Missing or malformed fields fail the
+    # job with protocol-response — the worker never guesses a pack.
+    envelope_in = msg.get("envelope")
+    capability = envelope_in.get("capability") if isinstance(envelope_in, dict) else None
+    if capability == "precheck.run":
+        checks = msg.get("checks")
+        if not isinstance(checks, list):
+            return False, "missing-field", {"missingField": "checks"}
+        templates = msg.get("templates")
+        if not isinstance(templates, list):
+            return False, "missing-field", {"missingField": "templates"}
+        for check in checks:
+            if (
+                not isinstance(check, dict)
+                or not isinstance(check.get("name"), str)
+                or not check.get("name")
+                or not isinstance(check.get("collect"), str)
+                or not check.get("collect")
+            ):
+                return False, "missing-field", {"missingField": "checks[].name/collect"}
+        for template in templates:
+            if not isinstance(template, dict):
+                return False, "missing-field", {"missingField": "templates[]"}
+            for field in ("command", "templateId", "templateVersion", "templateSha256", "body"):
+                if field not in template:
+                    return False, "missing-field", {"missingField": "templates[].%s" % field}
     limits = {
         "connectTimeoutS": connect_timeout,
         "perCommandReadTimeoutS": read_timeout,

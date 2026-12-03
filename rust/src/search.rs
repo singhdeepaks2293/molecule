@@ -109,6 +109,9 @@ pub const BM25_WEIGHTS: &str = "10.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0";
 /// 11th type: the brief requires roles indexed from role events;
 /// Track B's `SearchRecordType` union gains it by the same additive
 /// change (see docs/phase-c-contract.md Step 6 reconciliation note).
+/// Step 17 adds three more (v19): check packs (name/description
+/// only), check runs (check name, verdict, record reference only)
+/// and TextFSM template names — never template bodies or payloads.
 pub const RECORD_TYPES: &[&str] = &[
     "incident",
     "change",
@@ -121,6 +124,9 @@ pub const RECORD_TYPES: &[&str] = &[
     "device",
     "secret",
     "role",
+    "check_pack",
+    "check_run",
+    "textfsm_template",
 ];
 
 /// The `:read` permission that gates a record class in search, or
@@ -136,6 +142,9 @@ pub fn read_permission(record_type: &str) -> Option<&'static str> {
         "knowledge" => Some(crate::itsm::PERM_KNOWLEDGE_READ),
         "audit" => Some("audit:read"),
         "secret" => Some("secret:reference:read"),
+        // Step 17 (§11): check packs, check runs and TextFSM
+        // template names are gated on checks:read.
+        "check_pack" | "check_run" | "textfsm_template" => Some("checks:read"),
         _ => None,
     }
 }
@@ -971,6 +980,10 @@ pub fn build_document(
         "device" => build_client(conn, source_id, schema_version),
         "secret" => build_secret(conn, source_id, schema_version),
         "role" => build_role(conn, source_id, schema_version),
+        // Step 17 (§11): check packs, check runs, TextFSM templates.
+        "check_pack" => build_check_pack(conn, source_id, schema_version),
+        "check_run" => build_check_run(conn, source_id, schema_version),
+        "textfsm_template" => build_textfsm_template(conn, source_id, schema_version),
         _ => Ok(None),
     }
 }
@@ -1801,6 +1814,166 @@ fn build_role(
 }
 
 // ---------------------------------------------------------------------------
+// ITSM Step 17 (§11): check packs, check runs, TextFSM templates.
+// Only the allow-listed fields are indexed: pack name/description,
+// run check name + verdict + record reference, template name.
+// Template BODIES and check payloads are never indexed.
+// ---------------------------------------------------------------------------
+
+fn build_check_pack(
+    conn: &Connection,
+    source_id: &str,
+    schema_version: i64,
+) -> Result<Option<SearchDocument>, SearchIndexError> {
+    let row: Option<(String, String, String, String, i64, String, String)> = conn
+        .query_row(
+            "SELECT id, name, change_type, platform, current_version, created_by, created_at FROM check_packs WHERE id = ?1",
+            params![source_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, change_type, platform, current_version, created_by, created_at)) = row
+    else {
+        return Ok(None);
+    };
+    let _ = id;
+    finish_doc(
+        source_id.to_string(),
+        source_id,
+        "check_pack",
+        Some(current_version),
+        None,
+        &name,
+        &format!("{change_type} check pack for {platform}"),
+        None,
+        None,
+        Some(created_by),
+        Some(platform),
+        json!({}).to_string(),
+        created_at.clone(),
+        created_at,
+        schema_version,
+    )
+    .map(Some)
+}
+
+fn build_check_run(
+    conn: &Connection,
+    source_id: &str,
+    schema_version: i64,
+) -> Result<Option<SearchDocument>, SearchIndexError> {
+    let row: Option<(String, String, i64, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT id, pack_id, pack_version, phase, verdict, started_at FROM check_runs WHERE id = ?1",
+            params![source_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, pack_id, pack_version, phase, verdict, started_at)) = row else {
+        return Ok(None);
+    };
+    let _ = id;
+    // Check names + verdict only (the record reference is the run
+    // id itself); expected/observed values are never indexed.
+    let names: Vec<String> = conn
+        .prepare("SELECT check_name FROM check_results WHERE run_id = ?1 ORDER BY rowid ASC")?
+        .query_map(params![source_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    finish_doc(
+        source_id.to_string(),
+        source_id,
+        "check_run",
+        Some(pack_version),
+        None,
+        &format!(
+            "check run {phase} ({})",
+            verdict.clone().unwrap_or_default()
+        ),
+        &format!(
+            "pack {pack_id} v{pack_version} {phase}: {}",
+            names.join(", ")
+        ),
+        verdict,
+        None,
+        None,
+        Some(phase),
+        json!({}).to_string(),
+        started_at.clone(),
+        started_at,
+        schema_version,
+    )
+    .map(Some)
+}
+
+fn build_textfsm_template(
+    conn: &Connection,
+    source_id: &str,
+    schema_version: i64,
+) -> Result<Option<SearchDocument>, SearchIndexError> {
+    let row: Option<(String, String, String, String, String, i64, String, String)> = conn
+        .query_row(
+            "SELECT id, name, platform, command, scope, current_version, created_by, created_at FROM textfsm_templates WHERE id = ?1",
+            params![source_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, platform, command, scope, current_version, created_by, created_at)) = row
+    else {
+        return Ok(None);
+    };
+    let _ = id;
+    // Name only — the template body is never indexed.
+    finish_doc(
+        source_id.to_string(),
+        source_id,
+        "textfsm_template",
+        Some(current_version),
+        None,
+        &name,
+        &format!("TextFSM template for {platform} {command} ({scope})"),
+        None,
+        None,
+        Some(created_by),
+        Some(platform),
+        json!({}).to_string(),
+        created_at.clone(),
+        created_at,
+        schema_version,
+    )
+    .map(Some)
+}
+
+// ---------------------------------------------------------------------------
 // Index writes (single writer: the indexer. Companion + FTS5 rows are
 // written in one savepoint transaction so the two can never diverge
 // by a partial write.)
@@ -2270,6 +2443,9 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
     total += count("SELECT COUNT(*) FROM clients")?;
     total += count("SELECT COUNT(*) FROM secrets")?;
     total += count("SELECT COUNT(*) FROM audit")?;
+    total += count("SELECT COUNT(*) FROM check_packs")?;
+    total += count("SELECT COUNT(*) FROM check_runs")?;
+    total += count("SELECT COUNT(*) FROM textfsm_templates")?;
     Ok(total)
 }
 
@@ -2351,7 +2527,10 @@ fn backfill_union_sql() -> String {
      UNION ALL SELECT 'user', username FROM users WHERE username NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'user') \
      UNION ALL SELECT 'device', id FROM clients WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'device') \
      UNION ALL SELECT 'secret', id FROM secrets WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'secret') \
-     UNION ALL SELECT 'role', name FROM roles WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'role')"
+     UNION ALL SELECT 'role', name FROM roles WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'role') \
+     UNION ALL SELECT 'check_pack', id FROM check_packs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_pack') \
+     UNION ALL SELECT 'check_run', id FROM check_runs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_run') \
+     UNION ALL SELECT 'textfsm_template', id FROM textfsm_templates WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'textfsm_template')"
         .to_string()
 }
 
@@ -2790,6 +2969,27 @@ pub(crate) fn authoritative_ids(
     }
     if want("role") {
         push(conn, "role", "SELECT name FROM roles ORDER BY name ASC")?;
+    }
+    if want("check_pack") {
+        push(
+            conn,
+            "check_pack",
+            "SELECT id FROM check_packs ORDER BY id ASC",
+        )?;
+    }
+    if want("check_run") {
+        push(
+            conn,
+            "check_run",
+            "SELECT id FROM check_runs ORDER BY id ASC",
+        )?;
+    }
+    if want("textfsm_template") {
+        push(
+            conn,
+            "textfsm_template",
+            "SELECT id FROM textfsm_templates ORDER BY id ASC",
+        )?;
     }
     Ok(out)
 }
@@ -3323,6 +3523,27 @@ fn known_fields(record_type: &str) -> &'static [&'static str] {
         ],
         "secret" => &["name", "description", "references", "kind", "created_at"],
         "role" => &["name", "description", "created_at"],
+        "check_pack" => &[
+            "name",
+            "description",
+            "platform",
+            "status",
+            "created_at",
+            "parameters_json",
+            "pre_json",
+            "post_json",
+            "source_yaml",
+        ],
+        "check_run" => &[
+            "check_name",
+            "verdict",
+            "phase",
+            "created_at",
+            "expected_json",
+            "observed_json",
+            "evidence_ids_json",
+        ],
+        "textfsm_template" => &["name", "platform", "command", "scope", "created_at", "body"],
         _ => &[],
     }
 }

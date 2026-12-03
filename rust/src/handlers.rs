@@ -601,6 +601,26 @@ pub fn is_known_method(method: &str) -> bool {
             | "relay.device.compareBaseline"
             | "relay.platform.listCapabilities"
             | "relay.platform.setCapability"
+            // ----- ITSM Step 17: pre/post check packs + TextFSM templates (migration v19) -----
+            | "checks.pack.create"
+            | "checks.pack.get"
+            | "checks.pack.list"
+            | "checks.pack.update"
+            | "checks.pack.publish"
+            | "checks.pack.retire"
+            | "checks.pack.test"
+            | "checks.precheck.run"
+            | "checks.run.get"
+            | "checks.run.list"
+            | "textfsm.template.create"
+            | "textfsm.template.get"
+            | "textfsm.template.list"
+            | "textfsm.template.update"
+            | "textfsm.template.publish"
+            | "textfsm.template.retire"
+            | "textfsm.template.validate"
+            | "textfsm.template.testParse"
+            | "textfsm.coverage"
     )
 }
 
@@ -984,6 +1004,35 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             crate::relay::rpc_platform_list_capabilities(engine, params)
         }
         "relay.platform.setCapability" => crate::relay::rpc_platform_set_capability(engine, params),
+
+        // ----- ITSM Step 17: pre/post check packs + TextFSM templates (migration v19) -----
+        // Permissions are enforced inside each checks.rs method
+        // (checks:read / checks:manage / checks:publish per the §10
+        // grants); the dispatch arms only route. The session is
+        // required here so every checks method has an actor.
+        "checks.pack.create"
+        | "checks.pack.get"
+        | "checks.pack.list"
+        | "checks.pack.update"
+        | "checks.pack.publish"
+        | "checks.pack.retire"
+        | "checks.pack.test"
+        | "checks.precheck.run"
+        | "checks.run.get"
+        | "checks.run.list"
+        | "textfsm.template.create"
+        | "textfsm.template.get"
+        | "textfsm.template.list"
+        | "textfsm.template.update"
+        | "textfsm.template.publish"
+        | "textfsm.template.retire"
+        | "textfsm.template.validate"
+        | "textfsm.template.testParse"
+        | "textfsm.coverage" => {
+            let ctx = engine.require_session(params, method, None)?;
+            crate::checks::dispatch(engine, &ctx, method, params)?
+                .ok_or_else(|| ApiError::unknown(format!("unknown method {method}")))
+        }
         "workflow.describe" => crate::workflow::WorkflowService::new(engine).describe(params),
         "workflow.getInstance" => crate::workflow::get_instance(engine, params),
         "workflow.listInstances" => crate::workflow::list_instances(engine, params),

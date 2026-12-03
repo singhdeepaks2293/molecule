@@ -5,8 +5,18 @@
 # netmiko 4.8.0, paramiko 5.1.0. The hash-pinned lockfile is
 # relay/requirements-relay.lock (generated from this file).
 #
+# Step 17 additions (2026-12-03, dependency review
+# docs/itsm/MOLECULE_ITSM_STEP17_DEPENDENCY_REVIEW.md):
+# textfsm 2.1.1 and ntc-templates 9.4.1 — the TextFSM parser and
+# the community template library. Both were already in the
+# resolved tree as transitive dependencies of netmiko
+# (textfsm>=1.1.3, ntc-templates>=3.1.0); these pins promote
+# them to direct dependencies at the versions already resolved.
+#
 # Direct pins (user-approved, P3): exact pins, not ranges.
 nornir==3.6.1
 netmiko==4.8.0
 nornir-netmiko==1.1.0
 paramiko==5.1.0
+textfsm==2.1.1
+ntc-templates==9.4.1

@@ -1,0 +1,7 @@
+Address
+Interface   IP Address  Status  Protocol   MTU    Owner
+----------- ----------- ------- --------- ------- -------
+Ethernet1   unassigned  up      up        9214    
+Ethernet2   unassigned  up      up        9214    
+Management1 unassigned  up      up        1500    
+Loopback0   unassigned  up      up        65535   Lo0

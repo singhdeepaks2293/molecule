@@ -118,3 +118,39 @@ def test_library_loggers_are_critical():
     setup_logging(stream)
     for name in ("nornir", "netmiko", "paramiko", "ntc_templates", "textfsm"):
         assert logging.getLogger(name).level == logging.CRITICAL
+
+
+# ---------------------------------------------------------------- Step 17: bare identifiers
+def test_bare_identifiers_survive_scrubbing():
+    # Step 17 regression: the assignment patterns used to allow ZERO
+    # separator between the keyword and the "value", so they ate bare
+    # identifiers — the Appendix A check name
+    # "all-secrets-type-6-or-9", the template id "passwords", and the
+    # config keyword "password-encryption" all came back [REDACTED]
+    # in worker results, breaking engine correlation. A keyword with
+    # no separated value is not a secret assignment.
+    for text in (
+        "passwords",
+        "all-secrets-type-6-or-9",
+        "service password-encryption",
+        "templateId: passwords",
+        "secret-key",
+    ):
+        scrubbed, hits = scrub_text(text)
+        assert scrubbed == text, text
+        assert not hits, (text, hits)
+
+
+def test_separated_assignments_still_scrubbed():
+    # The tightening above must not let a real assignment through.
+    for text in (
+        "password hunter2",
+        "password 7 abc123",
+        "password=<redacted>",
+        "secret 9 $9$hashvalue",
+        "token: abc123",
+        "api_key: abc123",
+    ):
+        scrubbed, hits = scrub_text(text)
+        assert "[REDACTED]" in scrubbed, text
+        assert hits, text

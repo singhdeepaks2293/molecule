@@ -4913,7 +4913,7 @@ pub(crate) fn users_with_permission(engine: &Engine, perm: &str) -> Result<Vec<S
     Ok(out)
 }
 
-const CHANGE_COLS: &str = "id, number, version, title, description, change_type, origin, template_id, template_version, requester_id, lifecycle_state, approval_state, execution_state, verification_state, rollback_state, risk_level, risk_assessment, impact_assessment, implementation_plan, verification_plan, backout_plan, backout_not_applicable, backout_not_applicable_reason, configuration_item_ids_json, no_ci, no_ci_reason, scheduled_start, scheduled_end, window_timezone, unscheduled, executed_at, executed_by, verified_at, verified_by, approval_policy_json, approval_instance_id, conflict_checked_at, dry_run_result_json, backup_ref, policy_violation_json, cancelled_reason, closed_reason, closure_notes, failure_kind, failure_note, linked_incident_ids_json, linked_problem_ids_json, linked_request_ids_json, deviation_from_template, source, external_id, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by";
+const CHANGE_COLS: &str = "id, number, version, title, description, change_type, origin, template_id, template_version, requester_id, lifecycle_state, approval_state, execution_state, verification_state, rollback_state, risk_level, risk_assessment, impact_assessment, implementation_plan, verification_plan, backout_plan, backout_not_applicable, backout_not_applicable_reason, configuration_item_ids_json, no_ci, no_ci_reason, scheduled_start, scheduled_end, window_timezone, unscheduled, executed_at, executed_by, verified_at, verified_by, approval_policy_json, approval_instance_id, conflict_checked_at, dry_run_result_json, backup_ref, policy_violation_json, cancelled_reason, closed_reason, closure_notes, failure_kind, failure_note, linked_incident_ids_json, linked_problem_ids_json, linked_request_ids_json, deviation_from_template, source, external_id, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by, check_pack_id, check_pack_version, check_parameters_json, check_baseline_snapshot_id, check_pre_verdict, check_pre_run_id";
 
 #[derive(Debug, Clone)]
 pub struct ChangeRow {
@@ -4977,6 +4977,16 @@ pub struct ChangeRow {
     pub updated_at: String,
     pub deleted_at: Option<String>,
     pub deleted_by: Option<String>,
+    // ITSM Step 17 (§4): the pinned pre/post check pack, its
+    // version, the parameter values the run used, the baseline
+    // snapshot, and the latest pre-check verdict/run. NULL pack =
+    // no gate (all three gate paths behave exactly as before).
+    pub check_pack_id: Option<String>,
+    pub check_pack_version: Option<i64>,
+    pub check_parameters_json: String,
+    pub check_baseline_snapshot_id: Option<String>,
+    pub check_pre_verdict: Option<String>,
+    pub check_pre_run_id: Option<String>,
 }
 
 impl ChangeRow {
@@ -5042,6 +5052,12 @@ impl ChangeRow {
             updated_at: r.get(57)?,
             deleted_at: r.get(58)?,
             deleted_by: r.get(59)?,
+            check_pack_id: r.get(60)?,
+            check_pack_version: r.get(61)?,
+            check_parameters_json: r.get(62)?,
+            check_baseline_snapshot_id: r.get(63)?,
+            check_pre_verdict: r.get(64)?,
+            check_pre_run_id: r.get(65)?,
         })
     }
 
@@ -5542,6 +5558,20 @@ fn change_json(engine: &Engine, row: &ChangeRow) -> Result<Value, ApiError> {
     put("updatedAt", json!(row.updated_at));
     put("deletedAt", json!(row.deleted_at));
     put("deletedBy", json!(row.deleted_by));
+    // ITSM Step 17 (§4): the pinned check pack + latest pre-check
+    // verdict, so the approver sees it on the change record.
+    put("checkPackId", json!(row.check_pack_id));
+    put("checkPackVersion", json!(row.check_pack_version));
+    put(
+        "checkParameters",
+        serde_json::from_str::<Value>(&row.check_parameters_json).unwrap_or(json!({})),
+    );
+    put(
+        "checkBaselineSnapshotId",
+        json!(row.check_baseline_snapshot_id),
+    );
+    put("checkPreVerdict", json!(row.check_pre_verdict));
+    put("checkPreRunId", json!(row.check_pre_run_id));
     put("steps", json!(steps));
     put("checks", json!(checks));
     put("links", json!(links));
@@ -6426,6 +6456,16 @@ fn create_change_inner(
             )));
         }
     }
+    // ITSM Step 17 (§4a): an optional check-pack pin. The pack and
+    // version must exist and the version must be published; the pre
+    // phase runs after the change row is created (below).
+    let check_pack_id: Option<String> = p_opt_str(params, "checkPackId").map(|s| s.to_string());
+    let check_pack_version: Option<i64> = params.get("checkPackVersion").and_then(|v| v.as_i64());
+    let check_parameters: Value = params.get("checkParameters").cloned().unwrap_or(json!({}));
+    if let Some(pack_id) = &check_pack_id {
+        let version_no = check_pack_version.unwrap_or(1);
+        crate::checks::validate_pack_pin(engine, pack_id, version_no)?;
+    }
     let title = valid_text(p_str(params, "title")?, "title", 500)?;
     let description = match p_opt_str(params, "description") {
         Some(d) => valid_text(d, "description", 16 * 1024).unwrap_or_else(|_| d.trim().to_string()),
@@ -6743,6 +6783,23 @@ fn create_change_inner(
         "success",
         &format!("{origin_final} {change_type}"),
     );
+    // ITSM Step 17 (§4a): a pack attached at creation runs its pre
+    // phase read-only and the verdict is recorded on the change so
+    // the approver sees it. A dispatch failure does not fail the
+    // creation — the change is created with verdict 'unevaluated'
+    // and the approval gate refuses until a passing run lands.
+    if let Some(pack_id) = &check_pack_id {
+        let version_no = check_pack_version.unwrap_or(1);
+        crate::checks::run_precheck_for_change(
+            engine,
+            ctx,
+            &change_id,
+            pack_id,
+            version_no,
+            &check_parameters,
+            &ci_ids,
+        );
+    }
     let row = load_change(&engine.conn, &change_id, false)?;
     change_json(engine, &row)
 }
@@ -8230,6 +8287,25 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Approval step already decided by {slot_user}"
         )));
     }
+    // ITSM Step 17 (§4c): a change may not be approved while a
+    // block pre-check is failing or unevaluated, or while no
+    // pre-check run is on record for its pinned pack. No pack
+    // attached = this path behaves exactly as before.
+    if decision == "approve" {
+        let (has_pack, verdict, check_name, reason, evidence) =
+            crate::checks::blocking_precheck_state(engine, &row.id)?;
+        if has_pack {
+            // Blocked only by a BLOCK-severity failing/unevaluated
+            // check, or by having no pre-check run on record at all.
+            // A warn-only failure/unevaluated never blocks.
+            let blocked = check_name.is_some() || verdict.is_none();
+            if blocked {
+                return Err(ApiError::validation(crate::checks::blocking_message(
+                    check_name, reason, &evidence,
+                )));
+            }
+        }
+    }
     let corr = correlation_from(params);
     let row_id = row.id.clone();
     let row_number = row.number.clone();
@@ -9242,6 +9318,74 @@ pub fn execute_change(engine: &Engine, params: &Value) -> Result<Value, ApiError
     check_change_owned(&row)?;
     let _ = refresh_approval_expiry(engine, &row)?;
     let row = load_change(&engine.conn, &row.id, false)?;
+    // ITSM Step 17 (§4b): immediately before apply, re-run the pre
+    // phase for a pinned pack; a failing or unevaluated block check
+    // stops the apply with the check named + evidence id, entering
+    // the `precheck-failed` execution-gate state (the tree's
+    // existing vocabulary — the design doc writes it
+    // `pre_check_failed`; the execution_gate below already refuses
+    // `precheck-failed`, so this is defense in depth as well as the
+    // refusal itself). No override except a fresh approval after a
+    // passing re-run.
+    if let Some(pack_id) = &row.check_pack_id {
+        let pack_version = row.check_pack_version.unwrap_or(1);
+        let parameters: Value =
+            serde_json::from_str(&row.check_parameters_json).unwrap_or(json!({}));
+        let verdict = crate::checks::run_precheck_for_change(
+            engine,
+            &ctx,
+            &row.id,
+            pack_id,
+            pack_version,
+            &parameters,
+            &row.ci_ids(),
+        );
+        if verdict != "pass" {
+            let (_, _, check_name, reason, evidence) =
+                crate::checks::blocking_precheck_state(engine, &row.id)?;
+            let msg =
+                crate::checks::blocking_message(check_name.clone(), reason.clone(), &evidence);
+            // The re-run above recorded a NEW run id; re-read it
+            // (the in-memory row predates the run).
+            let run_id: String = engine
+                .conn
+                .query_row(
+                    "SELECT COALESCE(check_pre_run_id, '') FROM itsm_changes WHERE id = ?1",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let pack_id_c = pack_id.clone();
+            let msg_c = msg.clone();
+            let check_name_c = check_name.clone();
+            let reason_c = reason.clone();
+            let evidence_c = evidence.clone();
+            let row_id_c = row.id.clone();
+            let _ = in_tx(engine, |engine| {
+                engine
+                    .conn
+                    .execute(
+                        "UPDATE itsm_changes SET failure_note = ?1 WHERE id = ?2",
+                        params![msg_c, row_id_c],
+                    )
+                    .map_err(ApiError::from)?;
+                enqueue_event_for(
+                    &engine.conn,
+                    "",
+                    "check_run",
+                    crate::checks::CHECKS_RUN_BLOCKED,
+                    &run_id,
+                    &row_id_c,
+                    &ctx,
+                    None,
+                    None,
+                    json!({"packId": pack_id_c, "packVersion": pack_version, "phase": "pre", "checkName": check_name_c, "reason": reason_c, "evidenceIds": evidence_c}),
+                )?;
+                Ok(())
+            });
+            return Err(ApiError::validation(msg));
+        }
+    }
     let retrospective = execution_gate(engine, &ctx, &row, params)?;
     let corr = correlation_from(params);
     let row_id = row.id.clone();

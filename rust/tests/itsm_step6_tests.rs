@@ -735,10 +735,11 @@ fn reindex_reconcile_mappings_gating_and_drift() {
         );
     }
 
-    // Mappings list is session-readable: 11 record types at v1.
+    // Mappings list is session-readable: 14 record types at v1
+    // (11 pre-Step-17 + check_pack, check_run, textfsm_template).
     let mappings = rpc.ok("search.mappings.list", json!({"sessionId": op}));
     let mappings = mappings.as_array().unwrap();
-    assert_eq!(mappings.len(), 11);
+    assert_eq!(mappings.len(), 14);
     let inc_map = mappings
         .iter()
         .find(|m| m["recordType"] == "incident")

@@ -1,0 +1,33 @@
+! Command: show running-config
+! device: router (Drones DRN-7050X, Drones EOS-flavour 1.0.0)
+!
+! boot system flash:/drones-eos-1.0.0.swi
+!
+transceiver qsfp default-mode 4x10G
+!
+service routing protocols model multi-agent
+!
+hostname router
+!
+no aaa root
+!
+username admin privilege 15 role network-admin secret sha512 sha256$admin$8b1b049ec2d935d65354714e1d01bf0ed59af9eccf964f7d6b70f1191b7d0ec9
+!
+interface Ethernet1
+   switchport
+   no shutdown
+!
+interface Ethernet2
+   switchport
+   no shutdown
+!
+interface Management1
+   no switchport
+   no shutdown
+!
+interface Loopback0
+   no switchport
+   no shutdown
+!
+logging on
+end

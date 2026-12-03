@@ -1146,6 +1146,15 @@ meant a COUNT of 6 or 9 passwords instead of types, the same
 pack carries one more check: `count(lines matching
 "secret [69] ") in [6, 9]`, `on_fail: block`.
 
+> Implementation amendment (2026-12-03): the pack as seeded in
+> migration v19 differs from the YAML above — see the "Step 17
+> implementation amendment (2026-12-03)" note at the end of this
+> document. The BLOCK/HALT line matchers are seeded as row
+> assertions (`no record.type in [0]`, `no record.type in [7]`)
+> and the `passwords` template has a bare-password rule for
+> `line vty` sections; the `warn` line matcher stays as written.
+> This appendix's text is otherwise unchanged.
+
 ## §14 — Build order for Steps 17/18
 
 Entry criteria (all must hold before Step 17 starts): the
@@ -1273,3 +1282,182 @@ decision. Nothing in §14 may start until the gating decisions
   rule from Step 14 (stale leases expire, uncertain steps
   marked `state-check`, never blind re-execute) applies here
   and must be carried into the Step 18 implementation.
+
+## Step 17 implementation amendment (2026-12-03)
+
+> This note is an amendment to the design above, written during
+> Step 17 implementation. It does not rewrite the earlier
+> sections: where it differs from them, this note governs the
+> implementation. Appendix A keeps its original text, with a
+> pointer to this note.
+
+### The §3.1 / §7.4 tension
+
+§3.1 defines line matchers over raw command output; §7.4
+forbids the worker from sending the raw text of a sensitive
+command (`show running-config`, or any command the pack marks
+`sensitive: true`) — the engine evaluates over rows only
+(§7.1). The two rules are in tension for ANY line matcher over
+a sensitive command: the matcher can never be judged, by
+construction. The seeded Appendix A pack shipped with three
+such matchers (`no-plaintext-passwords`, `no-weak-type7`,
+`still-no-plaintext`), so as seeded it could never pass and
+any change pinning it was blocked at approval, fail-closed.
+
+### What changed in the implementation
+
+1. **Pack rewrite (seed, migration v19).** The seeded pack's
+   BLOCK/HALT line matchers are row assertions over the
+   `passwords` template instead:
+   - pre `no-plaintext-passwords` → `no record.type in [0]`
+     (was: `no line matches "password 0 "`).
+   - pre `no-weak-type7` → `no record.type in [7]`
+     (was: `no line matches "password 7 "`).
+   - post `still-no-plaintext` → `no record.type in [0]`
+     (was: `no line matches "password 0 "`).
+   - `all-secrets-type-6-or-9`, `changed-password-is-type-9`
+     and `login-still-works` are unchanged. The type-5 ban
+     stands exactly as the doc writes it (OPEN-C-7 undecided,
+     provisional).
+   - pre `encryption-service-on` stays exactly as written —
+     a `warn` line matcher (`line "service password-encryption"
+     present`) — and comes back unevaluated with reason
+     `no_raw_text` by design, demonstrating the fourth status
+     while the pack still passes.
+2. **Template extension (seed, migration v19).** The
+   Molecule-written `passwords` template gains one rule, so a
+   plaintext vty password is caught by the row assertions:
+   `  ^\s+password ${TYPE} \S+ -> Record` — it captures bare
+   `password <TYPE> <value>` lines as they appear indented
+   under `line vty` sections. `USERNAME` is empty on those
+   rows (nothing is captured for it), so a
+   `record[username == "..."]` filter never matches them.
+   The two pre-existing rules are unchanged, and the new rule
+   captures only the type digit, so §7.4 rules 2–3 still hold.
+   **Coordinator addition 2026-12-03:** the first rule also
+   gained an optional privilege segment —
+   `^username ${USERNAME} (privilege \\d+ )?(secret|password)
+   ${TYPE} \\S+ -> Record` — because the real Cisco form
+   `username <name> privilege <level> secret <type> <hash>`
+   (which Drones emits) did not match the Appendix A rule, so
+   the pack judged zero rows on a real device config. The
+   segment captures nothing; only the type digit is captured.
+3. **Publish-time guardrail.** A pack is REFUSED at publish
+   when a `block` or `halt` check uses a line matcher over a
+   sensitive command (sensitive = `show running-config` /
+   `show startup-config`, or any command the pack marks
+   `sensitive: true`). The refusal names the check and says
+   to use a row assertion over a parsed template instead.
+   WARN line matchers over sensitive commands are ALLOWED —
+   they come back unevaluated by design (the
+   `encryption-service-on` case).
+4. **Fifth unevaluated reason: `no_raw_text`.** The §3.4
+   reason set gains `no_raw_text`: a line-matcher check has
+   no raw text because it was withheld by policy (sensitive
+   command). It replaces the misleading `collection_failed`
+   for that case — the collection succeeded; the text was
+   withheld. `collection_failed` stays for a line matcher
+   with no raw text for any other cause. The reason is
+   recorded on the check result, in the
+   `molecule.checks.check_unevaluated` event payload, and in
+   the run's stored results. No other new reason was added.
+5. **Run verdict follows severity (§3.4).** This was needed
+   for the seeded pack to pass end to end: a `warn` check
+   that is unevaluated warns but does not fail the run
+   verdict (a `block`/`halt` unevaluated still makes the
+   verdict `unevaluated`, and a `block`/`halt` failure still
+   makes it `fail`). This mirrors the pre-existing fail arm,
+   where a warn failure never failed the run. The per-check
+   result still reports `unevaluated` with its reason, and
+   its `check_unevaluated` event is still emitted — only the
+   run-level verdict is severity-aware. The approval gate
+   already blocked only on block-severity checks, so this
+   changes no approval behaviour for block checks.
+
+### Explicitly NOT implemented
+
+A worker-side line-match verdict channel — the worker judging
+a line matcher itself and returning a verdict instead of raw
+text — would make line matchers over sensitive commands
+judgeable. That is a design question left for the user; it is
+NOT implemented here, and no worker-side matcher channel was
+invented.
+
+### Known limitation: `textfsm.template.testParse` is a subset
+
+`testParse` parses with the engine's mini-TextFSM subset
+(`rust/src/checks.rs`, `textfsm_mini`), never real TextFSM.
+The authoritative parse is the worker's real TextFSM (2.1.1)
+at job time. The mini subset was checked against real TextFSM
+on 2026-12-03 over the seeded templates (passwords + the 6
+ntc-templates seeds) using 11 sample outputs — the fake
+worker's canned outputs plus the `relay/tests/fixtures/
+drones_*.txt` device outputs and a vty running-config
+fixture: **11/11 agree** (8 cases byte-identical rows, 3 cases
+both raise the template's `Error` on the same input line:
+ios-xe show inventory on the Drones error text, EOS show
+version on the Drones `Drones DRN-7050X` first line, EOS show
+inventory on its `% Invalid input` output). No disagreement
+was found, so no redesign was needed. **Coordinator addition
+2026-12-03:** the passwords template later gained the
+optional `(privilege \\d+ )?` segment (item 2 above), so the
+agreement check was re-run by the coordinator against real
+TextFSM 2.1.1 on the new template body — the Drones ios-xe
+running-config fixture now returns 1 row (`admin`, type `5`)
+on both sides, where it returned 0 rows before. The earlier
+"0 rows" observation was a template coverage gap, now fixed;
+it was never a parser disagreement.
+
+### Hyphenated check names — DECIDED (coordinator, 2026-12-03)
+
+The seeded pack's check names are hyphenated
+(`no-plaintext-passwords`, `encryption-service-on`, ...),
+but `valid_check_name` enforced `[a-z][a-z0-9_]{1,63}` per
+§2 — so a future update + republish of the seeded pack would
+have been refused at publish validation even though the seed
+itself bypasses validation. **Decision: hyphens are allowed
+in check names.** §2.1's regex is corrected to
+`[a-z][a-z0-9_-]{1,63}`; Appendix A wins over §2.1 here, the
+same way pack names already allowed hyphens. The validator,
+its error message, and this note were updated together, so
+the seeded pack stays republishable.
+
+### Bare template names + cached-FSM row accumulation — FIXED (coordinator, 2026-12-03, live test)
+
+The live Drones test (2026-12-03) found the seeded pack's
+precheck unevaluated against live output: all three row checks
+came back `parse_failed` / `unknown-parse` without ever
+parsing. Root cause: the pack writes bare `parse: passwords`
+(Appendix A spelling), the engine deliberately accepts bare
+names and resolves them at publish (`checks.rs`, "`textfsm:<name>`
+(§3.2) or a bare template name"), the fake worker accepts bare
+names — but the real worker's precheck collection only honoured
+`parse` starting with `textfsm:`. The engine forwards `parse`
+verbatim and sends `templateId` equal to the parse name, so the
+only broken link was the worker's gate. **Fix: the worker
+accepts a bare template name as the template name**
+(`relay/molecule_relay/capabilities.py`); the `unknown-parse`
+branch is deleted (it is emitted nowhere else). The seeded
+pack is unchanged — editing the v19 migration is forbidden
+by the migration runner's checksum rule ("write a new migration
+instead"), and no seed change is needed now that the worker
+accepts the spelling the seed already uses. The UI's
+`templateNameOfParse` (`src/renderer/lib/step17.ts`) had the
+same gap in miniature: it returned `""` for a bare parse, so
+row-key auto-fill found no fields for bare packs; it now
+returns the bare name.
+
+Writing the regression test for the bare name exposed a
+second, independent worker bug: `textfsm_parse.py` cached the
+compiled `TextFSM` object and `ParseText` returns
+`self._result` without clearing it, so a long-lived worker
+parsing the same template twice returned the first job's rows
+again (6 rows instead of 3 on the second parse). **Fix:
+`parse_with_template` calls the public `Reset()` before every
+`ParseText`** (preserves the compiled FSM, clears the result
+table and current record; harmless on a freshly compiled
+template). The engine's mini-TextFSM does not have this bug:
+`parse_output` builds all state as fresh locals per call.
+Regression test: `test_precheck_run_bare_template_name_parses`
+parses twice through one worker and asserts exactly 3 rows
+both times.

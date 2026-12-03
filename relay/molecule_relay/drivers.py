@@ -27,9 +27,17 @@ from typing import Any, Optional
 from molecule_relay.failures import detect_command_rejection, map_exception
 from molecule_relay.hostkey import HostKeyMismatch, HostKeyUnavailable, precheck_host_key
 
-# Netmiko device_type per Molecule platform (Step 16: ios-xe only).
+# Netmiko device_type per Molecule platform (Step 16: ios-xe only;
+# Step 17 adds eos). NOTE (verified 2026-12-03 probe): netmiko's
+# arista_eos session_preparation sends ``terminal width 511`` and
+# waits for ``Width set to`` — the current Drones EOS build answers
+# ``% Invalid input`` (it implements ``terminal length`` only), so
+# the connect raises ReadTimeout before any command runs. The mapping
+# above is the correct vendor mapping; the live EOS connect needs the
+# Drones-side terminal-width response (or a netmiko change) first.
 DEVICE_TYPE_BY_PLATFORM = {
     "ios-xe": "cisco_ios",
+    "eos": "arista_eos",
 }
 
 # nornir-netmiko platform map (1.1.0, connections/netmiko.py) maps

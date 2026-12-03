@@ -48,7 +48,11 @@ PROTOCOL = "molecule.relay/1"
 # relay/molecule_relay/envelope.py CAPABILITIES_BY_PLATFORM). The
 # fake worker knows ios-xe only — the integration tests use ios-xe.
 CAPABILITIES_BY_PLATFORM = {
-    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff"},
+    # precheck.run is Step 17: the engine dispatches it the same way
+    # as the Step 16 read-only capabilities, with planRef = the pack
+    # version id (non-null) and a precheck payload of checks[] +
+    # templates[] (see run_precheck below).
+    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
 }
 
 FACTS = {
@@ -182,11 +186,287 @@ def validate_job_message(key, msg):
     return envelope, ci_id
 
 
+# Canned command outputs for precheck.run (ios-xe). These mirror the
+# Drones facts the coordinator fixed for the engine:
+#   * `show inventory` is REJECTED by both Drones flavours (there is no
+#     `show inventory` in drones-core) — inventory.collect fails
+#     honestly with COMMAND_REJECTED; the fake worker returns a
+#     collection_failed record for that command only, the other
+#     commands' records are still collected.
+#   * `show startup-config` on a fresh Drones router returns the
+#     literal text "No startup-config saved yet. Use 'write memory'."
+#     — real device output, not an error.
+# The canned running-config satisfies the seeded Appendix A
+# password-encryption pack: `service password-encryption` is present,
+# every username secret is type 6 or 9, no `password 0 ` / `password 7 `
+# lines. (The pack's type-5 ban is provisional pending OPEN-C-7; the
+# canned config has no type-5 line either way.)
+SHOW_VERSION = """Cisco IOS Software, C800 Software (C800-UNIVERSALK9-M), Version 15.2(4)M6a, RELEASE SOFTWARE (fc1)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2014 by Cisco Systems, Inc.
+Compiled Thu 05-Jun-14 12:00 by prod_rel_team
+
+ROM: System Bootstrap, Version 15.0(1r)M16, RELEASE SOFTWARE (fc1)
+
+lab-router uptime is 1 day, 2 hours, 3 minutes
+System returned to ROM by reload at 12:00:00 UTC Mon Jan 1 2024
+System restarted at 12:00:00 UTC Mon Jan 1 2024
+System image file is "flash:c800-universalk9-mz.SPA.152-4.M6a.bin"
+Last reload reason: reload
+
+Cisco CISCO881-SEC-K9 (revision 1.0) with 256K/256K bytes of memory.
+Processor board ID FTX12345678
+2 FastEthernet interfaces
+1 Virtual Private Network (VPN) Module
+256K bytes of non-volatile configuration memory.
+Configuration register is 0x2102
+"""
+
+SHOW_IP_INTERFACE_BRIEF = """Interface              IP-Address      OK? Method Status                Protocol
+GigabitEthernet1     10.0.0.1        YES manual up                    up
+GigabitEthernet2     unassigned      YES unset  administratively down down
+Loopback0            192.168.0.1     YES manual up                    up
+"""
+
+SHOW_RUNNING_CONFIG = """! canned running-config (fake worker)
+service password-encryption
+hostname lab-router
+username admin secret 9 $9$fakehashadmin000000000000000000
+username ops secret 6 $6$fakehashops00000000000000000000
+interface GigabitEthernet1
+ ip address 10.0.0.1 255.255.255.0
+ no shutdown
+!
+end
+"""
+
+SHOW_STARTUP_CONFIG = "No startup-config saved yet. Use 'write memory'.\n"
+
+CANNED_OUTPUTS = {
+    "show version": SHOW_VERSION,
+    "show ip interface brief": SHOW_IP_INTERFACE_BRIEF,
+    "show running-config": SHOW_RUNNING_CONFIG,
+    "show startup-config": SHOW_STARTUP_CONFIG,
+}
+
+# Commands whose raw text is sensitive: the worker OMITS the rawText
+# key entirely (never an empty string) and the engine stores rows +
+# raw_sha256 only. Mirrors checks.SENSITIVE_COMMANDS in the engine.
+SENSITIVE_COMMANDS = {"show running-config", "show startup-config"}
+
+# collect value -> commands, mirroring the engine's collect_commands.
+COLLECT_COMMANDS = {
+    "config.running": ["show running-config"],
+    "config.backup": ["show running-config"],
+    "inventory": ["show version", "show inventory", "show ip interface brief"],
+    "reachability": [],
+}
+
+
+def parse_with_template(body, output):
+    """Parse `output` with a TextFSM template body, using the real
+    textfsm library when importable (the verify script runs this
+    worker with the Step 16 venv Python, which has textfsm 2.1.1).
+    Returns (rows, headers) or raises ImportError when the runtime
+    is missing — the caller turns that into the contract's
+    parser_runtime_missing record (never a faked parse)."""
+    import io
+    import textfsm
+
+    fsm = textfsm.TextFSM(io.StringIO(body))
+    rows = fsm.ParseText(output)
+    headers = list(fsm.header)
+    return [dict(zip(headers, [str(v) for v in row])) for row in rows]
+
+
+def run_precheck(key, msg, envelope, ci_id):
+    """precheck.run: validate the Step 17 contract, then return one
+    collection record per (check, command) in
+    capabilityResults[0].details.collections, exactly as the real
+    worker does (coordinator follow-up 2)."""
+    job_id = envelope["jobId"]
+    evidence_dir = msg["evidenceDir"]
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fail_result(failure_kind, failure_code, summary):
+        result = {
+            "protocol": PROTOCOL,
+            "kind": "result",
+            "jobId": job_id,
+            "status": "failed",
+            "failureKind": failure_kind,
+            "failureCode": failure_code,
+            "capabilityResults": [
+                {
+                    "ciId": ci_id,
+                    "status": "failed",
+                    "failureKind": failure_kind,
+                    "failureCode": failure_code,
+                    "evidenceRefs": [],
+                    "summary": summary,
+                }
+            ],
+            "evidenceRefs": [],
+            "redactionLog": [],
+            "startedAt": now,
+            "finishedAt": now,
+        }
+        result["sig"] = sign(key, result)
+        emit(result, add_seq=False)
+
+    # planRef is non-null and required; null -> the worker rejects
+    # the job (plan-required). A job-level failure, not a per-check
+    # result — the engine surfaces it as a job failure.
+    if not envelope.get("planRef"):
+        fail_result("protocol-response", "plan-required",
+                    "precheck.run requires a non-null planRef (pack version id)")
+        return
+    # The check specs and templates ride on the job message top
+    # level (msg["checks"] / msg["templates"]) — the same contract
+    # as the real worker (envelope.py validate_job_message).
+    checks = msg.get("checks")
+    templates = msg.get("templates")
+    if not isinstance(checks, list) or not checks:
+        fail_result("protocol-response", "plan-required",
+                    "precheck payload has no checks[]")
+        return
+    if not isinstance(templates, list):
+        fail_result("protocol-response", "plan-required",
+                    "precheck payload has no templates[]")
+        return
+    # Template hash mismatch refuses the WHOLE job fail-closed.
+    for tpl in templates:
+        body = tpl.get("body") or ""
+        expect = tpl.get("templateSha256") or ""
+        if hashlib.sha256(body.encode("utf-8")).hexdigest() != expect:
+            fail_result("protocol-response", "TEMPLATE_HASH_MISMATCH",
+                        f"template {tpl.get('templateId')!r} body does not match templateSha256")
+            return
+
+    emit({"protocol": PROTOCOL, "kind": "acknowledged", "jobId": job_id})
+    emit({"protocol": PROTOCOL, "kind": "progress", "jobId": job_id, "phase": "collecting"})
+
+    collections = []
+    for check in checks:
+        name = check.get("name") or ""
+        collect = check.get("collect") or ""
+        parse = check.get("parse") or "raw"
+        parse_name = parse[8:] if isinstance(parse, str) and parse.startswith("textfsm:") else parse
+        commands = COLLECT_COMMANDS.get(collect)
+        if commands is None:
+            collections.append({
+                "checkName": name, "command": collect, "status": "collection_failed",
+                "rawSha256": hashlib.sha256(b"").hexdigest(),
+                "errorKind": "command-acceptance", "errorCode": "unknown-collect",
+            })
+            continue
+        if collect == "reachability":
+            # auth/facts appear only on reachability records.
+            collections.append({
+                "checkName": name, "command": "reachability", "status": "collected",
+                "rawSha256": hashlib.sha256(b"").hexdigest(),
+                "auth": True, "facts": dict(FACTS),
+            })
+            continue
+        for command in commands:
+            record = {"checkName": name, "command": command}
+            if command == "show inventory":
+                # Drones truth: no `show inventory` in drones-core,
+                # so this command is rejected — only this command's
+                # records fail; the other commands still collect.
+                record["status"] = "collection_failed"
+                record["rawSha256"] = hashlib.sha256(b"").hexdigest()
+                record["errorKind"] = "command-acceptance"
+                record["errorCode"] = "COMMAND_REJECTED"
+                collections.append(record)
+                continue
+            output = CANNED_OUTPUTS.get(command)
+            if output is None:
+                record["status"] = "collection_failed"
+                record["rawSha256"] = hashlib.sha256(b"").hexdigest()
+                record["errorKind"] = "command-acceptance"
+                record["errorCode"] = "unknown-collect"
+                collections.append(record)
+                continue
+            record["rawSha256"] = hashlib.sha256(output.encode("utf-8")).hexdigest()
+            if command not in SENSITIVE_COMMANDS:
+                record["rawText"] = output
+            # Parse when the check names a template for this command.
+            if parse != "raw":
+                tpl = next(
+                    (t for t in templates
+                     if t.get("command") == command and t.get("templateId") == parse_name),
+                    None,
+                )
+                if tpl is None:
+                    record["status"] = "no_template"
+                    record["errorKind"] = "command-acceptance"
+                    record["errorCode"] = "unknown-template"
+                    collections.append(record)
+                    continue
+                record["templateId"] = tpl.get("templateId")
+                record["templateVersion"] = tpl.get("templateVersion")
+                record["templateSha256"] = tpl.get("templateSha256")
+                try:
+                    rows = parse_with_template(tpl.get("body") or "", output)
+                except ImportError:
+                    record["status"] = "parser_runtime_missing"
+                    record["errorKind"] = "command-acceptance"
+                    record["errorCode"] = "parser-runtime-not-installed"
+                    collections.append(record)
+                    continue
+                except Exception as exc:
+                    record["status"] = "parse_failed"
+                    record["errorKind"] = "command-acceptance"
+                    record["errorCode"] = "parse-failed"
+                    collections.append(record)
+                    continue
+                record["rows"] = rows
+            record["status"] = "collected"
+            collections.append(record)
+
+    status_counts = {}
+    for rec in collections:
+        status_counts[rec["status"]] = status_counts.get(rec["status"], 0) + 1
+    details = {
+        "collections": collections,
+        "checkCount": len(checks),
+        "statusCounts": status_counts,
+    }
+    target_result = {
+        "ciId": ci_id,
+        "status": "completed",
+        "failureKind": None,
+        "failureCode": None,
+        "evidenceRefs": [],
+        "summary": "precheck.run completed (fake worker, no device contacted)",
+        "details": details,
+    }
+    result = {
+        "protocol": PROTOCOL,
+        "kind": "result",
+        "jobId": job_id,
+        "status": "completed",
+        "failureKind": None,
+        "failureCode": None,
+        "capabilityResults": [target_result],
+        "evidenceRefs": [],
+        "redactionLog": [],
+        "startedAt": now,
+        "finishedAt": now,
+    }
+    result["sig"] = sign(key, result)
+    emit(result, add_seq=False)
+
+
 def run_job(key, msg):
     envelope, ci_id = validate_job_message(key, msg)
     job_id = envelope["jobId"]
     capability = envelope["capability"]
     evidence_dir = msg["evidenceDir"]
+    if capability == "precheck.run":
+        run_precheck(key, msg, envelope, ci_id)
+        return
     emit({"protocol": PROTOCOL, "kind": "acknowledged", "jobId": job_id})
     emit({"protocol": PROTOCOL, "kind": "progress", "jobId": job_id, "phase": "connecting"})
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -92,7 +92,12 @@ pub const PERM_RELAY_EVIDENCE_READ: &str = "relay:evidence_read";
 /// notably `config.diff` (needs a plan, Step 17) and the mutating
 /// `config.apply` / `config.rollback` — is refused with a named
 /// `UNSUPPORTED_CAPABILITY`.
-pub const READ_ONLY_CAPABILITIES: &[&str] = &["inventory.collect", "config.fetch", "config.backup"];
+pub const READ_ONLY_CAPABILITIES: &[&str] = &[
+    "inventory.collect",
+    "config.fetch",
+    "config.backup",
+    "precheck.run",
+];
 pub const MAX_TARGETS_PER_JOB: usize = 20;
 pub const MAX_EVIDENCE_BYTES_PER_JOB: u64 = 5 * 1024 * 1024;
 pub const CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -2063,16 +2068,24 @@ struct ResolvedTarget {
     credential_kind: String,
 }
 
-struct SubmitRequest {
-    capability: String,
-    target_ci_ids: Vec<String>,
-    endpoint_id: Option<String>,
-    group_id: Option<String>,
-    change_id: Option<String>,
-    workflow_instance_id: Option<String>,
-    step_ref: Option<String>,
-    idempotency_key: Option<String>,
-    expires_at: Option<String>,
+pub(crate) struct SubmitRequest {
+    pub(crate) capability: String,
+    pub(crate) target_ci_ids: Vec<String>,
+    pub(crate) endpoint_id: Option<String>,
+    pub(crate) group_id: Option<String>,
+    pub(crate) change_id: Option<String>,
+    pub(crate) workflow_instance_id: Option<String>,
+    pub(crate) step_ref: Option<String>,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) expires_at: Option<String>,
+    /// Step 17: the pack version id, sent as the envelope's
+    /// `planRef` (non-null; the worker rejects a null planRef for
+    /// `precheck.run` with `plan-required`).
+    pub(crate) plan_ref: Option<String>,
+    /// Step 17: the precheck envelope extras — `checks[]`
+    /// (parameters already substituted), `templates[]` and
+    /// `parameters: {}`. Only for `precheck.run`.
+    pub(crate) precheck: Option<Value>,
 }
 
 /// Validate the change side of a direct `relay.job.submit` (no
@@ -2306,6 +2319,8 @@ fn build_job_message(
     target: &ResolvedTarget,
     key: &[u8],
     evidence_dir: &str,
+    plan_ref: Option<&str>,
+    precheck: Option<&Value>,
 ) -> String {
     let mut envelope = json!({
         "protocol": "molecule.relay/1",
@@ -2323,12 +2338,26 @@ fn build_job_message(
         "connectTimeoutSeconds": CONNECT_TIMEOUT_SECS,
         "perCommandReadSeconds": PER_COMMAND_READ_SECS,
     });
+    // Step 17 `precheck.run`: the envelope carries planRef (the
+    // pack version id, non-null — the worker rejects a null planRef
+    // with `plan-required`). The check specs and templates ride on
+    // the JOB MESSAGE top level (msg["checks"] / msg["templates"] /
+    // msg["parameters"]) — that is where the worker reads them
+    // (envelope.py validate_job_message); they do NOT belong on the
+    // envelope. `templateId` in each template entry is the pack's
+    // parse NAME (the worker matches (command, templateId == parse
+    // name)).
+    if precheck.is_some() {
+        if let Some(plan_ref) = plan_ref {
+            envelope["planRef"] = json!(plan_ref);
+        }
+    }
     let sig = sign_value(key, &envelope);
     envelope["sig"] = json!(sig);
     let credential_value = String::from_utf8_lossy(&target.credential_value).into_owned();
     let allowed_targets: Vec<String> =
         serde_json::from_str(&job.target_ci_ids_json).unwrap_or_default();
-    let msg = json!({
+    let mut msg = json!({
         "protocol": "molecule.relay/1",
         "kind": "job",
         "seq": 1,
@@ -2346,6 +2375,17 @@ fn build_job_message(
         "limits": {"connectTimeoutS": CONNECT_TIMEOUT_SECS, "perCommandReadTimeoutS": PER_COMMAND_READ_SECS, "maxTargets": MAX_TARGETS_PER_JOB},
         "evidenceDir": evidence_dir,
     });
+    if let Some(pre) = precheck {
+        if let Some(checks) = pre.get("checks") {
+            msg["checks"] = checks.clone();
+        }
+        if let Some(templates) = pre.get("templates") {
+            msg["templates"] = templates.clone();
+        }
+        if let Some(parameters) = pre.get("parameters") {
+            msg["parameters"] = parameters.clone();
+        }
+    }
     msg.to_string()
 }
 
@@ -2438,6 +2478,57 @@ fn signal_workflow_instance(
         )?;
         Ok(())
     })
+}
+
+/// Step 17: strip `rawText` from the collection records of
+/// sensitive commands (`show running-config`, `show startup-config`)
+/// before a `precheck.run` result is stored in the job row. The
+/// worker already omits the key there; this is defense in depth so
+/// a misbehaving worker cannot land config text in `result_json`.
+fn sanitize_precheck_details(details: &Value) -> Value {
+    let mut details = details.clone();
+    if let Some(collections) = details
+        .get_mut("collections")
+        .and_then(|v| v.as_array_mut())
+    {
+        for rec in collections.iter_mut() {
+            let cmd = rec.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if cmd == "show running-config" || cmd == "show startup-config" {
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("rawText");
+                }
+            }
+        }
+    }
+    details
+}
+
+/// Step 17: store one non-sensitive check snapshot as
+/// content-addressed evidence (the checks module's own evidence
+/// path — the relay file-evidence path is skipped for precheck).
+/// Returns the evidence id. The Core secret scan runs inside
+/// `store_evidence` as usual.
+pub(crate) fn store_check_evidence(
+    engine: &Engine,
+    actor: &SessionCtx,
+    record_id: &str,
+    // `command` names the source command for the audit trail; the
+    // evidence row itself carries kind `check_output`.
+    _command: &str,
+    content: &str,
+) -> Result<String, ApiError> {
+    store_evidence(
+        engine,
+        actor,
+        "check_snapshot",
+        record_id,
+        None,
+        "check_output",
+        content.as_bytes(),
+        "internal",
+        "standard",
+        None,
+    )
 }
 
 /// Evaluate one worker result (already signature-verified):
@@ -2578,13 +2669,20 @@ fn evaluate_result(
                 }
             }
         };
-        // Evidence refs (result level + per-target level).
+        // Evidence refs (result level + per-target level). For
+        // `precheck.run` there are none to store: the worker returns
+        // snapshots INLINE in `details.collections`, and the checks
+        // module stores its own evidence from them (raw text is
+        // never stored for sensitive commands). Storing worker file
+        // refs here would double-store config text.
         let mut refs: Vec<Value> = Vec::new();
-        if let Some(r) = result.get("evidenceRefs").and_then(|v| v.as_array()) {
-            refs.extend(r.iter().cloned());
-        }
-        if let Some(r) = entry.get("evidenceRefs").and_then(|v| v.as_array()) {
-            refs.extend(r.iter().cloned());
+        if job.capability != "precheck.run" {
+            if let Some(r) = result.get("evidenceRefs").and_then(|v| v.as_array()) {
+                refs.extend(r.iter().cloned());
+            }
+            if let Some(r) = entry.get("evidenceRefs").and_then(|v| v.as_array()) {
+                refs.extend(r.iter().cloned());
+            }
         }
         let mut target_evidence: Vec<String> = Vec::new();
         for r in &refs {
@@ -2775,7 +2873,7 @@ fn evaluate_result(
                 Ok(())
             })?;
         }
-        target_outcomes.push(json!({
+        let mut outcome = json!({
             "ciId": t.ci_id,
             "status": status,
             "failureKind": failure_kind,
@@ -2783,7 +2881,17 @@ fn evaluate_result(
             "summary": entry.get("summary").cloned().unwrap_or(Value::Null),
             "evidenceIds": target_evidence,
             "facts": entry.get("facts").cloned().unwrap_or(Value::Null),
-        }));
+        });
+        // Step 17 `precheck.run`: pass the worker's per-(check,
+        // command) collections through to the checks module, with
+        // raw text stripped for sensitive commands (defense in
+        // depth — the worker already omits rawText there).
+        if job.capability == "precheck.run" {
+            if let Some(details) = entry.get("details") {
+                outcome["details"] = sanitize_precheck_details(details);
+            }
+        }
+        target_outcomes.push(outcome);
     }
     let (job_status, fk, fc) = if job_failed {
         let (k, c) =
@@ -2974,32 +3082,34 @@ impl JobRow {
 /// (Admin, `relay:submit`) and the workflow step action (delegated
 /// executor). Refusals create NO job row (a refused dispatch is
 /// audited, not stored as a job — Relay Design §6 `created`).
-fn submit_job_inner(
+pub(crate) fn submit_job_inner(
     engine: &Engine,
     actor: &SessionCtx,
     req: SubmitRequest,
 ) -> Result<Value, ApiError> {
     // 1. Capability: Step 16 dispatches read-only capabilities
-    // only. `config.diff` is OUT (it needs a plan — Step 17);
+    // only; Step 17 adds `precheck.run` (read-only, lab-only, same
+    // envelope/delegation/limits). `config.diff` is OUT (it needs
+    // a plan — Step 18); `verify.run`, `plan.render` and
+    // `interface.status` are NOT built in Step 17 either.
     // `relay.device.compareBaseline` is the read-only
     // baseline-compare instead (D6).
     if !READ_ONLY_CAPABILITIES.contains(&req.capability.as_str()) {
         let reason = if req.capability == "config.diff" {
-            "config.diff is out of scope for Step 16 (it needs a plan — Step 17); use relay.device.compareBaseline for a read-only baseline comparison instead"
+            "config.diff is out of scope for Step 17 (it needs a plan — Step 18); use relay.device.compareBaseline for a read-only baseline comparison instead"
         } else if [
             "config.apply",
             "config.rollback",
             "config.dryrun",
             "plan.render",
-            "precheck.run",
             "verify.run",
             "interface.status",
         ]
         .contains(&req.capability.as_str())
         {
-            "this capability is not dispatched in Step 16 (Step 16 dispatches inventory.collect, config.fetch, config.backup only — read-only, lab-only)"
+            "this capability is not dispatched in Step 17 (Step 17 dispatches inventory.collect, config.fetch, config.backup, precheck.run — read-only, lab-only)"
         } else {
-            "unknown capability (Step 16 dispatches inventory.collect, config.fetch, config.backup only)"
+            "unknown capability (Step 17 dispatches inventory.collect, config.fetch, config.backup, precheck.run only)"
         };
         return Err(ApiError::unsupported(format!(
             "UNSUPPORTED_CAPABILITY: {}",
@@ -3313,6 +3423,8 @@ fn submit_job_inner(
             target,
             key.as_slice(),
             buffer_dir.to_str().unwrap_or(""),
+            req.plan_ref.as_deref(),
+            req.precheck.as_ref(),
         );
         let job_id_c = job.id.clone();
         let actor_c = actor.clone();
@@ -3551,6 +3663,8 @@ pub(crate) fn submit_for_workflow(
             step_ref: p_opt_str(params, "stepRef").map(|s| s.to_string()),
             idempotency_key: p_opt_str(params, "idempotencyKey").map(|s| s.to_string()),
             expires_at: p_opt_str(params, "expiresAt").map(|s| s.to_string()),
+            plan_ref: None,
+            precheck: None,
         },
     )
 }
@@ -3818,6 +3932,8 @@ pub fn rpc_job_submit(engine: &Engine, params: &Value) -> Result<Value, ApiError
             step_ref: p_opt(params, "stepRef"),
             idempotency_key: p_opt(params, "idempotencyKey"),
             expires_at: p_opt(params, "expiresAt"),
+            plan_ref: None,
+            precheck: None,
         },
     )?;
     let job_id = out

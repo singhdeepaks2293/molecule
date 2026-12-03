@@ -78,6 +78,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "relay:submit",
     "relay:hostkey_trust",
     "relay:evidence_read",
+    // ITSM Step 17 (§10): pre/post check packs + TextFSM templates.
+    "checks:read",
+    "checks:manage",
+    "checks:publish",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -115,6 +119,11 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "workflow:read",
             "workflow:signal",
             "relay:read",
+            // ITSM Step 17 (§10): Operator reads + manages checks
+            // (drafts, pack.test, precheck.run vs lab CI); publish
+            // stays Admin-only.
+            "checks:read",
+            "checks:manage",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
@@ -135,6 +144,8 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "events:read",
             "workflow:read",
             "relay:read",
+            // ITSM Step 17 (§10): Read-Only reads checks.
+            "checks:read",
         ],
         "Read-only access to intents, audit, backups, and ITSM incidents, changes, problems, requests, CMDB, catalog, SLA policies, and knowledge (D-01; Step 4 reads added).",
     ),

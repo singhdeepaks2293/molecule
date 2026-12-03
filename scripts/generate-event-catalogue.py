@@ -17,6 +17,13 @@ Mechanical derivation only — no hand-written entries:
     emitted_baseline_set() is NOT used for v18: every RELAY_* const
     definition is itself a string literal, so the scan would mark
     all of them emitted regardless of use.
+  * Step 17 (v19, 16 rows): the Checks family from migration v19 —
+    molecule.checks.* (10) + molecule.textfsm.* (6), all new
+    registrations (no §5 flips). Emission status is "emitted" iff
+    the event is in WIRED_V19 (verified against a real emit site in
+    rust/src/checks.rs / rust/src/itsm.rs); the 3 Step 18 events
+    (verification_failed, rollback_offered, rollback_executed) stay
+    "registered_not_yet_emitted" (see V19_NOTES).
   * emission status for baseline events: an event is "emitted" iff its name
     appears as a string literal in rust/src (outside test modules) or as a
     *_EVENT_* / CHG_EVENT_* const value referenced in code; otherwise
@@ -29,14 +36,14 @@ Mechanical derivation only — no hand-written entries:
     Table 22 topics for §5 proposed events (NOT added to topic_for).
 
 Outputs:
-  * rust/event_catalogue.json (532 entries: 407 registered + 125 proposed)
+  * rust/event_catalogue.json (548 entries: 423 registered + 125 proposed)
   * /tmp/migration_v17_inserts.sql (181 INSERT lines for MIGRATION_V17_SQL)
   * /tmp/checklist-new-rows.md (181-row emission-checklist fragment)
   * /tmp/proposed-rows.md (125-row proposed fragment for the checklist doc)
   * /tmp/catalogue-stats.json (counts for the docs)
 
 Usage: python3 scripts/generate-event-catalogue.py
-Exit non-zero on any count mismatch (168/185/153/181/58/407/532).
+Exit non-zero on any count mismatch (168/185/153/181/58/16/423/548).
 """
 import json
 import re
@@ -203,6 +210,54 @@ V18_NOTES = {
     "molecule.relay.resumed": "Registered, never wired in Step 16: no resume method exists; suspend is terminal until re-created.",
 }
 
+# Step 17 (v19, 16 rows): the Checks family. Verified mechanically:
+# each CHECKS_*/TEXTFSM_* const for these events is referenced at
+# least twice (definition + an emit call) in non-test code. The
+# remaining 3 v19 events have no emit site and stay
+# registered_not_yet_emitted (see V19_NOTES).
+WIRED_V19 = {
+    "molecule.checks.pack_created",
+    "molecule.checks.pack_published",
+    "molecule.checks.pack_retired",
+    "molecule.checks.run_started",
+    "molecule.checks.run_completed",
+    "molecule.checks.run_blocked",
+    "molecule.checks.check_unevaluated",
+    "molecule.textfsm.template_created",
+    "molecule.textfsm.template_published",
+    "molecule.textfsm.template_overridden",
+    "molecule.textfsm.template_stale_flagged",
+    "molecule.textfsm.parse_failed",
+    "molecule.textfsm.hash_mismatch",
+}
+
+# Triggers for the 16 v19 events: the backing operation that emits
+# (or would emit) each one.
+V19_TRIGGERS = {
+    "molecule.checks.pack_created": "checks.pack.create — pack + draft version 1 created",
+    "molecule.checks.pack_published": "checks.pack.publish — draft version passes publish-time validation and the OPEN-C-3 test gate",
+    "molecule.checks.pack_retired": "checks.pack.retire — version marked retired",
+    "molecule.checks.run_started": "checks.pack.test / checks.precheck.run / change creation with a pack — run row created before dispatch",
+    "molecule.checks.run_completed": "checks.pack.test / checks.precheck.run — all checks evaluated, verdict recorded",
+    "molecule.checks.run_blocked": "itsm.change.execute — a block pre-check fails or is unevaluated at apply time; the apply is refused",
+    "molecule.checks.verification_failed": "verify.run post phase (Step 18) — a post-check fails against the new baseline",
+    "molecule.checks.check_unevaluated": "checks.pack.test / checks.precheck.run — a check could not be judged (no_template / parse_failed / collection_failed)",
+    "molecule.checks.rollback_offered": "verify.run post phase (Step 18) — a post-check failure offers a rollback",
+    "molecule.checks.rollback_executed": "verify.run rollback (Step 18) — the offered rollback was executed",
+    "molecule.textfsm.template_created": "textfsm.template.create — template + draft version 1 created",
+    "molecule.textfsm.template_published": "textfsm.template.publish — draft version passes §7.4 validation and the §7.9 allow-list",
+    "molecule.textfsm.template_overridden": "textfsm.template.create — a device/group/global override created",
+    "molecule.textfsm.template_stale_flagged": "textfsm.template.publish — a new built-in version flags overrides for that (platform, command)",
+    "molecule.textfsm.parse_failed": "textfsm.template.testParse — the mini-TextFSM interpreter raises Error or cannot compile the template",
+    "molecule.textfsm.hash_mismatch": "checks.precheck.run — the worker refuses the whole job on TEMPLATE_HASH_MISMATCH",
+}
+
+V19_NOTES = {
+    "molecule.checks.verification_failed": "Registered, never wired in Step 17: verify.run is Step 18.",
+    "molecule.checks.rollback_offered": "Registered, never wired in Step 17: rollback offering is Step 18.",
+    "molecule.checks.rollback_executed": "Registered, never wired in Step 17: rollback execution is Step 18.",
+}
+
 # §5 canonical-name decisions (audit §2). Value: (canonical_event or None, note)
 CANONICAL = {
     "molecule.relay.group.created": (
@@ -289,14 +344,16 @@ def parse_proposal_tables():
 
 
 def parse_registry():
-    """Return (baseline_rows, v17_rows, v18_rows).
+    """Return (baseline_rows, v17_rows, v18_rows, v19_rows).
 
     Baseline = event_schemas INSERTs seeded by pre-v17 migrations
     (168 rows). v17 rows are the INSERTs inside the MIGRATION_V17_SQL
     raw-string block (181 rows). v18 rows are the INSERTs inside the
     MIGRATION_V18_SQL block (58 rows: the Relay family + its
-    itsm.cmdb.* side events). The split is by source block, not by
-    count, so this stays re-runnable after v17/v18 landed.
+    itsm.cmdb.* side events). v19 rows are the INSERTs inside the
+    MIGRATION_V19_SQL block (16 rows: the Checks family). The split
+    is by source block, not by count, so this stays re-runnable after
+    v17/v18/v19 landed.
     """
     text = MIG.read_text()
     m17 = re.search(r"pub const MIGRATION_V17_SQL: &str = r#\"(.*?)\"#;", text, re.S)
@@ -305,15 +362,19 @@ def parse_registry():
     m18 = re.search(r"pub const MIGRATION_V18_SQL: &str = r#\"(.*?)\"#;", text, re.S)
     if not m18:
         fail("could not find MIGRATION_V18_SQL block in migrations.rs")
+    m19 = re.search(r"pub const MIGRATION_V19_SQL: &str = r#\"(.*?)\"#;", text, re.S)
+    if not m19:
+        fail("could not find MIGRATION_V19_SQL block in migrations.rs")
     insert_re = (
         r"INSERT OR IGNORE INTO event_schemas\(event_type, version, schema_id, "
         r"compatibility, created_at, superseded_by\) VALUES \('([^']+)',"
     )
     v17 = re.findall(insert_re, m17.group(1))
     v18 = re.findall(insert_re, m18.group(1))
-    rest = text[: m17.start()] + text[m17.end():m18.start()] + text[m18.end():]
+    v19 = re.findall(insert_re, m19.group(1))
+    rest = text[: m17.start()] + text[m17.end():m18.start()] + text[m18.end():m19.start()] + text[m19.end():]
     baseline = re.findall(insert_re, rest)
-    return baseline, v17, v18
+    return baseline, v17, v18, v19
 
 
 def parse_events_rs_allowlists():
@@ -323,7 +384,7 @@ def parse_events_rs_allowlists():
     for name in [
         "INCIDENT", "CHANGE", "PROBLEM_REQUEST", "CMDB_CATALOG",
         "SLA_APPROVAL_KNOWLEDGE", "SECURITY_NETWORK", "NOTIFICATION",
-        "CUSTOMFIELD", "WORKFLOW", "INTEGRATION", "RELAY",
+        "CUSTOMFIELD", "WORKFLOW", "INTEGRATION", "RELAY", "CHECKS",
     ]:
         m = re.search(
             r"const " + name + r": &\[[^\]]*\] = &\[(.*?)\];", text, re.S)
@@ -378,6 +439,8 @@ def family_list_name(event):
         return "INTEGRATION"
     if event.startswith("molecule.relay."):
         return "RELAY"
+    if event.startswith("molecule.checks.") or event.startswith("molecule.textfsm."):
+        return "CHECKS"
     return None
 
 
@@ -512,6 +575,12 @@ def aggregate_for(event):
                  "molecule.relay.credential_ref_changed")
             or event.startswith("molecule.relay.host_key_")):
         return "ci"
+    if event.startswith("molecule.checks.pack_"):
+        return "check_pack"
+    if event.startswith("molecule.checks."):
+        return "check_run"
+    if event.startswith("molecule.textfsm."):
+        return "textfsm_template"
     if event.startswith("molecule.discovery.scope."):
         return "discovery_scope"
     if event.startswith("molecule.discovery.run."):
@@ -618,6 +687,10 @@ def topic_for(event, registered):
         # Step 16 (D7): node/group/worker/runtime/evidence relay
         # events share the relay events topic.
         return "molecule.relay.events.v1"
+    if event.startswith("molecule.checks.") or event.startswith("molecule.textfsm."):
+        # Step 17 (v19): check packs, check runs and TextFSM
+        # templates share the checks topic.
+        return "molecule.itsm.checks.v1"
     if not registered:
         if event.startswith("molecule.relay.node.") or event.startswith("molecule.relay.group."):
             return "molecule.relay.events.v1"
@@ -679,6 +752,8 @@ def owner_for(event):
         return "Network / device AAA"
     if event.startswith("molecule.relay."):
         return "Relay"
+    if event.startswith("molecule.checks.") or event.startswith("molecule.textfsm."):
+        return "ITSM checks"
     if event.startswith("molecule.discovery."):
         return "Discovery"
     if event.startswith("molecule.monitoring."):
@@ -714,7 +789,9 @@ PARTITION_KEY = {
     "permission": "permission_id", "device": "device_id",
     "aaa_intent": "aaa_intent_id", "aaa_config": "aaa_config_id",
     "relay_node": "relay_node_id", "relay_group": "relay_group_id",
-    "relay_job": "job_id", "discovery_scope": "scope_id",
+    "relay_job": "job_id", "check_pack": "pack_id",
+    "check_run": "run_id", "textfsm_template": "template_id",
+    "discovery_scope": "scope_id",
     "discovery_run": "discovery_run_id", "discovery_target": "target_id",
     "monitoring_source": "source_id", "alert": "alert_id",
     "monitoring_threshold": "threshold_id",
@@ -749,6 +826,7 @@ CONSUMERS = {
     "Security / AAA": ["audit", "security-monitoring"],
     "Network / device AAA": ["audit", "security-monitoring"],
     "Relay": ["audit", "relay-control-plane"],
+    "ITSM checks": ["audit", "search-indexer"],
     "Discovery": ["audit", "cmdb-identification"],
     "Monitoring": ["audit", "incident-correlation"],
     "Topology": ["audit", "impact-analysis"],
@@ -835,13 +913,15 @@ def main():
         fail(f"§5 proposed count {len(s5)} != 153")
     if len(set(n for n, _ in s4)) != 185 or len(set(n for n, _ in s5)) != 153:
         fail("duplicates inside §4 or §5")
-    existing, v17_rows, v18_rows = parse_registry()
+    existing, v17_rows, v18_rows, v19_rows = parse_registry()
     if len(existing) != 168 or len(set(existing)) != 168:
         fail(f"baseline registry count {len(existing)} != 168")
     if len(v17_rows) != 181 or len(set(v17_rows)) != 181:
         fail(f"v17 registry count {len(v17_rows)} != 181")
     if len(v18_rows) != 58 or len(set(v18_rows)) != 58:
         fail(f"v18 registry count {len(v18_rows)} != 58")
+    if len(v19_rows) != 16 or len(set(v19_rows)) != 16:
+        fail(f"v19 registry count {len(v19_rows)} != 16")
     if set(v17_rows) != {n for n, _ in s4} - set(DROPS):
         fail("v17 registry rows != §4 proposed minus the 4 audit drops")
     if set(existing) & set(v17_rows):
@@ -850,6 +930,8 @@ def main():
         fail("v18 rows overlap the baseline registry")
     if set(v17_rows) & set(v18_rows):
         fail("v18 rows overlap the v17 registry")
+    if set(v19_rows) & (set(existing) | set(v17_rows) | set(v18_rows)):
+        fail("v19 rows overlap the baseline/v17/v18 registry")
     if set(n for n, _ in s4) & set(existing):
         fail("§4 overlaps existing registry")
     if set(n for n, _ in s4) & set(v18_rows):
@@ -872,6 +954,15 @@ def main():
         fail(f"WIRED_V18 count {len(WIRED_V18)} != 43")
     if set(V18_NOTES) != (v18_set - WIRED_V18):
         fail("V18_NOTES must cover exactly the 15 not-yet-emitted v18 events")
+    v19_set = set(v19_rows)
+    if set(V19_TRIGGERS) != v19_set:
+        fail("V19_TRIGGERS keys != v19 registry rows")
+    if not set(WIRED_V19) <= v19_set:
+        fail("WIRED_V19 has events outside the v19 registry")
+    if len(WIRED_V19) != 13:
+        fail(f"WIRED_V19 count {len(WIRED_V19)} != 13")
+    if set(V19_NOTES) != (v19_set - WIRED_V19):
+        fail("V19_NOTES must cover exactly the 3 not-yet-emitted v19 events")
 
     fam_lists, common = parse_events_rs_allowlists()
     emitted = emitted_baseline_set()
@@ -1015,6 +1106,43 @@ def main():
                 entry["canonical_event"] = canon
                 entry["notes"] = notes + " " + note
         entries.append(entry)
+    # v19: 16 new registrations (migration order, Step 17 Checks).
+    # All new (no §5 flips). Emission is WIRED_V19 only — the
+    # literal scan is not used here (see the v18 note: every
+    # CHECKS_*/TEXTFSM_* const definition is itself a string
+    # literal, so the scan would mark all of them emitted).
+    for ev in v19_rows:
+        agg = aggregate_for(ev)
+        topic = topic_for(ev, registered=True)
+        if topic is None:
+            fail(f"no topic for new registered event {ev}")
+        status = "emitted" if ev in WIRED_V19 else "registered_not_yet_emitted"
+        if ev in WIRED_V19:
+            notes = "Wired in Step 17 to a real backing operation (Checks)."
+        else:
+            notes = V19_NOTES[ev]
+        entry = {
+            "event": ev,
+            "owner": owner_for(ev),
+            "aggregate": agg,
+            "topic": topic,
+            "partition_key": PARTITION_KEY[agg],
+            "schema_id": f"{ev}/v1",
+            "trigger": V19_TRIGGERS[ev],
+            "payload_allowlist": registered_allowlist(ev),
+            "classification": classification_for(ev),
+            "retention_class": ("90-day approval/security (RECOMMENDATION — "
+                                "not approved policy)"
+                                if classification_for(ev) == "restricted"
+                                else "30-day standard (RECOMMENDATION — not "
+                                     "approved policy)"),
+            "local_only": False,
+            "exportable": True,
+            "consumer_use_cases": CONSUMERS[owner_for(ev)],
+            "emission_status": status,
+            "notes": notes,
+        }
+        entries.append(entry)
     # §5: 153 catalogue-only (proposal order, Tables 14-21) —
     # minus the 28 that flipped to registered in v18 (Step 16).
     for ev, trigger in s5:
@@ -1061,10 +1189,10 @@ def main():
                               "metric samples).")
         entries.append(entry)
 
-    if len(entries) != 532:
-        fail(f"catalogue entry count {len(entries)} != 532")
+    if len(entries) != 548:
+        fail(f"catalogue entry count {len(entries)} != 548")
     names = [e["event"] for e in entries]
-    if len(set(names)) != 532:
+    if len(set(names)) != 548:
         fail("duplicate catalogue entries")
 
     OUT_JSON.write_text(json.dumps(entries, indent=2) + "\n")
@@ -1138,13 +1266,16 @@ def main():
         "v18_registered": 58,
         "v18_wired_emitted": len(WIRED_V18),
         "v18_not_yet_emitted": 58 - len(WIRED_V18),
-        "total_registered": 407,
+        "v19_registered": 16,
+        "v19_wired_emitted": len(WIRED_V19),
+        "v19_not_yet_emitted": 16 - len(WIRED_V19),
+        "total_registered": 423,
         "total_emitted": sum(1 for e in entries
                              if e["emission_status"] == "emitted"),
         "total_not_yet_emitted": sum(1 for e in entries
                                      if e["emission_status"] == "registered_not_yet_emitted"),
         "proposed_s5": 125,
-        "catalogue_entries": 532,
+        "catalogue_entries": 548,
         "topics": len({e["topic"] for e in entries
                        if e["emission_status"] != "proposed"}),
         "proposed_topics": sorted({e["topic"] for e in entries

@@ -126,7 +126,10 @@ impl KafkaProducer for NoopProducer {
 /// are unmapped. Step 16 (migration v18) registers the Relay family
 /// (58 events) and maps it: molecule.relay.job.* ->
 /// molecule.relay.jobs.v1, all other molecule.relay.* ->
-/// molecule.relay.events.v1. 17 topics -> 19. The remaining §5
+/// molecule.relay.events.v1. 17 topics -> 19. Step 17 (migration
+/// v19) registers the Checks family (16 events) and maps it:
+/// molecule.checks.* and molecule.textfsm.* ->
+/// molecule.itsm.checks.v1. 19 topics -> 20. The remaining §5
 /// proposed families (discovery, monitoring, topology, automation,
 /// assets, identity, PAM, securityops) are catalogue-only and are
 /// NOT mapped here.
@@ -175,6 +178,12 @@ pub fn topic_for(event_type: &str) -> Option<&'static str> {
         // Step 16 (D7): node/group/worker/runtime/evidence relay
         // events share the relay events topic.
         Some("molecule.relay.events.v1")
+    } else if event_type.starts_with("molecule.checks.")
+        || event_type.starts_with("molecule.textfsm.")
+    {
+        // Step 17 (v19): check packs, check runs and TextFSM
+        // templates share the checks topic.
+        Some("molecule.itsm.checks.v1")
     } else {
         None
     }
@@ -228,6 +237,19 @@ mod tests {
         assert_eq!(
             topic_for("molecule.workflow.step_failed"),
             Some("molecule.workflow.events.v1")
+        );
+        // Step 17 (v19): the Checks family shares one topic.
+        assert_eq!(
+            topic_for("molecule.checks.pack_created"),
+            Some("molecule.itsm.checks.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.checks.run_completed"),
+            Some("molecule.itsm.checks.v1")
+        );
+        assert_eq!(
+            topic_for("molecule.textfsm.template_published"),
+            Some("molecule.itsm.checks.v1")
         );
         assert_eq!(topic_for("something.else"), None);
     }
@@ -429,6 +451,12 @@ mod tests {
         } else if event_type == "molecule.relay.suspended" || event_type == "molecule.relay.resumed"
         {
             "relay_group"
+        } else if event_type.starts_with("molecule.checks.pack_") {
+            "check_pack"
+        } else if event_type.starts_with("molecule.checks.") {
+            "check_run"
+        } else if event_type.starts_with("molecule.textfsm.") {
+            "textfsm_template"
         } else if event_type == "molecule.relay.endpoint_changed"
             || event_type == "molecule.relay.credential_ref_changed"
             || event_type.starts_with("molecule.relay.host_key_")
@@ -535,11 +563,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 532, "catalogue must hold 532 entries");
+        assert_eq!(catalogue.len(), 548, "catalogue must hold 548 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 18);
+        assert_eq!(crate::migrations::latest_version(), 19);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -548,13 +576,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 407, "registry must hold 407 types");
+        assert_eq!(registry.len(), 423, "registry must hold 423 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 532, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 548, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -616,11 +644,11 @@ mod tests {
                 "{event_type}: partition key must be set"
             );
         }
-        assert_eq!(topics.len(), 19, "19 topics for registered events");
-        assert_eq!(emitted, 199, "199 registered events are emitted");
+        assert_eq!(topics.len(), 20, "20 topics for registered events");
+        assert_eq!(emitted, 212, "212 registered events are emitted");
         assert_eq!(
-            not_yet, 208,
-            "208 registered events are registered, not yet emitted"
+            not_yet, 211,
+            "211 registered events are registered, not yet emitted"
         );
 
         for entry in &catalogue {

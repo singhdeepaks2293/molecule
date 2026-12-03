@@ -2738,6 +2738,463 @@ INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibilit
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('itsm.cmdb.device_credential_suspended', 1, 'itsm.cmdb.device_credential_suspended/v1', 'Step 16: Relay (local/lab-only)', '2026-12-02T00:00:00Z', NULL);
 "#;
 
+pub const MIGRATION_V19_SQL: &str = r#"
+-- ITSM Step 17: pre/post checks + TextFSM templates (Checks Design §11).
+-- 7 tables from §11 plus check_command_allowlist (§7.9: the allow-list
+-- is data maintained in the engine; a template for a command not on
+-- the list is refused at publish). check_snapshots.raw_text is NULL
+-- for sensitive commands (§7.4); check_results.status is limited to
+-- the four statuses; one winner per (platform, command, scope,
+-- scope_id) among published template versions is enforced by the
+-- partial unique index below (the identity lives denormalised on the
+-- version rows so the index can enforce it); one winner per
+-- (pack, version) is UNIQUE(pack_id, version).
+CREATE TABLE IF NOT EXISTS check_packs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    change_type TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    current_version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (name, platform)
+);
+CREATE TABLE IF NOT EXISTS check_pack_versions (
+    id TEXT PRIMARY KEY,
+    pack_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    parameters_json TEXT NOT NULL DEFAULT '[]',
+    pre_json TEXT NOT NULL DEFAULT '[]',
+    post_json TEXT NOT NULL DEFAULT '[]',
+    source_yaml TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    UNIQUE (pack_id, version)
+);
+CREATE TABLE IF NOT EXISTS check_runs (
+    id TEXT PRIMARY KEY,
+    change_id TEXT,
+    pack_id TEXT NOT NULL,
+    pack_version INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'running',
+    verdict TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_check_runs_change ON check_runs(change_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_check_runs_pack ON check_runs(pack_id, pack_version, started_at);
+CREATE TABLE IF NOT EXISTS check_results (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pass', 'fail', 'skip', 'unevaluated')),
+    reason TEXT,
+    expected_json TEXT NOT NULL DEFAULT 'null',
+    observed_json TEXT NOT NULL DEFAULT 'null',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_check_results_run ON check_results(run_id, check_name);
+CREATE TABLE IF NOT EXISTS check_snapshots (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    device TEXT NOT NULL,
+    command TEXT NOT NULL,
+    template_id TEXT,
+    template_version INTEGER,
+    template_sha256 TEXT,
+    raw_sha256 TEXT NOT NULL,
+    raw_text TEXT,
+    rows_json TEXT NOT NULL DEFAULT '[]',
+    captured_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_check_snapshots_run ON check_snapshots(run_id, command);
+CREATE TABLE IF NOT EXISTS textfsm_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    command TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    current_version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (platform, name, scope, scope_id)
+);
+CREATE TABLE IF NOT EXISTS textfsm_template_versions (
+    id TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    command TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    base_builtin_version INTEGER,
+    stale_flag INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (template_id, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_textfsm_one_published_winner ON textfsm_template_versions(platform, command, scope, scope_id) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_textfsm_templates_platform_command ON textfsm_templates(platform, command, scope);
+CREATE TABLE IF NOT EXISTS check_command_allowlist (
+    platform TEXT NOT NULL,
+    command TEXT NOT NULL,
+    PRIMARY KEY (platform, command)
+);
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('ios-xe', 'show version');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('ios-xe', 'show inventory');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('ios-xe', 'show ip interface brief');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('ios-xe', 'show running-config');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('ios-xe', 'show startup-config');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('eos', 'show version');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('eos', 'show inventory');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('eos', 'show ip interface brief');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('eos', 'show running-config');
+INSERT OR IGNORE INTO check_command_allowlist(platform, command) VALUES ('eos', 'show startup-config');
+-- Change-gate linkage (§2.2, §4): a change pins its pack id +
+-- version, the parameter values, the baseline snapshot id, and the
+-- latest pre-check verdict + run id the approver sees.
+ALTER TABLE itsm_changes ADD COLUMN check_pack_id TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_pack_version INTEGER;
+ALTER TABLE itsm_changes ADD COLUMN check_parameters_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE itsm_changes ADD COLUMN check_baseline_snapshot_id TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_pre_verdict TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_pre_run_id TEXT;
+-- Permissions (§10): Admin all three; Operator read+manage;
+-- Read-Only read; Approver none. OPEN-C-4 is open: the table above
+-- assumes the Operator grant; if it goes Admin-only, checks:manage
+-- becomes Admin-only.
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'checks:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'checks:manage');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'checks:publish');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Network Engineer-Operator', 'checks:read');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Network Engineer-Operator', 'checks:manage');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Read-Only', 'checks:read');
+-- EOS capability row (Step 17 §6): values grounded in Arista EOS
+-- documentation (see source); verified_at NULL until lab-verified,
+-- same pattern as the IOS-XE row. Commands: show version /
+-- show inventory / show running-config / show startup-config /
+-- show ip interface brief.
+INSERT OR IGNORE INTO device_platform_capabilities(platform, dry_run, commit_confirm, config_replace, rollback, candidate_config, netconf, notes, source, verified_at, updated_by, updated_at) VALUES ('eos', 'not-supported', 'supported', 'supported', 'supported', 'supported', 'supported', 'dry_run: no native CLI dry-run on EOS (show session-config diffs is a diff, not a dry-run). commit_confirm: supported via configure-session commit timer (commit timer hh:mm:ss auto-rolls-back unconfirmed session changes). config_replace: configure replace (flash: file or checkpoint:). rollback: supported via native checkpoints (copy running-config checkpoint:X; configure replace checkpoint:X); Step 16 rollback is restoring the stored backup. candidate_config: supported - configure session is the candidate model (commit/abort). netconf: supported (OpenConfig NETCONF server, management api netconf transport ssh; configuration-model subset only). Row declared from vendor documentation; verified_at is NULL until verified against a lab device.', 'Arista EOS 4.37.0F Session Management Commands (commit timer, configure session, configure replace); Arista EOS Configuration Sessions Overview; Arista EOS OpenConfig (NETCONF transport, management api netconf); Arista Security Advisory 0168', NULL, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.pack_created', 1, 'molecule.checks.pack_created/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.pack_published', 1, 'molecule.checks.pack_published/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.pack_retired', 1, 'molecule.checks.pack_retired/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.run_started', 1, 'molecule.checks.run_started/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.run_completed', 1, 'molecule.checks.run_completed/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.run_blocked', 1, 'molecule.checks.run_blocked/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.verification_failed', 1, 'molecule.checks.verification_failed/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.check_unevaluated', 1, 'molecule.checks.check_unevaluated/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.rollback_offered', 1, 'molecule.checks.rollback_offered/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.checks.rollback_executed', 1, 'molecule.checks.rollback_executed/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.template_created', 1, 'molecule.textfsm.template_created/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.template_published', 1, 'molecule.textfsm.template_published/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.template_overridden', 1, 'molecule.textfsm.template_overridden/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.template_stale_flagged', 1, 'molecule.textfsm.template_stale_flagged/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.parse_failed', 1, 'molecule.textfsm.parse_failed/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.textfsm.hash_mismatch', 1, 'molecule.textfsm.hash_mismatch/v1', 'Step 17: Checks (pre/post) + TextFSM', '2026-12-03T00:00:00Z', NULL);
+-- Search allow-list (§11): check packs (name/description only),
+-- check runs (check name, verdict, record reference only),
+-- template names — never check payloads, never parsed
+-- secret-adjacent rows, never template bodies.
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('check_pack', 1, '["name", "description"]', '["platform", "status", "created_at"]', '["parameters_json", "pre_json", "post_json", "source_yaml"]', '2026-12-03T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('check_run', 1, '["check_name", "verdict"]', '["verdict", "phase", "created_at"]', '["expected_json", "observed_json", "evidence_ids_json"]', '2026-12-03T00:00:00Z', 'system');
+INSERT OR IGNORE INTO search_mappings(record_type, mapping_version, text_fields_json, filter_fields_json, never_indexed_json, updated_at, updated_by) VALUES ('textfsm_template', 1, '["name"]', '["platform", "command", "scope", "created_at"]', '["body"]', '2026-12-03T00:00:00Z', 'system');
+-- Built-in TextFSM template seeds (curated ntc-templates 9.4.1
+-- subset + the Molecule-written passwords template) and the
+-- Appendix A password-encryption pack, version 1, published.
+-- The pack's no-weak check bans type 5 as the design doc writes it;
+-- OPEN-C-7 (type 5 banned or allowed) is undecided, so the ban is
+-- provisional pending OPEN-C-7.
+-- Step 17 implementation amendment (2026-12-03): the pack's
+-- BLOCK/HALT line matchers over show running-config are seeded as
+-- row assertions over the passwords template instead (§3.1/§7.4
+-- tension — the worker never sends that command's raw text, so a
+-- line matcher over it can never be judged); the warn
+-- encryption-service-on line matcher stays as written and comes
+-- back unevaluated (no_raw_text) by design. The passwords template
+-- also captures bare `password <type> <value>` lines indented
+-- under `line vty` sections (USERNAME empty on those rows).
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_version', 'show_version', 'ios-xe', 'show version', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_version_v1', 'tmpl_builtin_ios-xe_show_version', 1, 'ios-xe', 'show version', 'builtin', 'builtin', 'Value SOFTWARE_IMAGE (\S+)
+Value VERSION (.+?)
+Value RELEASE (\S+)
+Value ROMMON (\S+)
+Value HOSTNAME (\S+)
+Value UPTIME (.+)
+Value UPTIME_YEARS (\d+)
+Value UPTIME_WEEKS (\d+)
+Value UPTIME_DAYS (\d+)
+Value UPTIME_HOURS (\d+)
+Value UPTIME_MINUTES (\d+)
+Value RELOAD_REASON (.+?)
+Value RUNNING_IMAGE (\S+)
+Value List HARDWARE (\S+|\S+\d\S+)
+Value List SERIAL (\w+)
+Value CONFIG_REGISTER (\S+)
+Value List MAC_ADDRESS ([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})
+Value RESTARTED (.+)
+
+Start
+  ^.*Software,*\s+\(${SOFTWARE_IMAGE}\),\sVersion\s${VERSION},*\s+RELEASE.*\(${RELEASE}\)
+  # CUST-SPECIAL:
+  ^.*Software,*\s+\(${SOFTWARE_IMAGE}\),\sVersion\s${VERSION},*\s+\S+.*:${RELEASE}
+  ^.*Software,*\s+\(${SOFTWARE_IMAGE}\),\sVersion\s${VERSION},
+  ^ROM:\s+${ROMMON}
+  ^\s*${HOSTNAME}\s+uptime\s+is\s+${UPTIME} -> Continue
+  ^.*\s+uptime\s+is.*\s+${UPTIME_YEARS}\syear -> Continue
+  ^.*\s+uptime\s+is.*\s+${UPTIME_WEEKS}\sweek -> Continue
+  ^.*\s+uptime\s+is.*\s+${UPTIME_DAYS}\sday -> Continue
+  ^.*\s+uptime\s+is.*\s+${UPTIME_HOURS}\shour -> Continue
+  ^.*\s+uptime\s+is.*\s+${UPTIME_MINUTES}\sminute
+  ^[sS]ystem\s+image\s+file\s+is\s+"(.*?):${RUNNING_IMAGE}"
+  ^(?:[lL]ast\s+reload\s+reason:|System\s+returned\s+to\s+ROM\s+by)\s+${RELOAD_REASON}\s*$$
+  ^[Pp]rocessor\s+board\s+ID\s+${SERIAL}
+  ^[Cc]isco\s+${HARDWARE}\s+\(.+\).+
+  ^[Cc]onfiguration\s+register\s+is\s+${CONFIG_REGISTER}
+  ^Base\s+[Ee]thernet\s+MAC\s+[Aa]ddress\s+:\s+${MAC_ADDRESS}
+  ^System\s+restarted\s+at\s+${RESTARTED}$$
+  ^Switch\s+Port -> Stack
+  # Capture time-stamp if vty line has command time-stamping turned on
+  ^Switch\s\d+ -> Stack
+  ^Load\s+for\s+
+  ^Time\s+source\s+is
+
+
+Stack
+  ^[Ss]ystem\s+[Ss]erial\s+[Nn]umber\s+:\s+${SERIAL}
+  ^[Mm]odel\s+[Nn]umber\s+:\s+${HARDWARE}\s*
+  ^[Cc]onfiguration\s+register\s+is\s+${CONFIG_REGISTER}
+  ^Base [Ee]thernet MAC [Aa]ddress\s+:\s+${MAC_ADDRESS}
+', '00ec4a1fabf7f83781c85c205ae8656b5fbee4abff5a30c1d19783d7e218303e', 'ntc-templates 9.4.1 cisco_ios template, used for ios-xe per design §7.3 fallback (no cisco_xe templates ship in 9.4.1), Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_inventory', 'show_inventory', 'ios-xe', 'show inventory', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_inventory_v1', 'tmpl_builtin_ios-xe_show_inventory', 1, 'ios-xe', 'show inventory', 'builtin', 'builtin', 'Value NAME (.*)
+Value DESCR (.*)
+Value PID ((?:[^,]*[^,\s])?)
+Value VID (\S*)
+Value SN (\S+)
+
+Start
+  ^NAME:\s+"${NAME}",\s+DESCR:\s+"${DESCR}"
+  ^PID:\s+${PID}.*,.*VID:\s+${VID}\s*,.*SN:\s+${SN} -> Record
+  ^PID:\s+,.*VID:\s+${VID}\s*,.*SN: -> Record
+  ^PID:\s+${PID}.*,.*VID:\s+${VID}\s*,.*SN: -> Record
+  ^PID:\s+,.*VID:\s+${VID}\s*,.*SN:\s+${SN} -> Record
+  ^PID:\s+${PID}.*,.*VID:\s+${VID}.*
+  ^PID:\s+,.*VID:\s+${VID}.*
+  ^.*SN:\s+${SN} -> Record
+  ^.*SN: -> Record
+  # Capture time-stamp if vty line has command time-stamping turned on
+  ^Load\s+for\s+
+  ^Time\s+source\s+is
+  ^. -> Error
+', 'd70fbf328a9e4746018c0837989f2a27a525c00a7e28c52d8f3f8f3149c1e5b8', 'ntc-templates 9.4.1 cisco_ios template, used for ios-xe per design §7.3 fallback (no cisco_xe templates ship in 9.4.1), Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_ip_interface_brief', 'show_ip_interface_brief', 'ios-xe', 'show ip interface brief', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_show_ip_interface_brief_v1', 'tmpl_builtin_ios-xe_show_ip_interface_brief', 1, 'ios-xe', 'show ip interface brief', 'builtin', 'builtin', 'Value INTERFACE (\S+)
+Value IP_ADDRESS (\S+)
+Value STATUS (up|down|administratively down|deleted)
+Value PROTO (up|down)
+
+Start
+  ^${INTERFACE}\s+${IP_ADDRESS}\s+\w+\s+\w+\s+${STATUS}\s+${PROTO} -> Record
+  # Capture time-stamp if vty line has command time-stamping turned on
+  ^Load\s+for\s+
+  ^Time\s+source\s+is
+', '3b3d244b3cecfb9a7e8679bb83245abfbf805a2c690ddd13dfe8675da74573a7', 'ntc-templates 9.4.1 cisco_ios template, used for ios-xe per design §7.3 fallback (no cisco_xe templates ship in 9.4.1), Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_eos_show_version', 'show_version', 'eos', 'show version', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_eos_show_version_v1', 'tmpl_builtin_eos_show_version', 1, 'eos', 'show version', 'builtin', 'builtin', 'Value MODEL (\S+)
+Value HW_VERSION (\S+)
+Value SERIAL_NUMBER (\S+)
+Value SYS_MAC (\S+)
+Value IMAGE (\S+)
+Value TOTAL_MEMORY (\d+)
+Value FREE_MEMORY (\d+)
+Value UPTIME (.+)
+
+Start
+  ^Arista\s+${MODEL}
+  ^Hardware\s+version:(\s+${HW_VERSION})?
+  ^Hardware\s+MAC\s+address:\s+\S+
+  ^Serial\s+number:(\s+${SERIAL_NUMBER})?
+  ^System\s+MAC\s+address:\s+${SYS_MAC}
+  ^Software\s+image\s+version:\s+${IMAGE}
+  ^Architecture:\s+\S+
+  ^Internal\s+build\s+(version|ID):\s+\S+
+  ^Image\s+(format\s+version|optimization):\s+\S+
+  ^Kernel\s+version:\s+\S+
+  ^Uptime:\s+${UPTIME}
+  ^Total\s+memory:\s+${TOTAL_MEMORY}
+  ^Free\s+memory:\s+${FREE_MEMORY} -> Record
+  ^cEOS\s+tools\s+version:
+  ^Kernel\s+version:
+  ^. -> Error
+', 'aad80957daf1290d3cd83b3d19d9dd1d2d671687c5e21a5ceaedc475c7d7e73d', 'ntc-templates 9.4.1 arista_eos template, Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_eos_show_inventory', 'show_inventory', 'eos', 'show inventory', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_eos_show_inventory_v1', 'tmpl_builtin_eos_show_inventory', 1, 'eos', 'show inventory', 'builtin', 'builtin', 'Value PORT ([0-9\/]+)
+Value PID (\S+)
+Value SN (\S+)
+Value DESCR (\S.*\S)
+Value VID (\S+)
+
+Start
+  ^\s*System\s+\S+?$$ -> Chassis
+  ^. -> Error
+
+Chassis
+  ^\s+Model\s*$$ -> ChassisSplit
+  ^\s+---+
+  ^\s+HW
+  ^\s+${VID}\s+${SN}\s+\d+-\d+-\d+ -> Record
+  ^\s+${PID}?\s+${DESCR}\s*$$
+  ^Subcomponent serial numbers\s*$$ -> Subcomponent
+  ^\s*System has \d+ card slot -> Modules
+  ^\s*System.+(power supply|power-supply) -> Power_Supply
+  ^. -> Error
+
+ChassisSplit
+  ^\s+---+
+  ^\s+Description\s*$$
+  ^\s+HW -> Chassis
+  ^\s+${PID}\s*$$
+  ^\s+${DESCR}$$
+  ^. -> Error
+
+Subcomponent
+  ^\s+Component\s+Serial
+  ^\s+---+
+  ^\s+\S+\s+\S+\s*$$
+  ^\s*System.+(power supply|power-supply) -> Power_Supply
+  ^. -> Error
+
+Modules
+  ^\s+Module\s+Model\s+HW
+  ^\s+---+
+  ^\s+${DESCR}\s+${PID}\s+${VID}\s+${SN}\s+\d+-\d+-\d+ -> Record
+  ^\s*System.+(power supply|power-supply) -> Power_Supply
+  ^. -> Error
+
+Power_Supply
+  ^\s+Slot
+  ^\s+---+
+  ^\s+${PORT}\s+${PID}\s+${SN} -> Record
+  ^\s*System.+(fan) -> Fan
+  ^. -> Error
+
+Fan
+  ^\s+Module
+  ^\s+---+
+  ^\s+${PORT}?\s+\d+?\s+${PID}?\s+${SN} -> Record
+  ^\s*System.+ports -> Ports
+  ^. -> Error
+
+Ports
+  ^\s+${DESCR}\s+${PORT} -> Record
+  ^\s*System.+transceiver -> Transceiver
+  ^\s+Type\s+Count$$
+  ^\s+---+
+  ^. -> Error
+
+Transceiver
+  ^\s+${PORT}\s+${DESCR}\s+${PID}\s+${SN}\s+${VID} -> Record
+  ^\s+\d[\d\/]*\s+Not Present\s*$$
+  ^\s+${PORT}\s+Arista Networks\s+\S+\s*$$
+  ^\s+${PORT}\s+${DESCR}\s+${PID}\s+${SN}\s*$$ -> Record
+  ^\s+Port\s+Manufacturer\s+Model\s+Serial\s+Number\s+Rev\s*$$
+  ^\s+---+
+  ^\s*System has \d+ \S+ transceiver slots\s*$$
+  ^\s*System.+storage -> Storage
+  ^. -> Error
+
+Storage
+  ^Supervisor \d+:\s*$$
+  ^\s+Mount\s+Type\s+Model\s+Serial
+  ^\s+Size\s+\(GB\)
+  ^\s+---+
+  ^\s+/\S+
+  ^\s+\d+\s*$$
+  ^\s*System has precision clock\s*$$
+  ^. -> Error
+', 'b9da4da6ebb3bf42c4838fe8907ec71fdcbd10d8f3c9e5fb332e223ea7a9a6fc', 'ntc-templates 9.4.1 arista_eos template, Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_eos_show_ip_interface_brief', 'show_ip_interface_brief', 'eos', 'show ip interface brief', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_eos_show_ip_interface_brief_v1', 'tmpl_builtin_eos_show_ip_interface_brief', 1, 'eos', 'show ip interface brief', 'builtin', 'builtin', 'Value INTERFACE (\S+)
+Value IP_ADDRESS (\S+)
+Value STATUS (\S+)
+Value PROTOCOL (\S+)
+Value MTU (\d+)
+
+Start
+  ^${INTERFACE}\s+${IP_ADDRESS}\s+${STATUS}\s+${PROTOCOL}\s+${MTU} -> Record
+', '03d47590c83595632479c7303341fcad61286684b849a625310f4ef88411247f', 'ntc-templates 9.4.1 arista_eos template, Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_templates(id, name, platform, command, scope, scope_id, current_version, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_passwords', 'passwords', 'ios-xe', 'show running-config', 'builtin', 'builtin', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO textfsm_template_versions(id, template_id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at) VALUES ('tmpl_builtin_ios-xe_passwords_v1', 'tmpl_builtin_ios-xe_passwords', 1, 'ios-xe', 'show running-config', 'builtin', 'builtin', 'Value USERNAME (\S+)
+Value TYPE ([0-9])
+
+Start
+  ^username ${USERNAME} (privilege \d+ )?(secret|password) ${TYPE} \S+ -> Record
+  ^enable secret ${TYPE} \S+ -> Record
+  ^\s+password ${TYPE} \S+ -> Record
+', 'e13cdd34956b2ec894aaca44ae964f53d8d7ed4764addd95b132775a04efdc77', 'Molecule-written (Checks Design Appendix A), Apache-2.0', NULL, 0, 'published', 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO check_packs(id, name, change_type, platform, current_version, created_by, created_at) VALUES ('pack_password-encryption', 'password-encryption', 'password-change', 'ios-xe', 1, 'migration-v19', '2026-12-03T00:00:00Z');
+INSERT OR IGNORE INTO check_pack_versions(id, pack_id, version, parameters_json, pre_json, post_json, source_yaml, created_by, created_at, status) VALUES ('packver_password-encryption_v1', 'pack_password-encryption', 1, '[{"name": "username", "type": "string", "required": false}]', '[{"name": "no-plaintext-passwords", "collect": "config.running", "parse": "passwords", "assert": "no record.type in [0]", "on_fail": "block"}, {"name": "no-weak-type7", "collect": "config.running", "parse": "passwords", "assert": "no record.type in [7]", "on_fail": "block"}, {"name": "all-secrets-type-6-or-9", "collect": "config.running", "parse": "passwords", "assert": "every record.type in [6, 9]", "on_fail": "block"}, {"name": "encryption-service-on", "collect": "config.running", "assert": "line \"service password-encryption\" present", "on_fail": "warn"}]', '[{"name": "changed-password-is-type-9", "collect": "config.running", "parse": "passwords", "assert": "record[username == \"{{ username }}\"].type == 9", "on_fail": "halt"}, {"name": "still-no-plaintext", "collect": "config.running", "parse": "passwords", "assert": "no record.type in [0]", "on_fail": "halt"}, {"name": "login-still-works", "collect": "reachability", "assert": "auth == true", "on_fail": "halt"}]', 'id: password-encryption
+name: Password encryption — type 6 or 9 only
+platform: ios-xe
+version: 1
+
+parameters:
+  - name: username
+    type: string
+    required: false
+
+pre:
+  - name: no-plaintext-passwords
+    collect: config.running
+    parse: passwords
+    assert: no record.type in [0]
+    on_fail: block
+
+  - name: no-weak-type7
+    collect: config.running
+    parse: passwords
+    assert: no record.type in [7]
+    on_fail: block
+
+  - name: all-secrets-type-6-or-9
+    collect: config.running
+    parse: passwords
+    assert: every record.type in [6, 9]
+    on_fail: block
+
+  - name: encryption-service-on
+    collect: config.running
+    assert: line "service password-encryption" present
+    on_fail: warn
+
+post:
+  - name: changed-password-is-type-9
+    collect: config.running
+    parse: passwords
+    assert: record[username == "{{ username }}"].type == 9
+    on_fail: halt
+
+  - name: still-no-plaintext
+    collect: config.running
+    parse: passwords
+    assert: no record.type in [0]
+    on_fail: halt
+
+  - name: login-still-works
+    collect: reachability
+    assert: auth == true
+    on_fail: halt
+', 'migration-v19', '2026-12-03T00:00:00Z', 'published');
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -2830,6 +3287,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 18,
         description: "ITSM Step 16: Local Relay (lab-only) — device_endpoints / device_platform_facts / device_credentials / device_platform_capabilities (IOS-XE seed only, verified_at NULL) / relay_groups (+ rollout_stage, lab_only) / relay_group_members / relays / relay_jobs / relay_host_keys / device_evidence, 58 molecule.relay.* + itsm.cmdb.* event_schemas rows, relay:* permission grants.",
         sql: MIGRATION_V18_SQL,
+    },
+    Migration {
+        version: 19,
+        description: "ITSM Step 17: pre/post checks + TextFSM templates — check_packs / check_pack_versions / check_runs / check_results / check_snapshots / textfsm_templates / textfsm_template_versions / check_command_allowlist, 16 molecule.checks.* + molecule.textfsm.* event_schemas rows, checks:* permission grants, EOS capability row (verified_at NULL), built-in template seeds (ntc-templates 9.4.1 subset + Molecule passwords template) + Appendix A password-encryption pack v1, itsm_changes check-gate columns, search mappings for check_pack/check_run/textfsm_template.",
+        sql: MIGRATION_V19_SQL,
     },
 ];
 
@@ -3032,21 +3494,21 @@ mod tests {
 
     #[test]
     fn v17_adds_kafka_expansion_registry_and_envelope_columns() {
-        // Fresh DB: v18 is now the latest migration, so this test
+        // Fresh DB: v19 is now the latest migration, so this test
         // asserts the v17 effects against the full run — the 181 §4
         // event types are registered (185 proposed minus the 4 audit
         // drops), the 4 dropped names are absent, and the outbox gains
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&18));
-        assert_eq!(latest_version(), 18);
+        assert_eq!(applied.last(), Some(&19));
+        assert_eq!(latest_version(), 19);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 407,
-            "168 baseline + 181 expansion + 58 relay (v18)"
+            registry, 423,
+            "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19)"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
             let n: i64 = conn
@@ -3257,7 +3719,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![16, 17, 18]);
+        assert_eq!(applied, vec![16, 17, 18, 19]);
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
                 r.get(0)
@@ -3266,7 +3728,7 @@ mod tests {
         assert_eq!(status, "active");
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 
@@ -3290,7 +3752,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15, 16, 17, 18]);
+        assert_eq!(applied, vec![15, 16, 17, 18, 19]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -3311,7 +3773,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 
@@ -3321,13 +3783,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
-        assert_eq!(latest_version(), 18);
+        assert_eq!(latest_version(), 19);
         for t in [
             "users",
             "roles",
@@ -3510,7 +3972,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -3564,11 +4026,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         let title: String = conn
             .query_row(
@@ -3598,11 +4060,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         let title: String = conn
             .query_row(
@@ -3640,11 +4102,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -3697,11 +4159,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         let title: String = conn
             .query_row(
@@ -3751,10 +4213,13 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(
+            applied,
+            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -3790,8 +4255,8 @@ mod tests {
         // (user_deleted, password_reset, mfa_reset,
         // security_event_acknowledged) + 20 Step 14 additions
         // (molecule.workflow.*) + 181 Kafka-expansion additions in v17
-        // + 58 Relay additions in v18.
-        assert_eq!(registry, 407);
+        // + 58 Relay additions in v18 + 16 Checks additions in v19.
+        assert_eq!(registry, 423);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -3837,10 +4302,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(applied, vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         for t in [
             "search_documents",
@@ -3862,7 +4327,7 @@ mod tests {
         let mappings: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_mappings", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mappings, 11);
+        assert_eq!(mappings, 14);
         let versions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM search_mappings WHERE mapping_version = 1",
@@ -3870,7 +4335,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(versions, 11);
+        assert_eq!(versions, 14);
         let schema_version: i64 = conn
             .query_row(
                 "SELECT schema_version FROM search_schema_versions WHERE provider = 'fts5'",
@@ -3956,10 +4421,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(applied, vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         for t in [
             "integration_adapters",
@@ -4056,10 +4521,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(applied, vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         for key in [
             "servicenow",
@@ -4151,10 +4616,10 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(applied, vec![11, 12, 13, 14, 15, 16, 17, 18, 19]);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -4293,7 +4758,7 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, (1..=18).collect::<Vec<u32>>());
+        assert_eq!(applied, (1..=19).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -4370,21 +4835,22 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 
     #[test]
     fn failing_migration_aborts_cleanly_and_is_recoverable() {
-        // NOTE: the throwaway version here is 19, not 18 — v18 is the
-        // real Relay migration (MIGRATIONS[17]), so reusing 18 would
+        // NOTE: the throwaway version here is 20, not 19 — v19 is the
+        // real Checks migration (MIGRATIONS[18]), so reusing 19 would
         // collide with its recorded checksum instead of exercising
-        // the abort path. (v17 is the real Kafka-expansion migration,
+        // the abort path. (v18 is the real Relay migration,
+        // MIGRATIONS[17]; v17 is the real Kafka-expansion migration,
         // MIGRATIONS[16].)
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         let bad = Migration {
-            version: 19,
+            version: 20,
             description: "broken test migration",
             sql: "CREATE TABLE broken ( ;",
         };
@@ -4407,25 +4873,26 @@ mod tests {
             MIGRATIONS[15],
             MIGRATIONS[16],
             MIGRATIONS[17],
+            MIGRATIONS[18],
             bad,
         ];
         let err = run_migrations_with(&mut conn, &list).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v19") && msg.contains("rolled back"),
+            msg.contains("migration v20") && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
-        // Clean abort: no record for v19, no partial objects, v1-v18 untouched.
-        // (The failed v19 is NOT recorded: applied stays [1..18].)
+        // Clean abort: no record for v20, no partial objects, v1-v19 untouched.
+        // (The failed v20 is NOT recorded: applied stays [1..19].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
         // Fix the migration and re-run: it resumes from the failed version.
         let good = Migration {
-            version: 19,
+            version: 20,
             description: "fixed test migration",
             sql: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
         };
@@ -4440,11 +4907,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(applied, vec![19]);
+        assert_eq!(applied, vec![20]);
         assert!(table_exists(&conn, "t2").unwrap());
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
         );
     }
 
@@ -4465,7 +4932,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 

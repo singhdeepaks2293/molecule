@@ -1,0 +1,3 @@
+show inventory
+     ^
+% Invalid input detected at '^' marker.

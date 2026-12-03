@@ -172,6 +172,40 @@ def sha256_hex(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def template_entry(command, template_id, body, version="1", sensitive=False):
+    """One engine-resolved template entry for a precheck.run job message."""
+    return {
+        "command": command,
+        "templateId": template_id,
+        "templateVersion": version,
+        "templateSha256": sha256_hex(body),
+        "body": body,
+        "sensitive": sensitive,
+    }
+
+
+_PRECHECK_NONCE_COUNTER = [0]
+
+
+def make_precheck_job(checks, templates, plan_ref="pack:test:1", platform="ios-xe",
+                      capability="precheck.run", evidence_dir=None, **overrides):
+    """A complete, valid precheck.run job (envelope planRef = pack version id)."""
+    _PRECHECK_NONCE_COUNTER[0] += 1
+    envelope = make_envelope(
+        capability=capability,
+        planRef=plan_ref,
+        nonce="nonce-precheck-%03d" % _PRECHECK_NONCE_COUNTER[0],
+    )
+    job = make_job(envelope=envelope, evidence_dir=evidence_dir)
+    job["endpoint"] = dict(job["endpoint"])
+    job["endpoint"]["platform"] = platform
+    job["checks"] = checks
+    job["templates"] = templates
+    job["parameters"] = {}
+    job.update(overrides)
+    return job
+
+
 # ---------------------------------------------------------------- live tests
 def live_job(host, port, user, password, hostkey, capability):
     """Build a real signed job for a live target.

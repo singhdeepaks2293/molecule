@@ -229,6 +229,13 @@ import {
   type RelayNode,
   type RelayPlatformCapability,
   type RelayPlatformFacts,
+  type CheckPack,
+  type CheckPackTestResult,
+  type CheckRun,
+  type TextFsmCoverage,
+  type TextFsmParseResult,
+  type TextFsmTemplate,
+  type TextFsmValidateResult,
 } from "../../shared/ipc";
 import {
   normalizeDlqList,
@@ -709,6 +716,35 @@ export interface RendererApi {
   compareRelayBaseline(req: Omit<Parameters<MoleculeApi["compareRelayBaseline"]>[0], "sessionId">): Promise<ApiResult<RelayBaselineComparison>>;
   listRelayCapabilities(platform?: string): Promise<ApiResult<RelayPlatformCapability[]>>;
   setRelayCapability(req: Omit<Parameters<MoleculeApi["setRelayCapability"]>[0], "sessionId">): Promise<ApiResult<RelayPlatformCapability>>;
+  // ----- ITSM Step 17: pre/post checks + TextFSM templates.
+  // The engine is the authority (design §§2–3, 7–8, 11);
+  // `checks:read` (Admin/Operator/Read-Only) reads packs, runs,
+  // results, coverage and templates, `checks:manage`
+  // (Admin/Operator) authors drafts and runs a pack against a
+  // lab CI, `checks:publish` (Admin only) publishes / retires
+  // versions. Preview defaults are honest: every list is empty
+  // and every single is absent — never a fake pack, run or
+  // template. A pack test in preview reports `unevaluated` with
+  // no results and says the engine is not running. -----
+  createCheckPack(req: Omit<Parameters<MoleculeApi["createCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPack>>;
+  getCheckPack(packId: string, version?: number): Promise<ApiResult<CheckPack>>;
+  listCheckPacks(filters?: Omit<Parameters<MoleculeApi["listCheckPacks"]>[0], "sessionId">): Promise<ApiResult<CheckPack[]>>;
+  updateCheckPack(req: Omit<Parameters<MoleculeApi["updateCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPack>>;
+  publishCheckPack(req: Omit<Parameters<MoleculeApi["publishCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPack>>;
+  retireCheckPack(req: Omit<Parameters<MoleculeApi["retireCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPack>>;
+  testCheckPack(req: Omit<Parameters<MoleculeApi["testCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPackTestResult>>;
+  runPrecheck(req: Omit<Parameters<MoleculeApi["runPrecheck"]>[0], "sessionId">): Promise<ApiResult<CheckRun>>;
+  getCheckRun(runId: string): Promise<ApiResult<CheckRun>>;
+  listCheckRuns(filters?: Omit<Parameters<MoleculeApi["listCheckRuns"]>[0], "sessionId">): Promise<ApiResult<CheckRun[]>>;
+  createTextFsmTemplate(req: Omit<Parameters<MoleculeApi["createTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate>>;
+  getTextFsmTemplate(templateId: string, version?: number): Promise<ApiResult<TextFsmTemplate>>;
+  listTextFsmTemplates(filters?: Omit<Parameters<MoleculeApi["listTextFsmTemplates"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate[]>>;
+  updateTextFsmTemplate(req: Omit<Parameters<MoleculeApi["updateTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate>>;
+  publishTextFsmTemplate(req: Omit<Parameters<MoleculeApi["publishTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate>>;
+  retireTextFsmTemplate(req: Omit<Parameters<MoleculeApi["retireTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate>>;
+  validateTextFsmTemplate(req: Omit<Parameters<MoleculeApi["validateTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmValidateResult>>;
+  testParseTextFsmTemplate(req: Omit<Parameters<MoleculeApi["testParseTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmParseResult>>;
+  getTextFsmCoverage(platform: string): Promise<ApiResult<TextFsmCoverage>>;
   // ----- ITSM Step 3: native change management -----
   listChanges(filters?: Omit<ListChangesRequest, "sessionId">): Promise<ApiResult<ListChangesResponse>>;
   getChange(number: string): Promise<ApiResult<Change>>;
@@ -3191,6 +3227,163 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     setRelayCapability: (req) =>
       authed<RelayPlatformCapability>(null as unknown as RelayPlatformCapability, async (s) => {
         const res = await bridge!.setRelayCapability({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- ITSM Step 17: pre/post checks + TextFSM templates
+    // (pass-throughs; the engine returns the shapes in
+    // src/shared/ipc.ts). Preview defaults are honest: lists
+    // are empty, singles are absent, a pack test reports
+    // `unevaluated` with no results. -----
+    createCheckPack: (req) =>
+      authed<CheckPack>(null as unknown as CheckPack, async (s) => {
+        const res = await bridge!.createCheckPack({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getCheckPack: (packId, version) =>
+      authed<CheckPack>(null as unknown as CheckPack, async (s) => {
+        const res = await bridge!.getCheckPack({ sessionId: s, packId, version });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listCheckPacks: (filters) =>
+      authed<CheckPack[]>([], async (s) => {
+        const res = await bridge!.listCheckPacks({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    updateCheckPack: (req) =>
+      authed<CheckPack>(null as unknown as CheckPack, async (s) => {
+        const res = await bridge!.updateCheckPack({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    publishCheckPack: (req) =>
+      authed<CheckPack>(null as unknown as CheckPack, async (s) => {
+        const res = await bridge!.publishCheckPack({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    retireCheckPack: (req) =>
+      authed<CheckPack>(null as unknown as CheckPack, async (s) => {
+        const res = await bridge!.retireCheckPack({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    testCheckPack: (req) =>
+      authed<CheckPackTestResult>(
+        {
+          packId: req.packId,
+          version: req.version,
+          targetCiId: req.targetCiId,
+          verdict: "unevaluated",
+          results: [],
+          message: "Pack tests cannot run in design preview — no engine is running.",
+        },
+        async (s) => {
+          const res = await bridge!.testCheckPack({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    runPrecheck: (req) =>
+      authed<CheckRun>(
+        {
+          runId: "",
+          packId: req.packId,
+          packVersion: req.packVersion,
+          phase: "pre",
+          verdict: "unevaluated",
+          results: [],
+          message: "Pre-checks cannot run in design preview — no engine is running.",
+        },
+        async (s) => {
+          const res = await bridge!.runPrecheck({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    getCheckRun: (runId) =>
+      authed<CheckRun>(null as unknown as CheckRun, async (s) => {
+        const res = await bridge!.getCheckRun({ sessionId: s, runId });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listCheckRuns: (filters) =>
+      authed<CheckRun[]>([], async (s) => {
+        const res = await bridge!.listCheckRuns({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    createTextFsmTemplate: (req) =>
+      authed<TextFsmTemplate>(null as unknown as TextFsmTemplate, async (s) => {
+        const res = await bridge!.createTextFsmTemplate({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    getTextFsmTemplate: (templateId, version) =>
+      authed<TextFsmTemplate>(null as unknown as TextFsmTemplate, async (s) => {
+        const res = await bridge!.getTextFsmTemplate({ sessionId: s, templateId, version });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    listTextFsmTemplates: (filters) =>
+      authed<TextFsmTemplate[]>([], async (s) => {
+        const res = await bridge!.listTextFsmTemplates({ sessionId: s, ...filters });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    updateTextFsmTemplate: (req) =>
+      authed<TextFsmTemplate>(null as unknown as TextFsmTemplate, async (s) => {
+        const res = await bridge!.updateTextFsmTemplate({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    publishTextFsmTemplate: (req) =>
+      authed<TextFsmTemplate>(null as unknown as TextFsmTemplate, async (s) => {
+        const res = await bridge!.publishTextFsmTemplate({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    retireTextFsmTemplate: (req) =>
+      authed<TextFsmTemplate>(null as unknown as TextFsmTemplate, async (s) => {
+        const res = await bridge!.retireTextFsmTemplate({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    validateTextFsmTemplate: (req) =>
+      authed<TextFsmValidateResult>(
+        {
+          valid: false,
+          errors: ["Template validation is not available in design preview — no engine is running."],
+          values: [],
+        },
+        async (s) => {
+          const res = await bridge!.validateTextFsmTemplate({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    testParseTextFsmTemplate: (req) =>
+      authed<TextFsmParseResult>(
+        {
+          ok: false,
+          rows: [],
+          headers: [],
+          template: "",
+          source: "",
+          error: "Test-parse is not available in design preview — no engine is running.",
+        },
+        async (s) => {
+          const res = await bridge!.testParseTextFsmTemplate({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    getTextFsmCoverage: (platform) =>
+      authed<TextFsmCoverage>({ platform, commands: [] }, async (s) => {
+        const res = await bridge!.getTextFsmCoverage({ sessionId: s, platform });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

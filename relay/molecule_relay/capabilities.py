@@ -1,10 +1,17 @@
-"""Step 16 capabilities (Relay Design §4.1; Device Model §6).
+"""Step 16 capabilities (Relay Design §4.1; Device Model §6) + Step 17
+``precheck.run`` (Checks Design §6).
 
 Step 16 implements the four READ-ONLY capabilities only. No capability
 writes to a device, needs a plan, or takes free-form commands: every
 command a capability sends is a fixed string from the table below.
 A capability the platform does not support is reported as
 ``not-supported`` with the reason — never simulated.
+
+Step 17 adds ``precheck.run``: it runs a check pack's ``pre`` phase
+(read-only) — collecting each check's ``collect`` capability and
+parsing it with the engine-resolved TextFSM template — and returns
+per-check collections. The worker NEVER evaluates assertions;
+evaluation is engine-side.
 
 Seeded platform support (Device Model §6): IOS-XE is the ONLY seeded
 row. Any other platform is ``unsupported-capability`` at envelope
@@ -35,20 +42,43 @@ import re
 import time
 from typing import Any, Optional
 
-from molecule_relay.drivers import Driver, check_output_rejection, map_driver_error
+from molecule_relay.drivers import (
+    DEVICE_TYPE_BY_PLATFORM,
+    CommandRejected,
+    Driver,
+    check_output_rejection,
+    map_driver_error,
+)
 from molecule_relay.evidence import EvidenceBuffer
+from molecule_relay.failures import detect_command_rejection
 from molecule_relay.protocol import MAX_STRUCTURED_RESULT_BYTES
+from molecule_relay.textfsm_parse import (
+    TEMPLATE_HASH_MISMATCH,
+    ParserRuntimeNotInstalled,
+    TemplateHashMismatch,
+    parse_with_template,
+    sha256_hex,
+    verify_template_hash,
+)
 
 # Step 16 capability set, per platform (Device Model §6 — IOS-XE row
-# is the only seeded one).
+# is the only seeded one), plus Step 17 ``precheck.run`` (Checks
+# Design §6.1) on both seeded platforms.
 CAPABILITIES_BY_PLATFORM: dict[str, set[str]] = {
-    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff"},
+    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
 }
 
 # Fixed command tables per capability per platform. There is no
 # capability that takes arbitrary CLI text.
 COMMANDS: dict[str, dict[str, list[str]]] = {
     "ios-xe": {
+        "inventory.collect": ["show version", "show inventory", "show ip interface brief"],
+        "config.fetch": ["show running-config", "show startup-config"],
+        "config.backup": ["show running-config", "show startup-config"],
+        "config.diff": ["show running-config"],
+    },
+    "eos": {
         "inventory.collect": ["show version", "show inventory", "show ip interface brief"],
         "config.fetch": ["show running-config", "show startup-config"],
         "config.backup": ["show running-config", "show startup-config"],
@@ -75,6 +105,35 @@ _MODEL_PID_RE = re.compile(r"PID:\s*(\S+)", re.IGNORECASE)
 _IP_BRIEF_RE = re.compile(
     r"^(\S+)\s+(\S+)\s+YES\s+\S+\s+(\S+(?:\s+\S+)?)\s+(\S+)\s*$", re.MULTILINE
 )
+# EOS show version (verified against real Drones EOS output,
+# relay/tests/fixtures/drones_eos_show_version.txt):
+#   Drones DRN-7050X
+#   Hardware version:    01.01
+#   Serial number:       DRN7050X738138
+#   Software image version: Drones EOS-flavour 1.0.0
+# The ntc-templates arista_eos show-version template does NOT parse
+# this output (TextFSMError on the first line), so the EOS facts come
+# from these regexes alone.
+_EOS_VERSION_RE = re.compile(r"Software image version:\s+(?:.*\s)?(\S+)\s*$", re.MULTILINE)
+_EOS_SERIAL_RE = re.compile(r"Serial number:\s*(\S+)", re.IGNORECASE)
+_EOS_MODEL_RE = re.compile(r"^Drones\s+(DRN-\S+)\s*$", re.MULTILINE)
+# Drones IOS-XE model line: "Drones DRN-9300 (revision 1.0) with ...".
+# Classic Cisco has no equivalent single line; ntc ``hardware`` covers
+# it there (empty for Drones output).
+_MODEL_DRONES_RE = re.compile(r"^Drones\s+(DRN-\S+)\s+\(revision", re.MULTILINE)
+# EOS show ip interface brief (verified against real Drones EOS output,
+# relay/tests/fixtures/drones_eos_show_ip_interface_brief.txt):
+#   Address
+#   Interface   IP Address  Status  Protocol   MTU    Owner
+#   ----------- ----------- ------- --------- ------- -------
+#   Ethernet1   unassigned  up      up        9214
+#   Loopback0   unassigned  up      up        65535   Lo0
+# The IP token is the raw device token (``unassigned`` or CIDR form
+# such as ``10.0.0.1/24``); the Owner column is optional. The header
+# and dashes rows cannot match: the MTU group requires digits.
+_IP_BRIEF_EOS_RE = re.compile(
+    r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)(?:\s+(\S+))?\s*$", re.MULTILINE
+)
 
 
 def _try_ntc_parse(platform: str, command: str, output: str) -> Optional[Any]:
@@ -83,9 +142,19 @@ def _try_ntc_parse(platform: str, command: str, output: str) -> Optional[Any]:
     A missing library or a missing template is NOT an error — the
     caller falls back to structured regex. The raw output is always
     kept as evidence either way.
+
+    NOTE (Step 17): the import is ``ntc_templates.parse.parse_output``.
+    ``ntc_templates`` exports no ``parse_output`` at package top level
+    (its ``__init__`` exposes only ``__version__``), so the Step 16
+    spelling ``from ntc_templates import parse_output`` raised
+    ImportError on every call and this function ALWAYS returned None —
+    all Step 16 parsing was regex-only. Fixed here and verified
+    against real Drones output (arista_eos ``show ip interface brief``
+    parses; arista_eos ``show version`` raises TextFSMError, so the
+    EOS version facts stay regex-only).
     """
     try:
-        from ntc_templates import parse_output
+        from ntc_templates.parse import parse_output
     except ImportError:
         return None
     try:
@@ -100,21 +169,38 @@ def parse_show_version(output: str, device_type: str = "cisco_ios") -> dict[str,
     Structured regex is the deterministic source for version/serial
     (the ntc-templates row shape varies by template version); the
     ntc-templates parse fills gaps (model) where it returns them.
+    EOS (``arista_eos``) has its own regex variant against the real
+    Drones EOS output — the ntc arista_eos show-version template
+    cannot parse it — and returns model + serial as facts.
     """
     facts: dict[str, Any] = {}
-    match = _VERSION_RE.search(output) or _VERSION_FALLBACK_RE.search(output)
-    if match:
-        facts["version"] = match.group(1)
-    match = _SERIAL_BOARD_RE.search(output)
-    if match:
-        facts["serial"] = match.group(1)
+    if device_type == "arista_eos":
+        match = _EOS_VERSION_RE.search(output)
+        if match:
+            facts["version"] = match.group(1)
+        match = _EOS_SERIAL_RE.search(output)
+        if match:
+            facts["serial"] = match.group(1)
+        match = _EOS_MODEL_RE.search(output)
+        if match:
+            facts["model"] = match.group(1)
+    else:
+        match = _VERSION_RE.search(output) or _VERSION_FALLBACK_RE.search(output)
+        if match:
+            facts["version"] = match.group(1)
+        match = _SERIAL_BOARD_RE.search(output)
+        if match:
+            facts["serial"] = match.group(1)
+        match = _MODEL_DRONES_RE.search(output)
+        if match:
+            facts["model"] = match.group(1)
     parsed = _try_ntc_parse(device_type, "show version", output)
     if isinstance(parsed, list) and parsed:
         row = parsed[0]
         if isinstance(row, dict):
             if "version" not in facts and row.get("version"):
                 facts["version"] = str(row["version"])
-            if row.get("hardware"):
+            if "model" not in facts and row.get("hardware"):
                 facts["model"] = str(row["hardware"])
             if "serial" not in facts and row.get("serial"):
                 serial = row["serial"]
@@ -140,8 +226,35 @@ def parse_show_inventory(output: str) -> dict[str, Any]:
     return facts
 
 
+def _parse_ip_brief_eos_regex(output: str) -> list[dict[str, Any]]:
+    """EOS regex fallback for the Drones ``show ip interface brief`` shape.
+
+    Only used when the ntc-templates arista_eos parse returns nothing
+    (missing library, missing template, or an output variant the
+    template rejects). Header, separator, and the leading ``Address``
+    line cannot match (the MTU group requires digits).
+    """
+    interfaces = []
+    for match in _IP_BRIEF_EOS_RE.finditer(output):
+        name, ip_address, status, protocol, _mtu, _owner = match.groups()
+        interfaces.append(
+            {
+                "name": name,
+                "ipAddress": ip_address,
+                "status": status.strip(),
+                "protocol": protocol.strip(),
+            }
+        )
+    return interfaces
+
+
 def parse_ip_interface_brief(output: str, device_type: str = "cisco_ios") -> list[dict[str, Any]]:
-    """Interfaces from ``show ip interface brief`` (ntc-templates or regex)."""
+    """Interfaces from ``show ip interface brief`` (ntc-templates or regex).
+
+    EOS (``arista_eos``): the ntc arista_eos template parses the real
+    Drones EOS output (verified live); the EOS regex is the fallback
+    for the same table shape.
+    """
     parsed = _try_ntc_parse(device_type, "show ip interface brief", output)
     if isinstance(parsed, list) and parsed:
         interfaces = []
@@ -153,11 +266,15 @@ def parse_ip_interface_brief(output: str, device_type: str = "cisco_ios") -> lis
                     "name": str(row.get("interface", "")),
                     "ipAddress": str(row.get("ip_address", "")),
                     "status": str(row.get("status", "")),
-                    "protocol": str(row.get("proto", "")),
+                    # ntc names the column "proto" (cisco_ios) or
+                    # "protocol" (arista_eos).
+                    "protocol": str(row.get("proto") or row.get("protocol") or ""),
                 }
             )
         if interfaces:
             return interfaces
+    if device_type == "arista_eos":
+        return _parse_ip_brief_eos_regex(output)
     interfaces = []
     for match in _IP_BRIEF_RE.finditer(output):
         name, ip_address, status, protocol = match.groups()
@@ -230,6 +347,9 @@ class CapabilityContext:
         read_timeout: float,
         previous_backup: Optional[dict[str, Any]] = None,
         cancel_check: Optional[Any] = None,
+        checks: Optional[list[dict[str, Any]]] = None,
+        templates: Optional[list[dict[str, Any]]] = None,
+        parameters: Optional[dict[str, Any]] = None,
     ) -> None:
         self.ci_id = ci_id
         self.platform = platform
@@ -238,6 +358,13 @@ class CapabilityContext:
         self.read_timeout = read_timeout
         self.previous_backup = previous_backup
         self.cancel_check = cancel_check
+        # Step 17 precheck.run only: the check specs, the engine-resolved
+        # templates, and the (already parameter-substituted) parameters.
+        # The worker never guesses these — the job message must carry
+        # them (envelope.validate_job_message enforces it).
+        self.checks = list(checks) if checks else []
+        self.templates = list(templates) if templates else []
+        self.parameters = dict(parameters) if isinstance(parameters, dict) else {}
 
     def cancelled(self) -> bool:
         return bool(self.cancel_check and self.cancel_check())
@@ -280,9 +407,43 @@ def _check_structured_size(result: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
-    """Run one Step 16 capability against one target. Returns §4.4 result."""
+    """Run one capability against one target. Returns §4.4 result.
+
+    ``precheck.run`` (Step 17) does not use the fixed COMMANDS table:
+    its commands come from the checks' ``collect`` values, so it is
+    dispatched before the table lookup below.
+    """
     started = time.monotonic()
     result = _base_result(ctx)
+    if capability == "precheck.run":
+        try:
+            return _run_precheck(ctx, result, started)
+        except TemplateHashMismatch as exc:
+            # Fail-closed: a template whose body does not match its
+            # envelope hash refuses the whole job (Design §7.5). No
+            # partial collections are returned.
+            result["status"] = "failed"
+            result["failureKind"] = "protocol-response"
+            result["failureCode"] = TEMPLATE_HASH_MISMATCH
+            result["summary"] = "template hash mismatch: %s" % exc.template_id
+            result["details"] = {"templateId": exc.template_id}
+            result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
+            connect_ms = getattr(ctx.driver, "connect_ms", None)
+            if isinstance(connect_ms, int):
+                result["timing"]["connectMs"] = connect_ms
+            return result
+        except BaseException as exc:  # connect/auth/transport failure mid-run
+            code, kind, detail = map_driver_error(exc, phase="command")
+            result["status"] = "failed"
+            result["failureKind"] = kind
+            result["failureCode"] = code
+            result["summary"] = "precheck.run failed: %s" % detail
+            result["details"] = {"failureDetail": detail}
+            result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
+            connect_ms = getattr(ctx.driver, "connect_ms", None)
+            if isinstance(connect_ms, int):
+                result["timing"]["connectMs"] = connect_ms
+            return result
     commands = COMMANDS.get(ctx.platform, {}).get(capability)
     if commands is None:
         result["status"] = "not-supported"
@@ -360,9 +521,14 @@ def _finish_guarded(finish, ctx, result, outputs, **kwargs):
 
 def _finish_inventory(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[str, str]) -> dict[str, Any]:
     facts: dict[str, Any] = {"platform": ctx.platform}
-    facts.update(parse_show_version(outputs.get("show version", "")))
+    # The parsers need the platform's Netmiko device_type: the EOS
+    # regex/ntc variants (arista_eos) never run under the cisco_ios
+    # default, and inventory.collect on EOS returned no version and
+    # no interfaces before this (Step 17 fix).
+    device_type = DEVICE_TYPE_BY_PLATFORM.get(ctx.platform, "cisco_ios")
+    facts.update(parse_show_version(outputs.get("show version", ""), device_type))
     facts.update(parse_show_inventory(outputs.get("show inventory", "")))
-    interfaces = parse_ip_interface_brief(outputs.get("show ip interface brief", ""))
+    interfaces = parse_ip_interface_brief(outputs.get("show ip interface brief", ""), device_type)
     facts["interfaces"] = interfaces
     up, down = count_interfaces_up(interfaces)
     for command, output in outputs.items():
@@ -446,5 +612,300 @@ def _finish_diff(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[s
         )
     else:
         result["summary"] = "running config matches the previous backup"
+    oversize = _check_structured_size(result)
+    return oversize if oversize is not None else result
+
+
+# ---------------------------------------------------------------- precheck.run (Step 17)
+def _precheck_commands_for_collect(ctx: CapabilityContext, collect: Optional[str]) -> Optional[list[str]]:
+    """Fixed driver commands for one precheck ``collect`` value (Design §2.4).
+
+    Returns the command list, or None for an unknown collect value —
+    the checks on it report ``collection_failed``; the worker never
+    invents a command.
+    """
+    if collect == "config.running":
+        return ["show running-config"]
+    if collect == "reachability":
+        # The driver is already built (connect + auth done at
+        # construction); ``show version`` is the probe command.
+        return ["show version"]
+    if collect == "inventory":
+        return list(COMMANDS.get(ctx.platform, {}).get("inventory.collect") or [])
+    if collect == "config.backup":
+        return list(COMMANDS.get(ctx.platform, {}).get("config.backup") or [])
+    return None
+
+
+def _is_sensitive_command(command: str, template: Optional[dict[str, Any]]) -> bool:
+    """True when a command's raw text must never leave the worker.
+
+    Sensitive means the template entry says ``sensitive: true`` OR the
+    command is ``show running-config`` (Design §7.4). A sensitive
+    collection carries rows + rawSha256 ONLY — never rawText.
+    """
+    if command == "show running-config":
+        return True
+    return bool(template is not None and template.get("sensitive") is True)
+
+
+def _find_template_for_command(
+    templates: list[dict[str, Any]], command: str, parse_name: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """The template entry for ``command`` under the check's parse name.
+
+    The worker matches by (command, templateId == parse name): the
+    engine resolved the pack's ``parse: <name>`` to the effective
+    template, and the job message carries that template under the same
+    name. An entry for the command under a DIFFERENT name belongs to
+    another check's parse and must never be applied here — a check
+    whose parse name has no entry for the command is ``no_template``.
+    (Contract for the engine: send ``templateId`` equal to the pack's
+    parse name.)
+    """
+    for entry in templates:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("command") != command:
+            continue
+        if parse_name is None or entry.get("templateId") == parse_name:
+            return entry
+    return None
+
+
+def _precheck_record(
+    check_name: str,
+    command: str,
+    status: str,
+    raw: str,
+    template: Optional[dict[str, Any]] = None,
+    rows: Optional[list[dict[str, Any]]] = None,
+    error_kind: Optional[str] = None,
+    error_code: Optional[str] = None,
+    auth: Optional[bool] = None,
+    facts: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """One per-(check, command) collection record.
+
+    Shape (Step 17 brief §3): ``checkName, command, status`` (one of
+    ``collected | collection_failed | no_template | parse_failed |
+    parser_runtime_missing``), ``rows`` (parsed rows, when parsed),
+    ``rawSha256`` (always), ``rawText`` (only when the command is not
+    sensitive — NEVER for ``show running-config`` or a template marked
+    sensitive), ``templateId / templateVersion / templateSha256``
+    (when a template was used), ``errorKind / errorCode`` (the mapped
+    failure kind + worker code, when the collection failed).
+    ``auth`` / ``facts`` are reachability-only extras: ``auth`` is
+    true when the driver was built (connect + auth succeeded) and
+    ``facts`` carries the ``show version`` facts as a bonus.
+    """
+    record: dict[str, Any] = {
+        "checkName": check_name,
+        "command": command,
+        "status": status,
+        "rawSha256": sha256_hex(raw),
+    }
+    if rows is not None:
+        record["rows"] = rows
+    if template is not None:
+        record["templateId"] = template.get("templateId")
+        record["templateVersion"] = template.get("templateVersion")
+        record["templateSha256"] = template.get("templateSha256")
+    if error_kind is not None:
+        record["errorKind"] = error_kind
+    if error_code is not None:
+        record["errorCode"] = error_code
+    if auth is not None:
+        record["auth"] = auth
+    if facts is not None:
+        record["facts"] = facts
+    if not _is_sensitive_command(command, template):
+        record["rawText"] = raw
+    return record
+
+
+def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float) -> dict[str, Any]:
+    """Collect + parse for ``precheck.run``; the worker NEVER evaluates assertions.
+
+    One record per (check, command). Each distinct command is run once
+    and shared across checks. A rejected read command (``% Invalid
+    input``) is a per-record ``collection_failed`` — the JOB stays
+    completed (evaluation is engine-side). A connect/auth/transport
+    failure fails the job with the mapped kind (raised to
+    :func:`run_capability`). A template hash mismatch raises
+    :class:`TemplateHashMismatch` and refuses the whole job
+    fail-closed (also handled in :func:`run_capability`).
+
+    No evidence files are written: the collections ARE the result
+    (rows + rawSha256); the engine persists snapshots from them.
+    """
+    checks = ctx.checks or []
+    templates = ctx.templates or []
+    device_type = DEVICE_TYPE_BY_PLATFORM.get(ctx.platform, "cisco_ios")
+
+    # Resolve each check's commands (unknown collect -> no commands).
+    check_commands: list[tuple[dict[str, Any], list[str]]] = []
+    for check in checks:
+        collect = check.get("collect") if isinstance(check, dict) else None
+        commands = _precheck_commands_for_collect(ctx, collect) if isinstance(collect, str) else None
+        check_commands.append((check, commands if commands is not None else []))
+    wanted: list[str] = []
+    for _check, commands in check_commands:
+        for command in commands:
+            if command not in wanted:
+                wanted.append(command)
+
+    # Run each distinct command once. Values are ("ok", raw, None) or
+    # ("rejected", raw, (code, kind)).
+    collected: dict[str, tuple[str, str, Optional[tuple[str, str]]]] = {}
+    for command in wanted:
+        if ctx.cancelled():
+            result["status"] = "failed"
+            result["failureKind"] = "protocol-response"
+            result["failureCode"] = "WORKER_ERROR"
+            result["summary"] = "job cancelled by Core"
+            result["details"] = {"reason": "cancelled"}
+            result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
+            return result
+        try:
+            raw = ctx.driver.run_command(command, ctx.read_timeout)
+        except CommandRejected as exc:
+            # NetmikoDriver raises on inline rejection; the rejection
+            # text itself was not returned, so there is no raw output.
+            code, kind, _detail = map_driver_error(exc, phase="command")
+            collected[command] = ("rejected", "", (code, kind))
+            continue
+        pattern = detect_command_rejection(raw)
+        if pattern is not None:
+            collected[command] = ("rejected", raw, ("COMMAND_REJECTED", "command-acceptance"))
+        else:
+            collected[command] = ("ok", raw, None)
+
+    records: list[dict[str, Any]] = []
+    for check, commands in check_commands:
+        name = check.get("name") if isinstance(check, dict) else None
+        check_name = str(name) if name else "<unnamed>"
+        collect = check.get("collect") if isinstance(check, dict) else None
+        parse = check.get("parse") if isinstance(check, dict) else None
+        if not commands:
+            # Unknown collect value: no command exists to run.
+            records.append(
+                _precheck_record(
+                    check_name,
+                    "",
+                    "collection_failed",
+                    "",
+                    error_kind="protocol-response",
+                    error_code="unknown-collect",
+                )
+            )
+            continue
+        for command in commands:
+            state, raw, err = collected[command]
+            is_reachability = collect == "reachability"
+            if state == "rejected":
+                code, kind = err or ("COMMAND_REJECTED", "command-acceptance")
+                record = _precheck_record(
+                    check_name, command, "collection_failed", raw,
+                    error_kind=kind, error_code=code,
+                )
+                if is_reachability:
+                    # The probe command failed, but the driver WAS
+                    # built — connect + auth succeeded.
+                    record["auth"] = True
+                records.append(record)
+                continue
+            # state == "ok"
+            facts = parse_show_version(raw, device_type) if is_reachability else None
+            auth = True if is_reachability else None
+            if isinstance(parse, str) and parse not in ("raw", ""):
+                # `textfsm:<name>` (design §3.2) or a bare template
+                # name (Appendix A writes `parse: passwords`; the
+                # engine resolves both spellings at publish,
+                # checks.rs, and the fake worker accepts both). A
+                # bare name IS the template name. (Live test
+                # 2026-12-03: the previous `startswith("textfsm:")`
+                # gate returned parse_failed/unknown-parse for the
+                # seeded pack without ever parsing, so the pack was
+                # unevaluated against live output.)
+                parse_name = (
+                    parse[len("textfsm:"):]
+                    if parse.startswith("textfsm:")
+                    else parse
+                )
+                template = _find_template_for_command(templates, command, parse_name)
+                if template is None:
+                    records.append(
+                        _precheck_record(
+                            check_name, command, "no_template", raw,
+                            auth=auth, facts=facts,
+                        )
+                    )
+                    continue
+                # Hash verified BEFORE parsing; a mismatch raises and
+                # refuses the whole job fail-closed.
+                verify_template_hash(
+                    str(template.get("body") or ""),
+                    template.get("templateSha256"),
+                    template_id=str(template.get("templateId") or "<unknown>"),
+                )
+                try:
+                    parsed = parse_with_template(
+                        str(template.get("body") or ""),
+                        raw,
+                        template_id=str(template.get("templateId") or ""),
+                        template_version=str(template.get("templateVersion") or ""),
+                        template_sha256=str(template.get("templateSha256") or ""),
+                    )
+                except ParserRuntimeNotInstalled:
+                    records.append(
+                        _precheck_record(
+                            check_name, command, "parser_runtime_missing", raw,
+                            template=template, error_kind="protocol-response",
+                            error_code="parser-runtime-not-installed",
+                            auth=auth, facts=facts,
+                        )
+                    )
+                    continue
+                except Exception:
+                    records.append(
+                        _precheck_record(
+                            check_name, command, "parse_failed", raw,
+                            template=template, error_kind="protocol-response",
+                            error_code="parse-failed", auth=auth, facts=facts,
+                        )
+                    )
+                    continue
+                records.append(
+                    _precheck_record(
+                        check_name, command, "collected", raw,
+                        template=template, rows=parsed["rows"], auth=auth, facts=facts,
+                    )
+                )
+            else:
+                records.append(
+                    _precheck_record(
+                        check_name, command, "collected", raw,
+                        auth=auth, facts=facts,
+                    )
+                )
+
+    counts: dict[str, int] = {}
+    for record in records:
+        counts[record["status"]] = counts.get(record["status"], 0) + 1
+    result["details"] = {
+        "collections": records,
+        "checkCount": len(checks),
+        "statusCounts": counts,
+    }
+    result["summary"] = "precheck: %d checks, %d collection records (%s)" % (
+        len(checks),
+        len(records),
+        ", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts)) or "none",
+    )
+    result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
+    connect_ms = getattr(ctx.driver, "connect_ms", None)
+    if isinstance(connect_ms, int):
+        result["timing"]["connectMs"] = connect_ms
     oversize = _check_structured_size(result)
     return oversize if oversize is not None else result

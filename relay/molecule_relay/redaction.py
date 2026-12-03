@@ -58,15 +58,23 @@ SECRET_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
         "password-assignment",
         # Assignment forms ("password=...", "password: ...") AND the
         # IOS space form ("password <value>", "password 7 <hash>").
-        re.compile(r"(?i)(password|passwd|pwd)\s*[=:]?\s*(\d+\s+)?\S+"),
+        # The separator between the keyword and the value is REQUIRED
+        # (one of whitespace, "=", ":"): without it the pattern ate
+        # bare identifiers — the template id "passwords", the config
+        # keyword "password-encryption" — which Step 17 puts in result
+        # fields (check names, template ids) where redaction corrupts
+        # the protocol instead of protecting a secret.
+        re.compile(r"(?i)(password|passwd|pwd)[\s=:]+(\d+\s+)?\S+"),
     ),
     (
         "secret-assignment",
-        re.compile(r"(?i)(secret|api[_-]?key|apikey|token|auth[_-]?token)\s*[=:]?\s*(\d+\s+)?\S+"),
+        # Same separator rule as password-assignment: a bare word
+        # such as the check name "all-secrets-type-6-or-9" must survive.
+        re.compile(r"(?i)(secret|api[_-]?key|apikey|token|auth[_-]?token)[\s=:]+(\d+\s+)?\S+"),
     ),
     (
         "key-assignment",
-        re.compile(r"(?i)\b(private[_-]?key|secret[_-]?key)\s*[=:]?\s*(\d+\s+)?\S+"),
+        re.compile(r"(?i)\b(private[_-]?key|secret[_-]?key)[\s=:]+(\d+\s+)?\S+"),
     ),
 ]
 

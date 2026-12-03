@@ -1050,7 +1050,33 @@ export type MoleculeMethod =
   | "relay.device.revokeCredential"
   | "relay.device.compareBaseline"
   | "relay.platform.listCapabilities"
-  | "relay.platform.setCapability";
+  | "relay.platform.setCapability"
+  // ITSM Step 17 — pre/post checks + TextFSM templates
+  // (MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md §§2–3, 7–8, 11).
+  // Method contract as given to the engine worker; the engine
+  // is the authority. `checks.pack.test` runs a draft pack
+  // read-only against a lab CI; `checks.precheck.run` runs a
+  // published pack version's `pre` phase. `unevaluated` is a
+  // first-class result status alongside pass/fail/skip.
+  | "checks.pack.create"
+  | "checks.pack.get"
+  | "checks.pack.list"
+  | "checks.pack.update"
+  | "checks.pack.publish"
+  | "checks.pack.retire"
+  | "checks.pack.test"
+  | "checks.precheck.run"
+  | "checks.run.get"
+  | "checks.run.list"
+  | "textfsm.template.create"
+  | "textfsm.template.get"
+  | "textfsm.template.list"
+  | "textfsm.template.update"
+  | "textfsm.template.publish"
+  | "textfsm.template.retire"
+  | "textfsm.template.validate"
+  | "textfsm.template.testParse"
+  | "textfsm.coverage";
 
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
@@ -1382,6 +1408,35 @@ export interface MoleculeApi {
   compareRelayBaseline(req: { sessionId: string; ciId: string; baselineId?: string }): Promise<ApiResult<RelayBaselineComparison>>;
   listRelayCapabilities(req: { sessionId: string; platform?: string }): Promise<ApiResult<RelayPlatformCapability[]>>;
   setRelayCapability(req: { sessionId: string; platform: string; capability: string; supported: boolean }): Promise<ApiResult<RelayPlatformCapability>>;
+  // ----- ITSM Step 17: pre/post checks + TextFSM templates
+  // (MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md §§2–3, 7–8, 11).
+  // The engine is the sole authority; the UI only calls these
+  // through getApi() and shows the engine's refusal when a call
+  // is refused or unimplemented. Param shapes are the Step 17
+  // brief's contract — adapt to the engine's actual shape if it
+  // differs; never invent fields. `update` is draft-only (the
+  // engine refuses it on a published version); publish creates
+  // a new immutable version; retire only stops new attachments.
+  // There is no delete for published versions. -----
+  createCheckPack(req: { sessionId: string; name: string; changeType: string; platform: string; parameters?: CheckParameter[]; pre?: CheckSpec[]; post?: CheckSpec[]; sourceYaml?: string }): Promise<ApiResult<CheckPack>>;
+  getCheckPack(req: { sessionId: string; packId: string; version?: number }): Promise<ApiResult<CheckPack>>;
+  listCheckPacks(req: { sessionId: string; platform?: string; changeType?: string; status?: string }): Promise<ApiResult<CheckPack[]>>;
+  updateCheckPack(req: { sessionId: string; packId: string; version: number; parameters?: CheckParameter[]; pre?: CheckSpec[]; post?: CheckSpec[]; sourceYaml?: string }): Promise<ApiResult<CheckPack>>;
+  publishCheckPack(req: { sessionId: string; packId: string; version: number }): Promise<ApiResult<CheckPack>>;
+  retireCheckPack(req: { sessionId: string; packId: string; version: number; reason?: string }): Promise<ApiResult<CheckPack>>;
+  testCheckPack(req: { sessionId: string; packId: string; version: number; targetCiId: string; parameters?: Record<string, unknown> }): Promise<ApiResult<CheckPackTestResult>>;
+  runPrecheck(req: { sessionId: string; packId: string; packVersion: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }): Promise<ApiResult<CheckRun>>;
+  getCheckRun(req: { sessionId: string; runId: string }): Promise<ApiResult<CheckRun>>;
+  listCheckRuns(req: { sessionId: string; changeId?: string; packId?: string; limit?: number; offset?: number }): Promise<ApiResult<CheckRun[]>>;
+  createTextFsmTemplate(req: { sessionId: string; name: string; platform: string; command: string; scope: TextFsmTemplateScope; scopeId?: string; body: string; baseBuiltinVersion?: number }): Promise<ApiResult<TextFsmTemplate>>;
+  getTextFsmTemplate(req: { sessionId: string; templateId: string; version?: number }): Promise<ApiResult<TextFsmTemplate>>;
+  listTextFsmTemplates(req: { sessionId: string; platform?: string; command?: string; scope?: string; status?: string }): Promise<ApiResult<TextFsmTemplate[]>>;
+  updateTextFsmTemplate(req: { sessionId: string; templateId: string; version: number; body?: string; name?: string; command?: string; scopeId?: string; baseBuiltinVersion?: number }): Promise<ApiResult<TextFsmTemplate>>;
+  publishTextFsmTemplate(req: { sessionId: string; templateId: string; version: number }): Promise<ApiResult<TextFsmTemplate>>;
+  retireTextFsmTemplate(req: { sessionId: string; templateId: string; version: number; reason?: string }): Promise<ApiResult<TextFsmTemplate>>;
+  validateTextFsmTemplate(req: { sessionId: string; body: string; platform?: string; command?: string }): Promise<ApiResult<TextFsmValidateResult>>;
+  testParseTextFsmTemplate(req: { sessionId: string; platform: string; command: string; output: string; body?: string }): Promise<ApiResult<TextFsmParseResult>>;
+  getTextFsmCoverage(req: { sessionId: string; platform: string }): Promise<ApiResult<TextFsmCoverage>>;
   // ----- ITSM Step 3: native change management -----
   // Engine-verified (Track B, 2026-12-01, rust/src/itsm.rs): approval
   // / execution / verification methods return the updated Change
@@ -3493,6 +3548,265 @@ export interface RelayPlatformCapability {
   capability: string;
   supported: boolean;
   updatedAt?: string;
+}
+
+// ---------------------------------------------------------------------------
+// ITSM Step 17 — pre/post checks + TextFSM templates
+// (MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md §§2–3, 7–8, 11).
+// Shapes are the Step 17 brief's contract as given to the engine
+// worker. Optional fields are tolerated where the engine's exact
+// field names are confirmed when it lands; the UI renders
+// whichever is present and never invents a pack, run or template.
+// ---------------------------------------------------------------------------
+
+/** Pack / template lifecycle status (design §2.1, §8.4). A
+ *  published version is immutable; retire only stops new
+ *  attachments — already-approved changes keep running it. */
+export type CheckPackStatus = "draft" | "published" | "retired";
+
+/** Severity (`on_fail`, design §2.3). `block` fails the phase,
+ *  `warn` is recorded and never blocks, `halt` is post-checks
+ *  only and halts the change in `verification failed`. */
+export type CheckSeverity = "block" | "warn" | "halt";
+
+/** Check result status (design §3.4). `unevaluated` is the
+ *  fourth status: the check could not be judged — never a pass,
+ *  never a fail. */
+export type CheckResultStatus = "pass" | "fail" | "skip" | "unevaluated";
+
+/** Check phase: `pre` runs at change creation and immediately
+ *  before apply; `post` / `soak` are `verify.run` (Step 18). */
+export type CheckPhase = "pre" | "post" | "soak";
+
+/** Phase verdict. `unevaluated` means at least one check could
+ *  not be judged; `all_pass` treats it as not-ok. */
+export type CheckVerdict = "pass" | "fail" | "unevaluated";
+
+/** Declared parameter types (design §8.2). Parameters never
+ *  carry secrets: a parameter may name a credential by
+ *  reference, never a secret value. */
+export type CheckParameterType = "ip" | "number" | "cidr" | "string" | "enum" | "boolean";
+
+export interface CheckParameter {
+  name: string;
+  type: CheckParameterType;
+  required?: boolean;
+  description?: string;
+  enumValues?: string[];
+  default?: unknown;
+}
+
+/** One check spec (design §2.1). `collect` names a capability,
+ *  never a raw command string. `parse` is `raw` (default) or
+ *  `textfsm:<name>`; the engine resolves the effective template
+ *  at job time (device > group > global > built-in). `row` /
+ *  `no_row` expectations require `parse: textfsm`. `assert` is
+ *  the fact-assertion / output-matcher form (design §3.1);
+ *  `test` + `field` / `where` / `expect` / `op` / `value` is
+ *  the structured form (design §3.2). */
+export interface CheckSpec {
+  name: string;
+  description?: string;
+  collect: string;
+  parse?: string;
+  assert?: string;
+  test?: string;
+  field?: string;
+  where?: Record<string, string>;
+  row?: Record<string, unknown>;
+  expect?: unknown;
+  op?: string;
+  value?: unknown;
+  min?: number;
+  max?: number;
+  on_fail: CheckSeverity;
+  on_missing?: "skip" | "fail";
+  wait_up_to?: number;
+  timeout?: number;
+  sensitive?: boolean;
+}
+
+/** One immutable pack version (design §11 `check_pack_versions`).
+ *  `parameters_json` / `pre_json` / `post_json` arrive as parsed
+ *  arrays; `source_yaml` is the YAML as written, stored with the
+ *  version so the editor starts from the real file. */
+export interface CheckPackVersion {
+  id: string;
+  packId: string;
+  version: number;
+  parameters: CheckParameter[];
+  pre: CheckSpec[];
+  post: CheckSpec[];
+  sourceYaml?: string | null;
+  status: CheckPackStatus;
+  createdBy?: string | null;
+  createdAt?: string;
+}
+
+/** A check pack (design §11 `check_packs`): the unit of
+ *  authoring, testing, publishing and versioning. A change
+ *  references a pack version, never "the latest". */
+export interface CheckPack {
+  id: string;
+  name: string;
+  changeType: string;
+  platform: string;
+  currentVersion: number;
+  status?: CheckPackStatus;
+  createdBy?: string | null;
+  createdAt?: string;
+  /** The current version, when the engine embeds it. */
+  current?: CheckPackVersion | null;
+  versions?: CheckPackVersion[];
+}
+
+/** One check verdict inside a run (design §3.4, §6.4).
+ *  `expected` / `observed` are the judged values; `reason` is
+ *  the machine-readable unevaluated reason (`no_template`,
+ *  `parse_failed`, `collection_failed`,
+ *  `template_hash_mismatch`) when the status is `unevaluated`. */
+export interface CheckResult {
+  checkName: string;
+  status: CheckResultStatus;
+  reason?: string | null;
+  expected?: unknown;
+  observed?: unknown;
+  evidenceIds?: string[];
+  durationMs?: number | null;
+}
+
+/** One phase run (design §11 `check_runs` + the
+ *  `checks.precheck.run` return shape in the Step 17 brief:
+ *  `{ runId, verdict, results }`). `id` is tolerated as an
+ *  alias for `runId` if the engine returns it. */
+export interface CheckRun {
+  runId: string;
+  id?: string;
+  changeId?: string | null;
+  packId: string;
+  packVersion: number;
+  phase: CheckPhase;
+  targetCiId?: string | null;
+  targetCiIds?: string[];
+  verdict: CheckVerdict;
+  state?: string;
+  results: CheckResult[];
+  startedAt?: string;
+  finishedAt?: string | null;
+  message?: string | null;
+}
+
+/** `checks.pack.test` result: the draft pack run read-only
+ *  against a lab CI, per check expected vs observed. */
+export interface CheckPackTestResult {
+  packId: string;
+  version: number;
+  targetCiId: string;
+  verdict: CheckVerdict;
+  results: CheckResult[];
+  message?: string | null;
+}
+
+/** Template scope (design §7.3). Resolution order at job
+ *  time: device > group > global > built-in. */
+export type TextFsmTemplateScope = "device" | "group" | "global" | "builtin";
+
+/** Template version status — same lifecycle as packs. */
+export type TextFsmTemplateStatus = "draft" | "published" | "retired";
+
+/** One immutable template version (design §11
+ *  `textfsm_template_versions`). `body_sha256` is the
+ *  envelope hash (§7.5); `base_builtin_version` is the
+ *  built-in version the override was written against (§7.8). */
+export interface TextFsmTemplateVersion {
+  id: string;
+  templateId: string;
+  version: number;
+  body: string;
+  bodySha256?: string;
+  baseBuiltinVersion?: number | null;
+  staleFlag?: boolean;
+  status: TextFsmTemplateStatus;
+  createdBy?: string | null;
+  createdAt?: string;
+}
+
+/** A TextFSM template (design §11 `textfsm_templates`).
+ *  `staleFlag` means "built-in updated — re-test" (§7.8): the
+ *  override keeps working, with `baseBuiltinVersion` (what it
+ *  was written against) and `builtinVersion` (the current
+ *  built-in) both shown. `body` / `values` are present when the
+ *  engine returns the current version's body and its Value
+ *  field list — the row-key auto-fill source for check packs. */
+export interface TextFsmTemplate {
+  id: string;
+  name: string;
+  platform: string;
+  command: string;
+  scope: TextFsmTemplateScope;
+  scopeId?: string | null;
+  currentVersion: number;
+  status?: TextFsmTemplateStatus;
+  baseBuiltinVersion?: number | null;
+  builtinVersion?: number | null;
+  staleFlag?: boolean;
+  body?: string | null;
+  values?: string[];
+  createdBy?: string | null;
+  createdAt?: string;
+  current?: TextFsmTemplateVersion | null;
+  versions?: TextFsmTemplateVersion[];
+}
+
+/** `textfsm.template.validate` result. `values` is the Value
+ *  field list — the auto-fill source for row keys in the pack
+ *  editor. */
+export interface TextFsmValidateResult {
+  valid: boolean;
+  errors: string[];
+  values: string[];
+}
+
+/** `textfsm.template.testParse` result (mirrors VireoNet POST
+ *  /textfsm/parse). `source` is which template resolved
+ *  (`user` | `ntc` | `inline` | the scope that won); `error`
+ *  carries the parse failure when `ok` is false. */
+export interface TextFsmParseResult {
+  ok: boolean;
+  rows: Record<string, unknown>[];
+  headers: string[];
+  template: string;
+  source: string;
+  platform?: string;
+  error?: string | null;
+}
+
+/** One command's template coverage at one scope (design
+ *  §7.7): which template wins there, if any. */
+export interface TextFsmCoverageScope {
+  templateId?: string;
+  name?: string;
+  version?: number;
+}
+
+/** One command in `textfsm.coverage`: which scopes have a
+ *  template and which checks use it. A command with no
+ *  template at any scope is a gap — listed, never hidden. */
+export interface TextFsmCoverageCommand {
+  command: string;
+  device?: TextFsmCoverageScope | null;
+  group?: TextFsmCoverageScope | null;
+  global?: TextFsmCoverageScope | null;
+  builtin?: TextFsmCoverageScope | null;
+  hasTemplate: boolean;
+  checks: Array<{ packId: string; packName?: string; checkName: string }>;
+}
+
+/** `textfsm.coverage` result: per platform, commands used by
+ *  check packs with template coverage at each scope. */
+export interface TextFsmCoverage {
+  platform: string;
+  commands: TextFsmCoverageCommand[];
 }
 
 export interface OutboxRetryResult {

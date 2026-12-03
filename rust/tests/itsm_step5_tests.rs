@@ -299,13 +299,14 @@ fn envelope_and_schema_registry() {
     // security_event_acknowledged, plus 20 Step 14 additions in
     // migration v16: molecule.workflow.*, plus 181 Kafka-expansion
     // additions in migration v17, plus 58 Relay additions in
-    // migration v18: molecule.relay.* / itsm.cmdb.*).
+    // migration v18: molecule.relay.* / itsm.cmdb.*), plus 16 Checks
+    // additions in migration v19: molecule.checks.* / molecule.textfsm.*).
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        407,
-        "registry must seed all 407 event types at v1"
+        423,
+        "registry must seed all 423 event types at v1"
     );
     assert!(schemas
         .iter()

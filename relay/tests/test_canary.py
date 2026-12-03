@@ -22,12 +22,15 @@ import json
 import os
 import shutil
 
+from molecule_relay.textfsm_parse import BUILTIN_PASSWORDS_TEMPLATE, parse_with_template
 from tests.helpers import (
     FakeDriverFactory,
     make_envelope,
     make_job,
+    make_precheck_job,
     make_worker,
     run_job_through_worker,
+    template_entry,
 )
 
 CANARY_CRED = "CANARY-CRED-9f3a7b2e4d1c"
@@ -125,3 +128,86 @@ def test_canary_never_leaves_the_evidence_body():
     patterns = [entry["pattern"] for entry in result.get("redactionLog", [])]
     assert "exact-credential-match" in patterns
     shutil.rmtree(evidence_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- Step 17: parsed output
+# The Appendix A passwords template captures username + type digit
+# only — the secret VALUE is matched but never a Value. These canaries
+# sit in the secret-value position of template-shaped lines; none may
+# appear in any fact, evidence object, or result field.
+CANARY_PARSE_ADMIN = "CANARY-PARSE-9f3a7b2e-admin"
+CANARY_PARSE_BACKUP = "CANARY-PARSE-77aa11cc-backup"
+CANARY_PARSE_ENABLE = "CANARY-PARSE-44cc22-enable"
+
+PARSE_POISONED_RUNNING = """!
+service password-encryption
+username admin secret 9 $9$%s
+username backup password 6 %s
+enable secret 9 $9$%s
+!
+""" % (CANARY_PARSE_ADMIN, CANARY_PARSE_BACKUP, CANARY_PARSE_ENABLE)
+
+PARSE_CANARIES = (CANARY_PARSE_ADMIN, CANARY_PARSE_BACKUP, CANARY_PARSE_ENABLE)
+
+
+def test_canary_never_in_parsed_output():
+    # Unit level: the parse path itself never returns a secret value.
+    parsed = parse_with_template(BUILTIN_PASSWORDS_TEMPLATE, PARSE_POISONED_RUNNING)
+    assert parsed["rows"] == [
+        {"USERNAME": "admin", "TYPE": "9"},
+        {"USERNAME": "backup", "TYPE": "6"},
+        {"USERNAME": "", "TYPE": "9"},
+    ]
+    for canary in PARSE_CANARIES:
+        assert canary not in json.dumps(parsed)
+
+    # Worker level: a precheck.run job through the REAL worker path.
+    checks = [
+        {"name": "all-secrets-type-6-or-9", "collect": "config.running",
+         "parse": "textfsm:passwords", "assert": "every record.type in [6, 9]",
+         "on_fail": "block"},
+    ]
+    templates = [
+        template_entry("show running-config", "passwords", BUILTIN_PASSWORDS_TEMPLATE,
+                       sensitive=True),
+    ]
+    factory = FakeDriverFactory(outputs={"show running-config": PARSE_POISONED_RUNNING})
+    worker, _stdin, stdout, stderr = make_worker(factory=factory)
+    job = make_precheck_job(checks, templates)
+    evidence_dir = job["evidenceDir"]
+    try:
+        result, _messages = run_job_through_worker(worker, stdout, job)
+        assert result["status"] == "completed"
+        cap = result["capabilityResults"][0]
+        records = cap["details"]["collections"]
+        assert len(records) == 1
+        record = records[0]
+        assert record["status"] == "collected"
+        assert record["rows"] == parsed["rows"]
+
+        # 1. No canary in the result JSON (every stdout protocol line).
+        for canary in PARSE_CANARIES:
+            assert canary not in stdout.getvalue()
+            assert canary not in json.dumps(result)
+
+        # 2. No canary in any event payload the worker would emit.
+        payload = simulate_event_payload(result)
+        for canary in PARSE_CANARIES:
+            assert canary not in json.dumps(payload)
+
+        # 3. No canary in the worker's stderr log capture.
+        for canary in PARSE_CANARIES:
+            assert canary not in stderr.getvalue()
+
+        # 4. No canary in the evidence index — and precheck writes no
+        # evidence files at all (collections ARE the result), so there
+        # is no evidence body for a secret to hide in either.
+        assert result["evidenceRefs"] == []
+        for canary in PARSE_CANARIES:
+            assert canary not in json.dumps(result["evidenceRefs"])
+        assert os.listdir(evidence_dir) == []
+
+        # 5. The sensitive command's raw text is suppressed entirely.
+        assert "rawText" not in record
+    finally:
+        shutil.rmtree(evidence_dir, ignore_errors=True)
