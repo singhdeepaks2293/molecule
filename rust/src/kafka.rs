@@ -129,7 +129,11 @@ impl KafkaProducer for NoopProducer {
 /// molecule.relay.events.v1. 17 topics -> 19. Step 17 (migration
 /// v19) registers the Checks family (16 events) and maps it:
 /// molecule.checks.* and molecule.textfsm.* ->
-/// molecule.itsm.checks.v1. 19 topics -> 20. The remaining §5
+/// molecule.itsm.checks.v1. 19 topics -> 20. Step 17 release
+/// (migration v20) registers `molecule.relay.credential_rotated`
+/// (1 event); it maps by the existing `molecule.relay.*` prefix
+/// to `molecule.relay.events.v1`, so no kafka.rs change and no
+/// new topic — still 20 topics. The remaining §5
 /// proposed families (discovery, monitoring, topology, automation,
 /// assets, identity, PAM, securityops) are catalogue-only and are
 /// NOT mapped here.
@@ -459,6 +463,9 @@ mod tests {
             "textfsm_template"
         } else if event_type == "molecule.relay.endpoint_changed"
             || event_type == "molecule.relay.credential_ref_changed"
+            // Step 17 release (v20): the rotation event is
+            // CI-scoped, like credential_ref_changed.
+            || event_type == "molecule.relay.credential_rotated"
             || event_type.starts_with("molecule.relay.host_key_")
         {
             "ci"
@@ -563,11 +570,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 548, "catalogue must hold 548 entries");
+        assert_eq!(catalogue.len(), 549, "catalogue must hold 549 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 19);
+        assert_eq!(crate::migrations::latest_version(), 20);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -576,13 +583,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 423, "registry must hold 423 types");
+        assert_eq!(registry.len(), 424, "registry must hold 424 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 548, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 549, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -645,7 +652,10 @@ mod tests {
             );
         }
         assert_eq!(topics.len(), 20, "20 topics for registered events");
-        assert_eq!(emitted, 212, "212 registered events are emitted");
+        // Step 17 release (v20): molecule.relay.credential_rotated
+        // is emitted, so emitted goes 212 -> 213; not-yet-emitted
+        // stays 211; total 423 -> 424.
+        assert_eq!(emitted, 213, "213 registered events are emitted");
         assert_eq!(
             not_yet, 211,
             "211 registered events are registered, not yet emitted"

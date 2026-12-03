@@ -578,6 +578,11 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "relayId",
         "endpointId",
         "credentialId",
+        // Step 17 release (v20): rotation lineage — ids only,
+        // never secret material. The rotation event names both
+        // sides; every other relay event keeps using credentialId.
+        "oldCredentialId",
+        "newCredentialId",
         "platform",
         "source",
         "phase",

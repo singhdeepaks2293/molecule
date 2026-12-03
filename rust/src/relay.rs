@@ -169,6 +169,7 @@ pub const RELAY_CAPABILITY_CHANGED: &str = "molecule.relay.capability_changed";
 pub const RELAY_SUSPENDED: &str = "molecule.relay.suspended";
 pub const RELAY_ENDPOINT_CHANGED: &str = "molecule.relay.endpoint_changed";
 pub const RELAY_CREDENTIAL_REF_CHANGED: &str = "molecule.relay.credential_ref_changed";
+pub const RELAY_CREDENTIAL_ROTATED: &str = "molecule.relay.credential_rotated";
 pub const RELAY_HOST_KEY_TRUSTED: &str = "molecule.relay.host_key_trusted";
 pub const RELAY_HOST_KEY_ROTATED: &str = "molecule.relay.host_key_rotated";
 pub const RELAY_HOST_KEY_MISMATCH: &str = "molecule.relay.host_key_mismatch";
@@ -1894,6 +1895,14 @@ struct JobRow {
     failure_code: Option<String>,
     result_json: String,
     evidence_ids_json: String,
+    /// Step 17 release (v20): the credential resolved for the
+    /// PRIMARY target at submit time, pinned on the job. A job
+    /// submitted before a rotation keeps the old credential id;
+    /// a job submitted after carries the new one. Multi-target
+    /// jobs pin only the primary target's credential here — each
+    /// target's own credential still travels in its dispatch
+    /// envelope and is resolved per target at submit.
+    credential_id: Option<String>,
     authorized_by: String,
     created_by: String,
     created_at: String,
@@ -1902,7 +1911,7 @@ struct JobRow {
     finished_at: Option<String>,
 }
 
-const JOB_COLS: &str = "id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, relay_id, change_id, workflow_instance_id, step_ref, status, phase, nonce, expires_at, failure_kind, failure_code, result_json, evidence_ids_json, authorized_by, created_by, created_at, updated_at, started_at, finished_at";
+const JOB_COLS: &str = "id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, relay_id, change_id, workflow_instance_id, step_ref, status, phase, nonce, expires_at, failure_kind, failure_code, result_json, evidence_ids_json, credential_id, authorized_by, created_by, created_at, updated_at, started_at, finished_at";
 
 fn job_row_from(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
@@ -1924,12 +1933,13 @@ fn job_row_from(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
         failure_code: r.get(15)?,
         result_json: r.get(16)?,
         evidence_ids_json: r.get(17)?,
-        authorized_by: r.get(18)?,
-        created_by: r.get(19)?,
-        created_at: r.get(20)?,
-        updated_at: r.get(21)?,
-        started_at: r.get(22)?,
-        finished_at: r.get(23)?,
+        credential_id: r.get(18)?,
+        authorized_by: r.get(19)?,
+        created_by: r.get(20)?,
+        created_at: r.get(21)?,
+        updated_at: r.get(22)?,
+        started_at: r.get(23)?,
+        finished_at: r.get(24)?,
     })
 }
 
@@ -1978,6 +1988,7 @@ fn job_json(row: &JobRow) -> Value {
         "results": result.get("targets").cloned().unwrap_or(json!([])),
         "evidenceIds": evidence_ids,
         "backupEvidenceId": result.get("backupEvidenceId").cloned().unwrap_or(Value::Null),
+        "credentialId": row.credential_id,
         "authorizedBy": row.authorized_by,
         "createdBy": row.created_by,
         "createdAt": row.created_at,
@@ -2178,12 +2189,25 @@ fn resolve_target(
     };
     let (endpoint_id, address, port, kind, transport) = endpoint;
     // Credential: endpoint-scoped first, then CI-wide; suspended
-    // and expired references are never dispatched with.
+    // and expired references are never dispatched with. When
+    // several active credentials match, the NEWEST wins
+    // (created_at DESC, rowid DESC as the tie-break): a rotation
+    // takes effect as soon as the new credential is active, and
+    // an older credential that is still active only serves jobs
+    // submitted before the rotation pinned the new one. (Before
+    // migration v20 this ordered oldest-first, so a rotation via
+    // setCredential silently never took effect.) The tie-break is
+    // rowid, NOT id: created_at is second-resolution (now_str),
+    // so two credentials created in the same second tie on it,
+    // and id is `cred_<random UUID>` — id DESC would pick the
+    // lexicographically larger UUID, i.e. a random winner, not
+    // the newest. rowid increases monotonically with insertion,
+    // so it deterministically reflects creation order.
     let now = now_str();
     let cred = engine
         .conn
         .query_row(
-            "SELECT id, secret_ref, kind, username FROM device_credentials WHERE ci_id = ?1 AND state = 'active' AND (endpoint_id IS NULL OR endpoint_id = ?2) AND (expires_at IS NULL OR expires_at > ?3) ORDER BY (endpoint_id IS NOT NULL) DESC, created_at ASC LIMIT 1",
+            "SELECT id, secret_ref, kind, username FROM device_credentials WHERE ci_id = ?1 AND state = 'active' AND (endpoint_id IS NULL OR endpoint_id = ?2) AND (expires_at IS NULL OR expires_at > ?3) ORDER BY (endpoint_id IS NOT NULL) DESC, created_at DESC, rowid DESC LIMIT 1",
             params![ci_id, endpoint_id, now],
             |r| {
                 Ok((
@@ -3064,6 +3088,7 @@ impl JobRow {
             failure_code: self.failure_code.clone(),
             result_json: self.result_json.clone(),
             evidence_ids_json: self.evidence_ids_json.clone(),
+            credential_id: self.credential_id.clone(),
             authorized_by: self.authorized_by.clone(),
             created_by: self.created_by.clone(),
             created_at: self.created_at.clone(),
@@ -3297,8 +3322,8 @@ pub(crate) fn submit_job_inner(
         engine
             .conn
             .execute(
-                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, change_id, workflow_instance_id, step_ref, status, nonce, expires_at, authorized_by, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'created', ?10, ?11, ?12, ?13, ?14, ?14)",
-                params![job_id_o, key_o, cap_o, ci_o, target_json, group_o, change_o, instance_o, step_o, nonce_o, expires_o, actor_o.username.clone(), actor_o.username, now]
+                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, change_id, workflow_instance_id, step_ref, status, nonce, expires_at, credential_id, authorized_by, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'created', ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                params![job_id_o, key_o, cap_o, ci_o, target_json, group_o, change_o, instance_o, step_o, nonce_o, expires_o, resolved[0].credential_id, actor_o.username.clone(), actor_o.username, now]
             )
             .map_err(ApiError::from)?;
         // Existence check: the job must be readable back in the
@@ -3761,6 +3786,7 @@ fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
         "idempotencyKey": row.idempotency_key,
         "failureKind": row.failure_kind,
         "failureCode": row.failure_code,
+        "credentialId": row.credential_id,
         "createdAt": row.created_at,
         "updatedAt": row.updated_at,
         "completedAt": row.finished_at,
@@ -5746,7 +5772,12 @@ fn credential_public_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "privilege": r.get::<_, String>(5)?,
         "state": r.get::<_, String>(6)?,
         "createdAt": r.get::<_, String>(7)?,
-        "revokedAt": Value::Null,
+        // Step 17 release (v20): real timestamps from the v20
+        // columns — revokedAt was always null before v20 because
+        // the v18 table had no revoked_at column.
+        "revokedAt": r.get::<_, Option<String>>(8)?,
+        "supersededAt": r.get::<_, Option<String>>(9)?,
+        "supersededBy": r.get::<_, Option<String>>(10)?,
     }))
 }
 
@@ -5754,7 +5785,7 @@ fn load_credential(engine: &Engine, credential_id: &str) -> Result<Value, ApiErr
     engine
         .conn
         .query_row(
-            "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at FROM device_credentials WHERE id = ?1",
+            "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at, revoked_at, superseded_at, superseded_by FROM device_credentials WHERE id = ?1",
             params![credential_id],
             credential_public_json,
         )
@@ -5769,6 +5800,14 @@ fn load_credential(engine: &Engine, credential_id: &str) -> Result<Value, ApiErr
 /// the same transaction — the plaintext is encrypted immediately
 /// and is never logged, evented, or returned). The response names
 /// the reference only; the value is never returned.
+///
+/// Optional `supersedeExisting` (default false): when true, the
+/// insert supersedes existing active credentials in the same
+/// (ci_id, endpoint_id) scope in the same transaction, so the new
+/// credential is the one job resolution returns. When absent or
+/// false, behaviour is unchanged — earlier credentials stay
+/// active and resolution returns the newest (Step 17 release,
+/// v20: newest-active-wins).
 pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(
         params,
@@ -5809,6 +5848,16 @@ pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Valu
     let privilege = p_opt(params, "privilege").unwrap_or_else(|| "read-only".to_string());
     let username = p_opt(params, "username").unwrap_or_default();
     let expires_at = p_opt(params, "expiresAt");
+    // Step 17 release (v20): optional `supersedeExisting`
+    // (default false — unchanged behaviour when absent). When
+    // true, the insert supersedes existing active credentials in
+    // the same (ci_id, endpoint_id) scope in the same
+    // transaction, so the new credential is the one resolution
+    // returns. NULL endpoint matches NULL endpoint only.
+    let supersede_existing = params
+        .get("supersedeExisting")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // Resolve the secret reference BEFORE the transaction: an
     // existing ref is validated; a value is encrypted now (the
     // ciphertext is what the transaction stores).
@@ -5870,6 +5919,17 @@ pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Valu
                 params![id_o, ci_o, ep_o, ref_o, kind_o, priv_o, user_o, expires_at, ctx_o.username, now],
             )
             .map_err(ApiError::from)?;
+        if supersede_existing {
+            // NULL-safe scope match: (endpoint_id IS ? OR
+            // (endpoint_id IS NULL AND ? IS NULL)).
+            engine
+                .conn
+                .execute(
+                    "UPDATE device_credentials SET state = 'superseded', superseded_by = ?1, superseded_at = ?2, updated_by = ?3, updated_at = ?2 WHERE ci_id = ?4 AND state = 'active' AND id != ?1 AND (endpoint_id IS ?5 OR (endpoint_id IS NULL AND ?5 IS NULL))",
+                    params![id_o, now, ctx_o.username, ci_o, ep_o],
+                )
+                .map_err(ApiError::from)?;
+        }
         emit_relay_event(
             &engine.conn,
             CMDB_CREDENTIAL_CREATED,
@@ -5911,7 +5971,7 @@ pub fn rpc_device_list_credentials(engine: &Engine, params: &Value) -> Result<Va
     )?;
     let ci_id = p_req(params, "ciId")?;
     let mut stmt = engine.conn.prepare(
-        "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at FROM device_credentials WHERE ci_id = ?1 ORDER BY created_at ASC",
+        "SELECT id, ci_id, endpoint_id, secret_ref, kind, privilege, state, created_at, revoked_at, superseded_at, superseded_by FROM device_credentials WHERE ci_id = ?1 ORDER BY created_at ASC",
     )?;
     let rows = stmt
         .query_map(params![ci_id], credential_public_json)
@@ -5926,9 +5986,9 @@ pub fn rpc_device_list_credentials(engine: &Engine, params: &Value) -> Result<Va
 /// `relay.device.revokeCredential` — Admin only. Terminal for the
 /// reference (jobs resolve to active credentials only). The secret
 /// row itself is untouched — revocation is about the binding, not
-/// the secret's lifecycle. `revokedAt` is null in the response:
-/// the v18 table has no revoked_at column, so no timestamp is
-/// invented; the audit row carries the revocation time.
+/// the secret's lifecycle. The revocation timestamp is recorded in
+/// `revoked_at` (v20 column) and returned as `revokedAt`; the
+/// audit row carries the revocation time as well.
 pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(
         params,
@@ -5961,7 +6021,7 @@ pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<V
         engine
             .conn
             .execute(
-                "UPDATE device_credentials SET state = 'revoked', updated_by = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE device_credentials SET state = 'revoked', revoked_at = ?2, updated_by = ?1, updated_at = ?2 WHERE id = ?3",
                 params![ctx_o.username, now_str(), id_o],
             )
             .map_err(ApiError::from)?;
@@ -5994,6 +6054,236 @@ pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<V
         Ok(())
     })?;
     load_credential(engine, &credential_id)
+}
+
+/// `relay.device.rotateCredential` — Admin only. Explicit
+/// rotation of one device credential (Step 17 release, v20):
+/// `credentialId` names the credential being rotated FROM — it
+/// must exist, belong to the CI, and be in state `active` or
+/// `suspended` (a `revoked` or `superseded` credential is refused
+/// with VALIDATION_FAILED). The new credential arrives as
+/// `secretRef` XOR `value` (same validation as setCredential:
+/// an existing ref is validated, a value is encrypted
+/// immediately and is never logged, evented, or returned).
+/// `kind` / `privilege` / `username` / `endpointId` default to
+/// the old credential's values when omitted. `policy` is
+/// "supersede" (default) or "revoke": it decides the old row's
+/// terminal state.
+///
+/// One transaction, atomic: insert the new row (state 'active');
+/// move the old row to 'superseded' (or 'revoked'), stamping
+/// `superseded_by` (new credential id, supersede policy),
+/// `superseded_at` (or `revoked_at` for the revoke policy) and
+/// `updated_by` / `updated_at`; emit
+/// `molecule.relay.credential_rotated` AND the existing
+/// `molecule.relay.credential_ref_changed`; audit with actor,
+/// old + new credential refs, target CI, rotation timestamp and
+/// outcome — never secret material. The response is
+/// `load_credential` of the NEW credential.
+///
+/// Jobs submitted before the rotation keep the old credential
+/// id pinned (relay_jobs.credential_id); jobs submitted after
+/// resolve (newest-active-wins) and pin the new one.
+pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "relay.device.rotateCredential",
+        Some(PERM_RELAY_MANAGE),
+    )?;
+    let old_id = p_req(params, "credentialId")
+        .or_else(|_| p_req(params, "id"))?
+        .to_string();
+    let old: (String, Option<String>, String, String, String, String) = engine
+        .conn
+        .query_row(
+            "SELECT ci_id, endpoint_id, kind, privilege, username, state FROM device_credentials WHERE id = ?1",
+            params![old_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation(format!("Device credential not found: {old_id}")))?;
+    let (ci_id, old_endpoint_id, old_kind, old_privilege, old_username, old_state) = old;
+    if old_state == "revoked" || old_state == "superseded" {
+        return Err(ApiError::validation(format!(
+            "relay.device.rotateCredential refuses credential '{old_id}' in state '{old_state}' (only active or suspended credentials can be rotated)"
+        )));
+    }
+    let policy = p_opt(params, "policy").unwrap_or_else(|| "supersede".to_string());
+    if policy != "supersede" && policy != "revoke" {
+        return Err(ApiError::validation(format!(
+            "policy must be 'supersede' or 'revoke' (got '{policy}')"
+        )));
+    }
+    let endpoint_id = match p_opt(params, "endpointId") {
+        Some(ep) => Some(ep),
+        None => old_endpoint_id.clone(),
+    };
+    if let Some(ep) = &endpoint_id {
+        let owner: Option<String> = engine
+            .conn
+            .query_row(
+                "SELECT ci_id FROM device_endpoints WHERE id = ?1",
+                params![ep],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        if owner.as_deref() != Some(ci_id.as_str()) {
+            return Err(ApiError::validation(format!(
+                "Endpoint '{ep}' does not belong to CI '{ci_id}'"
+            )));
+        }
+    }
+    let kind = p_opt(params, "kind").unwrap_or_else(|| old_kind.clone());
+    let privilege = p_opt(params, "privilege").unwrap_or_else(|| old_privilege.clone());
+    let username = p_opt(params, "username").unwrap_or_else(|| old_username.clone());
+    let secret_ref_opt = p_opt(params, "secretRef");
+    let value_opt = p_opt(params, "value");
+    if secret_ref_opt.is_some() && value_opt.is_some() {
+        return Err(ApiError::validation(
+            "relay.device.rotateCredential takes either secretRef or value, not both",
+        ));
+    }
+    // Resolve the secret reference BEFORE the transaction, as
+    // setCredential does: an existing ref is validated; a value
+    // is encrypted now (the ciphertext is what the transaction
+    // stores). A failure here leaves the old credential untouched
+    // and creates no rows — the rotation is refused, not half
+    // applied.
+    let secret_ref: String;
+    let new_secret: Option<(String, String)> = match (secret_ref_opt, value_opt) {
+        (Some(r), None) => {
+            let exists: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM secrets WHERE id = ?1",
+                    params![r],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if exists == 0 {
+                return Err(ApiError::validation(format!(
+                    "Secret not found: {r} (pass an existing secret id as secretRef, or a value to store)"
+                )));
+            }
+            secret_ref = r;
+            None
+        }
+        (None, Some(v)) => {
+            let enc = engine.encrypt_value(v.as_bytes()).map_err(ApiError::from)?;
+            let id = crypto::new_uuid();
+            secret_ref = id.clone();
+            Some((id, enc))
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "relay.device.rotateCredential needs secretRef (an existing secret id) or value (stored as a new encrypted secret)",
+            ))
+        }
+    };
+    let new_id = new_id("cred");
+    let now = now_str();
+    let new_id_o = new_id.clone();
+    let old_id_o = old_id.clone();
+    let ci_o = ci_id.clone();
+    let ep_o = endpoint_id.clone();
+    let ref_o = secret_ref.clone();
+    let kind_o = kind.clone();
+    let priv_o = privilege.clone();
+    let user_o = username.clone();
+    let ctx_o = ctx.clone();
+    let policy_o = policy.clone();
+    let old_state_o = if policy == "revoke" {
+        "revoked".to_string()
+    } else {
+        "superseded".to_string()
+    };
+    in_tx(engine, |engine| {
+        if let Some((sid, enc)) = &new_secret {
+            engine
+                .conn
+                .execute(
+                    "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, 'device-credential', ?3, ?4, ?5, ?6, ?6)",
+                    params![sid, format!("relay-credential-{sid}"), ci_o, enc, ctx_o.username, now],
+                )
+                .map_err(ApiError::from)?;
+        }
+        engine
+            .conn
+            .execute(
+                "INSERT INTO device_credentials(id, ci_id, endpoint_id, secret_ref, kind, privilege, username, state, expires_at, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?9, ?8, ?9)",
+                params![new_id_o, ci_o, ep_o, ref_o, kind_o, priv_o, user_o, ctx_o.username, now],
+            )
+            .map_err(ApiError::from)?;
+        // The old row moves to its terminal state in the same
+        // transaction. `superseded_by` names the new credential
+        // for the supersede policy; the revoke policy stamps
+        // `revoked_at` instead.
+        if policy_o == "revoke" {
+            engine
+                .conn
+                .execute(
+                    "UPDATE device_credentials SET state = 'revoked', revoked_at = ?1, updated_by = ?2, updated_at = ?1 WHERE id = ?3",
+                    params![now, ctx_o.username, old_id_o],
+                )
+                .map_err(ApiError::from)?;
+        } else {
+            engine
+                .conn
+                .execute(
+                    "UPDATE device_credentials SET state = 'superseded', superseded_by = ?1, superseded_at = ?2, updated_by = ?3, updated_at = ?2 WHERE id = ?4",
+                    params![new_id_o, now, ctx_o.username, old_id_o],
+                )
+                .map_err(ApiError::from)?;
+        }
+        emit_relay_event(
+            &engine.conn,
+            CMDB_CREDENTIAL_CREATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": new_id_o, "endpointId": ep_o, "kind": kind_o, "state": "active"}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_CREDENTIAL_ROTATED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "oldCredentialId": old_id_o, "newCredentialId": new_id_o, "credentialId": new_id_o, "endpointId": ep_o, "kind": kind_o, "state": old_state_o}),
+        )?;
+        emit_relay_event(
+            &engine.conn,
+            RELAY_CREDENTIAL_REF_CHANGED,
+            "ci",
+            &ci_o,
+            &ci_o,
+            &ctx_o,
+            json!({"ciId": ci_o, "credentialId": new_id_o, "endpointId": ep_o, "kind": kind_o}),
+        )?;
+        audit_row(
+            &engine.conn,
+            &ctx_o.username,
+            "relay.device.rotateCredential",
+            &new_id_o,
+            "success",
+            &format!("device credential rotated for CI {ci_o} (old {old_id_o} -> new {new_id_o}, policy {policy_o}, old state {old_state_o}; references only, value never stored in clear)"),
+        )?;
+        Ok(())
+    })?;
+    load_credential(engine, &new_id)
 }
 
 /// `relay.device.compareBaseline` — read-only. There is no stored

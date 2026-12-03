@@ -17,8 +17,8 @@
  * fast if that venv Python is absent, so a happy-path parse never
  * silently degrades.
  *
- * Covers: schema v19 on a fresh DB (16 v19 event types, 423
- * registry rows, 548 catalogue entries, 20 topics, 8 v19 tables,
+ * Covers: schema v19 on a fresh DB (16 v19 event types, 424
+ * registry rows, 549 catalogue entries, 20 topics, 8 v19 tables,
  * EOS capability row, 7 seeded templates, Appendix A pack v1,
  * allow-list rows, checks:* grants, search mappings 14); all 19
  * checks/textfsm methods reachable with the UI-agreed shapes
@@ -260,10 +260,10 @@ try {
   const { admin, op, appr, ro } = await setupUsers(engA.api);
   ok("first admin + operator + approver + read-only logins", Boolean(admin && op && appr && ro));
 
-  // --- Registry: 423 types, all 16 v19 events ---
+  // --- Registry: 424 types, all 16 v19 events + 1 v20 rotation event ---
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 423 types (407 + 16 v19)", schemas.ok && schemaList.length === 423, `${schemaList.length} types`);
+  ok("event registry holds 424 types (407 + 16 v19 + 1 v20)", schemas.ok && schemaList.length === 424, `${schemaList.length} types`);
   for (const ev of [
     "molecule.checks.pack_created", "molecule.checks.pack_published", "molecule.checks.pack_retired",
     "molecule.checks.run_started", "molecule.checks.run_completed", "molecule.checks.run_blocked",
@@ -276,10 +276,10 @@ try {
     ok(`v19 event registered: ${ev}`, schemaList.some((s) => s.eventType === ev && s.schemaId === `${ev}/v1`));
   }
 
-  // --- Catalogue file: 548 entries, 423 registered, 20 topics ---
+  // --- Catalogue file: 549 entries, 424 registered, 20 topics ---
   {
     const cat = JSON.parse(readFileSync(CATALOGUE, "utf8"));
-    ok("event catalogue has 548 entries", cat.length === 548, `${cat.length} entries`);
+    ok("event catalogue has 549 entries", cat.length === 549, `${cat.length} entries`);
     const v19 = cat.filter((e) => e.event.startsWith("molecule.checks.") || e.event.startsWith("molecule.textfsm."));
     ok("catalogue holds all 16 v19 events", v19.length === 16, `${v19.length}`);
     ok("v19 catalogue entries use topic molecule.itsm.checks.v1", v19.every((e) => e.topic === "molecule.itsm.checks.v1"));
@@ -290,7 +290,7 @@ try {
   // --- Schema v19 on disk ---
   let db = new DatabaseSync(join(dirA, "molecule.db"), { readOnly: true });
   const maxVer = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-  ok("schema_migrations latest version is 19", maxVer === 19, `v${maxVer}`);
+  ok("schema_migrations latest version is 20", maxVer === 20, `v${maxVer}`);
   for (const table of ["check_packs", "check_pack_versions", "check_runs", "check_results", "check_snapshots", "textfsm_templates", "textfsm_template_versions", "check_command_allowlist"]) {
     const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     ok(`v19 table exists: ${table}`, row.n === 1);

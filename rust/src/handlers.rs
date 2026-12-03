@@ -598,6 +598,7 @@ pub fn is_known_method(method: &str) -> bool {
             | "relay.device.setCredential"
             | "relay.device.listCredentials"
             | "relay.device.revokeCredential"
+            | "relay.device.rotateCredential"
             | "relay.device.compareBaseline"
             | "relay.platform.listCapabilities"
             | "relay.platform.setCapability"
@@ -998,6 +999,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "relay.device.listCredentials" => crate::relay::rpc_device_list_credentials(engine, params),
         "relay.device.revokeCredential" => {
             crate::relay::rpc_device_revoke_credential(engine, params)
+        }
+        "relay.device.rotateCredential" => {
+            crate::relay::rpc_device_rotate_credential(engine, params)
         }
         "relay.device.compareBaseline" => crate::relay::rpc_device_compare_baseline(engine, params),
         "relay.platform.listCapabilities" => {

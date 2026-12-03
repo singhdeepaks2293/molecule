@@ -545,6 +545,33 @@ inventory (§5) and contact a device.
   evidence buffer. The secret scan (§8) is the backstop that
   catches a driver that echoes it.
 
+**Credential rotation (Step 17 release, migration v20).**
+Resolution is newest-active-wins: when several active
+credentials match a target, Core dispatches with the most
+recently created one (endpoint-scoped first, then CI-wide;
+`ORDER BY (endpoint_id IS NOT NULL) DESC, created_at DESC,
+rowid DESC` — rowid, not id, breaks same-second `created_at`
+ties, because ids are random UUIDs and `id DESC` would pick a
+random winner instead of the newest). The explicit operation is
+`relay.device.rotateCredential` (Admin-only, `relay:manage`):
+in one transaction it inserts the new credential (state
+`active`) and moves the old one to `superseded` (or `revoked`
+with `policy: "revoke"`), stamping `superseded_by` /
+`superseded_at` (or `revoked_at`), and emits
+`molecule.relay.credential_rotated` plus the existing
+`molecule.relay.credential_ref_changed`. `relay.device.
+setCredential` accepts an optional `supersedeExisting`
+(default false) that supersedes same-scope active credentials
+in the same transaction. Every job pins the credential it was
+submitted with (`relay_jobs.credential_id`, primary target
+only for multi-target jobs): a job submitted before a
+rotation keeps the old credential; a job submitted after
+carries the new one. Before v20, resolution picked the
+OLDEST active credential, so rotating via `setCredential`
+silently never took effect — that is the bug this fix
+removes; no design doc ever stated oldest-wins as intended
+semantics, it was only in the query.
+
 **What makes the pipe "authenticated" (Step 15 review,
 2026-12-02).** The pipe is authenticated by three facts
 together: (1) the envelope is HMAC-signed with the

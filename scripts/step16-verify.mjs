@@ -196,14 +196,14 @@ try {
   // --- Schema v18 ---
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
-  ok("event registry holds 423 types (168 baseline + 181 v17 + 58 v18 + 16 v19)", schemas.ok && schemaList.length === 423, `${schemaList.length} types`);
+  ok("event registry holds 424 types (168 baseline + 181 v17 + 58 v18 + 16 v19 + 1 v20)", schemas.ok && schemaList.length === 424, `${schemaList.length} types`);
   for (const ev of ["molecule.relay.job.created", "molecule.relay.group_created", "molecule.relay.evidence_stored", "molecule.relay.worker_crashed", "itsm.cmdb.endpoint_created", "itsm.cmdb.device_credential_suspended"]) {
     ok(`v18 event registered: ${ev}`, schemaList.some((s) => s.eventType === ev && s.schemaId === `${ev}/v1`));
   }
   {
     const db = new DatabaseSync(join(dirA, "molecule.db"), { readOnly: true });
     const maxVer = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-    ok("schema_migrations latest version is 19", maxVer === 19, `v${maxVer}`);
+    ok("schema_migrations latest version is 20", maxVer === 20, `v${maxVer}`);
     for (const table of ["relay_jobs", "relay_groups", "relay_group_members", "relays", "relay_host_keys", "device_endpoints", "device_platform_facts", "device_credentials", "device_platform_capabilities", "device_evidence"]) {
       const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
       ok(`v18 table exists: ${table}`, row.n === 1);

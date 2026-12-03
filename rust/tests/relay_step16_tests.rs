@@ -89,6 +89,25 @@ impl Rpc {
         self.child = Some(child);
     }
 
+    /// Stop the engine (simulates a crash/shutdown) without deleting
+    /// the data directory.
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.stdin = None;
+        self.reader = None;
+    }
+
+    /// Restart the engine on the same data directory (restart
+    /// recovery runs on startup; the fake worker env is re-applied
+    /// by spawn()).
+    fn restart(&mut self) {
+        self.stop();
+        self.spawn();
+    }
+
     fn call_raw(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -727,4 +746,432 @@ fn relay_job_result_signals_waiting_workflow() {
         json!({"sessionId": admin, "instanceId": inst_id, "name": "relay-job-result", "payload": {}}),
     );
     assert_eq!(done["status"], "completed");
+}
+
+// ---------------------------------------------------------------------------
+// Step 17 release (migration v20): explicit credential rotation.
+// The bug: setCredential INSERTed a new 'active' row while job
+// resolution picked the OLDEST active credential, so a rotation
+// silently never took effect. The fix: rotateCredential (explicit,
+// atomic), supersedeExisting on setCredential, newest-active-wins
+// resolution, and the resolved credential pinned on the job row.
+// ---------------------------------------------------------------------------
+
+/// Submit inventory.collect against a lab target; the job runs
+/// synchronously to closed via the fake worker.
+fn submit_inventory(rpc: &mut Rpc, admin: &str, lab: &LabTarget, key: &str) -> Value {
+    rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": key}),
+    )
+}
+
+/// (state, revoked_at, superseded_at, superseded_by) for one credential row.
+fn cred_row(db: &Connection, id: &str) -> (String, Option<String>, Option<String>, Option<String>) {
+    db.query_row(
+        "SELECT state, revoked_at, superseded_at, superseded_by FROM device_credentials WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap()
+}
+
+fn active_cred_count(db: &Connection, ci_id: &str) -> i64 {
+    db.query_row(
+        "SELECT COUNT(*) FROM device_credentials WHERE ci_id = ?1 AND state = 'active'",
+        params![ci_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn creds_for_ci(rpc: &mut Rpc, admin: &str, ci_id: &str) -> Vec<Value> {
+    rpc.ok(
+        "relay.device.listCredentials",
+        json!({"sessionId": admin, "ciId": ci_id}),
+    )
+    .as_array()
+    .unwrap()
+    .clone()
+}
+
+#[test]
+fn credential_rotation_initial_creation_resolves() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-01", "10.0.99.11");
+
+    // One active credential, as created by lab_target.
+    let creds = creds_for_ci(&mut rpc, &admin, &lab.ci_id);
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0]["id"], lab.credential_id);
+    assert_eq!(creds[0]["state"], "active");
+    assert!(creds[0]["revokedAt"].is_null());
+    assert!(creds[0]["supersededAt"].is_null());
+    assert!(creds[0]["supersededBy"].is_null());
+
+    // Resolution returns it: the submitted job pins it.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-1-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["credentialId"], lab.credential_id);
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job["jobId"]}),
+    );
+    assert_eq!(detail["job"]["credentialId"], lab.credential_id);
+}
+
+#[test]
+fn credential_rotation_old_to_new() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-02", "10.0.99.12");
+    let old_id = lab.credential_id.clone();
+    let new_password = "rotated-secret-password-2";
+
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": new_password}),
+    );
+    let new_id = rotated["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, old_id);
+    assert_eq!(rotated["state"], "active");
+    // Defaults inherit from the old credential.
+    assert_eq!(rotated["endpointId"], lab.endpoint_id);
+    assert_eq!(rotated["kind"], "password");
+    assert_eq!(rotated["privilege"], "read-only");
+
+    // Old row: superseded, lineage stamped; new row: the only active one.
+    let db = rpc.db();
+    let (old_state, _rev, old_sup_at, old_sup_by) = cred_row(&db, &old_id);
+    assert_eq!(old_state, "superseded");
+    assert!(old_sup_at.is_some(), "supersededAt must be stamped");
+    assert_eq!(old_sup_by.as_deref(), Some(new_id.as_str()));
+    assert_eq!(active_cred_count(&db, &lab.ci_id), 1);
+    let (new_state, _, _, _) = cred_row(&db, &new_id);
+    assert_eq!(new_state, "active");
+
+    // Resolution returns the NEW credential.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-2-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["credentialId"], new_id);
+
+    // Rotation event + audit row exist, naming both refs and the
+    // CI — and neither carries the new secret value.
+    let payload: String = db
+        .query_row(
+            "SELECT payload_json FROM itsm_outbox WHERE event_type = 'molecule.relay.credential_rotated' ORDER BY aggregate_sequence DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["oldCredentialId"], old_id);
+    assert_eq!(payload["newCredentialId"], new_id);
+    assert_eq!(payload["credentialId"], new_id);
+    assert_eq!(payload["ciId"], lab.ci_id);
+    assert!(
+        !payload.to_string().contains(new_password),
+        "rotation event must never carry secret material"
+    );
+    let reason: String = db
+        .query_row(
+            "SELECT reason FROM audit WHERE action = 'relay.device.rotateCredential' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reason.contains(&old_id) && reason.contains(&new_id));
+    assert!(reason.contains(&lab.ci_id));
+    assert!(
+        !reason.contains(new_password),
+        "rotation audit row must never carry secret material"
+    );
+}
+
+#[test]
+fn credential_rotation_multiple_active_newest_wins() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-03", "10.0.99.13");
+    let first_id = lab.credential_id.clone();
+
+    // A second setCredential WITHOUT supersedeExisting: two actives.
+    let second = rpc.ok(
+        "relay.device.setCredential",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "endpointId": lab.endpoint_id, "kind": "password", "privilege": "read-only", "username": "labuser", "value": "second-secret-password"}),
+    );
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_ne!(second_id, first_id);
+    assert_eq!(active_cred_count(&rpc.db(), &lab.ci_id), 2);
+
+    // Resolution returns the NEWEST deterministically.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-3-a");
+    assert_eq!(job["credentialId"], second_id);
+
+    // Rotate the newest (the one resolution returns): it is
+    // superseded and the new credential resolves. NOTE on the
+    // spec's "exactly one active remains": rotateCredential
+    // supersedes ONLY the named credential (required behaviour
+    // (a)), so the older, still-active first credential
+    // legitimately remains active after this rotation — two
+    // actives, not one. Exactly one active is reached by
+    // revoking the leftover, which is what an operator does
+    // after rotating away from it; that is asserted below
+    // rather than pretending one rotation clears both.
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": second_id, "value": "third-secret-password"}),
+    );
+    let third_id = rotated["id"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    assert_eq!(cred_row(&db, &second_id).0, "superseded");
+    assert_eq!(cred_row(&db, &third_id).0, "active");
+    assert_eq!(cred_row(&db, &first_id).0, "active");
+    assert_eq!(active_cred_count(&db, &lab.ci_id), 2);
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-3-b");
+    assert_eq!(job["credentialId"], third_id);
+
+    // Revoking the leftover leaves exactly one active credential.
+    rpc.ok(
+        "relay.device.revokeCredential",
+        json!({"sessionId": admin, "credentialId": first_id}),
+    );
+    assert_eq!(active_cred_count(&rpc.db(), &lab.ci_id), 1);
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-3-c");
+    assert_eq!(job["credentialId"], third_id);
+}
+
+#[test]
+fn credential_rotation_revoked_credential_refusal() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-04", "10.0.99.14");
+    let only_id = lab.credential_id.clone();
+
+    // Revoke the only credential: revokedAt is now a real timestamp.
+    let revoked = rpc.ok(
+        "relay.device.revokeCredential",
+        json!({"sessionId": admin, "credentialId": only_id}),
+    );
+    assert_eq!(revoked["state"], "revoked");
+    assert!(
+        revoked["revokedAt"].is_string(),
+        "revokedAt must be a real timestamp after v20, got {}",
+        revoked["revokedAt"]
+    );
+    assert_eq!(active_cred_count(&rpc.db(), &lab.ci_id), 0);
+
+    // Resolution refuses: no active credential.
+    let (code, msg) = rpc.err(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "rot-4-a"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("NO_CREDENTIAL"), "unexpected message: {msg}");
+
+    // Second half: rotate, then revoke the OLD (superseded)
+    // credential — resolution still returns the new one.
+    let lab2 = lab_target(&mut rpc, &admin, &op, "sw-rot-04b", "10.0.99.15");
+    let old_id = lab2.credential_id.clone();
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": "rotated-secret-password-4b"}),
+    );
+    let new_id = rotated["id"].as_str().unwrap().to_string();
+    let revoked_old = rpc.ok(
+        "relay.device.revokeCredential",
+        json!({"sessionId": admin, "credentialId": old_id}),
+    );
+    assert_eq!(revoked_old["state"], "revoked");
+    assert!(revoked_old["revokedAt"].is_string());
+    let job = submit_inventory(&mut rpc, &admin, &lab2, "rot-4-b");
+    assert_eq!(job["credentialId"], new_id);
+}
+
+#[test]
+fn credential_rotation_interleaved_submit_rotate_submit_pins_each_job() {
+    // Honest form of "concurrent resolution during rotation" in
+    // the single-threaded stdio harness: sequential interleaving
+    // (submit -> rotate -> submit). The pin is per job at submit
+    // time, so the two jobs must carry different credential ids
+    // even though the rotation happened between them.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-05", "10.0.99.16");
+    let old_id = lab.credential_id.clone();
+
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "rot-5-a");
+    assert_eq!(job1["credentialId"], old_id);
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": "rotated-secret-password-5"}),
+    );
+    let new_id = rotated["id"].as_str().unwrap().to_string();
+
+    let job2 = submit_inventory(&mut rpc, &admin, &lab, "rot-5-b");
+    assert_eq!(job2["credentialId"], new_id);
+    let job2_id = job2["jobId"].as_str().unwrap().to_string();
+
+    // The stored rows are unchanged by the rotation: job 1 keeps
+    // the OLD credential id, job 2 carries the NEW one — read
+    // back from the table, not just the submit responses.
+    let db = rpc.db();
+    let pinned1: Option<String> = db
+        .query_row(
+            "SELECT credential_id FROM relay_jobs WHERE id = ?1",
+            params![job1_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pinned2: Option<String> = db
+        .query_row(
+            "SELECT credential_id FROM relay_jobs WHERE id = ?1",
+            params![job2_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pinned1.as_deref(), Some(old_id.as_str()));
+    assert_eq!(pinned2.as_deref(), Some(new_id.as_str()));
+}
+
+#[test]
+fn credential_rotation_failed_rotation_rolls_back() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-06", "10.0.99.17");
+    let old_id = lab.credential_id.clone();
+    let db = rpc.db();
+    let creds_before: i64 = db
+        .query_row("SELECT COUNT(*) FROM device_credentials", [], |r| r.get(0))
+        .unwrap();
+    let secrets_before: i64 = db
+        .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+
+    // Nonexistent secretRef: VALIDATION_FAILED, nothing changes.
+    let (code, msg) = rpc.err(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "secretRef": "secret-does-not-exist"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("Secret not found"),
+        "unexpected message: {msg}"
+    );
+
+    let db = rpc.db();
+    assert_eq!(cred_row(&db, &old_id).0, "active");
+    let creds_after: i64 = db
+        .query_row("SELECT COUNT(*) FROM device_credentials", [], |r| r.get(0))
+        .unwrap();
+    let secrets_after: i64 = db
+        .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        creds_after, creds_before,
+        "failed rotation must not add a credential row"
+    );
+    assert_eq!(
+        secrets_after, secrets_before,
+        "failed rotation must not add a secret row"
+    );
+    let rotations: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.relay.credential_rotated'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rotations, 0,
+        "failed rotation must not emit a rotation event"
+    );
+}
+
+#[test]
+fn credential_rotation_survives_restart() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-07", "10.0.99.18");
+    let old_id = lab.credential_id.clone();
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": "rotated-secret-password-7"}),
+    );
+    let new_id = rotated["id"].as_str().unwrap().to_string();
+
+    // Drop the engine and reopen it on the SAME data dir (the
+    // restart pattern from the workflow tests).
+    rpc.restart();
+    let admin = rpc.login_as("admin");
+
+    // The rotation survived: old still superseded with lineage,
+    // new still the only active credential, resolution returns it.
+    let db = rpc.db();
+    let (old_state, _, old_sup_at, old_sup_by) = cred_row(&db, &old_id);
+    assert_eq!(old_state, "superseded");
+    assert!(old_sup_at.is_some());
+    assert_eq!(old_sup_by.as_deref(), Some(new_id.as_str()));
+    assert_eq!(cred_row(&db, &new_id).0, "active");
+    assert_eq!(active_cred_count(&db, &lab.ci_id), 1);
+    drop(db);
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-7-a");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["credentialId"], new_id);
+}
+
+#[test]
+fn credential_rotation_revoke_policy_and_supersede_existing() {
+    // Policy "revoke": the old row ends revoked (with revokedAt),
+    // not superseded.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rot-08", "10.0.99.19");
+    let old_id = lab.credential_id.clone();
+    let rotated = rpc.ok(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": "rotated-secret-password-8", "policy": "revoke"}),
+    );
+    let new_id = rotated["id"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    let (old_state, old_rev_at, old_sup_at, old_sup_by) = cred_row(&db, &old_id);
+    assert_eq!(old_state, "revoked");
+    assert!(old_rev_at.is_some(), "revoke policy must stamp revokedAt");
+    assert!(old_sup_at.is_none());
+    assert!(old_sup_by.is_none());
+    assert_eq!(active_cred_count(&db, &lab.ci_id), 1);
+    drop(db);
+
+    // Rotating a revoked credential is refused.
+    let (code, msg) = rpc.err(
+        "relay.device.rotateCredential",
+        json!({"sessionId": admin, "credentialId": old_id, "value": "another-secret-password"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("revoked"), "unexpected message: {msg}");
+
+    // supersedeExisting on setCredential: the new credential
+    // supersedes the same-scope active one in the same call.
+    let lab2 = lab_target(&mut rpc, &admin, &op, "sw-rot-08b", "10.0.99.20");
+    let first_id = lab2.credential_id.clone();
+    let second = rpc.ok(
+        "relay.device.setCredential",
+        json!({"sessionId": admin, "ciId": lab2.ci_id, "endpointId": lab2.endpoint_id, "kind": "password", "privilege": "read-only", "username": "labuser", "value": "second-secret-8b", "supersedeExisting": true}),
+    );
+    let second_id = second["id"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    assert_eq!(active_cred_count(&db, &lab2.ci_id), 1);
+    let (first_state, _, _, first_sup_by) = cred_row(&db, &first_id);
+    assert_eq!(first_state, "superseded");
+    assert_eq!(first_sup_by.as_deref(), Some(second_id.as_str()));
+    drop(db);
+    let job = submit_inventory(&mut rpc, &admin, &lab2, "rot-8-b");
+    assert_eq!(job["credentialId"], second_id);
+    // The earlier rotation's job still resolves to the new one.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rot-8-a");
+    assert_eq!(job["credentialId"], new_id);
 }

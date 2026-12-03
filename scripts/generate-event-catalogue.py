@@ -24,6 +24,10 @@ Mechanical derivation only — no hand-written entries:
     rust/src/checks.rs / rust/src/itsm.rs); the 3 Step 18 events
     (verification_failed, rollback_offered, rollback_executed) stay
     "registered_not_yet_emitted" (see V19_NOTES).
+  * Step 17 release (v20, 1 row): `molecule.relay.credential_rotated`,
+    a new registration (no §5 flip). Emission status is "emitted"
+    (it is in WIRED_V20 — verified against the real emit site in
+    rust/src/relay.rs, `rpc_device_rotate_credential`).
   * emission status for baseline events: an event is "emitted" iff its name
     appears as a string literal in rust/src (outside test modules) or as a
     *_EVENT_* / CHG_EVENT_* const value referenced in code; otherwise
@@ -36,14 +40,14 @@ Mechanical derivation only — no hand-written entries:
     Table 22 topics for §5 proposed events (NOT added to topic_for).
 
 Outputs:
-  * rust/event_catalogue.json (548 entries: 423 registered + 125 proposed)
+  * rust/event_catalogue.json (549 entries: 424 registered + 125 proposed)
   * /tmp/migration_v17_inserts.sql (181 INSERT lines for MIGRATION_V17_SQL)
   * /tmp/checklist-new-rows.md (181-row emission-checklist fragment)
   * /tmp/proposed-rows.md (125-row proposed fragment for the checklist doc)
   * /tmp/catalogue-stats.json (counts for the docs)
 
 Usage: python3 scripts/generate-event-catalogue.py
-Exit non-zero on any count mismatch (168/185/153/181/58/16/423/548).
+Exit non-zero on any count mismatch (168/185/153/181/58/16/1/424/549).
 """
 import json
 import re
@@ -258,6 +262,20 @@ V19_NOTES = {
     "molecule.checks.rollback_executed": "Registered, never wired in Step 17: rollback execution is Step 18.",
 }
 
+# Step 17 release (v20, 1 row): the credential-rotation event.
+# Verified mechanically: the RELAY_CREDENTIAL_ROTATED const is
+# referenced at least twice (definition + an emit_relay_event
+# call) in non-test code (rust/src/relay.rs,
+# rpc_device_rotate_credential).
+WIRED_V20 = {
+    "molecule.relay.credential_rotated",
+}
+
+# Trigger for the v20 event: the backing operation that emits it.
+V20_TRIGGERS = {
+    "molecule.relay.credential_rotated": "relay.device.rotateCredential — old credential superseded (or revoked) and new credential active, in one transaction",
+}
+
 # §5 canonical-name decisions (audit §2). Value: (canonical_event or None, note)
 CANONICAL = {
     "molecule.relay.group.created": (
@@ -344,16 +362,18 @@ def parse_proposal_tables():
 
 
 def parse_registry():
-    """Return (baseline_rows, v17_rows, v18_rows, v19_rows).
+    """Return (baseline_rows, v17_rows, v18_rows, v19_rows, v20_rows).
 
     Baseline = event_schemas INSERTs seeded by pre-v17 migrations
     (168 rows). v17 rows are the INSERTs inside the MIGRATION_V17_SQL
     raw-string block (181 rows). v18 rows are the INSERTs inside the
     MIGRATION_V18_SQL block (58 rows: the Relay family + its
     itsm.cmdb.* side events). v19 rows are the INSERTs inside the
-    MIGRATION_V19_SQL block (16 rows: the Checks family). The split
-    is by source block, not by count, so this stays re-runnable after
-    v17/v18/v19 landed.
+    MIGRATION_V19_SQL block (16 rows: the Checks family). v20 rows
+    are the INSERTs inside the MIGRATION_V20_SQL block (1 row: the
+    credential-rotation event). The split is by source block, not
+    by count, so this stays re-runnable after v17/v18/v19/v20
+    landed.
     """
     text = MIG.read_text()
     m17 = re.search(r"pub const MIGRATION_V17_SQL: &str = r#\"(.*?)\"#;", text, re.S)
@@ -365,6 +385,9 @@ def parse_registry():
     m19 = re.search(r"pub const MIGRATION_V19_SQL: &str = r#\"(.*?)\"#;", text, re.S)
     if not m19:
         fail("could not find MIGRATION_V19_SQL block in migrations.rs")
+    m20 = re.search(r"pub const MIGRATION_V20_SQL: &str = r#\"(.*?)\"#;", text, re.S)
+    if not m20:
+        fail("could not find MIGRATION_V20_SQL block in migrations.rs")
     insert_re = (
         r"INSERT OR IGNORE INTO event_schemas\(event_type, version, schema_id, "
         r"compatibility, created_at, superseded_by\) VALUES \('([^']+)',"
@@ -372,9 +395,10 @@ def parse_registry():
     v17 = re.findall(insert_re, m17.group(1))
     v18 = re.findall(insert_re, m18.group(1))
     v19 = re.findall(insert_re, m19.group(1))
-    rest = text[: m17.start()] + text[m17.end():m18.start()] + text[m18.end():m19.start()] + text[m19.end():]
+    v20 = re.findall(insert_re, m20.group(1))
+    rest = text[: m17.start()] + text[m17.end():m18.start()] + text[m18.end():m19.start()] + text[m19.end():m20.start()] + text[m20.end():]
     baseline = re.findall(insert_re, rest)
-    return baseline, v17, v18, v19
+    return baseline, v17, v18, v19, v20
 
 
 def parse_events_rs_allowlists():
@@ -572,7 +596,8 @@ def aggregate_for(event):
     if event in ("molecule.relay.suspended", "molecule.relay.resumed"):
         return "relay_group"
     if (event in ("molecule.relay.endpoint_changed",
-                 "molecule.relay.credential_ref_changed")
+                 "molecule.relay.credential_ref_changed",
+                 "molecule.relay.credential_rotated")
             or event.startswith("molecule.relay.host_key_")):
         return "ci"
     if event.startswith("molecule.checks.pack_"):
@@ -913,7 +938,7 @@ def main():
         fail(f"§5 proposed count {len(s5)} != 153")
     if len(set(n for n, _ in s4)) != 185 or len(set(n for n, _ in s5)) != 153:
         fail("duplicates inside §4 or §5")
-    existing, v17_rows, v18_rows, v19_rows = parse_registry()
+    existing, v17_rows, v18_rows, v19_rows, v20_rows = parse_registry()
     if len(existing) != 168 or len(set(existing)) != 168:
         fail(f"baseline registry count {len(existing)} != 168")
     if len(v17_rows) != 181 or len(set(v17_rows)) != 181:
@@ -922,6 +947,8 @@ def main():
         fail(f"v18 registry count {len(v18_rows)} != 58")
     if len(v19_rows) != 16 or len(set(v19_rows)) != 16:
         fail(f"v19 registry count {len(v19_rows)} != 16")
+    if len(v20_rows) != 1 or len(set(v20_rows)) != 1:
+        fail(f"v20 registry count {len(v20_rows)} != 1")
     if set(v17_rows) != {n for n, _ in s4} - set(DROPS):
         fail("v17 registry rows != §4 proposed minus the 4 audit drops")
     if set(existing) & set(v17_rows):
@@ -932,6 +959,8 @@ def main():
         fail("v18 rows overlap the v17 registry")
     if set(v19_rows) & (set(existing) | set(v17_rows) | set(v18_rows)):
         fail("v19 rows overlap the baseline/v17/v18 registry")
+    if set(v20_rows) & (set(existing) | set(v17_rows) | set(v18_rows) | set(v19_rows)):
+        fail("v20 rows overlap the baseline/v17/v18/v19 registry")
     if set(n for n, _ in s4) & set(existing):
         fail("§4 overlaps existing registry")
     if set(n for n, _ in s4) & set(v18_rows):
@@ -963,6 +992,13 @@ def main():
         fail(f"WIRED_V19 count {len(WIRED_V19)} != 13")
     if set(V19_NOTES) != (v19_set - WIRED_V19):
         fail("V19_NOTES must cover exactly the 3 not-yet-emitted v19 events")
+    v20_set = set(v20_rows)
+    if set(V20_TRIGGERS) != v20_set:
+        fail("V20_TRIGGERS keys != v20 registry rows")
+    if not set(WIRED_V20) <= v20_set:
+        fail("WIRED_V20 has events outside the v20 registry")
+    if len(WIRED_V20) != 1:
+        fail(f"WIRED_V20 count {len(WIRED_V20)} != 1")
 
     fam_lists, common = parse_events_rs_allowlists()
     emitted = emitted_baseline_set()
@@ -1143,6 +1179,40 @@ def main():
             "notes": notes,
         }
         entries.append(entry)
+    # v20: 1 new registration (migration order, Step 17 release).
+    # New (no §5 flip). Emission is WIRED_V20 only — the literal
+    # scan is not used here (see the v18 note: the
+    # RELAY_CREDENTIAL_ROTATED const definition is itself a string
+    # literal, so the scan would mark it emitted regardless of use).
+    for ev in v20_rows:
+        agg = aggregate_for(ev)
+        topic = topic_for(ev, registered=True)
+        if topic is None:
+            fail(f"no topic for new registered event {ev}")
+        status = "emitted" if ev in WIRED_V20 else "registered_not_yet_emitted"
+        notes = "Wired in the Step 17 release to a real backing operation (relay.device.rotateCredential)."
+        entry = {
+            "event": ev,
+            "owner": owner_for(ev),
+            "aggregate": agg,
+            "topic": topic,
+            "partition_key": PARTITION_KEY[agg],
+            "schema_id": f"{ev}/v1",
+            "trigger": V20_TRIGGERS[ev],
+            "payload_allowlist": registered_allowlist(ev),
+            "classification": classification_for(ev),
+            "retention_class": ("90-day approval/security (RECOMMENDATION — "
+                                "not approved policy)"
+                                if classification_for(ev) == "restricted"
+                                else "30-day standard (RECOMMENDATION — not "
+                                     "approved policy)"),
+            "local_only": False,
+            "exportable": True,
+            "consumer_use_cases": CONSUMERS[owner_for(ev)],
+            "emission_status": status,
+            "notes": notes,
+        }
+        entries.append(entry)
     # §5: 153 catalogue-only (proposal order, Tables 14-21) —
     # minus the 28 that flipped to registered in v18 (Step 16).
     for ev, trigger in s5:
@@ -1189,10 +1259,10 @@ def main():
                               "metric samples).")
         entries.append(entry)
 
-    if len(entries) != 548:
-        fail(f"catalogue entry count {len(entries)} != 548")
+    if len(entries) != 549:
+        fail(f"catalogue entry count {len(entries)} != 549")
     names = [e["event"] for e in entries]
-    if len(set(names)) != 548:
+    if len(set(names)) != 549:
         fail("duplicate catalogue entries")
 
     OUT_JSON.write_text(json.dumps(entries, indent=2) + "\n")
@@ -1269,13 +1339,16 @@ def main():
         "v19_registered": 16,
         "v19_wired_emitted": len(WIRED_V19),
         "v19_not_yet_emitted": 16 - len(WIRED_V19),
-        "total_registered": 423,
+        "v20_registered": 1,
+        "v20_wired_emitted": len(WIRED_V20),
+        "v20_not_yet_emitted": 1 - len(WIRED_V20),
+        "total_registered": 424,
         "total_emitted": sum(1 for e in entries
                              if e["emission_status"] == "emitted"),
         "total_not_yet_emitted": sum(1 for e in entries
                                      if e["emission_status"] == "registered_not_yet_emitted"),
         "proposed_s5": 125,
-        "catalogue_entries": 548,
+        "catalogue_entries": 549,
         "topics": len({e["topic"] for e in entries
                        if e["emission_status"] != "proposed"}),
         "proposed_topics": sorted({e["topic"] for e in entries
