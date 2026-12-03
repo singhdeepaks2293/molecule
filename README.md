@@ -98,20 +98,20 @@ vs the supervisor timeout.
 Update this section when an item is decided, built, or verified. Detail
 lives in the referenced doc; this table is the index, not the decision.
 
-| ID | Item | Status | Detail / reference |
-|----|------|--------|--------------------|
-| Step 18 | `verify.run` | GATED | No start without explicit approval. |
-| OPEN-C-1–C-8 | Checks design §15 | Undecided | Do not guess. `docs/itsm/MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md` §15 |
-| OPEN-D22-1–5, R-13-1–R-13-5 | Packaging | Open | electron-builder recommended; D22-1 bridge `resourcesPath` fix still open. `docs/itsm/MOLECULE_ITSM_STEP15_PACKAGING.md` |
-| OPEN-14-1–6 | Workflow engine | Open | `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md` |
-| OPEN-9-1 | Live Laya | Gated | Production wiring needs a second approval. |
-| OPEN-11-1 | Live Elasticsearch | Gated | Model B gated on licence sign-off + OpenSearch evaluation. |
-| Kafka | Producer | Not built | rdkafka 0.39.0 conditional approval only; no broker bundled ever. `docs/itsm/MOLECULE_ITSM_KAFKA_EVALUATION.md` |
-| Step 15-C | W3/W4/W5, A1 intent, A4, R1/R3/R4/R6/R7, P4 | Docs only | Relay/pipeline/device-model/evidence/threat-model/dependency-review/packaging follow-ups. |
-| Step 16 gaps | compareBaseline UI, evidence-delete event, job status, node capabilities | Open | No UI trigger for `compareBaseline`; evidence delete emits no event; job status `closed` for both outcomes; node capabilities always `[]`. |
-| Unverified legs | Linux SSH host, lab IOS-XE, Docker image, DB upgrades v16→v19, live Kafka, live-tenant adapters | Unverified | Live verification still owed on a real host. |
-| EOS re-test | Molecule EOS live test | Queued | Drones terminal-width fix landed 2026-12-03; re-run raw Netmiko arista_eos connect + Relay jobs + precheck via the real worker/production path. |
-| FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. |
+| ID | Item | Status | Detail / reference | Issue |
+|----|------|--------|--------------------|-------|
+| Step 18 | `verify.run` | GATED | No start without explicit approval. | [#1](https://github.com/singhdeepaks2293/molecule/issues/1) |
+| OPEN-C-1–C-8 | Checks design §15 | Undecided | Do not guess. `docs/itsm/MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md` §15 | [#2](https://github.com/singhdeepaks2293/molecule/issues/2) |
+| OPEN-D22-1–5, R-13-1–R-13-5 | Packaging | Open | electron-builder recommended; D22-1 bridge `resourcesPath` fix still open. `docs/itsm/MOLECULE_ITSM_STEP15_PACKAGING.md` | [#3](https://github.com/singhdeepaks2293/molecule/issues/3) |
+| OPEN-14-1–6 | Workflow engine | Open | `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md` | [#4](https://github.com/singhdeepaks2293/molecule/issues/4) |
+| OPEN-9-1 | Live Laya | Gated | Production wiring needs a second approval. | [#5](https://github.com/singhdeepaks2293/molecule/issues/5) |
+| OPEN-11-1 | Live Elasticsearch | Gated | Model B gated on licence sign-off + OpenSearch evaluation. | [#6](https://github.com/singhdeepaks2293/molecule/issues/6) |
+| Kafka | Producer | Not built | rdkafka 0.39.0 conditional approval only; no broker bundled ever. `docs/itsm/MOLECULE_ITSM_KAFKA_EVALUATION.md` | [#7](https://github.com/singhdeepaks2293/molecule/issues/7) |
+| Step 15-C | W3/W4/W5, A1 intent, A4, R1/R3/R4/R6/R7, P4 | Docs only | Relay/pipeline/device-model/evidence/threat-model/dependency-review/packaging follow-ups. | [#8](https://github.com/singhdeepaks2293/molecule/issues/8) |
+| Step 16 gaps | compareBaseline UI, evidence-delete event, job status, node capabilities | Open | No UI trigger for `compareBaseline`; evidence delete emits no event; job status `closed` for both outcomes; node capabilities always `[]`. | [#9](https://github.com/singhdeepaks2293/molecule/issues/9) |
+| Unverified legs | Linux SSH host, lab IOS-XE, Docker image, DB upgrades v16→v19, live Kafka, live-tenant adapters | Unverified | Live verification still owed on a real host. | [#10](https://github.com/singhdeepaks2293/molecule/issues/10) |
+| EOS re-test | Molecule EOS live test | Queued | Drones terminal-width fix landed 2026-12-03; re-run raw Netmiko arista_eos connect + Relay jobs + precheck via the real worker/production path. | [#11](https://github.com/singhdeepaks2293/molecule/issues/11) |
+| FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. | [#12](https://github.com/singhdeepaks2293/molecule/issues/12) |
 
 ### Recently resolved (2026-12-03)
 
