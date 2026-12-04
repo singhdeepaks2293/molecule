@@ -266,6 +266,7 @@ the owner confirms them — a gate document recommends, it does not approve.
 |---|---|---|---|
 | Cross-gate consistency (initial) | 2026-12-04 | `8542131` | First report: verified the four brief alignments (stable identity, durable execution/recovery, secret-safe outputs, simulation restrictions); contradiction log C-1–C-11; Gate 1 consistency table; open-decision index G2/G3/G4-OD. |
 | Cross-gate consistency (consolidated correction) | 2026-12-04 | `e580460` | B5: failFast/uncertain/compensation clarification corrected (§2, C-14); Gate 1 rule 2b noted in §6. M4: G2-OD-4 recommendation corrected to hold (§8, C-17). Contradiction log extended C-12–C-19 (dedup ordering, outcome taxonomy, $secretRef status, simulation rejection, decision classifications, verdict vocabulary). G2-OD-5 corrected to blocking (C-18). Design only; not approved. |
+| Cross-gate consistency (R8 follow-up, ChatGPT re-review) | 2026-12-05 | `b65e65d` | §1 retry-stability sentence qualified: the adapter dedupes the re-attempt only where the adapter declares and implements logical-operation-ID dedup (Gate 2 §2.3); Relay `none` manual retry needs operator attestation. Design only; not approved. |
 
 **Status: GATES 2–4 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
 project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass

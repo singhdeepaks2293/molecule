@@ -852,7 +852,7 @@ inheritance table; the 5 s bound covers the WHOLE handshake —
 bootstrap parser must not consume NDJSON bytes; OD-22 detection is
 parent-side). R8 does not approve Gate 1: #28
 remains open until the final Gate 1 review is completed and the
-project owner explicitly approves; R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
+project owner explicitly approves; R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push). Follow-up `b65e65d` (2026-12-05, ChatGPT R8 re-review): the header and this section now record R8 as committed (the 'R8 makes no commit or push' claim is corrected).
 
 ## 3. Architectural objectives — how this design meets them
 

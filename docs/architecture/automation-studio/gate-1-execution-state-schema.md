@@ -47,7 +47,7 @@
 > `3a504c0`. The R7 claim that the five documents were "uncommitted working-tree changes"
 > with "no commit or push" is likewise corrected here: R7 was committed as
 > `54239a9` and pushed 2026-12-04. The R7 revisions in this file are committed at
-> `54239a9`. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
+> `54239a9`. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push). Follow-up `b65e65d` (2026-12-05, ChatGPT R8 re-review): the header now records R8 as committed as `240a3bd`.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
 > changed between `e4f0f99` and `08435a3`, which contains only these five
