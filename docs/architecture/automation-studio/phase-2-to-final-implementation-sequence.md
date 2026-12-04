@@ -29,7 +29,7 @@ programme does) without satisfying any of those gates.
 |---|---|---|---|
 | G-0a | Gate 1 formal approval | #28 closed: exact Windows handle-delivery mechanism specified + R5 metadata corrected + final Gate 1 review + explicit owner approval | Issue #28 |
 | G-0b | Gates 2–4 review | Gates 2–4 designs reviewed; G2-OD-1–5, G3-OD-1–4, G4-OD-1–4 decided (at least the 9 Phase-2-blocking ones — CORRECTED from 8: G2-OD-4 is blocking); approval recorded | Epic #29 (tasks to be added) |
-| G-0c | Gate 1 OD-1–19 batch | Blocking ODs decided (OD-1, 2, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19); deferrable ODs (OD-3, 7, 8, 9) given Phase 2 defaults or decisions | Epic #29 |
+| G-0c | Gate 1 OD-1–19 batch + OD-22 | Blocking ODs decided (OD-1, 2, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 22); deferrable ODs (OD-3, 7, 8, 9) given Phase 2 defaults or decisions | Epic #29 |
 | G-0d | OD-6 fix authorized + landed | Dispatch-time `$secretRef` refusal implemented as a separate, verified fix (not bundled silently into Phase 2) | Epic #29 (NB-tracked; see open-decisions doc) |
 | G-0e | Complete architecture approved | This programme's 11 documents reviewed; the consolidated readiness report's blockers resolved or explicitly accepted by the owner | This programme |
 | G-0f | Phase 2 implementation authorized | Explicit owner authorization for Phase 2 only (not Phases 3–7) | Owner decision |
@@ -133,7 +133,7 @@ programme does) without satisfying any of those gates.
   catalogue v3. **No webhooks** (excluded from v1).
 - **Expected migrations:** v28 — `workflow_schedules`; catalogue v3 seed rows.
 - **Expected API changes:** NEW `workflow.schedule.list/create/update/delete`, `workflow.tick` (name per
-  P6-OD-1); `workflow.catalog.get` returns v2 (+ v1 history). No `workflow.webhook.*` methods.
+  P6-OD-1); `workflow.catalog.get` returns v3 (+ v1/v2 history). No `workflow.webhook.*` methods.
 - **Expected event changes:** NEW `molecule.workflow.schedule.created/.updated/.deleted/.fired`,
   `molecule.workflow.tick.completed` (summary only).
 - **Tests required before acceptance:** graph/tree sync property tests; derived-edges assertion; layout
@@ -142,7 +142,7 @@ programme does) without satisfying any of those gates.
   new-action permission + dedup tests (incl. the NB-1 Relay-dedup decision); incident-cap tests
   (per-instance 10, per-schedule 100/day, dedup-aware counting, `INCIDENT_CAP_EXCEEDED`, audit — M6);
   dependency audit; full regression.
-- **Upgrade/compat:** additive; catalogue v1 definitions unaffected (v2 opt-in); `workflow.processTimers`
+- **Upgrade/compat:** additive; catalogue v1/v2 definitions unaffected (v3 opt-in); `workflow.processTimers`
   remains available.
 - **Exit criteria:** §20 of the Phase 6 document (all 9 items — CORRECTED from 8: M6 incident-cap item added).
 - **Can it be implemented independently?** No — needs Phases 4–5 and the Phase 2 tick split.
@@ -185,4 +185,5 @@ must be derived from the actual per-phase issue breakdown, not from this documen
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Implementation sequence (initial) | 2026-12-04 | `8542131` | First sequence: pre-implementation gates G-0a–G-0f, per-phase prerequisites/boundaries/migrations/APIs/events/tests/exit criteria, status vocabulary. Design only; not approved. |
-| Implementation sequence (consolidated correction) | 2026-12-04 | `e580460` | G-0b blocking count 8 → 9. Phase 2 tests add stale `in_progress` R-1–R-8 kill-tests (M5). Phase 6 catalogue v2 → v3; tests add incident-cap tests (M6). Exit-criteria counts corrected: Phase 2 9 → 11, Phase 3 8 → 9, Phase 5 6 → 7, Phase 6 8 → 9, Phase 7 8 → 10. Design only; not approved. |
+| Implementation sequence (consolidated correction) | 2026-12-04 | `e580460` | G-0b blocking count 8 → 9. Phase 2 tests add stale `in_progress` R-1–R-8 kill-tests (M5). Phase 6 catalogue v2 → v3; tests add incident-cap tests (M6). R7: the two Phase 6-block lines the correction missed (`workflow.catalog.get` returns v3, v3 opt-in) are corrected here. Exit-criteria counts corrected: Phase 2 9 → 11, Phase 3 8 → 9, Phase 5 6 → 7, Phase 6 8 → 9, Phase 7 8 → 10. Design only; not approved. |
+| Implementation sequence (R7 correction) | 2026-12-04 | `3a504c0` | G-0c blocking list adds OD-22. The two Phase 6-block catalogue lines (`workflow.catalog.get` returns v3, v3 opt-in) are corrected to v3 — realizing the R7 correction the consolidated-correction row anticipated. Design only; not approved; not committed. |

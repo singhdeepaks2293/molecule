@@ -1,8 +1,9 @@
 # Phase 2–Final — Open Decisions
 
 > **Revision header**
-> **Date:** 2026-12-04 · **Inspection HEAD:** `8542131` ("Automation Studio Gate 1 Revision 5", pushed)
+> **Date:** 2026-12-04 · **Inspection HEAD:** `3a504c0` (R6, "Automation Studio Gate 1 Revision 6", committed and pushed — verified against `git log` and `git ls-remote origin main`)
 > **Branch:** `main` · **Schema:** v24 · **Status:** DESIGN AND RESEARCH ONLY — not approved, not implemented.
+> **R7 correction (2026-12-04, uncommitted):** Gate 1 R7 Windows-transport corrections, catalogue/retry/Relay corrections, Phase 6 invoker contract completion, and this recount. R7 makes no commit or push unless separately authorized.
 > **Design-only statement:** nothing in this document authorizes implementation. It collects every open
 > decision requiring project-owner approval across Gates 1–4 and Phases 2–7, including new blockers found
 > during this programme. New blockers are collected here for epic #29 — no separate GitHub issues were
@@ -15,26 +16,30 @@
 
 | Group | Open | Approved | Total |
 |---|---|---|---|
-| Gate 1 OD-1–OD-21 | 19 | 2 (OD-20, OD-21) | 21 |
+| Gate 1 OD-1–OD-22 + OD-W1/W2 | 20 | 4 (OD-20, OD-21, OD-W1, OD-W2) | 24 |
 | Gate 2 G2-OD-1–5 | 5 | 0 | 5 |
 | Gate 3 G3-OD-1–4 | 4 | 0 | 4 |
 | Gate 4 G4-OD-1–4 | 4 | 0 | 4 |
 | Phase 2–7 P*-OD-* | 22 | 1 (P4-OD-1) | 23 |
 | New blockers found in this programme (NB-1–NB-4) | 4 | 0 | 4 |
-| **Total** | **58** | **3** | **61** |
+| **Total** | **59** | **5** | **64** |
 
 (CORRECTED — consolidated correction pass, 2026-12-04; contract matrix §9. The previous table claimed
 22 phase decisions and 60 total; the actual rows total 23 (P3 5 + P4 5 + P5 4 + P6 5 + P7 4) and 61
 overall. P4-OD-1 is approved — see §5 and §7 — so the phase group is 22 open + 1 approved.)
 
+(RECOUNTED — R7 correction pass, 2026-12-04; contract matrix §9. The Gate 1 group grows from 21 to 24
+rows: OD-W1 and OD-W2 (the two #28 blockers, approved by the owner in R6) were never counted, and OD-22
+(unexpected inherited handle: abort vs warn) is added by R7 as open and Phase-2-blocking. New totals:
+**64 decisions, 59 open, 5 approved.** No other group changes.)
+
 Nine of the thirteen Gate 2–4 decisions are classified Phase-2-blocking (G2-OD-1/2/3/4/5, G3-OD-1/2,
 G4-OD-1/4 — see §2 and Phase 2 §22); the owner confirms the classification when approving the gates.
 (CORRECTED from eight: G2-OD-4 is blocking — contract matrix §8.4/§9.)
 
-## 1. Gate 1 open decisions (OD-1–OD-21)
+## 1. Gate 1 open decisions (OD-1–OD-22 + OD-W1/W2)
 
-Source: `gate-1-open-decisions.md` (R5). OD-20 and OD-21 are **APPROVED — PROJECT OWNER DECISION (R5,
-2026-12-04)**. The rest are open; the blocking ones gate Phase 2 implementation.
+Source: `gate-1-open-decisions.md` (R5/R6, corrected R7). OD-20, OD-21, OD-W1 and OD-W2 are **APPROVED — PROJECT OWNER DECISION (R5 for OD-20/OD-21, R6 for OD-W1/OD-W2)**. The rest are open; the blocking ones gate Phase 2 implementation.
 
 | ID | Question | Recommendation (Gate 1) | Blocking for Phase 2? | Status |
 |---|---|---|---|---|
@@ -58,7 +63,10 @@ Source: `gate-1-open-decisions.md` (R5). OD-20 and OD-21 are **APPROVED — PROJ
 | OD-18 | Maintenance IPC authentication mechanism | A: per-launch token over inherited fd/pipe (transport corrected R4) | Yes | Open |
 | OD-19 | Audit durability: audit row in the same tx as the transition? | A: audit inside state tx, fail-closed | Yes | Open |
 | OD-20 | Waiting compensation prohibited in v1 | A: prohibited (`WAITING_COMPENSATION_PROHIBITED`) | — (settled) | **Approved (owner, R5)** |
-| OD-21 | Maintenance token transport: inherited file descriptor / pipe | A: inherited pipe/fd, never env var | — (settled, except the exact Windows handle-delivery mechanism — Gate 1 blocker #1, #28) | **Approved (owner, R5)** |
+| OD-21 | Maintenance token transport: inherited file descriptor / pipe | A: inherited pipe/fd, never env var | — (settled; exact Windows mechanism specified in R6 — #28-B1 resolved as a design matter, issue stays open until final Gate 1 review + approval) | **Approved (owner, R5)** |
+| OD-22 | Unexpected inherited handle at engine startup: abort or warn? | A: abort (fail-closed per the R7 brief) — Qwen's detect-and-alert alternative (log a warning + audit `UNEXPECTED_INHERITED_HANDLES`, do not abort; prevention rests on the allowlist + `SetHandleInformation`) recorded as an explicit owner decision point, not adopted | Yes | Open |
+| OD-W1 | Windows maintenance handle contract (exact mechanism) | A: CreatePipe + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + `HANDLE:<value>` first stdin line (R6); R7 corrected the CreatePipe inheritance description (`SetHandleInformation` on the write handle) | — (settled, part of #28-B1) | **Approved (owner, R6)** |
+| OD-W2 | Gate 1 R5 metadata correction | A: five headers corrected to the committed R5 state (R6); R7 re-verified the full SHA chain against `git log` | — (settled, part of #28-B2) | **Approved (owner, R6)** |
 
 Also tracked here (not OD-numbered, from Gate 1 §3 / issue #28):
 
@@ -162,7 +170,7 @@ task's GitHub issue policy) — collected here for epic #29, where they should b
 
 | ID | Title | Severity | Description | Proposed resolution | Needed before |
 |---|---|---|---|---|---|
-| NB-1 | Relay worker dedup unproven — `relay.job.submit` in retryable scopes may have to be refused in v1 | Major | Adapter dedup is a contract on adapters, not a property of the engine. The Relay worker today does not dedupe by `logicalOperationId` (and never emits `acknowledged`, #23). If it cannot dedupe, Gate 2's refusal rule (G2-OD-3) requires refusing `relay.job.submit` in loops/retries — removing a headline Studio capability. Owner must decide: (a) the Relay worker gains dedup (a Relay change, separately authorized), or (b) loop/retry-scoped Relay jobs are refused in v1. | Owner decision: (a) or (b). If (a), the Relay change is its own issue with its own authorization. | Phase 2 implementation (it determines whether loop-scoped Relay jobs are shippable) |
+| NB-1 | Relay worker dedup unproven — `relay.job.submit` in retryable scopes may have to be refused in v1 | Major | Adapter dedup is a contract on adapters, not a property of the engine. The Relay worker today does not dedupe by `logicalOperationId` (and never emits `acknowledged`, #23). If it cannot dedupe, Gate 2's refusal rule (G2-OD-3) requires refusing `relay.job.submit` in loops/retries — removing a headline Studio capability. Owner must decide: (a) the Relay worker gains dedup (a Relay change, separately authorized), or (b) loop/retry-scoped Relay jobs are refused in v1. Independent review recommendation (recorded only, NOT a decision): Option B for v1 — under (b), the v2 seed declares `relay.job.submit` `idempotencySupport: "per-attempt"` (dedup only by the per-attempt key; a re-dispatched job with a fresh nonce/idempotency key is a fresh job; `logicalOperationId` is still minted and propagated but the worker does not use it to dedupe) and `reconciliationSupport: "none"`. Refusal rule (two layers): definition validation refuses `relay.job.submit` with `settings.maxAttempts > 1` (`ADAPTER_NOT_RETRYABLE`) and inside `control.loop` at any depth (`ADAPTER_NOT_RETRYABLE_IN_LOOP`); dispatch defence-in-depth refuses attempt > 1 (`ADAPTER_NOT_RETRYABLE`) and node paths containing `iterations[` (`ADAPTER_NOT_RETRYABLE_IN_LOOP`). Allowed in v1: `maxAttempts` 1 (default) at top level or inside `control.condition`/`control.parallel` (parallel branches are separate logical operations; parallel does not retry branches); manual retry via `checkStep` outcome `retry` (resets attempt to 0 — a new logical operation with a new `logicalOperationId`). A `state-check` Relay job is operator-resolved via `checkStep` only — no auto-retry. Option A deferred to v1.1 would require: durable `logicalOperationId` → jobId mapping in the Relay worker (local SQLite or JSON file); on re-dispatch with a known id, return the existing job's result; emit `acknowledged` immediately on receiving the envelope; per-job dedup surviving worker restart; its own design gate. Three unclear points in that Option A description (needing clarification before it is written up as a v1.1 plan): (a) query-by-logical-operation-id is not explicitly named as required (implied by the durable mapping / return-existing-result, but `reconciliationSupport` is unspecified); (b) the mapping stored "(in a local SQLite or JSON file, keyed per-launch)" — "keyed per-launch" sits uneasily with surviving worker restart; (c) its benefit line says loop/retry-scoped Relay jobs "work correctly in v1" although Option A is deferred to v1.1 — apparent slip for v1.1. | Owner decision: (a) or (b). If (a), the Relay change is its own issue with its own authorization. Independent review recommends (b) for v1; the recommendation is recorded, NB-1 stays open. | Phase 2 implementation (it determines whether loop-scoped Relay jobs are shippable) |
 | NB-2 | Reconciliation verdict record should carry `source` (`adapter` vs `operator`) | Minor | Operator attestation is a note, not evidence — an operator can mark a node `succeeded` with no proof. The verdict record should carry a `source` field so a later reviewer can tell adapter-confirmed verdicts from operator-attested ones. Small schema addition to `workflow_reconciliation_verdicts`. | Owner confirms the `source` field addition (Phase 2 migration v25). | Phase 2 implementation |
 | NB-3 | Kill-test harness for the one-transaction refactor is unspecified | Major | The one-tx change (Phase 2) cannot be verified by unit tests alone; it needs kill-tests (actually SIGKILL-ing the engine mid-transaction at each Gate 2 crash point, restarting, asserting the classification). No harness for this exists or is specified. | Implementation planning must specify the harness (how the engine is killed, at which points, what is asserted) before Phase 2 implementation starts. | Phase 2 implementation |
 | NB-4 | Migration-runner crash atomicity unspecified | Minor | There is no tested rollback for a partially applied migration (crash mid-migration). SQLite DDL in a transaction mitigates this, but the runner's behaviour on a crash mid-`MIGRATION_V25_SQL` (multi-statement) is not specified anywhere. | Implementation planning must state the runner's atomicity guarantee (or add one) before the first Studio migration ships. | Phase 2 implementation (first Studio migration, v25) |
@@ -174,7 +182,9 @@ task's GitHub issue policy) — collected here for epic #29, where they should b
 | Webhooks excluded from v1 (Option A) | Approved decision record §23.6 + task brief | Phase 6 builds no webhook surface; a webhook phase needs fresh topology approval (P6-OD-4) |
 | Background processing split (Electron main owns lifecycle coordination, Rust owns processing authority, serialized RPC, no uncontrolled loop) | Approved decision record + task brief | Phase 2 tick vs Phase 6 invoker split (OD-16) |
 | OD-20 waiting compensation prohibited in v1 | Gate 1 R5, APPROVED — PROJECT OWNER DECISION | Phase 2 compensation design |
-| OD-21 maintenance token transport (inherited pipe/fd, never env var) | Gate 1 R5, APPROVED — PROJECT OWNER DECISION | Phase 2 tick transport (exact Windows mechanism still open — #28-B1) |
+| OD-21 maintenance token transport (inherited pipe/fd, never env var) | Gate 1 R5, APPROVED — PROJECT OWNER DECISION | Phase 2 tick transport (exact Windows mechanism specified in R6; #28 stays open until final Gate 1 review + approval) |
+| OD-W1 Windows maintenance handle contract (exact mechanism) | Gate 1 R6, approved by the owner as the #28-B1 correction | CreatePipe + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + `HANDLE:<value>` first stdin line; R7 corrected the CreatePipe inheritance description (`SetHandleInformation` on the write handle) |
+| OD-W2 Gate 1 R5 metadata correction | Gate 1 R6, approved by the owner as the #28-B2 correction | Five headers corrected to the committed R5 state; R7 re-verified the full SHA chain against `git log` |
 | Exactly-once external execution cannot be assumed | Approved decision record §9 | Gate 2 at-least-once + idempotent-effect + reconciliation |
 | Simulation requires `workflow:manage` (P4-OD-1) | Approved decision record §OD-6 ("Decision: Require `workflow:manage`"); plan §23.2 OD-6 | Simulation permission is settled; P4-OD-1 is approved, not open (CORRECTED — consolidated correction pass, 2026-12-04) |
 | Legacy definitions readable but not automatically executable (dispatch-time validation) | Approved decision record | Phase 2 legacy handling |
@@ -195,3 +205,4 @@ issue-hygiene instruction. No decision in this document authorizes implementatio
 |---|---|---|---|
 | Open decisions (initial) | 2026-12-04 | `8542131` | First consolidation: 19 open Gate 1 ODs + 2 approved, 13 Gate 2–4 ODs, 22 phase ODs, 4 new blockers NB-1–NB-4 for epic #29, 8 already-made decisions. Design only; not approved. |
 | Open decisions (consolidated correction) | 2026-12-04 | `e580460` | 6.1: P4-OD-1 marked APPROVED (approved decision record §OD-6), removed from the unresolved count. 6.2/6.5: recount — 23 phase decisions (not 22), 61 total (not 60), 58 open + 3 approved. 6.4: G2-OD-4 classified BLOCKING (was non-blocking in three documents, blocking in two); recommendation reversed to HOLD. G3-OD-1 recommendation revised (parent node fails; instance waits in `needs_intervention`). P6-OD-5 recommendation corrected to the incident caps. Phase-2-blocking Gate 2–4 decisions now 9 of 13 (was 8). Design only; not approved. |
+| Open decisions (R7 correction) | 2026-12-04 | `3a504c0` | Recount — 64 total (not 61), 59 open + 5 approved: OD-W1/OD-W2 (approved in R6) counted for the first time, OD-22 added (open, Phase-2-blocking). NB-1 extended with the independent review's Option B recommendation (recorded only; NB-1 stays open) and the exact two-layer refusal rule. OD-21/OD-W1 rows updated for the R6 Windows contract; P6-OD-1 "confirmed here" corrected to a recommendation (still Open). Design only; not approved; not committed. |

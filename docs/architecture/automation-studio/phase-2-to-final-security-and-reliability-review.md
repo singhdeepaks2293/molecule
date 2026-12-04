@@ -141,6 +141,10 @@ designed end state, and the residual finding.
     in a loop is refused, which removes a headline Studio capability. This is the sharpest Phase 2 risk and
     needs an explicit owner decision: either the Relay worker gains dedup (a Relay change, not a Studio change)
     or loop-scoped Relay jobs are refused in v1. Recorded as new blocker NB-1 in the open-decisions document.
+    NB-1 conditional (R7): the v2 catalogue seed's declaration for `relay.job.submit` is a design
+    requirement, not implemented capability — the worker does not dedupe by `logicalOperationId` today; under
+    option (b) the seed declares `idempotencySupport: "per-attempt"` / `reconciliationSupport: "none"` and
+    the engine refuses loop/retry-scoped Relay jobs (Gate 2 §2.2).
   - **F-8.2 (Minor):** schedule double-fire is prevented by deterministic trigger ids + idempotent start —
     but only if the schedule row's `next_fire_at` update and the instance creation are ordered correctly
     (instance first, then row update; a crash between them is repaired by the duplicate-start return). The
@@ -294,3 +298,4 @@ before implementation starts.
 |---|---|---|---|
 | Security and reliability review (initial) | 2026-12-04 | `8542131` | First consolidated review: 22 findings (2 pre-tracked blockers, 6 major incl. 2 new blockers NB-1/NB-3, 11 minor incl. NB-2/NB-4, 3 informational). Design only; not approved. |
 | Security and reliability review (consolidated correction) | 2026-12-04 | `e580460` | Programme finding total corrected to 23 (this register holds 22 security/reliability findings; #28-B2 is the 23rd programme finding — documentation integrity, pre-tracked in #28 — added to §18 and cross-referenced from the readiness report §2). F-2.1 disposition updated to the M6 incident caps. Design only; not approved. |
+| Security and reliability review (R7 correction) | 2026-12-04 | `3a504c0` | F-8.1 (NB-1): v2 seed declaration for `relay.job.submit` is a design requirement, not implemented capability; under option (b) the seed declares `idempotencySupport: "per-attempt"` / `reconciliationSupport: "none"`. Design only; not approved; not committed. |

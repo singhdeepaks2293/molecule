@@ -109,7 +109,7 @@ guarantees instead is:
 | Party | Responsibilities |
 |---|---|
 | **Rust engine** | Mint `logical_operation_id` exactly once per logical node execution (§2.1); persist it in the node row before dispatch; propagate it in the dispatch envelope (`logicalOperationId`); refuse to dispatch a non-idempotent adapter in a retryable context (§2.4); classify interrupted nodes as `uncertain` (§3); run or accept reconciliation verdicts (§4); never blind-retry an uncertain node |
-| **External adapter (Relay worker, future adapters)** | Read `logicalOperationId` from the envelope; dedupe by it per §2.3 (return the stored outcome for a succeeded operation, re-execute after a recorded failure, report in-progress while running); answer reconciliation queries by logical operation id where `reconciliationSupport` is declared (§4.1); never invent its own operation identity |
+| **External adapter (Relay worker, future adapters)** | Read `logicalOperationId` from the envelope; dedupe by it per §2.3 (return the stored outcome for a succeeded operation, re-execute after a recorded `failed_no_effect`, report in-progress while running); answer reconciliation queries by logical operation id where `reconciliationSupport` is declared (§4.1); never invent its own operation identity |
 | **Operator (human)** | Resolve `uncertain` nodes that cannot be auto-reconciled, via `workflow.checkStep` (§4.2), with identity and note audited |
 
 The boundary is deliberately asymmetric: the engine owns identity, the adapter owns dedup. An
@@ -209,6 +209,8 @@ query and no effect to dedupe against (fire-and-forget; §4.2). Local-only actio
 neither: their effects are local transactions, so uncertainty is resolved by inspecting local
 state, not by querying an external system. `automation.render` and `human.task` remain
 `supported: false` and are never dispatched.
+
+**NB-1 conditional (R7 — the seed declaration is design, not implemented capability).** The Relay worker today does not dedupe by `logicalOperationId` (its only dedup is the in-memory per-process nonce seen-set, and the nonce is per-job — §2.3). The seed declaration above is therefore a design requirement on the worker, not a statement of implemented capability, and it stands only if the owner chooses NB-1 option (a) (the Relay worker gains dedup, a separately authorized Relay change). If the owner chooses option (b) (refuse loop/retry-scoped Relay jobs in v1), the v2 seed instead declares `relay.job.submit` with `idempotencySupport: "per-attempt"` — the adapter dedups only by the per-attempt key (legacy behaviour; a re-dispatched job with a fresh nonce/idempotency key is a fresh job; `logicalOperationId` is still minted and propagated but the worker does not use it to dedupe) — and `reconciliationSupport: "none"`, and the engine applies the §2.4 refusal rule: definition validation refuses `relay.job.submit` with `settings.maxAttempts > 1` (`ADAPTER_NOT_RETRYABLE`) and `relay.job.submit` inside `control.loop` at any depth (`ADAPTER_NOT_RETRYABLE_IN_LOOP`); dispatch defence-in-depth refuses attempt > 1 (`ADAPTER_NOT_RETRYABLE`) and any node path containing `iterations[` (`ADAPTER_NOT_RETRYABLE_IN_LOOP`). Allowed in v1 under option (b): `maxAttempts` 1 (the default) at top level or inside `control.condition` or `control.parallel` (parallel branches are separate logical operations; parallel does not retry branches); manual retry via `checkStep` outcome `retry` (resets attempt to 0 — a new logical operation with a new `logicalOperationId`). A Relay job that becomes `state-check` is resolved by the operator via `checkStep` only — no auto-retry. Until the owner decides NB-1, no implementation may treat the seed declaration as proven, and the editor and simulator must not present Relay loop/retry idempotency as available. (Independent review recommendation, recorded only: Option B for v1 — see NB-1 in the open-decisions register. NB-1 stays open.)
 
 ### 2.3 Adapter dedup semantics (the part the brief left implicit)
 
@@ -659,7 +661,7 @@ engine re-dispatches after 20 s even though the worker is healthy — the real w
 emits `acknowledged` (only the test fake does), so the re-dispatch is currently rejected as
 `nonce-replay` while the first result is discarded as stale. **Expected under Gate 2:**
 the re-dispatch carries the same `logical_operation_id`; the worker's logical-operation dedup
-(§2.3 rule 1) runs *before* the nonce check, recognises the duplicate delivery, and returns
+(§2.3, dedup lookup step 9 of the 12-step order — after authentication/authorization steps 1–8, before the nonce-replay rule at step 10) runs *before* the nonce check, recognises the duplicate delivery, and returns
 the in-progress / stored outcome instead of nonce-rejecting; the effect is applied exactly
 once. **Note:** this criterion tests Gate 2's dedup contract, not the ack protocol itself —
 the missing `acknowledged` line is issue #23 and the nonce-replay defect is issue #24; Gate 2
@@ -671,13 +673,13 @@ makes their consequences safe (no double effect) but does not fix either protoco
 validation refuses with `VALIDATION_FAILED` naming the step key and the missing idempotency
 support; the definition is not saved.
 
-### 7.6 A6 — Failed adapter outcome permits retry with the same id
+### 7.6 A6 — `failed_no_effect` adapter outcome permits retry with the same id (CORRECTED in R7 — was "Failed adapter outcome permits retry with the same id")
 
-**Setup:** a `relay.job.submit` step whose first attempt fails at the adapter (device
-unreachable, error recorded). **Expected:** the step retries with the **same**
-`logical_operation_id`; the adapter's dedup record is in state `failed`, so it re-executes
-(§2.3 rule 1) and overwrites the record with the new outcome; the retry is not blocked by
-the earlier failure.
+**Setup:** a `relay.job.submit` step whose first attempt fails at the adapter with a proven no effect (device
+unreachable before any external call, error recorded). **Expected:** the step retries with the **same**
+`logical_operation_id`; the adapter's dedup record is in state `failed_no_effect`, so it re-executes
+(§2.3, dedup lookup step 9 of the 12-step order, after auth steps 1–8) and overwrites the record with the new outcome; the retry is not blocked by
+the earlier failure. A `partial_effect` / `uncertain` / `reconciliation_required` record must NOT satisfy this criterion.
 
 ### 7.7 A7 — Stale fence becomes uncertain, never retried
 
@@ -782,6 +784,7 @@ never bulk-backfilled (Gate 1 §9: no bulk rewrite of historical instances, ever
 |---|---|---|---|
 | Gate 2 (initial) | 2026-12-04 | `8542131` | First design: logical operation identity, adapter dedup contract, `uncertain` status, reconciliation algorithm, crash-point matrix, acceptance tests A1–A8, open decisions G2-OD-1–G2-OD-5. Brief corrections recorded in §0.3 (no `workflow_exec_nodes` in code; local exactly-once is a Gate 1 design target; no `uncertain`/`reconciled` status in code; brief status names mapped to Gate 1 vocabulary). |
 | Gate 2 (consolidated correction) | 2026-12-04 | `e580460` | B3: request-processing order corrected — authentication/authorization precede dedup-result disclosure (§2.3, 12-step sequence + threat matrix in the contract matrix §4). B4: adapter record taxonomy extended to seven outcomes (`failed` split into `failed_no_effect`/`partial_effect`; `uncertain`/`reconciliation_required` added); only `failed_no_effect` auto-retries; verdicts gain `evidence_source` (NB-2). M4: concurrency slot HELD while `uncertain` (G2-OD-4 recommendation reversed A→B, now BLOCKING). G2-OD-5 corrected to blocking. A2 corrected (slot held). Design only; not approved. |
+| Gate 2 (R7 correction) | 2026-12-04 | `3a504c0` | §1.2 + A6 rewritten to the explicit taxonomy (`failed_no_effect`, not generic "failed"); stale "§2.3 rule 1" citations replaced with the 12-step order; A4 citation fixed the same way. §2.2: NB-1 conditional on the v2 seed declaration for `relay.job.submit` (design requirement, not implemented capability; Option B seed values + two-layer refusal rule). Design only; not approved; not committed. |
 
 **Status: GATE 2 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
 project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass

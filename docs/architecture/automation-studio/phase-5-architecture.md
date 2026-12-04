@@ -152,13 +152,14 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 ## 17. Backward compatibility and migration strategy
 
 - No migration. Existing definitions open in the editor (legacy schemaVersion 0 definitions open read-only with an "upgrade to canonical" action that re-saves them as schemaVersion 1 through the normal validated path — grandfathered keys are preserved by the engine, not rewritten by the editor).
-- The editor never writes a definition the engine would reject; editor version and engine version are independent (the editor is data-driven from the catalogue, so it works against catalogue v1 and v2).
+- The editor never writes a definition the engine would reject; editor version and engine version are independent (the editor is data-driven from the catalogue, so it works against catalogue v1, v2, and v3 — CORRECTED in R7, was "v1 and v2").
 
 ## 18. Testing and verification strategy
 
 - Unit (renderer): palette renders only catalogue actions; schema-driven forms generate correct fields; tree operations (move/duplicate/delete) produce the expected in-memory definition; stale-version handling shows the reload prompt.
 - Integration: full authoring loop (create → add steps → configure → save → reload → simulate → publish) through the editor against the real engine; import valid/invalid files; export round-trip (export → import → identical canonical bytes); concurrent-edit stale refusal; legacy definition open + upgrade.
 - Catalogue-pinning tests (M2): a v1-pinned definition's palette shows only v1 actions (no `cmdb.ci.list` / `itsm.incident.create` before an explicit v3 upgrade); editing a v2-pinned definition uses v2 rows; an explicit upgrade re-validates and clears `published_version`; an unsupported pinned version shows the unsupported state and refuses save/publish; graph and structured editors produce identical canonical JSON for the same mutation.
+- NB-1 tests (R7): while NB-1 is open, the editor must not present Relay loop/retry idempotency as available — `relay.job.submit` in a loop body or with `maxAttempts` > 1 shows the refusal (`ADAPTER_NOT_RETRYABLE` / `ADAPTER_NOT_RETRYABLE_IN_LOOP`) under Option B, and the catalogue's `idempotencySupport` declaration for Relay is labelled design-only, not implemented capability.
 - Security tests: import of each Gate 4 adversarial case; forged save with `workflow:read` only (refused); oversized/over-nested import refused.
 - Regression: full suite vs baseline; clippy/fmt/typecheck clean; renderer build passes.
 
@@ -205,3 +206,4 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 |---|---|---|---|
 | Phase 5 architecture (initial) | 2026-12-04 | `8542131` | First design: structured editor, import/export, stale-write protection. Incorporates plan §10.1/§13, Phase 1 catalogue, Phase 4 publish contracts. Design only; not approved; not implemented. |
 | Phase 5 architecture (consolidated correction) | 2026-12-04 | `e580460` | M2: catalogue pinning defined for every editor surface (FR-5.14; palette/properties use the pinned version; explicit validated upgrade only; unsupported pinned version blocks editing/publication). B1: catalogue v3 (not v2) is the Phase 6 version (FR-5.1, §16). Design only; not approved. |
+| Phase 5 architecture (R7 correction) | 2026-12-04 | `3a504c0` | §17 now names catalogue v1, v2, and v3 (was v1 and v2). §18 adds NB-1 tests: while NB-1 is open, the editor must not present Relay loop/retry idempotency as available. Design only; not approved; not committed. |

@@ -21,6 +21,7 @@
 | Engine / RPC / schema | `rust/src/workflow.rs`, `events.rs` (`eval_condition`), `handlers.rs`, `migrations.rs` (v24, `workflow_steps` v16), `docs/schema/01-json-rpc-methods.md` (416 methods), `python-sdk/molecule_sdk/client.py`, `src/main/`, `src/preload/`, `src/shared/ipc.ts` |
 | New documents (this programme) | `phase-2-architecture.md`, `phase-3-architecture.md`, `phase-4-architecture.md`, `phase-5-architecture.md`, `phase-6-architecture.md`, `phase-7-architecture.md`, `phase-2-to-final-dependency-register.md`, `phase-2-to-final-security-and-reliability-review.md`, `phase-2-to-final-implementation-sequence.md`, `phase-2-to-final-open-decisions.md`, this report |
 | Consolidated correction pass (2026-12-04, HEAD `e580460`) | One new document (`phase-2-to-final-contract-matrix.md` — the single authoritative index for the 26 cross-document contracts) plus corrections to Gates 2–4, Phase 2–7, and the programme documents (B1–B6, M1–M6, §6.1–§6.5). No source, migration, database, or runtime change; no commit/push by the correction pass. |
+| R7 correction pass (2026-12-04, HEAD `3a504c0`) | Gate 1 R7 Windows-transport corrections (CreatePipe/`SetHandleInformation`, 5 s bounded read, OD-22), catalogue v1/v2/v3, retry taxonomy, Relay NB-1 conditional, Phase 6 invoker contract completion (contract matrix §8.3a), decision recount 64/59/5, dependency-register count correction (32 rows, not 46). No source, migration, database, or runtime change; no commit/push by R7. |
 
 ## 1. Consolidated architecture review — the 15 questions
 
@@ -73,7 +74,7 @@ treated as approved merely because its document exists.
 
 ### Q4. Are all dependencies explicit?
 
-**Answer: Yes.** The dependency register records 46 dependencies (DEP-00–DEP-45, including sub-items),
+**Answer: Yes.** The dependency register records 32 dependency rows (DEP-00, DEP-00a, DEP-00b, DEP-01–DEP-04, DEP-10–DEP-16, DEP-20–DEP-30, DEP-40–DEP-45; the IDs span DEP-00–DEP-45 but DEP-05–09, DEP-17–19 and DEP-31–39 are never used — CORRECTED in R7, was "46 dependencies", which was the ID range, not a row count),
 with source/dependent phase, rationale, hard/optional, required decision, implementation prerequisite,
 acceptance condition, status, and consequence. Shared infrastructure (AAA/RBAC, audit, outbox, preload,
 SDK, migration numbering) is registered separately (DEP-40–45).
@@ -132,7 +133,9 @@ vs manual reconciliation, crash-point matrix, and acceptance tests A1–A8 are s
 **Outstanding NB-1 (Major):** adapter dedup is a contract on adapters; the Relay worker's dedup is unproven
 (and #23/#24 are open), so `relay.job.submit` in retryable scopes may have to be refused in v1 unless the
 worker gains dedup. The owner must decide between a Relay change and a v1 refusal. Recorded as a new blocker
-for epic #29.
+for epic #29. Independent review recommendation (recorded only, NOT a decision): Option B for v1 — refuse
+loop/retry-scoped Relay jobs, with the exact two-layer refusal rule recorded in NB-1 (open-decisions
+register). NB-1 stays open.
 
 ### Q11. Are parallel execution semantics fully specified?
 
@@ -202,13 +205,14 @@ Backlog creation itself is a later, separately authorized step — not this task
 
 1. Gate 1 formal approval (issue #28 — two blockers).
 2. Gates 2–4 approval (design complete, review pending; 13 decisions, 9 Phase-2-blocking — CORRECTED from 8: G2-OD-4 is blocking).
-3. Gate 1 blocking ODs OD-1/2/4/5/6/10/11/12/13/14/15/16/17/18/19 (OD-20/OD-21 approved).
+3. Gate 1 blocking ODs OD-1/2/4/5/6/10/11/12/13/14/15/16/17/18/19/22 (OD-20/OD-21 approved; OD-W1/OD-W2 approved in R6; OD-22 added by R7).
 4. OD-6 fix authorization (separate fix, before Phase 2).
 5. New blockers NB-1–NB-4 (for epic #29).
 6. Phase-level decisions P3-OD-1–5, P4-OD-1–5, P5-OD-1–4, P6-OD-1–5, P7-OD-1–4 (23 items, 22 open after
    P4-OD-1's approval — CORRECTED from 22; most are not Phase-2-blocking and can be decided when their
    phase approaches, but they must not be forgotten — they are all listed in the open-decisions document).
 7. Implementation authorization for any phase (none granted by this programme).
+8. Architecture page update (issue #25, non-blocking follow-up): the page was last updated for Phase 1; the Gate 1 design work (R0–R6), Gates 2–4, Phase 2–7 design, consolidated correction, R6 and R7 have not been reflected on it, and no #25 progress comment has been posted for them. Owed once the design settles.
 
 ## 4. Verdict
 
@@ -224,6 +228,15 @@ requires.
 (Consolidated correction pass, 2026-12-04: the correction pass completed the B1–B6/M1–M6 design corrections
 and the §6 decision/finding recounts, but it did not change this verdict — owner decisions and Gate 1's
 #28 blockers still stand, so readiness remains BLOCKED on project-owner decisions, not on technical gaps.)
+
+(R7 correction pass, 2026-12-04: R7 completed the three Phase 2–7 inconsistencies (catalogue v1/v2/v3,
+retry taxonomy, Relay NB-1 capability), the Gate 1 Windows-transport completion, and the Phase 6 invoker
+contract — but it changes no verdict. Gate 1's #28 blockers are resolved as a design matter (R6) and
+technically completed (R7); what remains is the final Gate 1 review and the owner's explicit approval, plus
+the 59 open decisions. An independent review (Qwen, 2026-12-05) agrees: the design is complete but not
+implementation-authorized; its priority order is Gate 1 final review + approval, the NB-1 decision,
+G-0a–G-0f closure, the blocking owner decisions, the architecture-page update (#25), and the deferred issue
+queue. Readiness remains BLOCKED on project-owner decisions, not on technical gaps.)
 
 This status means: design complete, consolidated review conducted, ready for the owner's architecture review —
 and implementation must not start until the owner approves the architecture (gates + decisions) and separately
@@ -241,6 +254,8 @@ itself is complete and is ready for the owner to review.
 5. Owner decides NB-1–NB-4 (added as tasks to epic #29).
 6. Owner approves the complete architecture (explicitly, as a decision — not by silence).
 7. Only then: separately authorize the GitHub backlog creation, and separately authorize Phase 2 implementation.
+8. Owner reviews the independent-review input recorded in R7 (NB-1 Option B recommendation; OD-22 abort-vs-warn decision point) and decides NB-1 and OD-22.
+9. Architecture page (issue #25) is updated for the Studio design work once the design settles (non-blocking follow-up; the page was last updated for Phase 1).
 
 ## 6. Confirmations
 
@@ -268,3 +283,4 @@ itself is complete and is ready for the owner to review.
 |---|---|---|---|
 | Architecture readiness report (initial) | 2026-12-04 | `8542131` | First consolidated review: 15 questions answered, findings classified, verdict BLOCKED on owner decisions (design complete, implementation not authorized). Design only; not approved. |
 | Architecture readiness report (consolidated correction) | 2026-12-04 | `e580460` | Q1 catalogue "v2 in Phase 6" → v2 Phase 2 / v3 Phase 6; Q13 catalogue-v1/v2 → v1/v2/v3; §2 finding total stated as 23 (was miscounted as 22); §3 item 2 blocking count 8 → 9, item 6 phase decisions 22 → 23 (22 open after P4-OD-1 approval); §0/§6 "untracked"/"no Gate 2–4 modification" statements corrected to the committed state and the authorized Gate 2–4/Gate 1 corrections. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved. |
+| Architecture readiness report (R7 correction) | 2026-12-04 | `3a504c0` | Q4 dependency count 46 → 32 rows (the "46" was the ID range, not a row count). Q10 NB-1: independent review's Option B recommendation recorded (recommendation only; NB-1 stays open). §3 item 3 adds OD-22; item 8 adds the architecture-page (#25) follow-up. §4 records the R7 completion and the independent review's verdict (design complete, not implementation-authorized). §5 adds steps 8–9. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved; not committed. |

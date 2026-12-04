@@ -1,13 +1,14 @@
 # Gate 1 — Recovery Algorithm
 
-> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
-> This revision specifies the exact Windows maintenance-token transport
-> contract (Blocker 1, issue #28) and corrects the R5 metadata (Blocker 2,
+> **Gate 1 Revision 7 (R7) — Windows transport technical completion (CreatePipe inheritance correction, bounded token-read policy, failure table) + metadata corrections, 2026-12-04.**
+> This revision corrects the R6 Windows maintenance-token transport
+> contract (Blocker 1, issue #28) and the R6 metadata (Blocker 2,
 > issue #28); it is a documentation correction only, against inspection
-> HEAD `e580460` ("Automation Studio Phase 2–7 complete architecture
-> design", committed and pushed 2026-12-04). Scope: design and research
+> HEAD `3a504c0` ("Automation Studio Gate 1 Revision 6",
+> committed and pushed 2026-12-04). Scope: design and research
 > only. No implementation is authorized by this document, and no source code,
-> migration, database, or other file is changed by it.
+> migration, database, or other file is changed by it. R7 makes no commit or
+> push unless separately authorized.
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
 > R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
 > committed and pushed 2026-12-04).
@@ -21,15 +22,21 @@
 > committed and pushed 2026-12-04).
 > R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
-> tree at R6 start: 16 modified files + 1 untracked file (consolidated
-> Phase 2–7 correction work in progress; full breakdown in doc E §6
-> R6 verification).
+> R6 revision commit: `3a504c0` ("Automation Studio Gate 1 Revision 6",
+> committed and pushed 2026-12-04; full SHA
+> `3a504c0934f72753f4ea57a216de85a79770e21a`, verified against `git log`
+> and `git ls-remote origin main` at R7 start).
+> Current inspection HEAD: `3a504c0`, branch `main`, schema v24, working
+> tree at R7 start: clean (`git status --short` empty at R7 start,
+> verified 2026-12-04; the R7 revisions are uncommitted working-tree
+> changes to the five Gate 1 `.md` files only at the time of writing —
+> see the header and doc E §6 R7 verification). R7 makes no commit or
+> push unless separately authorized.
 > **Code-inspection baseline:** the engine code verified in §1–§2 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
-> `e580460` — the range contains only documentation commits (verified by
-> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
-> `8542131`, `f15d1f9`, `e580460`), so the file:line evidence stands. The
+> `3a504c0` — the range contains only documentation commits (verified by
+> `git log e4f0f99..3a504c0`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`), so the file:line evidence stands. The
 > R1 claim that the documents were uncommitted with "no commit or push"
 > is corrected here: R1 was committed as `f9aa7d1` and pushed. The R2
 > claim that the five documents were "uncommitted working-tree changes"
@@ -73,6 +80,8 @@
 > The full OD-20 / OD-21 text lives in doc E.
 >
 > **R6 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R6 does not approve Gate 1. (1) Metadata: inspection HEAD `e580460`, R5 committed as `8542131` and pushed 2026-12-04 (the R5 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) The exact Windows maintenance-token transport contract is specified in doc A §7.1 (R6); the R5 deferral is withdrawn. The maintenance-token references in §1/§3 and §9 rows 32–33 point at doc A §7.1 and need no change.
+
+> **R7 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R7 does not approve Gate 1. (1) Metadata: inspection HEAD `3a504c0`, R6 committed as `3a504c0` and pushed 2026-12-04 (the R6 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) The R6 note above ("the maintenance-token references in §1/§3 and §9 rows 32–33 … need no change") is superseded: R7 changes §1 and §3 to name the exact startup spelling (`HANDLE:<value>` first stdin line), the `SetHandleInformation` write-handle flag clearing, the `GetFileType` handle validation, and the bounded token-read policy (5 s, `TOKEN_READ_TIMEOUT`); the full contract remains in doc A §7.1. (3) New open decision OD-22 (unexpected inherited handle: abort vs warn) is recorded in doc E.
 >
 > **Verified vs proposed behaviour.** Statements marked "today" / "verified"
 > were confirmed in the code at `e4f0f99` (see the verified-facts note in
@@ -177,12 +186,19 @@ authorized advance (see below).
    `HANDLE` is not automatically equivalent to a POSIX file descriptor
    (handle values are process-local, inheritance is opt-in per handle,
    fd 3 numbering does not apply). Main creates a dedicated anonymous
-   pipe (or an equivalent secure inherited-handle mechanism) with only
-   the read end inheritable, creates the engine with an explicit
+   pipe (or an equivalent secure inherited-handle mechanism);
+   `CreatePipe` makes both ends inheritable initially, so main clears
+   `HANDLE_FLAG_INHERIT` on the write handle with
+   `SetHandleInformation` (abort on failure, R7) and only the read end
+   remains inheritable; main creates the engine with an explicit
    inherit list naming exactly that handle, and passes the handle
    through a documented startup contract (handle identifier only —
-   never token bytes, never in argv or the environment); the engine
-   reads exactly 32 bytes, closes the handle immediately after reading,
+   never token bytes, never in argv or the environment; exact spelling
+   `HANDLE:<value>` first stdin line, doc A §7.1); the engine
+   validates the handle type (`GetFileType` → `FILE_TYPE_PIPE`, R7),
+   reads exactly 32 bytes, verifies EOF within the bounded policy (R7:
+   whole sequence 5 s; expiry → `TOKEN_READ_TIMEOUT`), closes the handle
+   immediately after reading,
    spawns relay workers with inheritance disabled for the token handle,
    fails closed on a missing/invalid/truncated/unreadable handle, and
    both pipe ends are closed on startup failure. The token is NEVER in
@@ -353,11 +369,15 @@ function maintenance_recovery(db, owner_token):
     # malformed), closes fd 3 immediately after reading, and holds the
     # token in memory only (never persisted, logged, or returned).
     # Windows: dedicated anonymous pipe (or equivalent inherited-handle
-    # mechanism), only the read end inheritable, engine created with an
-    # explicit inherit list naming exactly that handle, handle obtained
-    # via a documented startup contract (handle identifier only — never
-    # token bytes, never argv/env); engine reads exactly 32 bytes and
-    # closes the handle immediately after reading. On either platform
+    # mechanism); `CreatePipe` makes both ends inheritable initially, so
+    # main clears `HANDLE_FLAG_INHERIT` on the write handle with
+    # `SetHandleInformation` (abort on failure, R7); only the read end
+    # remains inheritable; engine created with an explicit inherit list
+    # naming exactly that handle, handle obtained via a documented
+    # startup contract (handle identifier only — never token bytes,
+    # never argv/env; exact spelling `HANDLE:<value>` first stdin line,
+    # doc A §7.1); engine reads exactly 32 bytes and closes the handle
+    # immediately after reading. On either platform
     # the engine closes the descriptor/handle before spawning relay
     # workers, never passes it (or the token) to a child, and startup
     # FAILS CLOSED on a missing, malformed, truncated, or unreadable

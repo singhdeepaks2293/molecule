@@ -47,7 +47,10 @@ of simulations (out of scope for v1, plan §19).
    from the catalogue's `simulation` behaviour field — it never calls `execute_step_action`'s real arms,
    never submits Relay jobs, never touches CMDB/ITSM, never sends notifications, never writes device state.
    The stub boundary is a compile-time separation: the interpreter takes a runtime trait; real and stub are
-   two implementations; the stub implementation contains no import of the real adapters.
+   two implementations; the stub implementation contains no import of the real adapters. The simulation must
+   not imply durable worker dedup (R7): a simulated `relay.job.submit` returns a labelled stub outcome and
+   proves nothing about the worker's dedup behaviour — NB-1 stays open, and simulation results never
+   represent Relay idempotency as implemented.
 3. **FR-4.3** Simulated approvals: `wait_approval` nodes in simulation produce a labelled simulated
    outcome (configurable per simulation run: approve/reject/timeout — chosen by the author for the test,
    never a real decision, never persisted as a real approval, never emitting real approval events).
@@ -261,3 +264,4 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 |---|---|---|---|
 | Phase 4 architecture (initial) | 2026-12-04 | `8542131` | First design: shared-interpreter simulation, stub runtime, publish gate, enable gating. Incorporates plan §11/§23.2 OD-6, Gate 4 §3.7, Phase 2 interpreter. Design only; not approved; not implemented. |
 | Phase 4 architecture (consolidated correction) | 2026-12-04 | `e580460` | B2: deterministic grandfathering procedure for pre-publication enabled definitions (§17; authoritative matrix §3); version-resolution contract referenced (FR-4.6). 6.1: P4-OD-1 marked APPROVED, citing the approved decision record §OD-6 (simulation requires `workflow:manage`) — removed from the unresolved count. Design only; not approved. |
+| Phase 4 architecture (R7 correction) | 2026-12-04 | `3a504c0` | FR-4.2: simulation must not imply durable worker dedup — a simulated `relay.job.submit` proves nothing about the worker's dedup behaviour (NB-1 stays open). Design only; not approved; not committed. |

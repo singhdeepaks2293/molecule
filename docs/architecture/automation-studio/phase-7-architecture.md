@@ -233,7 +233,7 @@ the approved contracts from earlier phases; it does not extend them.
 
 - **The Phase 7 migration guide (plan §20 item 13)** consolidates the per-phase notes: v24→v28 upgrade
   path, pre-existing enabled definitions (keep running; re-enable gated), event-ordering change (OD-12),
-  catalogue v1→v2 opt-in upgrade, schedules pin published versions only, placeholder `wait_approval`
+  catalogue v1→v2 and v2→v3 opt-in upgrades (CORRECTED in R7 — was "v1→v2" only), schedules pin published versions only, placeholder `wait_approval`
   nodes from Phase 2 (no retro-fitted approvals — Phase 3 §17), webhook absence, and the downgrade notes (§9).
 - **Compatibility risks closed out:** every risk in the dependency register marked as a migration/compat
   risk is either tested shut or listed as a known limitation with a workaround. No open compat risk ships
@@ -254,6 +254,10 @@ the approved contracts from earlier phases; it does not extend them.
   export/import), editor catalogue pinning (M2), the invoker-token transport (M3, incl. negative tests),
   the Relay slot-hold rule (M4), and the incident caps (M6) — each re-run against the release build with
   recorded evidence.
+- **NB-1 (R7):** the Relay refusal tests (definition validation + dispatch defence-in-depth) are re-run
+  against the release build while NB-1 is open; if the owner chose option (a), the worker-dedup tests
+  (durable mapping, restart-safe dedup, query-by-id reconciliation) replace the refusal tests — the release
+  is never accepted on the seed declaration alone.
 - **Real-device testing:** Relay-mediated runs against lab targets where available (FortiGate/EOS/IOS-XE —
   reconfirm availability before testing); label every result honestly (real device vs mock vs simulated).
   Do not claim physical-device validation if only mocked/simulated tests ran (plan §17.5).
@@ -318,3 +322,4 @@ the approved contracts from earlier phases; it does not extend them.
 |---|---|---|---|
 | Phase 7 architecture (initial) | 2026-12-04 | `8542131` | First design: hardening, migration verification, honesty pass, release. Incorporates plan §16/§17/§20/§21/§22. Design only; not approved; not implemented. |
 | Phase 7 architecture (consolidated correction) | 2026-12-04 | `e580460` | Scope protection: explicit no-new-feature list (§1) and the "security finding forces one" loophole closed — any forced addition is a separate backlog item requiring separate review + approval (§5/§9). Exit criteria extended with the evidence list (item 9) and the no-smuggled-feature criterion (item 10). M5/B5 recovery and late-reconciliation tests added (§14/§18). Design only; not approved. |
+| Phase 7 architecture (R7 correction) | 2026-12-04 | `3a504c0` | §17 migration guide now lists v1→v2 AND v2→v3 upgrades. §20 adds the NB-1 verification conditional: Relay refusal tests re-run while NB-1 is open; worker-dedup tests replace them only if the owner chose option (a). Design only; not approved; not committed. |

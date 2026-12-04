@@ -1,9 +1,9 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
+> **Gate 1 Revision 7 (R7) — Windows transport technical completion (CreatePipe inheritance correction, bounded token-read policy, failure table) + metadata corrections, 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
-> by this revision.
+> by this revision. R7 makes no commit or push unless separately authorized.
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
 > R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
 > committed and pushed 2026-12-04).
@@ -17,15 +17,21 @@
 > committed and pushed 2026-12-04).
 > R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
-> tree at R6 start: 16 modified files + 1 untracked file (consolidated
-> Phase 2–7 correction work in progress; full breakdown in doc E §6
-> R6 verification).
+> R6 revision commit: `3a504c0` ("Automation Studio Gate 1 Revision 6",
+> committed and pushed 2026-12-04; full SHA
+> `3a504c0934f72753f4ea57a216de85a79770e21a`, verified against `git log`
+> and `git ls-remote origin main` at R7 start).
+> Current inspection HEAD: `3a504c0`, branch `main`, schema v24, working
+> tree at R7 start: clean (`git status --short` empty at R7 start,
+> verified 2026-12-04; the R7 revisions are uncommitted working-tree
+> changes to the five Gate 1 `.md` files only at the time of writing —
+> see the header and doc E §6 R7 verification). R7 makes no commit or
+> push unless separately authorized.
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `e580460` — the
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `3a504c0` — the
 > range contains only documentation commits (verified by
-> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
-> `8542131`, `f15d1f9`, `e580460`), so the file:line
+> `git log e4f0f99..3a504c0`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`), so the file:line
 > evidence stands.
 > The R4 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R4 was committed as
@@ -33,6 +39,10 @@
 > were "uncommitted working-tree changes" with "no commit or push" is
 > likewise corrected here: R5 was committed as `8542131` and pushed
 > 2026-12-04. The R5 revisions in this file are committed at `8542131`.
+> The R6 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is corrected here: R6 was committed as
+> `3a504c0` and pushed 2026-12-04. The R6 revisions in this file are committed at
+> `3a504c0`. R7 makes no commit or push unless separately authorized.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
 > changed between `e4f0f99` and `08435a3`, which contains only these five
@@ -53,7 +63,7 @@
 > D-R4-1), and the maintenance-token transport (§3.1, D-R4-2 /
 > OD-21): the token travels by inherited file descriptor / pipe, never
 > by environment variable, and the R3 claim that it "never leaves
-> main's and the engine's memory" is withdrawn as stated (see §3.1). R5 corrects the R4 metadata and records the owner approval of OD-20 and OD-21 (doc E). R6 specifies the exact Windows transport contract (doc A §7.1) and corrects the R5 metadata.
+> main's and the engine's memory" is withdrawn as stated (see §3.1). R5 corrects the R4 metadata and records the owner approval of OD-20 and OD-21 (doc E). R6 specifies the exact Windows transport contract (doc A §7.1) and corrects the R5 metadata. R7 corrects the R6 Windows transport contract (doc A §7.1: `SetHandleInformation` flag clearing, 5 s token-read timeout, `GetFileType` validation, completed failure table) and the R6 metadata; new open decision OD-22 (unexpected inherited handle: abort vs warn) is recorded in doc E.
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -268,14 +278,18 @@ ALTER TABLE workflow_instances
 -- an extra stdio fd (fd 3), both pipe ends close-on-exec, main closes
 -- its read-end copy after spawn, and the engine closes fd 3 before
 -- spawning relay workers. Windows form: a dedicated anonymous pipe (or
--- equivalent secure inherited-handle mechanism) with only the read end
--- inheritable, the engine created with an explicit inherit list naming
--- exactly that handle, and the handle obtained by the engine through
--- a documented startup contract (handle identifier only — never token
--- bytes, never in argv or the environment); a Windows HANDLE is not
--- automatically equivalent to a POSIX file descriptor. Startup fails
--- closed on a missing, malformed, truncated, or unreadable
--- descriptor/handle. The token must NEVER be in any process
+-- equivalent secure inherited-handle mechanism); `CreatePipe` makes
+-- both ends inheritable initially, so main clears
+-- `HANDLE_FLAG_INHERIT` on the write handle with
+-- `SetHandleInformation` (abort on failure, R7) and only the read
+-- end remains inheritable; the engine is created with an explicit
+-- inherit list naming exactly that handle, and the handle is
+-- obtained by the engine through a documented startup contract
+-- (handle identifier only — never token bytes, never in argv or the
+-- environment; exact spelling `HANDLE:<value>` first stdin line, doc A
+-- §7.1); a Windows HANDLE is not automatically equivalent to a POSIX
+-- file descriptor. Startup fails closed on a missing, malformed,
+-- truncated, or unreadable descriptor/handle. The token must NEVER be in any process
 -- environment (env-var transport is rejected for the token). Full
 -- POSIX/Windows contract and cross-platform comparison table: doc A
 -- §7.1. Relay children never inherit the token descriptor/handle. The

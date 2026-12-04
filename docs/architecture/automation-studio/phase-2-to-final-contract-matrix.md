@@ -80,7 +80,7 @@ No document may assign either number to different content again.
 | Version | Introducing phase / migration | Added capabilities / actions | Compatibility rules | Definition pinning behavior | Upgrade behavior | Runtime behavior when the version is unavailable |
 |---|---|---|---|---|---|---|
 | v1 | Phase 1 (done, `229db2f`) | 13 actions, 13 NEVER entries, 3 control waits, 4 trigger types, 9 expression operators, 4 Relay capabilities. No `idempotencySupport` / `reconciliationSupport` fields. | Existing definitions retain v1 semantics forever. An action without capability fields is treated as declaring `"none"` for both — a legacy definition is never assumed idempotent. | Definitions created under v1 pin `catalogueVersion: 1`. | Explicit, validated operation only (see below). | A definition pinning an unknown version is refused at load/validation (`catalogueVersion … is not known`, fail-closed, existing code behavior). |
-| v2 | Phase 2 / Gate 2 (migration v25, proposed — revalidate number at implementation start) | Per-action `idempotencySupport` (`"logical-operation-id"` \| `"none"`) and `reconciliationSupport` (`"query-by-logical-operation-id"` \| `"none"`). Seed values: `relay.job.submit` declares both; `notification.send` and local-only actions declare neither. `matches` and `changed` are seeded `supported: false` in v2 (G4-OD-1/G4-OD-3, unless the owner decides otherwise). No new actions. | v1 definitions are unaffected: their pinned v1 rows are retained and their actions keep v1 semantics. v2 adds fields; it changes no v1 action definition. | New definitions created after v25 use v2 (the current version at creation). Existing definitions keep their pinned version until an explicit upgrade. | Explicit upgrade only: the editor offers "upgrade catalogue version"; Rust re-validates every step against v2, reports added/removed/changed actions, and refuses if a step's action changed incompatibly or is absent. Step parameters are never silently rewritten. A successful upgrade mints a new definition version and clears `published_version` (the upgraded bytes must be re-simulated and re-published). | Same fail-closed rule as v1: unknown/unavailable pinned version → definition load and execution refused. A v2 definition on an engine that only knows v1 (downgrade) is refused, not silently executed under v1 semantics. |
+| v2 | Phase 2 / Gate 2 (migration v25, proposed — revalidate number at implementation start) | Per-action `idempotencySupport` (`"logical-operation-id"` \| `"none"`) and `reconciliationSupport` (`"query-by-logical-operation-id"` \| `"none"`). Seed values: `relay.job.submit` declares both — NB-1 CONDITIONAL (R7): the worker today does not dedupe by `logicalOperationId`, so this declaration is a design requirement, not implemented capability; if the owner chooses NB-1 option (b), the seed declares `idempotencySupport: "per-attempt"` and `reconciliationSupport: "none"` instead (see Gate 2 §2.2); `notification.send` and local-only actions declare neither. `matches` and `changed` are seeded `supported: false` in v2 (G4-OD-1/G4-OD-3, unless the owner decides otherwise). No new actions. | v1 definitions are unaffected: their pinned v1 rows are retained and their actions keep v1 semantics. v2 adds fields; it changes no v1 action definition. | New definitions created after v25 use v2 (the current version at creation). Existing definitions keep their pinned version until an explicit upgrade. | Explicit upgrade only: the editor offers "upgrade catalogue version"; Rust re-validates every step against v2, reports added/removed/changed actions, and refuses if a step's action changed incompatibly or is absent. Step parameters are never silently rewritten. A successful upgrade mints a new definition version and clears `published_version` (the upgraded bytes must be re-simulated and re-published). | Same fail-closed rule as v1: unknown/unavailable pinned version → definition load and execution refused. A v2 definition on an engine that only knows v1 (downgrade) is refused, not silently executed under v1 semantics. |
 | v3 | Phase 6 (migration v28, proposed — revalidate number at implementation start) | Two new actions, each version 1: `cmdb.ci.list` (read-only; `itsm.cmdb:read`) and `itsm.incident.create` (`itsm.incident:write`; per-instance cap 10, per-schedule cap 100/day — see §8.6). Simulation behaviours for both. No changes to v1/v2 action definitions. | v1 and v2 definitions are unaffected; their pinned rows are retained. A v2 definition cannot use the new actions until it is explicitly upgraded to v3. | New definitions created after v28 use v3. Existing definitions keep their pinned version until an explicit upgrade (same operation as v1→v2). | Same explicit, validated upgrade operation as v1→v2; same re-simulation + re-publication requirement. | Same fail-closed rule. |
 
 Rules (binding on every phase): (1) versions are immutable once published; (2) a version number is never
@@ -442,24 +442,36 @@ stdout 1, stderr 2, maintenance token fd 3, **invoker token fd 4**. Main mints 3
 dedicated anonymous pipe (both ends close-on-exec), inherits the read end explicitly as fd 4, writes exactly
 32 bytes once, closes the write end and its read-end copy after spawn; the engine reads fd 4 in a loop until
 exactly 32 bytes accumulate (short/interrupted reads retried), then performs a bounded read expecting EOF
-(extra bytes = malformed), closes fd 4 immediately after reading (before any spawn, before serving RPCs),
+within 5 seconds of the start of the token-read sequence (`TOKEN_READ_TIMEOUT` — R7 bounded policy, adopted
+from the independent review's 5-second proposal) (extra bytes = malformed), closes fd 4 immediately after reading (before any spawn, before serving RPCs),
 and retains the token in memory only.
-*Windows contract:* mirrors the maintenance-token Windows contract (Gate 1 §7.1, R5 Correction A) on a
-**separate** pipe: main creates a dedicated anonymous pipe (only the read end inheritable); the engine is
-created with handle inheritance enabled for the intended read handle only, via an explicit inheritance list
-(Windows `STARTUPINFOEX` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, set with
-`UpdateProcThreadAttribute`, process created with `EXTENDED_STARTUPINFO_PRESENT`) naming exactly that
-handle; the handle identifier (a handle value only — never token bytes) is conveyed to the engine through a
-documented startup parameter; the engine reads exactly 32 bytes in a loop (short reads retried), expects
-end-of-stream, closes the handle immediately after reading (before any spawn, before serving RPCs), and
-retains the token in memory only; relay/other children are spawned with inheritance disabled for the token
-handle (or an explicit inherit list excluding it). *Implementation prerequisites (not invented here):*
-(a) the exact spelling of the startup parameter that conveys the handle identifier is an implementation
-prerequisite shared with Gate 1 blocker #1 (#28-B1) — the contract fixes the interface and responsibility
-boundary, not the spelling; (b) Electron main's spawn path must support an explicit Windows handle-inherit
-list — Node's `child_process` does not expose `STARTUPINFOEX` directly, so the implementation must prove
-the spawn mechanism (or a native spawn helper) before Phase 6 implementation, and that proof is a Phase 6
-implementation prerequisite, not a design assumption.
+*Windows contract:* mirrors the maintenance-token Windows contract (Gate 1 §7.1, R6/R7) on a
+**separate** pipe, with its own two-line framing (see §8.3a below): main creates a dedicated anonymous pipe
+via `CreatePipe` (both returned handles are initially inheritable — `CreatePipe` sets `HANDLE_FLAG_INHERIT`
+on both; R7 correction); the parent MUST explicitly clear `HANDLE_FLAG_INHERIT` on the write handle with
+`SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0)` and abort startup if clearing fails (an
+optional-but-explicit call on the read handle, `SetHandleInformation(hRead, HANDLE_FLAG_INHERIT,
+HANDLE_FLAG_INHERIT)`, is redundant but permitted — it must also abort if attempted and it fails); the engine
+is created with `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming exactly the invoker read handle
+(and the maintenance read handle — the allowlist is {hReadM, hReadI}), set with
+`UpdateProcThreadAttribute`, process created with `EXTENDED_STARTUPINFO_PRESENT`; the handle identifier (a
+handle value only — never token bytes) is conveyed on the second bootstrap stdin line
+`INVOKER-HANDLE:<value>` (see §8.3a); the engine reads exactly 32 bytes in a loop (short reads retried),
+verifies EOF within the 5-second bounded read policy (`TOKEN_READ_TIMEOUT` — §8.3a), rejects extra bytes,
+closes both handles immediately after reading (before any spawn, before serving RPCs), and retains each token
+in memory only; relay/other children are spawned with `bInheritHandles=FALSE` or a restricted allowlist
+excluding every handle inherited from the engine's own parent (universal grandchild rule, Gate 1 §7.1
+step 7). *Implementation prerequisites (not invented here):* (a) RESOLVED in R7 as a design matter — the
+startup-parameter spelling is fixed as the second bootstrap stdin line `INVOKER-HANDLE:<value>` (§8.3a);
+the spelling is shared with Gate 1 blocker #1 (#28-B1), whose R6 resolution fixed the first line as
+`HANDLE:<value>`; (b) Electron main's spawn path must support an explicit Windows handle-inherit list —
+Node's `child_process` does not expose `STARTUPINFOEX` directly, so the implementation must prove the spawn
+mechanism (a native addon via node-addon-api, or a small Rust helper binary) before Phase 6 implementation,
+and that proof is a Phase 6 implementation prerequisite, not a design assumption.
+
+### 8.3a Two-token startup framing (R7 — one deterministic scheme, Phase 6+ builds)
+
+*Bootstrap lines (Windows):* line 1 `HANDLE:<value>` — the maintenance token handle (OD-W1, approved in R6 — UNCHANGED; the spelling `MAINTENANCE:<value>` proposed by one independent review was considered and NOT adopted, because it would rename the R6-approved line and reopen a settled owner decision). Line 2 `INVOKER-HANDLE:<value>` — the invoker token handle. Both lines are required on Windows in Phase 6+ builds; pre-Phase-6 engines require only line 1. *POSIX:* no bootstrap lines — the tokens arrive on fd 3 (maintenance) and fd 4 (invoker), two independent pipes; closing one cannot affect the other. *Parsing:* strict prefix parsing, bounded line length; JSON-RPC lines start with `{`, so a bootstrap line can never be confused with a JSON-RPC request; the engine consumes exactly the bootstrap lines before handing stdin to the JSON-RPC parser; duplicate, conflicting, or unrecognized bootstrap identifiers are rejected; missing identifiers fail closed. *Startup rule (ONE rule, adopted in R7 — the degraded-mode alternative is rejected below):* Phase 2 (current): only the maintenance token exists; missing/invalid → abort, no degraded mode. Phase 6: BOTH tokens required; missing either → abort. There is one startup path and no degraded mode to test; if either pipe fails, retry startup. *Failure table (Phase 6):* maintenance missing/invalid → abort; invoker missing/invalid → abort; both missing → abort; either short (< 32 bytes) → `TOKEN_SHORT_READ`; either extra bytes → `TOKEN_EXTRA_BYTES`; either read times out (> 5 s) → `TOKEN_READ_TIMEOUT`; either handle invalid/non-pipe → `TOKEN_HANDLE_INVALID`; unexpected inherited handle → security defect, abort (OD-22 — the detect-and-alert alternative is an open owner decision point, see open-decisions §1). *Rejected alternative (recorded):* degraded maintenance-only mode — start with the maintenance token only, refuse all `workflow.invoke`, allow `workflow.recover` for manual reconciliation, log/audit `INVOKER_TOKEN_MISSING`. Rejected: it is a zombie engine that can recover but not execute; one startup path with no degraded modes is cheaper to test and to reason about. *Matched pair:* main and engine ship as a matched pair — a Phase 6 main never spawns a pre-Phase-6 engine expecting one token, and a Phase 6 engine never runs under a main that supplies one.
 
 ### 8.4 M4 — Relay concurrency-slot release on `uncertain` (conservative rule)
 
@@ -520,13 +532,13 @@ P3-OD-1–5 (5) + P4-OD-1–5 (5) + P5-OD-1–4 (4) + P6-OD-1–5 (5) + P7-OD-1�
 
 | Group | Open | Approved | Total |
 |---|---|---|---|
-| Gate 1 OD-1–OD-21 | 19 | 2 (OD-20, OD-21) | 21 |
+| Gate 1 OD-1–OD-22 + OD-W1/W2 | 20 | 4 (OD-20, OD-21, OD-W1, OD-W2) | 24 |
 | Gate 2 G2-OD-1–5 | 5 | 0 | 5 |
 | Gate 3 G3-OD-1–4 | 4 | 0 | 4 |
 | Gate 4 G4-OD-1–4 | 4 | 0 | 4 |
 | Phase 2–7 P*-OD-* | 22 | 1 (P4-OD-1, see 6.1) | 23 |
 | New blockers NB-1–NB-4 | 4 | 0 | 4 |
-| **Total** | **58** | **3** | **61** |
+| **Total** | **59** | **5** | **64** |
 
 **6.1 P4-OD-1 — APPROVED.** The simulation permission decision (`workflow:manage`) was already approved in
 the authoritative Pre-Implementation Decision Record as OD-6 ("Decision: Require `workflow:manage`",
@@ -540,8 +552,9 @@ while the cross-gate report and epic #29 called it blocking — resolved as BLOC
 "does not block" note in Gate 2 §8 contradicted the consolidated registers — resolved as blocking, because
 the `workflow.reconcile` permission must be fixed before the RPC ships, and the role grants land in the
 Phase 2 migration.)
-**Findings — recalculated from the actual records (6.3).** One consistent definition: a finding is one
-recorded defect, gap, or risk with a canonical ID; the same issue appearing in several documents is one
+**Recount (R7).** The Gate 1 group is now 24 rows (OD-1–OD-22 + OD-W1/W2): OD-W1 and OD-W2 (the two #28 blockers, approved by the owner in R6) were never counted, and OD-22 (unexpected inherited handle: abort vs warn) is added by R7 as open and Phase-2-blocking. New totals: **64 decisions, 59 open, 5 approved.** Findings total is unchanged at 23.
+
+**Findings — recalculated from the actual records (6.3).** One consistent definition: a finding is one recorded defect, gap, or risk with a canonical ID; the same issue appearing in several documents is one
 finding, cross-referenced by that ID. Canonical total: **23** = 3 pre-tracked blockers (F-5.1, F-17.1,
 #28-B2) + 6 major (NB-1, NB-3, F-1.1, F-3.1, F-7.1, F-5.2) + 11 minor (NB-2, NB-4, F-4.1, F-5.3, F-6.1,
 F-9.1, F-10.1, F-13.1, F-14.1, F-17.2, F-1.2) + 3 informational (F-15.1, F-2.1, F-9.2). The security and
@@ -562,3 +575,4 @@ fabricated.
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Consolidated contract matrix (initial — correction pass) | 2026-12-04 | `e580460` | Single authoritative index for the 26 cross-document contracts; catalogue-version matrix (B1: v2 Phase 2, v3 Phase 6); version-resolution matrix + grandfathering (B2); request-processing sequence + threat matrix (B3); outcome taxonomy + retry/recovery (B4/M5); parallel/compensation/late-reconciliation lifecycle (B5); secret data-flow matrix (B6); M1–M6 rulings; decision/finding recount (61 decisions, 23 findings; P4-OD-1 approved; G2-OD-4 blocking). Design only; not approved; not implemented. |
+| Consolidated contract matrix (R7 correction) | 2026-12-04 | `3a504c0` | §2 v2 row: NB-1 conditional on the `relay.job.submit` seed declaration. §5 shorthand `idempotent: true/false` → canonical `idempotencySupport`/`reconciliationSupport`. §8.3: POSIX 5 s bounded read; Windows contract rewritten with the SetHandleInformation correction; new §8.3a two-token startup framing (one strict rule, `HANDLE:` + `INVOKER-HANDLE:` lines, rejected degraded mode). §9 recount: 64 decisions (59 open + 5 approved) — OD-W1/OD-W2 counted, OD-22 added. Design only; not approved; not committed. |
