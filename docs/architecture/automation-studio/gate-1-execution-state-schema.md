@@ -1,13 +1,29 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 2 (R2) — 2026-12-04.** Revision of the R1 design
-> (issue #26). Baseline commit `229db2f`; R0 Gate 1 documentation commit
-> `e4f0f99`; R1 revision commit `f9aa7d1` (committed and pushed 2026-12-04);
-> current inspection HEAD `f9aa7d1` (repo `~/workspace/molecule`, branch
-> `main`, schema v24), working tree verified clean at R2 start.
+> **Gate 1 Revision 3 (R3) — documentation correction only, 2026-12-04.**
+> Scope: design and research only. No implementation is authorized by this
+> document. No source code, migration, database, or other file was modified
+> by this revision.
+> Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
+> R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
+> committed and pushed 2026-12-04).
+> R1 revision commit: `f9aa7d1` ("Automation Studio Gate 1 Revision 1",
+> committed and pushed 2026-12-04).
+> R2 revision commit: `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `ef6ca6e`, branch `main`, schema v24, working
+> tree verified clean at R3 start (`git status --short` empty).
+> **Code-inspection baseline:** the engine code verified in §1 was inspected
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `ef6ca6e` — the
+> range contains only the two documentation commits `f9aa7d1` and `ef6ca6e`
+> (verified by `git log e4f0f99..ef6ca6e`), so the file:line evidence stands.
+> The R2 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is corrected here: R2 was committed as
+> `ef6ca6e` and pushed 2026-12-04. The R3 revisions in this file are
+> uncommitted working-tree changes; no commit or push was made by R3.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
-> changed between `e4f0f99` and `f9aa7d1`, which contains only these five
+> changed between `e4f0f99` and `ef6ca6e`, which contains only these five
 > documents) is distinguished from proposed behaviour throughout: §1 is
 > verified current state; §2–§9 are **proposed** design. R1 corrects the
 > R0 snapshot model: the snapshot is now purely derived (refs/hashes/counters
@@ -16,7 +32,9 @@
 > (§3.5–§3.6), and the R0 `engine_version INTEGER DEFAULT 24` proposal is
 > **withdrawn** (see §6.1). R2 corrects the R1 trigger-overflow retention
 > model (§3.5) and the R1 fencing contract (§3.2, doc D §6): see the R2
-> revision record in doc E §7.
+> revision record in doc E §7. R3 corrects the R2 fencing DDL comment
+> (§3.1, O1), the R2 metadata, and adds the maintenance-token note
+> (no token column — the token is in-memory only, OD-18, §3.1).
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -25,7 +43,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `f9aa7d1` (R0 baseline `229db2f`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `ef6ca6e` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document. The DDL in
 > §3 is a **proposed** schema for the Phase 2 migration; no migration is
 > created or modified by this gate (the migration number is rechecked at
@@ -123,7 +141,7 @@ preserving the existing `instance_json().state` API shape.
   "definitionVersion": 3,
   "catalogueVersion": 1,
   "interpreterVersion": "1.0",        // interpreter/runtime compatibility version (see §6.1)
-  "engineBuild": "0.1.0+e4f0f99",      // diagnostic only; controls nothing (see §6.1)
+  "engineBuild": "0.1.0+ef6ca6e",      // diagnostic only; controls nothing (see §6.1)
   "inputRef": { "hash": "sha256:…" }, // SHA-256 of the canonical instance input (value in workflow_instance_inputs, §3.5)
   "triggerRef": { "eventId": "evt-…", "hash": "sha256:…" }, // SHA-256 of the canonical trigger envelope (envelope inline in §3.5, or in workflow_trigger_archive on overflow — R2; never in the outbox)
   "delegationRef": { "hash": "sha256:…" }, // SHA-256 of the canonical delegation object, or null when none (§3.5)
@@ -196,7 +214,7 @@ ALTER TABLE workflow_instances
 -- written by a NEWER interpreter major (UNSUPPORTED_STATE_VERSION, §6).
 ALTER TABLE workflow_instances
   ADD COLUMN engine_build TEXT;
--- Engine build version, free-form, e.g. '0.1.0+e4f0f99'. Diagnostics
+-- Engine build version, free-form, e.g. '0.1.0+ef6ca6e'. Diagnostics
 -- ONLY; controls nothing (see §6.1).
 ALTER TABLE workflow_instances
   ADD COLUMN snapshot_hash TEXT;
@@ -204,8 +222,12 @@ ALTER TABLE workflow_instances
 -- snapshot write; NULL for v0 rows. Verified on load (§4, rule 2).
 ALTER TABLE workflow_instances
   ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;
--- Instance generation under which the instance is owned; bumps ONLY on
--- ownership change (claim by a different token), NEVER on renewal (§3.2).
+-- Instance generation under which the instance is owned; bumps if and
+-- only if a claim commits while the previous lease was lapsed or absent
+-- (R2 definition of "ownership change" — a same-token reclaim after
+-- expiry DOES bump), NEVER on renewal (§3.2, doc D §6.3). R3 corrects
+-- the R1 wording that survived here ("bumps ONLY on ownership change
+-- (claim by a different token)"), which contradicted the R2 rule.
 ALTER TABLE workflow_instances
   ADD COLUMN variables_version INTEGER NOT NULL DEFAULT 0;
 -- Counter incremented per set_variable; mirrored in the snapshot as
@@ -213,6 +235,9 @@ ALTER TABLE workflow_instances
 ALTER TABLE workflow_instances
   ADD COLUMN owner_token TEXT;
 -- UUID minted per engine process at Engine::open; NULL = unclaimed.
+-- No maintenance-token column exists, by design (R3, OD-18): the
+-- per-launch maintenance token is held in engine memory only, never
+-- persisted to SQLite, never logged, never returned by any RPC.
 ALTER TABLE workflow_instances
   ADD COLUMN instance_lease_expires_at TEXT;
 -- Owner lease, renewed on every advance touching the instance (doc A §7).
@@ -595,7 +620,7 @@ keeping the legacy resolver's behaviour for v0 definitions).
 | (3) Execution state | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat, 1 Gate 1 model |
 | (4) Database migration/schema | migration number in `rust/src/migrations.rs` | latest 24; controls DB upgrade **only** |
 | (5) Interpreter/runtime compatibility | `workflow_instances.interpreter_version` (TEXT, format `<major>.<minor>`, e.g. `1.0`) | resume refuses state written by a NEWER interpreter major with `UNSUPPORTED_STATE_VERSION` |
-| (6) Engine build | `workflow_instances.engine_build` (TEXT, free-form, e.g. `0.1.0+e4f0f99`) | diagnostics **only**; controls nothing |
+| (6) Engine build | `workflow_instances.engine_build` (TEXT, free-form, e.g. `0.1.0+ef6ca6e`) | diagnostics **only**; controls nothing |
 
 **Withdrawn (R1):** the R0 proposal `engine_version INTEGER NOT NULL
 DEFAULT 24` on `workflow_instances` is withdrawn. It conflated versions
@@ -724,7 +749,7 @@ nodes + current attempt), and the snapshot agrees with the rows.
   "definitionVersion": 3,
   "catalogueVersion": 1,
   "interpreterVersion": "1.0",
-  "engineBuild": "0.1.0+e4f0f99",
+  "engineBuild": "0.1.0+ef6ca6e",
   "inputRef": { "hash": "sha256:…" },
   "triggerRef": { "eventId": "evt-9f31", "hash": "sha256:…" },
   "delegationRef": { "hash": "sha256:…" },

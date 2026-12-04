@@ -2,33 +2,43 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> **Gate 1 Revision 2 (R2) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 3 (R3) — documentation correction only, 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
 > Baseline commit: `229db2f` ("Automation Studio Phase 1 (issue #26)").
-> R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design").
+> R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
+> committed and pushed 2026-12-04).
 > R1 revision commit: `f9aa7d1` ("Automation Studio Gate 1 Revision 1",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `f9aa7d1`, branch `main`, schema v24, working
-> tree verified clean at R2 start (`git status --short` empty).
+> R2 revision commit: `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `ef6ca6e`, branch `main`, schema v24, working
+> tree verified clean at R3 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §2 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `f9aa7d1`
-> (`f9aa7d1` contains only these five documents — verified by
-> `git show --stat`), so the file:line evidence stands. The R1 claim that
-> the five documents were "uncommitted working-tree files" with "no commit
-> or push" is corrected here: R1 was committed as `f9aa7d1` and pushed.
-> **Verified vs proposed:** §2 (including §2.9, added in R1) records
-> behaviour **verified** against the code at `e4f0f99`, with file:line
-> evidence; everything in §3 onward is **proposed design**, clearly marked
-> as such. Where R1 corrects an R0 claim, the correction is stated
-> explicitly and the R0 wording is replaced, not silently left standing.
-> R1 normative decisions are labelled **(R1)** where they first appear;
-> R2 normative decisions are labelled **(R2)** where they first appear.
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `ef6ca6e` —
+> the range contains only the two documentation commits `f9aa7d1` and
+> `ef6ca6e` (verified by `git log e4f0f99..ef6ca6e`), so the file:line
+> evidence stands. The R1 claim that the five documents were "uncommitted
+> working-tree files" with "no commit or push" is corrected here: R1 was
+> committed as `f9aa7d1` and pushed. The R2 claim that the five documents
+> were "uncommitted working-tree changes" with "no commit or push" is
+> likewise corrected here: R2 was committed as `ef6ca6e` and pushed
+> 2026-12-04. The R3 revisions in this file are uncommitted working-tree
+> changes; no commit or push was made by R3.
+> **Verified vs proposed:** §2 (including §2.9, added in R1, §2.10, added
+> in R2, and §2.11, added in R3) records behaviour **verified** against
+> the code at `e4f0f99`, with file:line evidence; everything in §3 onward
+> is **proposed design**, clearly marked as such. Where R1 corrects an R0
+> claim, the correction is stated explicitly and the R0 wording is
+> replaced, not silently left standing. R1 normative decisions are labelled
+> **(R1)** where they first appear; R2 normative decisions are labelled
+> **(R2)** where they first appear; R3 normative decisions are labelled
+> **(R3)** where they first appear.
 > This document was written read-only against the repo tree: no source file,
-> migration, database, or dependency was modified. The R2 revisions in this
-> file are uncommitted working-tree changes; the R1 documents are committed
-> at `f9aa7d1`.
+> migration, database, or dependency was modified. The R3 revisions in this
+> file are uncommitted working-tree changes; the R2 documents are committed
+> at `ef6ca6e`.
 >
 > Conventions: field names are quoted exactly as they appear in code or stored
 > JSON. The engine's JSON-RPC surface uses camelCase (`definitionId`,
@@ -82,23 +92,30 @@ are approved.
 ## 2. Verified current state — what the engine actually does today
 
 This section is evidence, not design. Every statement was verified against
-HEAD `229db2f` (schema v24). Line numbers are for that HEAD; Phase 1 moved
-many of them relative to the December 4 readiness snapshot.
+HEAD `229db2f` (schema v24) at R0, and the R3 re-inspection at `ef6ca6e`
+confirmed no engine code changed between the two (the range contains only
+the two documentation commits `f9aa7d1` and `ef6ca6e` — `git log
+e4f0f99..ef6ca6e`), so the line numbers stand. Line numbers are for that
+HEAD; Phase 1 moved many of them relative to the December 4 readiness
+snapshot.
 
 ### 2.1 Repository state at inspection
 
 | Item | Value |
 |---|---|
-| Branch / HEAD | `main` / `229db2f` "Automation Studio Phase 1 (issue #26)" |
-| Parent | `d078154` (#15 seed-workflow fix) |
-| Working tree | Clean before and after inspection (only the five new Gate 1 `.md` files added) |
+| Branch / HEAD | `main` / `ef6ca6e` "Automation Studio Gate 1 Revision 2 (issue #26)" (R0 inspection was at `229db2f`; R3 inspection at `ef6ca6e`) |
+| Parent | `f9aa7d1` (R1 revision; the R0 parent was `d078154`, #15 seed-workflow fix) |
+| Working tree | Clean before and after inspection (R3: `git status --short` empty at R3 start; the R3 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only) |
 | Schema version | v24 (`MIGRATIONS` max; `latest_version()`, `rust/src/migrations.rs:4266`); v23 has no migration (reserved for issue #9) |
 | Workflow engine | `rust/src/workflow.rs`, 5,084 lines; `rust/src/secret_scan.rs`, 394 lines (new in Phase 1) |
 | Methods / events / tables | 416 JSON-RPC methods, 424 event types, 122 tables |
 | Tests (baseline) | cargo 367/0, worker pytest 166/3 (per Phase 1 verification report; not re-run in this gate — this gate changes no code) |
 
-Nothing has changed in the repo since Phase 1: HEAD, tree, and migration
-sequence are exactly as the Phase 1 verification report recorded them.
+Nothing has changed in the ENGINE code since Phase 1: HEAD, tree, and
+migration sequence are exactly as the Phase 1 verification report recorded
+them, and the only commits since Phase 1 are the Gate 1 documentation
+commits (`e4f0f99`, `f9aa7d1`, `ef6ca6e` — no source, migration, or
+database change in any of them).
 
 ### 2.2 The execution model today: flat, linear, three transactions per step
 
@@ -264,8 +281,21 @@ in the happy path (see §2.8).
   terminal errors dead-letter immediately. Workflow events are emitted
   **inside the caller's transaction** (`emit_workflow_event`,
   `workflow.rs:403-427`), so a rollback removes the event. Audit rows are
-  written **outside** the tx (`let _ = engine.audit(…)`) and are silently
-  dropped on refusal — 177 such call sites (Phase 1 report §3 item 10).
+  written through **two paths (R3, verified at `ef6ca6e`)**: the general
+  path is `Engine::audit` (engine.rs:567-603), which has no transaction of
+  its own and is called with its result discarded
+  (`let _ = engine.audit(…)` — 177 such call sites repo-wide; 23 in
+  workflow.rs, all outside any `in_tx` closure, so a refused audit write
+  is silently dropped and a state transition can commit while its audit row
+  is lost); the second path is `workflow.rs::audit_row` (442-480), which
+  runs INSIDE the `wf_recovery` savepoint of `restart_recovery` with `?`
+  (workflow.rs:2698 — a failed audit row aborts startup) and the relay's
+  `audit_row` inside `in_tx` with `?` (7 of 9 sites). **Target (OD-19,
+  Phase 2):** every workflow audit row inside the same transaction as its
+  state transition (the `audit_row` pattern); doc D §7 carries the single
+  durability contract and the failure matrix. The R0/R1/R2 sentence "audit
+  rows are written outside the tx" is true only for the general
+  `Engine::audit` path, not for the recovery/relay paths.
 - **Cancellation** (`cancel_instance`, `workflow.rs:3654-3695`):
   `workflow.cancel` (`workflow:manage`) requires a reason of 1–500 chars,
   refuses terminal instances, and in one tx sets the instance `cancelled`
@@ -310,8 +340,10 @@ in the happy path (see §2.8).
 | Readiness report Gate 1 line numbers (`workflow.rs:2254-2263` for state construction, `:2472` for `processTimers`, `:1845` for the idempotency key) | Stale after Phase 1 (+997 lines in `workflow.rs`). Current: state construction `:2806-2811` / `:3491-3495`; `processTimers` `:3028`; idempotency key `:2402`. |
 | Phase 1 report §3 D-7: caps "depth 12 (inherited), 1,000 loop iterations (inherited), 5,000 steps/instance (inherited), 2,000 log entries (inherited), 4,000-char outputs (inherited)" | **Not enforced in code.** No nesting-depth, loop-iteration, per-instance-step-count, log-entry, or log-size constant exists anywhere in `workflow.rs` or `events.rs` (verified by grep). The only depth constant is `events::MAX_CHAIN_DEPTH = 5` (`events.rs:64`) — a causation-chain limit, not a definition-nesting limit. These caps are plan values awaiting Phase 2 enforcement (§8). |
 | Phase 1 report §11 / `secret_scan.rs:40-43`: "dispatch refuses `$secretRef` fail-closed (see `workflow::validate_steps`)" | **Not implemented.** `validate_steps` → `scan_json` *allows* the sanctioned `{"$secretRef": "<name>"}` form, and a repo-wide grep finds `$secretRef`/`SECRET_REF` only in `secret_scan.rs` and two tests (`workflow.rs:4591`, `:4605`). No dispatch-time check exists; `resolve_value` passes objects through unchanged, so a `$secretRef` object would reach the action handler as a literal object. No resolver exists in Phase 1. Gate 1 records this as open decision OD-6 (doc E) and the state design treats references as unresolvable names until Gate 2/Phase 2. |
-| `docs/schema/05-workflow.md` (and the `workflow.rs` header): "state transition + event + audit row in one transaction per step" | True per **phase**, not per whole step (§2.2). Audit is outside the tx. |
+| `docs/schema/05-workflow.md` (and the `workflow.rs` header): "state transition + event + audit row in one transaction per step" | True per **phase**, not per whole step (§2.2). Audit: the general `Engine::audit` path writes outside the tx (result discarded, silently dropped on refusal — 177 sites); the recovery/relay `audit_row` path writes INSIDE the tx with `?` (R3, verified at `ef6ca6e`). Target (OD-19): all workflow audit rows inside the state tx. |
 | Readiness report Gate 2: "Relay retry mints a new job" | True, and unchanged; the per-attempt key is `wf-step:{instance}:{step}:{attempt}` (`workflow.rs:2402`). Gate 2 owns the stable logical-operation identity. |
+| R2 (OD-17, doc A §7 / doc B §7): maintenance authorization via a "local-process trust boundary" — the tick path is a dedicated system capability "accepted only from the local Electron-main process over the stdio/bridge channel" | **No engine-side caller check exists.** `main.rs` performs no authentication; dispatch receives only engine/method/params and cannot distinguish an Electron caller from any other stdio caller; `require_session` accepts only a `sessionId` resolving to a sessions/users row — no service-identity, localhost, or pre-shared-secret path. The boundary must therefore be enforced OUTSIDE the engine: Electron main as sole holder of the stdio handles + a per-launch maintenance token verified by the engine in memory + HTTP proxy refusing maintenance methods by name (R3, OD-18, §7.1). |
+| R2 (all five documents): "R2 revisions are uncommitted working-tree changes" / "no commit or push made by R2" | **Wrong.** R2 was committed as `ef6ca6e` and pushed 2026-12-04 (`git log e4f0f99..ef6ca6e` shows `f9aa7d1`, `ef6ca6e`). R3 corrects the metadata in all five headers. |
 
 ### 2.7 Definition validation and catalogue (Phase 1) — what Gate 1 inherits
 
@@ -395,7 +427,18 @@ path is), or relay-job recovery after a mid-flight engine restart. Gate 1's
 acceptance criteria (§11) therefore require new tests; they are specified
 here, not written (no implementation is authorized).
 
-### 2.9 R1 verification notes — re-inspection at `e4f0f99` (added in R1)
+### 2.9 R1 verification notes — re-inspection at `e4f0f99` (added in R1; FROZEN — R1-era history)
+
+> **Frozen history (R3 note).** This section is retained verbatim as the
+> R1-era verification record. Two of its items are superseded by later
+> revisions and must NOT be read as current: (a) "the full trigger payload
+> is recoverable from the `itsm_outbox` row via `trigger_event_id`" —
+> R2 replaces the outbox reference with the content-addressed
+> `workflow_trigger_archive` table (OD-13, doc C §3.5); (b) any statement
+> that audit rows are written outside the transaction — R3 distinguishes
+> two audit paths (general `Engine::audit` outside the tx; recovery/relay
+> `audit_row` inside the tx) and sets the OD-19 target (§2.11, doc D §7).
+> The current verification notes are §2.10 (R2) and §2.11 (R3).
 
 The R0 text above was verified at `229db2f`. R1 re-inspected the tree at
 `e4f0f99` (the Gate 1 design commit itself; no engine code changed between
@@ -528,6 +571,142 @@ OD-13–OD-17.
   The authoritative plan's Phase 2 scope already includes "Recovery
   implementation"; its Phase 6 scope is the graph editor + schedule /
   webhook triggers + the two new actions.
+
+### 2.11 R3 verification notes — re-inspection at `ef6ca6e` (added in R3)
+
+R3 re-inspected the tree at `ef6ca6e` (HEAD, branch `main`, schema v24,
+tree clean at R3 start). No engine code changed between `e4f0f99` and
+`ef6ca6e` (only the two documentation commits `f9aa7d1`, `ef6ca6e`), so all
+R0/R1/R2 file:line evidence stands. Four read-only inspections were run
+for the R3 corrections; each finding below is classified **verified
+existing behaviour** / **proposed architecture** / **future implementation
+requirement** / **unresolved design decision** (doc E OD-18/OD-19).
+
+- **Audit / transactions (verified existing behaviour).** `Engine::audit`
+  (engine.rs:567-603) has no `BEGIN`/`COMMIT` of its own — its write joins
+  whatever transaction the caller happens to be in; on failure it returns
+  `Err`, never retries/logs/falls back; every production caller discards
+  the result (177 `let _ = ….audit(` sites repo-wide; 23 in workflow.rs;
+  zero propagate with `?`). `in_tx` (itsm.rs:488-501) is `SAVEPOINT
+  itsm_txn` on the shared connection. All 23 workflow.rs audit sites are
+  OUTSIDE any `in_tx` closure (post-commit autocommit INSERTs, errors
+  dropped) — e.g. `fail_instance` tx at 2249, audit at 2259;
+  `advance_instance` outcome txs 2403/2427/2510/2544, audits at
+  2443/2532/2560. Exceptions where audit IS atomic with state:
+  `restart_recovery` (SAVEPOINT `wf_recovery`, `audit_row` with `?` at
+  workflow.rs:2698, failure aborts startup via engine.rs:385) and
+  `relay.rs::audit_row` (7 of 9 sites inside `in_tx` with `?`;
+  `transition_job`'s `audit_row` inside the caller's tx).
+  `workflow.rs::audit_row` (442-480) is called only from
+  `restart_recovery`. Outbox event intent IS atomic with state for
+  workflow/ITSM/relay (enqueue inside `in_tx`; test
+  `outbox_emission_is_atomic_with_rollback` workflow.rs:4928-5000),
+  EXCEPT: ECA `notification.sent` (events.rs:2318, no `in_tx` anywhere in
+  events.rs), check-run emits (checks.rs:3195, 3324, 3449, 3484 outside
+  `in_tx`), login-failure/MFA paths (handlers.rs:1445, 1464, 1487, 1763 —
+  standalone, acknowledged best-effort, "the audit row above is the
+  authoritative record"). Failure combinations, all verified in code:
+  state commits + audit fails = routine (row dropped, success returned,
+  no retry/reconciliation; `verify_audit_chain` is read-only, no replay);
+  audit commits + state rolls back CAN happen across separate steps
+  (`check_step` audits at 3898 then `fail_instance` fails swallowed;
+  signal audits at 3640 then advance fails); crash between = state+event
+  durable, no audit row, no reconstruction; retried advance can produce
+  duplicate audit rows (fresh UUIDs, no idempotency). No fail-closed
+  durability policy for `Engine::audit` exists today; only content
+  validation (`validate_audit_content`, secret_scan.rs:268-294 — rejects,
+  never redacts) and the relay/restart_recovery `?` sites. Doc comments
+  overstate the code: workflow.rs:15-17 header ("ONE transaction per
+  step"), `create_definition` doc (3117-3118), `fail_instance` doc
+  (2233-2234). **Future implementation requirement (OD-19):** every
+  workflow audit row inside the same tx as its state transition.
+- **Authorization / service principals (verified existing behaviour).**
+  `system:workflow` holds exactly three permissions
+  (`itsm.change:read`, `itsm.change:write`, `itsm.sla:read`,
+  workflow.rs:112-115, compile-time const; `workflow_session_ctx()`
+  workflow.rs:379-388, roles `["workflow"]`, mfa_verified true).
+  `workflow:*` permissions today: only read/manage/signal
+  (engine.rs:69-71; Admin = ALL_PERMISSIONS, Operator read+signal,
+  Read-Only read, Approver none). **No `workflow:recover` permission, no
+  `workflow.recover` RPC, no `system:maintenance` actor anywhere in code**
+  (only in the Gate 1 R2 documents). `require_session`
+  (engine.rs:775-900) accepts only a `sessionId` resolving to a
+  `sessions`/`users` row — no service-identity, localhost, or
+  pre-shared-secret path. `main.rs` performs NO authentication — any
+  process able to write to the engine's stdin can submit any method;
+  authorization is per-method inside dispatch/callee; there is no central
+  auth gate and no caller-type distinction (dispatch receives only
+  engine/method/params). No-auth methods: app.ping, app.getStatus,
+  health.list, auth.setupFirstAdmin/login/mfaChallenge. Every existing
+  recovery-adjacent RPC (advance, processTimers, checkStep) requires a
+  logged-in Admin session (`workflow:manage` is Admin-only). Startup
+  recovery (`restart_recovery`, workflow.rs:2621) runs with no
+  actor/session/permission context (raw DB connection); its event/audit
+  are attributed to `system:workflow`. Other service actors that DO
+  exist: `system:eca` (events.rs:88, only `itsm.sla:read`),
+  `system:relay` (relay.rs:582), `system:event`. Adding a permission:
+  `ALL_PERMISSIONS` const (engine.rs:31) is authoritative; Admin's list
+  IS `ALL_PERMISSIONS` so a new permission auto-grants to Admin on startup
+  re-seed (engine.rs:361-370); `validate_permissions`
+  (handlers.rs:2674-2682) rejects any role permission not in
+  `ALL_PERMISSIONS`; migration SQL seeds fresh DBs
+  (e.g. migrations.rs:2274-2279). **Future implementation requirements
+  (OD-17/OD-18):** the `workflow:recover` permission, the
+  `workflow.recover` RPC, the `system:maintenance` principal, and the
+  per-launch maintenance token mechanism — none exists today.
+- **Electron / HTTP boundaries (verified existing behaviour).** Electron
+  main registers exactly ONE IPC handler (`molecule:invoke`,
+  main.ts:42-46) and performs NO session/permission check of its own
+  (`handleMethod`, bridge.ts:697-813, forwards verbatim by default).
+  `app.restartEngine` is handled entirely in main (bridge.ts:599-614)
+  with NO authorization — reachable by any renderer via preload; the
+  engine has NO such method, so over HTTP it fails `-32601 Method not
+  found`. Preload is a fixed literal allow-list (preload.ts:1123,
+  `window.molecule`); 415 distinct method strings, all in the
+  `MoleculeMethod` union (ipc.ts:621-1080); NO generic/escape-hatch
+  invoke method — a renderer can call any allow-listed method with
+  arbitrary params (including any `sessionId`), but cannot call outside
+  the allow-list or reach stdio directly. HTTP proxy
+  (scripts/web-server.mjs): no auth of its own, no allow-list/deny-list,
+  no header inspection; POST /api/rpc forwards any method verbatim (body
+  > 10 MiB → 413); the caller controls method + params including
+  `sessionId`, but the engine validates `sessionId` against its sessions
+  table and trusts NO caller-supplied actor/principal field
+  (`audit.list`'s `actor` param is a filter only, handlers.rs:3049, after
+  an `audit:read` check). `workflow.processTimers` (`workflow:manage`)
+  and `itsm.outbox.dispatch` (events:manage/incident-write) are manual,
+  permission-checked UI-button RPCs with NO automatic invocation.
+  `restart_recovery` is startup-only, no RPC surface. Engine stdio loop
+  (main.rs:69-104) is single-threaded and serialized. **Bottom line: no
+  maintenance authorization model exists today, and the engine cannot
+  distinguish an Electron caller from an HTTP caller** — any future
+  "Electron is trusted" rule has no existing transport signal to key off;
+  the only local-only channel is main's `ipcMain` handler, which does no
+  auth and forwards everything. The R3 design (§7.1, OD-18) therefore
+  builds the boundary from main-held stdio handles + a per-launch token
+  + proxy method denial, and labels each piece proposed vs verified.
+- **Document contradictions found in R3 (all corrected in this revision).**
+  (a) All five headers said "Current inspection HEAD `f9aa7d1`" and
+  described committed R2 documents as uncommitted working-tree changes —
+  stale; R2 is committed at `ef6ca6e` and pushed. (b) Blanket terminal
+  refusal (doc B §8 rules 2–3) contradicted the compensation model (doc B
+  I-6/I-12, §6; doc A §4.6; doc D §3 step 6) — resolved by the
+  two-lifecycle model with the enumerated compensation exception set
+  (doc B §8 rule 2a). (c) "Audit outside the transaction" (doc B §0, doc
+  A §2.5/§2.6) vs "recovery audit rows inside the per-instance recovery
+  transaction" (doc D §7, §3 steps 5/6/7) — resolved by the two-path
+  distinction + OD-19 target (doc D §7, §A2.6). (d) "Local-process trust
+  boundary" as an engine-side caller check (doc A §7, doc B §7, doc E
+  OD-17) — no such check exists in code; resolved by OD-18 (§7.1).
+  (e) Stale fencing comment in doc C §3.1 (O1) and false §6 sweep claims
+  in doc E (O2) — corrected. (f) Doc D §9 row 18 said the cancel-orphan
+  fix was "not specified, belongs to a later gate" while doc B I-7 and doc
+  A §11 said it IS specified — resolved: the fix IS specified in this
+  gate (doc D §9 row 18 rewritten). (g) Doc D §2 scope sentence excluded
+  the `failed` instances the algorithm processes — corrected. (h) Doc B
+  §1.1a / §6 `pending` rows described pre-I-11 running limbo as
+  `pending` — corrected: limbo is not `pending`; recovery completes it
+  INTO `pending`.
 
 ## 3. Architectural objectives — how this design meets them
 
@@ -838,6 +1017,31 @@ is expressed with the existing primitives plus one rule:
   interrupted compensation from `compensation_position`; `cancel` remains
   the escape hatch for a pre-failure limbo instance (instance still
   `running`) and sets the phase to `abandoned`.
+- **Terminal-state exception (R3 — two lifecycles, doc B §8 rules 2/2a/3):**
+  the forward lifecycle and the compensation lifecycle are SEPARATE. The
+  instance status stays `failed` while compensation runs; compensation has
+  its own independent status (`compensation_phase` +
+  `compensation_position`) and its own node rows under
+  `compensation.<key>`, separate from ordinary execution nodes. The
+  permitted transitions on a terminal forward instance are EXACTLY the
+  enumerated set in doc B §8 rule 2a — phase `pending → running`
+  (`workflow.resume_compensation`, `workflow:manage`); compensation node
+  `pending → running → completed / failed / waiting / skipped`; `checkStep`
+  on a `state-check` compensation node (`workflow:manage`); phase
+  `running → completed / partial / failed`; phase `* → needs_intervention`;
+  phase `pending / running / needs_intervention → abandoned`
+  (`workflow.abandon_compensation`, `workflow:manage`, or cancel of a
+  limbo instance). Nothing else may write to a terminal instance: no
+  forward node transition, no `advance`, no timer firing, no signal
+  consumption. The final instance result is displayed as `status='failed'`
+  with `compensation_phase` and per-step rows: `failed` + `completed` =
+  failure fully compensated; `failed` + `partial` = partially compensated;
+  `failed` + `abandoned` = compensation abandoned by operator decision.
+  Audit and events represent the two lifecycles separately
+  (`workflow.instance.failed` for the forward failure;
+  `workflow.compensation.*` and `molecule.workflow.step_compensated` for
+  compensation progress); no audit row or event ever implies the forward
+  workflow reopened.
 - **Compensation cannot be assumed to reverse an external side effect:**
   a compensation step is an action that *requests* a compensating change
   (e.g. restore a backup, send a notification); whether the external
@@ -858,7 +1062,7 @@ implementation start per OD-8, v23 is reserved for issue #9):
   `interpreter_version` (TEXT, `<major>.<minor>`, e.g. `1.0` for the
   Phase 2 interpreter — §6; this **replaces** the R0 proposal of an
   `engine_version` INTEGER, which is withdrawn) and `engine_build`
-  (TEXT, free-form, e.g. `0.1.0+e4f0f99`, diagnostics only — §6),
+  (TEXT, free-form, e.g. `0.1.0+ef6ca6e`, diagnostics only — §6),
   `owner_token` (TEXT, the owning engine's UUID) + `owner_generation`
   (INTEGER NOT NULL DEFAULT 0) + `instance_lease_expires_at` (TEXT,
   instance-level lease, §7), `executed_steps` (counter for the 5,000
@@ -1003,6 +1207,21 @@ the change that closes the §2.2 gap: after the tx commits, "child completed"
 and "parent advanced past the child" are simultaneously true; after a crash
 before commit, both are false and the child is re-examined by recovery.
 
+**Audit placement (R3 — OD-19):** the outbox event is committed in the
+same tx as the state transition (verified, §2.5). The audit row is the
+TARGET, not the current behaviour: today `Engine::audit` writes outside
+the tx as a best-effort post-commit write (177 call sites, result
+discarded — §2.5/§2.11), so a state transition can commit while its audit
+row is dropped, and a crash between the two leaves state+event durable
+with no audit row and no reconstruction. The target is that every
+workflow audit row is written inside the same tx as its state transition
+(the `audit_row` pattern already proven in `restart_recovery` and the
+relay), so a failed audit rolls the transition back and fails the
+operation visibly and retryably. Doc D §7 carries the single durability
+contract, the per-class fail-closed policy, and the failure matrix; the
+current 23 post-commit workflow.rs audit sites are a documented gap to be
+closed by OD-19 in Phase 2, not a behaviour to preserve.
+
 **Crash cases:**
 
 | Crash point | Durable state afterwards | Recovery |
@@ -1056,7 +1275,7 @@ Six separate versions replace it:
 | (3) Execution-state schema version | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat state, 1 Gate 1 model | The Phase 2 migration (lazy conversion, §8) — controls instance / node-row deserialization + recovery compatibility |
 | (4) Database migration / schema version | `schema_migrations`, latest 24 | INTEGER, latest 24 | Migrations only — controls database upgrade **ONLY**, never an interpreter version |
 | (5) Interpreter / runtime compatibility version | `workflow_instances.interpreter_version` (new TEXT column, format `<major>.<minor>`, e.g. `1.0` for the Phase 2 interpreter) | Text `<major>.<minor>` | Engine records it at instance start; resume refuses a state written by a **newer interpreter major** with `UNSUPPORTED_STATE_VERSION`; older states go through lazy conversion / compat paths (§8) — controls execution compatibility |
-| (6) Engine build version | `workflow_instances.engine_build` (new TEXT column, free-form, e.g. `0.1.0+e4f0f99`) | Free-form build string | Diagnostics **ONLY** — controls NOTHING, never a compatibility input |
+| (6) Engine build version | `workflow_instances.engine_build` (new TEXT column, free-form, e.g. `0.1.0+ef6ca6e`) | Free-form build string | Diagnostics **ONLY** — controls NOTHING, never a compatibility input |
 
 A seventh identifier, the **node-row `state_version`**, versions the per-row
 shape (1 in v1) so a future row-shape change can be detected per row without
@@ -1092,15 +1311,24 @@ not returned), stopped on before-quit, calling a NEW proposed RPC
 Admin role only — OD-17, R2) that runs the same algorithm; it
 never advances, never fires timers, never dispatches the outbox; failure
 is logged + audited and retried next tick, never aborts the engine.
-**Authorization (R2 — OD-17):** the tick path is a dedicated system
-capability — actor `system:maintenance`, accepted only from the local
-Electron-main process over the stdio/bridge channel (local-process trust
-boundary); the HTTP proxy MUST refuse maintenance markers. The on-demand
-path is user-authorized (logged-in Admin session; audit actor is the
-Admin's user id). Electron main has no session of its own and cannot
-borrow an Admin's session (verified: `engine.rs:775`, `bridge.ts:660,
-667`); `system:workflow` does NOT hold `workflow:manage` and cannot be
-assumed to.
+**Authorization (R3 — OD-17 + OD-18, full design in §7.1 below):** the
+tick path is a dedicated system capability — actor `system:maintenance`,
+holding exactly the new narrow permission `workflow:recover` (Admin role
+only) and nothing else. The R2 phrase "local-process trust boundary" is
+corrected in R3: **no engine-side caller check exists** (verified:
+`main.rs` performs no authentication; dispatch receives no caller
+identity — §2.11), so the boundary is enforced by (a) Electron main as
+sole holder of the engine's stdio handles, (b) a per-launch maintenance
+token (OD-18) that the engine verifies in memory and that the
+renderer/preload/HTTP paths never receive, and (c) the HTTP proxy
+refusing `workflow.recover` by method name. The on-demand path is
+user-authorized (logged-in Admin session; audit actor is the Admin's user
+id). Electron main has no session of its own and cannot borrow an Admin's
+session (verified: `engine.rs:775`, `bridge.ts:660, 667`);
+`system:workflow` does NOT hold `workflow:manage` and cannot be assumed
+to. A marker supplied by a caller is not proof the caller is trusted —
+see §7.1 for the caller matrix, the token mechanism, the HTTP denial
+contract, and the threat scenarios.
 (c) **On-demand** `workflow.recover` RPC. The tick closes the exact gap
 §2.9 identifies: a lease still live at startup (crash shortly after lock)
 expires later while the app is open, with no pass to notice it. While the
@@ -1116,6 +1344,179 @@ remains a Phase 6 concern" conflated the two: what is Phase 6 is the
 execution invoker + the full coordinator, not the maintenance tick. The
 recovery guarantee exists from Phase 2 (startup recovery + 60 s tick +
 on-demand); Phase 6 adds execution, not recovery.
+
+### 7.1 Maintenance authorization and the Electron-to-Rust trust boundary (R3 — OD-18)
+
+**What exists today (verified at `ef6ca6e`, §2.11).** There is NO
+maintenance authorization model in the code today: no `workflow:recover`
+permission, no `workflow.recover` RPC, no `system:maintenance` actor.
+`main.rs` performs no authentication — any process able to write to the
+engine's stdin can submit any method. Authorization is per-method inside
+dispatch/callee; there is no central auth gate and no caller-type
+distinction (dispatch receives only engine/method/params). Electron main
+registers exactly ONE IPC handler (`molecule:invoke`, main.ts:42-46) and
+performs NO session/permission check of its own (`handleMethod`,
+bridge.ts:697-813, forwards verbatim by default). Preload is a fixed
+literal allow-list (preload.ts:1123, `window.molecule`); 415 distinct
+method strings in the `MoleculeMethod` union (ipc.ts:621-1080); NO
+generic/escape-hatch invoke method — a renderer can call any allow-listed
+method with arbitrary params (including any `sessionId`), but cannot call
+outside the allow-list or reach stdio directly. The HTTP proxy
+(scripts/web-server.mjs) has no auth of its own, no allow-list/deny-list,
+no header inspection; POST /api/rpc forwards any method verbatim (body
+> 10 MiB → 413); the engine validates `sessionId` against its sessions
+table and trusts NO caller-supplied actor/principal field
+(`audit.list`'s `actor` param is a filter only, handlers.rs:3049, after
+an `audit:read` check). `app.restartEngine` is handled entirely in main
+(bridge.ts:599-614) with NO authorization — reachable by any renderer via
+preload; the engine has NO such method, so over HTTP it fails `-32601
+Method not found`. **Consequence: a marker supplied by a caller is not
+proof the caller is trusted, and "Electron main" has no authority merely
+by being Electron main — there is no existing transport signal the engine
+can key a trust decision off.** The R2 phrase "local-process trust
+boundary" named a boundary the code does not implement; R3 replaces it
+with an explicit mechanism below. Everything in this subsection is
+PROPOSED (Phase 2 implementation work), except the "verified today" facts
+above.
+
+**Caller identification — who may invoke maintenance, and who may not.**
+
+| Caller | Permitted? | How it reaches Rust | Why |
+|---|---|---|---|
+| Electron main, 60 s tick | YES (proposed) | Main's own code path calling `workflow.recover` over the stdio channel it owns, carrying the per-launch maintenance token (OD-18) | Sole holder of the engine's stdio handles; the only component that can present the token |
+| Rust engine, startup recovery | YES (existing) | In-process `restart_recovery` inside `Engine::open` — no RPC, no actor, no session | Existing behaviour (workflow.rs:2621); attributed to `system:workflow` |
+| Electron main, on-demand (operator clicks "recover now") | YES (proposed) | `workflow.recover` over stdio with the operator's logged-in Admin `sessionId` | User-authorized; audit actor is the Admin's user id |
+| Renderer (any page, including a compromised/XSS'd page) | NO | Renderer → preload `window.molecule` → `molecule:invoke` IPC → main → engine | Renderer can call any of the 415 allow-listed methods with arbitrary params, but `workflow.recover` MUST NOT be in the preload allow-list, and main's IPC handler MUST deny it (defence in depth) |
+| Preload | NO | Preload exposes only the fixed allow-list; it holds no token and no session of its own | Preload cannot forge a token it never receives; a forged `actor`/`principal` field in params is ignored by the engine (it trusts no caller-supplied actor field) |
+| HTTP proxy / HTTP client (browser, curl, any local process) | NO | POST /api/rpc → engine stdio | Proxy MUST refuse maintenance methods by method name (deny-list); the engine additionally refuses `workflow.recover` without a valid maintenance token or Admin session |
+| External process writing to the engine's stdio directly | NO | Direct stdio write | Without the per-launch token (held only in main's and the engine's memory) it cannot present valid maintenance credentials; it can still call no-auth methods (app.ping etc.) — pre-existing, unchanged by this design |
+| Maintenance principal (`system:maintenance`) for ordinary admin operations | NO | — | `system:maintenance` holds exactly `workflow:recover` and nothing else; it cannot call `workflow.advance`, `users.*`, `audit.*`, or any other method |
+
+**The maintenance token mechanism (OD-18, recommended design).** At
+engine spawn, Electron main generates a random 32-byte token (CSPRNG),
+passes it to the child engine process via environment (never via a file,
+never via IPC, never to the renderer), and the engine holds it in memory
+only — never persisted to SQLite, never written to a log, never returned
+in any RPC response, never included in an audit row or event payload.
+Main presents the token on every tick invocation of `workflow.recover`
+(as a dedicated request field, e.g. `maintenanceToken`, distinct from
+`sessionId`). The engine verifies it with a constant-time comparison
+against the in-memory token, in the `workflow.recover` handler, BEFORE
+any permission check: a missing or wrong token → refused with
+`PERMISSION_DENIED` (or a dedicated `MAINTENANCE_TOKEN_INVALID`),
+audited as a denied maintenance attempt, no state change. The token is
+valid for exactly one engine lifetime: an engine restart invalidates it
+(rotation = revocation); main generates a fresh token per spawn. If main
+itself restarts while the engine keeps running, main must re-spawn the
+engine (the token cannot be re-established to a live engine — by
+design). The token is NOT a session: it carries no user, no roles, no MFA
+state, and it authorizes exactly one method (`workflow.recover`) with
+exactly one permission (`workflow:recover`). **Implementation
+requirements:** main's IPC handler MUST deny `workflow.recover` (and any
+future maintenance method) even if a renderer somehow invokes it — the
+handler checks the method name against a maintenance deny-list before
+forwarding. The HTTP proxy MUST deny `workflow.recover` by method name
+before forwarding (return 403, no engine call). Both denials are future
+implementation work (today the proxy forwards everything and main
+forwards everything); the acceptance tests in §11 prove them.
+
+**Trust-boundary diagram (proposed).**
+
+```mermaid
+flowchart LR
+    subgraph untrusted ["UNTRUSTED - caller-controlled input"]
+        R[Renderer / web page] -->|preload allow-list, 415 methods| P[Preload window.molecule]
+        H[HTTP client] -->|POST /api/rpc, any method| X[HTTP proxy web-server.mjs]
+    end
+    subgraph main ["Electron main - trusted holder"]
+        M[main.ts / bridge.ts - sole holder of engine stdio handles - holds per-launch maintenance token]
+    end
+    P -->|molecule:invoke IPC - maintenance methods DENIED here| M
+    X -->|maintenance methods DENIED by name - other methods forwarded| E
+    M -->|stdio NDJSON - tick: workflow.recover + token| E[Engine stdio loop - verifies token in memory - then workflow:recover permission]
+    M -->|on-demand: workflow.recover + Admin sessionId| E
+    E -->|NO maintenance token - NO Admin session| DENY[PERMISSION_DENIED + denied-attempt audit]
+```
+
+**Maintenance principal — identity, permissions, lifecycle.**
+
+| Attribute | Value |
+|---|---|
+| Identity | `system:maintenance` (proposed; does not exist in code today) |
+| Permissions | Exactly `workflow:recover` (proposed; Admin role only in the role seed — the tick path does not use the role, it uses the token; the on-demand path uses a logged-in Admin session) |
+| Allowed operations | `workflow.recover` only: run `recover_instances` (classify/quarantine only, never advance/fire timers/dispatch outbox) |
+| Denied operations | Everything else, including `workflow.advance`, `workflow.processTimers`, `itsm.outbox.dispatch`, `users.*`, `audit.*`, `workflow.resume_compensation`, `workflow.abandon_compensation` |
+| Audit attribution | Tick path: actor `system:maintenance`, with the invocation source recorded as `maintenance_tick` (never an Admin user id); on-demand path: actor is the Admin's user id, source `on_demand` |
+| Lifecycle | Created with the engine process (token minted at spawn); invalidated by engine restart (token rotation); no persistence, no revocation list — rotation IS revocation |
+| Inheritance | None. `system:maintenance` does NOT inherit Admin privileges, does NOT hold `workflow:manage`, and does NOT inherit permissions by virtue of its name |
+
+**Five authorization rules (R3 — each with its own rule; no rule grants
+`workflow:manage` to allow maintenance).**
+
+1. **User-requested workflow management** (advance, cancel, checkStep,
+   resume/abandon compensation, signal): logged-in session with
+   `workflow:manage` (Admin only today). Unchanged.
+2. **Internal scheduled maintenance** (60 s tick): per-launch maintenance
+   token (OD-18) + `workflow.recover` + actor `system:maintenance`. No
+   session, no user, no `workflow:manage`.
+3. **Operator-requested recovery** (on-demand `workflow.recover`):
+   logged-in Admin session (`workflow:recover` permission via the Admin
+   role) + `workflow.recover`; audit actor is the Admin's user id.
+4. **Compensation resume** (`workflow.resume_compensation`): logged-in
+   session with `workflow:manage` (Admin only); the compensation exception
+   (doc B §8 rule 2a) changes WHICH transitions are permitted on a
+   terminal instance, not WHO may invoke them.
+5. **Compensation abandonment** (`workflow.abandon_compensation`):
+   logged-in session with `workflow:manage` (Admin only); same as rule 4.
+
+**HTTP denial contract (proposed).** The HTTP proxy denies by default for
+maintenance: any request whose `method` is `workflow.recover` (or any
+method in the maintenance deny-list, initially exactly that one) is
+refused with HTTP 403 and a JSON-RPC error, WITHOUT forwarding to the
+engine and WITHOUT logging the token (there is none to log — the client
+never has one). Request headers cannot confer authority: the proxy
+inspects no headers for trust, and the engine trusts no caller-supplied
+actor/principal field — a JSON body containing `actor:
+"system:maintenance"`, `principal: "system:maintenance"`, or a
+`maintenanceToken` field is treated as ordinary params: the engine's
+`workflow.recover` handler reads the token from its dedicated field and
+compares it against the in-memory token; a client-supplied value that
+does not match is a denial, and the attempt is audited. A renderer or
+HTTP client therefore cannot impersonate the internal maintenance
+principal by forging fields — impersonation would require the 32-byte
+token, which never leaves main's and the engine's memory. Denial is
+tested by the §11 acceptance tests (renderer attempts maintenance;
+preload attempts to forge identity; HTTP client attempts maintenance;
+HTTP client supplies forged principal fields; unauthorized external
+process invokes maintenance).
+
+**Threat scenarios (proposed design must withstand).** (a) Compromised
+renderer page calls `window.molecule.invoke('workflow.recover', …)` —
+refused: method not in the preload allow-list; even if added by mistake,
+main's IPC deny-list refuses it. (b) Attacker with local HTTP access
+POSTs `workflow.recover` to /api/rpc — refused by the proxy deny-list
+(403, no engine call); if the proxy deny-list is bypassed, the engine
+refuses without a valid token. (c) Attacker forges `actor:
+"system:maintenance"` in JSON params — ignored: the engine trusts no
+caller-supplied actor field; the handler requires the token. (d) Attacker
+reads the token from disk/logs — impossible by construction: never
+persisted, never logged, never returned. (e) Attacker reuses a token
+after engine restart — impossible: rotation invalidates it. (f)
+Maintenance principal attempts `workflow.advance` or `users.delete` —
+refused: `system:maintenance` holds only `workflow:recover`; the handler
+checks the method's permission set. (g) Local process writes directly to
+the engine's stdin — can call no-auth methods (pre-existing) but cannot
+call `workflow.recover` without the token. **Residual risk
+(acknowledged):** the design's trust root is that only Electron main
+holds the engine's stdio handles and the token — a local process that can
+read main's memory or intercept the spawn environment can obtain the
+token. That is the same trust root as the existing stdio channel (any
+process able to write to the engine's stdin can already submit any method
+today); OD-18 does not make it worse, and it is recorded here rather than
+hidden. `app.restartEngine` (unauthenticated in main today,
+bridge.ts:599-614) is a separate pre-existing gap outside this gate's
+scope; it is NOT a maintenance path (the engine has no such method) and
+must not be used as one.
 
 - **Owner token + generation (R1; generation rule CORRECTED in R2):** each engine process mints an owner
   token (UUID) per `Engine::open`, persisted in `settings` (replaces the
@@ -1281,7 +1682,10 @@ rely on that claim; the caps above are specified here as new enforcement.
 | Missing historical definitions | Instances pin a definition version; if the row is absent (should be impossible — append-only), recovery quarantines the instance with `DEFINITION_UNAVAILABLE`, never deletes it (doc D §5) |
 | Duplicate RPC requests | Idempotent handlers + unique constraints (§7) |
 | Long-running actions | Step lease (300 s) bounds the lock, not the call; a long action that exceeds it is *not* killed (no async runtime) — it completes, and the outcome tx still records it **only if the conditional (fenced) write succeeds** (§7, R1); if the node was reclaimed meanwhile the write is rejected as `STALE_FENCE_REJECTED` and the effect is uncertain → `state-check` + Gate 2 reconciliation. If the process died meanwhile, the node is `state-check` (§7, OD-3) |
-| Mid-compensation crash (limbo) | **R1:** current code leaves the instance `running` with an exhausted failed step, `compensation_started` emitted, and no record of which compensation steps ran (§2.9). R1: the instance is already `failed` with `compensation_phase = running` before compensation starts (§4.6), compensation steps have durable `compensation.<key>` rows, and recovery finds `failed` + `phase = running` directly; an interrupted compensation resumes from `compensation_position` via `workflow.resume_compensation`; a pre-failure limbo instance (still `running`) is found by recovery as `pending` and `cancel` remains the escape hatch (phase → `abandoned`) |
+| Mid-compensation crash (limbo) | **R1:** current code leaves the instance `running` with an exhausted failed step, `compensation_started` emitted, and no record of which compensation steps ran (§2.9). R1: the instance is already `failed` with `compensation_phase = running` before compensation starts (§4.6), compensation steps have durable `compensation.<key>` rows, and recovery finds `failed` + `phase = running` directly; an interrupted compensation resumes from `compensation_position` via `workflow.resume_compensation`; a pre-failure limbo instance (still `running` + exhausted failed step) is found by recovery as LIMBO — not as `pending` (R3: limbo is not `pending`; recovery completes it INTO `pending` in one tx, doc D §3 step 5) — and `cancel` remains the escape hatch (phase → `abandoned`) |
+| Maintenance authorization forgery (R3) | Renderer/HTTP/preload cannot invoke maintenance: `workflow.recover` is absent from the preload allow-list, main's IPC handler denies it by method name, the proxy denies it by method name (403, no engine call), and the engine refuses it without a valid per-launch token or Admin session; forged `actor`/`principal` fields are ignored (§7.1, OD-18) |
+| Audit write failure (R3 — target OD-19) | TODAY: a refused audit write is silently dropped and the state transition commits anyway (177 sites). TARGET: the audit row is inside the state tx, so a failed audit rolls the transition back and fails the operation visibly and retryably; nothing proceeds unaudited once OD-19 lands (§2.11, doc D §7) |
+| Crash between state commit and audit persistence (R3) | TODAY: state+event durable, audit row missing, no reconstruction — the gap is documented, not hidden. TARGET (OD-19): impossible — the audit row is in the same tx as the state change, so the two commit or roll back together (doc D §7 failure matrix) |
 | Lease expiry while the app is open | **R1:** no periodic invocation exists today (§2.9), so a lease live at startup that expires later is never noticed. R1: the 60 s maintenance tick calls `workflow.recover` (§7) and catches post-start expiry within ~60 s of expiry; while the app is closed nothing runs and startup recovery catches it at next start |
 | Interrupted approval waits | `wait_approval` nodes persist like `wait.signal` (waiting node + approval row in Phase 3); interruption leaves the node `waiting` with its approval row intact (doc D §4) |
 | Uncertain external execution | Never blindly retried; `state-check` + human `checkStep`, with Gate 2 reconciliation where the external system can confirm the outcome (§7) |
@@ -1375,6 +1779,8 @@ result, or user-visible response** — including via containers or loops.
 | Secret values in checkpoints / persisted state | The checkpoint snapshot is built from rows that have already passed the output scan. **R1:** the snapshot contains no values at all (§5.2), so the snapshot re-scan becomes a **structural assert on refs / hashes** — the writer verifies the snapshot holds only the allowed ref/hash/counter/position shape and refuses (audit, never truncate) any value-shaped field. The `$secretRef` refusal is still OD-6, unchanged (§2.6). |
 | Secret values in recovery diagnostics | Recovery emits step keys, node paths, and error codes only — never values, payloads, or inputs. `resumed_after_restart` payloads carry counts and ids (existing pattern). |
 | Secret values in audit and events | Unchanged Phase 1 rules: events carry ids/states/codes/counts only; audit goes through `validate_audit_content`. |
+| Maintenance token (R3 — OD-18) | In-memory only, never persisted to SQLite, never written to a log, never returned in any RPC response, never included in an audit row or event payload. Minted per engine spawn (32-byte CSPRNG), rotated per launch; rotation = revocation. The token is not a secret *value* in state — it never enters any state row. |
+| Audit rows (R3 — OD-19 target) | TODAY the audit row is outside the state tx (best-effort, silently dropped on refusal — §2.11). TARGET: every workflow audit row inside the same tx as its state transition, so a failed audit rolls the transition back. Audit content boundary unchanged (`validate_audit_content` rejects, never redacts). |
 
 **Why recovery does not depend on plaintext credentials:** a node's
 resumability depends on its status, its lease, its position, and its
@@ -1428,7 +1834,8 @@ are:
     loop / 8 branches / max-size definition) validates and serializes
     correctly; the bounded execution stress test proves the engine stops at
     the configured limits and preserves durable state.
-14. (R1; phase split R2 — OD-16, authorization R2 — OD-17) A lease that expires while the app is open is caught by the
+14. (R1; phase split R2 — OD-16, authorization R2 — OD-17, trust boundary
+    corrected R3 — OD-18, §7.1) A lease that expires while the app is open is caught by the
     maintenance tick within ~60 s of expiry: the instance is classified by
     `recover_instances` without advancing, firing a timer, or dispatching
     the outbox; a tick failure is logged + audited and retried next tick,
@@ -1436,8 +1843,10 @@ are:
     work (scheduled maintenance); the full lifecycle coordinator +
     scheduled execution are Phase 6. The tick path runs as actor
     `system:maintenance` under the new narrow permission
-    `workflow:recover` (local-process trust boundary; the HTTP proxy MUST
-    refuse maintenance markers).
+    `workflow:recover`, authenticated by the per-launch maintenance token
+    (OD-18): main holds the engine's stdio handles and the token, the
+    engine verifies the token in memory, and the HTTP proxy refuses
+    `workflow.recover` by method name.
 15. (R1; fencing contract CORRECTED in R2 — doc D §6.3) Fencing rejects stale writes: a node claimed under generation N
     whose instance is re-claimed under generation N+1 has its outcome
     write rejected with `STALE_FENCE_REJECTED` — the write is not retried,
@@ -1461,6 +1870,94 @@ are:
     (overflow → hash + archive ref), delegation > 16 KiB, single variable
     value > 4 KiB, variables scope total > 64 KiB; a snapshot over 128 KiB
     is an audited bug signal, never truncated.
+19. (R3 — compensation on a terminal forward instance; doc B §8 rules
+    2/2a/3, §6) Each scenario has an expected DURABLE result: (a) failed
+    forward workflow with pending compensation — instance row
+    `status='failed'`, `compensation_phase='pending'`, forward node rows
+    untouched; (b) compensation starts on a terminal forward instance —
+    `workflow.resume_compensation` (`workflow:manage`) moves phase
+    `pending → running` while `status` stays `failed`; (c) compensation
+    progresses without reopening forward execution — compensation node
+    rows under `compensation.<key>` complete one tx per step, no forward
+    node row is written, `status` stays `failed` throughout; (d) crash
+    during compensation — completed compensation steps stay `completed`,
+    `compensation_position` points at the first uncompleted step, phase
+    stays `running`; (e) resume after restart — recovery classifies
+    `failed` + phase `running` as "compensation interrupted" without
+    executing, and `workflow.resume_compensation` resumes from
+    `compensation_position`; (f) compensation failure — a refusing step
+    ends the phase `partial` with `failedSteps` recorded, or
+    `DEFINITION_UNAVAILABLE` ends it `failed`; (g) operator abandonment
+    — `workflow.abandon_compensation` (`workflow:manage`) moves phase to
+    `abandoned`, `status` stays `failed`; (h) unauthorized resume —
+    `workflow.resume_compensation` without `workflow:manage` is refused
+    with no write, and the refusal is audited; (i) unauthorized
+    abandonment — same refusal, no write, audited; (j) ordinary forward
+    execution on a terminal instance — `workflow.advance` on a `failed`
+    instance returns current state (existing behaviour), a timer for a
+    terminal instance is silently marked fired/skipped, a signal is
+    refused, and `checkStep` on a forward node of a terminal instance is
+    refused with `VALIDATION_FAILED` — no forward node row moves.
+20. (R3 — maintenance authorization; §7.1, OD-18) Each scenario has an
+    expected DURABLE result: (a) authorized internal invocation — the 60 s
+    tick calls `workflow.recover` with the per-launch token; the engine
+    verifies it in memory and runs `recover_instances` (classify/
+    quarantine only), audited as actor `system:maintenance`, source
+    `maintenance_tick`; (b) renderer attempts maintenance — a renderer
+    call to `workflow.recover` is refused (method absent from the preload
+    allow-list; main's IPC deny-list refuses it if invoked); no engine
+    call, no state change, refusal audited; (c) preload attempts to forge
+    maintenance identity — a preload-supplied `actor`/`principal` field
+    is ignored by the engine (it trusts no caller-supplied actor field);
+    without the token the call is refused; (d) HTTP client attempts
+    maintenance — POST /api/rpc with `workflow.recover` is refused by the
+    proxy with HTTP 403, no engine call, no state change; (e) HTTP client
+    supplies forged principal fields — `actor: "system:maintenance"` or a
+    `maintenanceToken` value in the JSON body is treated as ordinary
+    params; the engine compares the dedicated token field against the
+    in-memory token and refuses on mismatch, auditing the denied attempt;
+    (f) unauthorized external process invokes maintenance — a process
+    writing to the engine's stdio without the token is refused
+    `PERMISSION_DENIED` (or `MAINTENANCE_TOKEN_INVALID`), no state change,
+    attempt audited; (g) maintenance principal attempts ordinary
+    administrative operations — `system:maintenance` calling
+    `workflow.advance`, `users.*`, `audit.*`, or any method other than
+    `workflow.recover` is refused (it holds exactly `workflow:recover`),
+    no state change; (h) maintenance principal used after invalidation —
+    a token presented after an engine restart is refused (rotation =
+    revocation); the tick must use the fresh token minted at the new
+    spawn.
+21. (R3 — audit and transactions; doc D §7, OD-19) Each scenario has an
+    expected DURABLE result: (a) state tx succeeds and audit fails —
+    TARGET (OD-19): the audit row is inside the state tx, so the failed
+    audit rolls the transition back and the operation fails visibly and
+    retryably; TODAY (documented gap): the audit row is silently dropped
+    and the transition commits — the test must assert the TARGET, and a
+    separate test must assert today's gap is recorded, not hidden; (b)
+    state tx fails and audit does not falsely claim success — no audit row
+    claims the transition happened; the rollback removes the state change
+    and (target) the audit row with it; (c) crash between state commit and
+    separate audit persistence — TODAY: state+event durable, audit row
+    missing, no reconstruction (documented gap); TARGET (OD-19):
+    impossible, because the audit row is in the same tx as the state
+    change; (d) repeated recovery — re-running `recover_instances` over
+    already-recovered rows is a no-op: no duplicate state transitions, no
+    duplicate `resumed_after_restart` events, no duplicate audit rows for
+    the same recovery run (stable `recovery_run_id` in the audit reason
+    correlates repeats); (e) duplicate recovery invocation — two
+    concurrent/overlapping recovery passes cannot double-quarantine: the
+    second pass finds the rows already `state-check` and emits nothing;
+    (f) event intent and state commit atomicity — the outbox event and the
+    state change commit or roll back together (verified today for
+    workflow/ITSM/relay; the ECA `notification.sent` and check-run emits
+    are documented best-effort exceptions); (g) compensation transition
+    and audit failure — a compensation phase transition whose audit write
+    fails behaves per (a): target rolls back, today drops the row
+    (documented gap); (h) unauthorized operator action — a refused
+    operator action (e.g. resume/abandon without `workflow:manage`) is
+    refused with no write AND the refusal is audited where a session actor
+    exists (denied-attempt audit row), per the defined security contract
+    (§7.1, doc B §8 rule 1).
 
 ## 12. Dependencies on Gates 2–4
 
@@ -1498,7 +1995,8 @@ are:
   whether the external effect may be treated as already applied. The
   state-check + Gate 2 reconciliation path is the only route from a
   rejected stale write to a resolved node.
-- **Maintenance invoker (R1, phase split CORRECTED in R2 — OD-16):** the 60 s maintenance-recovery tick (§7,
+- **Maintenance invoker (R1, phase split CORRECTED in R2 — OD-16,
+  authorization CORRECTED in R3 — OD-18, §7.1):** the 60 s maintenance-recovery tick (§7,
   decision R1-1) is invoked by the Electron-main lifecycle coordinator.
   The **tick + `workflow.recover` are Phase 2 work** (scheduled
   *maintenance*: classify/quarantine only). What remains a **Phase 6**
@@ -1506,14 +2004,15 @@ are:
   §3.2) and scheduled *execution* — timers, schedules, outbox dispatch,
   and the web invoker review. Gate 1 specifies the tick's contract
   (interval, in-flight guard, stop on before-quit, `workflow.recover`
-  RPC); it does not design the coordinator's implementation. The recovery
+  RPC) and its authorization (per-launch maintenance token, OD-18); it does not design the coordinator's implementation. The recovery
   guarantee exists from Phase 2; Phase 6 adds execution, not recovery.
 
 ## 13. What this gate deliberately does not decide
 
 The open decisions — with recommendations, alternatives, risks, and approval
 requirements — are in [doc E](gate-1-open-decisions.md) (OD-1–OD-10, plus
-OD-11–OD-15 added in R1 and OD-16–OD-17 added in R2 in doc E — cross-reference them; this document does
+OD-11–OD-15 added in R1, OD-16–OD-17 added in R2, and OD-18–OD-19 added
+in R3 in doc E — cross-reference them; this document does
 not duplicate their text). The
 most consequential: the parallel execution mode (interleaved is recommended,
 §4.4), the loop failure policy (fail-fast, §4.3), the instance-lease

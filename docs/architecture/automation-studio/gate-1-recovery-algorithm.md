@@ -1,32 +1,47 @@
 # Gate 1 — Recovery Algorithm
 
-> **Gate 1 Revision 2 (R2) — 2026-12-04.** This revision corrects the R1
-> document against a read-only inspection of the code at commit `e4f0f99`
-> ("Automation Studio Gate 1 design") and of the R1 documents at commit
-> `f9aa7d1` ("Automation Studio Gate 1 Revision 1", committed and pushed
-> 2026-12-04). Baseline commit `229db2f`; R0 Gate 1 documentation commit
-> `e4f0f99`; R1 revision commit `f9aa7d1`; current inspection HEAD
-> `f9aa7d1`, branch `main`, schema v24, working tree verified clean at R2
-> start. Design only — no implementation is authorized by this document, and no
-> source code, migration, database, or other file is changed by it. The R1
-> claim that the documents were uncommitted with "no commit or push" is
-> corrected here: R1 was committed as `f9aa7d1` and pushed; the R2 revisions
-> in this file are uncommitted working-tree changes.
+> **Gate 1 Revision 3 (R3) — documentation correction only, 2026-12-04.**
+> This revision corrects the R2 document against a read-only inspection of
+> the code at commit `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
+> committed and pushed 2026-12-04). Scope: design and research only. No
+> implementation is authorized by this document, and no source code,
+> migration, database, or other file is changed by it.
+> Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
+> R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
+> committed and pushed 2026-12-04).
+> R1 revision commit: `f9aa7d1` ("Automation Studio Gate 1 Revision 1",
+> committed and pushed 2026-12-04).
+> R2 revision commit: `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `ef6ca6e`, branch `main`, schema v24, working
+> tree verified clean at R3 start (`git status --short` empty).
+> **Code-inspection baseline:** the engine code verified in §1–§2 was
+> inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
+> `ef6ca6e` — the range contains only the two documentation commits
+> `f9aa7d1` and `ef6ca6e` (verified by `git log e4f0f99..ef6ca6e`), so the
+> file:line evidence stands. The R1 claim that the documents were
+> uncommitted with "no commit or push" is corrected here: R1 was committed
+> as `f9aa7d1` and pushed. The R2 claim that the five documents were
+> "uncommitted working-tree changes" with "no commit or push" is likewise
+> corrected here: R2 was committed as `ef6ca6e` and pushed 2026-12-04.
+> The R3 revisions in this file are uncommitted working-tree changes; no
+> commit or push was made by R3.
 >
 > **Verified vs proposed behaviour.** Statements marked "today" / "verified"
 > were confirmed in the code at `e4f0f99` (see the verified-facts note in
-> the R1 correction record). Everything marked "NEW" or "proposed" —
-> including the maintenance tick, the `workflow.recover`,
-> `workflow.resume_compensation`, and `workflow.abandon_compensation` RPCs,
-> the fencing columns, the `workflow_instance_inputs` /
-> `workflow_variables` tables, and the `interpreter_version` /
-> `engine_build` columns — is proposed by this design and does **not**
-> exist in the code today. In particular, the approved record's "Electron
-> main owns lifecycle coordination with serialized RPC" is NOT yet
-> implemented: Electron main today owns spawn/health/restart only, RPC
-> serialization exists only at the engine's single-threaded stdio loop,
-> and there is no periodic invocation of `processTimers` or outbox
-> dispatch anywhere in the code.
+> the R1 correction record, and the R3 re-inspection in doc A §2.11).
+> Everything marked "NEW" or "proposed" — including the maintenance tick,
+> the `workflow.recover`, `workflow.resume_compensation`, and
+> `workflow.abandon_compensation` RPCs, the fencing columns, the
+> `workflow_instance_inputs` / `workflow_variables` tables, the
+> `interpreter_version` / `engine_build` columns, the per-launch
+> maintenance token (OD-18), and the in-transaction audit target (OD-19)
+> — is proposed by this design and does **not** exist in the code today.
+> In particular, the approved record's "Electron main owns lifecycle
+> coordination with serialized RPC" is NOT yet implemented: Electron main
+> today owns spawn/health/restart only, RPC serialization exists only at
+> the engine's single-threaded stdio loop, and there is no periodic
+> invocation of `processTimers` or outbox dispatch anywhere in the code.
 >
 > The R0 `engine_version INTEGER DEFAULT 24` proposal is WITHDRAWN in R1
 > and replaced by `interpreter_version` (TEXT, `<major>.<minor>`) and
@@ -41,9 +56,9 @@
 > [C — Execution-State Schema](gate-1-execution-state-schema.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `f9aa7d1`
-> (R0 baseline `229db2f`; code-inspection baseline `e4f0f99` — no engine
-> code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `ef6ca6e`
+> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; code-inspection
+> baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document. The
 > pseudocode in §3 is a specification, not code to be compiled; do not
 > implement it under this gate.
@@ -51,7 +66,7 @@
 > Conventions: "today" marks behaviour verified in the current code;
 > "NEW" marks behaviour introduced by this design. File:line references are
 > to the code at `e4f0f99` unless marked `229db2f` (no engine code changed
-> between `e4f0f99` and `f9aa7d1`, which contains only these five documents).
+> between `e4f0f99` and `ef6ca6e`, which contains only these five documents).
 
 ## 1. Recovery lifecycle overview
 
@@ -80,10 +95,18 @@ authorized advance (see below).
    timers, and never dispatches the outbox. A maintenance-pass failure is
    **logged and audited and retried on the next tick; it never aborts the
    engine** — unlike startup recovery, where failure aborts startup.
-   **Authorization (R2 — OD-17):** the tick path is a dedicated system
-   capability — actor `system:maintenance`, accepted only from the local
-   Electron-main process over the stdio/bridge channel (local-process
-   trust boundary); the HTTP proxy MUST refuse maintenance markers.
+   **Authorization (R2 — OD-17, trust boundary CORRECTED in R3 — OD-18,
+   doc A §7.1):** the tick path is a dedicated system capability — actor
+   `system:maintenance`, holding exactly the new narrow permission
+   `workflow:recover` (Admin role only) and nothing else. **No engine-side
+   caller check exists** (verified: `main.rs` performs no authentication;
+   dispatch receives no caller identity), so the R2 phrase "local-process
+   trust boundary" is replaced by an explicit mechanism: Electron main as
+   sole holder of the engine's stdio handles + a per-launch maintenance
+   token (OD-18) that the engine verifies in memory and that the
+   renderer/preload/HTTP paths never receive + the HTTP proxy refusing
+   `workflow.recover` by method name (403, no engine call). A marker
+   supplied by a caller is not proof the caller is trusted.
    Electron main has no session of its own and cannot borrow an Admin's
    session (verified: `engine.rs:775`, `bridge.ts:660, 667`). This
    closes the exact gap in the R0 design: a lease still live at startup
@@ -167,8 +190,13 @@ sense of a logged/audited pass failure — the engine keeps serving).
 
 ## 2. What recovery must determine (prompt §4.2)
 
-For every non-terminal instance, recovery classifies each node into exactly
-one bucket. The classification is a pure function of durable rows — no
+For every instance that recovery scans — non-terminal instances
+(`running`/`waiting`) PLUS `failed` instances whose `compensation_phase`
+is `pending`, `running`, or `needs_intervention` (compensation
+interrupted, §3 step 6) — recovery classifies each node into exactly
+one bucket. (R3 corrects the R2 scope sentence, which said "non-terminal"
+only and so excluded the `failed` instances the algorithm processes —
+see the "Compensation interrupted" and limbo rows below.) The classification is a pure function of durable rows — no
 external calls, no guessing:
 
 | Bucket | Durable evidence | Meaning | Recovery action |
@@ -212,15 +240,18 @@ function maintenance_recovery(db, owner_token):
     # NEW. Runs on the Electron-main 60 s tick via workflow.recover, or
     # on demand via the same RPC. Failure is logged + audited, retried
     # next tick; it NEVER aborts the engine and NEVER advances.
-    # AUTHORIZATION (R2 — OD-17): workflow.recover requires the new
-    # narrow permission workflow:recover (Admin role only). Tick path:
-    # Electron main marks the invocation as maintenance; the engine
-    # accepts maintenance-marked calls ONLY from the local Electron-main
-    # process over the stdio/bridge channel (local-process trust
-    # boundary) — the HTTP proxy MUST refuse maintenance markers; audit
-    # actor system:maintenance. On-demand path: a logged-in Admin session
-    # calls workflow.recover explicitly; audit actor is the Admin's user
-    # id. Electron main has no session of its own and cannot borrow an
+    # AUTHORIZATION (R2 — OD-17, trust boundary CORRECTED in R3 — OD-18,
+    # doc A §7.1): workflow.recover requires the new narrow permission
+    # workflow:recover (Admin role only). Tick path: Electron main presents
+    # the per-launch maintenance token (OD-18); the engine verifies it in
+    # memory with a constant-time comparison BEFORE any permission check —
+    # a marker supplied by a caller is NOT proof the caller is trusted,
+    # and NO engine-side caller check exists (main.rs performs no
+    # authentication). Main's IPC handler denies workflow.recover by method
+    # name; the HTTP proxy denies it by method name (403, no engine call).
+    # Audit actor system:maintenance. On-demand path: a logged-in Admin
+    # session calls workflow.recover explicitly; audit actor is the Admin's
+    # user id. Electron main has no session of its own and cannot borrow an
     # Admin's session (verified: engine.rs:775, bridge.ts:660, 667).
     recover_instances(db, owner_token, trigger="maintenance")   # or trigger="on_demand"
 
@@ -250,7 +281,7 @@ function recover_instance(db, inst, owner_token, trigger, counts):
     # refuses state written by a NEWER interpreter major with
     # UNSUPPORTED_STATE_VERSION. interpreter_version is TEXT
     # "<major>.<minor>" (e.g. "1.0"); engine_build is TEXT free-form
-    # (e.g. "0.1.0+e4f0f99"), diagnostics ONLY. The R0 engine_version
+    # (e.g. "0.1.0+ef6ca6e"), diagnostics ONLY. The R0 engine_version
     # INTEGER DEFAULT 24 proposal is WITHDRAWN.
     version = inst.exec_state_version ?? 0
     if version > CURRENT_EXEC_STATE_VERSION (1):
@@ -357,7 +388,9 @@ function recover_instance(db, inst, owner_token, trigger, counts):
         counts.snapshotRebuilt += 1
         # The rebuilt snapshot + hash are written in the per-instance tx
         # in step 5/6 below (or in their own tx if no other write occurs);
-        # audit workflow.state.snapshot_rebuilt (§5).
+        # audit workflow.state.snapshot_rebuilt (§5) — inside the same tx
+        # as the snapshot write (R3, OD-19); the audit reason carries the
+        # pass's stable recovery_run_id (§7).
 
     # --- 4. Discovery: the explicit decision procedure (decision 3) ---
     # Recovery selects, in order, by SQL predicate over durable rows:
@@ -419,6 +452,13 @@ function recover_instance(db, inst, owner_token, trigger, counts):
               reason: "failure_handling_interrupted", trigger}
         audit("workflow.instance.failure_handling_completed", inst.id,
               "recovery completed interrupted failure handling: instance failed, compensation pending")
+        # Audit placement (R3, OD-19): this audit row is written INSIDE
+        # the per-instance tx (the `audit_row` pattern, proven today in
+        # `restart_recovery`'s `wf_recovery` savepoint, workflow.rs:2698).
+        # A failed audit rolls the tx back and the pass retries. The audit
+        # reason carries a stable `recovery_run_id` (one UUID per recovery
+        # pass) so repeated passes are correlatable and never imply
+        # multiple external actions (§7).
         commit_tx()
         counts.limboCompleted += 1
         # The instance is now in the "compensation interrupted" bucket
@@ -441,7 +481,10 @@ function recover_instance(db, inst, owner_token, trigger, counts):
         # DEFINITION_UNAVAILABLE (set at fail time, §4.2). If the
         # rows are inconsistent in a way recovery cannot resume
         # automatically, phase is set to 'needs_intervention' (in a
-        # tx, with audit) and the operator resolves it.
+        # tx, with audit) and the operator resolves it. (R3: the
+        # `needs_intervention` write is its own tx with its audit row
+        # inside it, per OD-19; the audit reason carries the pass's
+        # `recovery_run_id`, §7.)
         # Snapshot rebuild (step 3b) still applies if one was needed.
         audit_if_snapshot_rebuilt(db, inst, snapshot)
         return
@@ -471,6 +514,9 @@ function recover_instance(db, inst, owner_token, trigger, counts):
           trigger}
     audit("workflow.instance.resumed_after_restart", inst.id,
           "resumed after restart: {stale.count} stale lease(s) expired, step(s) marked state-check: {paths}")
+    # Audit placement (R3, OD-19): inside this per-instance tx (the
+    # `audit_row` pattern). A failed audit rolls the tx back; the pass
+    # retries next tick / next startup. Reason carries `recovery_run_id`.
     commit_tx()   # on error: rollback to savepoint; abort startup (existing rule)
                   # for a startup pass, or log + audit + retry next tick
                   # for a maintenance / on-demand pass (§1).
@@ -895,27 +941,129 @@ whether the parent generation still equals the fence at write time.
   instance may still have compensation work outstanding without ceasing
   to be terminal.
 
-## 7. Recovery events and audit (safe emission)
+## 7. Recovery events and audit — the single durability contract (REWRITTEN — R3)
 
+**The contract.** For every workflow state change — instance transition,
+execution-node change, compensation progress, recovery decision,
+maintenance invocation, operator action — the following holds (TARGET,
+OD-19; see "today vs target" below):
+
+| Record | Transaction boundary | Failure behaviour |
+|---|---|---|
+| State rows (instance + node rows touched by the transition) | One `in_tx` tx per transition (existing `in_tx` SAVEPOINT pattern) | Rollback on failure; nothing visible |
+| Outbox event intent | SAME tx as the state rows (enqueue inside `in_tx`) | Rolls back with the state change; no event without the state, no state without the event intent |
+| Audit row | SAME tx as the state rows (the `audit_row` pattern) | A failed audit rolls the transition back and fails the operation visibly and retryably; nothing proceeds unaudited once OD-19 lands |
+
+**Today vs target (verified at `ef6ca6e`, doc A §2.11).** The state +
+outbox-event atomicity above is VERIFIED current behaviour for
+workflow/ITSM/relay (enqueue inside `in_tx`; test
+`outbox_emission_is_atomic_with_rollback`, workflow.rs:4928-5000) — with
+documented best-effort exceptions: ECA `notification.sent`
+(events.rs:2318, no `in_tx` anywhere in events.rs), check-run emits
+(checks.rs:3195, 3324, 3449, 3484 outside `in_tx`), login-failure/MFA
+paths (handlers.rs:1445, 1464, 1487, 1763 — standalone, acknowledged
+best-effort, "the audit row above is the authoritative record"). The audit
+row, by contrast, is TODAY written through two paths: the general
+`Engine::audit` (engine.rs:567-603) has no transaction of its own and is
+called with its result discarded (177 sites repo-wide; all 23 workflow.rs
+sites outside any `in_tx` closure — post-commit autocommit INSERTs), so a
+refused audit write is silently dropped and a state transition can commit
+while its audit row is lost; the second path is
+`workflow.rs::audit_row` (442-480), which runs INSIDE the `wf_recovery`
+savepoint of `restart_recovery` with `?` (workflow.rs:2698 — a failed
+audit row aborts startup) and the relay's `audit_row` inside `in_tx`
+with `?` (7 of 9 sites). **The R0/R1/R2 sentence "recovery audit rows are
+written inside the per-instance recovery transaction (existing pattern,
+workflow.rs:2670-2704)" is true ONLY for the `restart_recovery` path** —
+it describes `audit_row` inside the `wf_recovery` savepoint, not the
+general `Engine::audit` pattern. The R3 correction: the recovery
+pseudocode in §3 uses the in-tx `audit_row` pattern for every recovery
+audit row (steps 3b/5/6/7), and OD-19 extends that pattern to ALL
+workflow audit rows in Phase 2. Until OD-19 lands, the two paths above
+are the actual behaviour — do not quote "audit is inside the transaction"
+as current behaviour for ordinary transitions.
+
+**Failure matrix (what happens when the pieces disagree).**
+
+| Combination | Today | Target (OD-19) |
+|---|---|---|
+| State commits, audit fails | Routine: row dropped, success returned, no retry/reconciliation; `verify_audit_chain` is read-only, no replay | Impossible: the audit is in the same tx, so the failed audit rolls the transition back and the operation fails visibly |
+| Audit commits, state rolls back | CAN happen across separate steps (`check_step` audits at 3898 then `fail_instance` fails swallowed; signal audits at 3640 then advance fails) — an audit row can claim a transition that never landed | Impossible within one operation: one tx, one commit |
+| Crash between state commit and separate audit persistence | State+event durable, no audit row, no reconstruction | Impossible: same tx |
+| Recovery repeats the same transition | Retried advance can produce duplicate audit rows (fresh UUIDs, no idempotency) | Idempotent: the recovery audit reason carries a stable `recovery_run_id` (one UUID per recovery pass); a repeated pass over already-recovered rows is a no-op and emits nothing new (§3, §9 row 26) |
+| Audit write refused by content validation | `validate_audit_content` (secret_scan.rs:268-294) rejects, never redacts — the row is dropped, never sanitized | Same content rule; the difference is the failure is visible (tx rollback + error) instead of silent |
+
+**Fail-closed policy per operation class (TARGET, OD-19).**
+
+| Operation class | Audit unavailable → behaviour |
+|---|---|
+| Security-sensitive authorization changes (role/permission grants, user creation/deletion, recovery of a locked-out admin) | FAIL CLOSED: the change is refused, nothing is written, the refusal is returned as an error. An authorization change that cannot be audited must not happen. |
+| Workflow execution progress (step completion, instance advancement, compensation progress) | FAIL CLOSED once OD-19 lands: the transition tx rolls back and the operation fails visibly and retryably (the step is retried on the next authorized advance; no partial state). TODAY: best-effort — the transition commits and the audit row is lost (documented gap). |
+| Recovery (startup, maintenance, on-demand) | FAIL CLOSED per instance: a failed audit rolls that instance's recovery tx back; the pass continues to the next instance (maintenance/on-demand) or aborts startup (startup recovery, existing rule). The pass retries next tick / next startup. Recovery audit rows already use the in-tx `audit_row` pattern today (`restart_recovery`), so this class is the first to reach the target. |
+| Compensation (resume/abandon, compensation step completion) | Same as execution progress: target fail-closed (tx rollback + visible error); today best-effort (documented gap). A compensation transition whose audit fails must not be recorded as completed. |
+| Read-only inspection (`describe`, `getInstance`, `listInstances`, audit reads) | NEVER fail-closed on audit: reads do not write audit rows for themselves, and a read must never be refused because an audit write would fail. (Denials of writes are themselves audited where a session actor exists — doc B §8 rule 1.) |
+
+**Outbox atomicity contract.** Event intent is committed atomically with
+the state change for workflow/ITSM/relay (verified today, above). The
+resulting delivery/recovery contract: an event in the outbox implies its
+state change committed; a rolled-back state change leaves no event; a
+crash after commit leaves the event pending in the outbox for the existing
+dispatcher (delivery backoff exponential with deterministic jitter,
+capped at 60 s, `MAX_DELIVERY_ATTEMPTS = 10`). The documented
+best-effort exceptions (ECA `notification.sent`, check-run emits,
+login/MFA paths) carry a weaker contract: the event may be emitted
+without the state change's tx, or the audit row may be the only record —
+those paths are notification-only and never drive workflow resumption, so
+the weaker contract is accepted and recorded here, not hidden. Recovery
+never re-emits an event for an already-recovered instance (idempotence,
+§9 rows 17/26).
+
+**Idempotent audit/recovery behaviour.** Repeated recovery must not create
+misleading duplicate state transitions or falsely imply multiple external
+actions. Each recovery pass mints one `recovery_run_id` (UUID, generated
+at pass start, carried in every audit reason and event payload field for
+that pass — e.g. `recovery_run_id: "<uuid>"` in the
+`resumed_after_restart` / `maintenance_recovery` audit reason). A
+repeated pass over already-recovered rows finds the rows already in their
+post-recovery state and emits nothing (no new event, no new audit row).
+Audit-event deduplication (same `recovery_run_id` + same instance + same
+transition) is NOT external side-effect idempotency: recovery performs no
+external actions, so there is no external effect to dedup; detailed
+external idempotency remains Gate 2 (stable logical operation identities).
+
+**Recovery events (unchanged from R1/R2, restated for the contract).**
 Recovery emits exactly one event per affected instance
 (`molecule.workflow.resumed_after_restart`, payload: instance id, definition
-id/version, `expiredLeases` count, `uncertainStepCount`) and one audit row
-per affected instance — both inside the per-instance recovery transaction
-(existing pattern, `workflow.rs:2670-2704`). Recovery **never** emits an
-event for an unaffected instance (no noise), and never emits step-level
-events during recovery (the step transitions are recorded by the
-`state-check` status change itself, visible in `describe`).
+id/version, `expiredLeases` count, `uncertainStepCount`,
+`recovery_run_id`) and one audit row per affected instance — both inside
+the per-instance recovery transaction (the in-tx `audit_row` pattern).
+Recovery **never** emits an event for an unaffected instance (no noise),
+and never emits step-level events during recovery (the step transitions
+are recorded by the `state-check` status change itself, visible in
+`describe`).
 
 **Maintenance passes (NEW, R1)** follow the same rule with a distinct
 event name so a maintenance pass is distinguishable from a startup pass in
 the outbox: one `molecule.workflow.maintenance_recovery` event per
 affected instance, with the **same payload shape** as
 `resumed_after_restart` plus a `trigger` field (`"maintenance"` or
-`"on_demand"`; startup passes carry `"startup"`), and one audit row per
-affected instance. A maintenance tick that finds nothing affected emits
-nothing and writes nothing (except the idempotent owner claim). A
-maintenance-pass failure is logged + audited (one audit row for the pass
-failure itself) and retried next tick; it never aborts the engine (§1).
+`"on_demand"`; startup passes carry `"startup"`) and `recovery_run_id`,
+and one audit row per affected instance. A maintenance tick that finds
+nothing affected emits nothing and writes nothing (except the idempotent
+owner claim). A maintenance-pass failure is logged + audited (one audit
+row for the pass failure itself) and retried next tick; it never aborts
+the engine (§1). Maintenance audit attribution: tick path actor
+`system:maintenance` (OD-18, doc A §7.1); on-demand path actor is the
+Admin's user id.
+
+**Compensation events (R3).** Compensation progress is audited and
+emitted as its own lifecycle, separate from forward execution:
+`workflow.compensation.started` / `workflow.compensation.completed` /
+`workflow.compensation.abandoned` (proposed audit actions) and
+`molecule.workflow.step_compensated` per compensation step completion
+(event type registered today, never emitted). Each carries the instance
+id, the compensation step key, and the phase transition; none implies the
+forward workflow reopened (doc B §6).
 
 Recovery diagnostics name **node paths and error codes only** — never input
 values, payloads, or outputs (doc A §10). The `checkStep` prompt the
@@ -978,25 +1126,31 @@ that either commits or rolls back atomically; there is no in-between.
 | 15 | During snapshot reconstruction | Snapshot + `snapshot_hash` are written in the same tx as the snapshot write (§3 step 3b) | Either the rebuilt snapshot + hash are committed, or the old snapshot/hash remain (mismatch persists) | Next recovery recomputes the hash, finds the mismatch again, and rebuilds; rows are always the authority, so no state is lost | No | `crash_during_snapshot_reconstruction` |
 | 16 | During legacy conversion | Conversion tx rolls back; the instance stays v0 (already required by prompt §11) | Instance v0, `workflow_steps` rows untouched, no `workflow_exec_nodes` rows created | Recovery treats it as v0 (legacy path, §5); the next advance retries the conversion | No | `crash_during_legacy_conversion_stays_v0` |
 | 17 | During recovery | Per-instance txs (SAVEPOINT per instance, §3); a crash leaves some instances recovered and some not | Recovered instances are in their post-recovery state; unrecovered ones are exactly as before recovery; no half-recovered instance exists | Next recovery pass re-runs; recovered instances are no-ops (idempotence, §3), unrecovered ones are processed. At startup a crash inside one instance's tx aborts startup (existing rule); in a maintenance pass the failure is logged + audited and retried next tick | No | `crash_during_recovery_is_idempotent` |
-| 18 | During cancellation | Cancel is one tx on the instance row only (today, verified: `cancel_instance`, `workflow.rs:3654-3695`, touches only the instance row — a running step stays `running` forever and recovery never sees it, because the instance is `cancelled`) | Instance `cancelled`; a running step may still be `running` (today's defect, recorded here — the R1 design does not yet specify a fix; see §9 note below) | Recovery excludes `cancelled` instances from scans; the orphaned running step is visible in `describe` but has no coded resolution path in v1 | Yes — operator investigation (no coded path in v1) | `crash_during_cancellation` (asserts the `cancelled` instance row; documents the orphaned-step defect) |
+| 18 | During cancellation | Cancel is one tx on the instance row AND all non-terminal node rows (R1 design, doc B I-7 — closes the §A2.5 orphan gap; today, verified: `cancel_instance`, `workflow.rs:3654-3695`, touches only the instance row — a running step stays `running` forever and recovery never sees it, because the instance is `cancelled`) | Either the whole tx committed (instance `cancelled`, all non-terminal nodes `cancelled`, no orphan) or it rolled back (instance still `running`/`waiting`, nodes unchanged) | Recovery excludes `cancelled` instances from scans; their nodes are already terminal, so no stale lease can arise. A crash mid-cancel leaves the instance non-terminal, so the next recovery pass sees it normally | No | `crash_during_cancellation` (asserts the `cancelled` instance row AND that no node row remains `running`; asserts the tx is atomic — cancel of a running instance with a stale step either cancels both or neither) |
 | 19 | During a maintenance tick (NEW, R1; Phase 2 work per OD-16, R2) | Per-instance txs, as in row 17; the tick itself holds no tx across instances | Some instances recovered, some not; the tick's in-flight guard state is in Electron main only (not durable) | Next tick (60 s) retries the unrecovered instances; recovered ones are no-ops. Tick failure is logged + audited, never aborts the engine (§1, §7) | No | `crash_during_maintenance_tick_retries_next_tick` |
 | 20 | During failure-handling completion — the limbo step (NEW, R1) | The limbo completion is one tx: `status='failed'` + `compensation_phase='pending'` + `failed` event (§3 step 5) | Either the tx committed (instance `failed`, phase `pending`) or it rolled back (instance still `running` + exhausted failed node — still limbo) | Next recovery pass retries the limbo completion; if committed, the instance follows the compensation resume/abandon path | Yes — resume or abandon compensation (after the transition lands) | `crash_during_limbo_completion_retries` |
 | 21 | Stale fence write rejection (NEW, R1; parent-generation comparison R2 — §6.3) | The conditional completion write returns 0 rows (§6.3); no tx commits a node outcome. The write compares against the parent instance's CURRENT generation, so it is rejected even when the reclaiming owner has not yet quarantined the node row | Node is `state-check` (reclaimed) or still `running` under a new owner; the late write changed nothing | Recovery leaves the node in `state-check`; Gate 2 reconciliation / `checkStep` resolves the uncertain external effect. The engine does NOT retry and does NOT re-execute | Yes — `checkStep` / Gate 2 | `stale_fence_write_is_rejected_not_retried` |
 | 22 | Snapshot hash mismatch (NEW, R1) | No crash tx involved — the mismatch is detected at load (§3 step 3b) | `snapshot_hash` differs from the hash recomputed from rows, or `state_json` is unparseable | Recovery rebuilds the snapshot from rows + audits `workflow.state.snapshot_rebuilt` and proceeds; it never quarantines for a corrupt snapshot alone (§5) | No | `snapshot_hash_mismatch_rebuilds_from_rows` |
+| 23 | During compensation resume (NEW, R3) | `resume_compensation` executes compensation steps one tx per step (node completion + `compensation_position` advance + `step_compensated` event; audit row per OD-19) | Instance `failed`, phase `running`; completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; the operator resumes again from `compensation_position` — no step re-runs | Yes — resume compensation | `crash_during_compensation_resume_resumes_from_position` |
+| 24 | Maintenance authorization forgery (NEW, R3; OD-18) | No crash tx involved — an authorization test, not a crash point | Renderer/HTTP/preload attempt to invoke `workflow.recover` | Refused at every layer: method absent from the preload allow-list; main's IPC handler denies it by method name; the proxy denies it by method name (403, no engine call); the engine refuses without a valid per-launch token or Admin session; forged `actor`/`principal` fields ignored | No state change; denial audited | No — authorization test, not a recovery case | `renderer_cannot_invoke_maintenance`, `http_cannot_invoke_maintenance`, `forged_principal_field_ignored` |
+| 25 | State tx commits, audit write fails (NEW, R3; OD-19) | The state tx committed; the audit write (outside the tx today) is refused | State+event durable; audit row missing (TODAY). TARGET: the audit row is inside the tx, so the failed audit rolls the transition back — this crash point cannot occur | TODAY: documented gap — no reconstruction, no retry; the outbox event is the record. TARGET: the operation fails visibly and retryably; the test asserts the target | No (today) / Yes — retry the operation (target) | `audit_failure_rolls_back_transition` (target) + `audit_failure_today_drops_row` (documents the gap) |
+| 26 | Repeated / duplicate recovery invocation (NEW, R3) | Two recovery passes over the same rows (sequential repeats, or overlapping passes) | First pass: rows in post-recovery state, one event + one audit row per affected instance (carrying `recovery_run_id`). Second pass: rows already recovered | Second pass is a no-op: no new event, no new audit row, no duplicate state transition. Overlapping passes cannot double-quarantine: the second finds the rows already `state-check` | No | `repeated_recovery_is_idempotent`, `duplicate_recovery_invocation_emits_nothing_new` |
+| 27 | Unauthorized operator action (NEW, R3) | No crash tx involved — an authorization test | `workflow.resume_compensation` / `workflow.abandon_compensation` invoked without `workflow:manage` | Refused with no write; the refusal is audited where a session actor exists (denied-attempt audit row) | No state change | No — authorization test | `unauthorized_compensation_resume_refused`, `unauthorized_compensation_abandon_refused` |
+| 28 | Crash between state commit and audit persistence (NEW, R3; OD-19) | State tx committed; separate audit write not yet persisted | TODAY: state+event durable, audit row missing, no reconstruction. TARGET: impossible — audit row in the same tx | TODAY: documented gap (the outbox event is the record). TARGET: the two commit or roll back together; this crash point cannot occur | No | `crash_between_state_and_audit_target_impossible` (target) + documents today's gap |
 
-**Note on row 18 (cancel):** the orphaned running step after cancel is a
-verified defect in today's code (`cancel_instance` touches only the
-instance row; `restart_recovery` scans only `running`/`waiting`
-instances, so it never sees a cancelled instance's running step). This
-document records it; it does not specify a fix. A fix (e.g. cancelling
-in-flight node rows in the same tx, or including cancelled instances in
-the recovery scan for orphaned running nodes) belongs to a later gate /
-open decision — it must not be smuggled into Gate 1 as an
-implementation. `checkStep` today also never removes the key from
-`uncertainSteps` (verified, `check_step` `workflow.rs:3826`), and
-`cancel_instance`'s interaction with compensation phases
-(`abandoned` on cancel of a limbo instance, §2) is the specified
-escape hatch for the limbo case only.
+**Note on row 18 (cancel) — R3 correction.** The R2 note said the
+cancel-orphan fix was "not specified, belongs to a later gate". That
+contradicts doc B I-7 and doc A §11 item 8, which specify the fix IN this
+gate: cancel sets all non-terminal node rows → `cancelled` in the same tx
+as the instance row (doc B I-7). The R3 position: the fix IS specified in
+this gate (row 18 above); the verified defect in TODAY's code
+(`cancel_instance` touches only the instance row; `restart_recovery`
+scans only `running`/`waiting` instances) is the reason the fix exists,
+not a reason to defer it. `checkStep` today also never removes the key
+from `uncertainSteps` (verified, `check_step` `workflow.rs:3826`), and
+`cancel_instance`'s interaction with compensation phases (`abandoned` on
+cancel of a limbo instance, §2) is the specified escape hatch for the
+limbo case only.
 - **Maintenance recovery does not do any of the above either** — in
   particular it does not advance, fire timers, dispatch the outbox, or
   consume signals, exactly as startup recovery does not (§1). The only
