@@ -11,6 +11,36 @@
 //!   transaction rolls back, nothing is recorded for that version, and
 //!   startup aborts with a clear error instead of a half-migrated DB.
 //!   Re-running after fixing the cause resumes from the failed version.
+//! * Crash atomicity (NB-4): each migration is all-or-nothing.
+//!   The migration SQL and its `schema_migrations` record are applied
+//!   in a single transaction: `execute_batch(sql)`, then
+//!   `record_applied`, then `commit`, all inside one `tx`
+//!   (`run_migrations_with`). If any step fails — the SQL, the
+//!   record, or the commit — the transaction is dropped / rolled
+//!   back, so a failed migration leaves no partial schema, no
+//!   partial data, and no version record. A process killed
+//!   mid-migration is equivalent: SQLite WAL/journal recovery
+//!   discards the uncommitted transaction on next open. The
+//!   version record therefore exists if and only if the whole
+//!   migration committed; it is written in the same transaction,
+//!   never before or after it. A later run resumes from the
+//!   failed version (earlier versions are skipped by checksum
+//!   match) and applies it cleanly once the cause is fixed.
+//!   Scope: this guarantees atomicity (no half-migrated state),
+//!   not power-loss durability of the latest commit — the engine
+//!   sets `journal_mode=WAL` and leaves `synchronous` at its
+//!   SQLite default.
+//! * Migration SQL must stay transactional: only `CREATE TABLE /
+//!   INDEX`, `CREATE VIRTUAL TABLE`, `ALTER TABLE ADD COLUMN`,
+//!   `INSERT`, `UPDATE` (the kinds used by v1–v24). Never use
+//!   `VACUUM`, `PRAGMA` writes, `ATTACH`/`DETACH`, or explicit
+//!   `BEGIN`/`COMMIT`/`SAVEPOINT` inside a migration — `VACUUM`
+//!   cannot run inside a transaction, and explicit transaction
+//!   control would break the runner's single-transaction
+//!   guarantee. `schema_migrations` itself is created once, in
+//!   autocommit before any migration runs, and is idempotent
+//!   (`CREATE TABLE IF NOT EXISTS`); a crash there leaves at
+//!   most an empty version table, which re-run handles.
 //! * Idempotent re-runs: a version already recorded with a matching
 //!   checksum is skipped. A recorded version whose checksum no longer
 //!   matches the code is a startup error — applied migrations are never
@@ -6023,6 +6053,132 @@ mod tests {
                 24
             ]
         );
+    }
+
+    #[test]
+    fn failing_migration_mid_batch_rolls_back_valid_statements() {
+        // NB-4: the pre-existing failure test only fails on the FIRST
+        // statement (a syntax error), so it never proves that a valid
+        // statement earlier in the same migration is rolled back.
+        // Here the CREATE + INSERT succeed and a later statement fails.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let bad = Migration {
+            version: 25,
+            description: "NB-4 probe: valid statements then a failure",
+            sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY); \
+                  INSERT INTO nb4_probe VALUES (1); \
+                  CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY);",
+        };
+        let err = run_migrations_with(&mut conn, &[bad]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("migration v25") && msg.contains("rolled back"),
+            "unexpected error: {msg}"
+        );
+        // (a) No partial schema: the valid CREATE + INSERT are gone.
+        assert!(!table_exists(&conn, "nb4_probe").unwrap());
+        // (b) No version recorded; earlier versions untouched.
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+        );
+        // (c) Fix the SQL and re-run the FULL list: resumes from v25.
+        let good = Migration {
+            version: 25,
+            description: "NB-4 probe fixed",
+            sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY); \
+                  INSERT INTO nb4_probe VALUES (1);",
+        };
+        let mut list: Vec<Migration> = MIGRATIONS.to_vec();
+        list.push(good);
+        let applied = run_migrations_with(&mut conn, &list).unwrap();
+        assert_eq!(applied, vec![25]);
+        assert!(table_exists(&conn, "nb4_probe").unwrap());
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nb4_probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the fixed migration's row is present");
+        assert_eq!(
+            applied_versions(&conn).unwrap(),
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
+                25
+            ]
+        );
+        // Success half, for the record-ordering claim: the recorded
+        // checksum matches the applied SQL.
+        let recorded: String = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = 25",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, checksum(&good));
+        // And re-running is a no-op.
+        assert!(run_migrations_with(&mut conn, &list).unwrap().is_empty());
+    }
+
+    #[test]
+    fn record_failure_rolls_back_the_migration_schema() {
+        // NB-4: force `record_applied` to fail by pre-creating
+        // `schema_migrations` with an extra NOT NULL column that has no
+        // default, so the runner's INSERT violates the constraint. The
+        // migration SQL itself is valid — it must still be rolled back.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                probe TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let m = Migration {
+            version: 25,
+            description: "NB-4 probe: record step fails",
+            sql: "CREATE TABLE nb4_record_probe (id INTEGER PRIMARY KEY);",
+        };
+        let err = run_migrations_with(&mut conn, &[m]).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to record"),
+            "unexpected error: {err}"
+        );
+        assert!(!table_exists(&conn, "nb4_record_probe").unwrap());
+        assert!(applied_versions(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn version_record_is_visible_only_on_commit() {
+        // Direct proof of the ordering claim: `record_applied` writes
+        // inside the transaction, so dropping the tx without commit
+        // leaves no record even though the INSERT succeeded.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let m = Migration {
+            version: 25,
+            description: "NB-4 probe",
+            sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY);",
+        };
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            record_applied(&tx, &m).unwrap();
+            // No commit: `tx` drops here and rolls back.
+        }
+        assert!(applied_versions(&conn).unwrap().is_empty());
+        assert!(!table_exists(&conn, "nb4_probe").unwrap());
     }
 
     #[test]
