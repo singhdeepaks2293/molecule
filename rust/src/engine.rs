@@ -391,6 +391,12 @@ impl Engine {
         // than 24 h, are deleted and audited as a count.
         crate::relay::orphan_sweep(&conn, data_dir);
 
+        // Issue #21: prune a stale local-worker `relays` row left by
+        // a previous engine process (best-effort, never aborts
+        // startup) — the worker is a child of the engine process,
+        // so a surviving row can only describe a dead launch.
+        crate::relay::prune_stale_local_node_row(&conn);
+
         Ok(Self {
             conn,
             dek,

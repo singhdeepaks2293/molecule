@@ -135,6 +135,14 @@ pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
 ];
 pub const MAX_ADVERTISEMENT_BYTES: usize = 4096;
 
+/// The local worker's `relays` row (issue #21): a fixed id, so
+/// `relay.node.get` can address it without knowing a launch. It can
+/// never collide with a registered node id (`new_id("node")` is
+/// `node_<uuid>`), and the worker's own events already use "local"
+/// as its relayNodeId.
+pub const LOCAL_RELAY_NODE_ID: &str = "local";
+pub const LOCAL_RELAY_NODE_NAME: &str = "Local Relay Worker";
+
 /// The running worker's validated capability advertisement, scoped
 /// to its launch (stored on the [`RelayChild`]).
 #[derive(Clone, Debug, Default)]
@@ -767,6 +775,10 @@ struct RelayChild {
     /// The last malformed-advertisement error, if any (the last good
     /// advertisement is kept, never cleared silently).
     advertised_error: Option<String>,
+    /// Per-launch nonce (issue #21): fresh per spawn, stored as the
+    /// local `relays` row's `identity_ref` — a restart is observable
+    /// as a NEW launch, never an inherited row.
+    launch_id: String,
 }
 
 impl RelayChild {
@@ -896,6 +908,9 @@ impl RelaySupervisor {
                     "relay worker stopped by the supervisor",
                 );
             }
+            // Issue #21: the local row describes a LIVE worker only
+            // — it must not outlive the launch it describes.
+            local_node_delete(engine);
         }
         self.healthy_since = None;
     }
@@ -1253,6 +1268,10 @@ fn try_spawn(engine: &Engine, sup: &mut RelaySupervisor) -> Result<RelayChild, S
         seq: 0,
         advertised_capabilities: None,
         advertised_error: None,
+        // Fresh per spawn (issue #21): the local `relays` row's
+        // identity_ref, so a restart is a new launch, never an
+        // inherited row.
+        launch_id: crypto::new_uuid(),
     };
     loop {
         match rel.reader.read_line(deadline) {
@@ -1308,6 +1327,13 @@ impl RelaySupervisor {
                             if since.elapsed().as_secs() > RESTART_BUDGET_RESET_SECS {
                                 self.restarts_used = 0;
                             }
+                        }
+                        // Issue #21: refresh the local `relays` row
+                        // for this launch (idempotent upsert — the
+                        // advertisement cannot change within a
+                        // launch; the heartbeat time can).
+                        if let Some(c) = self.child.as_ref() {
+                            local_node_upsert(engine, c);
                         }
                         self.status = SupervisorStatus::Ready;
                         return Ok(());
@@ -1378,6 +1404,13 @@ impl RelaySupervisor {
                     self.child = Some(child);
                     self.status = SupervisorStatus::Ready;
                     self.healthy_since = Some(Instant::now());
+                    // Issue #21: (re)create the local `relays` row
+                    // for this launch — a restart replaces it (new
+                    // launch nonce, new version, new advertisement),
+                    // never inherits the previous launch's row.
+                    if let Some(c) = self.child.as_ref() {
+                        local_node_upsert(engine, c);
+                    }
                     let _ = emit_relay_event_as_core(
                         &engine.conn,
                         event,
@@ -5053,6 +5086,108 @@ pub fn rpc_group_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiErr
 // Nodes (`relays` table)
 // ---------------------------------------------------------------------------
 
+/// Format a monotonic `Instant` as an RFC3339 timestamp (the DB
+/// stores heartbeat times as text). Approximate by construction —
+/// it is derived from wall-clock now minus the elapsed time.
+fn instant_to_rfc3339(t: std::time::Instant) -> String {
+    let dt = chrono::Utc::now()
+        - chrono::Duration::from_std(t.elapsed()).unwrap_or(chrono::Duration::zero());
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The local worker's `relays` row (issue #21) — identity and
+/// lifecycle, enforced here in one place:
+///
+/// * id is the fixed sentinel [`LOCAL_RELAY_NODE_ID`] — the row is
+///   addressable as `relay.node.get` nodeId "local" without knowing
+///   a launch, and it can never collide with a registered node;
+/// * `group_id` is [`worker_relay_group()`] ("rg-lab" by default) —
+///   the envelope group the worker belongs to, not a rollout group;
+/// * `identity_ref` is the launch nonce ([`RelayChild::launch_id`]),
+///   fresh per spawn — a restart REPLACES the row (new nonce, new
+///   version, new advertisement), never inherits the previous
+///   launch's capabilities;
+/// * `state` is 'enrolled' while the worker is alive; the row's
+///   EXISTENCE is what means "live" — it is deleted when the worker
+///   stops ([`local_node_delete`]), and any leftover from a dead
+///   engine process is pruned at engine startup
+///   ([`prune_stale_local_node_row`]);
+/// * `version` / `capabilities_json` come from the CURRENT launch's
+///   validated advertisement only — never carried across a launch;
+/// * the node read path additionally refuses to show the row when
+///   the worker is not currently alive ([`local_worker_running`]),
+///   so a worker that died between submits never looks live.
+///
+/// Best-effort: the worker is usable without the row (`relay.health`
+/// still surfaces the advertisement); a failure is audited, never
+/// silent, and never fails the spawn or the submit.
+fn local_node_upsert(engine: &Engine, child: &RelayChild) {
+    let (version, capabilities_json) = match &child.advertised_capabilities {
+        Some(ad) => (
+            ad.worker_version.clone().unwrap_or_default(),
+            Some(ad.to_json().to_string()),
+        ),
+        None => (String::new(), None),
+    };
+    let now = now_str();
+    let heartbeat_at = instant_to_rfc3339(child.last_heartbeat);
+    let res = engine.conn.execute(
+        "INSERT INTO relays(id, group_id, display_name, identity_ref, state, version, last_heartbeat_at, capabilities_json, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, 'enrolled', ?5, ?6, ?7, ?8, ?9, ?8, ?9) ON CONFLICT(id) DO UPDATE SET group_id = excluded.group_id, display_name = excluded.display_name, identity_ref = excluded.identity_ref, state = 'enrolled', version = excluded.version, last_heartbeat_at = excluded.last_heartbeat_at, capabilities_json = excluded.capabilities_json, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        params![LOCAL_RELAY_NODE_ID, worker_relay_group(), LOCAL_RELAY_NODE_NAME, child.launch_id, version, heartbeat_at, capabilities_json, RELAY_ACTOR_ID, now],
+    );
+    if let Err(e) = res {
+        let _ = engine.audit(
+            RELAY_ACTOR_ID,
+            "relay.local_node.upsert_failed",
+            LOCAL_RELAY_NODE_ID,
+            "denied",
+            &format!("local relay node row upsert failed: {e}"),
+        );
+    }
+}
+
+/// Delete the local worker's `relays` row (worker stopped).
+/// Best-effort — a failure is audited, never fatal to the stop path.
+fn local_node_delete(engine: &Engine) {
+    if let Err(e) = engine.conn.execute(
+        "DELETE FROM relays WHERE id = ?1",
+        params![LOCAL_RELAY_NODE_ID],
+    ) {
+        let _ = engine.audit(
+            RELAY_ACTOR_ID,
+            "relay.local_node.delete_failed",
+            LOCAL_RELAY_NODE_ID,
+            "denied",
+            &format!("local relay node row delete failed: {e}"),
+        );
+    }
+}
+
+/// Prune a stale local-worker row left by a previous engine process
+/// (engine start; issue #21). The worker is a child of the engine
+/// process, so a row surviving an engine restart can only describe
+/// a dead launch. Best-effort, never aborts startup.
+pub fn prune_stale_local_node_row(conn: &Connection) {
+    let _ = conn.execute(
+        "DELETE FROM relays WHERE id = ?1",
+        params![LOCAL_RELAY_NODE_ID],
+    );
+}
+
+/// True when the local worker child process is currently alive.
+/// Used by the node read path so a worker that died between
+/// submits never looks live through `relay.node.get` / `list`.
+/// No caller of the node read path holds the supervisor lock (the
+/// supervisor locks are scoped blocks in submit / run / health),
+/// so locking it here cannot deadlock.
+fn local_worker_running(engine: &Engine) -> bool {
+    let mut sup = match engine.relay.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    sup.child_alive()
+}
+
 /// The GIVEN `RelayNode` shape. There is no per-node capability
 /// column in v18, so `capabilities` is always the empty list (never
 /// invented); a node's last heartbeat is null until it checks in.
@@ -5082,8 +5217,9 @@ fn node_public_json(
         // object platform -> capability list, flattened here to the
         // sorted unique capability list the RelayNode contract
         // carries. Empty only when nothing has ever been advertised
-        // — never invented. (The local worker has no relays row, so
-        // its advertisement is surfaced via relay.health instead.)
+        // — never invented. (The local worker's row is auto-created
+        // on spawn — issue #21 — so its advertisement is surfaced
+        // here as well as via relay.health.)
         "capabilities": flatten_capabilities_json(capabilities_json.as_deref()),
         "createdAt": created_at,
     })
@@ -5115,7 +5251,7 @@ fn flatten_capabilities_json(raw: Option<&str>) -> Value {
 }
 
 fn load_node(engine: &Engine, node_id: &str) -> Result<Value, ApiError> {
-    engine
+    let row = engine
         .conn
         .query_row(
             "SELECT id, display_name, state, group_id, last_heartbeat_at, version, created_at, capabilities_json FROM relays WHERE id = ?1",
@@ -5134,8 +5270,23 @@ fn load_node(engine: &Engine, node_id: &str) -> Result<Value, ApiError> {
             },
         )
         .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::validation(format!("Relay node not found: {node_id}")))
+        .map_err(ApiError::from)?;
+    let row = match row {
+        Some(v) => v,
+        None => {
+            return Err(ApiError::validation(format!(
+                "Relay node not found: {node_id}"
+            )))
+        }
+    };
+    // Issue #21: the local row describes a LIVE worker only — a
+    // worker that died between submits must not look live.
+    if node_id == LOCAL_RELAY_NODE_ID && !local_worker_running(engine) {
+        return Err(ApiError::validation(format!(
+            "Relay node not found: {node_id}"
+        )));
+    }
+    Ok(row)
 }
 
 /// `relay.node.register` — Admin only. The node starts `enrolled`
@@ -5213,8 +5364,19 @@ pub fn rpc_node_list(engine: &Engine, params: &Value) -> Result<Value, ApiError>
         })
         .map_err(ApiError::from)?;
     let mut out: Vec<Value> = Vec::new();
+    // Issue #21: the local row describes a LIVE worker only — skip
+    // it when the worker is not currently alive (checked lazily,
+    // once, only when a local row is actually present).
+    let mut local_running: Option<bool> = None;
     for r in rows {
-        out.push(r.map_err(ApiError::from)?);
+        let v = r.map_err(ApiError::from)?;
+        if v["id"].as_str() == Some(LOCAL_RELAY_NODE_ID) {
+            let running = *local_running.get_or_insert_with(|| local_worker_running(engine));
+            if !running {
+                continue;
+            }
+        }
+        out.push(v);
     }
     Ok(Value::Array(out))
 }
@@ -5234,6 +5396,15 @@ fn set_node_state(
     event_type: &str,
     action: &str,
 ) -> Result<Value, ApiError> {
+    // Issue #21: the local worker node is supervisor-managed — its
+    // lifecycle is the worker's lifecycle, so an admin suspend or
+    // revoke would be silently undone at the next spawn. Refuse
+    // rather than pretend.
+    if node_id == LOCAL_RELAY_NODE_ID {
+        return Err(ApiError::validation(
+            "the local relay worker node is managed by the supervisor and cannot be suspended or revoked",
+        ));
+    }
     let current: String = engine
         .conn
         .query_row(

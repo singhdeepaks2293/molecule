@@ -2834,6 +2834,200 @@ fn fortios_node_capabilities_from_stored_advertisement() {
 }
 
 #[test]
+fn local_worker_node_row_lifecycle() {
+    // Issue #21: the local worker's `relays` row is auto-created on
+    // spawn (id "local"), replaced on restart (new launch nonce),
+    // and never looks live once the worker is dead. The launch
+    // nonce itself is not in the public RelayNode shape, so the
+    // replacement is asserted via a direct DB read.
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+
+    // No worker has spawned yet: no local row anywhere.
+    let (code, msg) = rpc.err(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("not found"), "unexpected message: {msg}");
+    let list = rpc.ok("relay.node.list", json!({"sessionId": admin}));
+    assert!(list.as_array().unwrap().iter().all(|n| n["id"] != "local"));
+
+    // A job spawns the worker — the row appears with the CURRENT
+    // launch's validated advertisement.
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-local-01", "10.0.99.71");
+    let job = submit_inventory(&mut rpc, &admin, &lab, "local-1-a");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(got["name"], "Local Relay Worker");
+    assert_eq!(got["state"], "enrolled");
+    assert_eq!(got["groupId"], "rg-lab");
+    assert_eq!(got["version"], "0.1.0-fake");
+    assert_eq!(
+        got["capabilities"],
+        json!([
+            "config.backup",
+            "config.diff",
+            "config.fetch",
+            "inventory.collect",
+            "precheck.run"
+        ])
+    );
+    assert!(got["lastHeartbeat"].is_string());
+    let list = rpc.ok("relay.node.list", json!({"sessionId": admin}));
+    assert!(list.as_array().unwrap().iter().any(|n| n["id"] == "local"));
+    let db = rpc.db();
+    let launch_a: String = db
+        .query_row(
+            "SELECT identity_ref FROM relays WHERE id = 'local'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!launch_a.is_empty());
+    drop(db);
+
+    // Kill the worker process (crash simulation): the row must stop
+    // looking live WITHOUT any intervening submit.
+    let health = rpc.ok("relay.health", json!({"sessionId": admin}));
+    let pid = health["worker"]["pid"].as_i64().unwrap();
+    assert!(pid > 0);
+    let status = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // Poll node.get itself until the engine sees the death (bounded
+    // — the read-path guard reaps the child via try_wait, so this is
+    // the behaviour under test, not a timing assumption; api() is
+    // used, not err(), because node.get legitimately succeeds until
+    // the death lands). Note relay.health still reports the worker
+    // "running" until the next submit notices the death —
+    // pre-existing supervisor behaviour, out of scope for #21.
+    let mut dead = false;
+    for _ in 0..50 {
+        if rpc
+            .api(
+                "relay.node.get",
+                json!({"sessionId": admin, "nodeId": "local"}),
+            )
+            .is_err()
+        {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        dead,
+        "local row still looks live after the worker was killed"
+    );
+    let list = rpc.ok("relay.node.list", json!({"sessionId": admin}));
+    assert!(list.as_array().unwrap().iter().all(|n| n["id"] != "local"));
+
+    // The next submit restarts the worker — the row is REPLACED
+    // (new launch nonce), never inherited.
+    let job = submit_inventory(&mut rpc, &admin, &lab, "local-1-b");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null());
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(got["state"], "enrolled");
+    assert_eq!(got["version"], "0.1.0-fake");
+    assert_eq!(
+        got["capabilities"],
+        json!([
+            "config.backup",
+            "config.diff",
+            "config.fetch",
+            "inventory.collect",
+            "precheck.run"
+        ])
+    );
+    let db = rpc.db();
+    let launch_b: String = db
+        .query_row(
+            "SELECT identity_ref FROM relays WHERE id = 'local'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(db);
+    assert_ne!(
+        launch_a, launch_b,
+        "restart must replace the row, not inherit it"
+    );
+
+    // The local node is supervisor-managed: admin suspend/revoke
+    // are refused, not silently undone at the next spawn.
+    let (code, msg) = rpc.err(
+        "relay.node.suspend",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("managed by the supervisor"),
+        "unexpected message: {msg}"
+    );
+    let (code, msg) = rpc.err(
+        "relay.node.revoke",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("managed by the supervisor"),
+        "unexpected message: {msg}"
+    );
+    let got = rpc.ok(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(got["state"], "enrolled");
+}
+
+#[test]
+fn local_worker_node_row_pruned_on_engine_restart() {
+    // Issue #21: a "local" row surviving an engine restart can only
+    // describe a dead launch — startup prunes it before any spawn.
+    let mut rpc = Rpc::new();
+    let (_admin, _op, _appr, _ro) = rpc.users();
+
+    // Plant a stale leftover row directly in the DB.
+    let db = rpc.db();
+    db.execute(
+        "INSERT INTO relays(id, group_id, display_name, identity_ref, state, version, last_heartbeat_at, capabilities_json, created_by, created_at, updated_by, updated_at) VALUES ('local', 'rg-lab', 'Local Relay Worker', 'stale-launch', 'enrolled', '0.0.0-old', '2020-01-01T00:00:00Z', '{\"ios-xe\": [\"inventory.collect\"]}', 'system:relay', '2020-01-01T00:00:00Z', 'system:relay', '2020-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    rpc.restart();
+    let admin = rpc.login_as("admin");
+
+    // Pruned at startup, before any worker spawn.
+    let (code, _) = rpc.err(
+        "relay.node.get",
+        json!({"sessionId": admin, "nodeId": "local"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let db = rpc.db();
+    let n: i64 = db
+        .query_row("SELECT COUNT(*) FROM relays WHERE id = 'local'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
 fn fortios_malformed_facts_fail_closed() {
     // A three-layer object with an unknown schema_version is not a
     // usable snapshot — same fail-closed path as ios-xe, distinct

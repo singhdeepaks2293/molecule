@@ -381,17 +381,28 @@ advertisement is stored in `relays.capabilities_json` (v21,
 nullable; nothing writes it in v0 — it is the Step 19 remote
 surface) and `relay.node.get` flattens it to the sorted unique
 capability list the `RelayNode` contract carries (null /
-unparseable → `[]`, never invented). The local worker has no
-`relays` row, so its advertisement is surfaced via
-`relay.health` only (`worker.workerVersion`,
-`worker.capabilities` as the platform → list map — the map
-preserves per-platform attribution, unlike the flat node
-list — and `worker.advertisementError`). Group rule: a relay
-group served by several workers aggregates by INTERSECTION
-(fail-closed); union would re-create the misleading-job
-symptom the advertisement exists to prevent, via envelope
-check 5. (Implemented 2026-12-04; verified by the fortios
-engine tests and the §14.3 live test.)
+unparseable → `[]`, never invented). The local worker's row is
+auto-created on spawn (issue #21): id `"local"`, group the
+worker's envelope group ("rg-lab" by default), `identity_ref`
+the per-launch nonce, state 'enrolled' while alive. A restart
+replaces the row (new nonce, new version, new advertisement),
+never inherits the previous launch's capabilities; the row is
+deleted when the worker stops, any leftover from a dead engine
+process is pruned at engine startup, and `relay.node.get` /
+`list` refuse to show it when the worker is not currently
+alive — so the row describes a LIVE worker only. The
+advertisement is also surfaced via `relay.health`
+(`worker.workerVersion`, `worker.capabilities` as the platform
+→ list map — the map preserves per-platform attribution, unlike
+the flat node list — and `worker.advertisementError`). The local
+node is supervisor-managed: admin suspend/revoke of id "local"
+is refused rather than silently undone at the next spawn. Group
+rule: a relay group served by several workers aggregates by
+INTERSECTION (fail-closed); union would re-create the
+misleading-job symptom the advertisement exists to prevent, via
+envelope check 5. (Implemented 2026-12-04; verified by the
+fortios engine tests and the §14.3 live test. Local row:
+issue #21, implemented 2026-12-04.)
 
 ### 2.3 Timeouts — PROPOSED numbers (justify or revise in Step 16)
 
