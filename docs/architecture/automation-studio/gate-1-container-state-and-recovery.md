@@ -2,7 +2,7 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -15,12 +15,14 @@
 > committed and pushed 2026-12-04).
 > R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
-> tree verified clean at R4 start (`git status --short` empty).
+> R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
+> tree verified clean at R5 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §2 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `1598b64` —
-> the range contains only the three documentation commits `f9aa7d1`,
-> `ef6ca6e`, and `1598b64` (verified by `git log e4f0f99..1598b64`), so the file:line
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` —
+> the range contains only the four documentation commits `f9aa7d1`,
+> `ef6ca6e`, `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line
 > evidence stands. The R1 claim that the five documents were "uncommitted
 > working-tree files" with "no commit or push" is corrected here: R1 was
 > committed as `f9aa7d1` and pushed. The R2 claim that the five documents
@@ -29,8 +31,10 @@
 > 2026-12-04. The R3 claim that the five documents were "uncommitted
 > working-tree changes" with "no commit or push" is likewise corrected
 > here: R3 was committed as `1598b64` and pushed 2026-12-04. The R4
-> revisions in this file are uncommitted working-tree changes; no commit
-> or push was made by R4.
+> claim that the five documents were "uncommitted working-tree changes"
+> with "no commit or push" is likewise corrected here: R4 was committed
+> as `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
+> uncommitted working-tree changes; no commit or push was made by R5.
 > **Verified vs proposed:** §2 (including §2.9, added in R1, §2.10, added
 > in R2, and §2.11, added in R3) records behaviour **verified** against
 > the code at `e4f0f99`, with file:line evidence; everything in §3 onward
@@ -40,12 +44,14 @@
 > **(R1)** where they first appear; R2 normative decisions are labelled
 > **(R2)** where they first appear; R3 normative decisions are labelled
 > **(R3)** where they first appear; R4 normative decisions are labelled
-> **(R4)** where they first appear. §2.12, added in R4, records the R4
-> correction record.
+> **(R4)** where they first appear. R5 records the owner approval of OD-20
+> and OD-21 (doc E) and corrects the R4 metadata. §2.12, added in R4,
+> records the R4 correction record; the R5 metadata correction is recorded
+> there.
 > This document was written read-only against the repo tree: no source file,
-> migration, database, or dependency was modified. The R4 revisions in this
-> file are uncommitted working-tree changes; the R3 documents are committed
-> at `1598b64`.
+> migration, database, or dependency was modified. The R5 revisions in this
+> file are uncommitted working-tree changes; the R4 documents are committed
+> at `08435a3`.
 >
 > Conventions: field names are quoted exactly as they appear in code or stored
 > JSON. The engine's JSON-RPC surface uses camelCase (`definitionId`,
@@ -99,10 +105,10 @@ are approved.
 ## 2. Verified current state — what the engine actually does today
 
 This section is evidence, not design. Every statement was verified against
-HEAD `229db2f` (schema v24) at R0, and the R4 re-inspection at `1598b64`
+HEAD `229db2f` (schema v24) at R0, and the R4 re-inspection at `1598b64` and the R5 inspection at `08435a3`
 confirmed no engine code changed between the two (the range contains only
-the three documentation commits `f9aa7d1`, `ef6ca6e`, and `1598b64` —
-`git log e4f0f99..1598b64`), so the line numbers stand. Line numbers are for that
+the four documentation commits `f9aa7d1`, `ef6ca6e`, `1598b64`, and `08435a3` —
+`git log e4f0f99..08435a3`), so the line numbers stand. Line numbers are for that
 HEAD; Phase 1 moved many of them relative to the December 4 readiness
 snapshot.
 
@@ -110,9 +116,9 @@ snapshot.
 
 | Item | Value |
 |---|---|
-| Branch / HEAD | `main` / `1598b64` "Automation Studio Gate 1 Revision 3 (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`) |
-| Parent | `ef6ca6e` (R2 revision; the R1 parent was `f9aa7d1`, the R0 parent was `d078154`, #15 seed-workflow fix) |
-| Working tree | Clean before and after inspection (R4: `git status --short` empty at R4 start; the R4 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only) |
+| Branch / HEAD | `main` / `08435a3` "Automation Studio Gate 1 Revision 4 (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`; R5 inspection at `08435a3`) |
+| Parent | `1598b64` (R3 revision; the R2 parent was `ef6ca6e`, the R1 parent was `f9aa7d1`, the R0 parent was `d078154`, #15 seed-workflow fix) |
+| Working tree | Clean before and after inspection (R5: `git status --short` empty at R5 start; the R5 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only) |
 | Schema version | v24 (`MIGRATIONS` max; `latest_version()`, `rust/src/migrations.rs:4266`); v23 has no migration (reserved for issue #9) |
 | Workflow engine | `rust/src/workflow.rs`, 5,084 lines; `rust/src/secret_scan.rs`, 394 lines (new in Phase 1) |
 | Methods / events / tables | 416 JSON-RPC methods, 424 event types, 122 tables |
@@ -121,7 +127,7 @@ snapshot.
 Nothing has changed in the ENGINE code since Phase 1: HEAD, tree, and
 migration sequence are exactly as the Phase 1 verification report recorded
 them, and the only commits since Phase 1 are the Gate 1 documentation
-commits (`e4f0f99`, `f9aa7d1`, `ef6ca6e`, `1598b64` — no source, migration, or
+commits (`e4f0f99`, `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3` — no source, migration, or
 database change in any of them).
 
 ### 2.2 The execution model today: flat, linear, three transactions per step
@@ -723,7 +729,7 @@ R4 re-inspected the tree at `1598b64` (HEAD, branch `main`, schema v24,
 tree clean at R4 start). No engine code changed between `ef6ca6e` and
 `1598b64` (only the R3 documentation commit), so all R0/R1/R2/R3
 file:line evidence stands. R4 is a documentation correction only.
-**Correction A — waiting compensation prohibited in v1 (OD-20, BLOCKING,
+**Correction A — waiting compensation prohibited in v1 (OD-20, BLOCKING in R4 — APPROVED in R5,
 §4.6, §11 item 19):** `wait.signal`, `wait.timer`, and `wait.window` are
 refused in the compensation list at validation time (`VALIDATION_FAILED`
 naming the step key; definition not saved); at dispatch a `Waiting`
@@ -737,7 +743,7 @@ wait mechanism applies" — withdrawn, because every wait consumer assumes
 a non-terminal forward-waiting instance (workflow.rs:2314-2316,
 :3060-3066, :3569-3577, :3843-3862).
 **Correction B — maintenance token transport is an inherited
-file-descriptor pipe (OD-21, BLOCKING, §7.1, §11 item 20):** env-var
+file-descriptor pipe (OD-21, BLOCKING in R4 — APPROVED in R5, §7.1, §11 item 20):** env-var
 transport is REJECTED for the token. Main creates a pipe at engine spawn,
 passes the read end as an extra stdio fd (fd 3), writes the 32-byte
 CSPRNG token once, and closes its write end; the engine reads fd 3 at
@@ -758,7 +764,12 @@ the actual DAG; cancel-of-limbo is an ordinary forward cancel, not a
 rule-2a transition; `not_started` is initial, not terminal.
 **Metadata (R4):** R3 was committed as `1598b64` and pushed 2026-12-04;
 the R4 revisions in this file are uncommitted working-tree changes; no
-commit or push was made by R4. R4 is not approved by this revision.
+commit or push was made by R4. **Correction (R5):** R4 was committed as
+`08435a3` and pushed 2026-12-04, so the R4 revisions are no longer
+uncommitted working-tree changes; the R5 revisions in this file are
+uncommitted working-tree changes and no commit or push was made by R5.
+R5 approves OD-20 and OD-21 (doc E); it does not approve the R4 revision
+as a whole.
 
 ## 3. Architectural objectives — how this design meets them
 
@@ -1027,13 +1038,16 @@ is expressed with the existing primitives plus one rule:
   `not_started` | `pending` | `running` | `completed` | `partial` |
   `failed` | `needs_intervention` | `abandoned`. `not_started` = not
   failed, or failed with an empty compensation list; `pending` = failure
-  occurred but compensation has not begun (the discovered limbo: instance
-  `running` + exhausted failed step + no failed transition — §2.9);
+  occurred but compensation has not begun (instance already `failed`;
+  a pre-failure limbo instance is still `running` and is NOT `pending` —
+  recovery completes it INTO `pending` in one tx, doc D §3 step 5);
   `running` = executing; `completed` = all steps completed; `partial` =
   ≥1 step failed/refused; `failed` = the phase itself could not run
   (definition unavailable); `needs_intervention` = recovery found an
-  inconsistency it cannot resume automatically (e.g. a compensation node
-  is `state-check`, or the definition is missing); `abandoned` = the
+  inconsistency it cannot resume automatically (e.g. missing definition
+  version, corrupt node rows, or phase/node mismatch — a `state-check`
+  compensation node is NOT a trigger: it is operator-resolved via
+  `checkStep`, doc D §3 step 6); `abandoned` = the
   operator abandoned it via the new proposed RPC
   `workflow.abandon_compensation` (`workflow:manage`) or via cancel of a
   limbo instance (an ordinary forward cancel of a still-running instance —
@@ -1060,7 +1074,7 @@ is expressed with the existing primitives plus one rule:
   compensation step completion — activating the event type registered at
   `migrations.rs:2449` but never emitted today (§2.9).
 - **Compensation ordering and waiting prohibition (R4 — OD-20,
-  BLOCKING; replaces the R1/R3 "waits" wording):** compensation executes
+  APPROVED in R5 — PROJECT OWNER DECISION; replaces the R1/R3 "waits" wording):** compensation executes
   in **compensation-list declaration order** (author-controlled; current
   behaviour kept — not reverse order). **Waiting compensation is
   PROHIBITED in v1.** (1) Validation-time refusal: `validate_steps`
@@ -1440,8 +1454,8 @@ corrected in R3: **no engine-side caller check exists** (verified:
 `main.rs` performs no authentication; dispatch receives no caller
 identity — §2.11), so the boundary is enforced by (a) Electron main as
 sole holder of the engine's stdio handles, (b) a per-launch maintenance
-token (OD-18; R4: delivered via an inherited file-descriptor pipe,
-never via environment — §7.1, OD-21) that the engine verifies in memory
+token (OD-18; R4: delivered via an inherited pipe — POSIX fd 3,
+Windows inherited handle — never via environment; §7.1, OD-21) that the engine verifies in memory
 and that the renderer/preload/HTTP paths never receive, and (c) the HTTP proxy
 refusing `workflow.recover` by method name. The on-demand path is
 user-authorized (logged-in Admin session; audit actor is the Admin's user
@@ -1515,7 +1529,7 @@ above.
 | Maintenance principal (`system:maintenance`) for ordinary admin operations | NO | — | `system:maintenance` holds exactly `workflow:recover` and nothing else; it cannot call `workflow.advance`, `users.*`, `audit.*`, or any other method |
 
 **The maintenance token mechanism (OD-18; transport corrected in R4 —
-OD-21, BLOCKING).** At engine spawn, Electron main generates a random
+OD-21, APPROVED in R5).** At engine spawn, Electron main generates a random
 32-byte token (CSPRNG) and delivers it to the child engine process
 through an **inherited file descriptor / pipe — never via environment,
 never via a file, never via IPC, never to the renderer**. Mechanism:
@@ -1550,6 +1564,157 @@ before forwarding (return 403, no engine call). Both denials are future
 implementation work (today the proxy forwards everything and main
 forwards everything); the acceptance tests in §11 prove them.
 
+**Maintenance token transport contract (R5, Correction A — OD-21).**
+The R4 "inherited fd/pipe" description is the POSIX form of the
+contract; this subsection states the exact contract for both supported
+platforms. The security model is unchanged from R4 (OD-21 approved):
+one 32-byte CSPRNG token, one engine lifetime, memory only, never via
+environment, never written to a file or SQLite, never exposed to the
+renderer/preload/HTTP clients/relay workers/logs/audit records/events/
+RPC responses, verified with a constant-time comparison, authorizing
+only `workflow.recover` under `workflow:recover`, invalidated when the
+engine process exits, regenerated for every new engine process. No new
+authentication framework, cryptographic protocol, or security subsystem
+is introduced. The R4 threat model and residual risks below are
+retained unchanged.
+
+**POSIX transport contract — exact lifecycle.** "fd 3" below is the
+POSIX form: stdin is 0, stdout is 1, stderr is 2, and the token pipe's
+read end is passed explicitly as fd 3 by the spawn configuration — it
+is a documented startup contract, not a number the engine guesses.
+
+1. **Mint.** Electron main generates the token — 32 bytes from a
+   CSPRNG — at engine spawn time, before spawning the engine. One
+   token per spawn; a fresh spawn mints a fresh token.
+2. **Create.** Main creates a dedicated anonymous pipe used for
+   nothing but this token. Both ends are created close-on-exec
+   (`O_CLOEXEC` where available, otherwise `FD_CLOEXEC` set
+   immediately after creation), so no other spawn from main inherits
+   either end by accident.
+3. **Inherit.** The read end is inherited by the Rust engine as fd 3,
+   arranged explicitly in the spawn configuration. No other descriptor
+   is inherited for this purpose, and the write end is never inherited
+   by the engine.
+4. **Write once.** Main writes exactly 32 bytes, exactly once, to the
+   write end. There is no second write and no second token for the
+   same launch.
+5. **Close the write end.** Main closes its write end immediately
+   after the write, and closes its own copy of the read end
+   immediately after spawn. Closing the write end is what lets the
+   engine observe end-of-file after the 32 bytes.
+6. **Read exactly 32 bytes.** At startup, before serving any RPC, the
+   engine reads fd 3 in a loop until exactly 32 bytes have been
+   accumulated. A short read is retried, not treated as the token; an
+   interrupted read is retried. After the 32nd byte the engine
+   performs a bounded read expecting end-of-file: any additional byte
+   is a malformed / duplicate delivery, not a second token.
+7. **Close immediately after reading.** The engine closes fd 3
+   immediately after the 32 bytes are read — before spawning any child
+   process (including Python relay workers) and before serving RPCs.
+8. **Memory only.** The token is retained in engine memory only. It is
+   never written to a file or SQLite, never logged, never returned in
+   any RPC response, never included in an audit row or event payload,
+   and never copied into any child process's environment.
+9. **No re-sharing to children.** The engine does not pass fd 3 — or
+   the token — to Python relay workers or any other child process.
+   Relay-worker spawns use close-on-exec / an explicit descriptor
+   list, and fd 3 is already closed before any spawn, so there is
+   nothing for a child to inherit.
+10. **Fail closed.** Startup aborts — before any RPC is served and
+    before maintenance authority is established — if fd 3 is missing
+    (not inherited), malformed (extra bytes after the 32nd), truncated
+    (end-of-file before 32 bytes), unreadable, or any read errors. The
+    failure is reported to main without token material (exit status /
+    stderr, no token bytes). There is no retry of delivery to the same
+    engine process and no fallback transport: a fresh spawn mints a
+    fresh token and repeats the lifecycle from step 1.
+
+**Descriptor ownership and cleanup (POSIX).** Main owns the write end
+and its own copy of the read end from creation until it closes them
+(steps 2–5). The engine owns the inherited read end from spawn until
+it closes it (steps 6–7). If the engine fails to start or exits
+without reading, main still closes the write end (the 32 bytes fit the
+pipe buffer, so the single write does not block on a non-reading
+engine) and does not re-deliver; cleanup is closing both ends, never
+reusing the pipe or the token for another spawn. **Inheritance is a
+delivery mechanism, not a security proof:** a descriptor proves only
+how it arrived, not that no other process holds a copy — the contract
+therefore never assumes a descriptor remains protected merely because
+it was originally inherited. The passive-observation protection comes
+from the token never entering the environment, a file, a log, or a
+child process — not from the descriptor being secret — and active
+same-UID attack (ptrace, `/proc/<pid>/mem`, `/proc/<pid>/fd`) remains
+excluded, per the threat model below.
+
+**Windows transport contract.** A Windows `HANDLE` is not
+automatically equivalent to a POSIX file descriptor: handle values are
+process-local, inheritance is opt-in per handle, and the child must be
+created with inheritance enabled — none of the POSIX fd numbering
+(fd 3) applies on Windows. The Windows contract delivers the same
+security guarantees through native Windows mechanisms:
+
+1. **Create.** Electron main creates a dedicated anonymous pipe (or an
+   equivalent secure inherited-handle mechanism) used for nothing but
+   this token. Only the read end is made inheritable; the write end is
+   not inheritable.
+2. **Spawn with an explicit inherit list.** Main creates the engine
+   process with handle inheritance enabled for the intended read
+   handle only (an explicit inheritance list naming exactly that
+   handle), so unrelated handles are not inherited unnecessarily.
+   No other handle is inherited for this purpose.
+3. **Pass the handle through a documented startup contract.** The
+   engine obtains the inherited read handle through the startup
+   contract: main conveys the handle's identifier (a handle value
+   only — never token bytes) as a documented startup parameter, and
+   the Rust engine reads the token from that inherited handle at
+   startup, before serving any RPC. The token itself is never copied
+   into command-line arguments or environment variables, in either
+   direction. The exact spelling of the startup parameter is a Phase 2
+   implementation detail fixed by that contract; what this contract
+   fixes is the interface and the responsibility boundary — main
+   creates and passes the handle, the engine obtains and reads it,
+   neither side invents a second channel.
+4. **Read exactly 32 bytes.** The engine reads the handle in a loop
+   until exactly 32 bytes have been accumulated (short reads retried,
+   not treated as the token), then expects end-of-stream; any
+   additional byte is a malformed / duplicate delivery.
+5. **Close immediately after reading.** The engine closes the handle
+   immediately after the 32 bytes are read — before spawning any child
+   process (including Python relay workers) and before serving RPCs.
+6. **Memory only.** As on POSIX: the token is retained in engine
+   memory only — never written to a file or SQLite, never logged,
+   never returned in any RPC response, never included in an audit row
+   or event payload, never copied into any child environment.
+7. **Relay-worker isolation.** Python relay workers and any other
+   children are spawned with handle inheritance disabled for the
+   token handle (inheritance off, or an explicit inherit list that
+   excludes it); the handle is already closed before any spawn, so
+   there is nothing for a child to inherit.
+8. **Fail closed.** If the handle is missing, invalid, truncated,
+   unreadable, or any read errors, engine startup aborts before any
+   RPC is served and before maintenance authority is established.
+   The failure is reported to main without token material.
+9. **Cleanup.** On startup failure both pipe ends are closed by their
+   owners (main closes the write end and its copy of the read end; the
+   engine closes the inherited handle if it holds it). There is no
+   retry of delivery to the same engine process and no fallback
+   transport; a fresh spawn mints a fresh token.
+
+**Cross-platform comparison (R5, Correction A).** One table; the
+guarantees are equivalent even where the OS mechanisms differ. The
+platforms do not share identical primitives.
+
+| Step | POSIX | Windows |
+|---|---|---|
+| Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated anonymous pipe (or equivalent secure inherited-handle mechanism); only the read end made inheritable, write end not inheritable; used only for the token |
+| Child process inheritance | Read end inherited explicitly as fd 3 via the spawn configuration; write end never inherited by the engine | Engine created with inheritance enabled for the intended read handle only (explicit inherit list); unrelated handles not inherited |
+| Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle, identified by a documented startup parameter carrying the handle identifier only (never token bytes) |
+| Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed |
+| Close after read | Engine closes fd 3 immediately after reading, before any spawn and before serving RPCs | Engine closes the handle immediately after reading, before any spawn and before serving RPCs |
+| Relay worker isolation | fd 3 closed before any spawn; relay spawns use close-on-exec / explicit descriptor lists; token never in any child environment | Handle closed before any spawn; relay/other children spawned with inheritance disabled for the token handle (or an explicit inherit list excluding it); token never in any child environment or command line |
+| Startup failure | Missing / malformed / truncated / unreadable fd 3, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process | Missing / invalid / truncated / unreadable handle, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process |
+| Cleanup | Main closes the write end after the single write and its read-end copy after spawn; engine closes fd 3 after reading; on failed startup both ends are closed, pipe and token are never reused | Main closes the write end and its read-end copy; engine closes the inherited handle if it holds it; on failed startup both ends are closed, pipe and token are never reused |
+
 **Trust-boundary diagram (proposed).**
 
 ```mermaid
@@ -1563,7 +1728,7 @@ flowchart LR
     end
     P -->|molecule:invoke IPC - maintenance methods DENIED here| M
     X -->|maintenance methods DENIED by name - other methods forwarded| E
-    M -->|stdio NDJSON - tick: workflow.recover + token (token delivered at spawn via inherited fd 3 pipe, never via env)| E[Engine stdio loop - verifies token in memory - then workflow:recover permission]
+    M -->|stdio NDJSON - tick: workflow.recover + token (token delivered at spawn via inherited pipe - POSIX fd 3 / Windows handle, never via env)| E[Engine stdio loop - verifies token in memory - then workflow:recover permission]
     M -->|on-demand: workflow.recover + Admin sessionId| E
     E -->|NO maintenance token - NO Admin session| DENY[PERMISSION_DENIED + denied-attempt audit]
 ```
@@ -1587,7 +1752,8 @@ flowchart LR
    resume/abandon compensation, signal): logged-in session with
    `workflow:manage` (Admin only today). Unchanged.
 2. **Internal scheduled maintenance** (60 s tick): per-launch maintenance
-   token (OD-18; R4: delivered via inherited fd/pipe, OD-21) +
+   token (OD-18; R4: delivered via inherited pipe — POSIX fd 3,
+   Windows inherited handle, §7.1 transport contract, OD-21) +
    `workflow.recover` + actor `system:maintenance`. No session, no user,
    no `workflow:manage`.
 3. **Operator-requested recovery** (on-demand `workflow.recover`):
@@ -1615,8 +1781,9 @@ compares it against the in-memory token; a client-supplied value that
 does not match is a denial, and the attempt is audited. A renderer or
 HTTP client therefore cannot impersonate the internal maintenance
 principal by forging fields — impersonation would require the 32-byte
-token, which is delivered to the engine only through the inherited fd 3
-pipe at spawn and is held in main's and the engine's memory only —
+token, which is delivered to the engine only through the inherited pipe
+at spawn (POSIX fd 3; Windows inherited handle — transport contract
+above) and is held in main's and the engine's memory only —
 never in any process environment, never persisted, never logged, never
 returned. Denial is
 tested by the §11 acceptance tests (renderer attempts maintenance;
@@ -1929,7 +2096,7 @@ result, or user-visible response** — including via containers or loops.
 | Secret values in checkpoints / persisted state | The checkpoint snapshot is built from rows that have already passed the output scan. **R1:** the snapshot contains no values at all (§5.2), so the snapshot re-scan becomes a **structural assert on refs / hashes** — the writer verifies the snapshot holds only the allowed ref/hash/counter/position shape and refuses (audit, never truncate) any value-shaped field. The `$secretRef` refusal is still OD-6, unchanged (§2.6). |
 | Secret values in recovery diagnostics | Recovery emits step keys, node paths, and error codes only — never values, payloads, or inputs. `resumed_after_restart` payloads carry counts and ids (existing pattern). |
 | Secret values in audit and events | Unchanged Phase 1 rules: events carry ids/states/codes/counts only; audit goes through `validate_audit_content`. |
-| Maintenance token (R4 — OD-18/OD-21) | In-memory only, never persisted to SQLite, never written to a log, never returned in any RPC response, never included in an audit row or event payload. Minted per engine spawn (32-byte CSPRNG) and delivered via an inherited file-descriptor pipe (fd 3) — never via environment, never in any process environment. Rotated per launch; rotation = revocation. The token is not a secret *value* in state — it never enters any state row. |
+| Maintenance token (R4 — OD-18/OD-21) | In-memory only, never persisted to SQLite, never written to a log, never returned in any RPC response, never included in an audit row or event payload. Minted per engine spawn (32-byte CSPRNG) and delivered via an inherited pipe (POSIX: extra stdio fd 3; Windows: inherited anonymous-pipe handle — full transport contract in §7.1, R5 Correction A) — never via environment, never in any process environment. Rotated per launch; rotation = revocation. The token is not a secret *value* in state — it never enters any state row. |
 | Audit rows (R3 — OD-19 target) | TODAY the audit row is outside the state tx (best-effort, silently dropped on refusal — §2.11). TARGET: every workflow audit row inside the same tx as its state transition, so a failed audit rolls the transition back. Audit content boundary unchanged (`validate_audit_content` rejects, never redacts). |
 
 **Why recovery does not depend on plaintext credentials:** a node's
@@ -1994,8 +2161,9 @@ are:
     scheduled execution are Phase 6. The tick path runs as actor
     `system:maintenance` under the new narrow permission
     `workflow:recover`, authenticated by the per-launch maintenance token
-    (OD-18; transport corrected R4 — OD-21: delivered via inherited
-    fd/pipe at spawn, never via environment): main holds the engine's
+    (OD-18; transport corrected R4, R5 Correction A — OD-21: delivered via
+    inherited pipe at spawn — POSIX fd 3, Windows inherited handle, §7.1 —
+    never via environment): main holds the engine's
     stdio handles and the token, the engine verifies the token in memory,
     and the HTTP proxy refuses `workflow.recover` by method name.
 15. (R1; fencing contract CORRECTED in R2 — doc D §6.3) Fencing rejects stale writes: a node claimed under generation N
@@ -2063,7 +2231,8 @@ are:
 20. (R4 — maintenance authorization; §7.1, OD-18/OD-21) Each scenario
     has an expected DURABLE result: (a) authorized internal invocation
     — the 60 s tick calls `workflow.recover` with the per-launch token
-    delivered via the inherited fd 3 pipe at spawn; the engine verifies
+    delivered via the inherited pipe at spawn (POSIX fd 3; Windows
+    inherited handle — §7.1); the engine verifies
     it in memory and runs `recover_instances` (classify/quarantine
     only), audited as actor `system:maintenance`, source
     `maintenance_tick`; (b) missing token — a tick/on-demand call with
@@ -2091,9 +2260,9 @@ are:
     token is refused `PERMISSION_DENIED` (or
     `MAINTENANCE_TOKEN_INVALID`), no state change, attempt audited; (j)
     passive observation — a same-account process inspecting
-    `/proc/<pid>/environ` or `ps eww` finds no maintenance token (fd
-    transport: the token is never in any process environment), and no
-    child process inherits the token fd; (k) maintenance principal
+    `/proc/<pid>/environ` or `ps eww` finds no maintenance token (the
+    token is never in any process environment, on either platform), and no
+    child process inherits the token fd/handle; (k) maintenance principal
     attempts ordinary administrative operations —
     `system:maintenance` calling `workflow.advance`, `users.*`,
     `audit.*`, or any method other than `workflow.recover` is refused
@@ -2104,7 +2273,15 @@ are:
     maintenance attempt above leaves no state change and no recovery
     side effect; (n) audit attribution — the tick path is audited as
     actor `system:maintenance` with the `maintenance_tick` marker, and
-    the on-demand path as the Admin user's id.
+    the on-demand path as the Admin user's id; (o) Windows transport and
+    startup failure (R5, Correction A) — on Windows the token is
+    delivered via the inherited anonymous-pipe handle (never argv/env);
+    if the handle is missing, invalid, truncated, or unreadable, engine
+    startup aborts before any RPC is served, no maintenance authority
+    is established, and both pipe ends are closed; a fresh spawn mints
+    a fresh token. The POSIX startup-failure case is the same: a
+    missing, malformed, truncated, or unreadable fd 3 aborts startup
+    the same way (§7.1).
 21. (R3 — audit and transactions; doc D §7, OD-19) Each scenario has an
     expected DURABLE result: (a) state tx succeeds and audit fails —
     TARGET (OD-19): the audit row is inside the state tx, so the failed

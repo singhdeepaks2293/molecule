@@ -1,6 +1,6 @@
 # Gate 1 — Open Decisions
 
-> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04
+> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04
 > (issue #26).** Scope: design and research only. No implementation is
 > authorized by this document. No source code, migration, database, or
 > other file was modified by this revision.
@@ -9,18 +9,19 @@
 > `e4f0f99` (committed and pushed 2026-12-04); R1 revision commit
 > `f9aa7d1` (committed and pushed 2026-12-04); R2 revision commit
 > `ef6ca6e` (committed and pushed 2026-12-04); R3 revision commit
-> `1598b64` (committed and pushed 2026-12-04); current inspection HEAD
-> `1598b64`, branch `main`, schema v24, working tree verified clean at R4
+> `1598b64` (committed and pushed 2026-12-04); R4 revision commit
+> `08435a3` (committed and pushed 2026-12-04); current inspection HEAD
+> `08435a3`, branch `main`, schema v24, working tree verified clean at R5
 > start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §6 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
-> `1598b64` — the range contains only the three documentation commits
-> `f9aa7d1`, `ef6ca6e` and `1598b64` (verified by `git log
-> e4f0f99..1598b64`), so the file:line evidence stands. The R3 claim that
+> `08435a3` — the range contains only the four documentation commits
+> `f9aa7d1`, `ef6ca6e`, `1598b64`, and `08435a3` (verified by `git log
+> e4f0f99..08435a3`), so the file:line evidence stands. The R4 claim that
 > the five documents were "uncommitted working-tree changes" with "no
-> commit or push" is corrected here: R3 was committed as `1598b64` and
-> pushed 2026-12-04. The R4 revisions in this file are uncommitted
-> working-tree changes; no commit or push was made by R4.
+> commit or push" is corrected here: R4 was committed as `08435a3` and
+> pushed 2026-12-04. The R5 revisions in this file are uncommitted
+> working-tree changes; no commit or push was made by R5.
 >
 > Verified-vs-proposed behaviour: statements about the current codebase in
 > this revision rest on read-only inspection at `e4f0f99` (see §6, and the
@@ -40,7 +41,7 @@
 > [C — Execution-State Schema](gate-1-execution-state-schema.md),
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
 > Design only — no implementation is authorized by this document.
 >
 > How to use this document: each decision states the question, the options
@@ -357,7 +358,7 @@ healthy `running` instance, and no recovery pass can complete or resume it.
 **Approval needed:** Project owner confirms the behaviour change (A) —
 this is an explicit approval of changed event ordering and terminal-status
 timing, not just a design choice. The waiting-compensation prohibition
-itself is decided separately in OD-20 (BLOCKING). Blocks Phase 2.
+itself is decided separately in OD-20 (APPROVED — PROJECT OWNER DECISION, R5). Blocks Phase 2.
 
 ### OD-13 — Immutable instance-input table + payload caps [BLOCKING]
 
@@ -502,7 +503,7 @@ permissions it does not currently have.
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Narrow permission + dedicated actor (recommended)** — new permission `workflow:recover` (Admin role only) + new dedicated actor `system:maintenance`. Two invocation paths: (1) **tick path** — Electron main presents the per-launch maintenance token (OD-18, R4 — inherited-fd/pipe transport); the engine verifies it in memory with a constant-time comparison BEFORE any permission check — a marker supplied by a caller is NOT proof the caller is trusted, and NO engine-side caller check exists (verified: `main.rs` performs no authentication; dispatch receives no caller identity). Main's IPC handler denies `workflow.recover` by method name; the HTTP proxy denies it by method name (403, no engine call); (2) **on-demand path** — a logged-in Admin session (with `workflow:manage` or `workflow:recover`) calls `workflow.recover` explicitly. **Audit:** tick-path rows recorded with actor `system:maintenance` (never a user); on-demand rows with the Admin's user id. **Scope limit:** `workflow.recover` may classify/quarantine only — it cannot advance, fire timers, dispatch the outbox, or execute actions; any attempt is refused | Least privilege: one narrow permission for one narrow job; maintenance works with no Admin logged in; attribution is honest (system actor vs user); the HTTP proxy cannot be used to reach it | Needs a new permission + actor + the token mechanism (OD-18) + the proxy/IPC method denials — all Phase 2 implementation work; the boundary must be enforced, not assumed |
+| **A. Narrow permission + dedicated actor (recommended)** — new permission `workflow:recover` (Admin role only) + new dedicated actor `system:maintenance`. Two invocation paths: (1) **tick path** — Electron main presents the per-launch maintenance token (OD-18, R4 — inherited-pipe transport, POSIX fd 3 / Windows inherited handle, doc A §7.1; env-var transport rejected); the engine verifies it in memory with a constant-time comparison BEFORE any permission check — a marker supplied by a caller is NOT proof the caller is trusted, and NO engine-side caller check exists (verified: `main.rs` performs no authentication; dispatch receives no caller identity). Main's IPC handler denies `workflow.recover` by method name; the HTTP proxy denies it by method name (403, no engine call); (2) **on-demand path** — a logged-in Admin session (with `workflow:manage` or `workflow:recover`) calls `workflow.recover` explicitly. **Audit:** tick-path rows recorded with actor `system:maintenance` (never a user); on-demand rows with the Admin's user id. **Scope limit:** `workflow.recover` may classify/quarantine only — it cannot advance, fire timers, dispatch the outbox, or execute actions; any attempt is refused | Least privilege: one narrow permission for one narrow job; maintenance works with no Admin logged in; attribution is honest (system actor vs user); the HTTP proxy cannot be used to reach it | Needs a new permission + actor + the token mechanism (OD-18) + the proxy/IPC method denials — all Phase 2 implementation work; the boundary must be enforced, not assumed |
 | B. Reuse `workflow:manage` with the Admin's session for the tick | No new permission | Rejected: requires a logged-in Admin at all times — no Admin logged in → maintenance silently stops — and misattributes system work to a user |
 | C. Grant `workflow:manage` to `system:workflow` | One-line change | Rejected: grants broad workflow-management authority to a service identity for one narrow job; violates least privilege and the approved record §6 rule (no new permissions/roles without explicit mapping to existing RBAC conventions) |
 | D. No-session maintenance endpoint | Simplest tick | Rejected: an unauthenticated RPC that mutates instance state is a privilege-escalation surface, including via the HTTP proxy |
@@ -562,7 +563,7 @@ env-var transport (option F below).
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Per-launch maintenance token over an inherited file descriptor / pipe (recommended, CORRECTED in R4)** — main generates a random 32-byte token (CSPRNG) at engine spawn, creates a pipe, passes the read end to the child as an extra stdio fd (fd 3), writes the token once, closes its write end; the engine reads fd 3 at startup, closes it, holds the token in memory only (never persisted, never logged, never returned). Main sets CLOEXEC / closes fds so relay children do not inherit the token fd; the engine must close fd 3 before spawning relay workers. The token is NEVER in any process environment. Main presents it on every tick `workflow.recover` call (dedicated field, distinct from `sessionId`); the engine verifies with a constant-time comparison BEFORE any permission check. Token valid for exactly one engine lifetime; rotation = revocation (engine restart re-establishes authority: main mints a fresh token at spawn; the old token is refused after restart). Main's IPC handler denies `workflow.recover` by method name; the HTTP proxy denies it by method name (403, no engine call). Token is NOT a session: it authorizes exactly one method (`workflow.recover`) with exactly one permission (`workflow:recover`). Principal: `system:maintenance`, exactly one permission `workflow:recover` (Admin role only, OD-17); tick-path audit actor `system:maintenance` (+ `maintenance_tick` marker); on-demand path audit actor = the Admin user's id. No `workflow:manage` for maintenance. Missing/invalid/expired token → refused, no recovery side effect, denial audited | No external identity service; no new dependency; no `/proc/<pid>/environ` or `ps eww` exposure; no child-process inheritance; rotation is revocation; renderer/HTTP forgery requires the 32-byte token, not a forged field; defence in depth (token + IPC deny + proxy deny) | Needs Phase 2 implementation in main (token minting, pipe + fd passing, CLOEXEC discipline), the engine (fd 3 read at startup, in-memory verification, close-before-spawn), the IPC handler (deny-list), and the proxy (deny-list); if main restarts while the engine keeps running, main must re-spawn the engine (token cannot be re-established to a live engine — by design) |
+| **A. Per-launch maintenance token over an inherited file descriptor / pipe (recommended, CORRECTED in R4)** — main generates a random 32-byte token (CSPRNG) at engine spawn, creates a pipe, passes the read end to the child as an extra stdio fd (fd 3 on POSIX; on Windows the read end is passed as an inherited anonymous-pipe handle — full POSIX/Windows transport contract and cross-platform comparison table in doc A §7.1, R5 Correction A), writes the token once, closes its write end; the engine reads the descriptor/handle at startup (exactly 32 bytes, short reads retried, close immediately after reading), holds the token in memory only (never persisted, never logged, never returned). Main sets CLOEXEC / closes fds (POSIX) or uses an explicit inherit list (Windows) so relay children do not inherit the token descriptor/handle; the engine must close it before spawning relay workers. Startup fails closed on a missing, malformed, truncated, or unreadable descriptor/handle. The token is NEVER in any process environment. Main presents it on every tick `workflow.recover` call (dedicated field, distinct from `sessionId`); the engine verifies with a constant-time comparison BEFORE any permission check. Token valid for exactly one engine lifetime; rotation = revocation (engine restart re-establishes authority: main mints a fresh token at spawn; the old token is refused after restart). Main's IPC handler denies `workflow.recover` by method name; the HTTP proxy denies it by method name (403, no engine call). Token is NOT a session: it authorizes exactly one method (`workflow.recover`) with exactly one permission (`workflow:recover`). Principal: `system:maintenance`, exactly one permission `workflow:recover` (Admin role only, OD-17); tick-path audit actor `system:maintenance` (+ `maintenance_tick` marker); on-demand path audit actor = the Admin user's id. No `workflow:manage` for maintenance. Missing/invalid/expired token → refused, no recovery side effect, denial audited | No external identity service; no new dependency; no `/proc/<pid>/environ` or `ps eww` exposure; no child-process inheritance; rotation is revocation; renderer/HTTP forgery requires the 32-byte token, not a forged field; defence in depth (token + IPC deny + proxy deny) | Needs Phase 2 implementation in main (token minting, pipe + fd/handle passing, CLOEXEC discipline on POSIX / explicit inherit list on Windows), the engine (POSIX fd 3 / Windows inherited-handle read at startup, in-memory verification, close-before-spawn), the IPC handler (deny-list), and the proxy (deny-list); if main restarts while the engine keeps running, main must re-spawn the engine (token cannot be re-established to a live engine — by design) |
 | B. Trust the stdio channel (status quo ante) — "Electron main is trusted because it holds the stdio handles" | Zero implementation | Rejected: the engine cannot distinguish stdio callers — any local process able to write to the engine's stdin can submit any method today. The "trust boundary" is an assertion, not a mechanism |
 | C. Session-based tick (borrow an Admin session) | Reuses existing auth | Rejected (same as OD-17 option B): requires a logged-in Admin at all times; misattributes system work to a user |
 | D. Pre-shared secret in a file / in SQLite | Persistent across restarts | Rejected: a secret on disk is readable by any local process with file access — strictly weaker than the in-memory token, and it creates a credential-management problem (rotation, revocation, backup exposure) the token avoids |
@@ -611,8 +612,8 @@ the token readable by any same-UID process via `/proc/<pid>/environ`,
 **Approval needed:** Project owner confirms A + the token mechanism
 (minting, transport, verification, rotation, invalidation) as the
 maintenance authentication design. The transport decision itself is
-decided separately in OD-21 (BLOCKING). Blocks Phase 2 because
-`workflow.recover`'s authorization contract is incomplete without it.
+decided separately in OD-21 (APPROVED — PROJECT OWNER DECISION, R5).
+Blocks Phase 2 because OD-18 itself is still undecided.
 
 ### OD-19 — Audit durability: must a workflow audit row commit in the same transaction as its state transition? [BLOCKING — R3]
 
@@ -665,7 +666,7 @@ reconstruct it; C keeps both failure combinations possible.
 policy (doc D §7) as the audit durability contract. Blocks Phase 2
 because every Phase 2 transition's audit placement is written against it.
 
-### OD-20 — Waiting compensation prohibited in v1 [BLOCKING — R4]
+### OD-20 — Waiting compensation prohibited in v1 [APPROVED — PROJECT OWNER DECISION]
 
 **Question:** May a compensation step wait (`wait.signal`, `wait.timer`,
 `wait.window`)? R3 said waiting compensation steps "wait properly" (OD-12
@@ -713,12 +714,9 @@ inside compensation without a design for resumption, timeout, or
 cancellation — and any missed guard lets a compensation timer or signal
 resume forward execution on a terminal instance.
 
-**Approval needed:** Project owner confirms the prohibition (A) as an
-explicit v1 policy, including the validation-time refusal and the
-dispatch-time `WAITING_COMPENSATION_UNSUPPORTED` rule. Blocks Phase 2
-because the compensation interpreter's step set depends on it.
+**Status: `APPROVED — PROJECT OWNER DECISION` (R5, 2026-12-04).** The project owner confirms option A as an explicit v1 policy: waiting compensation is prohibited in v1 (`WAITING_COMPENSATION_PROHIBITED`), scope v1 only. (1) Validation-time rejection: `validate_steps` refuses `wait.signal`, `wait.timer`, `wait.window` in the compensation list (`VALIDATION_FAILED` naming the step key; the definition is not saved). (2) Dispatch-time rejection: `run_compensation` treats a `Waiting` return from a compensation step as a step failure with error code `WAITING_COMPENSATION_UNSUPPORTED` (the step is recorded failed in `failedSteps`, compensation continues with the remaining steps, and the phase outcome follows the existing rule). (3) Controlled failure on unexpected Waiting: as (2) — there is no compensation waiting/resume subsystem in v1, and no compensation timer rows, signal consumption, or waiting compensation nodes exist. (4) No change to forward-workflow waiting behaviour: `processTimers` / `signal_instance` / `checkStep` terminal behaviour is unchanged, and a compensation timer/signal must never resume forward execution. Implications: the compensation interpreter's step set excludes wait steps; Phase 2 may proceed on this basis; OD-20 no longer blocks Phase 2.
 
-### OD-21 — Maintenance token transport: inherited file descriptor / pipe [BLOCKING — R4]
+### OD-21 — Maintenance token transport: inherited file descriptor / pipe [APPROVED — PROJECT OWNER DECISION]
 
 **Question:** How does the per-launch maintenance token (OD-18) travel
 from Electron main to the engine? R3 said "via environment". That is
@@ -732,7 +730,7 @@ readable in every relay child's environ.
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Inherited file descriptor / pipe (recommended)** — Electron main creates a pipe at engine spawn, passes the read end as an extra stdio fd (fd 3), writes the 32-byte CSPRNG token once, closes its write end; the engine reads fd 3 at startup, closes it, holds the token in memory only (never persisted/logged/returned). Main sets CLOEXEC / closes fds so relay children do not inherit the token fd; the engine must close fd 3 before spawning relay workers. The token must NEVER be in any process environment | No `/proc/<pid>/environ` or `ps eww` exposure; no child-process inheritance; same bearer-token semantics as R3 (one token, one engine lifetime, rotation = revocation) with the passive-observation hole closed; no new dependency | Needs Phase 2 implementation in main (pipe + fd passing, CLOEXEC discipline) and the engine (fd 3 read at startup, close-before-spawn); fd passing is platform-specific in detail (extra stdio fd on Windows vs POSIX) |
+| **A. Inherited file descriptor / pipe (recommended)** — Electron main creates a pipe at engine spawn, passes the read end as an extra stdio fd (fd 3 on POSIX; inherited anonymous-pipe handle on Windows — full contracts doc A §7.1, R5 Correction A), writes the 32-byte CSPRNG token once, closes its write end; the engine reads the descriptor/handle at startup, closes it, holds the token in memory only (never persisted/logged/returned). Main sets CLOEXEC / closes fds (POSIX) or uses an explicit inherit list (Windows) so relay children do not inherit the token descriptor/handle; the engine must close it before spawning relay workers. The token must NEVER be in any process environment | No `/proc/<pid>/environ` or `ps eww` exposure; no child-process inheritance; same bearer-token semantics as R3 (one token, one engine lifetime, rotation = revocation) with the passive-observation hole closed; no new dependency | Needs Phase 2 implementation in main (pipe + handle passing, CLOEXEC discipline on POSIX / explicit inherit list on Windows) and the engine (descriptor/handle read at startup, close-before-spawn); platform-specific in detail — POSIX: extra stdio fd 3; Windows: inherited anonymous-pipe handle, not an extra stdio fd (full contracts: doc A §7.1, R5 Correction A) |
 | B. Environment variable (R3, rejected) | Simplest passing mechanism; what R3 specified | Rejected: `/proc/<pid>/environ` (mode 0400, owner-readable) exposes the token to any same-UID process with a plain read; `ps eww` exposes it the same way; every relay child inherits it (no env clearing on spawn). The R3 claims "token never leaves main's and the engine's memory" and disk/log exfiltration "impossible by construction" are WITHDRAWN as stated for env transport |
 
 **Threat model (R4, 8 actors — see OD-18 for the full statement):**
@@ -774,11 +772,7 @@ by any same-UID process — including via `ps eww` and every relay child's
 environ — so any local process running as the user can invoke
 `workflow.recover` and trigger recovery passes at will.
 
-**Approval needed:** Project owner confirms the fd/pipe transport (A)
-as the maintenance token delivery mechanism, including the CLOEXEC /
-close-before-spawn discipline and the residual-risk statements (core
-dumps, in-launch replay, excluded actors). Blocks Phase 2 because
-`workflow.recover`'s authorization contract is incomplete without it.
+**Status: `APPROVED — PROJECT OWNER DECISION` (R5, 2026-12-04).** The project owner confirms option A as the maintenance token delivery mechanism: the per-launch token travels by inherited pipe / file handle (fd 3 on POSIX; the Windows equivalent extra-handle transport), never by environment variable. The approval covers: the POSIX contract and the Windows contract for passing the extra handle at spawn (doc A §7.1, doc D §1/§3); the token lifecycle — one 32-byte CSPRNG token per engine launch, held in memory only (never persisted, logged, or returned), rotation = revocation, engine restart re-establishes authority with a fresh token; token isolation — CLOEXEC / close-before-spawn so relay children never inherit the token handle, and the token is NEVER in any process environment; constant-time in-memory verification before any permission check; narrow `workflow.recover` authority — exactly one permission (`workflow:recover`, Admin role only), exactly one method, tick-path actor `system:maintenance`, on-demand path actor the Admin user's id, no `workflow:manage` for maintenance; the same-UID active attack exclusion and the privileged administrator exclusion; and the stated residual risks — core dumps may capture heap memory including the token (deployment should disable/restrict core dumps for the engine, documented not guaranteed) and in-launch replay by a token holder (bearer within one launch; replay protection is launch scoping + invalidation on restart, not per-call nonces; HMAC challenge/response deferred as future hardening, not v1). Implications: `workflow.recover`'s authorization contract is complete; Phase 2 may proceed on this basis; OD-21 no longer blocks Phase 2.
 
 ## 2. Risks
 
@@ -811,8 +805,8 @@ caps), OD-14 (fencing generation model), OD-15 (interpreter version
 scheme), OD-16 (Phase 2 vs Phase 6 maintenance ownership — R2),
 OD-17 (maintenance authorization — R2), OD-18 (maintenance IPC
 authentication mechanism — R3, transport corrected R4), OD-19 (audit
-durability contract — R3), OD-20 (waiting compensation prohibited — R4),
-OD-21 (maintenance token transport, fd/pipe — R4). Deferrable ODs (OD-3, OD-7, OD-8, OD-9) may be decided during
+durability contract — R3), OD-20 (waiting compensation prohibited — R4; decided in R5 — APPROVED — PROJECT OWNER DECISION),
+OD-21 (maintenance token transport, fd/pipe — R4; decided in R5 — APPROVED — PROJECT OWNER DECISION). Deferrable ODs (OD-3, OD-7, OD-8, OD-9) may be decided during
 Phase 2 design review. (R2 note: "the BLOCKER-4 invoker decision recorded
 for Phase 6" below means the *execution* invoker + full lifecycle
 coordinator; the Phase 2 maintenance tick is separate, OD-16.)
@@ -848,7 +842,7 @@ the R3 env-var transport is withdrawn).
 | OD-11 – OD-15 | Project owner (single decision per OD, or a batch approval of the recommendations) | This document (R1) + docs A–D; no code needs to exist |
 | OD-16 – OD-17 | Project owner (single decision per OD, or a batch approval of the recommendations) | This document (R2) + docs A–D; no code needs to exist. OD-17 additionally needs the new permission/actor mapped to existing RBAC conventions (approved record §6) |
 | OD-18 – OD-19 | Project owner (single decision per OD, or a batch approval of the recommendations) | This document (R3) + docs A–D; no code needs to exist. OD-18 additionally needs the token mechanism (minting, transport, verification, rotation) specified (doc A §7.1); OD-19 additionally needs the per-class fail-closed policy (doc D §7) |
-| OD-20 – OD-21 | Project owner (single decision per OD, or a batch approval of the recommendations) | This document (R4) + docs A–D; no code needs to exist. OD-20 additionally needs the validation-time + dispatch-time refusal rules (doc A §4.6, doc D §3); OD-21 additionally needs the fd/pipe transport + CLOEXEC discipline specified (doc A §7.1) |
+| OD-20 – OD-21 | Project owner (single decision per OD, or a batch approval of the recommendations) | This document (R5 — OD-20/OD-21 APPROVED — PROJECT OWNER DECISION) + docs A–D; no code needs to exist. OD-20 additionally needs the validation-time + dispatch-time refusal rules (doc A §4.6, doc D §3); OD-21 additionally needs the fd/pipe transport + CLOEXEC discipline specified (doc A §7.1) |
 | OD-12 behaviour change | Project owner (explicit approval of the changed event ordering and terminal-status timing — `failed` before compensation completes — in addition to the design choice) | This document (OD-12, R-8, §7 R1 row (c)); consumers must be told to check `compensation_phase` after `failed` |
 | OD-6 fix (the `$secretRef` refusal) | Project owner (separate authorization — it is a code change) | A one-function fix + tests; the fix itself is *not* part of this gate |
 | Gate 1 as a whole | Project owner / architecture review | This document set + the §5 checklist below |
@@ -896,7 +890,8 @@ pass that is not satisfied.
 | No database modified | ✅ — no database opened for writing; inspection was read-only (§6 R1) |
 | No dependency installed | ✅ — nothing installed |
 | No commit or push made (by this revision, R3) | ❌ (as a live claim — corrected in R4) — R3 *was* committed as `1598b64` and pushed 2026-12-04. **Corrected (R4):** the R3 text claiming "no commit or push" was wrong in the same way the R2 text was: R3 was committed as `1598b64` and pushed (the R3 revision's own work made no commit, but the revision was committed and pushed afterwards). R1 was committed as `f9aa7d1` and pushed `e4f0f99..f9aa7d1` (user approved the push 2026-12-04 17:52 IST); R2 was committed as `ef6ca6e` and pushed `f9aa7d1..ef6ca6e` (user approved the push 2026-12-04 18:15 IST). |
-| No commit or push made (by this revision, R4) | ✅ — R4 made no commit or push; this file is an uncommitted R4 working-tree change. |
+| No commit or push made (by this revision, R4) | ❌ (as a live claim — corrected in R5) — R4 *was* committed as `08435a3` and pushed 2026-12-04. **Corrected (R5):** the R4 text claiming "no commit or push" was wrong in the same way the R3 text was: R4 was committed as `08435a3` and pushed (the R4 revision's own work made no commit, but the revision was committed and pushed afterwards). |
+| No commit or push made (by this revision, R5) | ✅ — R5 made no commit or push; this file is an uncommitted R5 working-tree change. |
 
 ## 6. Verification performed for this gate
 
@@ -1049,7 +1044,10 @@ pass that is not satisfied.
   commits (`f9aa7d1`, `ef6ca6e`, `1598b64`), all containing only the five
   Gate 1 documents — no engine code changed between `e4f0f99` and
   `1598b64`, so the code file:line evidence from R0/R1/R2/R3 stands. No
-  other file touched; no commit or push made by R4.
+  other file touched; no commit or push made by R4. **Correction (R5):**
+  R4's own work made no commit or push, but the R4 revision was
+  subsequently committed as `08435a3` and pushed 2026-12-04 — see §6 R5
+  verification.
 - Inspection: documentation-only correction pass, no new code inspection
   (the R4 corrections rest on evidence already verified: the wait-consumer
   terminal guards for OD-20, and the `/proc/<pid>/environ` mode-0400
@@ -1074,6 +1072,29 @@ pass that is not satisfied.
   identical in all five documents; compensation node states
   (`pending | running | completed | failed | skipped`, no `waiting`)
   are identical wherever named. Line counts after R4 (verified by the parent after all five documents were revised): A 2,201, B 742, C 960, D 1,309, E 1,113 (6,325 total; R3 was 5,545).
+
+### R5 verification (2026-12-04)
+
+- HEAD `08435a3` ("Automation Studio Gate 1 Revision 4"); `git status
+  --short` → clean before editing, and clean except the five revised `.md`
+  files after editing. `git log e4f0f99..08435a3` shows exactly four
+  commits (`f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`), all containing only the five
+  Gate 1 documents — no engine code changed between `e4f0f99` and
+  `08435a3`, so the code file:line evidence from R0/R1/R2/R3/R4 stands. No
+  other file touched; no commit or push made by R5.
+- Scope: metadata + owner approvals only. No new code inspection (the R5
+  corrections rest on evidence already verified: the wait-consumer
+  terminal guards for OD-20, and the `/proc/<pid>/environ` mode-0400
+  owner-readability plus relay-worker env inheritance for OD-21, both
+  verified live in R4). OD-20 and OD-21 are APPROVED — PROJECT OWNER
+  DECISION in R5 (see §1); all other ODs keep their R4 status. R5
+  corrections are recorded in §7 (R5 rows) and in the §5 checklist
+  (R4 row corrected, R5 row added).
+- No test suite was re-run in R5 either: design-only gate, same rationale
+  as R0/R1/R2/R3/R4.
+- Line counts after R5: A 2,375, B 774, C 976, D 1,353, E 1,137 (6,615 total; R4 was 6,325).
+- Counts above were measured at the end of this worker's R5 edits; the
+  concurrent transport-contract worker's edits to docs A/B/D (and doc C §3.1) were still in flight — the parent re-verifies final counts after all revisions land.
 
 ## 7. Corrections log (where this gate disagrees with earlier documents)
 
@@ -1111,3 +1132,6 @@ pass that is not satisfied.
 | R3 (this document, OD-12) | "waiting compensation steps wait properly (node `waiting`, phase stays `running`)" | Withdrawn in R4: the wait consumers all assume a non-terminal forward-waiting instance (`advance_instance` early-returns on terminal, `workflow.rs:2314-2316`; `processTimers` skips terminal instances, `:3060-3066`; `signal_instance` refuses terminal instances, `:3569-3577`; `checkStep` refuses terminal instances, `:3843-3862`). Explicit v1 policy instead: `WAITING_COMPENSATION_PROHIBITED` — `validate_steps` refuses `wait.signal` / `wait.timer` / `wait.window` in the compensation list at validation time (`VALIDATION_FAILED`, definition not saved); defence in depth at dispatch, `run_compensation` treats a `Waiting` return as a step failure (`WAITING_COMPENSATION_UNSUPPORTED`, step recorded failed, compensation continues, phase outcome by the existing rule). No compensation timer rows, no compensation signal consumption, no waiting compensation nodes; node states `pending \| running \| completed \| failed \| skipped` (OD-20). |
 | R3 (this document, OD-18; doc A §7.1) | Maintenance token passed "via environment"; "token never leaves main's and the engine's memory"; disk/log exfiltration "impossible by construction" | Withdrawn in R4: `/proc/<pid>/environ` is mode 0400 owned by the process owner — any same-UID process can read another process's full environment with a plain read (verified live); `ps eww` exposes it the same way; the engine spawns Python relay workers without env clearing, so an env-var token would also be readable in every relay child's environ. Replaced (R4, OD-18/OD-21): inherited file descriptor / pipe — main creates a pipe at spawn, passes the read end as fd 3, writes the 32-byte CSPRNG token once, closes its write end; engine reads fd 3 at startup, closes it, holds the token in memory only; CLOEXEC / close-before-spawn so relay children never inherit the token fd; the token is NEVER in any process environment. Threat model rewritten as 8 actors with explicit exclusions (same-UID active attack, root, compromised plugins, remote out of scope) and stated residual risks (core dumps; in-launch replay; HMAC challenge/response deferred). |
 | R3 (doc E §5) | "No commit or push made (by this revision, R3)" as a live ✅ row | False as a live claim — R3 was committed as `1598b64` and pushed 2026-12-04. Corrected in R4 (§5): the R3 row is marked ❌-corrected and a new R4 row records that R4 made no commit or push. |
+| R4 (all five documents) | Metadata: current inspection HEAD `1598b64`, R4 revisions described as "uncommitted working-tree changes" with "no commit or push" | Wrong in the same way the R1/R2/R3 metadata was: R4 was committed as `08435a3` and pushed 2026-12-04. R5 corrects all metadata: Phase 1 baseline `229db2f`, R0 doc commit `e4f0f99`, R1 revision commit `f9aa7d1`, R2 revision commit `ef6ca6e`, R3 revision commit `1598b64`, R4 revision commit `08435a3`, current inspection HEAD `08435a3`, working-tree status verified from the local repo (clean at R5 start). R5 revisions are uncommitted working-tree changes; no commit or push was made by R5. |
+| R4 (this document, OD-20/OD-21) | OD-20 and OD-21 recorded as BLOCKING open decisions awaiting project-owner approval | Decided in R5: both APPROVED — PROJECT OWNER DECISION. OD-20: waiting compensation prohibited in v1 (`WAITING_COMPENSATION_PROHIBITED`), validation-time + dispatch-time (`WAITING_COMPENSATION_UNSUPPORTED`) refusal, no compensation waiting/resume subsystem, no change to forward-workflow waiting behaviour. OD-21: inherited fd/pipe maintenance token transport, POSIX + Windows contracts, token lifecycle, token isolation, constant-time verification, narrow `workflow:recover` authority, same-UID active attack and privileged administrator exclusions, core-dump and in-launch replay residual risks. Neither OD blocks Phase 2 any longer. |
+| R4 (doc E §5) | "No commit or push made (by this revision, R4)" as a live ✅ row | False as a live claim — R4 was committed as `08435a3` and pushed 2026-12-04. Corrected in R5 (§5): the R4 row is marked ❌-corrected and a new R5 row records that R5 made no commit or push. |

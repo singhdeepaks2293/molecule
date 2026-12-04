@@ -1,6 +1,6 @@
 # Gate 1 — State Machines
 
-> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -13,16 +13,18 @@
 > committed and pushed 2026-12-04).
 > R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
-> tree verified clean at R4 start (`git status --short` empty).
+> R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
+> tree verified clean at R5 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `1598b64` — the
-> range contains only the three documentation commits `f9aa7d1`, `ef6ca6e`
-> and `1598b64` (verified by `git log e4f0f99..1598b64`), so the file:line evidence stands.
-> The R3 claim that the five documents were "uncommitted working-tree
-> changes" with "no commit or push" is corrected here: R3 was committed as
-> `1598b64` and pushed 2026-12-04. The R4 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R4.
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` — the
+> range contains only the four documentation commits `f9aa7d1`, `ef6ca6e`,
+> `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line evidence stands.
+> The R4 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is corrected here: R4 was committed as
+> `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
+> uncommitted working-tree changes; no commit or push was made by R5.
 >
 > Verified-vs-proposed: behaviour marked "Today" was verified in the code
 > at `e4f0f99` (no engine code changed between `e4f0f99` and `1598b64` —
@@ -66,7 +68,7 @@
 > `completed`, `partial`, `failed`, `abandoned`; cancel of a limbo
 > instance is an ordinary FORWARD cancel, not a rule-2a transition.
 > (4) New open decisions OD-20 (waiting compensation prohibited) and
-> OD-21 (fd/pipe token transport), both BLOCKING — full text in doc E.
+> OD-21 (fd/pipe token transport), added in R4 as BLOCKING — both APPROVED in R5 (APPROVED — PROJECT OWNER DECISION) — full text in doc E.
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -75,7 +77,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `1598b64`), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
 > Design only — no implementation is authorized by this document.
 >
 > Conventions: statuses are exact TEXT values as stored in SQLite. "Today"
@@ -184,7 +186,7 @@ what an operator (or recovery) acts on.
 | `completed` | All compensation steps completed |
 | `partial` | ≥1 compensation step failed/refused; the rest completed |
 | `failed` | The compensation phase itself could not run (definition unavailable — `DEFINITION_UNAVAILABLE`) |
-| `needs_intervention` | Recovery found an inconsistency it cannot resume automatically (e.g. a compensation node is `state-check`, or the definition is missing) |
+| `needs_intervention` | Recovery found an unresumable structural inconsistency (e.g. missing definition version, corrupt node rows, or phase/node mismatch). A `state-check` compensation node is NOT a trigger — it is operator-resolved via `checkStep` (doc D §3 step 6). |
 | `abandoned` | Operator abandoned compensation via `workflow.abandon_compensation` (I-12) or via cancel of a limbo instance (I-7) |
 
 ### 1.2 Transition table
@@ -410,7 +412,7 @@ compensation.
 |---|---|---|
 | `not_started` | Instance has not failed, or failed with an empty compensation list. INITIAL — not terminal: it has outgoing transitions | → `running` (instance fails with a non-empty compensation list — the I-6 tx sets the phase directly); → `failed` (corrupt/unparseable definition at fail time, `DEFINITION_UNAVAILABLE` — the I-6 tx sets the phase directly) |
 | `pending` | The failure handling has completed (instance already `failed`, `compensation_phase='pending'`) but compensation has not yet begun — e.g. recovery completed an interrupted failure handling into this phase via I-11 (doc D §3 step 5), or the instance failed with compensation outstanding and no operator has resumed it yet. NON-TERMINAL | → `running` (via `workflow.resume_compensation`); → `needs_intervention` (recovery finds an unresumable structural inconsistency, via the `workflow.recover` path); → `abandoned` (via `workflow.abandon_compensation`, I-12) |
-| `running` | Compensation steps executing in compensation-list declaration order (author-controlled). NON-TERMINAL | → `completed` (all steps `completed`), → `partial` (≥1 step `failed`/refused — recorded, never silent), → `failed` (the phase itself could not run — definition unavailable, `DEFINITION_UNAVAILABLE`), → `needs_intervention` (recovery found an inconsistency it cannot resume automatically, e.g. a compensation node is `state-check` or the definition is missing), → `abandoned` (via `workflow.abandon_compensation`, I-12) |
+| `running` | Compensation steps executing in compensation-list declaration order (author-controlled). NON-TERMINAL | → `completed` (all steps `completed`), → `partial` (≥1 step `failed`/refused — recorded, never silent), → `failed` (the phase itself could not run — definition unavailable, `DEFINITION_UNAVAILABLE`), → `needs_intervention` (recovery found an unresumable structural inconsistency, e.g. missing definition version, corrupt node rows, or phase/node mismatch — a `state-check` compensation node is NOT a trigger, it is operator-resolved via `checkStep`), → `abandoned` (via `workflow.abandon_compensation`, I-12) |
 | `completed` | Every compensation step completed | TERMINAL; instance status is still `failed` |
 | `partial` | ≥1 compensation step failed/refused; the rest completed | TERMINAL; instance status is still `failed`; `failedSteps` recorded |
 | `failed` | The compensation phase itself could not run (e.g. definition version unavailable) | TERMINAL; instance status is still `failed` |
@@ -512,7 +514,7 @@ outgoing transitions. `not_started` is INITIAL, not terminal.
 | P-1 | `not_started` → `running` | Instance fails with a non-empty compensation list (§1 I-6) | Engine (fail path) | Instance `running`/`waiting`, not already terminal; compensation list non-empty and parseable | `status='failed'`, `completed_at`, `compensation_phase='running'`, `compensation_position=0` | `workflow.instance.failed` | `failed` | If the tx rolls back, the instance is not failed and failure handling is retried by recovery via I-11 | Re-running I-6 on an already-`failed` instance is a no-op (instance already terminal) |
 | P-2 | `not_started` → `failed` | Instance fails and the definition is corrupt/unparseable at fail time (§1 I-6) | Engine (fail path) | Instance not already terminal; definition corrupt/unparseable | `status='failed'`, `completed_at`, `compensation_phase='failed'` | `workflow.instance.failed` with `DEFINITION_UNAVAILABLE` | `failed` | Phase `failed` is terminal; recovery leaves it untouched | As P-1 |
 | P-3 | `pending` → `running` | `workflow.resume_compensation` (NEW proposed RPC) | Operator, `workflow:manage` | Instance `failed`; phase `pending` | `compensation_phase='running'`; first uncompleted compensation node claimed (`pending → running`) in the same tx | `workflow.compensation.started` (proposed, doc D §7) | `compensation_started` (proposed) | Crash after the tx → phase `running`, discovered by the recovery query and resumable via `resume_compensation` | Repeat call while already `running` returns current state, no write, no new audit row |
-| P-4 | `pending` → `needs_intervention` | Recovery finds an unresumable structural inconsistency (e.g. a compensation node is `state-check`, or the definition is missing) | Recovery via the `workflow.recover` path (`workflow:recover`; tick-path actor `system:maintenance`, on-demand actor the Admin user's id) | Instance `failed`; phase `pending`; inconsistency found that recovery cannot resume automatically | `compensation_phase='needs_intervention'` | `workflow.compensation.needs_intervention` (proposed) | `compensation_needs_intervention` (proposed) | Recovery classifies and does NOT execute; operator resolves the blocker, then `resume_compensation` (P-7) | A repeated recovery pass on an already-`needs_intervention` phase is an idempotent no-op (no write, no new audit row) |
+| P-4 | `pending` → `needs_intervention` | Recovery finds an unresumable structural inconsistency (e.g. missing definition version, corrupt node rows, or phase/node mismatch — a `state-check` compensation node is NOT a trigger, it is operator-resolved via `checkStep`) | Recovery via the `workflow.recover` path (`workflow:recover`; tick-path actor `system:maintenance`, on-demand actor the Admin user's id) | Instance `failed`; phase `pending`; inconsistency found that recovery cannot resume automatically | `compensation_phase='needs_intervention'` | `workflow.compensation.needs_intervention` (proposed) | `compensation_needs_intervention` (proposed) | Recovery classifies and does NOT execute; operator resolves the blocker, then `resume_compensation` (P-7) | A repeated recovery pass on an already-`needs_intervention` phase is an idempotent no-op (no write, no new audit row) |
 | P-5 | `pending` → `abandoned` | `workflow.abandon_compensation` (§1 I-12) | Operator, `workflow:manage` | Instance `failed`; phase `pending` | `compensation_phase='abandoned'`; any non-terminal compensation node rows → `cancelled` | `workflow.compensation.abandoned` with operator + reason | `compensation_abandoned` | Phase `abandoned` is terminal; recovery leaves it untouched | Repeat abandon on `abandoned` = idempotent no-op success (no write, no new audit row, returns current state) |
 | P-6 | `running` → `completed` | Compensation list completes with all steps `completed` | Engine (during `resume_compensation`) | Instance `failed`; phase `running`; every compensation step terminal `completed` | `compensation_phase='completed'` | `workflow.compensation.completed` (proposed) | `compensation_completed` (proposed) | Terminal; recovery leaves it untouched | N/A (terminal) |
 | P-7 | `running` → `partial` | Compensation list completes with ≥1 step `failed`/refused | Engine (during `resume_compensation`) | Instance `failed`; phase `running`; ≥1 compensation step `failed` (incl. `WAITING_COMPENSATION_UNSUPPORTED`), the rest `completed` | `compensation_phase='partial'`; `failedSteps` recorded | `workflow.compensation.completed` with `failedSteps` (proposed) | `compensation_completed` (proposed) | Terminal; recovery leaves it untouched | N/A (terminal) |
@@ -563,7 +565,7 @@ mid-compensation. Abandonment of compensation is via
 | State | Meaning | Transitions |
 |---|---|---|
 | `idle` | Engine running normally; no recovery in progress | → `scanning` (engine startup, after migrations) or → `maintaining` (maintenance tick, or `workflow.recover` RPC) |
-| `maintaining` | **Maintenance tick pass (NEW, R1; authorization R2 — OD-17, refined R3 — OD-18):** the Electron-main lifecycle coordinator ticks every 60 s while the app is open and the engine is healthy, with an in-flight guard (skip if the previous tick has not returned), stopped on before-quit, calling the NEW proposed RPC `workflow.recover` (new narrow permission `workflow:recover`, Admin role only; tick path actor `system:maintenance`). **The local-process trust boundary is NOT an engine-side caller check** (R3, verified: `main.rs` performs no authentication and dispatch receives no caller identity — the engine cannot distinguish an Electron caller from any other stdio caller). The boundary is enforced by (a) Electron main as sole holder of the engine's stdio handles, (b) a per-launch maintenance token (OD-18, transport OD-21, R4) delivered over an INHERITED FILE DESCRIPTOR / PIPE — see "Maintenance token transport (R4)" below — that the engine verifies in memory and that the renderer/preload/HTTP paths never receive, and (c) the HTTP proxy refusing `workflow.recover` (and any maintenance method) by method name. Also entered by an on-demand `workflow.recover` RPC (logged-in Admin session; audit actor is the Admin's user id). Runs the SAME `recover_instances` algorithm as startup recovery (quarantine + classify only, never advance — see below) | → `idle` (pass complete) or → `failed` (pass failure — logged + audited, retried next tick, engine keeps running) |
+| `maintaining` | **Maintenance tick pass (NEW, R1; authorization R2 — OD-17, refined R3 — OD-18):** the Electron-main lifecycle coordinator ticks every 60 s while the app is open and the engine is healthy, with an in-flight guard (skip if the previous tick has not returned), stopped on before-quit, calling the NEW proposed RPC `workflow.recover` (new narrow permission `workflow:recover`, Admin role only; tick path actor `system:maintenance`). **The local-process trust boundary is NOT an engine-side caller check** (R3, verified: `main.rs` performs no authentication and dispatch receives no caller identity — the engine cannot distinguish an Electron caller from any other stdio caller). The boundary is enforced by (a) Electron main as sole holder of the engine's stdio handles, (b) a per-launch maintenance token (OD-18, transport OD-21, R4, corrected R5 — Correction A) delivered over an INHERITED PIPE — see "Maintenance token transport (R4, corrected R5)" below — that the engine verifies in memory and that the renderer/preload/HTTP paths never receive, and (c) the HTTP proxy refusing `workflow.recover` (and any maintenance method) by method name. Also entered by an on-demand `workflow.recover` RPC (logged-in Admin session; audit actor is the Admin's user id). Runs the SAME `recover_instances` algorithm as startup recovery (quarantine + classify only, never advance — see below) | → `idle` (pass complete) or → `failed` (pass failure — logged + audited, retried next tick, engine keeps running) |
 | `scanning` | Reading non-terminal instances and their nodes | → `quarantining` (stale leases found) or → `idle` (nothing to do) |
 | `quarantining` | Marking stale nodes `state-check`, appending `uncertainNodes`, emitting `resumed_after_restart` — one tx per instance | → `awaiting_operator` (uncertain nodes exist) or → `resuming` (no uncertain nodes) |
 | `awaiting_operator` | Uncertain nodes wait for `checkStep` (or Gate 2 reconciliation) | → `resuming` (all uncertain nodes resolved) |
@@ -585,16 +587,46 @@ code is Electron's 30 s `app.ping` heartbeat, which never calls
 `processTimers`. The maintenance tick is therefore NEW, not a description
 of current behaviour.)
 
-**Maintenance token transport (R4, D-R4-2; OD-21, BLOCKING).** The v1
-transport is an INHERITED FILE DESCRIPTOR / PIPE. Environment-variable
-transport is REJECTED for the token. Mechanism: Electron main creates a
-pipe at engine spawn, passes the read end as an extra stdio fd (fd 3),
-writes the 32-byte CSPRNG token once, and closes its write end; the
-engine reads fd 3 at startup, closes it, and holds the token in memory
-only (never persisted, never logged, never returned). Main sets CLOEXEC /
-closes fds so relay children do not inherit the token fd; the engine must
-close fd 3 before spawning relay workers. The token must NEVER be in any
-process environment. Threat model (8 actors): (1) renderer-controlled JS
+**Maintenance token transport (R4, corrected R5 — Correction A;
+D-R4-2; OD-21, APPROVED in R5).** The v1 transport is an INHERITED PIPE.
+Environment-variable transport is REJECTED for the token. **POSIX
+lifecycle (full contract: doc A §7.1):** (1) Electron main generates
+the 32-byte CSPRNG token at engine spawn; (2) main creates a dedicated
+anonymous pipe, both ends close-on-exec; (3) the read end is inherited
+by the engine as an extra stdio fd (fd 3), arranged explicitly in the
+spawn configuration; (4) main writes exactly 32 bytes, exactly once;
+(5) main closes its write end immediately after the write and its own
+read-end copy after spawn; (6) the engine reads fd 3 in a loop until
+exactly 32 bytes are accumulated — short/interrupted reads retried,
+end-of-file expected after the 32nd byte, any extra byte is a
+malformed / duplicate delivery; (7) the engine closes fd 3
+immediately after reading, before spawning any child and before
+serving RPCs; (8) the token is held in engine memory only; (9) the
+engine does not pass fd 3 or the token to Python relay workers or any
+other child (relay spawns use close-on-exec / explicit descriptor
+lists); (10) startup fails closed — a missing, malformed, truncated,
+or unreadable fd 3, or any read error, aborts startup before any RPC
+is served, with no maintenance authority established and no retry of
+delivery to the same process. Inheritance is a delivery mechanism, not
+a security proof: the contract never assumes a descriptor remains
+protected merely because it was originally inherited. **Windows
+contract (full contract: doc A §7.1):** a Windows `HANDLE` is not
+automatically equivalent to a POSIX file descriptor — handle values
+are process-local, inheritance is opt-in per handle, and none of the
+POSIX fd numbering (fd 3) applies. Main creates a dedicated anonymous
+pipe (or an equivalent secure inherited-handle mechanism) with only
+the read end inheritable; creates the engine with an explicit inherit
+list naming exactly that handle, so unrelated handles are not
+inherited; passes the handle to the Rust engine through a documented
+startup contract (the handle identifier only, as a startup parameter
+— never token bytes, never in argv or the environment); the engine
+reads exactly 32 bytes, closes the handle immediately after reading
+(before any spawn or RPC), spawns relay workers with inheritance
+disabled for the token handle, fails closed on a missing/invalid/
+truncated/unreadable handle, and both pipe ends are closed on startup
+failure. The cross-platform comparison table is in doc A §7.1. The
+token must NEVER be in any process environment, on either platform.
+Threat model (8 actors): (1) renderer-controlled JS
 — cannot obtain the token (no env, no fd, no IPC path; the IPC deny-list
 refuses `workflow.recover` by method name). (2) Preload-exposed API
 callers — same: not in the preload allow-list, no token. (3) Local HTTP

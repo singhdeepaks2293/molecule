@@ -1,10 +1,11 @@
 # Gate 1 — Recovery Algorithm
 
-> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
-> This revision corrects the R3 document against a read-only inspection of
-> the code at commit `1598b64` ("Automation Studio Gate 1 Revision 3",
-> committed and pushed 2026-12-04). Scope: design and research only. No
-> implementation is authorized by this document, and no source code,
+> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
+> This revision corrects the R4 metadata and records the project-owner
+> approval of OD-20 and OD-21 (doc E); it is a documentation correction
+> only, against inspection HEAD `08435a3` ("Automation Studio Gate 1
+> Revision 4", committed and pushed 2026-12-04). Scope: design and research
+> only. No implementation is authorized by this document, and no source code,
 > migration, database, or other file is changed by it.
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
 > R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
@@ -15,12 +16,14 @@
 > committed and pushed 2026-12-04).
 > R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
-> tree verified clean at R4 start (`git status --short` empty).
+> R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
+> tree verified clean at R5 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §1–§2 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
-> `1598b64` — the range contains only the three documentation commits
-> `f9aa7d1`, `ef6ca6e`, and `1598b64` (verified by `git log e4f0f99..1598b64`), so the
+> `08435a3` — the range contains only the four documentation commits
+> `f9aa7d1`, `ef6ca6e`, `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the
 > file:line evidence stands. The R1 claim that the documents were
 > uncommitted with "no commit or push" is corrected here: R1 was committed
 > as `f9aa7d1` and pushed. The R2 claim that the five documents were
@@ -28,20 +31,22 @@
 > corrected here: R2 was committed as `ef6ca6e` and pushed 2026-12-04.
 > The R3 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is likewise corrected here: R3 was
-> committed as `1598b64` and pushed 2026-12-04. The R4 revisions in this
-> file are uncommitted working-tree changes; no commit or push was made
-> by R4.
+> committed as `1598b64` and pushed 2026-12-04. The R4 claim that the five
+> documents were "uncommitted working-tree changes" with "no commit or
+> push" is likewise corrected here: R4 was committed as `08435a3` and
+> pushed 2026-12-04. The R5 revisions in this file are uncommitted
+> working-tree changes; no commit or push was made by R5.
 >
 > **R4 correction record.** This revision applies the shared R4 decision
 > record (D-R4-1 – D-R4-3) and the R4 header template (D-R4-4); where this
 > file contradicted the decision record, the decision record wins.
-> (1) Correction A — WAITING_COMPENSATION_PROHIBITED (OD-20, BLOCKING):
+> (1) Correction A — WAITING_COMPENSATION_PROHIBITED (OD-20, BLOCKING in R4 — APPROVED in R5):
 > wait.signal / wait.timer / wait.window are refused in compensation
 > lists at validation time, and a compensation step returning Waiting
 > fails at dispatch with WAITING_COMPENSATION_UNSUPPORTED (§2, §3 step 6,
 > §4.2, §9 row 31). (2) Correction B — the maintenance token transport
 > is an inherited file descriptor / pipe (fd 3), never an environment
-> variable (OD-21, BLOCKING); the R3 claims that the token "never leaves
+> variable (OD-21, BLOCKING in R4 — APPROVED in R5); the R3 claims that the token "never leaves
 > main's and the engine's memory" and that disk/log exfiltration is
 > "impossible by construction" are WITHDRAWN as stated for env transport
 > and replaced by the precise guarantees and residual risks in §1 and §3
@@ -51,9 +56,10 @@
 > no-op; terminal compensation phases are completed, partial, failed,
 > abandoned (not_started is initial); state-check compensation nodes are
 > operator-resolved via checkStep, not a needs_intervention trigger
-> (§3 step 6, §6.6, §9 rows 29–30). (4) R4 metadata per D-R4-4:
-> inspection HEAD 1598b64; R3 committed as 1598b64 and pushed; R4
-> revisions uncommitted, no commit or push by R4; R4 is not approved.
+> (§3 step 6, §6.6, §9 rows 29–30). (4) R5 metadata per D-R4-4:
+> inspection HEAD 08435a3; R4 committed as 08435a3 and pushed 2026-12-04; R5
+> revisions uncommitted, no commit or push by R5. R5 approves OD-20 and
+> OD-21 (doc E); the R4 revision as a whole is not approved by this revision.
 > The full OD-20 / OD-21 text lives in doc E.
 >
 > **Verified vs proposed behaviour.** Statements marked "today" / "verified"
@@ -85,9 +91,9 @@
 > [C — Execution-State Schema](gate-1-execution-state-schema.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64`
-> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection
-> baseline `e4f0f99` — no engine code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3`
+> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection
+> baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
 > Design only — no implementation is authorized by this document. The
 > pseudocode in §3 is a specification, not code to be compiled; do not
 > implement it under this gate.
@@ -95,7 +101,7 @@
 > Conventions: "today" marks behaviour verified in the current code;
 > "NEW" marks behaviour introduced by this design. File:line references are
 > to the code at `e4f0f99` unless marked `229db2f` (no engine code changed
-> between `e4f0f99` and `1598b64`, which contains only these five documents).
+> between `e4f0f99` and `08435a3`, which contains only these five documents).
 
 ## 1. Recovery lifecycle overview
 
@@ -132,18 +138,43 @@ authorized advance (see below).
    dispatch receives no caller identity), so the R2 phrase "local-process
    trust boundary" is replaced by an explicit mechanism: Electron main as
    sole holder of the engine's stdio handles + a per-launch maintenance
-   token (OD-18) delivered via an inherited file descriptor / pipe
-   (fd 3) at engine spawn — NEVER via an environment variable (OD-21) —
-   and verified by the engine in memory, which the renderer/preload/HTTP
-   paths never receive, + the HTTP proxy refusing `workflow.recover` by
-   method name (403, no engine call). Mechanism: Electron main creates a
-   pipe at engine spawn, passes the read end as an extra stdio fd (fd 3),
-   writes the 32-byte CSPRNG token once, and closes its write end; the
-   engine reads fd 3 at startup, closes it, and holds the token in memory
-   only (never persisted, logged, or returned). Main sets CLOEXEC / closes
-   fds so relay children do not inherit the token fd, and the engine
-   closes fd 3 before spawning relay workers. The token is NEVER in any
-   process environment. The R3 claims that the token "never leaves main's
+   token (OD-18) delivered via an inherited pipe at engine spawn —
+   NEVER via an environment variable (OD-21) — and verified by the
+   engine in memory, which the renderer/preload/HTTP paths never
+   receive, + the HTTP proxy refusing `workflow.recover` by method name
+   (403, no engine call). **Transport contract (R5, Correction A; full
+   contract and cross-platform comparison table: doc A §7.1). POSIX
+   lifecycle:** Electron main generates the 32-byte CSPRNG token at
+   spawn, creates a dedicated anonymous pipe (both ends close-on-exec),
+   passes the read end as an extra stdio fd (fd 3) by explicit spawn
+   configuration, writes exactly 32 bytes once, and closes its write
+   end (and its read-end copy after spawn); the engine reads fd 3 in a
+   loop until exactly 32 bytes are accumulated (short/interrupted reads
+   retried; EOF expected after the 32nd byte — any extra byte is a
+   malformed / duplicate delivery), closes fd 3 immediately after
+   reading (before any spawn, including relay workers, and before
+   serving RPCs), and holds the token in memory only. The engine does
+   not pass fd 3 or the token to relay workers or any other child.
+   Startup fails closed on a missing, malformed, truncated, or
+   unreadable fd 3, or any read error — startup aborts before any RPC
+   is served, no maintenance authority is established, and delivery is
+   not retried to the same process; a fresh spawn mints a fresh token.
+   Inheritance is a delivery mechanism, not a security proof: the
+   contract never assumes a descriptor remains protected merely because
+   it was originally inherited. **Windows contract:** a Windows
+   `HANDLE` is not automatically equivalent to a POSIX file descriptor
+   (handle values are process-local, inheritance is opt-in per handle,
+   fd 3 numbering does not apply). Main creates a dedicated anonymous
+   pipe (or an equivalent secure inherited-handle mechanism) with only
+   the read end inheritable, creates the engine with an explicit
+   inherit list naming exactly that handle, and passes the handle
+   through a documented startup contract (handle identifier only —
+   never token bytes, never in argv or the environment); the engine
+   reads exactly 32 bytes, closes the handle immediately after reading,
+   spawns relay workers with inheritance disabled for the token handle,
+   fails closed on a missing/invalid/truncated/unreadable handle, and
+   both pipe ends are closed on startup failure. The token is NEVER in
+   any process environment, on either platform. The R3 claims that the token "never leaves main's
    and the engine's memory" and that disk/log exfiltration is "impossible
    by construction" are WITHDRAWN as stated for env transport and replaced
    by the precise guarantees in §3: the token is protected against passive
@@ -299,15 +330,28 @@ function maintenance_recovery(db, owner_token):
     # transport CORRECTED in R4 — OD-21, doc A §7.1): workflow.recover
     # requires the new narrow permission workflow:recover (Admin role
     # only). Tick path: Electron main presents the per-launch maintenance
-    # token (OD-18) delivered via an inherited file descriptor / pipe
-    # (fd 3) at engine spawn — NEVER via an environment variable (OD-21).
-    # Main creates the pipe at spawn, passes the read end as an extra
-    # stdio fd (fd 3), writes the 32-byte CSPRNG token once, and closes
-    # its write end; the engine reads fd 3 at startup, closes it, and
-    # holds the token in memory only (never persisted, logged, or
-    # returned). Main sets CLOEXEC / closes fds so relay children do not
-    # inherit the token fd; the engine closes fd 3 before spawning relay
-    # workers. The token is NEVER in any process environment. The engine
+    # token (OD-18) delivered via an inherited pipe at engine spawn —
+    # NEVER via an environment variable (OD-21). Transport contract
+    # (R5, Correction A; full POSIX/Windows contract and comparison
+    # table: doc A §7.1). POSIX: main creates the pipe at spawn, passes
+    # the read end as an extra stdio fd (fd 3), writes the 32-byte
+    # CSPRNG token once, and closes its write end; the engine reads fd 3
+    # in a loop until exactly 32 bytes are accumulated (short/interrupted
+    # reads retried; EOF expected after the 32nd byte — extra bytes are
+    # malformed), closes fd 3 immediately after reading, and holds the
+    # token in memory only (never persisted, logged, or returned).
+    # Windows: dedicated anonymous pipe (or equivalent inherited-handle
+    # mechanism), only the read end inheritable, engine created with an
+    # explicit inherit list naming exactly that handle, handle obtained
+    # via a documented startup contract (handle identifier only — never
+    # token bytes, never argv/env); engine reads exactly 32 bytes and
+    # closes the handle immediately after reading. On either platform
+    # the engine closes the descriptor/handle before spawning relay
+    # workers, never passes it (or the token) to a child, and startup
+    # FAILS CLOSED on a missing, malformed, truncated, or unreadable
+    # descriptor/handle or any read error (no RPC served, no maintenance
+    # authority, no re-delivery to the same process). The token is NEVER
+    # in any process environment. The engine
     # verifies the token in memory with a constant-time comparison BEFORE
     # any permission check — a marker supplied by a caller is NOT proof
     # the caller is trusted, and NO engine-side caller check exists
@@ -1275,7 +1319,7 @@ that either commits or rolls back atomically; there is no in-between.
 | 21 | Stale fence write rejection (NEW, R1; parent-generation comparison R2 — §6.3) | The conditional completion write returns 0 rows (§6.3); no tx commits a node outcome. The write compares against the parent instance's CURRENT generation, so it is rejected even when the reclaiming owner has not yet quarantined the node row | Node is `state-check` (reclaimed) or still `running` under a new owner; the late write changed nothing | Recovery leaves the node in `state-check`; Gate 2 reconciliation / `checkStep` resolves the uncertain external effect. The engine does NOT retry and does NOT re-execute | Yes — `checkStep` / Gate 2 | `stale_fence_write_is_rejected_not_retried` |
 | 22 | Snapshot hash mismatch (NEW, R1) | No crash tx involved — the mismatch is detected at load (§3 step 3b) | `snapshot_hash` differs from the hash recomputed from rows, or `state_json` is unparseable | Recovery rebuilds the snapshot from rows + audits `workflow.state.snapshot_rebuilt` and proceeds; it never quarantines for a corrupt snapshot alone (§5) | No | `snapshot_hash_mismatch_rebuilds_from_rows` |
 | 23 | During compensation resume (NEW, R3) | `resume_compensation` executes compensation steps one tx per step (node completion + `compensation_position` advance + `step_compensated` event; audit row per OD-19) | Instance `failed`, phase `running`; completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; the operator resumes again from `compensation_position` — no step re-runs. R4 (OD-20): no waiting node — resume continues from the durable node position only; a compensation step returning Waiting is recorded failed (`WAITING_COMPENSATION_UNSUPPORTED`) | Yes — resume compensation | `crash_during_compensation_resume_resumes_from_position` |
-| 24 | Maintenance authorization forgery (NEW, R3; OD-18) | No crash tx involved — an authorization test, not a crash point | Renderer/HTTP/preload attempt to invoke `workflow.recover` | Refused at every layer: method absent from the preload allow-list; main's IPC handler denies it by method name; the proxy denies it by method name (403, no engine call); the engine refuses without a valid per-launch token delivered via the inherited fd 3 pipe at spawn (never via environment — env-var transport rejected, R4 OD-21) or Admin session; forged `actor`/`principal` fields ignored | No state change; denial audited | No — authorization test, not a recovery case | `renderer_cannot_invoke_maintenance`, `http_cannot_invoke_maintenance`, `forged_principal_field_ignored` |
+| 24 | Maintenance authorization forgery (NEW, R3; OD-18) | No crash tx involved — an authorization test, not a crash point | Renderer/HTTP/preload attempt to invoke `workflow.recover` | Refused at every layer: method absent from the preload allow-list; main's IPC handler denies it by method name; the proxy denies it by method name (403, no engine call); the engine refuses without a valid per-launch token delivered via the inherited pipe at spawn (POSIX fd 3; Windows inherited handle — doc A §7.1, R5 Correction A) (never via environment — env-var transport rejected, R4 OD-21) or Admin session; forged `actor`/`principal` fields ignored | No state change; denial audited | No — authorization test, not a recovery case | `renderer_cannot_invoke_maintenance`, `http_cannot_invoke_maintenance`, `forged_principal_field_ignored` |
 | 25 | State tx commits, audit write fails (NEW, R3; OD-19) | The state tx committed; the audit write (outside the tx today) is refused | State+event durable; audit row missing (TODAY). TARGET: the audit row is inside the tx, so the failed audit rolls the transition back — this crash point cannot occur | TODAY: documented gap — no reconstruction, no retry; the outbox event is the record. TARGET: the operation fails visibly and retryably; the test asserts the target | No (today) / Yes — retry the operation (target) | `audit_failure_rolls_back_transition` (target) + `audit_failure_today_drops_row` (documents the gap) |
 | 26 | Repeated / duplicate recovery invocation (NEW, R3) | Two recovery passes over the same rows (sequential repeats, or overlapping passes) | First pass: rows in post-recovery state, one event + one audit row per affected instance (carrying `recovery_run_id`). Second pass: rows already recovered | Second pass is a no-op: no new event, no new audit row, no duplicate state transition. Overlapping passes cannot double-quarantine: the second finds the rows already `state-check` | No | `repeated_recovery_is_idempotent`, `duplicate_recovery_invocation_emits_nothing_new` |
 | 27 | Unauthorized operator action (NEW, R3) | No crash tx involved — an authorization test | `workflow.resume_compensation` / `workflow.abandon_compensation` invoked without `workflow:manage` | Refused with no write; the refusal is audited where a session actor exists (denied-attempt audit row) | No state change | No — authorization test | `unauthorized_compensation_resume_refused`, `unauthorized_compensation_abandon_refused` |
@@ -1283,7 +1327,7 @@ that either commits or rolls back atomically; there is no in-between.
 | 29 | Repeated recovery on an already-`needs_intervention` phase (NEW, R4; Correction C) | No write occurs — the per-instance tx (if any) commits nothing for this phase | Phase already `needs_intervention` (entered earlier from `pending` or `running` on an unresumable structural inconsistency) | Recovery performs NO write and emits NO new audit row — an idempotent no-op (§3 step 6 source guard: `needs_intervention` is entered ONLY from `pending` or `running`) | No | `repeated_recovery_on_needs_intervention_is_noop` |
 | 30 | Transition attempt out of a terminal compensation phase (NEW, R4; Correction C) | The attempted transition is refused before any write; no tx commits a phase change | Phase `completed` / `partial` / `failed` / `abandoned` (terminal); a transition is attempted (e.g. abandon on `abandoned`, resume on `completed`) | Refused: no write, no new audit row. A repeated terminal transition returns the current state as an idempotent no-op success. Remediation uses a separate remediation/follow-up record (new workflow instance or incident); `compensation_phase` is never rewritten and forward execution is never restarted as a workaround | No | `terminal_compensation_phase_transition_refused`, `repeated_terminal_transition_is_noop` |
 | 31 | Compensation step returns Waiting (NEW, R4; OD-20, WAITING_COMPENSATION_PROHIBITED) | The compensation step's dispatch tx (step recorded failed; compensation continues with the remaining steps) | A grandfathered/legacy definition with a wait step in the compensation list, or a wait step that passed validation before the prohibition (new definitions are refused at validation time with `VALIDATION_FAILED`) | `run_compensation` treats the Waiting return as a step failure: error code `WAITING_COMPENSATION_UNSUPPORTED`, the step is recorded failed in `failedSteps`, compensation continues with the remaining steps; the phase outcome follows the existing rule (no failed steps → `completed`, otherwise `partial`). No compensation timer row, no signal consumption, no stuck wait — there is no compensation wake-up for recovery to perform (§8) | No | `waiting_compensation_step_fails_unsupported` |
-| 32 | Maintenance token missing / invalid / expired (NEW, R4; OD-21) | No tx — refused before `recover_instances` runs | `workflow.recover` invoked without a valid per-launch token: token absent, wrong, or from a previous launch | Refused, no recovery side effect, denial audited; the pass retries on the next tick with the current token. The token is delivered only via the inherited fd 3 pipe at spawn, never via environment | No | `maintenance_token_missing_refused`, `maintenance_token_invalid_refused`, `maintenance_token_expired_refused` |
+| 32 | Maintenance token missing / invalid / expired (NEW, R4; OD-21) | No tx — refused before `recover_instances` runs | `workflow.recover` invoked without a valid per-launch token: token absent, wrong, or from a previous launch | Refused, no recovery side effect, denial audited; the pass retries on the next tick with the current token. The token is delivered only via the inherited pipe at spawn (POSIX fd 3; Windows inherited handle — doc A §7.1, R5 Correction A), never via environment; a missing, malformed, truncated, or unreadable descriptor/handle aborts engine startup fail-closed | No | `maintenance_token_missing_refused`, `maintenance_token_invalid_refused`, `maintenance_token_expired_refused` |
 | 33 | Engine restart invalidates the maintenance token (NEW, R4; OD-21) | No tx | Engine restarted; Electron main minted a fresh token at spawn | The old token is refused after restart; the new token re-establishes authority. Token lifetime is exactly one engine lifetime; rotation is revocation | No | `restart_invalidates_maintenance_token` |
 
 **Note on row 18 (cancel) — R3 correction.** The R2 note said the

@@ -1,6 +1,6 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -13,20 +13,22 @@
 > committed and pushed 2026-12-04).
 > R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
-> tree verified clean at R4 start (`git status --short` empty).
+> R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
+> tree verified clean at R5 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `1598b64` — the
-> range contains only the three documentation commits `f9aa7d1`, `ef6ca6e`,
-> and `1598b64` (verified by `git log e4f0f99..1598b64`), so the file:line
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` — the
+> range contains only the four documentation commits `f9aa7d1`, `ef6ca6e`,
+> `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line
 > evidence stands.
-> The R3 claim that the five documents were "uncommitted working-tree
-> changes" with "no commit or push" is corrected here: R3 was committed as
-> `1598b64` and pushed 2026-12-04. The R4 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R4.
+> The R4 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is corrected here: R4 was committed as
+> `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
+> uncommitted working-tree changes; no commit or push was made by R5.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
-> changed between `e4f0f99` and `1598b64`, which contains only these five
+> changed between `e4f0f99` and `08435a3`, which contains only these five
 > documents) is distinguished from proposed behaviour throughout: §1 is
 > verified current state; §2–§9 are **proposed** design. R1 corrects the
 > R0 snapshot model: the snapshot is now purely derived (refs/hashes/counters
@@ -44,7 +46,7 @@
 > D-R4-1), and the maintenance-token transport (§3.1, D-R4-2 /
 > OD-21): the token travels by inherited file descriptor / pipe, never
 > by environment variable, and the R3 claim that it "never leaves
-> main's and the engine's memory" is withdrawn as stated (see §3.1).
+> main's and the engine's memory" is withdrawn as stated (see §3.1). R5 corrects the R4 metadata and records the owner approval of OD-20 and OD-21 (doc E).
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -53,7 +55,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
 > Design only — no implementation is authorized by this document. The DDL in
 > §3 is a **proposed** schema for the Phase 2 migration; no migration is
 > created or modified by this gate (the migration number is rechecked at
@@ -248,16 +250,30 @@ ALTER TABLE workflow_instances
 -- No maintenance-token column exists, by design (R3, OD-18): the
 -- per-launch maintenance token is held in engine memory only, never
 -- persisted to SQLite, never logged, never returned by any RPC.
--- (R4, D-R4-2 / OD-21): the token reaches the engine by inherited file
--- descriptor / pipe — Electron main creates a pipe at engine spawn,
--- passes the read end as an extra stdio fd (fd 3), writes the 32-byte
--- CSPRNG token once, and closes its write end; the engine reads fd 3
--- at startup, closes it, and holds the token in memory only. The token
--- must NEVER be in any process environment (env-var transport is
--- rejected for the token). Main sets CLOEXEC / closes fds so relay
--- children do not inherit the token fd; the engine must close fd 3
--- before spawning relay workers. The R3 claim that the token "never
--- leaves main's and the engine's memory" is WITHDRAWN as stated: the
+-- (R4, D-R4-2 / OD-21; transport corrected R5, Correction A): the
+-- token reaches the engine by inherited pipe — Electron main creates a
+-- pipe at engine spawn, writes the 32-byte CSPRNG token once, and
+-- closes its write end; the engine reads exactly 32 bytes at startup
+-- (short/interrupted reads retried; end-of-file/stream expected after
+-- the 32nd byte — any extra byte is a malformed / duplicate delivery),
+-- closes the descriptor/handle immediately after reading, and holds
+-- the token in memory only. POSIX form: the read end is inherited as
+-- an extra stdio fd (fd 3), both pipe ends close-on-exec, main closes
+-- its read-end copy after spawn, and the engine closes fd 3 before
+-- spawning relay workers. Windows form: a dedicated anonymous pipe (or
+-- equivalent secure inherited-handle mechanism) with only the read end
+-- inheritable, the engine created with an explicit inherit list naming
+-- exactly that handle, and the handle obtained by the engine through
+-- a documented startup contract (handle identifier only — never token
+-- bytes, never in argv or the environment); a Windows HANDLE is not
+-- automatically equivalent to a POSIX file descriptor. Startup fails
+-- closed on a missing, malformed, truncated, or unreadable
+-- descriptor/handle. The token must NEVER be in any process
+-- environment (env-var transport is rejected for the token). Full
+-- POSIX/Windows contract and cross-platform comparison table: doc A
+-- §7.1. Relay children never inherit the token descriptor/handle. The
+-- R3 claim that the token "never leaves main's and the engine's
+-- memory" is WITHDRAWN as stated: the
 -- precise claims are that it is protected against passive observation
 -- (no /proc/<pid>/environ or ps exposure, no child-process inheritance)
 -- but NOT against active attack by other processes under the same OS
@@ -281,7 +297,9 @@ ALTER TABLE workflow_instances
 -- abandoned = TERMINAL / immutable (no outgoing transitions, never
 -- rewritten or reopened); pending, running, needs_intervention =
 -- non-terminal. pending = failure occurred but compensation has not
--- begun (discovered limbo); needs_intervention = recovery found an
+-- begun (instance already failed; a pre-failure limbo instance is still
+-- running and is completed INTO pending by recovery, doc D §3 step 5);
+-- needs_intervention = recovery found an
 -- inconsistency it cannot resume automatically; abandoned = operator
 -- abandoned via the proposed RPC workflow.abandon_compensation or
 -- cancel of a limbo instance. (R4, D-R4-3) There is NO wildcard
@@ -384,7 +402,7 @@ with durable node rows under node path `compensation.<key>` (§3.1,
 doc B §6). The instance transitions to `failed` **first** (one tx:
 `status=failed` + `compensation_phase=running` + the `failed` event);
 compensation then runs as the post-terminal phase. **Waiting
-compensation is PROHIBITED in v1 (R4, D-R4-1 / OD-20, BLOCKING):**
+compensation is PROHIBITED in v1 (R4, D-R4-1 / OD-20, APPROVED in R5 — PROJECT OWNER DECISION):**
 (1) `validate_steps` refuses `wait.signal`, `wait.timer`, and
 `wait.window` in the compensation list at validation time
 (`VALIDATION_FAILED` naming the step key; the definition is not saved).
