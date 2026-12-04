@@ -1,8 +1,8 @@
 # Gate 1 — Recovery Algorithm
 
-> **Gate 1 Revision 3 (R3) — documentation correction only, 2026-12-04.**
-> This revision corrects the R2 document against a read-only inspection of
-> the code at commit `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
+> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
+> This revision corrects the R3 document against a read-only inspection of
+> the code at commit `1598b64` ("Automation Studio Gate 1 Revision 3",
 > committed and pushed 2026-12-04). Scope: design and research only. No
 > implementation is authorized by this document, and no source code,
 > migration, database, or other file is changed by it.
@@ -13,19 +13,48 @@
 > committed and pushed 2026-12-04).
 > R2 revision commit: `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `ef6ca6e`, branch `main`, schema v24, working
-> tree verified clean at R3 start (`git status --short` empty).
+> R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
+> tree verified clean at R4 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §1–§2 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
-> `ef6ca6e` — the range contains only the two documentation commits
-> `f9aa7d1` and `ef6ca6e` (verified by `git log e4f0f99..ef6ca6e`), so the
+> `1598b64` — the range contains only the three documentation commits
+> `f9aa7d1`, `ef6ca6e`, and `1598b64` (verified by `git log e4f0f99..1598b64`), so the
 > file:line evidence stands. The R1 claim that the documents were
 > uncommitted with "no commit or push" is corrected here: R1 was committed
 > as `f9aa7d1` and pushed. The R2 claim that the five documents were
 > "uncommitted working-tree changes" with "no commit or push" is likewise
 > corrected here: R2 was committed as `ef6ca6e` and pushed 2026-12-04.
-> The R3 revisions in this file are uncommitted working-tree changes; no
-> commit or push was made by R3.
+> The R3 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is likewise corrected here: R3 was
+> committed as `1598b64` and pushed 2026-12-04. The R4 revisions in this
+> file are uncommitted working-tree changes; no commit or push was made
+> by R4.
+>
+> **R4 correction record.** This revision applies the shared R4 decision
+> record (D-R4-1 – D-R4-3) and the R4 header template (D-R4-4); where this
+> file contradicted the decision record, the decision record wins.
+> (1) Correction A — WAITING_COMPENSATION_PROHIBITED (OD-20, BLOCKING):
+> wait.signal / wait.timer / wait.window are refused in compensation
+> lists at validation time, and a compensation step returning Waiting
+> fails at dispatch with WAITING_COMPENSATION_UNSUPPORTED (§2, §3 step 6,
+> §4.2, §9 row 31). (2) Correction B — the maintenance token transport
+> is an inherited file descriptor / pipe (fd 3), never an environment
+> variable (OD-21, BLOCKING); the R3 claims that the token "never leaves
+> main's and the engine's memory" and that disk/log exfiltration is
+> "impossible by construction" are WITHDRAWN as stated for env transport
+> and replaced by the precise guarantees and residual risks in §1 and §3
+> (§1, §3, §9 rows 32–33). (3) Correction C — the wildcard is removed:
+> needs_intervention is entered ONLY from pending or running; repeated
+> recovery on an already needs_intervention phase is an idempotent
+> no-op; terminal compensation phases are completed, partial, failed,
+> abandoned (not_started is initial); state-check compensation nodes are
+> operator-resolved via checkStep, not a needs_intervention trigger
+> (§3 step 6, §6.6, §9 rows 29–30). (4) R4 metadata per D-R4-4:
+> inspection HEAD 1598b64; R3 committed as 1598b64 and pushed; R4
+> revisions uncommitted, no commit or push by R4; R4 is not approved.
+> The full OD-20 / OD-21 text lives in doc E.
 >
 > **Verified vs proposed behaviour.** Statements marked "today" / "verified"
 > were confirmed in the code at `e4f0f99` (see the verified-facts note in
@@ -56,8 +85,8 @@
 > [C — Execution-State Schema](gate-1-execution-state-schema.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `ef6ca6e`
-> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; code-inspection
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64`
+> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection
 > baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document. The
 > pseudocode in §3 is a specification, not code to be compiled; do not
@@ -66,7 +95,7 @@
 > Conventions: "today" marks behaviour verified in the current code;
 > "NEW" marks behaviour introduced by this design. File:line references are
 > to the code at `e4f0f99` unless marked `229db2f` (no engine code changed
-> between `e4f0f99` and `ef6ca6e`, which contains only these five documents).
+> between `e4f0f99` and `1598b64`, which contains only these five documents).
 
 ## 1. Recovery lifecycle overview
 
@@ -96,16 +125,42 @@ authorized advance (see below).
    **logged and audited and retried on the next tick; it never aborts the
    engine** — unlike startup recovery, where failure aborts startup.
    **Authorization (R2 — OD-17, trust boundary CORRECTED in R3 — OD-18,
-   doc A §7.1):** the tick path is a dedicated system capability — actor
+   transport CORRECTED in R4 — OD-21, doc A §7.1):** the tick path is a dedicated system capability — actor
    `system:maintenance`, holding exactly the new narrow permission
    `workflow:recover` (Admin role only) and nothing else. **No engine-side
    caller check exists** (verified: `main.rs` performs no authentication;
    dispatch receives no caller identity), so the R2 phrase "local-process
    trust boundary" is replaced by an explicit mechanism: Electron main as
    sole holder of the engine's stdio handles + a per-launch maintenance
-   token (OD-18) that the engine verifies in memory and that the
-   renderer/preload/HTTP paths never receive + the HTTP proxy refusing
-   `workflow.recover` by method name (403, no engine call). A marker
+   token (OD-18) delivered via an inherited file descriptor / pipe
+   (fd 3) at engine spawn — NEVER via an environment variable (OD-21) —
+   and verified by the engine in memory, which the renderer/preload/HTTP
+   paths never receive, + the HTTP proxy refusing `workflow.recover` by
+   method name (403, no engine call). Mechanism: Electron main creates a
+   pipe at engine spawn, passes the read end as an extra stdio fd (fd 3),
+   writes the 32-byte CSPRNG token once, and closes its write end; the
+   engine reads fd 3 at startup, closes it, and holds the token in memory
+   only (never persisted, logged, or returned). Main sets CLOEXEC / closes
+   fds so relay children do not inherit the token fd, and the engine
+   closes fd 3 before spawning relay workers. The token is NEVER in any
+   process environment. The R3 claims that the token "never leaves main's
+   and the engine's memory" and that disk/log exfiltration is "impossible
+   by construction" are WITHDRAWN as stated for env transport and replaced
+   by the precise guarantees in §3: the token is protected against passive
+   observation (no `/proc/<pid>/environ` exposure, no `ps eww` exposure,
+   no child-process inheritance) and against other local OS users, but
+   NOT against active attack by other processes under the same OS account
+   (ptrace, `/proc/<pid>/mem` memory reads), privileged administrators /
+   root / `CAP_SYS_PTRACE`, or same-user plugins/extensions. Residual
+   risks: core dumps may capture heap memory including the token
+   (deployment should disable/restrict core dumps for the engine —
+   documented, not guaranteed), and a token holder within a launch can
+   replay it (bearer within one launch; replay protection is launch
+   scoping + invalidation on restart, not per-call nonces — HMAC
+   challenge/response is deferred future hardening, not v1). Token
+   lifetime is exactly one engine lifetime; rotation is revocation, and
+   an engine restart re-establishes authority (main mints a fresh token
+   at spawn; the old token is refused after restart). A marker
    supplied by a caller is not proof the caller is trusted.
    Electron main has no session of its own and cannot borrow an Admin's
    session (verified: `engine.rs:775`, `bridge.ts:660, 667`). This
@@ -205,7 +260,7 @@ external calls, no guessing:
 | Not started | No node row, or row `pending` | Nothing ran | Eligible to run on resume |
 | Started, not finished | Node row `running` with a **live** lease | The action call is (or was very recently) in flight | Left alone — a live lease is never pre-empted; only a later pass after expiry reclassifies it. **R1:** at maintenance time a live lease means another process owns the instance, since this process cannot be executing and recovering concurrently in the single-threaded engine (§1) — the instance is skipped, read-only, under the "live lease, other owner" bucket below. |
 | Failure handling interrupted (limbo) | Instance `running` AND EXISTS an exhausted failed node (`attempt >= max_attempts`, `next_attempt_at` elapsed or NULL) AND no terminal transition has run | The crash happened between the final failed attempt and the terminal `failed` transition — today `fail_instance` (`workflow.rs:2234-2267`) is called only from `advance_instance` (2570) and `check_step` (3905), so a crash in that window leaves the instance `running` with an exhausted failed step and no coded intervention path (`advance_instance` returns early on the exhausted failed step, 2347-2357) | Recovery **completes the failure handling** in one tx: `status='failed'`, `compensation_phase='pending'`, `failed` event (see §3 step 5). Recovery MAY perform this local transition; it executes nothing. The instance then follows the compensation resume/abandon path (§2, "compensation interrupted") |
-| Compensation interrupted | Instance `failed` AND `compensation_phase` IN (`pending`, `running`, `needs_intervention`) | Compensation was interrupted (crash mid-compensation, or limbo completed by recovery into `pending`) — **R1 failed-first model:** the instance transitions to `failed` FIRST (one tx: `status=failed` + `compensation_phase=running` + `failed` event), and compensation then executes as a POST-TERMINAL phase with durable node rows under node path `compensation.<key>` | Resume via proposed `workflow.resume_compensation` (`workflow:manage`, resumes from `compensation_position`); `checkStep` resolves state-check compensation nodes; abandon via proposed `workflow.abandon_compensation` (`workflow:manage`) or cancel of a limbo instance (phase → `abandoned`). See §4.2 mid-compensation row and §6 |
+| Compensation interrupted | Instance `failed` AND `compensation_phase` IN (`pending`, `running`, `needs_intervention`) | Compensation was interrupted (crash mid-compensation, or limbo completed by recovery into `pending`) — **R1 failed-first model:** the instance transitions to `failed` FIRST (one tx: `status=failed` + `compensation_phase=running` + `failed` event), and compensation then executes as a POST-TERMINAL phase with durable node rows under node path `compensation.<key>` | Resume via proposed `workflow.resume_compensation` (`workflow:manage`, resumes from `compensation_position`); `checkStep` resolves state-check compensation nodes; abandon via proposed `workflow.abandon_compensation` (`workflow:manage`) or cancel of a limbo instance (phase → `abandoned`). See §4.2 mid-compensation row and §6. **R4 (OD-20, WAITING_COMPENSATION_PROHIBITED):** no waiting compensation node exists — resume continues from the durable node position only, and a compensation step returning Waiting is recorded failed (`WAITING_COMPENSATION_UNSUPPORTED`). State-check compensation nodes are operator-resolved via `checkStep` and are NOT a `needs_intervention` trigger — `needs_intervention` is only for unresumable structural inconsistency (missing definition version, corrupt node rows, phase/node mismatch), entered only from `pending` or `running` (§3 step 6) |
 | Snapshot corrupt | `snapshot_hash` mismatch against the canonical snapshot recomputed from rows, or `state_json` unparseable | The derived snapshot cannot be trusted, but the rows can | **Rebuild the snapshot from rows + audit** (`workflow.state.snapshot_rebuilt`); never quarantine for a corrupt snapshot alone. Proceed with recovery. See §5 |
 | Live lease, other owner | Instance row `owner_token` is another process's token AND `instance_lease_expires_at` is live | Another live engine process owns this instance | Skip the instance entirely, read-only; audit `INSTANCE_LEASED`. No writes, no claim attempt that could disturb the owner |
 | Started, outcome unknown | Node row `running` with an **expired or absent** lease | The action may or may not have taken effect externally | → `state-check` + `uncertainNodes`; human `checkStep`, or Gate 2 reconciliation where the external system can confirm |
@@ -241,14 +296,44 @@ function maintenance_recovery(db, owner_token):
     # on demand via the same RPC. Failure is logged + audited, retried
     # next tick; it NEVER aborts the engine and NEVER advances.
     # AUTHORIZATION (R2 — OD-17, trust boundary CORRECTED in R3 — OD-18,
-    # doc A §7.1): workflow.recover requires the new narrow permission
-    # workflow:recover (Admin role only). Tick path: Electron main presents
-    # the per-launch maintenance token (OD-18); the engine verifies it in
-    # memory with a constant-time comparison BEFORE any permission check —
-    # a marker supplied by a caller is NOT proof the caller is trusted,
-    # and NO engine-side caller check exists (main.rs performs no
-    # authentication). Main's IPC handler denies workflow.recover by method
-    # name; the HTTP proxy denies it by method name (403, no engine call).
+    # transport CORRECTED in R4 — OD-21, doc A §7.1): workflow.recover
+    # requires the new narrow permission workflow:recover (Admin role
+    # only). Tick path: Electron main presents the per-launch maintenance
+    # token (OD-18) delivered via an inherited file descriptor / pipe
+    # (fd 3) at engine spawn — NEVER via an environment variable (OD-21).
+    # Main creates the pipe at spawn, passes the read end as an extra
+    # stdio fd (fd 3), writes the 32-byte CSPRNG token once, and closes
+    # its write end; the engine reads fd 3 at startup, closes it, and
+    # holds the token in memory only (never persisted, logged, or
+    # returned). Main sets CLOEXEC / closes fds so relay children do not
+    # inherit the token fd; the engine closes fd 3 before spawning relay
+    # workers. The token is NEVER in any process environment. The engine
+    # verifies the token in memory with a constant-time comparison BEFORE
+    # any permission check — a marker supplied by a caller is NOT proof
+    # the caller is trusted, and NO engine-side caller check exists
+    # (main.rs performs no authentication). Threat model (8 actors):
+    # renderer JS and preload callers cannot obtain the token (no env, no
+    # fd, no IPC path; IPC deny-list refuses workflow.recover by method
+    # name); local HTTP clients are denied by the proxy by method name
+    # (403, no engine call; forged actor/token fields ignored, denial
+    # audited); other local OS users are protected; other processes under
+    # the same OS account, same-user plugins/extensions, and privileged
+    # administrators / root / CAP_SYS_PTRACE are EXCLUDED from protection
+    # against ACTIVE attack (ptrace, /proc/<pid>/mem) but protected
+    # against PASSIVE observation (no environ/ps/child inheritance);
+    # remote network attackers are OUT OF SCOPE (local-first app).
+    # Residual risks: core dumps may capture heap memory including the
+    # token (deployment should disable/restrict core dumps — documented,
+    # not guaranteed); a token holder within a launch can replay it
+    # (bearer within one launch; launch scoping + invalidation on
+    # restart, not per-call nonces — HMAC challenge/response deferred as
+    # future hardening, not v1). Token lifetime is exactly one engine
+    # lifetime; rotation is revocation; engine restart re-establishes
+    # authority (main mints a fresh token at spawn; the old token is
+    # refused after restart). Missing/invalid/expired token -> refused,
+    # no recovery side effect, denial audited. Main's IPC handler denies
+    # workflow.recover by method name; the HTTP proxy denies it by method
+    # name (403, no engine call).
     # Audit actor system:maintenance. On-demand path: a logged-in Admin
     # session calls workflow.recover explicitly; audit actor is the Admin's
     # user id. Electron main has no session of its own and cannot borrow an
@@ -281,7 +366,7 @@ function recover_instance(db, inst, owner_token, trigger, counts):
     # refuses state written by a NEWER interpreter major with
     # UNSUPPORTED_STATE_VERSION. interpreter_version is TEXT
     # "<major>.<minor>" (e.g. "1.0"); engine_build is TEXT free-form
-    # (e.g. "0.1.0+ef6ca6e"), diagnostics ONLY. The R0 engine_version
+    # (e.g. "0.1.0+1598b64"), diagnostics ONLY. The R0 engine_version
     # INTEGER DEFAULT 24 proposal is WITHDRAWN.
     version = inst.exec_state_version ?? 0
     if version > CURRENT_EXEC_STATE_VERSION (1):
@@ -469,22 +554,51 @@ function recover_instance(db, inst, owner_token, trigger, counts):
         return
 
     # --- 6. Interrupted compensation: classify, do not execute ---
+    # (R4 — OD-20 WAITING_COMPENSATION_PROHIBITED; Correction C:
+    # enumerated needs_intervention sources, no wildcard.)
     if comp_interrupted:
         # Recovery does not resume compensation (that executes actions).
         # It records the position for the operator: compensation_position
         # (the next uncompleted compensation.<key>) is already durable
-        # in the compensation node rows; a compensation step that
-        # returned Waiting is a node in status 'waiting' with phase
-        # still 'running' — it is NOT counted as completed, and the
-        # wait is honoured on resume_compensation. If the definition
-        # is corrupt at this point, phase is 'failed' with
-        # DEFINITION_UNAVAILABLE (set at fail time, §4.2). If the
-        # rows are inconsistent in a way recovery cannot resume
-        # automatically, phase is set to 'needs_intervention' (in a
-        # tx, with audit) and the operator resolves it. (R3: the
+        # in the compensation node rows. NO waiting compensation node
+        # exists: waiting compensation is PROHIBITED in v1 (OD-20) —
+        # validate_steps refuses wait.signal / wait.timer / wait.window
+        # in the compensation list at validation time (VALIDATION_FAILED
+        # naming the step key; the definition is not saved), and at
+        # dispatch run_compensation treats a Waiting return from a
+        # compensation step as a step failure with error code
+        # WAITING_COMPENSATION_UNSUPPORTED (covers grandfathered/legacy
+        # definitions): the step is recorded failed in failedSteps and
+        # compensation continues with the remaining steps. No
+        # compensation timer rows, no compensation signal consumption,
+        # and no compensation wake-up exist; a compensation timer/signal
+        # can never resume forward execution. Compensation node states:
+        # pending / running / completed / failed / skipped (NO waiting).
+        # State-check compensation nodes are operator-resolved via
+        # checkStep — they are NOT a needs_intervention trigger.
+        # If the definition is corrupt at this point, phase is 'failed'
+        # with DEFINITION_UNAVAILABLE (set at fail time, §4.2). The
+        # ONLY trigger for needs_intervention is an unresumable
+        # structural inconsistency (missing definition version, corrupt
+        # node rows, phase/node mismatch), and the phase may transition
+        # to needs_intervention ONLY from pending or running (source
+        # guard below). If the phase is already needs_intervention,
+        # recovery performs NO write — repeated recovery is an
+        # idempotent no-op (no new audit row). (R3: the
         # `needs_intervention` write is its own tx with its audit row
         # inside it, per OD-19; the audit reason carries the pass's
         # `recovery_run_id`, §7.)
+        if unresumable_structural_inconsistency(db, inst):
+            if inst.compensation_phase in ('pending', 'running'):
+                begin_tx()
+                UPDATE workflow_instances
+                   SET compensation_phase = 'needs_intervention', updated_at = now
+                 WHERE id = inst.id
+                audit("workflow.compensation.needs_intervention", inst.id,
+                      "recovery found unresumable structural inconsistency: {reason}")
+                commit_tx()
+            # else: phase already 'needs_intervention' -> idempotent
+            # no-op: no write, no new audit row (R4, Correction C).
         # Snapshot rebuild (step 3b) still applies if one was needed.
         audit_if_snapshot_rebuilt(db, inst, snapshot)
         return
@@ -594,7 +708,7 @@ exact point in the advance sequence (doc A §5.3).
 | After iteration `n` completed, before iteration `n+1` began | Impossible as an observable state: the iteration-completion write *is* the `iterationIndex` advance (§A4.3) | — | — |
 | After a branch decision, before the branch executed | Decision row committed; condition node `running` inside the selected branch | Decision persisted; branch in progress | Resume inside the selected branch; the condition is **never re-evaluated** |
 | Mid-parallel (interleaved execution) | Each branch row in its own state; completed branches keep outputs | Resume round-robins the non-terminal branches | No branch result is lost; `failFast` state is re-derived from branch rows |
-| Mid-compensation | **R1 failed-first model (replaces the R0 row):** the instance is ALREADY `failed` (the `failed` transition ran first, in one tx with `compensation_phase=running`); compensation steps have durable node rows under `compensation.<key>`, completed ones `completed`, the next one `pending`/`running`. A crash mid-compensation leaves the instance `failed` with `compensation_phase='running'` (or `'pending'` if recovery completed the failure handling first — limbo, §3 step 5). **Today (verified):** compensation steps get NO `workflow_steps` rows and `fail_instance` (`workflow.rs:2234-2267`) runs compensation FIRST, then sets the instance `failed` (2253-2262), so a crash mid-compensation leaves the instance `running` with an exhausted failed step and no record of which compensation steps ran — that is the limbo case, not this row. | Recovery finds `failed` + phase `pending`/`running` ("compensation interrupted", §2) and classifies it; it does not execute. Next recovery (or the operator) resumes compensation from `compensation_position` via proposed `workflow.resume_compensation` (`workflow:manage`) | Completed compensation steps are never re-run; a compensation step returning Waiting is a node `waiting` with phase still `running` — NOT counted as completed, and the wait is honoured on resume. Corrupt definition at fail time → phase `failed` with `DEFINITION_UNAVAILABLE`. `molecule.workflow.step_compensated` is emitted per compensation step. Abandon via proposed `workflow.abandon_compensation` (`workflow:manage`, phase → `abandoned`) |
+| Mid-compensation | **R1 failed-first model (replaces the R0 row):** the instance is ALREADY `failed` (the `failed` transition ran first, in one tx with `compensation_phase=running`); compensation steps have durable node rows under `compensation.<key>`, completed ones `completed`, the next one `pending`/`running`. A crash mid-compensation leaves the instance `failed` with `compensation_phase='running'` (or `'pending'` if recovery completed the failure handling first — limbo, §3 step 5). **Today (verified):** compensation steps get NO `workflow_steps` rows and `fail_instance` (`workflow.rs:2234-2267`) runs compensation FIRST, then sets the instance `failed` (2253-2262), so a crash mid-compensation leaves the instance `running` with an exhausted failed step and no record of which compensation steps ran — that is the limbo case, not this row. | Recovery finds `failed` + phase `pending`/`running` ("compensation interrupted", §2) and classifies it; it does not execute. Next recovery (or the operator) resumes compensation from `compensation_position` via proposed `workflow.resume_compensation` (`workflow:manage`) | Completed compensation steps are never re-run. **R4 (OD-20, WAITING_COMPENSATION_PROHIBITED):** a compensation step returning Waiting is NOT a waiting node — no waiting compensation node exists in v1; the step is recorded failed with `WAITING_COMPENSATION_UNSUPPORTED`, compensation continues with the remaining steps, and the phase outcome follows the existing rule (no failed steps → `completed`, otherwise `partial`). Wait steps in a compensation list are refused at validation time, and no compensation timer row or signal consumption exists. Resume continues from the durable node position only (`compensation_position`). Corrupt definition at fail time → phase `failed` with `DEFINITION_UNAVAILABLE`. `molecule.workflow.step_compensated` is emitted per compensation step. Abandon via proposed `workflow.abandon_compensation` (`workflow:manage`, phase → `abandoned`) |
 
 ### 4.3 Crash during an external operation (by action type)
 
@@ -931,15 +1045,36 @@ whether the parent generation still equals the fence at write time.
   compensation phase, and the quarantine reason) — no separate
   intervention queue is needed in v1.
 - **Terminal states:** `completed`, `failed`, `cancelled` (instances);
-  `completed`, `failed`, `skipped`, `cancelled` (nodes). Terminal is
-  forever: no transition out except the explicit `checkStep` `retry` path
-  from `state-check`, which is not a terminal state. Note the R1
-  refinement: `failed` is terminal for the *workflow*, but compensation
-  is a post-terminal phase of a failed instance
-  (`compensation_phase`: `not_started | pending | running | completed |
-  partial | failed | needs_intervention | abandoned`), so a failed
-  instance may still have compensation work outstanding without ceasing
-  to be terminal.
+  `completed`, `failed`, `skipped`, `cancelled` (nodes). **Terminal is
+  forever (R4-qualified):** the rule holds for the forward lifecycle and
+  for terminal compensation phases (`completed`, `partial`, `failed`,
+  `abandoned` — `not_started` is INITIAL, not terminal). The defined
+  exception is the enumerated rule-2a compensation transitions on a
+  `failed` instance: `not_started → running` (instance fails with a
+  non-empty compensation list), `not_started → failed` (corrupt /
+  unparseable definition at fail time, `DEFINITION_UNAVAILABLE`),
+  `pending → running` / `pending → needs_intervention` /
+  `pending → abandoned`, `running → completed` / `partial` / `failed` /
+  `needs_intervention` / `abandoned`, `needs_intervention → running` /
+  `abandoned` (full table in doc B §6; `needs_intervention` is entered
+  ONLY from `pending` or `running`, and repeated recovery on an already
+  `needs_intervention` phase is an idempotent no-op). No transition out
+  of a terminal compensation phase exists: never rewrite
+  `compensation_phase`, never reopen completed/abandoned compensation,
+  never restart forward execution as a workaround — remediation after a
+  terminal outcome uses a separate remediation/follow-up record (a new
+  workflow instance or an incident). The only other exception is the
+  explicit `checkStep` `retry` path from `state-check`, which is not a
+  terminal state. Note the R1 refinement: `failed` is terminal for the
+  *workflow*, but compensation is a post-terminal phase of a failed
+  instance (`compensation_phase`: `not_started | pending | running |
+  completed | partial | failed | needs_intervention | abandoned`), so a
+  failed instance may still have compensation work outstanding without
+  ceasing to be terminal. Compensation node states are `pending` /
+  `running` / `completed` / `failed` / `skipped` (NO waiting — R4,
+  OD-20); a failed compensation node is never retried by an operator in
+  v1 (no operator retry policy is defined; recorded as a possible
+  future decision).
 
 ## 7. Recovery events and audit — the single durability contract (REWRITTEN — R3)
 
@@ -1078,6 +1213,13 @@ error message.
 - It does not fire timers (a due timer waits for the next manual
   `workflow.processTimers` call — verified current behaviour, and unchanged
   by this design; auto-firing timers needs the BLOCKER-4 invoker decision).
+- It does not perform any compensation wake-up (NEW, R4 — OD-20): with
+  waiting compensation prohibited there is no compensation timer to fire
+  and no compensation signal to consume, so there is no compensation
+  wake-up for recovery to perform; `processTimers` / `signal_instance`
+  terminal behaviour is unchanged (timers are silently marked fired and
+  terminal instances skipped; signals are refused for terminal
+  instances).
 - It does not dispatch the outbox (delivery remains manual RPC).
 - It does not consume `workflow_signals` rows (including relay
   `consumed=0` rows — verified: no consumer exists; resumption always
@@ -1104,7 +1246,8 @@ crash (kill the engine process, or fail the tx) at the named point and
 assert the expected state, the recovery action, and whether an operator
 is needed. The matrix uses the R1 model throughout — fencing (§6),
 failed-first compensation (§2, §4.2), derived snapshot with
-`snapshot_hash` (§3 step 3b, §5). "Tx boundary" names the transaction
+`snapshot_hash` (§3 step 3b, §5). R4 adds rows 29–33 (Corrections A–C).
+"Tx boundary" names the transaction
 that either commits or rolls back atomically; there is no in-between.
 
 | # | Crash point | Transaction boundary | Expected state after crash | Recovery action | Operator intervention? | Automated test |
@@ -1120,7 +1263,7 @@ that either commits or rolls back atomically; there is no in-between.
 | 9 | During loop iteration creation | Iteration-creation write is one tx with the `iterationIndex` advance | Either iteration `n` exists with its nodes in their own states, or it does not exist and `iterationIndex` still points at `n-1` | Resume inside iteration `n` at its persisted child index, or create iteration `n` on resume; iterations `< n` are `completed` and never re-run | No | `crash_during_loop_iteration_creation` |
 | 10 | After iteration completion | Iteration-completion write *is* the `iterationIndex` advance (one tx, §A4.3) | `iterationIndex == n+1`, `completedIterations == n+1`; iteration `n` nodes `completed` | Resume starts iteration `n+1`; no re-run of iteration `n` | No | `crash_after_iteration_completion` |
 | 11 | During nested container execution | Child completion + parent position advance are one tx (§A5.3) | Container `running`, position at the last committed child; the in-flight child is `running` with a live lease → stale | Recovery quarantines the stale child to `state-check`; resume re-enters the container at the persisted position | Yes, only if a child is quarantined — otherwise No | `crash_during_nested_container` |
-| 12 | During compensation | Compensation-step completion is one tx per step; durable node rows under `compensation.<key>` (R1 failed-first model) | Instance already `failed`; `compensation_phase='running'` (or `'pending'` if recovery completed the failure handling first); completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; operator resumes via `workflow.resume_compensation` from `compensation_position`, or abandons via `workflow.abandon_compensation` | Yes — resume or abandon compensation | `crash_during_compensation_resumes_from_position` |
+| 12 | During compensation | Compensation-step completion is one tx per step; durable node rows under `compensation.<key>` (R1 failed-first model) | Instance already `failed`; `compensation_phase='running'` (or `'pending'` if recovery completed the failure handling first); completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; operator resumes via `workflow.resume_compensation` from `compensation_position`, or abandons via `workflow.abandon_compensation`. R4 (OD-20): no waiting compensation node exists — a compensation step returning Waiting is recorded failed (`WAITING_COMPENSATION_UNSUPPORTED`), never waited on | Yes — resume or abandon compensation | `crash_during_compensation_resumes_from_position` |
 | 13 | During lease renewal | Renewal is a single `UPDATE workflow_instances SET instance_lease_expires_at=:now+300 WHERE id=:id AND owner_token=:mine AND instance_lease_expires_at >= :now` (R2 — live lease only, never bumps the generation; a lapsed lease is a claim, not a renewal) | Lease is either extended by 300 s or still at its previous expiry | If not extended, the lease expires on schedule and the next recovery pass reclaims the node/instance normally; no corruption is possible | No | `crash_during_lease_renewal` |
 | 14 | After lease reclamation | Reclaim tx committed (node → `state-check`, lock cleared) | Node `state-check`, `locked_by` NULL, `lease_expires_at` NULL; path in `snapshot.uncertainNodes` | None from recovery (already done); the original call, if it later returns, hits `STALE_FENCE_REJECTED` on its conditional write (§6.4) | Yes — `checkStep` / Gate 2 for the uncertain node | `crash_after_lease_reclamation` |
 | 15 | During snapshot reconstruction | Snapshot + `snapshot_hash` are written in the same tx as the snapshot write (§3 step 3b) | Either the rebuilt snapshot + hash are committed, or the old snapshot/hash remain (mismatch persists) | Next recovery recomputes the hash, finds the mismatch again, and rebuilds; rows are always the authority, so no state is lost | No | `crash_during_snapshot_reconstruction` |
@@ -1131,12 +1274,17 @@ that either commits or rolls back atomically; there is no in-between.
 | 20 | During failure-handling completion — the limbo step (NEW, R1) | The limbo completion is one tx: `status='failed'` + `compensation_phase='pending'` + `failed` event (§3 step 5) | Either the tx committed (instance `failed`, phase `pending`) or it rolled back (instance still `running` + exhausted failed node — still limbo) | Next recovery pass retries the limbo completion; if committed, the instance follows the compensation resume/abandon path | Yes — resume or abandon compensation (after the transition lands) | `crash_during_limbo_completion_retries` |
 | 21 | Stale fence write rejection (NEW, R1; parent-generation comparison R2 — §6.3) | The conditional completion write returns 0 rows (§6.3); no tx commits a node outcome. The write compares against the parent instance's CURRENT generation, so it is rejected even when the reclaiming owner has not yet quarantined the node row | Node is `state-check` (reclaimed) or still `running` under a new owner; the late write changed nothing | Recovery leaves the node in `state-check`; Gate 2 reconciliation / `checkStep` resolves the uncertain external effect. The engine does NOT retry and does NOT re-execute | Yes — `checkStep` / Gate 2 | `stale_fence_write_is_rejected_not_retried` |
 | 22 | Snapshot hash mismatch (NEW, R1) | No crash tx involved — the mismatch is detected at load (§3 step 3b) | `snapshot_hash` differs from the hash recomputed from rows, or `state_json` is unparseable | Recovery rebuilds the snapshot from rows + audits `workflow.state.snapshot_rebuilt` and proceeds; it never quarantines for a corrupt snapshot alone (§5) | No | `snapshot_hash_mismatch_rebuilds_from_rows` |
-| 23 | During compensation resume (NEW, R3) | `resume_compensation` executes compensation steps one tx per step (node completion + `compensation_position` advance + `step_compensated` event; audit row per OD-19) | Instance `failed`, phase `running`; completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; the operator resumes again from `compensation_position` — no step re-runs | Yes — resume compensation | `crash_during_compensation_resume_resumes_from_position` |
-| 24 | Maintenance authorization forgery (NEW, R3; OD-18) | No crash tx involved — an authorization test, not a crash point | Renderer/HTTP/preload attempt to invoke `workflow.recover` | Refused at every layer: method absent from the preload allow-list; main's IPC handler denies it by method name; the proxy denies it by method name (403, no engine call); the engine refuses without a valid per-launch token or Admin session; forged `actor`/`principal` fields ignored | No state change; denial audited | No — authorization test, not a recovery case | `renderer_cannot_invoke_maintenance`, `http_cannot_invoke_maintenance`, `forged_principal_field_ignored` |
+| 23 | During compensation resume (NEW, R3) | `resume_compensation` executes compensation steps one tx per step (node completion + `compensation_position` advance + `step_compensated` event; audit row per OD-19) | Instance `failed`, phase `running`; completed compensation steps `completed`, the next `pending`/`running` | Recovery classifies as "compensation interrupted" (§2, §3 step 6) and does not execute; the operator resumes again from `compensation_position` — no step re-runs. R4 (OD-20): no waiting node — resume continues from the durable node position only; a compensation step returning Waiting is recorded failed (`WAITING_COMPENSATION_UNSUPPORTED`) | Yes — resume compensation | `crash_during_compensation_resume_resumes_from_position` |
+| 24 | Maintenance authorization forgery (NEW, R3; OD-18) | No crash tx involved — an authorization test, not a crash point | Renderer/HTTP/preload attempt to invoke `workflow.recover` | Refused at every layer: method absent from the preload allow-list; main's IPC handler denies it by method name; the proxy denies it by method name (403, no engine call); the engine refuses without a valid per-launch token delivered via the inherited fd 3 pipe at spawn (never via environment — env-var transport rejected, R4 OD-21) or Admin session; forged `actor`/`principal` fields ignored | No state change; denial audited | No — authorization test, not a recovery case | `renderer_cannot_invoke_maintenance`, `http_cannot_invoke_maintenance`, `forged_principal_field_ignored` |
 | 25 | State tx commits, audit write fails (NEW, R3; OD-19) | The state tx committed; the audit write (outside the tx today) is refused | State+event durable; audit row missing (TODAY). TARGET: the audit row is inside the tx, so the failed audit rolls the transition back — this crash point cannot occur | TODAY: documented gap — no reconstruction, no retry; the outbox event is the record. TARGET: the operation fails visibly and retryably; the test asserts the target | No (today) / Yes — retry the operation (target) | `audit_failure_rolls_back_transition` (target) + `audit_failure_today_drops_row` (documents the gap) |
 | 26 | Repeated / duplicate recovery invocation (NEW, R3) | Two recovery passes over the same rows (sequential repeats, or overlapping passes) | First pass: rows in post-recovery state, one event + one audit row per affected instance (carrying `recovery_run_id`). Second pass: rows already recovered | Second pass is a no-op: no new event, no new audit row, no duplicate state transition. Overlapping passes cannot double-quarantine: the second finds the rows already `state-check` | No | `repeated_recovery_is_idempotent`, `duplicate_recovery_invocation_emits_nothing_new` |
 | 27 | Unauthorized operator action (NEW, R3) | No crash tx involved — an authorization test | `workflow.resume_compensation` / `workflow.abandon_compensation` invoked without `workflow:manage` | Refused with no write; the refusal is audited where a session actor exists (denied-attempt audit row) | No state change | No — authorization test | `unauthorized_compensation_resume_refused`, `unauthorized_compensation_abandon_refused` |
 | 28 | Crash between state commit and audit persistence (NEW, R3; OD-19) | State tx committed; separate audit write not yet persisted | TODAY: state+event durable, audit row missing, no reconstruction. TARGET: impossible — audit row in the same tx | TODAY: documented gap (the outbox event is the record). TARGET: the two commit or roll back together; this crash point cannot occur | No | `crash_between_state_and_audit_target_impossible` (target) + documents today's gap |
+| 29 | Repeated recovery on an already-`needs_intervention` phase (NEW, R4; Correction C) | No write occurs — the per-instance tx (if any) commits nothing for this phase | Phase already `needs_intervention` (entered earlier from `pending` or `running` on an unresumable structural inconsistency) | Recovery performs NO write and emits NO new audit row — an idempotent no-op (§3 step 6 source guard: `needs_intervention` is entered ONLY from `pending` or `running`) | No | `repeated_recovery_on_needs_intervention_is_noop` |
+| 30 | Transition attempt out of a terminal compensation phase (NEW, R4; Correction C) | The attempted transition is refused before any write; no tx commits a phase change | Phase `completed` / `partial` / `failed` / `abandoned` (terminal); a transition is attempted (e.g. abandon on `abandoned`, resume on `completed`) | Refused: no write, no new audit row. A repeated terminal transition returns the current state as an idempotent no-op success. Remediation uses a separate remediation/follow-up record (new workflow instance or incident); `compensation_phase` is never rewritten and forward execution is never restarted as a workaround | No | `terminal_compensation_phase_transition_refused`, `repeated_terminal_transition_is_noop` |
+| 31 | Compensation step returns Waiting (NEW, R4; OD-20, WAITING_COMPENSATION_PROHIBITED) | The compensation step's dispatch tx (step recorded failed; compensation continues with the remaining steps) | A grandfathered/legacy definition with a wait step in the compensation list, or a wait step that passed validation before the prohibition (new definitions are refused at validation time with `VALIDATION_FAILED`) | `run_compensation` treats the Waiting return as a step failure: error code `WAITING_COMPENSATION_UNSUPPORTED`, the step is recorded failed in `failedSteps`, compensation continues with the remaining steps; the phase outcome follows the existing rule (no failed steps → `completed`, otherwise `partial`). No compensation timer row, no signal consumption, no stuck wait — there is no compensation wake-up for recovery to perform (§8) | No | `waiting_compensation_step_fails_unsupported` |
+| 32 | Maintenance token missing / invalid / expired (NEW, R4; OD-21) | No tx — refused before `recover_instances` runs | `workflow.recover` invoked without a valid per-launch token: token absent, wrong, or from a previous launch | Refused, no recovery side effect, denial audited; the pass retries on the next tick with the current token. The token is delivered only via the inherited fd 3 pipe at spawn, never via environment | No | `maintenance_token_missing_refused`, `maintenance_token_invalid_refused`, `maintenance_token_expired_refused` |
+| 33 | Engine restart invalidates the maintenance token (NEW, R4; OD-21) | No tx | Engine restarted; Electron main minted a fresh token at spawn | The old token is refused after restart; the new token re-establishes authority. Token lifetime is exactly one engine lifetime; rotation is revocation | No | `restart_invalidates_maintenance_token` |
 
 **Note on row 18 (cancel) — R3 correction.** The R2 note said the
 cancel-orphan fix was "not specified, belongs to a later gate". That

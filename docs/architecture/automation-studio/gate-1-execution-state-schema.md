@@ -1,6 +1,6 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 3 (R3) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 4 (R4) — documentation correction only, 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -11,19 +11,22 @@
 > committed and pushed 2026-12-04).
 > R2 revision commit: `ef6ca6e` ("Automation Studio Gate 1 Revision 2",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `ef6ca6e`, branch `main`, schema v24, working
-> tree verified clean at R3 start (`git status --short` empty).
+> R3 revision commit: `1598b64` ("Automation Studio Gate 1 Revision 3",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `1598b64`, branch `main`, schema v24, working
+> tree verified clean at R4 start (`git status --short` empty).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `ef6ca6e` — the
-> range contains only the two documentation commits `f9aa7d1` and `ef6ca6e`
-> (verified by `git log e4f0f99..ef6ca6e`), so the file:line evidence stands.
-> The R2 claim that the five documents were "uncommitted working-tree
-> changes" with "no commit or push" is corrected here: R2 was committed as
-> `ef6ca6e` and pushed 2026-12-04. The R3 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R3.
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `1598b64` — the
+> range contains only the three documentation commits `f9aa7d1`, `ef6ca6e`,
+> and `1598b64` (verified by `git log e4f0f99..1598b64`), so the file:line
+> evidence stands.
+> The R3 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is corrected here: R3 was committed as
+> `1598b64` and pushed 2026-12-04. The R4 revisions in this file are
+> uncommitted working-tree changes; no commit or push was made by R4.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
-> changed between `e4f0f99` and `ef6ca6e`, which contains only these five
+> changed between `e4f0f99` and `1598b64`, which contains only these five
 > documents) is distinguished from proposed behaviour throughout: §1 is
 > verified current state; §2–§9 are **proposed** design. R1 corrects the
 > R0 snapshot model: the snapshot is now purely derived (refs/hashes/counters
@@ -34,7 +37,14 @@
 > model (§3.5) and the R1 fencing contract (§3.2, doc D §6): see the R2
 > revision record in doc E §7. R3 corrects the R2 fencing DDL comment
 > (§3.1, O1), the R2 metadata, and adds the maintenance-token note
-> (no token column — the token is in-memory only, OD-18, §3.1).
+> (no token column — the token is in-memory only, OD-18, §3.1). R4
+> corrects the R3 metadata, the `compensation_phase` column comment
+> (§3.1, D-R4-3), the waiting-compensation prose (§3.2, D-R4-1 /
+> OD-20), the `workflow_timers` / `workflow_signals` note (§3.7,
+> D-R4-1), and the maintenance-token transport (§3.1, D-R4-2 /
+> OD-21): the token travels by inherited file descriptor / pipe, never
+> by environment variable, and the R3 claim that it "never leaves
+> main's and the engine's memory" is withdrawn as stated (see §3.1).
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -43,7 +53,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `ef6ca6e` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `1598b64` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document. The DDL in
 > §3 is a **proposed** schema for the Phase 2 migration; no migration is
 > created or modified by this gate (the migration number is rechecked at
@@ -141,7 +151,7 @@ preserving the existing `instance_json().state` API shape.
   "definitionVersion": 3,
   "catalogueVersion": 1,
   "interpreterVersion": "1.0",        // interpreter/runtime compatibility version (see §6.1)
-  "engineBuild": "0.1.0+ef6ca6e",      // diagnostic only; controls nothing (see §6.1)
+  "engineBuild": "0.1.0+1598b64",      // diagnostic only; controls nothing (see §6.1)
   "inputRef": { "hash": "sha256:…" }, // SHA-256 of the canonical instance input (value in workflow_instance_inputs, §3.5)
   "triggerRef": { "eventId": "evt-…", "hash": "sha256:…" }, // SHA-256 of the canonical trigger envelope (envelope inline in §3.5, or in workflow_trigger_archive on overflow — R2; never in the outbox)
   "delegationRef": { "hash": "sha256:…" }, // SHA-256 of the canonical delegation object, or null when none (§3.5)
@@ -214,7 +224,7 @@ ALTER TABLE workflow_instances
 -- written by a NEWER interpreter major (UNSUPPORTED_STATE_VERSION, §6).
 ALTER TABLE workflow_instances
   ADD COLUMN engine_build TEXT;
--- Engine build version, free-form, e.g. '0.1.0+ef6ca6e'. Diagnostics
+-- Engine build version, free-form, e.g. '0.1.0+1598b64'. Diagnostics
 -- ONLY; controls nothing (see §6.1).
 ALTER TABLE workflow_instances
   ADD COLUMN snapshot_hash TEXT;
@@ -238,6 +248,25 @@ ALTER TABLE workflow_instances
 -- No maintenance-token column exists, by design (R3, OD-18): the
 -- per-launch maintenance token is held in engine memory only, never
 -- persisted to SQLite, never logged, never returned by any RPC.
+-- (R4, D-R4-2 / OD-21): the token reaches the engine by inherited file
+-- descriptor / pipe — Electron main creates a pipe at engine spawn,
+-- passes the read end as an extra stdio fd (fd 3), writes the 32-byte
+-- CSPRNG token once, and closes its write end; the engine reads fd 3
+-- at startup, closes it, and holds the token in memory only. The token
+-- must NEVER be in any process environment (env-var transport is
+-- rejected for the token). Main sets CLOEXEC / closes fds so relay
+-- children do not inherit the token fd; the engine must close fd 3
+-- before spawning relay workers. The R3 claim that the token "never
+-- leaves main's and the engine's memory" is WITHDRAWN as stated: the
+-- precise claims are that it is protected against passive observation
+-- (no /proc/<pid>/environ or ps exposure, no child-process inheritance)
+-- but NOT against active attack by other processes under the same OS
+-- account (ptrace, /proc/<pid>/mem) or by privileged administrators /
+-- root; core dumps may capture heap memory including the token, so
+-- deployment should disable/restrict core dumps for the engine
+-- (documented, not guaranteed). Token lifetime is exactly one engine
+-- lifetime; rotation = revocation, and an engine restart re-establishes
+-- authority with a fresh token (old token refused after restart).
 ALTER TABLE workflow_instances
   ADD COLUMN instance_lease_expires_at TEXT;
 -- Owner lease, renewed on every advance touching the instance (doc A §7).
@@ -247,11 +276,22 @@ ALTER TABLE workflow_instances
 ALTER TABLE workflow_instances
   ADD COLUMN compensation_phase TEXT NOT NULL DEFAULT 'not_started';
 -- not_started | pending | running | completed | partial | failed |
--- needs_intervention | abandoned (doc B §6). pending = failure occurred
--- but compensation has not begun (discovered limbo);
--- needs_intervention = recovery found an inconsistency it cannot resume
--- automatically; abandoned = operator abandoned via the proposed RPC
--- workflow.abandon_compensation or cancel of a limbo instance.
+-- needs_intervention | abandoned (doc B §6 — full transition table).
+-- not_started = INITIAL (no failure yet); completed, partial, failed,
+-- abandoned = TERMINAL / immutable (no outgoing transitions, never
+-- rewritten or reopened); pending, running, needs_intervention =
+-- non-terminal. pending = failure occurred but compensation has not
+-- begun (discovered limbo); needs_intervention = recovery found an
+-- inconsistency it cannot resume automatically; abandoned = operator
+-- abandoned via the proposed RPC workflow.abandon_compensation or
+-- cancel of a limbo instance. (R4, D-R4-3) There is NO wildcard
+-- transition: the only transitions into needs_intervention are from
+-- pending and running (enumerated, never via a wildcard). Repeated
+-- recovery on an already-needs_intervention phase is an idempotent
+-- no-op (no write, no new audit row). Compensation node rows
+-- (workflow_exec_nodes, path compensation.<key>) carry NO waiting
+-- state: pending / running / completed / failed / skipped only
+-- (D-R4-1 / OD-20 — waiting compensation is prohibited in v1).
 ALTER TABLE workflow_instances
   ADD COLUMN compensation_position INTEGER NOT NULL DEFAULT 0;
 -- Index of the next compensation step to run.
@@ -319,7 +359,9 @@ is confined to `describe`/`getInstance`, which union them.
 
 **Status values:** the union of today's step statuses plus `skipped`
 (adopted for untaken branches — §A2.3) and `cancelled`. `pending` is the
-initial state for every node row, including containers.
+initial state for every node row, including containers. `waiting` in
+this enum is for forward wait nodes only; compensation nodes never
+carry it (§3.2, D-R4-1 / OD-20).
 
 **Fencing:** `locked_by` is the owner token minted per `Engine::open`
 and persisted in settings — not `"system:workflow"`. `fence_generation`
@@ -341,12 +383,32 @@ not re-execute). Leases are **not** released on clean shutdown.
 with durable node rows under node path `compensation.<key>` (§3.1,
 doc B §6). The instance transitions to `failed` **first** (one tx:
 `status=failed` + `compensation_phase=running` + the `failed` event);
-compensation then runs as the post-terminal phase. A compensation step
-returning `Waiting` is **not** counted as completed (node `waiting`,
-phase stays `running`). A corrupt definition at fail time → phase
-`failed` with `DEFINITION_UNAVAILABLE`. One
-`molecule.workflow.step_compensated` event is emitted per compensation
-step.
+compensation then runs as the post-terminal phase. **Waiting
+compensation is PROHIBITED in v1 (R4, D-R4-1 / OD-20, BLOCKING):**
+(1) `validate_steps` refuses `wait.signal`, `wait.timer`, and
+`wait.window` in the compensation list at validation time
+(`VALIDATION_FAILED` naming the step key; the definition is not saved).
+(2) Defence in depth at dispatch: if a compensation step nevertheless
+returns `Waiting` (e.g. a grandfathered/legacy definition),
+`run_compensation` treats it as a step failure with error code
+`WAITING_COMPENSATION_UNSUPPORTED` — the step is recorded `failed` in
+`failedSteps`, compensation continues with the remaining steps, and
+the phase outcome follows the existing rule (no failed steps →
+`completed`; otherwise `partial`). No compensation timer rows, no
+compensation signal consumption, and no waiting compensation nodes
+exist: compensation node states are `pending` / `running` /
+`completed` / `failed` / `skipped` only — a compensation node never
+goes `waiting`, and the phase never waits. `human.task` already fails
+(`UNSUPPORTED_CAPABILITY` → `partial`); `wait_approval` does not exist
+in the engine. A compensation timer/signal must never resume forward
+execution: with prohibition there is no wake-up path to get wrong, and
+`processTimers` / `signal_instance` terminal behaviour is unchanged
+(§3.7). Recovery: nothing to resume for a refused wait; a crash during
+compensation → recovery discovers the phase `pending`/`running` and
+resumes via `resume_compensation` — no waiting node exists. A corrupt
+definition at fail time → phase `failed` with `DEFINITION_UNAVAILABLE`.
+One `molecule.workflow.step_compensated` event is emitted per
+compensation step.
 
 ### 3.3 `workflow_branch_decisions` (new)
 
@@ -522,6 +584,13 @@ and a crash after it leaves the new one — never a half-written scope.
 - `workflow_signals` is unchanged. (The relay `consumed=0` rows that are
   never auto-consumed are a Gate 2 / invoker concern, not a schema concern
   for this gate.)
+- (R4, D-R4-1 / OD-20) No compensation timer or signal records exist in
+  v1: there are no compensation timer/signal tables, and the existing
+  `workflow_timers` / `workflow_signals` tables are forward-waiting
+  only. Waiting compensation is prohibited, so no timer row or signal
+  consumption is ever created for a compensation step, and
+  `processTimers` / `signal_instance` terminal behaviour is unchanged
+  (terminal instances are skipped/refused exactly as today — see doc B).
 
 ### 3.8 What is deliberately NOT a table
 
@@ -620,7 +689,7 @@ keeping the legacy resolver's behaviour for v0 definitions).
 | (3) Execution state | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat, 1 Gate 1 model |
 | (4) Database migration/schema | migration number in `rust/src/migrations.rs` | latest 24; controls DB upgrade **only** |
 | (5) Interpreter/runtime compatibility | `workflow_instances.interpreter_version` (TEXT, format `<major>.<minor>`, e.g. `1.0`) | resume refuses state written by a NEWER interpreter major with `UNSUPPORTED_STATE_VERSION` |
-| (6) Engine build | `workflow_instances.engine_build` (TEXT, free-form, e.g. `0.1.0+ef6ca6e`) | diagnostics **only**; controls nothing |
+| (6) Engine build | `workflow_instances.engine_build` (TEXT, free-form, e.g. `0.1.0+1598b64`) | diagnostics **only**; controls nothing |
 
 **Withdrawn (R1):** the R0 proposal `engine_version INTEGER NOT NULL
 DEFAULT 24` on `workflow_instances` is withdrawn. It conflated versions
@@ -749,7 +818,7 @@ nodes + current attempt), and the snapshot agrees with the rows.
   "definitionVersion": 3,
   "catalogueVersion": 1,
   "interpreterVersion": "1.0",
-  "engineBuild": "0.1.0+ef6ca6e",
+  "engineBuild": "0.1.0+1598b64",
   "inputRef": { "hash": "sha256:…" },
   "triggerRef": { "eventId": "evt-9f31", "hash": "sha256:…" },
   "delegationRef": { "hash": "sha256:…" },
@@ -852,7 +921,10 @@ matches the hash of `workflow_instance_inputs.input_json`; its
 `fence_generation: 0`. Recovery from this state: the operator resolves
 the `state-check` node via `checkStep`; on `completed` or `retry` the loop
 continues at iteration 1 (iteration 0 is never re-run); on `failed` the
-instance fails and compensation runs from position 0.
+instance fails and compensation runs from position 0. The worked
+example's compensation list contains only `notification.send` (no
+`wait.*` step) and no compensation node in `waiting` status, consistent
+with the v1 waiting-compensation prohibition (§3.2, D-R4-1 / OD-20).
 
 ## 9. Storage alternatives — comparison and recommendation
 
