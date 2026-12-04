@@ -21,16 +21,18 @@
 | Gate 3 G3-OD-1–4 | 4 | 0 | 4 |
 | Gate 4 G4-OD-1–4 | 4 | 0 | 4 |
 | Phase 2–7 P*-OD-* | 22 | 1 (P4-OD-1) | 23 |
-| New blockers found in this programme (NB-1–NB-4) | 4 | 0 | 4 |
-| **Total** | **59** | **5** | **64** |
+| New blockers found in this programme (NB-1–NB-4) | 3 | 1 (NB-1 decided, R8) | 4 |
+| **Total** | **58** | **6** | **64** |
 
 (CORRECTED — consolidated correction pass, 2026-12-04; contract matrix §9. The previous table claimed
 22 phase decisions and 60 total; the actual rows total 23 (P3 5 + P4 5 + P5 4 + P6 5 + P7 4) and 61
 overall. P4-OD-1 is approved — see §5 and §7 — so the phase group is 22 open + 1 approved.)
 
-(RECOUNTED — R7 correction pass, 2026-12-04; contract matrix §9. The Gate 1 group grows from 21 to 24
-rows: OD-W1 and OD-W2 (the two #28 blockers, approved by the owner in R6) were never counted, and OD-22
-(unexpected inherited handle: abort vs warn) is added by R7 as open and Phase-2-blocking. New totals:
+(RECOUNTED — R8, 2026-12-05; contract matrix §9. The R7 recount (2026-12-04) grew the Gate 1 group
+from 21 to 24 rows: OD-W1 and OD-W2 (the two #28 blockers, approved by the owner in R6) were never
+counted, and OD-22 (unexpected inherited handle: abort vs warn) was added by R7 as open and
+Phase-2-blocking, giving 64 total, 59 open, 5 approved. R8: NB-1 is DECIDED (owner decision, option
+(b), 2026-12-05), so the New blockers group goes from 4 open to 3 open + 1 decided. New totals:
 **64 total, 58 open, 6 decided-or-approved.** No other group changes.)
 
 Nine of the thirteen Gate 2–4 decisions are classified Phase-2-blocking (G2-OD-1/2/3/4/5, G3-OD-1/2,
