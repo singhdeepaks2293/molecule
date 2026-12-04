@@ -1,16 +1,22 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 1 (R1) — 2026-12-04.** Revision of the Gate 1 design
-> (issue #26). Baseline commit `229db2f`; current inspection commit
-> `e4f0f99` (repo `~/workspace/molecule`, branch `main`, schema v24).
+> **Gate 1 Revision 2 (R2) — 2026-12-04.** Revision of the R1 design
+> (issue #26). Baseline commit `229db2f`; R0 Gate 1 documentation commit
+> `e4f0f99`; R1 revision commit `f9aa7d1` (committed and pushed 2026-12-04);
+> current inspection HEAD `f9aa7d1` (repo `~/workspace/molecule`, branch
+> `main`, schema v24), working tree verified clean at R2 start.
 > **Design only — no implementation is authorized by this document.**
-> Verified behaviour (read-only inspection at `e4f0f99`) is distinguished
-> from proposed behaviour throughout: §1 is verified current state;
-> §2–§9 are **proposed** design. R1 corrects the R0 snapshot model: the
-> snapshot is now purely derived (refs/hashes/counters only, no payload
-> values), payloads live in the new immutable `workflow_instance_inputs`
-> and versioned `workflow_variables` tables (§3.5–§3.6), and the R0
-> `engine_version INTEGER DEFAULT 24` proposal is **withdrawn** (see §6.1).
+> Verified behaviour (read-only inspection at `e4f0f99` — no engine code
+> changed between `e4f0f99` and `f9aa7d1`, which contains only these five
+> documents) is distinguished from proposed behaviour throughout: §1 is
+> verified current state; §2–§9 are **proposed** design. R1 corrects the
+> R0 snapshot model: the snapshot is now purely derived (refs/hashes/counters
+> only, no payload values), payloads live in the new immutable
+> `workflow_instance_inputs` and versioned `workflow_variables` tables
+> (§3.5–§3.6), and the R0 `engine_version INTEGER DEFAULT 24` proposal is
+> **withdrawn** (see §6.1). R2 corrects the R1 trigger-overflow retention
+> model (§3.5) and the R1 fencing contract (§3.2, doc D §6): see the R2
+> revision record in doc E §7.
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -19,7 +25,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `229db2f`, schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `f9aa7d1` (R0 baseline `229db2f`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document. The DDL in
 > §3 is a **proposed** schema for the Phase 2 migration; no migration is
 > created or modified by this gate (the migration number is rechecked at
@@ -119,7 +125,7 @@ preserving the existing `instance_json().state` API shape.
   "interpreterVersion": "1.0",        // interpreter/runtime compatibility version (see §6.1)
   "engineBuild": "0.1.0+e4f0f99",      // diagnostic only; controls nothing (see §6.1)
   "inputRef": { "hash": "sha256:…" }, // SHA-256 of the canonical instance input (value in workflow_instance_inputs, §3.5)
-  "triggerRef": { "eventId": "evt-…", "hash": "sha256:…" }, // SHA-256 of the canonical trigger envelope (envelope in §3.5 / itsm_outbox)
+  "triggerRef": { "eventId": "evt-…", "hash": "sha256:…" }, // SHA-256 of the canonical trigger envelope (envelope inline in §3.5, or in workflow_trigger_archive on overflow — R2; never in the outbox)
   "delegationRef": { "hash": "sha256:…" }, // SHA-256 of the canonical delegation object, or null when none (§3.5)
   "variablesVersion": 7,              // counter, mirrors workflow_instances.variables_version (§3.1, §5)
   "variableCount": 1,                 // number of live bindings in workflow_variables (§3.6)
@@ -170,7 +176,7 @@ signal, to be audited, never silently truncated. Iteration outputs live
 in rows (§3), never in the snapshot. Payload caps (independent of the
 256 KiB definition cap) are enforced at the named boundary, refused with
 a named error, never silently truncated: instance input 64 KiB (at
-start), trigger envelope 64 KiB inline (overflow → hash + outbox ref,
+start), trigger envelope 64 KiB inline (overflow → hash + archive ref,
 §3.5), delegation 16 KiB (at start), single variable value 4 KiB, total
 variables scope 64 KiB, step output detail 4,000 chars (existing plan
 value, now enforced).
@@ -293,8 +299,15 @@ initial state for every node row, including containers.
 **Fencing:** `locked_by` is the owner token minted per `Engine::open`
 and persisted in settings — not `"system:workflow"`. `fence_generation`
 records the instance generation (`workflow_instances.owner_generation`)
-under which the node was locked. The generation bumps **only** on
-ownership change (claim by a different token), **never** on renewal.
+under which the node was locked. **Every outcome write is conditional on
+the parent instance's CURRENT generation** (R2, doc D §6.3):
+`... WHERE id = :node AND locked_by = :mine AND fence_generation =
+(SELECT owner_generation FROM workflow_instances WHERE id =
+:instance_id)` — a stale executor's write matches 0 rows after any
+reclaim, whether or not the node row was touched (proof, doc D §6.3).
+The generation bumps if and only if a claim commits while the previous
+lease was lapsed or absent (R2 definition of "ownership change" — a
+same-token reclaim after expiry DOES bump), **never** on renewal.
 Atomic claim / renewal / conditional node claim / conditional completion
 write with `STALE_FENCE_REJECTED` on 0 rows affected (do not retry, do
 not re-execute). Leases are **not** released on clean shutdown.
@@ -366,10 +379,10 @@ payload is recoverable only from the `itsm_outbox` row via
 CREATE TABLE IF NOT EXISTS workflow_instance_inputs (
     instance_id TEXT PRIMARY KEY,         -- FK (logical) -> workflow_instances.id
     input_json TEXT NOT NULL,             -- canonical instance input JSON (manual start: params.input, must be a JSON object)
-    trigger_event_id TEXT NOT NULL,       -- itsm_outbox row id / event id
+    trigger_event_id TEXT NOT NULL,       -- itsm_outbox event id
     trigger_envelope_json TEXT,           -- full canonical trigger envelope, NULL on overflow (see below)
     trigger_envelope_hash TEXT NOT NULL,  -- SHA-256 of the canonical envelope, always set
-    trigger_envelope_ref TEXT,            -- itsm_outbox row id, only on overflow
+    trigger_envelope_ref TEXT,            -- archive hash (workflow_trigger_archive.envelope_hash), only on overflow — R2 (see below)
     definition_id TEXT NOT NULL,
     definition_version INTEGER NOT NULL,
     catalogue_version INTEGER NOT NULL,
@@ -379,24 +392,76 @@ CREATE TABLE IF NOT EXISTS workflow_instance_inputs (
     chain_depth INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+
+-- R2: content-addressed archive for oversized trigger envelopes. The
+-- envelope is part of the immutable instance record; it must not depend
+-- on the outbox (an unrelated event log) for its survival.
+CREATE TABLE IF NOT EXISTS workflow_trigger_archive (
+    envelope_hash TEXT PRIMARY KEY,       -- SHA-256 of the canonical envelope (same value as workflow_instance_inputs.trigger_envelope_hash)
+    envelope_json TEXT NOT NULL,          -- full canonical trigger envelope
+    first_seen_at TEXT NOT NULL
+);
 ```
 
 Payload caps (independent of the 256 KiB definition cap; enforce at the
 named boundary, refuse with a named error, never silently truncate):
 instance input 64 KiB (at start); trigger envelope 64 KiB inline —
-overflow stores only `trigger_envelope_hash` + `trigger_envelope_ref`
-(the `itsm_outbox` row id) and leaves `trigger_envelope_json` NULL;
-delegation 16 KiB (at start). Note the verified start-input shapes:
+overflow stores the full envelope in `workflow_trigger_archive`
+(`INSERT OR IGNORE` in the SAME tx as instance creation) and stores only
+`trigger_envelope_hash` + `trigger_envelope_ref` (the archive hash) in
+the inputs row, leaving `trigger_envelope_json` NULL; delegation 16 KiB
+(at start). Note the verified start-input shapes:
 event-triggered start input is **not** the event payload — only
 `{triggerEventType, entityType, entityId, aggregateId}` from the outbox
 row; the full envelope is in `triggerEvent`. Manual start input is
 `params.input` (must be a JSON object).
 
-**Outbox retention dependency (stated assumption):** if outbox pruning
-is ever introduced, it must not delete envelopes referenced by
-non-terminal instances (i.e. rows referenced by
-`trigger_envelope_ref` where the instance has not reached a terminal
-status).
+**Retention contract (R2 — replaces the R1 outbox-retention assumption).**
+The R1 design stored an `itsm_outbox` row id as the overflow reference
+and assumed outbox pruning "must not delete envelopes referenced by
+non-terminal instances". That left terminal instances unprotected: after
+terminal completion the envelope could silently become unavailable
+because an unrelated outbox cleanup removed its payload, and no rule
+defined what "referenced" meant once the instance was terminal. R2
+removes the dependency instead of managing it:
+
+1. **Terminal instances retain their original trigger envelope.** The
+   envelope is part of the immutable instance record (inline, or in
+   `workflow_trigger_archive` on overflow) for the life of the instance
+   row. There is no retention tier in which a terminal instance keeps its
+   status but loses its trigger payload.
+2. **Outbox pruning is ALLOWED once the archive exists** — no instance
+   input depends on the outbox any more. The outbox is an event log, not
+   an input store. (Outbox pruning itself, if ever introduced, must
+   respect pending `event_deliveries` — an outbox-internal rule, not a
+   workflow-input rule. No `DELETE FROM itsm_outbox` exists in the code
+   today: verified by grep at `f9aa7d1` — outbox rows are only
+   status-updated, never deleted.)
+3. **No standalone pruning of the archive is permitted.** An archive row
+   may be deleted only in the same transaction that deletes the last
+   instance referencing its hash, and only after that instance's data has
+   been exported under a future retention policy. **No instance deletion
+   path exists in v1** (instances are retained indefinitely), so in v1 no
+   archive row is ever deleted.
+4. **Retention and deletion are coordinated by the instance row, not by
+   the outbox.** Deletion, if ever introduced, is an explicit operator
+   action on the instance (with archival/export first); it deletes the
+   inputs row, the variables, the node rows, and the now-unreferenced
+   archive rows in one tx. There is no background cleanup that can
+   remove an envelope independently of its instance.
+5. **A referenced payload that is unavailable means corruption, never
+   cleanup.** With the archive, an envelope can go missing only through
+   corruption or tampering (no cleanup path can cause it). Recovery
+   treats an archive miss exactly like a missing inputs row: quarantine
+   the instance (`INPUT_UNAVAILABLE`), readable via `describe` /
+   `getInstance`, never advanced, **never invent input** (doc D §5).
+   Recovery loads input from the inputs row + archive; the outbox is
+   never consulted for input.
+6. **Inspection and recovery are safe for every instance.** `describe` /
+   `getInstance` resolve the envelope from `trigger_envelope_json`
+   (inline) or `workflow_trigger_archive` (overflow) — never from the
+   outbox. A terminal instance is inspectable in full, including its
+   original trigger, for as long as its row exists.
 
 ### 3.6 `workflow_variables` (new — versioned bindings)
 
@@ -553,7 +618,9 @@ depended on `engine_version` survives; resume gating uses
   first transition. In the **same lazy-conversion tx** it also builds the
   immutable `workflow_instance_inputs` row (§3.5) from the existing
   `state_json` (input / trigger event / delegation / definition /
-  catalogue / initiating principal). If `state_json` is corrupt or the
+  catalogue / initiating principal). An oversized trigger event in
+  `state_json` goes to `workflow_trigger_archive` (R2) in the same
+  conversion tx, with only its hash in the inputs row. If `state_json` is corrupt or the
   input is missing, the instance is **quarantined** — never invent input.
   Terminal v0 instances are never converted.
 - **Snapshot-hash verification on load:** recompute the SHA-256 of the

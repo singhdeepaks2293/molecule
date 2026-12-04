@@ -1,16 +1,22 @@
 # Gate 1 — State Machines
 
-> **Gate 1 Revision 1 (R1) — 2026-12-04.** Revision of the R0 design (issue #26).
-> Baseline commit `229db2f`; current inspection commit `e4f0f99`
-> ("Automation Studio Gate 1 design"). **Design only — no implementation
-> is authorized by this document.**
+> **Gate 1 Revision 2 (R2) — 2026-12-04.** Revision of the R1 design (issue #26).
+> Baseline commit `229db2f`; R0 Gate 1 documentation commit `e4f0f99`;
+> R1 revision commit `f9aa7d1` (committed and pushed 2026-12-04).
+> Current inspection HEAD `f9aa7d1`, branch `main`, schema v24, working
+> tree verified clean at R2 start. **Design only — no implementation
+> is authorized by this document.** The R1 claim that the documents were
+> uncommitted with "no commit or push" is corrected here: R1 was committed
+> as `f9aa7d1` and pushed; the R2 revisions in this file are uncommitted
+> working-tree changes.
 >
 > Verified-vs-proposed: behaviour marked "Today" was verified in the code
-> at `e4f0f99`; everything marked "NEW" or "proposed" is design, not
-> built behaviour. Where R0 contradicted the verified code or itself, R1
-> corrects it — notably compensation ordering (§1 I-6, §6) and the
-> withdrawn `engine_version INTEGER DEFAULT 24` proposal (see §1 I-1;
-> the R0 column is replaced by `interpreter_version`
+> at `e4f0f99` (no engine code changed between `e4f0f99` and `f9aa7d1` —
+> that commit contains only these five documents); everything marked "NEW"
+> or "proposed" is design, not built behaviour. Where R0 contradicted the
+> verified code or itself, R1 corrects it — notably compensation ordering
+> (§1 I-6, §6) and the withdrawn `engine_version INTEGER DEFAULT 24`
+> proposal (see §1 I-1; the R0 column is replaced by `interpreter_version`
 > TEXT and `engine_build` TEXT).
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
@@ -20,7 +26,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `229db2f`, schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `f9aa7d1` (R0 baseline `229db2f`; code-inspection baseline `e4f0f99` — no engine code changed between the two), schema v24.
 > Design only — no implementation is authorized by this document.
 >
 > Conventions: statuses are exact TEXT values as stored in SQLite. "Today"
@@ -152,11 +158,11 @@ stateDiagram-v2
 | # | From → To | Trigger | Preconditions | Persistent writes (one tx) | Audit / event | Recovery behaviour | Invalid transition |
 |---|---|---|---|---|---|---|---|
 | S-1 | — → `pending` | Advance selects the node | Node is the next executable child; no row exists yet for its path | INSERT node row (`status='pending'`, `attempt=0`, `max_attempts` from definition) | — (no event for row creation) | `UNIQUE (instance_id, node_path)` rejects a double insert | Second insert for the same path → constraint error, no duplicate execution |
-| S-2 | `pending`/`failed` → `running` | Advance locks the node | Node is next; if `failed`, `attempt < max_attempts` and `now >= next_attempt_at`; lease unheld or expired | **Conditional claim (R1 — replaces the R0 unconditional lock UPDATE, which had no `WHERE` status guard, `workflow.rs:2403-2420`):** `UPDATE workflow_exec_nodes SET status='running', locked_by=:owner_token, lease_expires_at=:now+300s, fence_generation=:current_instance_generation WHERE id=:node AND status IN ('pending','failed') AND (locked_by IS NULL OR lease_expires_at < :now)`; `attempt=attempt+1`, `idempotency_key="wf-step:{instance}:{step}:{attempt}"` (per-attempt, existing scheme; Gate 2 adds a stable logical-operation key), `error_code=NULL`; instance `status='running'`; `step_started` event. `locked_by` is the engine's owner token (UUID minted per `Engine::open`, persisted in settings) — NOT the static string `"system:workflow"`. **0 rows matched → the node is owned by another live process → abort the advance (do not force the lock).** Generation bumps ONLY on ownership change (claim by a different token), NEVER on renewal | Audit on failure paths only | A crash after this tx leaves `running` + lease → §7 | Locking a `waiting`/`completed`/`state-check` node → refused by the next-step scan (advance never selects them); a claim matching 0 rows → abort, never forced |
-| S-3 | `running` → `completed` | Action returns `Completed` | Action executed without error | **Conditional outcome write (R1):** `UPDATE workflow_exec_nodes SET status='completed', locked_by=NULL, lease_expires_at=NULL, output_ref=<detail ≤4000 chars, secret-scanned> (NEW: scan + cap) ... WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; parent position advanced; `executed_steps` incremented; snapshot; `step_completed` event — one tx. **0 rows matched → `STALE_FENCE_REJECTED`: do NOT retry the write, do NOT re-execute the action; audit; return an error** (the lock was reclaimed meanwhile — the effect is uncertain → `state-check` + Gate 2 reconciliation) | Audit `workflow.step.completed` | Crash before this tx → node stays `running` → `state-check` | Stale fence (0 rows) → `STALE_FENCE_REJECTED`, never retried or forced (§8) |
-| S-4 | `running` → `waiting` | Action returns `Waiting` | Kind is `timer`/`signal`/`window`/`approval` | Timer row if timer/window (same tx); node `waiting`, lease cleared; instance `waiting`; `waiting` event | Audit as S-3 | Waiting nodes have no lease, so recovery leaves them untouched | — |
-| S-5 | `running` → `failed` (retryable) | Action returns `Failed{retryable:true}` | `attempt < max_attempts` | **Conditional outcome write (R1), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, next_attempt_at=now+2^(attempt-1)s` (cap 60 s), `error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; `step_failed` + `step_retried` events. **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error)** | Audit `workflow.step.failed` with code + message (message gated by the audit boundary) | Retry happens only on a later explicit advance; no auto-drive | Non-retryable error codes (`ValidationFailed`, `PermissionDenied`, `UnsupportedCapability`, `Conflict`) never take this transition; stale fence → `STALE_FENCE_REJECTED` |
-| S-6 | `running` → `failed` (terminal) | Action returns `Failed{retryable:false}` or attempts exhausted | — | **Conditional outcome write (R1), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; `step_failed` event; then §1 I-6 (failed FIRST, then post-terminal compensation). **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error); the instance does NOT fail on a stale fence** | Audit as S-5 | Terminal for the node; the instance fails (failed-first, then compensation — §1 I-6) | Stale fence → `STALE_FENCE_REJECTED`; the instance must not be failed by an executor that no longer owns the node |
+| S-2 | `pending`/`failed` → `running` | Advance locks the node | Node is next; if `failed`, `attempt < max_attempts` and `now >= next_attempt_at`; lease unheld or expired | **Conditional claim (R1 — replaces the R0 unconditional lock UPDATE, which had no `WHERE` status guard, `workflow.rs:2403-2420`; fence CORRECTED in R2, doc D §6.3):** `UPDATE workflow_exec_nodes SET status='running', locked_by=:owner_token, lease_expires_at=:now+300s, fence_generation=(SELECT owner_generation FROM workflow_instances WHERE id=:instance_id) WHERE id=:node AND status IN ('pending','failed') AND (locked_by IS NULL OR lease_expires_at < :now) AND (SELECT owner_token FROM workflow_instances WHERE id=:instance_id) = :owner_token`; `attempt=attempt+1`, `idempotency_key="wf-step:{instance}:{step}:{attempt}"` (per-attempt, existing scheme; Gate 2 adds a stable logical-operation key), `error_code=NULL`; instance `status='running'`; `step_started` event. `locked_by` is the engine's owner token (UUID minted per `Engine::open`, persisted in settings) — NOT the static string `"system:workflow"`. **0 rows matched → the node is owned by another live process → abort the advance (do not force the lock).** Generation bumps if and only if a claim commits while the previous lease was lapsed or absent (R2 definition of "ownership change" — a same-token reclaim after expiry DOES bump), NEVER on renewal | Audit on failure paths only | A crash after this tx leaves `running` + lease → §7 | Locking a `waiting`/`completed`/`state-check` node → refused by the next-step scan (advance never selects them); a claim matching 0 rows → abort, never forced |
+| S-3 | `running` → `completed` | Action returns `Completed` | Action executed without error | **Conditional outcome write (R1; fence CORRECTED in R2 — doc D §6.3):** `UPDATE workflow_exec_nodes SET status='completed', locked_by=NULL, lease_expires_at=NULL, output_ref=<detail ≤4000 chars, secret-scanned> (NEW: scan + cap) ... WHERE id=:node AND locked_by=:mine AND fence_generation=(SELECT owner_generation FROM workflow_instances WHERE id=:instance_id)`; parent position advanced; `executed_steps` incremented; snapshot; `step_completed` event — one tx. **0 rows matched → `STALE_FENCE_REJECTED`: do NOT retry the write, do NOT re-execute the action; audit; return an error** (the lock was reclaimed meanwhile — the effect is uncertain → `state-check` + Gate 2 reconciliation) | Audit `workflow.step.completed` | Crash before this tx → node stays `running` → `state-check` | Stale fence (0 rows) → `STALE_FENCE_REJECTED`, never retried or forced (§8) |
+| S-4 | `running` → `waiting` | Action returns `Waiting` | Kind is `timer`/`signal`/`window`/`approval` | Timer row if timer/window (same tx); node `waiting`, lease cleared; instance `waiting`; `waiting` event. **Conditional write (R2 — doc D §6.3):** same parent-generation pattern as S-3 — 0 rows → `STALE_FENCE_REJECTED`, no retry, no re-execution | Audit as S-3 | Waiting nodes have no lease, so recovery leaves them untouched | — |
+| S-5 | `running` → `failed` (retryable) | Action returns `Failed{retryable:true}` | `attempt < max_attempts` | **Conditional outcome write (R1; fence CORRECTED in R2 — doc D §6.3), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, next_attempt_at=now+2^(attempt-1)s` (cap 60 s), `error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=(SELECT owner_generation FROM workflow_instances WHERE id=:instance_id)`; `step_failed` + `step_retried` events. **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error)** | Audit `workflow.step.failed` with code + message (message gated by the audit boundary) | Retry happens only on a later explicit advance; no auto-drive | Non-retryable error codes (`ValidationFailed`, `PermissionDenied`, `UnsupportedCapability`, `Conflict`) never take this transition; stale fence → `STALE_FENCE_REJECTED` |
+| S-6 | `running` → `failed` (terminal) | Action returns `Failed{retryable:false}` or attempts exhausted | — | **Conditional outcome write (R1; fence CORRECTED in R2 — doc D §6.3), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=(SELECT owner_generation FROM workflow_instances WHERE id=:instance_id)`; `step_failed` event; then §1 I-6 (failed FIRST, then post-terminal compensation). **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error); the instance does NOT fail on a stale fence** | Audit as S-5 | Terminal for the node; the instance fails (failed-first, then compensation — §1 I-6) | Stale fence → `STALE_FENCE_REJECTED`; the instance must not be failed by an executor that no longer owns the node |
 | S-7 | `running` → `state-check` | Startup recovery | Lease expired or absent | UPDATE row: `status='state-check'`, lease cleared; `uncertainNodes` appended; `resumed_after_restart` event | Audit `workflow.instance.resumed_after_restart` | Never auto-retried; only `checkStep` resolves it | A live lease is never pre-empted |
 | S-8 | `state-check` → `completed` / `failed` / `pending` | `workflow.checkStep` | See §1 I-9/I-10 | As §1 I-9/I-10 | Audit `workflow.step.check` | `completed` asserts the effect landed (operator's assertion, recorded with the operator's id); `retry` asserts re-execution is safe | Outcome outside {`completed`,`failed`,`retry`} → `VALIDATION_FAILED` |
 | S-9 | `waiting` → `completed` | Wait resolved (§1 I-3) | Signal name / timer / decision matches the waiting node | Node `completed` with `output_ref` detail; `signal_received` / `timer_fired` event; advance resumes | Audit per resolver | A wait resolved after its instance was cancelled is ignored (node already `cancelled`) | Resolving a node that is not `waiting` → `VALIDATION_FAILED` |
@@ -360,7 +366,7 @@ mid-compensation. Abandonment of compensation is via
 | State | Meaning | Transitions |
 |---|---|---|
 | `idle` | Engine running normally; no recovery in progress | → `scanning` (engine startup, after migrations) or → `maintaining` (maintenance tick, or `workflow.recover` RPC) |
-| `maintaining` | **Maintenance tick pass (NEW, R1):** the Electron-main lifecycle coordinator ticks every 60 s while the app is open and the engine is healthy, with an in-flight guard (skip if the previous tick has not returned), stopped on before-quit, calling the NEW proposed RPC `workflow.recover` (`workflow:manage`); also entered by an on-demand `workflow.recover` RPC. Runs the SAME `recover_instances` algorithm as startup recovery (quarantine + classify only, never advance — see below) | → `idle` (pass complete) or → `failed` (pass failure — logged + audited, retried next tick, engine keeps running) |
+| `maintaining` | **Maintenance tick pass (NEW, R1; authorization R2 — OD-17):** the Electron-main lifecycle coordinator ticks every 60 s while the app is open and the engine is healthy, with an in-flight guard (skip if the previous tick has not returned), stopped on before-quit, calling the NEW proposed RPC `workflow.recover` (new narrow permission `workflow:recover`, Admin role only; tick path actor `system:maintenance` via the local-process trust boundary — the HTTP proxy MUST refuse maintenance markers); also entered by an on-demand `workflow.recover` RPC (logged-in Admin session; audit actor is the Admin's user id). Runs the SAME `recover_instances` algorithm as startup recovery (quarantine + classify only, never advance — see below) | → `idle` (pass complete) or → `failed` (pass failure — logged + audited, retried next tick, engine keeps running) |
 | `scanning` | Reading non-terminal instances and their nodes | → `quarantining` (stale leases found) or → `idle` (nothing to do) |
 | `quarantining` | Marking stale nodes `state-check`, appending `uncertainNodes`, emitting `resumed_after_restart` — one tx per instance | → `awaiting_operator` (uncertain nodes exist) or → `resuming` (no uncertain nodes) |
 | `awaiting_operator` | Uncertain nodes wait for `checkStep` (or Gate 2 reconciliation) | → `resuming` (all uncertain nodes resolved) |
@@ -402,22 +408,32 @@ of current behaviour.)
    the `UNIQUE (instance_id, node_path)` constraint and the lock-claim
    predicate (`WHERE status IN ('pending','failed') AND lease expired or
    unowned`) are defence in depth for a future multi-process deployment.
-   **Fencing (R1):** the owner token is a UUID minted per `Engine::open`
+   **Fencing (R2 — corrected):** the owner token is a UUID minted per `Engine::open`
    and persisted in settings; node `locked_by` is that token, never the
    static `"system:workflow"`. Instance rows carry `owner_token`,
    `owner_generation` (`INTEGER NOT NULL DEFAULT 0`) and
    `instance_lease_expires_at`; node rows carry `fence_generation`
    (`INTEGER NOT NULL DEFAULT 0`, the instance generation under which the
-   node was locked). **Generation bumps ONLY on ownership change** (claim
-   by a different token), NEVER on renewal. Atomic instance claim:
-   `UPDATE workflow_instances SET owner_token=:new,
+   node was locked). **Generation bumps if and only if a claim commits
+   while the previous lease was lapsed or absent** (R2 definition of
+   "ownership change" — a same-token reclaim after expiry DOES bump),
+   NEVER on renewal. Renewal first (owner only, live lease only, no bump):
+   `UPDATE ... SET instance_lease_expires_at=:now+300 WHERE id=:id AND
+   owner_token=:mine AND instance_lease_expires_at >= :now`. Claim
+   (always bumps when it commits; the `owner_token=:new` disjunct is
+   REMOVED — a live lease held by the same token is a renewal, never a
+   claim): `UPDATE workflow_instances SET owner_token=:new,
    owner_generation=owner_generation+1,
    instance_lease_expires_at=:now+300 WHERE id=:id AND (owner_token IS
-   NULL OR instance_lease_expires_at < :now OR owner_token=:new)`; 0 rows
-   → owned by another live process → skip. Renewal (owner only, no
-   generation bump): `UPDATE ... SET instance_lease_expires_at=:now+300
-   WHERE id=:id AND owner_token=:mine`. Node claim and every outcome write
-   are conditional on `locked_by` + `fence_generation` (S-2/S-3/S-5/S-6).
+   NULL OR instance_lease_expires_at < :now)`; 0 rows
+   → owned by another live process → skip. Node claim and every outcome write
+   are conditional on `locked_by` + the parent instance's CURRENT
+   generation (doc D §6.3, R2 — `fence_generation = (SELECT
+   owner_generation FROM workflow_instances WHERE id = :instance_id)`);
+   the node claim additionally requires the claimant to own the parent
+   instance. A stale executor cannot commit after any reclaim: the claim
+   bumped the parent generation, so the stale write matches 0 rows
+   whether or not the node row was touched (proof, doc D §6.3).
 7. **A stale executor cannot commit.** A completion (or waiting/failed)
    write matching 0 rows is `STALE_FENCE_REJECTED`: it is refused with an
    error, audited, and is **never retried, never forced, and never

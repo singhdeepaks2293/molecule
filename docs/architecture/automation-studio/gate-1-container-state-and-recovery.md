@@ -2,23 +2,33 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> **Gate 1 Revision 1 (R1) — documentation correction only, 2026-12-04.**
+> **Gate 1 Revision 2 (R2) — documentation correction only, 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
 > Baseline commit: `229db2f` ("Automation Studio Phase 1 (issue #26)").
-> Current inspection commit: `e4f0f99` ("Automation Studio Gate 1 design"),
-> branch `main`, schema v24, tree clean at inspection time except for the
-> five uncommitted Gate 1 design documents.
+> R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design").
+> R1 revision commit: `f9aa7d1` ("Automation Studio Gate 1 Revision 1",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `f9aa7d1`, branch `main`, schema v24, working
+> tree verified clean at R2 start (`git status --short` empty).
+> **Code-inspection baseline:** the engine code verified in §2 was inspected
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `f9aa7d1`
+> (`f9aa7d1` contains only these five documents — verified by
+> `git show --stat`), so the file:line evidence stands. The R1 claim that
+> the five documents were "uncommitted working-tree files" with "no commit
+> or push" is corrected here: R1 was committed as `f9aa7d1` and pushed.
 > **Verified vs proposed:** §2 (including §2.9, added in R1) records
 > behaviour **verified** against the code at `e4f0f99`, with file:line
 > evidence; everything in §3 onward is **proposed design**, clearly marked
 > as such. Where R1 corrects an R0 claim, the correction is stated
 > explicitly and the R0 wording is replaced, not silently left standing.
-> R1 normative decisions are labelled **(R1)** where they first appear.
+> R1 normative decisions are labelled **(R1)** where they first appear;
+> R2 normative decisions are labelled **(R2)** where they first appear.
 > This document was written read-only against the repo tree: no source file,
-> migration, database, or dependency was modified. The five Gate 1 documents are
-> uncommitted working-tree files.
+> migration, database, or dependency was modified. The R2 revisions in this
+> file are uncommitted working-tree changes; the R1 documents are committed
+> at `f9aa7d1`.
 >
 > Conventions: field names are quoted exactly as they appear in code or stored
 > JSON. The engine's JSON-RPC surface uses camelCase (`definitionId`,
@@ -469,6 +479,56 @@ for the R1 design changes in §4–§11. Every item below is a verified fact.
   username in `authorized_by`. `input_ref` is never populated. Instances
   have no row-version / optimistic-lock column.
 
+### 2.10 R2 verification notes — re-inspection at `f9aa7d1` (added in R2)
+
+The R1 text above was verified at `e4f0f99`. R2 re-inspected the tree at
+`f9aa7d1` (the R1 revision commit itself; no engine code changed between
+the two — `f9aa7d1` contains only the five Gate 1 documents). The
+following are verified facts that correct R1 design assumptions; they are
+the evidence base for the R2 corrections in §5.1, §7, §11 and doc E
+OD-13–OD-17.
+
+- **RBAC: `system:workflow` does NOT hold `workflow:manage`.** The
+  `system:workflow` actor's fixed permission set is ONLY
+  `itsm.change:read`, `itsm.change:write`, `itsm.sla:read`
+  (`workflow.rs` `WORKFLOW_PERMISSIONS`). `workflow:manage` is
+  Admin-only (`migrations.rs:2275`); Operator has `workflow:read` +
+  `workflow:signal` only. R1 specified `workflow.recover` as requiring
+  `workflow:manage` without defining the actor — Electron main cannot
+  call it: it has no session of its own (`bridge.ts:660, 667` forwards the
+  renderer's `sessionId`), and `require_session` (`engine.rs:775`)
+  requires a non-empty `sessionId`. R2 (OD-17) introduces the narrow
+  permission `workflow:recover` (Admin role only) + actor
+  `system:maintenance` for the tick path, and the Admin session for the
+  on-demand path.
+- **Outbox: no pruning exists and no `DELETE FROM itsm_outbox` exists
+  anywhere in the repo.** Outbox rows are status-updated only
+  (pending → dispatched). R1's overflow policy (trigger-envelope hash +
+  `itsm_outbox` row id, with a retention statement protecting references
+  for non-terminal instances) therefore rested on a retention rule for a
+  cleanup that does not exist — and left terminal instances unprotected
+  once such a cleanup arrived. R2 (OD-13, doc C §3.5) replaces the
+  outbox reference with the content-addressed `workflow_trigger_archive`
+  table in the same SQLite DB, so no instance input depends on outbox
+  retention at all.
+- **The R1 claim predicate conflated renewal and claim.** R1's single
+  claim statement included the disjunct `owner_token = :new` alongside
+  the generation bump, while its prose said the generation bumps ONLY on
+  ownership change — the two cannot both hold: a live lease held by the
+  same token would bump the generation on "renewal". R2 (doc D §6.3)
+  splits renewal and claim into two statements with disjoint predicates
+  and defines the generation rule exactly (bumps iff a claim commits
+  while the previous lease was lapsed or absent), and makes every outcome
+  write compare against the parent instance's CURRENT generation.
+- **The Phase 2 / Phase 6 split was stated both ways in R1.** OD-11
+  called the tick Phase 2 work; doc A §7/§12 called the "maintenance
+  invoker" a Phase 6 concern. R2 (OD-16) resolves it: the 60 s tick +
+  `workflow.recover` are Phase 2 scheduled *maintenance*; the full
+  14-point lifecycle coordinator + scheduled *execution* are Phase 6.
+  The authoritative plan's Phase 2 scope already includes "Recovery
+  implementation"; its Phase 6 scope is the graph editor + schedule /
+  webhook triggers + the two new actions.
+
 ## 3. Architectural objectives — how this design meets them
 
 | Objective (prompt §4) | Design answer (where specified) |
@@ -834,14 +894,20 @@ implementation start per OD-8, v23 is reserved for issue #9):
   `trigger_event_id TEXT NOT NULL`, `trigger_envelope_json TEXT` (NULL on
   overflow), `trigger_envelope_hash TEXT NOT NULL` (SHA-256 of the
   canonical envelope, always set), `trigger_envelope_ref TEXT`
-  (`itsm_outbox` row id, only on overflow), `definition_id TEXT NOT NULL`,
+  (archive hash — `workflow_trigger_archive.envelope_hash`, only on
+  overflow; R2 replaces the R1 `itsm_outbox` row id, doc C §3.5),
+  `definition_id TEXT NOT NULL`,
   `definition_version INTEGER NOT NULL`, `catalogue_version INTEGER NOT NULL`,
   `started_by TEXT NOT NULL`, `authorized_by TEXT`,
   `delegation_json TEXT` (NULL when none), `chain_depth INTEGER NOT NULL
   DEFAULT 0`, `created_at TEXT NOT NULL`. This is the single durable home
   for the original input, trigger envelope, and delegation that today live
   only inside `state_json` (or nowhere — §2.9). It is written once at
-  instance start and never updated.
+  instance start and never updated. **R2:** oversized trigger envelopes
+  live in the new `workflow_trigger_archive` table (content-addressed by
+  hash, written in the same tx as instance creation), so no instance input
+  depends on outbox retention; terminal instances retain their original
+  envelope for the life of the instance row (doc C §3.5 retention contract).
 - `workflow_variables` (new, R1 — versioned bindings): `instance_id TEXT
   NOT NULL`, `name TEXT NOT NULL`, `value_json TEXT NOT NULL`,
   `value_hash TEXT NOT NULL`, `set_by_node_path TEXT NOT NULL`,
@@ -952,13 +1018,16 @@ before commit, both are false and the child is re-examined by recovery.
 **Duplicate invocations:** serialized RPC gives a single writer in-process.
 Defence in depth: `UNIQUE (instance_id, node_path)` on the node table makes
 a double-insert fail; the lock tx claims a node with the **conditional
-fencing write** of §7 (R1) —
+fencing write** of §7 (R1, fence CORRECTED in R2 — doc D §6.3) —
 `UPDATE workflow_exec_nodes SET status='running', locked_by=:mine,
-lease_expires_at=:now+300, fence_generation=:gen WHERE id=:node AND
+lease_expires_at=:now+300, fence_generation=(SELECT owner_generation FROM
+workflow_instances WHERE id=:instance_id) WHERE id=:node AND
 status IN ('pending','failed') AND (locked_by IS NULL OR
-lease_expires_at < :now)` — so a second advance racing the first cannot
+lease_expires_at < :now) AND (SELECT owner_token FROM workflow_instances
+WHERE id=:instance_id) = :mine` — so a second advance racing the first cannot
 claim the same node, and every outcome write is likewise conditional on
-`locked_by = :mine AND fence_generation = :gen`: 0 rows means ownership
+`locked_by = :mine AND fence_generation = (SELECT owner_generation FROM
+workflow_instances WHERE id = :instance_id)`: 0 rows means ownership
 was lost and the write is rejected as `STALE_FENCE_REJECTED` — never
 retried, never re-executed (§7). This replaces the R0 unconditional
 lock overwrite (`workflow.rs:2403-2420`, §2.9).
@@ -1019,55 +1088,99 @@ aborts startup). (b) **MAINTENANCE recovery** — new explicit Electron-main
 lifecycle coordinator tick every **60 s** while the app is open and the
 engine is healthy, with an in-flight guard (skip if the previous tick has
 not returned), stopped on before-quit, calling a NEW proposed RPC
-`workflow.recover` (`workflow:manage`) that runs the same algorithm; it
+`workflow.recover` (requires the new narrow permission `workflow:recover`,
+Admin role only — OD-17, R2) that runs the same algorithm; it
 never advances, never fires timers, never dispatches the outbox; failure
 is logged + audited and retried next tick, never aborts the engine.
+**Authorization (R2 — OD-17):** the tick path is a dedicated system
+capability — actor `system:maintenance`, accepted only from the local
+Electron-main process over the stdio/bridge channel (local-process trust
+boundary); the HTTP proxy MUST refuse maintenance markers. The on-demand
+path is user-authorized (logged-in Admin session; audit actor is the
+Admin's user id). Electron main has no session of its own and cannot
+borrow an Admin's session (verified: `engine.rs:775`, `bridge.ts:660,
+667`); `system:workflow` does NOT hold `workflow:manage` and cannot be
+assumed to.
 (c) **On-demand** `workflow.recover` RPC. The tick closes the exact gap
 §2.9 identifies: a lease still live at startup (crash shortly after lock)
 expires later while the app is open, with no pass to notice it. While the
 app is closed nothing runs; startup recovery catches it at next start.
 Repeated restarts are safe (idempotent). Same algorithm, different failure
-handling. The maintenance invoker itself remains a Phase 6 concern (§12).
+handling. **Phase split (R2 — OD-16):** the 60 s maintenance tick +
+`workflow.recover` are **Phase 2 work** — scheduled *maintenance*, not
+scheduled *execution* (classify/quarantine only, never advance/fire
+timers/dispatch the outbox). The **full 14-point lifecycle coordinator**
+(approved record §3.2) and scheduled *execution* (timers, schedules,
+outbox dispatch) are **Phase 6**. R1's sentence "the maintenance invoker
+remains a Phase 6 concern" conflated the two: what is Phase 6 is the
+execution invoker + the full coordinator, not the maintenance tick. The
+recovery guarantee exists from Phase 2 (startup recovery + 60 s tick +
+on-demand); Phase 6 adds execution, not recovery.
 
-- **Owner token + generation (R1):** each engine process mints an owner
+- **Owner token + generation (R1; generation rule CORRECTED in R2):** each engine process mints an owner
   token (UUID) per `Engine::open`, persisted in `settings` (replaces the
   previous per-process token wording). The instance row carries
   `owner_token TEXT`, `owner_generation INTEGER NOT NULL DEFAULT 0`, and
-  `instance_lease_expires_at TEXT`. Generation bumps **ONLY on ownership
-  change** (claim by a different token), **NEVER on renewal** — renewals
-  must not invalidate in-flight node locks.
-- **Atomic claim (R1):**
+  `instance_lease_expires_at TEXT`. Generation bumps **if and only if a
+  claim commits while the previous lease was lapsed or absent** (R2
+  definition of "ownership change" — a same-token reclaim after expiry
+  DOES bump), **NEVER on renewal** — renewals must not invalidate
+  in-flight node locks.
+- **Renewal first, then claim (R2 — corrected; R1 conflated the two):**
+  renewal is a separate statement from claim, with disjoint predicates.
+  **Renewal** (owner only, live lease only, no generation bump):
+  `UPDATE workflow_instances SET instance_lease_expires_at=:now+300 WHERE
+  id=:id AND owner_token=:mine AND instance_lease_expires_at >= :now`.
+  The lease is renewed on every advance call that touches the instance.
+  0 rows → not a live renewal → fall through to claim. **Claim**
+  (always bumps the generation when it commits):
   `UPDATE workflow_instances SET owner_token=:new,
   owner_generation=owner_generation+1,
   instance_lease_expires_at=:now+300 WHERE id=:id AND (owner_token IS NULL
-  OR instance_lease_expires_at < :now OR owner_token=:new)`; **0 rows →
-  owned by another live process → skip** (audit `INSTANCE_LEASED`,
-  read-only). A non-owner advance attempt fails with `INSTANCE_LEASED`
+  OR instance_lease_expires_at < :now)`; **0 rows → owned by another live
+  process → skip** (audit `INSTANCE_LEASED`, read-only). The
+  `owner_token=:new` disjunct is REMOVED from the claim predicate (R2):
+  a live lease held by the same token is a renewal, never a claim.
+  Generation rule (R2, exact): `owner_generation` increments if and only
+  if the claim commits — i.e. exactly when a claim is granted while the
+  previous lease was lapsed or absent. A same-token reclaim after expiry
+  DOES bump. A non-owner advance attempt fails with `INSTANCE_LEASED`
   (and the caller may retry after expiry). This is new: today there is no
-  instance-level lease at all.
-- **Renewal (R1, owner only, no generation bump):**
-  `UPDATE workflow_instances SET instance_lease_expires_at=:now+300 WHERE
-  id=:id AND owner_token=:mine`. The lease is renewed on every advance
-  call that touches the instance.
-- **Node claim — atomic, conditional (R1):** replaces the unconditional
+  instance-level lease at all. The claim runs inside the per-instance
+  recovery tx (doc D §3 step 2, R2): claim → load → classify → writes,
+  one tx; a rollback undoes the claim.
+- **Node claim — atomic, conditional (R1, fenced in R2):** replaces the unconditional
   overwrite of today (`workflow.rs:2403-2420`, §2.9):
   `UPDATE workflow_exec_nodes SET status='running', locked_by=:mine,
-  lease_expires_at=:now+300, fence_generation=(current instance
-  generation) WHERE id=:node AND status IN ('pending','failed') AND
-  (locked_by IS NULL OR lease_expires_at < :now)`; **0 rows → already
-  claimed / live → abort**. Node rows carry `locked_by` = the **owner
-  token** (NOT `"system:workflow"`) and the new `fence_generation`
-  (INTEGER NOT NULL DEFAULT 0, the instance generation under which the
-  node was locked — §5.1). A node's lease is held only for the duration
+  lease_expires_at=:now+300, fence_generation=(SELECT owner_generation FROM
+  workflow_instances WHERE id=:instance_id) WHERE id=:node AND status IN
+  ('pending','failed') AND (locked_by IS NULL OR lease_expires_at < :now)
+  AND (SELECT owner_token FROM workflow_instances WHERE id=:instance_id)
+  = :mine`; **0 rows → already claimed / live → abort**. The fence is
+  stamped from the live parent generation inside the same statement (no
+  TOCTOU), and the claimant must own the parent instance. Node rows carry
+  `locked_by` = the **owner token** (NOT `"system:workflow"`) and the new
+  `fence_generation` (INTEGER NOT NULL DEFAULT 0, the instance generation
+  under which the node was locked — §5.1). A node's lease is held only for the duration
   of its action call; it is cleared on outcome recording.
-- **Completion — conditional (R1):**
+- **Completion — conditional (R2 — corrected):**
   `UPDATE workflow_exec_nodes SET status='completed', locked_by=NULL,
   lease_expires_at=NULL, output_ref=:detail … WHERE id=:node AND
-  locked_by=:mine AND fence_generation=:gen`; **0 rows → ownership lost →
+  locked_by=:mine AND fence_generation=(SELECT owner_generation FROM
+  workflow_instances WHERE id=:instance_id)`; **0 rows → ownership lost →
   `STALE_FENCE_REJECTED`: do NOT retry the write, do NOT re-execute;
   audit; return error** (the node is already `state-check` or owned
   elsewhere). The same conditional pattern applies to `waiting` / `failed`
-  outcomes.
+  outcomes and to `checkStep` resolution writes (doc D §6.3, R2 — the
+  operator's write first establishes ownership in the same tx, then writes
+  conditional on the node still being `state-check`). **R2 proof (doc D
+  §6.3):** R1 compared only against the node's own stamped values, which
+  leaves a window — owner B claims the instance (generation bump) but has
+  not yet quarantined the node, and owner A's stale write still matches
+  the untouched node row. Comparing against the parent instance's CURRENT
+  generation closes it: any reclaim bumps the parent generation, so a
+  stale write matches 0 rows regardless of whether the node row was
+  touched.
 - **Long-running actions (R1):** the 300 s lease bounds the **lock**, not
   the call; the call is never killed; the post-call conditional write
   decides. If the node was reclaimed meanwhile the write is rejected and
@@ -1093,9 +1206,11 @@ handling. The maintenance invoker itself remains a Phase 6 concern (§12).
   database file finds the first owner's live lease and refuses to advance
   instances (it may still serve reads); if the lease is expired it claims
   via the atomic claim above, bumping `owner_generation` — which is what
-  makes the first process's in-flight node writes fail closed via
-  `fence_generation`. This is specified, not implemented, in Phase 2 —
-  the lease columns and the refusal error are the whole mechanism.
+  makes the first process's in-flight node writes fail closed: the
+  completion write compares against the parent instance's CURRENT
+  generation (R2, doc D §6.3 proof), so a stale write is rejected even
+  before the node row is touched. This is specified, not implemented, in
+  Phase 2 — the lease columns and the refusal error are the whole mechanism.
 - **Future web deployment:** the same lease columns apply; the web
   deployment's invoker (BLOCKER-4 decision, approved record §3.2) becomes
   another lease holder, not a second authority. No lease design change is
@@ -1127,7 +1242,7 @@ can dedup the effect; this Gate 1 / Gate 2 boundary is explicit (§12).
 | Step lease | 300 s | ✅ `STEP_LEASE_SECS` | Unchanged |
 | Log output | 4,000 chars | ❌ Not enforced | **Persistence** (output detail truncated to 4,000 chars before write, scanned per §9) — R1: the 4,000-char step-output-detail cap is now **enforced**, not a plan value |
 | Instance input | 64 KiB | ❌ No cap | **Start** (R1): refuse at `workflow.start` / event-triggered start with a named error, never silently truncate — independent of the 256 KiB definition cap |
-| Trigger envelope | 64 KiB inline | ❌ No cap | **Start** (R1): inline up to 64 KiB in `workflow_instance_inputs.trigger_envelope_json`; overflow → hash + `itsm_outbox` ref only (`trigger_envelope_ref`), never truncate |
+| Trigger envelope | 64 KiB inline | ❌ No cap | **Start** (R1, retention corrected R2): inline up to 64 KiB in `workflow_instance_inputs.trigger_envelope_json`; overflow → full envelope in `workflow_trigger_archive` (same tx as instance creation) + hash only (`trigger_envelope_ref`), never truncate; terminal instances retain the envelope for the life of the instance row (doc C §3.5) |
 | Delegation | 16 KiB | ❌ No cap | **Start** (R1): refuse at start with a named error, never silently truncate |
 | Single variable value | 4 KiB | ❌ No cap | **Write** (R1): refuse at `set_variable` with a named error, never silently truncate |
 | Total variables scope | 64 KiB | ❌ No cap | **Write** (R1): refuse at `set_variable` when the scope total would exceed 64 KiB, with a named error |
@@ -1313,15 +1428,25 @@ are:
     loop / 8 branches / max-size definition) validates and serializes
     correctly; the bounded execution stress test proves the engine stops at
     the configured limits and preserves durable state.
-14. (R1) A lease that expires while the app is open is caught by the
+14. (R1; phase split R2 — OD-16, authorization R2 — OD-17) A lease that expires while the app is open is caught by the
     maintenance tick within ~60 s of expiry: the instance is classified by
     `recover_instances` without advancing, firing a timer, or dispatching
     the outbox; a tick failure is logged + audited and retried next tick,
-    never aborting the engine.
-15. (R1) Fencing rejects stale writes: a node claimed under generation N
+    never aborting the engine. The tick + `workflow.recover` are Phase 2
+    work (scheduled maintenance); the full lifecycle coordinator +
+    scheduled execution are Phase 6. The tick path runs as actor
+    `system:maintenance` under the new narrow permission
+    `workflow:recover` (local-process trust boundary; the HTTP proxy MUST
+    refuse maintenance markers).
+15. (R1; fencing contract CORRECTED in R2 — doc D §6.3) Fencing rejects stale writes: a node claimed under generation N
     whose instance is re-claimed under generation N+1 has its outcome
     write rejected with `STALE_FENCE_REJECTED` — the write is not retried,
     the action is not re-executed, and the node goes to `state-check`.
+    The rejection holds even when the reclaiming owner has not yet
+    quarantined the node row: the completion write compares against the
+    parent instance's CURRENT generation, not the node's own stamped
+    fence. Renewal never bumps the generation; a same-token reclaim after
+    expiry DOES bump it.
 16. (R1) Compensation interrupted by a crash resumes from
     `compensation_position` via `workflow.resume_compensation`; the
     instance is already `failed` before compensation starts, and a
@@ -1333,7 +1458,7 @@ are:
     `workflow_variables`, never a reset or a restart from step zero.
 18. (R1) Payload caps are refused with named errors, never silently
     truncated: instance input > 64 KiB, trigger envelope > 64 KiB inline
-    (overflow → hash + outbox ref), delegation > 16 KiB, single variable
+    (overflow → hash + archive ref), delegation > 16 KiB, single variable
     value > 4 KiB, variables scope total > 64 KiB; a snapshot over 128 KiB
     is an audited bug signal, never truncated.
 
@@ -1373,18 +1498,22 @@ are:
   whether the external effect may be treated as already applied. The
   state-check + Gate 2 reconciliation path is the only route from a
   rejected stale write to a resolved node.
-- **Maintenance invoker (R1):** the 60 s maintenance-recovery tick (§7,
-  decision R1-1) is invoked by the Electron-main lifecycle coordinator,
-  which remains a **Phase 6** concern (web invoker review, approved record
-  §3.2). Gate 1 specifies the tick's contract (interval, in-flight guard,
-  stop on before-quit, `workflow.recover` RPC); it does not design the
-  coordinator's implementation.
+- **Maintenance invoker (R1, phase split CORRECTED in R2 — OD-16):** the 60 s maintenance-recovery tick (§7,
+  decision R1-1) is invoked by the Electron-main lifecycle coordinator.
+  The **tick + `workflow.recover` are Phase 2 work** (scheduled
+  *maintenance*: classify/quarantine only). What remains a **Phase 6**
+  concern is the **full 14-point lifecycle coordinator** (approved record
+  §3.2) and scheduled *execution* — timers, schedules, outbox dispatch,
+  and the web invoker review. Gate 1 specifies the tick's contract
+  (interval, in-flight guard, stop on before-quit, `workflow.recover`
+  RPC); it does not design the coordinator's implementation. The recovery
+  guarantee exists from Phase 2; Phase 6 adds execution, not recovery.
 
 ## 13. What this gate deliberately does not decide
 
 The open decisions — with recommendations, alternatives, risks, and approval
 requirements — are in [doc E](gate-1-open-decisions.md) (OD-1–OD-10, plus
-OD-11–OD-15 added in R1 in doc E — cross-reference them; this document does
+OD-11–OD-15 added in R1 and OD-16–OD-17 added in R2 in doc E — cross-reference them; this document does
 not duplicate their text). The
 most consequential: the parallel execution mode (interleaved is recommended,
 §4.4), the loop failure policy (fail-fast, §4.3), the instance-lease
