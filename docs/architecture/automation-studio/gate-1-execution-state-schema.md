@@ -1,5 +1,17 @@
 # Gate 1 — Execution-State Schema
 
+> **Gate 1 Revision 1 (R1) — 2026-12-04.** Revision of the Gate 1 design
+> (issue #26). Baseline commit `229db2f`; current inspection commit
+> `e4f0f99` (repo `~/workspace/molecule`, branch `main`, schema v24).
+> **Design only — no implementation is authorized by this document.**
+> Verified behaviour (read-only inspection at `e4f0f99`) is distinguished
+> from proposed behaviour throughout: §1 is verified current state;
+> §2–§9 are **proposed** design. R1 corrects the R0 snapshot model: the
+> snapshot is now purely derived (refs/hashes/counters only, no payload
+> values), payloads live in the new immutable `workflow_instance_inputs`
+> and versioned `workflow_variables` tables (§3.5–§3.6), and the R0
+> `engine_version INTEGER DEFAULT 24` proposal is **withdrawn** (see §6.1).
+
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
 > Companion to [A — Container-State and Recovery Contract](gate-1-container-state-and-recovery.md),
@@ -104,11 +116,13 @@ preserving the existing `instance_json().state` API shape.
   "definitionId": "wf-governed-change",
   "definitionVersion": 3,
   "catalogueVersion": 1,
-  "engineVersion": 24,                // interpreter/schema version that wrote this state
-  "input": { "changeId": "chg-1042" },
-  "triggerEvent": { "event_id": "evt-…", "event_type": "itsm.change.approved" },
-  "delegation": { "executor": "op-7", "changeId": "chg-1042", "expiresAt": "2026-12-04T18:00:00Z" },
-  "variables": { "region": "eu" },    // set_variable bindings (doc C §5)
+  "interpreterVersion": "1.0",        // interpreter/runtime compatibility version (see §6.1)
+  "engineBuild": "0.1.0+e4f0f99",      // diagnostic only; controls nothing (see §6.1)
+  "inputRef": { "hash": "sha256:…" }, // SHA-256 of the canonical instance input (value in workflow_instance_inputs, §3.5)
+  "triggerRef": { "eventId": "evt-…", "hash": "sha256:…" }, // SHA-256 of the canonical trigger envelope (envelope in §3.5 / itsm_outbox)
+  "delegationRef": { "hash": "sha256:…" }, // SHA-256 of the canonical delegation object, or null when none (§3.5)
+  "variablesVersion": 7,              // counter, mirrors workflow_instances.variables_version (§3.1, §5)
+  "variableCount": 1,                 // number of live bindings in workflow_variables (§3.6)
   "uncertainNodes": ["steps.deploy_loop.iterations[2].steps.apply_config"],
   "currentPosition": { "nodePath": "steps.deploy_loop.iterations[2].steps.apply_config", "kind": "action" },
   "checkpoint": { "seq": 41, "at": "2026-12-04T17:31:02Z", "reason": "step_completed" },
@@ -118,21 +132,48 @@ preserving the existing `instance_json().state` API shape.
 }
 ```
 
+The snapshot is **purely derived**: it contains only `execStateVersion`,
+`format`, `definitionId`, `definitionVersion`, `catalogueVersion`,
+`interpreterVersion`, `engineBuild` (diagnostic only), `inputRef` `{hash}`,
+`triggerRef` `{eventId, hash, ref}`, `delegationRef` `{hash or null}`,
+`variablesVersion` (counter) + `variableCount`, `uncertainNodes` `[]`,
+`currentPosition`, `checkpoint` `{seq, at, reason}`, `executedSteps`,
+`compensation` `{phase, position}`, and `chainDepth`. It holds **no
+values**: no input object, no trigger envelope, no delegation object, no
+variable values. Those live in `workflow_instance_inputs` (§3.5) and
+`workflow_variables` (§3.6); the snapshot holds only refs, hashes, and
+counters that let a reader verify the derived copy against the
+authoritative rows (see §4, rule 2 and the `snapshot_hash` rule).
+
 Changes from v0 (deliberate, recorded): `stepResults` is **removed** (never
 written, no reader — removing it cannot break a reader; `definition_json`
 already renders invalid stored definitions as empty steps, Phase 1 report
 §3 item 10). `uncertainSteps` is renamed to `uncertainNodes` (node paths,
 not step keys — a step key is ambiguous inside a loop iteration; the legacy
-key is still accepted on read for v0 rows). `current_step` remains a column
-as well as appearing here as `currentPosition.nodePath` — the column is the
-indexed query path, the snapshot is the human-readable one; they are written
-in the same tx and must agree (a disagreement is a bug, detected by the
-Gate 5 tests, not papered over at read time).
+key is still accepted on read for v0 rows). The input, triggerEvent,
+delegation, and variables **values** are removed from the snapshot — they
+live in `workflow_instance_inputs` / `workflow_variables` (§3.5–§3.6).
+`current_step` remains a column as well as appearing here as
+`currentPosition.nodePath` — the column is the indexed query path, the
+snapshot is the human-readable one; they are written in the same tx and
+must agree (a disagreement is a bug, detected by the Gate 5 tests, not
+papered over at read time).
 
 **Size bound:** the snapshot holds a position summary, not iteration
-outputs or item payloads. Its size is O(definition size + path length),
-bounded by the 256 KiB definition cap plus a small constant. Iteration
-outputs live in rows (§3), never in the snapshot.
+outputs or item payloads. Its size is O(definition size + path length).
+The R0 claim that it was "bounded by the 256 KiB definition cap plus a
+small constant" was **wrong**: input/trigger payload sizes were never
+bounded by the definition size, so a snapshot holding those payloads had
+no such bound. The snapshot is now bounded at **128 KiB by assertion**
+precisely because it holds no payloads — exceeding 128 KiB is a bug
+signal, to be audited, never silently truncated. Iteration outputs live
+in rows (§3), never in the snapshot. Payload caps (independent of the
+256 KiB definition cap) are enforced at the named boundary, refused with
+a named error, never silently truncated: instance input 64 KiB (at
+start), trigger envelope 64 KiB inline (overflow → hash + outbox ref,
+§3.5), delegation 16 KiB (at start), single variable value 4 KiB, total
+variables scope 64 KiB, step output detail 4,000 chars (existing plan
+value, now enforced).
 
 ## 3. Proposed tables (Phase 2 migration — NOT created by this gate)
 
@@ -143,9 +184,26 @@ ALTER TABLE workflow_instances
   ADD COLUMN exec_state_version INTEGER NOT NULL DEFAULT 0;
 -- 0 = legacy flat state (v0, all rows today); 1 = Gate 1 model.
 ALTER TABLE workflow_instances
-  ADD COLUMN engine_version INTEGER NOT NULL DEFAULT 24;
--- Interpreter/schema version that wrote the state; resume refuses a state
--- written by a NEWER interpreter (UNSUPPORTED_STATE_VERSION).
+  ADD COLUMN interpreter_version TEXT;
+-- Interpreter/runtime compatibility version, format <major>.<minor>,
+-- e.g. '1.0'; NULL = pre-Gate-1 interpreter. Resume refuses state
+-- written by a NEWER interpreter major (UNSUPPORTED_STATE_VERSION, §6).
+ALTER TABLE workflow_instances
+  ADD COLUMN engine_build TEXT;
+-- Engine build version, free-form, e.g. '0.1.0+e4f0f99'. Diagnostics
+-- ONLY; controls nothing (see §6.1).
+ALTER TABLE workflow_instances
+  ADD COLUMN snapshot_hash TEXT;
+-- SHA-256 of the canonical snapshot JSON, updated in the same tx as the
+-- snapshot write; NULL for v0 rows. Verified on load (§4, rule 2).
+ALTER TABLE workflow_instances
+  ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;
+-- Instance generation under which the instance is owned; bumps ONLY on
+-- ownership change (claim by a different token), NEVER on renewal (§3.2).
+ALTER TABLE workflow_instances
+  ADD COLUMN variables_version INTEGER NOT NULL DEFAULT 0;
+-- Counter incremented per set_variable; mirrored in the snapshot as
+-- variablesVersion (§2, §5).
 ALTER TABLE workflow_instances
   ADD COLUMN owner_token TEXT;
 -- UUID minted per engine process at Engine::open; NULL = unclaimed.
@@ -157,7 +215,12 @@ ALTER TABLE workflow_instances
 -- Persisted counter for the 5,000-steps-per-instance cap (doc A §8.1).
 ALTER TABLE workflow_instances
   ADD COLUMN compensation_phase TEXT NOT NULL DEFAULT 'not_started';
--- not_started | running | completed | partial | failed (doc B §6).
+-- not_started | pending | running | completed | partial | failed |
+-- needs_intervention | abandoned (doc B §6). pending = failure occurred
+-- but compensation has not begun (discovered limbo);
+-- needs_intervention = recovery found an inconsistency it cannot resume
+-- automatically; abandoned = operator abandoned via the proposed RPC
+-- workflow.abandon_compensation or cancel of a limbo instance.
 ALTER TABLE workflow_instances
   ADD COLUMN compensation_position INTEGER NOT NULL DEFAULT 0;
 -- Index of the next compensation step to run.
@@ -187,7 +250,8 @@ CREATE TABLE IF NOT EXISTS workflow_exec_nodes (
     next_attempt_at TEXT,
     idempotency_key TEXT UNIQUE,          -- per-attempt: wf-step:{instance}:{step}:{attempt} (existing scheme)
     logical_operation_id TEXT,            -- [ILLUSTRATIVE — Gate 2] stable across attempts; NULL in v1
-    locked_by TEXT,
+    locked_by TEXT,                     -- owner token (NOT "system:workflow"); see §3.2 note below
+    fence_generation INTEGER NOT NULL DEFAULT 0, -- instance generation under which the node was locked
     lease_expires_at TEXT,
     input_ref TEXT,                       -- [ILLUSTRATIVE] reference to the resolved input record, not the input itself
     output_ref TEXT,                      -- detail string, <=4000 chars, secret-scanned before write (doc A §10)
@@ -226,6 +290,26 @@ is confined to `describe`/`getInstance`, which union them.
 (adopted for untaken branches — §A2.3) and `cancelled`. `pending` is the
 initial state for every node row, including containers.
 
+**Fencing:** `locked_by` is the owner token minted per `Engine::open`
+and persisted in settings — not `"system:workflow"`. `fence_generation`
+records the instance generation (`workflow_instances.owner_generation`)
+under which the node was locked. The generation bumps **only** on
+ownership change (claim by a different token), **never** on renewal.
+Atomic claim / renewal / conditional node claim / conditional completion
+write with `STALE_FENCE_REJECTED` on 0 rows affected (do not retry, do
+not re-execute). Leases are **not** released on clean shutdown.
+
+**Compensation nodes:** compensation executes as a post-terminal phase
+with durable node rows under node path `compensation.<key>` (§3.1,
+doc B §6). The instance transitions to `failed` **first** (one tx:
+`status=failed` + `compensation_phase=running` + the `failed` event);
+compensation then runs as the post-terminal phase. A compensation step
+returning `Waiting` is **not** counted as completed (node `waiting`,
+phase stays `running`). A corrupt definition at fail time → phase
+`failed` with `DEFINITION_UNAVAILABLE`. One
+`molecule.workflow.step_compensated` event is emitted per compensation
+step.
+
 ### 3.3 `workflow_branch_decisions` (new)
 
 ```sql
@@ -245,8 +329,9 @@ CREATE INDEX IF NOT EXISTS idx_branch_decisions_instance ON workflow_branch_deci
 
 The hash (not the values) is the deliberate choice (§A4.2): it proves what
 was decided on without duplicating inputs or risking secret-adjacent data
-in state. The values themselves remain recoverable from the immutable
-instance input and the completed step-output records.
+in state. The values themselves remain recoverable from
+`workflow_instance_inputs` (§3.5) + step-output records, not from the
+snapshot — the snapshot holds only refs/hashes (§2, §4).
 
 ### 3.4 `workflow_loop_items` (new)
 
@@ -268,7 +353,78 @@ ballooning JSON array. Per-iteration *outputs* are stored as the iteration
 scope's node rows (path `steps.<loop>.iterations[<n>].steps.<child>`),
 keyed by `(stepKey, iterationIndex)` as the plan requires (§4.3).
 
-### 3.5 `workflow_timers` / `workflow_signals` — reference change (no DDL change)
+### 3.5 `workflow_instance_inputs` (new — immutable, one row per instance)
+
+The authoritative store for everything the instance started with. Written
+once at start, never updated afterwards. This table — not `state_json` —
+is where the original input lives; fragments are duplicated nowhere else
+as a dedicated column today (verified at `e4f0f99`: the full trigger
+payload is recoverable only from the `itsm_outbox` row via
+`trigger_event_id`).
+
+```sql
+CREATE TABLE IF NOT EXISTS workflow_instance_inputs (
+    instance_id TEXT PRIMARY KEY,         -- FK (logical) -> workflow_instances.id
+    input_json TEXT NOT NULL,             -- canonical instance input JSON (manual start: params.input, must be a JSON object)
+    trigger_event_id TEXT NOT NULL,       -- itsm_outbox row id / event id
+    trigger_envelope_json TEXT,           -- full canonical trigger envelope, NULL on overflow (see below)
+    trigger_envelope_hash TEXT NOT NULL,  -- SHA-256 of the canonical envelope, always set
+    trigger_envelope_ref TEXT,            -- itsm_outbox row id, only on overflow
+    definition_id TEXT NOT NULL,
+    definition_version INTEGER NOT NULL,
+    catalogue_version INTEGER NOT NULL,
+    started_by TEXT NOT NULL,
+    authorized_by TEXT,
+    delegation_json TEXT,                 -- NULL when none
+    chain_depth INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+```
+
+Payload caps (independent of the 256 KiB definition cap; enforce at the
+named boundary, refuse with a named error, never silently truncate):
+instance input 64 KiB (at start); trigger envelope 64 KiB inline —
+overflow stores only `trigger_envelope_hash` + `trigger_envelope_ref`
+(the `itsm_outbox` row id) and leaves `trigger_envelope_json` NULL;
+delegation 16 KiB (at start). Note the verified start-input shapes:
+event-triggered start input is **not** the event payload — only
+`{triggerEventType, entityType, entityId, aggregateId}` from the outbox
+row; the full envelope is in `triggerEvent`. Manual start input is
+`params.input` (must be a JSON object).
+
+**Outbox retention dependency (stated assumption):** if outbox pruning
+is ever introduced, it must not delete envelopes referenced by
+non-terminal instances (i.e. rows referenced by
+`trigger_envelope_ref` where the instance has not reached a terminal
+status).
+
+### 3.6 `workflow_variables` (new — versioned bindings)
+
+One row per live binding. The snapshot holds only `variablesVersion` +
+`variableCount` (§2); values live here.
+
+```sql
+CREATE TABLE IF NOT EXISTS workflow_variables (
+    instance_id TEXT NOT NULL,            -- FK (logical) -> workflow_instances.id
+    name TEXT NOT NULL,                   -- strict ^[A-Za-z][A-Za-z0-9_]{0,63}$
+    value_json TEXT NOT NULL,             -- canonical JSON of the binding value
+    value_hash TEXT NOT NULL,             -- SHA-256 of the canonical value JSON
+    set_by_node_path TEXT NOT NULL,       -- node path of the set_variable step that wrote this binding
+    checkpoint_seq INTEGER NOT NULL,      -- checkpoint seq at which the binding was written
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (instance_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_variables_instance ON workflow_variables(instance_id);
+```
+
+Caps: single variable value 4 KiB; total variables scope 64 KiB (both
+enforced at write, refused with a named error, never silently
+truncated). Each `set_variable` write increments
+`workflow_instances.variables_version` in the same tx and records the
+binding's `checkpoint_seq`; a crash before the tx leaves the old binding
+and a crash after it leaves the new one — never a half-written scope.
+
+### 3.7 `workflow_timers` / `workflow_signals` — reference change (no DDL change)
 
 - `workflow_timers.purpose` becomes `"timer:<nodePath>"` /
   `"window-open:<nodePath>"`. A top-level step's path *is* its key, so
@@ -277,7 +433,7 @@ keyed by `(stepKey, iterationIndex)` as the plan requires (§4.3).
   never auto-consumed are a Gate 2 / invoker concern, not a schema concern
   for this gate.)
 
-### 3.6 What is deliberately NOT a table
+### 3.8 What is deliberately NOT a table
 
 - **Step outputs as structured data:** outputs are detail strings
   (`output_ref`) in v1, as today. Structured output persistence (a
@@ -299,62 +455,89 @@ keyed by `(stepKey, iterationIndex)` as the plan requires (§4.3).
 | Node statuses, positions, counters | `workflow_exec_nodes` rows (+ `workflow_instances` counters) | `state_json` snapshot (§2) | — |
 | Branch decisions | `workflow_branch_decisions` rows | `selected_branch` on the condition node row | — |
 | Loop items + iteration outputs | `workflow_loop_items` + iteration-scope node rows | `iterationIndex`/`completedIterations` on the loop node row | Current item payload (re-resolved on demand) |
-| Instance input / trigger event | `state_json.input` / `triggerEvent` (written once at creation, immutable) | — | Resolved `$input.*` values during a step call |
-| Delegation | `state_json.delegation` (written once at creation, immutable) | — | Validated live at dispatch (`validate_delegation`) |
-| Variables (`set_variable`) | `state_json.variables` (see §5) | — | — |
+| Instance input / trigger event | `workflow_instance_inputs` (input/trigger/delegation/definition/catalogue/initiating principal/authorization context) — immutable, one row per instance (§3.5) | `state_json` `inputRef` / `triggerRef` hashes only (§2) | Resolved `$input.*` values during a step call |
+| Delegation | `workflow_instance_inputs.delegation_json` (§3.5) | `state_json` `delegationRef` hash only (§2) | Validated live at dispatch (`validate_delegation`) |
+| Variables (`set_variable`) | `workflow_variables` rows (§3.6) | `state_json` `variablesVersion` counter + `variableCount` (§2) | — |
 | Step output details | `workflow_exec_nodes.output_ref` (≤4,000 chars, scanned) | Snapshot (position summary only — never outputs) | Full handler return value during the call |
+| Positions/decisions/loops/iterations/compensation/retry | `workflow_exec_nodes` + instance counters (`workflow_branch_decisions`, `workflow_loop_items`) | Snapshot (§2) | — |
 | Events (transition log) | `itsm_outbox` rows (+ `event_deliveries`) | — | — |
 | Audit history | Hash-chained `audit` table | — | — |
 | External operation state | Source tables (`relay_jobs`, ITSM) by id | Node row holds the id + a status code only | In-flight call locals |
+
+The snapshot is purely derived: it is a verification-friendly summary,
+never an authoritative store. **Snapshot-hash verification rule:** on
+load, recompute the SHA-256 of the canonical snapshot JSON and compare
+with `workflow_instances.snapshot_hash`; on mismatch, rebuild the
+snapshot from the rows and audit the rebuild (rows win).
 
 **Write rules (invariants):**
 
 1. A node transition, its parent position advance, its counter updates, its
    snapshot rewrite, and its outbox event commit in **one** transaction.
-2. The snapshot is written from the rows, never the reverse. On any
-   disagreement the rows win; the snapshot is rebuilt.
+2. The snapshot is written **from** the rows, never the reverse. On any
+   disagreement the rows win; the snapshot is rebuilt, and a hash
+   mismatch triggers a rebuild + audit.
 3. No write path stores a secret value (§7). Every persistence boundary
    re-scans what it writes (definition save, output write, snapshot write,
-   audit write).
+   audit write). Variable writes are scanned at write; the snapshot has
+   no values, so its re-scan becomes a structural assert (refs/hashes/
+   counters only — any value-shaped field is a bug).
 4. No write path stores an item payload, a signal payload, or a full
-   condition input — only keys, paths, hashes, and ids.
+   condition input in state rows — only keys, paths, hashes, and ids.
+   **Never in the snapshot:** input, trigger envelope, delegation,
+   variable values (see §2 — refs/hashes/counters only).
 5. `workflow_steps` is append-only history after Phase 2; new executions
    write `workflow_exec_nodes`. Reads union both for history views.
 
 ## 5. Variables and references
 
 `control.set_variable` writes a binding into the instance's variable scope,
-stored in `state_json.variables` (a flat JSON object, keys strict
-`^[A-Za-z][A-Za-z0-9_]{0,63}$`, values JSON scalars or small objects — the
-same shape rules as canonical definition `variables`). Variable bindings are
-**versioned by checkpoint**: each `set_variable` transition writes the
-binding in the same tx as the node's completion, so a crash before the tx
-leaves the old binding and a crash after it leaves the new one — never a
-half-written scope.
+stored as a row in `workflow_variables` (§3.6) — **not** in
+`state_json.variables` (the snapshot holds only `variablesVersion` +
+`variableCount`, §2). Keys are strict `^[A-Za-z][A-Za-z0-9_]{0,63}$`;
+values are JSON scalars or small objects — the same shape rules as
+canonical definition `variables`. Variable bindings are **versioned** by
+checkpoint: each `set_variable` transition writes the binding row (with
+its `checkpoint_seq` and `set_by_node_path`) in the same tx as the node's
+completion and increments `workflow_instances.variables_version`, so a
+crash before the tx leaves the old binding and a crash after it leaves
+the new one — never a half-written scope. The per-binding version is its
+`checkpoint_seq`; the scope version is the instance `variables_version`
+counter.
 
 Reference namespaces (plan §2.4, unchanged): `trigger.*`, `inputs.*`,
 `vars.*`, `steps.<key>.output`, `steps.<key>.item`, `run.*`, `error.*`.
-Resolution order at dispatch: `steps.<key>.output` reads the completed
-node's `output_ref` detail (v1: detail string only — structured output
-resolution arrives with the Gate 2 output contract); `steps.<key>.item`
-reads the current iteration's item key; `vars.*` reads `state_json.variables`;
-`run.*` reads instance metadata (`run.id`, `run.status`); `error.*` reads
-the current node's `error_code` inside failure handling. Unknown paths
-resolve to an explicit `REFERENCE_MISSING` failure at evaluation time (never
-silent null — the plan §5.4 rule; today's `resolve_value` silently returns
-Null for missing `$input.*` paths, which this design replaces for the new
-resolver while keeping the legacy resolver's behaviour for v0 definitions).
+Resolution order at dispatch: `vars.*` reads the `workflow_variables`
+rows; `steps.<key>.output` reads the completed node's `output_ref`
+detail (v1: detail string only — structured output resolution arrives
+with the Gate 2 output contract); `steps.<key>.item` reads the current
+iteration's item key; `run.*` reads instance metadata (`run.id`,
+`run.status`); `error.*` reads the current node's `error_code` inside
+failure handling. Unknown paths resolve to an explicit
+`REFERENCE_MISSING` failure at evaluation time (never silent null — the
+plan §5.4 rule; today's `resolve_value` silently returns Null for missing
+`$input.*` paths, which this design replaces for the new resolver while
+keeping the legacy resolver's behaviour for v0 definitions).
 
 ## 6. Versioning and compatibility
 
-### 6.1 The four versions (doc A §6)
+### 6.1 The six versions (doc A §6)
 
 | Version | Location | Values |
 |---|---|---|
-| Definition schema | `workflow_definitions.schema_version` | 0 legacy, 1 canonical |
-| Catalogue | `workflow_catalogue.version` | 1 |
-| Execution state | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat, 1 Gate 1 model |
-| Interpreter | `workflow_instances.engine_version` | Engine schema version at start |
+| (1) Definition schema | `workflow_definitions.schema_version` | 0 legacy, 1 canonical |
+| (2) Catalogue | `workflow_catalogue.version` | 1 |
+| (3) Execution state | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat, 1 Gate 1 model |
+| (4) Database migration/schema | migration number in `rust/src/migrations.rs` | latest 24; controls DB upgrade **only** |
+| (5) Interpreter/runtime compatibility | `workflow_instances.interpreter_version` (TEXT, format `<major>.<minor>`, e.g. `1.0`) | resume refuses state written by a NEWER interpreter major with `UNSUPPORTED_STATE_VERSION` |
+| (6) Engine build | `workflow_instances.engine_build` (TEXT, free-form, e.g. `0.1.0+e4f0f99`) | diagnostics **only**; controls nothing |
+
+**Withdrawn (R1):** the R0 proposal `engine_version INTEGER NOT NULL
+DEFAULT 24` on `workflow_instances` is withdrawn. It conflated versions
+(4) and (5) — a database migration number is not an interpreter
+compatibility version — and is removed from §3.1. Nothing in R0 that
+depended on `engine_version` survives; resume gating uses
+`interpreter_version` (5) and the execution-state version (3).
 
 ### 6.2 Legacy-state recognition and lazy conversion
 
@@ -367,11 +550,21 @@ resolver while keeping the legacy resolver's behaviour for v0 definitions).
   rows from the existing `workflow_steps` rows (one node per step row, same
   statuses, `node_path = "steps.<step_key>"`, container fields NULL) and
   sets `exec_state_version = 1` — all in the same tx as that advance's
-  first transition. Terminal v0 instances are never converted.
+  first transition. In the **same lazy-conversion tx** it also builds the
+  immutable `workflow_instance_inputs` row (§3.5) from the existing
+  `state_json` (input / trigger event / delegation / definition /
+  catalogue / initiating principal). If `state_json` is corrupt or the
+  input is missing, the instance is **quarantined** — never invent input.
+  Terminal v0 instances are never converted.
+- **Snapshot-hash verification on load:** recompute the SHA-256 of the
+  canonical snapshot JSON and compare with `snapshot_hash`; on mismatch,
+  rebuild the snapshot from the rows and audit the rebuild (rows win).
 - **Unsupported versions:** `exec_state_version > 1` (a newer engine's
   state) → the instance is quarantined: readable, never advanced, error
   `UNSUPPORTED_STATE_VERSION` (doc D §5). `exec_state_version` values
-  other than 0/1 → same treatment.
+  other than 0/1 → same treatment. The version check also reads
+  `interpreter_version`: state written by a **newer interpreter major**
+  → `UNSUPPORTED_STATE_VERSION` (quarantine, never advance).
 - **Definition binding:** unchanged — the instance pins
   `definition_id` + `definition_version`; node paths resolve against that
   version's `steps_json`. A v0 instance's flat steps map to the implicit
@@ -395,19 +588,24 @@ the only place that knows v0 exists.
 - No column stores a secret value. `output_ref` is scanned before write;
   `input_ref` holds a *reference* (a path/id), never a value.
 - `$secretRef` names may appear in definition params (Phase 1 form) and in
-  `state_json.variables` only as the reference object
+  a `workflow_variables` row only as the reference object
   `{"$secretRef": "<name>"}` — never a resolved value. Until the Gate 2
   resolution boundary exists, a node whose params contain a reference is
   refused at dispatch (closes the §A2.6 gap).
 - `workflow_branch_decisions.input_hash` is a SHA-256 of canonical JSON —
-  a hash is not a value, and the hash input is the already-scanned state.
+  a hash is not a value, and the hash input is the already-scanned state
+  (recoverable from `workflow_instance_inputs` + step-output records, §3.5).
+- Variable rows are scanned at write (`workflow_variables.value_json`,
+  secret scan before the write); the snapshot contains no values
+  (refs/hashes only, §2), so its re-scan is a structural assert.
 - `workflow_loop_items.item_key` holds stable identities (device ids,
   change ids). An item key that is secret-shaped is refused at loop entry.
 - `workflow_signals.payload_json` is unchanged (it already stores signal
   payloads as supplied; signal senders are responsible for not putting
   secrets in payloads, and the outbox scan applies to the emitted event).
 - The snapshot writer re-scans the assembled JSON with `secret_scan::scan_json`
-  before the write (defence in depth at checkpoint frequency).
+  before the write (defence in depth at checkpoint frequency) — in R1
+  this is a structural assert, since the snapshot holds no values.
 - Recovery diagnostics name node paths and error codes only (doc D §6).
 
 ## 8. Worked example — internally consistent execution state
@@ -432,9 +630,13 @@ nodes + current attempt), and the snapshot agrees with the rows.
      "condition": {"field": "trigger.payload.region", "op": "==", "value": "eu"},
      "then": [{"key": "eu_note", "type": "notification.send", "params": {}}],
      "else": [{"key": "skip_note", "type": "notification.send", "params": {}}]},
+    {"key": "set_region", "type": "control.set_variable",
+     "params": {"name": "region", "value": "eu"}},
     {"key": "deploy_loop", "type": "control.loop",
      "items": "{{inputs.devices}}",
      "body": [
+       {"key": "set_retry_note", "type": "control.set_variable",
+        "params": {"name": "retry_note", "value": "second attempt"}},
        {"key": "apply_config", "type": "relay.job.submit",
         "params": {"capability": "config.backup"}, "maxAttempts": 3},
        {"key": "verify", "type": "itsm.change.checkConflicts", "params": {}, "maxAttempts": 2}
@@ -454,11 +656,13 @@ nodes + current attempt), and the snapshot agrees with the rows.
   "definitionId": "wf-governed-change",
   "definitionVersion": 3,
   "catalogueVersion": 1,
-  "engineVersion": 24,
-  "input": {"changeId": "chg-1042", "devices": ["core-sw-01", "edge-fw-01", "leaf-sw-02"]},
-  "triggerEvent": {"event_id": "evt-9f31", "event_type": "itsm.change.approved"},
-  "delegation": {"executor": "op-7", "changeId": "chg-1042", "expiresAt": "2026-12-04T18:00:00Z"},
-  "variables": {"region": "eu"},
+  "interpreterVersion": "1.0",
+  "engineBuild": "0.1.0+e4f0f99",
+  "inputRef": { "hash": "sha256:…" },
+  "triggerRef": { "eventId": "evt-9f31", "hash": "sha256:…" },
+  "delegationRef": { "hash": "sha256:…" },
+  "variablesVersion": 2,
+  "variableCount": 2,
   "uncertainNodes": ["steps.deploy_loop.iterations[1].steps.apply_config"],
   "currentPosition": {"nodePath": "steps.deploy_loop.iterations[1].steps.apply_config", "kind": "action"},
   "checkpoint": {"seq": 41, "at": "2026-12-04T17:31:02Z", "reason": "step_completed"},
@@ -468,18 +672,56 @@ nodes + current attempt), and the snapshot agrees with the rows.
 }
 ```
 
+No input object, no trigger envelope, no delegation object, no variable
+values — only refs/hashes/counters (§2). The values live in the rows
+below.
+
+**Immutable input row (`workflow_instance_inputs`) — [ILLUSTRATIVE]:**
+
+| field | value |
+|---|---|
+| instance_id | `wf-inst-…` |
+| input_json | `{"changeId": "chg-1042", "devices": ["core-sw-01", "edge-fw-01", "leaf-sw-02"]}` |
+| trigger_event_id | `evt-9f31` |
+| trigger_envelope_json | `{"event_id": "evt-9f31", "event_type": "itsm.change.approved", "payload": {"region": "eu", "changeId": "chg-1042"}}` |
+| trigger_envelope_hash | `sha256:…` (SHA-256 of the canonical envelope; matches the snapshot's `triggerRef.hash`) |
+| trigger_envelope_ref | NULL (envelope fits inline, ≤64 KiB) |
+| definition_id / definition_version / catalogue_version | `wf-governed-change` / `3` / `1` |
+| started_by / authorized_by | `op-7` / `op-7` |
+| delegation_json | `{"executor": "op-7", "changeId": "chg-1042", "expiresAt": "2026-12-04T18:00:00Z"}` |
+| chain_depth | `1` |
+
+**Variable rows (`workflow_variables`) — [ILLUSTRATIVE]:**
+
+| instance_id | name | value_json | value_hash | set_by_node_path | checkpoint_seq |
+|---|---|---|---|---|---|
+| `wf-inst-…` | `region` | `"eu"` | `sha256:…` | `steps.set_region` | 12 |
+| `wf-inst-…` | `retry_note` | `"second attempt"` | `sha256:…` | `steps.deploy_loop.iterations[1].steps.set_retry_note` | 40 |
+
+Both rows are live at the snapshot's checkpoint (`variableCount: 2`,
+`variablesVersion: 2` — one increment per `set_variable` write). The
+snapshot holds only those counters; the values live here.
+
 **Node rows (`workflow_exec_nodes`, abbreviated) — [ILLUSTRATIVE]:**
 
-| node_path | kind | status | attempt | iteration_index | completed_iterations | next_child_index | selected_branch | output_ref |
-|---|---|---|---|---|---|---|---|---|
-| `steps.check_region` | condition | completed | 1 | — | — | 1 | `then` | `condition decided: then` |
-| `steps.check_region.then[0]` (eu_note) | action | completed | 1 | — | — | — | — | `notification.send: 1 recipient(s)` |
-| `steps.check_region.else[0]` (skip_note) | action | skipped | 0 | — | — | — | — | — |
-| `steps.deploy_loop` | loop | running | 1 | 1 | 1 | — | — | — |
-| `steps.deploy_loop.iterations[0].steps.apply_config` | action | completed | 1 | — | — | — | — | `relay.job.submit: job job-881 completed for change chg-1042` |
-| `steps.deploy_loop.iterations[0].steps.verify` | action | completed | 1 | — | — | — | — | `itsm.change.checkConflicts: 0 conflict(s)` |
-| `steps.deploy_loop.iterations[1].steps.apply_config` | action | **state-check** | 2 | — | — | — | — | — |
-| `steps.close_out` | action | pending | 0 | — | — | — | — | — |
+| node_path | kind | status | attempt | iteration_index | completed_iterations | next_child_index | selected_branch | locked_by | fence_generation | output_ref |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `steps.check_region` | condition | completed | 1 | — | — | 1 | `then` | `tok-a1b2…` | 0 | `condition decided: then` |
+| `steps.check_region.then[0]` (eu_note) | action | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `notification.send: 1 recipient(s)` |
+| `steps.check_region.else[0]` (skip_note) | action | skipped | 0 | — | — | — | — | — | 0 | — |
+| `steps.set_region` | set_variable | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `variable region set` |
+| `steps.deploy_loop` | loop | running | 1 | 1 | 1 | — | — | `tok-a1b2…` | 0 | — |
+| `steps.deploy_loop.iterations[0].steps.set_retry_note` | set_variable | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `variable retry_note set` |
+| `steps.deploy_loop.iterations[0].steps.apply_config` | action | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `relay.job.submit: job job-881 completed for change chg-1042` |
+| `steps.deploy_loop.iterations[0].steps.verify` | action | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `itsm.change.checkConflicts: 0 conflict(s)` |
+| `steps.deploy_loop.iterations[1].steps.set_retry_note` | set_variable | completed | 1 | — | — | — | — | `tok-a1b2…` | 0 | `variable retry_note set` |
+| `steps.deploy_loop.iterations[1].steps.apply_config` | action | **state-check** | 2 | — | — | — | — | `tok-a1b2…` | 0 | — |
+| `steps.close_out` | action | pending | 0 | — | — | — | — | — | 0 | — |
+
+`locked_by` is the owner token (`tok-a1b2…`, the engine's owner token —
+not `"system:workflow"`); `fence_generation` is the instance generation
+under which each node was locked (0 here — no ownership change has
+occurred).
 
 **Branch decision row — [ILLUSTRATIVE]:**
 
@@ -508,7 +750,14 @@ iteration 1's `apply_config` at attempt 2 (attempt 1 ran, the crash left it
 instance's `uncertainNodes` lists exactly that path; `close_out` is
 `pending` because the loop has not finished; `skip_note` is `skipped`
 (the untaken branch); the compensation phase is `not_started` because the
-instance has not failed. Recovery from this state: the operator resolves
+instance has not failed. The snapshot holds no payloads: its
+`snapshot_hash` (recomputed SHA-256 of the canonical snapshot JSON)
+matches `workflow_instances.snapshot_hash`; its `variablesVersion` (2)
+agrees with the two live `workflow_variables` rows; its `inputRef.hash`
+matches the hash of `workflow_instance_inputs.input_json`; its
+`triggerRef.hash` matches `trigger_envelope_hash` in the same row. The
+`state-check` node's `locked_by` is the owner token with
+`fence_generation: 0`. Recovery from this state: the operator resolves
 the `state-check` node via `checkStep`; on `completed` or `retry` the loop
 continues at iteration 1 (iteration 0 is never re-run); on `failed` the
 instance fails and compensation runs from position 0.
@@ -523,12 +772,12 @@ this section is the decision record for the schema):
 | Transactional correctness | One row per instance: a transition is one UPDATE — but the whole blob must be rewritten and re-validated each time; a torn write corrupts all state | One row per node: each transition touches only its rows; torn writes affect one row, detected per-row | Same as (2) for authority; the snapshot rewrite rides in the same tx |
 | Recovery complexity | Simple load (one row), but recovery must parse and trust a blob it cannot partially validate | Recovery is indexed queries (stale leases, waiting nodes, uncertain nodes) | Same as (2); snapshot gives O(1) load for the common case |
 | Query performance | No indexed queries into the blob; finding "all waiting nodes" is a full scan + JSON parse | Indexed by instance, status, lease, parent | Same as (2) |
-| SQLite write amplification | Whole blob (grows with iterations) rewritten per step | One small row per transition | One row + one snapshot rewrite per checkpoint (bounded: snapshot is O(definition), not O(iterations)) |
+| SQLite write amplification | Whole blob (grows with iterations) rewritten per step | One small row per transition | One row + one snapshot rewrite per checkpoint (bounded: snapshot is O(definition), not O(iterations) — the immutable input row is written once at start, variable rows only on `set_variable`, and the snapshot rewrite is bounded ~1–2 KiB per checkpoint in the same tx; acceptable) |
 | Migration complexity | One column, but every future shape change is a data migration over blobs | New tables; lazy conversion of v0 rows (§6.2) | Same as (2) |
 | Debugging | One JSON blob is human-readable; but a corrupt blob hides which node broke | Rows are inspectable with plain SQL; per-node history is queryable | Both: rows for precision, snapshot for a quick read |
 | Historical compatibility | v0 blob stays as-is; v1 blob is a new shape in the same column — readers must branch on a version key that v0 lacks | v0 rows stay in `workflow_steps`; v1 rows in the new table; readers union them | Same as (2) |
 | Concurrent execution safety | Single-writer only; two writers would clobber each other's blobs (last-write-wins) | Row-level claims + `UNIQUE (instance_id, node_path)` make double-execution structurally impossible | Same as (2) |
-| Security | One blob concentrates all values — a scanner must parse the whole thing per write; a secret in any corner taints the row | Per-row scans at each write; keys/paths/hashes only, by construction | Same as (2), plus a snapshot re-scan |
+| Security | One blob concentrates all values — a scanner must parse the whole thing per write; a secret in any corner taints the row | Per-row scans at each write; keys/paths/hashes only, by construction | Same as (2), plus a snapshot structural assert — and the immutable input table + variable rows strengthen the case: no blob holds the only copy of anything, so a corrupt snapshot loses nothing (rebuild from rows) |
 | Future parallel execution | A blob cannot represent per-branch leases or independent progress without nested locking | Branch rows are independent; a future concurrent executor can claim branches separately | Same as (2) |
 
 **Recommendation: (3) Hybrid — normalized `workflow_exec_nodes` rows
@@ -540,4 +789,8 @@ rejected because it concentrates every failure mode the gate exists to
 prevent into one row. Pure normalized (2) was rejected only as a *complete*
 answer because it discards the existing `state` API shape and the O(1)
 resume load for no durability benefit — the hybrid keeps both at the cost
-of one extra UPDATE per checkpoint inside the same transaction.
+of one extra UPDATE per checkpoint inside the same transaction. R1
+strengthens the hybrid's case: the immutable `workflow_instance_inputs`
+row and the `workflow_variables` rows mean no blob holds the only copy
+of anything — the snapshot is purely derived, bounded at 128 KiB by
+assertion, and rebuildable from rows at any time.

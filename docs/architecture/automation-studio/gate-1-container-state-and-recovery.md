@@ -2,9 +2,20 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> Scope: design and research only. No implementation is authorized by this document.
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `229db2f`
-> ("Automation Studio Phase 1 (issue #26)"), schema v24, tree clean at inspection time.
+> **Gate 1 Revision 1 (R1) — documentation correction only, 2026-12-04.**
+> Scope: design and research only. No implementation is authorized by this
+> document. No source code, migration, database, or other file was modified
+> by this revision.
+> Baseline commit: `229db2f` ("Automation Studio Phase 1 (issue #26)").
+> Current inspection commit: `e4f0f99` ("Automation Studio Gate 1 design"),
+> branch `main`, schema v24, tree clean at inspection time except for the
+> five uncommitted Gate 1 design documents.
+> **Verified vs proposed:** §2 (including §2.9, added in R1) records
+> behaviour **verified** against the code at `e4f0f99`, with file:line
+> evidence; everything in §3 onward is **proposed design**, clearly marked
+> as such. Where R1 corrects an R0 claim, the correction is stated
+> explicitly and the R0 wording is replaced, not silently left standing.
+> R1 normative decisions are labelled **(R1)** where they first appear.
 > This document was written read-only against the repo tree: no source file,
 > migration, database, or dependency was modified. The five Gate 1 documents are
 > uncommitted working-tree files.
@@ -374,6 +385,90 @@ path is), or relay-job recovery after a mid-flight engine restart. Gate 1's
 acceptance criteria (§11) therefore require new tests; they are specified
 here, not written (no implementation is authorized).
 
+### 2.9 R1 verification notes — re-inspection at `e4f0f99` (added in R1)
+
+The R0 text above was verified at `229db2f`. R1 re-inspected the tree at
+`e4f0f99` (the Gate 1 design commit itself; no engine code changed between
+the two). The following sharpen or correct R0; they are the evidence base
+for the R1 design changes in §4–§11. Every item below is a verified fact.
+
+- **Lease expiry is compared in exactly one place.** The only
+  lease-expiry comparison in the codebase is `restart_recovery` at startup
+  (`workflow.rs:2643`). `processTimers` (`workflow.rs:3028`) and
+  `outbox.dispatch` (`events.rs:1442`) are manual UI-button RPCs only; no
+  periodic invocation of either exists. The only periodic code anywhere is
+  Electron's 30 s `app.ping` heartbeat (`src/main/bridge.ts:129-156`, with
+  an in-flight guard), which never calls `processTimers`. Consequence: a
+  lease that is still live at startup (crash shortly after lock) expires
+  later while the app is open with no pass to notice it — the gap the R1
+  maintenance tick (§7) closes.
+- **RPC serialization exists in exactly one place.** Serialization is the
+  engine's single-threaded stdio loop (`rust/src/main.rs:160-207`).
+  Electron bridge / preload / web-server have no queue and no mutex.
+  The approved record's "Electron main owns lifecycle coordination with
+  serialized RPC" is **not yet implemented** — Electron main today owns
+  spawn / health / restart only (§7, R1).
+- **Engine shutdown has no hook.** SIGTERM / stdin EOF set a shutdown
+  flag; there is no `Drop` hook and the Relay worker is not killed on exit.
+  Leases are therefore never released on shutdown (§7, R1).
+- **`fail_instance` order in current code is compensation FIRST, then
+  `failed`.** `fail_instance` (`workflow.rs:2234-2267`) runs compensation
+  first, then sets instance status `failed` (`:2253-2262`). R0 §4.6's
+  "runs after the instance fails" described the *intended* R0 design, not
+  the code; R1 §4.6 makes failed-first the deliberate normative change and
+  records the event-order compatibility note. `fail_instance` is called
+  only from `advance_instance` (`:2570`) and `check_step` (`:3905`);
+  `cancel` never runs compensation.
+- **Compensation today is undurable and unresumable.** Compensation steps
+  run in declaration order (not reverse), get **no** `workflow_steps` rows,
+  and their outcomes live only in a local `Vec`; the only durable traces
+  are `compensation_started` / `compensation_completed` events plus one
+  audit row. A compensation step returning `Waiting` is counted as
+  completed (not failed) and the wait is never honoured. A crash
+  mid-compensation leaves the instance `running` (non-terminal) with an
+  exhausted failed step, `compensation_started` emitted, and no record of
+  which compensation steps ran; `restart_recovery` cannot see it (no step
+  rows) and `advance_instance` returns early on the exhausted failed step
+  (`:2347-2357`) — the instance is stuck in limbo with no coded
+  intervention path. `parse_steps_json(…).unwrap_or_default()`
+  (`:2247`) silently yields **empty** compensation on a corrupt
+  definition. Event type `molecule.workflow.step_compensated` is
+  registered (`migrations.rs:2449`) but **never emitted anywhere**. No
+  compensation column, table, or field exists anywhere in the codebase.
+- **The step-lock UPDATE has no status guard.** The lock UPDATE
+  (`workflow.rs:2403-2420`) is an unconditional overwrite — no `WHERE
+  status = …` guard. There is no `locked_at` column and no lease renewal
+  anywhere (grep for `renew` returns 0 hits). `locked_by` is the static
+  string `"system:workflow"`.
+- **`state_json` is UPDATEd in exactly one place repo-wide:**
+  `restart_recovery` (`workflow.rs:2686`, `uncertainSteps` only).
+  `checkStep` (`:3826`) never removes the key from `uncertainSteps`
+  (append-only today).
+- **No `BEGIN`/`COMMIT` literals exist in `rust/src`.** All mutations go
+  through `in_tx` SAVEPOINTs (`itsm.rs:488-502`); the only direct
+  savepoint in `workflow.rs` is `wf_recovery`.
+- **Relay `relay-job-result` signals (`consumed = 0`) have no consumer.**
+  There is no `wait_approval` concept anywhere (zero hits).
+- **Caps actually enforced:** 500 steps + 256 KiB definition
+  (`validate_steps`, at save AND dispatch), `maxAttempts` 1–10.
+  Nesting / loop / 5,000-step / parallel / action-timeout / log caps do
+  **not** exist in code. `eval_condition` has exactly 9 operators plus
+  `all`/`any`/`not`. No `control.*` step type exists; the catalogue
+  `controlSteps` are the 3 `wait.*` actions, which **are** in
+  `SUPPORTED_ACTION_TYPES`.
+- **Event-triggered start input is not the event payload.** The `input`
+  built at event-triggered start is only the 4-field summary
+  `{triggerEventType, entityType, entityId, aggregateId}`; the full
+  envelope is in `triggerEvent` (§2.3). The original input lives
+  **nowhere else** as a dedicated column; fragments are duplicated in the
+  `trigger_event_id` / `correlation_id` / `aggregate_type` /
+  `aggregate_id` columns, and the full trigger payload is recoverable
+  from the `itsm_outbox` row via `trigger_event_id`. This is why R1 (§5.1)
+  introduces the immutable `workflow_instance_inputs` table.
+- **Delegation lives only in `state_json.delegation`** plus the executor
+  username in `authorized_by`. `input_ref` is never populated. Instances
+  have no row-version / optimistic-lock column.
+
 ## 3. Architectural objectives — how this design meets them
 
 | Objective (prompt §4) | Design answer (where specified) |
@@ -381,7 +476,7 @@ here, not written (no implementation is authorized).
 | Durable execution (§4.1) | Every execution transition is a durable row transition + outbox event in one SQLite tx (§5.3). Containers, loops, branches, waits, and compensation all have rows; nothing execution-critical lives only in memory or in a JSON blob. |
 | Deterministic recovery (§4.2) | Explicit node statuses (§5.1, doc B) distinguish completed / not-started / started-unfinished / uncertain / retryable / needs-human. Recovery is a fixed algorithm (doc D), never "restart from step zero". |
 | Explicit state transitions (§4.3) | One state machine per node kind with a transition table each (doc B). No status is inferred from a missing field. |
-| Backward compatibility (§4.4) | Four versions kept separate and recorded per instance (§6): definition `schemaVersion`, catalogue version, execution-state schema version (`execStateVersion`), interpreter version. Legacy v0 state is recognized and lazily converted (§8). |
+| Backward compatibility (§4.4) | Six versions kept separate and recorded per instance (§6, R1): definition `schemaVersion`, catalogue version, execution-state schema version (`execStateVersion`), interpreter version, engine build version, and database migration version. Legacy v0 state is recognized and lazily converted (§8). |
 | Local-first (§4.5) | SQLite only; no new process, thread, lock service, or mandatory transport. Kafka stays optional outbound; recovery never depends on it. |
 
 ## 4. Container execution model (proposed)
@@ -618,25 +713,77 @@ is expressed with the existing primitives plus one rule:
   policy. This is deliberate: inventing a try/catch container before the
   basic container model is proven would double the state machine for a
   feature no seed workflow needs.
-- **Compensation boundaries:** compensation is a **separate execution phase**,
-  not a container. It runs after the instance fails (existing behaviour) and
-  is recorded with the same durable node rows as normal execution — fixing
-  the current gap (§2.5) where compensation outcomes exist only in an event
-  payload. The compensation phase has its own lifecycle
-  (`not_started → running → completed | partial | failed`, doc B) and its
-  own position pointer, so a crash mid-compensation resumes from the first
-  uncompleted compensation step. Compensation steps are ordinary action
-  nodes; each one's outcome is `completed` / `failed` / `state-check`
-  exactly like a normal step. **Compensation cannot be assumed to reverse an
-  external side effect:** a compensation step is an action that *requests* a
-  compensating change (e.g. restore a backup, send a notification); whether
-  the external system applied it is subject to the same uncertainty as any
-  action (§7, Gate 2). The instance's terminal status after compensation is
-  `failed` regardless of compensation outcome; the compensation outcome
-  (`completed`/`partial`/`failed`) is recorded alongside it, never as a
-  substitute for it. A compensation step that refuses (e.g. `human.task`)
-  ends the phase as `partial` — recorded, never silent (existing behaviour,
-  now durable).
+- **Compensation boundaries (R1 — deliberate change from current code):**
+  compensation is a **separate execution phase**, not a container. In
+  current code `fail_instance` (`workflow.rs:2234-2267`) runs compensation
+  **first** and only then sets the instance status to `failed`
+  (`:2253-2262`) — see §2.9. R1 reverses that order deliberately: the
+  instance transitions to `failed` **FIRST** — one transaction setting
+  `status = failed` + `compensation_phase = running` + the `failed`
+  event — and compensation then executes as a **POST-TERMINAL phase** with
+  durable node rows. Rationale: discoverability (recovery can find
+  `failed` + `phase = running` directly, instead of hunting a
+  `running` instance with an exhausted failed step and no rows) and the
+  terminal status must be durable before post-failure work begins.
+  **Event-order compatibility note:** consumers that treat `failed` as
+  "everything is done" must now check `compensation_phase`;
+  `compensation_completed` still follows compensation, and the phase
+  outcome is recorded alongside the terminal status, never as a
+  substitute for it. This corrects the R0 self-contradiction in which
+  §4.6 said compensation "runs after the instance fails" while the
+  verified code did the opposite.
+- **Compensation phase values (R1, instance column `compensation_phase`):**
+  `not_started` | `pending` | `running` | `completed` | `partial` |
+  `failed` | `needs_intervention` | `abandoned`. `not_started` = not
+  failed, or failed with an empty compensation list; `pending` = failure
+  occurred but compensation has not begun (the discovered limbo: instance
+  `running` + exhausted failed step + no failed transition — §2.9);
+  `running` = executing; `completed` = all steps completed; `partial` =
+  ≥1 step failed/refused; `failed` = the phase itself could not run
+  (definition unavailable); `needs_intervention` = recovery found an
+  inconsistency it cannot resume automatically (e.g. a compensation node
+  is `state-check`, or the definition is missing); `abandoned` = the
+  operator abandoned it via the new proposed RPC
+  `workflow.abandon_compensation` (`workflow:manage`) or via cancel of a
+  limbo instance. The phase lifecycle is therefore
+  `not_started → pending → running → completed | partial | failed |
+  needs_intervention | abandoned` (doc B).
+- **Compensation node rows (R1):** compensation steps are ordinary action
+  nodes recorded with the same durable node rows as normal execution —
+  fixing the current gap (§2.5) where compensation outcomes exist only in
+  an event payload. Compensation step rows live under node path
+  `compensation.<key>` in `workflow_exec_nodes` with the same columns as
+  normal nodes, and the phase has its own position pointer
+  (`compensation_position`), so a crash mid-compensation resumes from the
+  first uncompleted compensation step. Each step's outcome is `completed`
+  / `failed` / `waiting` / `state-check` exactly like a normal step, and
+  `molecule.workflow.step_compensated` is emitted per compensation step
+  completion — activating the event type registered at
+  `migrations.rs:2449` but never emitted today (§2.9).
+- **Compensation ordering and waits (R1):** compensation executes in
+  **compensation-list declaration order** (author-controlled; current
+  behaviour kept — not reverse order). A compensation step returning
+  `Waiting` is **NOT** counted as completed: the node goes `waiting`,
+  the phase stays `running`, and the normal wait mechanism applies
+  (this corrects current code, which counts it completed and never
+  honours the wait — §2.9). A corrupt / unparseable definition at fail
+  time yields phase `failed` with `DEFINITION_UNAVAILABLE` — never a
+  silent empty compensation (current `unwrap_or_default()` behaviour,
+  `workflow.rs:2247`, is withdrawn). A compensation step that refuses
+  (e.g. `human.task`) ends the phase as `partial` — recorded, never
+  silent (existing behaviour, now durable).
+- **Operator resolution (R1):** `describe` shows the phase + position +
+  per-step rows; `checkStep` resolves `state-check` compensation nodes;
+  `workflow.resume_compensation` (proposed, `workflow:manage`) resumes an
+  interrupted compensation from `compensation_position`; `cancel` remains
+  the escape hatch for a pre-failure limbo instance (instance still
+  `running`) and sets the phase to `abandoned`.
+- **Compensation cannot be assumed to reverse an external side effect:**
+  a compensation step is an action that *requests* a compensating change
+  (e.g. restore a backup, send a notification); whether the external
+  system applied it is subject to the same uncertainty as any action
+  (§7, Gate 2). The instance's terminal status after compensation is
+  `failed` regardless of compensation outcome.
 
 ## 5. Execution-state schema (summary — full schema in doc C)
 
@@ -646,12 +793,21 @@ is expressed with the existing primitives plus one rule:
 *not* authorized by this gate; the migration number is rechecked at
 implementation start per OD-8, v23 is reserved for issue #9):
 
-- `workflow_instances` (existing, extended): adds `exec_state_version`
-  (INTEGER, 0 = legacy flat state, 1 = Gate 1 model), `engine_version`
-  (TEXT, the interpreter build that wrote the state), `owner_token` +
-  `lease_expires_at` (instance-level lease, §7), `executed_steps` (counter
-  for the 5,000 cap), `compensation_phase` (TEXT) + `compensation_position`
-  (INTEGER). Existing columns unchanged.
+- `workflow_instances` (existing, extended — R1): adds `exec_state_version`
+  (INTEGER, 0 = legacy flat state, 1 = Gate 1 model),
+  `interpreter_version` (TEXT, `<major>.<minor>`, e.g. `1.0` for the
+  Phase 2 interpreter — §6; this **replaces** the R0 proposal of an
+  `engine_version` INTEGER, which is withdrawn) and `engine_build`
+  (TEXT, free-form, e.g. `0.1.0+e4f0f99`, diagnostics only — §6),
+  `owner_token` (TEXT, the owning engine's UUID) + `owner_generation`
+  (INTEGER NOT NULL DEFAULT 0) + `instance_lease_expires_at` (TEXT,
+  instance-level lease, §7), `executed_steps` (counter for the 5,000
+  cap), `compensation_phase` (TEXT, the eight R1 values §4.6) +
+  `compensation_position` (INTEGER), `snapshot_hash` (TEXT, SHA-256 of
+  the canonical snapshot JSON, updated in the same tx as the snapshot
+  write; NULL for v0 rows — §5.2) and `variables_version` (INTEGER NOT
+  NULL DEFAULT 0, counter incremented per `set_variable`, mirrored in
+  the snapshot — §5.2). Existing columns unchanged.
 - `workflow_exec_nodes` (new): one row per runtime node — instance, node
   path, kind (`action` / `condition` / `loop` / `parallel` / `set_variable` /
   `wait`), status, attempt, max_attempts, next_attempt_at, idempotency key
@@ -659,6 +815,11 @@ implementation start per OD-8, v23 is reserved for issue #9):
   output ref (detail string, scanned — §9), error code, iteration index,
   branch decision (FK to branch-decision record, null for non-conditions),
   parent path (denormalised for indexed queries), `state_version` per row.
+  `locked_by` carries the **owner token** (R1, §7 — not the static
+  `"system:workflow"` of today), and each node row carries a new
+  `fence_generation` (INTEGER NOT NULL DEFAULT 0, the instance generation
+  under which the node was locked — §7). Compensation steps live here too,
+  under node path `compensation.<key>` (§4.6).
   `UNIQUE (instance_id, node_path)` — the schema-level duplicate guard §4.2
   calls for. This table **absorbs and extends** `workflow_steps`: the
   existing `workflow_steps` rows remain readable for history, and Phase 2
@@ -668,6 +829,25 @@ implementation start per OD-8, v23 is reserved for issue #9):
   table, because `workflow_steps` has no container/iteration/branch columns
   and its `step_key` uniqueness assumption does not hold for iteration
   scopes.)
+- `workflow_instance_inputs` (new, R1 — immutable, one row per instance):
+  `instance_id TEXT PRIMARY KEY`, `input_json TEXT NOT NULL`,
+  `trigger_event_id TEXT NOT NULL`, `trigger_envelope_json TEXT` (NULL on
+  overflow), `trigger_envelope_hash TEXT NOT NULL` (SHA-256 of the
+  canonical envelope, always set), `trigger_envelope_ref TEXT`
+  (`itsm_outbox` row id, only on overflow), `definition_id TEXT NOT NULL`,
+  `definition_version INTEGER NOT NULL`, `catalogue_version INTEGER NOT NULL`,
+  `started_by TEXT NOT NULL`, `authorized_by TEXT`,
+  `delegation_json TEXT` (NULL when none), `chain_depth INTEGER NOT NULL
+  DEFAULT 0`, `created_at TEXT NOT NULL`. This is the single durable home
+  for the original input, trigger envelope, and delegation that today live
+  only inside `state_json` (or nowhere — §2.9). It is written once at
+  instance start and never updated.
+- `workflow_variables` (new, R1 — versioned bindings): `instance_id TEXT
+  NOT NULL`, `name TEXT NOT NULL`, `value_json TEXT NOT NULL`,
+  `value_hash TEXT NOT NULL`, `set_by_node_path TEXT NOT NULL`,
+  `checkpoint_seq INTEGER NOT NULL`, `updated_at TEXT NOT NULL`,
+  `PRIMARY KEY (instance_id, name)`. Variable values live here, never in
+  the snapshot (§5.2); the snapshot carries only the counter and count.
 - `workflow_branch_decisions` (new): one row per condition evaluation —
   instance, node path, condition expression (as authored), selected branch,
   referenced paths, input hash (SHA-256), evaluated-at timestamp.
@@ -676,15 +856,20 @@ implementation start per OD-8, v23 is reserved for issue #9):
   its iteration index and status, so a 1,000-item loop does not inflate a
   single row.
 
-**Derived state:** `state_json` gains `execStateVersion: 1` and becomes a
-**rebuilt snapshot** (instance input, trigger event, delegation, uncertain
-nodes, current position summary, checkpoint marker). It is rewritten from
+**Derived state (R1):** `state_json` gains `execStateVersion: 1` and becomes
+a **PURELY DERIVED snapshot** — it contains only refs, hashes, counters,
+and position (§5.2), and **no values**: no input object, no trigger
+envelope, no delegation object, no variable values. It is rewritten from
 the rows inside the same tx as each checkpoint, and is *never* read as the
 authority during recovery: if the snapshot disagrees with the rows, the rows
 win and the snapshot is rebuilt. If the snapshot JSON is corrupt, recovery
-rebuilds it from rows and continues. This keeps the existing
-`instance_json().state` API shape working while removing the blob as a
-single point of failure.
+rebuilds it from rows and continues — and `snapshot_hash` (SHA-256 of the
+canonical snapshot JSON, §5.1) gives cheap corruption detection: a hash
+mismatch on read is a rebuild trigger, not a data-loss event. This keeps the
+existing `instance_json().state` API shape working while removing the blob as a
+single point of failure. (R0 described the snapshot as carrying the input,
+trigger event, and delegation inline; R1 moves those payloads to
+`workflow_instance_inputs` and the snapshot to refs/hashes only.)
 
 **Ephemeral in-memory data:** the resolved item payload for the current
 iteration, the in-flight action call's local variables, and the evaluator's
@@ -707,18 +892,34 @@ every node path is resolved against that version's `steps_json` at load
 time. A definition update mints a new version; running instances are never
 re-pointed.
 
-### 5.2 What the snapshot contains (v1 shape)
+### 5.2 What the snapshot contains (v1 shape — R1, derived-only)
 
-`state_json` v1 (full JSON in doc C §2): `execStateVersion: 1`,
-`format: "molecule-flow/1"`, `definitionVersion`, `catalogueVersion`,
-`input`, `triggerEvent`, `delegation`, `uncertainNodes: []` (replaces
-`uncertainSteps`, which becomes a legacy alias),
+`state_json` v1 (full JSON in doc C §2) is **purely derived**: it contains
+only `execStateVersion: 1`, `format: "molecule-flow/1"`,
+`definitionId`, `definitionVersion`, `catalogueVersion`,
+`interpreterVersion`, `engineBuild` (diagnostic only), `inputRef: {hash}`,
+`triggerRef: {eventId, hash, ref}`, `delegationRef: {hash or null}`,
+`variablesVersion` (counter) + `variableCount`, `uncertainNodes: []`
+(replaces `uncertainSteps`, which becomes a legacy alias),
 `currentPosition: {"nodePath": …, "kind": …}`,
 `checkpoint: {"seq": n, "at": "…", "reason": "step_completed"}`,
-`executedSteps: n`, `compensation: {"phase": …, "position": n}`.
+`executedSteps: n`, `compensation: {"phase": …, "position": n}`,
+`chainDepth`. **NO values**: no input object, no trigger envelope, no
+delegation object, no variable values — those live in
+`workflow_instance_inputs` / `workflow_variables` (§5.1) and are
+referenced here by hash / ref / counter only. The snapshot is rebuildable
+from the rows at any time, and `snapshot_hash` (§5.1) detects corruption
+cheaply.
 `stepResults` is **removed** (it was never written; doc C records the
 removal as a breaking-but-safe change to a field no reader used).
 `chainDepth` is kept (existing semantics).
+
+**Size bound (R1, corrected):** the snapshot total is **128 KiB by
+assertion** — exceeding it is a bug signal, since no payloads are stored
+in the snapshot; on breach the writer audits and refuses the write, never
+truncates. (R0 bounded the snapshot only loosely via "a position summary,
+not iteration outputs".) Input / trigger / delegation sizes are bounded
+separately, at their own enforcement points (§8.1).
 
 ### 5.3 Checkpointing and transactional correctness
 
@@ -744,14 +945,23 @@ before commit, both are false and the child is re-examined by recovery.
 | After lock, before/during action | Step row `running`, lease live then stale | `state-check` → human `checkStep` (Gate 2 reconciliation where verifiable) |
 | After action completed, before outcome tx | Same as above — the external effect may have landed | Same as above; this is the irreducible uncertainty window (§7) |
 | After outcome tx commits | Step `completed`, parent advanced, event in outbox | Next advance continues from the persisted position |
-| Mid-compensation | Compensation position points at the first uncompleted compensation step | Compensation resumes there (§4.6) |
+| Mid-compensation | Compensation position points at the first uncompleted compensation step; instance already `failed` with `compensation_phase = running` (R1, §4.6) | Compensation resumes there via `workflow.resume_compensation` (§4.6) |
+| During maintenance recovery | Recovery txs are atomic per instance (SAVEPOINT pattern, existing `restart_recovery`); a crash mid-recovery re-runs recovery idempotently | Maintenance recovery is idempotent by construction (doc D §3); the next 60 s tick (or next startup) re-runs it — failure is logged + audited, never aborts the engine (R1, §7) |
 | During recovery itself | Recovery txs are atomic per instance (SAVEPOINT pattern, existing `restart_recovery`); a crash mid-recovery re-runs recovery idempotently | Recovery is idempotent by construction (doc D §3) |
 
 **Duplicate invocations:** serialized RPC gives a single writer in-process.
 Defence in depth: `UNIQUE (instance_id, node_path)` on the node table makes
-a double-insert fail; the lock tx claims a node with
-`UPDATE … WHERE status IN ('pending','failed') AND (lease expired or
-unowned)` so a second advance racing the first cannot claim the same node;
+a double-insert fail; the lock tx claims a node with the **conditional
+fencing write** of §7 (R1) —
+`UPDATE workflow_exec_nodes SET status='running', locked_by=:mine,
+lease_expires_at=:now+300, fence_generation=:gen WHERE id=:node AND
+status IN ('pending','failed') AND (locked_by IS NULL OR
+lease_expires_at < :now)` — so a second advance racing the first cannot
+claim the same node, and every outcome write is likewise conditional on
+`locked_by = :mine AND fence_generation = :gen`: 0 rows means ownership
+was lost and the write is rejected as `STALE_FENCE_REJECTED` — never
+retried, never re-executed (§7). This replaces the R0 unconditional
+lock overwrite (`workflow.rs:2403-2420`, §2.9).
 `workflow.advance` is idempotent for a terminal instance (returns current
 state). Outbox delivery dedup is unchanged (`UNIQUE (definition_id,
 trigger_event_id)` on instances; `ensure_deliveries` INSERT OR IGNORE).
@@ -764,44 +974,109 @@ where execution stands. The external effect's uncertainty is carried
 explicitly as node status `state-check` / `uncertain` plus the Gate 2
 reconciliation contract — never papered over by re-execution.
 
-## 6. Versioning — four versions, never conflated
+## 6. Versioning — six versions, never conflated (R1)
+
+The R0 `engine_version INTEGER DEFAULT 24` proposal is **WITHDRAWN**.
+A build number is not a migration number and not an interpreter version.
+Six separate versions replace it:
 
 | Version | Where | Values | Who bumps it |
 |---|---|---|---|
-| Definition schema version | `workflow_definitions.schema_version` + `definition_json.schemaVersion` | 0 legacy, 1 canonical `molecule-flow/1` (Phase 1) | Definition authoring (Phase 1) |
-| Catalogue version | `workflow_catalogue.version`, `definition.catalogueVersion` | 1 (Phase 1) | Catalogue seeding (future migration) |
-| Execution-state schema version | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat state, 1 Gate 1 model | The Phase 2 migration (lazy conversion, §8) |
-| Interpreter/runtime version | `workflow_instances.engine_version` (new column) | Engine schema version at instance start (e.g. `24`); a semver may replace it when releases are versioned | Engine startup records it; resume refuses a state written by a *newer* interpreter (`engine_version > current`) with `UNSUPPORTED_STATE_VERSION` |
+| (1) Definition schema version | `workflow_definitions.schema_version` + `definition_json.schemaVersion` | 0 legacy, 1 canonical `molecule-flow/1` (Phase 1) | Definition authoring (Phase 1) — controls definition JSON deserialization / validation |
+| (2) Catalogue version | `workflow_catalogue.version`, `definition.catalogueVersion` | 1 (Phase 1) | Catalogue seeding (future migration) — controls which action / operator set a definition was validated against |
+| (3) Execution-state schema version | `workflow_instances.exec_state_version` + `state_json.execStateVersion` | 0 legacy flat state, 1 Gate 1 model | The Phase 2 migration (lazy conversion, §8) — controls instance / node-row deserialization + recovery compatibility |
+| (4) Database migration / schema version | `schema_migrations`, latest 24 | INTEGER, latest 24 | Migrations only — controls database upgrade **ONLY**, never an interpreter version |
+| (5) Interpreter / runtime compatibility version | `workflow_instances.interpreter_version` (new TEXT column, format `<major>.<minor>`, e.g. `1.0` for the Phase 2 interpreter) | Text `<major>.<minor>` | Engine records it at instance start; resume refuses a state written by a **newer interpreter major** with `UNSUPPORTED_STATE_VERSION`; older states go through lazy conversion / compat paths (§8) — controls execution compatibility |
+| (6) Engine build version | `workflow_instances.engine_build` (new TEXT column, free-form, e.g. `0.1.0+e4f0f99`) | Free-form build string | Diagnostics **ONLY** — controls NOTHING, never a compatibility input |
 
-A fifth identifier, the **node-row `state_version`**, versions the per-row
+A seventh identifier, the **node-row `state_version`**, versions the per-row
 shape (1 in v1) so a future row-shape change can be detected per row without
-a whole-table migration. Definition, catalogue, execution-state, and
-interpreter versions are independent: a v0 definition can run under the v1
-interpreter (legacy execution path, §8), and a v1 definition can never run
-under a pre-Phase-2 interpreter (its control nodes would fail validation —
-they already do today, §2.7).
+a whole-table migration; it is a row-shape version *within* the
+execution-state schema, not a seventh version in the list above.
+Definition, catalogue, execution-state, database, interpreter, and build
+versions are independent: a v0 definition can run under the v1 interpreter
+(legacy execution path, §8), and a v1 definition can never run under a
+pre-Phase-2 interpreter (its control nodes would fail validation — they
+already do today, §2.7).
 
-## 7. Concurrency and ownership
+## 7. Concurrency and ownership (R1 — fencing)
 
-Approved model (unchanged): Electron main coordinates invocation, RPC
-invocations are serialized, Rust is authoritative. The engine has one SQLite
+Approved model: Rust is authoritative; the engine has one SQLite
 connection and no background thread; there is no second writer in-process.
 Ownership therefore protects against **restarts, stale processes, and future
 multi-process/web deployments** — not against in-process races, which do not
-exist.
+exist. In-process serialization remains the engine's single-threaded stdio
+loop (`rust/src/main.rs:160-207`, §2.9) — the **only** serialization that
+exists today. The approved record's "Electron main owns lifecycle
+coordination with serialized RPC" is **not yet implemented**: Electron main
+today owns spawn / health / restart only (§2.9). R1 specifies the
+coordination that must be built; it does not claim it exists.
 
-- **Instance-level ownership:** each engine process mints an `owner_token`
-  (UUID) at `Engine::open` and records it in the `settings` table. When an
-  advance claims an instance, it writes `owner_token` + `lease_expires_at =
-  now + 300 s` on the instance row (same tx as the first step lock). The
-  lease is renewed on every advance call that touches the instance. Only the
-  owner may advance; a non-owner advance attempt fails with
-  `INSTANCE_LEASED` (and the caller may retry after expiry). This is new:
-  today there is no instance-level lease at all.
-- **Step/container-level ownership:** unchanged — `locked_by =
-  "system:workflow"`, `lease_expires_at = now + 300 s` per node lock
-  (`STEP_LEASE_SECS`). A node's lease is held only for the duration of its
-  action call; it is cleared on outcome recording.
+**Recovery invocation (R1 decision 1): one algorithm, `recover_instances`,
+three invocation paths.** (a) **Startup recovery** inside `Engine::open`
+(existing semantics: quarantine + classify only, never advance; failure
+aborts startup). (b) **MAINTENANCE recovery** — new explicit Electron-main
+lifecycle coordinator tick every **60 s** while the app is open and the
+engine is healthy, with an in-flight guard (skip if the previous tick has
+not returned), stopped on before-quit, calling a NEW proposed RPC
+`workflow.recover` (`workflow:manage`) that runs the same algorithm; it
+never advances, never fires timers, never dispatches the outbox; failure
+is logged + audited and retried next tick, never aborts the engine.
+(c) **On-demand** `workflow.recover` RPC. The tick closes the exact gap
+§2.9 identifies: a lease still live at startup (crash shortly after lock)
+expires later while the app is open, with no pass to notice it. While the
+app is closed nothing runs; startup recovery catches it at next start.
+Repeated restarts are safe (idempotent). Same algorithm, different failure
+handling. The maintenance invoker itself remains a Phase 6 concern (§12).
+
+- **Owner token + generation (R1):** each engine process mints an owner
+  token (UUID) per `Engine::open`, persisted in `settings` (replaces the
+  previous per-process token wording). The instance row carries
+  `owner_token TEXT`, `owner_generation INTEGER NOT NULL DEFAULT 0`, and
+  `instance_lease_expires_at TEXT`. Generation bumps **ONLY on ownership
+  change** (claim by a different token), **NEVER on renewal** — renewals
+  must not invalidate in-flight node locks.
+- **Atomic claim (R1):**
+  `UPDATE workflow_instances SET owner_token=:new,
+  owner_generation=owner_generation+1,
+  instance_lease_expires_at=:now+300 WHERE id=:id AND (owner_token IS NULL
+  OR instance_lease_expires_at < :now OR owner_token=:new)`; **0 rows →
+  owned by another live process → skip** (audit `INSTANCE_LEASED`,
+  read-only). A non-owner advance attempt fails with `INSTANCE_LEASED`
+  (and the caller may retry after expiry). This is new: today there is no
+  instance-level lease at all.
+- **Renewal (R1, owner only, no generation bump):**
+  `UPDATE workflow_instances SET instance_lease_expires_at=:now+300 WHERE
+  id=:id AND owner_token=:mine`. The lease is renewed on every advance
+  call that touches the instance.
+- **Node claim — atomic, conditional (R1):** replaces the unconditional
+  overwrite of today (`workflow.rs:2403-2420`, §2.9):
+  `UPDATE workflow_exec_nodes SET status='running', locked_by=:mine,
+  lease_expires_at=:now+300, fence_generation=(current instance
+  generation) WHERE id=:node AND status IN ('pending','failed') AND
+  (locked_by IS NULL OR lease_expires_at < :now)`; **0 rows → already
+  claimed / live → abort**. Node rows carry `locked_by` = the **owner
+  token** (NOT `"system:workflow"`) and the new `fence_generation`
+  (INTEGER NOT NULL DEFAULT 0, the instance generation under which the
+  node was locked — §5.1). A node's lease is held only for the duration
+  of its action call; it is cleared on outcome recording.
+- **Completion — conditional (R1):**
+  `UPDATE workflow_exec_nodes SET status='completed', locked_by=NULL,
+  lease_expires_at=NULL, output_ref=:detail … WHERE id=:node AND
+  locked_by=:mine AND fence_generation=:gen`; **0 rows → ownership lost →
+  `STALE_FENCE_REJECTED`: do NOT retry the write, do NOT re-execute;
+  audit; return error** (the node is already `state-check` or owned
+  elsewhere). The same conditional pattern applies to `waiting` / `failed`
+  outcomes.
+- **Long-running actions (R1):** the 300 s lease bounds the **lock**, not
+  the call; the call is never killed; the post-call conditional write
+  decides. If the node was reclaimed meanwhile the write is rejected and
+  the effect is uncertain → `state-check` + Gate 2 reconciliation (§8.2,
+  OD-3 as amended in R1).
+- **Shutdown (R1):** leases are **NOT released on clean shutdown** — there
+  is no shutdown hook (§2.9); a single expiry mechanism applies.
+  Recovery latency after clean shutdown is bounded by the maintenance
+  tick (≤60 s after expiry).
 - **Stale leases:** a lease is stale when `lease_expires_at < now` (or NULL
   on a `running` node — a crashed lock, as today). Only stale leases may be
   reclaimed, and only by recovery (§5.3, doc D). A live lease is never
@@ -814,16 +1089,26 @@ exist.
   `PRAGMA journal_mode=WAL`); `SQLITE_BUSY` on the single writer is a
   retryable transient, not a state error. No distributed lock service is
   introduced; SQLite is the ownership store, as required.
-- **Multiple windows / processes:** multiple Electron windows share one
-  engine process (one owner token); a second engine process over the same
+- **Second engine process:** a second engine process over the same
   database file finds the first owner's live lease and refuses to advance
-  instances (it may still serve reads). This is specified, not implemented,
-  in Phase 2 — the lease columns and the refusal error are the whole
-  mechanism.
+  instances (it may still serve reads); if the lease is expired it claims
+  via the atomic claim above, bumping `owner_generation` — which is what
+  makes the first process's in-flight node writes fail closed via
+  `fence_generation`. This is specified, not implemented, in Phase 2 —
+  the lease columns and the refusal error are the whole mechanism.
 - **Future web deployment:** the same lease columns apply; the web
   deployment's invoker (BLOCKER-4 decision, approved record §3.2) becomes
   another lease holder, not a second authority. No lease design change is
-  needed for it.
+  needed for it; the web invoker needs its own review (§12).
+
+**The five-way distinction (R1 — state it exactly):** execution
+**ownership** (who may advance / execute) vs lease **expiration**
+(time-based staleness signal) vs **fencing** (generation check making
+stale writes fail) vs external **idempotency** (Gate 2) vs
+**reconciliation** (Gate 2). **Fencing prevents double-WRITE, not
+double-EFFECT** — if two executors both called the external action (first
+before reclaim, second after), only Gate 2's stable logical operation id
+can dedup the effect; this Gate 1 / Gate 2 boundary is explicit (§12).
 
 ## 8. Limits and pathological cases
 
@@ -838,9 +1123,15 @@ exist.
 | Parallel branches | 8 | ❌ Not enforced | **Validation** (children count) + runtime re-check |
 | Maximum attempts | 10 | ✅ Enforced 1–10 | Validation (unchanged) |
 | Default attempts | 3 | ✅ | Unchanged |
-| Default action timeout | 300 s | ❌ No per-action timeout constant (only the 300 s step lease) | **Runtime** — open decision OD-3 (doc E): the step lease *is* the timeout in v1; a distinct action-timeout mechanism is deferred to Gate 2 |
+| Default action timeout | 300 s | ❌ No per-action timeout constant (only the 300 s step lease) | **Runtime** — open decision OD-3 (doc E): the step lease *is* the timeout in v1; a distinct action-timeout mechanism is deferred to Gate 2. **R1 amendment:** lease expiry does **not** stop the call; the post-call conditional (fenced) write decides (§7) |
 | Step lease | 300 s | ✅ `STEP_LEASE_SECS` | Unchanged |
-| Log output | 4,000 chars | ❌ Not enforced | **Persistence** (output detail truncated to 4,000 chars before write, scanned per §9) |
+| Log output | 4,000 chars | ❌ Not enforced | **Persistence** (output detail truncated to 4,000 chars before write, scanned per §9) — R1: the 4,000-char step-output-detail cap is now **enforced**, not a plan value |
+| Instance input | 64 KiB | ❌ No cap | **Start** (R1): refuse at `workflow.start` / event-triggered start with a named error, never silently truncate — independent of the 256 KiB definition cap |
+| Trigger envelope | 64 KiB inline | ❌ No cap | **Start** (R1): inline up to 64 KiB in `workflow_instance_inputs.trigger_envelope_json`; overflow → hash + `itsm_outbox` ref only (`trigger_envelope_ref`), never truncate |
+| Delegation | 16 KiB | ❌ No cap | **Start** (R1): refuse at start with a named error, never silently truncate |
+| Single variable value | 4 KiB | ❌ No cap | **Write** (R1): refuse at `set_variable` with a named error, never silently truncate |
+| Total variables scope | 64 KiB | ❌ No cap | **Write** (R1): refuse at `set_variable` when the scope total would exceed 64 KiB, with a named error |
+| Snapshot total | 128 KiB (assert) | ❌ No cap | **Persistence** (R1): exceeding it is a bug signal since no payloads are stored in the snapshot — audit, never truncate (§5.2) |
 | Log entries per run | 2,000 | ❌ Not enforced | **Persistence** (event count per instance is bounded by the 5,000-step cap; a separate 2,000-entry log cap is deferred — see OD-8) |
 | Definition size | 256 KiB | ✅ Enforced | Validation (unchanged) |
 | Interpreter advance guard | 100/call | ✅ Enforced | Unchanged; applies per advance call across all containers (a 100-step pass may span several containers) |
@@ -874,7 +1165,9 @@ rely on that claim; the caps above are specified here as new enforcement.
 | Corrupt checkpoints | Snapshot corruption → rebuild from rows; row corruption → quarantine that node (`state-check`) without losing siblings (doc D §5) |
 | Missing historical definitions | Instances pin a definition version; if the row is absent (should be impossible — append-only), recovery quarantines the instance with `DEFINITION_UNAVAILABLE`, never deletes it (doc D §5) |
 | Duplicate RPC requests | Idempotent handlers + unique constraints (§7) |
-| Long-running actions | Step lease (300 s) bounds the lock; a long action that exceeds it is *not* killed (no async runtime) — it completes, and the outcome tx still records it; if the process died meanwhile, the node is `state-check` (§7, OD-3) |
+| Long-running actions | Step lease (300 s) bounds the lock, not the call; a long action that exceeds it is *not* killed (no async runtime) — it completes, and the outcome tx still records it **only if the conditional (fenced) write succeeds** (§7, R1); if the node was reclaimed meanwhile the write is rejected as `STALE_FENCE_REJECTED` and the effect is uncertain → `state-check` + Gate 2 reconciliation. If the process died meanwhile, the node is `state-check` (§7, OD-3) |
+| Mid-compensation crash (limbo) | **R1:** current code leaves the instance `running` with an exhausted failed step, `compensation_started` emitted, and no record of which compensation steps ran (§2.9). R1: the instance is already `failed` with `compensation_phase = running` before compensation starts (§4.6), compensation steps have durable `compensation.<key>` rows, and recovery finds `failed` + `phase = running` directly; an interrupted compensation resumes from `compensation_position` via `workflow.resume_compensation`; a pre-failure limbo instance (still `running`) is found by recovery as `pending` and `cancel` remains the escape hatch (phase → `abandoned`) |
+| Lease expiry while the app is open | **R1:** no periodic invocation exists today (§2.9), so a lease live at startup that expires later is never noticed. R1: the 60 s maintenance tick calls `workflow.recover` (§7) and catches post-start expiry within ~60 s of expiry; while the app is closed nothing runs and startup recovery catches it at next start |
 | Interrupted approval waits | `wait_approval` nodes persist like `wait.signal` (waiting node + approval row in Phase 3); interruption leaves the node `waiting` with its approval row intact (doc D §4) |
 | Uncertain external execution | Never blindly retried; `state-check` + human `checkStep`, with Gate 2 reconciliation where the external system can confirm the outcome (§7) |
 
@@ -882,8 +1175,14 @@ rely on that claim; the caps above are specified here as new enforcement.
 
 - **Existing v16 tables** (`workflow_definitions`, `workflow_instances`,
   `workflow_steps`, `workflow_timers`, `workflow_signals`): unchanged by
-  this design document. Phase 2 adds new tables; it does not alter v16
-  columns. `workflow_steps` rows remain the historical record for
+  this design document. Phase 2 adds new tables — `workflow_exec_nodes`,
+  `workflow_branch_decisions`, `workflow_loop_items`,
+  `workflow_instance_inputs`, `workflow_variables` (§5.1, R1) — plus the
+  new instance columns (`exec_state_version`, `interpreter_version`,
+  `engine_build`, `owner_token`, `owner_generation`,
+  `instance_lease_expires_at`, `executed_steps`, `compensation_phase`,
+  `compensation_position`, `snapshot_hash`, `variables_version`) and the
+  new node column `fence_generation`; it does not alter v16 columns. `workflow_steps` rows remain the historical record for
   pre-Phase-2 instances.
 - **Existing definitions**: readable unchanged. Legacy (`schema_version 0`)
   definitions contain only flat action steps; they validate and execute
@@ -897,7 +1196,12 @@ rely on that claim; the caps above are specified here as new enforcement.
   `workflow_steps` rows (one node per step row, same statuses) and writes
   `exec_state_version = 1` in the same tx. Instances that never advance
   again (terminal, or abandoned) are never converted — no bulk rewrite of
-  historical instances, ever. Rationale: a migration that rewrites every
+  historical instances, ever. **Lazy population of the immutable row
+  (R1):** the `workflow_instance_inputs` row is built from the existing
+  `state_json` on first advance in the same lazy-conversion tx; if
+  `state_json` is corrupt or the input is missing, the instance is
+  quarantined — input is never invented. `snapshot_hash` is NULL for v0
+  rows and is set on the first v1 snapshot write. Rationale: a migration that rewrites every
   historical instance risks data loss at scale and cannot be tested against
   every historical shape; lazy conversion converts only what executes, and
   each conversion is verified by the same code path that then runs it.
@@ -905,6 +1209,14 @@ rely on that claim; the caps above are specified here as new enforcement.
   need to interpret every historical `state_json` (including corrupt ones)
   inside a migration transaction, with no operator present to resolve
   ambiguity.
+- **Compensation ordering change (R1 — behaviour change, not just
+  storage):** instances that fail after the Phase 2 upgrade transition to
+  `failed` first and compensate post-terminal (§4.6), where current code
+  compensates first and fails second (§2.9). Event-order compatibility:
+  consumers that treat `failed` as "everything is done" must now check
+  `compensation_phase`; `compensation_completed` still follows
+  compensation. Pre-upgrade failures keep their recorded history; no
+  retroactive re-ordering of past events is attempted.
 - **Timers, signals, seeds**: unchanged. The 9 seeds stay `schema_version 0`
   until an operator republishes them; the two v2 relay seeds keep
   `capability: config.backup`. Timer rows reference step keys; under the new
@@ -941,10 +1253,11 @@ result, or user-visible response** — including via containers or loops.
 |---|---|
 | Secret references in definitions | Stored by name only, in the sanctioned `{"$secretRef": "<name>"}` form. Names are shape-checked (Phase 1). References are **never resolved** inside state construction, branch evaluation, or loop materialisation. Resolution happens only inside the authorized action-execution boundary (Gate 2) — and until that boundary exists, a definition carrying a reference is refused at dispatch (this closes the §2.6 gap: the refusal must actually be implemented, not merely documented). |
 | Secret values in action outputs | Step output details (`output_ref`) are capped at 4,000 chars **and secret-scanned before the write** (new; today they are unscanned, §2.6). A secret-shaped output is refused with a safe error and the node goes to `failed` with `OUTPUT_REJECTED` — the value is never persisted. |
+| Secret values in variable rows (R1) | Variable values in `workflow_variables` are **secret-scanned at write** (`set_variable`): a secret-shaped value is refused with a safe error naming the variable, never the value, and the write does not land. |
 | Secret values in loop inputs/outputs | Loop item *keys* are stored, never payloads (§4.3). Per-iteration outputs go through the same output scan as step outputs. A loop whose item keys are secret-shaped is refused at loop entry. |
 | Secret values in branch conditions | Conditions evaluate over values already in state (input / step outputs), which were scanned at entry. The branch-decision record stores the referenced **paths + value hash**, never values (§4.2). |
 | Secret values in errors | Error *messages* are never copied into state rows; only `error_code` (a controlled enum string) is stored. Free-text messages go to audit, where the Phase 1 boundary rejects them if secret-shaped (and the row is dropped — the 177 `let _ =` sites mean the audit row is lost, not the state; the state keeps only the code). |
-| Secret values in checkpoints / persisted state | The checkpoint snapshot is built from rows that have already passed the output scan; the snapshot writer re-scans the assembled JSON before the write (defence in depth, cheap at checkpoint frequency). |
+| Secret values in checkpoints / persisted state | The checkpoint snapshot is built from rows that have already passed the output scan. **R1:** the snapshot contains no values at all (§5.2), so the snapshot re-scan becomes a **structural assert on refs / hashes** — the writer verifies the snapshot holds only the allowed ref/hash/counter/position shape and refuses (audit, never truncate) any value-shaped field. The `$secretRef` refusal is still OD-6, unchanged (§2.6). |
 | Secret values in recovery diagnostics | Recovery emits step keys, node paths, and error codes only — never values, payloads, or inputs. `resumed_after_restart` payloads carry counts and ids (existing pattern). |
 | Secret values in audit and events | Unchanged Phase 1 rules: events carry ids/states/codes/counts only; audit goes through `validate_audit_content`. |
 
@@ -1000,6 +1313,29 @@ are:
     loop / 8 branches / max-size definition) validates and serializes
     correctly; the bounded execution stress test proves the engine stops at
     the configured limits and preserves durable state.
+14. (R1) A lease that expires while the app is open is caught by the
+    maintenance tick within ~60 s of expiry: the instance is classified by
+    `recover_instances` without advancing, firing a timer, or dispatching
+    the outbox; a tick failure is logged + audited and retried next tick,
+    never aborting the engine.
+15. (R1) Fencing rejects stale writes: a node claimed under generation N
+    whose instance is re-claimed under generation N+1 has its outcome
+    write rejected with `STALE_FENCE_REJECTED` — the write is not retried,
+    the action is not re-executed, and the node goes to `state-check`.
+16. (R1) Compensation interrupted by a crash resumes from
+    `compensation_position` via `workflow.resume_compensation`; the
+    instance is already `failed` before compensation starts, and a
+    compensation step returning `Waiting` waits rather than counting as
+    completed.
+17. (R1) The snapshot rebuilds from rows with hash detection: corrupting
+    `state_json` (or a `snapshot_hash` mismatch) triggers a rebuild from
+    `workflow_exec_nodes` / `workflow_instance_inputs` /
+    `workflow_variables`, never a reset or a restart from step zero.
+18. (R1) Payload caps are refused with named errors, never silently
+    truncated: instance input > 64 KiB, trigger envelope > 64 KiB inline
+    (overflow → hash + outbox ref), delegation > 16 KiB, single variable
+    value > 4 KiB, variables scope total > 64 KiB; a snapshot over 128 KiB
+    is an audited bug signal, never truncated.
 
 ## 12. Dependencies on Gates 2–4
 
@@ -1028,11 +1364,28 @@ are:
   persisted (decision + hash); Gate 4 specifies *how* evaluation works and
   proves the two evaluators agree. The secret-scan rules for outputs (§10)
   are refined by Gate 4's threat model.
+- **Fencing → Gate 2 boundary (R1):** Gate 1 fencing (§7) prevents a
+  **double-WRITE** — a stale executor's conditional outcome write is
+  rejected. It does **not** prevent a **double-EFFECT**: if two executors
+  both called the external action (the first before its lease was
+  reclaimed, the second after), only Gate 2's stable logical operation id
+  can dedup the effect. The fence decides the write; Gate 2 decides
+  whether the external effect may be treated as already applied. The
+  state-check + Gate 2 reconciliation path is the only route from a
+  rejected stale write to a resolved node.
+- **Maintenance invoker (R1):** the 60 s maintenance-recovery tick (§7,
+  decision R1-1) is invoked by the Electron-main lifecycle coordinator,
+  which remains a **Phase 6** concern (web invoker review, approved record
+  §3.2). Gate 1 specifies the tick's contract (interval, in-flight guard,
+  stop on before-quit, `workflow.recover` RPC); it does not design the
+  coordinator's implementation.
 
 ## 13. What this gate deliberately does not decide
 
 The open decisions — with recommendations, alternatives, risks, and approval
-requirements — are in [doc E](gate-1-open-decisions.md) (OD-1–OD-10). The
+requirements — are in [doc E](gate-1-open-decisions.md) (OD-1–OD-10, plus
+OD-11–OD-15 added in R1 in doc E — cross-reference them; this document does
+not duplicate their text). The
 most consequential: the parallel execution mode (interleaved is recommended,
 §4.4), the loop failure policy (fail-fast, §4.3), the instance-lease
 mechanism (§7), whether to extend `workflow_steps` or create

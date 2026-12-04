@@ -1,5 +1,18 @@
 # Gate 1 — State Machines
 
+> **Gate 1 Revision 1 (R1) — 2026-12-04.** Revision of the R0 design (issue #26).
+> Baseline commit `229db2f`; current inspection commit `e4f0f99`
+> ("Automation Studio Gate 1 design"). **Design only — no implementation
+> is authorized by this document.**
+>
+> Verified-vs-proposed: behaviour marked "Today" was verified in the code
+> at `e4f0f99`; everything marked "NEW" or "proposed" is design, not
+> built behaviour. Where R0 contradicted the verified code or itself, R1
+> corrects it — notably compensation ordering (§1 I-6, §6) and the
+> withdrawn `engine_version INTEGER DEFAULT 24` proposal (see §1 I-1;
+> the R0 column is replaced by `interpreter_version`
+> TEXT and `engine_build` TEXT).
+
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
 > Companion to [A — Container-State and Recovery Contract](gate-1-container-state-and-recovery.md),
@@ -48,11 +61,13 @@ stateDiagram-v2
     running --> waiting : leaf node waits (signal/timer/window/approval)
     waiting --> running : wait resolved (signal / timer fired / approval decided)
     running --> running : step completed (position advanced)
-    running --> failed : step failed, attempts exhausted (compensation runs first)
+    running --> failed : step failed, attempts exhausted (failed FIRST, then compensation — see I-6)
     running --> completed : root container completed
     waiting --> failed : waiting node failed / approval rejected or timed out
     running --> cancelled : workflow.cancel
     waiting --> cancelled : workflow.cancel
+    running --> failed : recovery completes interrupted failure handling (I-11)
+    failed --> failed : workflow.abandon_compensation (phase → abandoned, I-12)
     running --> statecheck : restart recovery (stale lease) — see §7
     waiting --> statecheck : restart recovery (stale lease on a running child)
     statecheck --> running : checkStep retry / completed (operator decision)
@@ -71,20 +86,40 @@ matches today's behaviour (instance stays `running`, step goes
 new instance status would break the existing `is_terminal_status` checks
 and the `idx_workflow_instances_status` queries for no benefit.
 
+### 1.1a `failed` instances split by `compensation_phase` (R1)
+
+A `failed` instance is not one undifferentiated state: its
+`compensation_phase` column (§6) records where post-terminal compensation
+stands. The instance status stays `failed` in every row; the phase is
+what an operator (or recovery) acts on.
+
+| `compensation_phase` | Meaning for a `failed` instance |
+|---|---|
+| `not_started` | Not failed, or failed with an empty compensation list — nothing to compensate |
+| `pending` | Failure occurred but compensation has not begun (discovered limbo: instance `running` + exhausted failed step + no failed transition — see I-11) |
+| `running` | Compensation executing (post-terminal phase) |
+| `completed` | All compensation steps completed |
+| `partial` | ≥1 compensation step failed/refused; the rest completed |
+| `failed` | The compensation phase itself could not run (definition unavailable — `DEFINITION_UNAVAILABLE`) |
+| `needs_intervention` | Recovery found an inconsistency it cannot resume automatically (e.g. a compensation node is `state-check`, or the definition is missing) |
+| `abandoned` | Operator abandoned compensation via `workflow.abandon_compensation` (I-12) or via cancel of a limbo instance (I-7) |
+
 ### 1.2 Transition table
 
 | # | From → To | Trigger | Preconditions | Persistent writes (one tx) | Audit / event | Recovery behaviour | Invalid transition |
 |---|---|---|---|---|---|---|---|
-| I-1 | — → `running` | `workflow.start`, outbox consumer `apply_event`, ECA `workflow.start` | Definition enabled, latest version loadable; trigger dedup `(definition_id, trigger_event_id)` not already present; delegation valid if supplied | Instance row INSERT (`status='running'`, `exec_state_version`, `engine_version`, owner lease); root container node row `pending`; `trigger_matched` + `started` events | Audit `workflow.instance.started` | If the INSERT tx rolls back, nothing exists; a redelivered trigger returns the existing instance (`trigger_skipped_duplicate`) | Duplicate trigger returns existing instance, not an error; disabled definition → `VALIDATION_FAILED` |
+| I-1 | — → `running` | `workflow.start`, outbox consumer `apply_event`, ECA `workflow.start` | Definition enabled, latest version loadable; trigger dedup `(definition_id, trigger_event_id)` not already present; delegation valid if supplied | Instance row INSERT (`status='running'`, `exec_state_version`, `interpreter_version` TEXT e.g. `1.0`, `engine_build` TEXT e.g. `0.1.0+e4f0f99`, owner lease); root container node row `pending`; `trigger_matched` + `started` events | Audit `workflow.instance.started` | If the INSERT tx rolls back, nothing exists; a redelivered trigger returns the existing instance (`trigger_skipped_duplicate`) | Duplicate trigger returns existing instance, not an error; disabled definition → `VALIDATION_FAILED` |
 | I-2 | `running` → `waiting` | Leaf node enters `Waiting` (§3) | Node transition W-1/W-2/W-3 valid | Instance `status='waiting'`, `current_step=<nodePath>`; node row `waiting`; timer row if timer/window; `waiting` event | Audit `workflow.step.waiting` (via step outcome) | Cleanly waiting instances survive restart untouched (no stale lease) | — |
 | I-3 | `waiting` → `running` | `workflow.signal`, `workflow.processTimers`, approval decision (Phase 3) | Waiting node exists and matches the signal/timer/decision; instance not terminal | Node row `completed` (or next branch); instance `status='running'`; `signal_received` / `timer_fired` event; advance resumes | Audit per signal/timer/decision | A signal for a non-waiting instance is refused; a timer for a terminal instance is silently marked fired and skipped (existing behaviour, `workflow.rs:3060-3066`) | Signal for terminal/non-waiting instance → `VALIDATION_FAILED` |
 | I-4 | `running` → `running` (position advanced) | Step/container completion | Child completed; parent position advance valid | Child node `completed` + parent `nextChildIndex` + `executed_steps` + snapshot + `step_completed` event, one tx | Audit `workflow.step.completed` | Crash before commit → child stays `running` → `state-check` (§7) | — |
 | I-5 | `running`/`waiting` → `completed` | Root container completed | All root children terminal `completed`/`skipped`; no uncertain nodes | Instance `status='completed'`, `completed_at`; `completed` event | Audit `workflow.instance.completed` | A completed instance is never re-advanced; a second `advance` returns current state | `advance` on terminal instance returns current state, not an error (existing behaviour) |
-| I-6 | `running`/`waiting` → `failed` | Step failed, attempts exhausted; or `checkStep` failed; or condition/loop limit exceeded | Instance not already terminal | Compensation phase runs first (§6); then instance `status='failed'`, `completed_at`; `failed` event | Audit `workflow.instance.failed` with error code | Failure is terminal and durable; recovery never retries a failed instance | — |
-| I-7 | `running`/`waiting` → `cancelled` | `workflow.cancel` (`workflow:manage`, reason 1–500 chars) | Instance not terminal | Instance `status='cancelled'`, `completed_at`; **all non-terminal node rows → `cancelled`** (NEW — closes the §A2.5 orphan gap); in-flight Relay jobs are *not* cancelled (their side effects are uncertain — see §7); `cancelled` event | Audit `workflow.instance.cancelled` with reason | Cancelled instances are excluded from recovery scans; their nodes are already terminal, so no stale lease can arise | Cancel on terminal instance → `VALIDATION_FAILED` |
+| I-6 | `running`/`waiting` → `failed` | Step failed, attempts exhausted; or `checkStep` failed; or condition/loop limit exceeded | Instance not already terminal | **Failed FIRST, then compensation (R1 — deliberate change from today, and correction of the R0 self-contradiction: doc A §4.6 said compensation "runs after the instance fails" while R0 I-6 said it "runs first").** One tx: instance `status='failed'`, `completed_at`, `compensation_phase='running'` (or `'not_started'` if the compensation list is empty) + `failed` event. Compensation then executes as a POST-TERMINAL phase (§6) with durable node rows under `compensation.<key>`, in compensation-list declaration order (author-controlled). A compensation step returning `Waiting` is NOT counted as completed: its node goes `waiting`, the phase stays `running`, and the normal wait mechanism applies. Corrupt/unparseable definition at fail time → phase `failed` with `DEFINITION_UNAVAILABLE`, never silent empty compensation. `molecule.workflow.step_compensated` is emitted per compensation step completion | Audit `workflow.instance.failed` with error code | Failure is terminal and durable; recovery never retries a failed instance; recovery may complete an *interrupted* failure handling via I-11, and may resume interrupted compensation via `workflow.resume_compensation` (§6) | — |
+| I-7 | `running`/`waiting` → `cancelled` | `workflow.cancel` (`workflow:manage`, reason 1–500 chars) | Instance not terminal | Instance `status='cancelled'`, `completed_at`; **all non-terminal node rows → `cancelled`** (NEW — closes the §A2.5 orphan gap); in-flight Relay jobs are *not* cancelled (their side effects are uncertain — see §7); `cancelled` event. **Limbo (R1): cancelling a limbo instance (`running` + exhausted failed step, compensation never ran — see I-11) sets `compensation_phase='abandoned'`.** Cancel refuses terminal instances, so it can never interrupt post-terminal compensation (§6); abandonment of a `failed` instance's compensation is via I-12, not cancel | Audit `workflow.instance.cancelled` with reason | Cancelled instances are excluded from recovery scans; their nodes are already terminal, so no stale lease can arise | Cancel on terminal instance → `VALIDATION_FAILED` |
 | I-8 | `running`/`waiting` → (state-check condition) | Engine startup recovery | One or more nodes `running` with expired/absent lease | Affected nodes → `state-check`; `uncertainNodes` appended; `resumed_after_restart` event; audit | Audit `workflow.instance.resumed_after_restart` | Recovery is idempotent; a second run is a no-op | Recovery failure aborts engine startup (existing rule, `engine.rs:380`) |
 | I-9 | (state-check) → `running` | `workflow.checkStep` outcome `completed` or `retry` | Operator (`workflow:manage`); node is `state-check`; outcome valid | Node → `completed` (with operator note in `output_ref`) or `pending` with `attempt=0`; `uncertainNodes` entry removed; `step_completed` / `step_retried` event; advance resumes | Audit `workflow.step.check` with operator + outcome + note | `retry` resets the attempt budget (existing behaviour) — the operator, not the engine, asserts re-execution is safe | `checkStep` on a non-`state-check` node → `VALIDATION_FAILED`; on a terminal instance → `VALIDATION_FAILED` |
-| I-10 | (state-check) → `failed` | `workflow.checkStep` outcome `failed` | As I-9 | Node → `failed` (`STATE_CHECK_FAILED`); then I-6 (compensation + terminal) | Audit as I-9 + `workflow.instance.failed` | — | As I-9 |
+| I-10 | (state-check) → `failed` | `workflow.checkStep` outcome `failed` | As I-9 | Node → `failed` (`STATE_CHECK_FAILED`); then I-6 (failed-first transition, then post-terminal compensation) | Audit as I-9 + `workflow.instance.failed` | — | As I-9 |
+| I-11 | `running` → `failed` (recovery completes interrupted failure handling) | `recover_instances` (startup, maintenance tick, or `workflow.recover` RPC — §7) discovers a limbo instance: `running` + exhausted failed step + no failed transition | Instance `running`; a failed step has no attempts left (or the failure was otherwise terminal); no `failed` event/transition has been recorded | **One tx, local transition only — recovery executes nothing:** instance `status='failed'`, `completed_at`, `compensation_phase='pending'` + `failed` event. Compensation itself is NOT run by recovery; it is started afterwards by `workflow.resume_compensation` (§6) or abandoned via I-12 | Audit `workflow.instance.failed` (recovery-completed) + `failed` event | This is the ONLY failure transition recovery may perform; it closes the verified R0 limbo (today a crash mid-compensation leaves the instance `running` with an exhausted failed step, no compensation record, and `advance_instance` returning early — stuck forever). Idempotent: a second recovery pass sees a `failed` instance and does nothing | Recovery never advances, never fires timers, never dispatches the outbox (doc D) |
+| I-12 | `failed` → `failed` (phase → `abandoned`) | `workflow.abandon_compensation` (NEW proposed RPC, `workflow:manage`) | Instance `failed`; `compensation_phase` in (`pending`, `running`, `needs_intervention`) | `compensation_phase='abandoned'` (+ `compensation_abandoned` event + audit); instance stays `failed`; any non-terminal compensation node rows → `cancelled` | Audit `workflow.compensation.abandoned` with operator + reason | Abandonment is terminal for the phase; recovery leaves `abandoned` phases untouched | On a non-`failed` instance, or a phase already terminal (`completed`/`partial`/`failed`/`abandoned`/`not_started`) → `VALIDATION_FAILED` |
 
 ## 2. Step (action node) lifecycle
 
@@ -93,10 +128,10 @@ and the `idx_workflow_instances_status` queries for no benefit.
 ```mermaid
 stateDiagram-v2
     [*] --> pending : node row created (advance selects it)
-    pending --> running : lock tx (attempt++, lease 300s, step_started)
-    running --> completed : action completed (outcome tx)
+    pending --> running : lock tx — conditional claim, fence_generation + owner token (S-2, R1)
+    running --> completed : action completed (conditional outcome write, S-3, R1)
     running --> waiting : action waits (timer/signal/window/approval)
-    running --> failed : action failed (retryable? attempts left?)
+    running --> failed : action failed (retryable? attempts left?) — conditional write (S-5/S-6, R1)
     failed --> pending : retry (next advance, backoff elapsed) / checkStep retry (attempt reset)
     failed --> failed : attempts exhausted → instance fails (see §1 I-6)
     running --> statecheck : restart recovery (stale lease)
@@ -117,11 +152,11 @@ stateDiagram-v2
 | # | From → To | Trigger | Preconditions | Persistent writes (one tx) | Audit / event | Recovery behaviour | Invalid transition |
 |---|---|---|---|---|---|---|---|
 | S-1 | — → `pending` | Advance selects the node | Node is the next executable child; no row exists yet for its path | INSERT node row (`status='pending'`, `attempt=0`, `max_attempts` from definition) | — (no event for row creation) | `UNIQUE (instance_id, node_path)` rejects a double insert | Second insert for the same path → constraint error, no duplicate execution |
-| S-2 | `pending`/`failed` → `running` | Advance locks the node | Node is next; if `failed`, `attempt < max_attempts` and `now >= next_attempt_at`; lease unheld or expired | UPDATE row: `status='running'`, `attempt=attempt+1`, `idempotency_key="wf-step:{instance}:{step}:{attempt}"` (per-attempt, existing scheme; Gate 2 adds a stable logical-operation key), `locked_by="system:workflow"`, `lease_expires_at=now+300s`, `error_code=NULL`; instance `status='running'`; `step_started` event | Audit on failure paths only | A crash after this tx leaves `running` + lease → §7 | Locking a `waiting`/`completed`/`state-check` node → refused by the next-step scan (advance never selects them) |
-| S-3 | `running` → `completed` | Action returns `Completed` | Action executed without error | UPDATE row: `status='completed'`, lease cleared, `output_ref=<detail ≤4000 chars, secret-scanned>` (NEW: scan + cap); parent position advanced; `executed_steps` incremented; snapshot; `step_completed` event — one tx | Audit `workflow.step.completed` | Crash before this tx → node stays `running` → `state-check` | — |
+| S-2 | `pending`/`failed` → `running` | Advance locks the node | Node is next; if `failed`, `attempt < max_attempts` and `now >= next_attempt_at`; lease unheld or expired | **Conditional claim (R1 — replaces the R0 unconditional lock UPDATE, which had no `WHERE` status guard, `workflow.rs:2403-2420`):** `UPDATE workflow_exec_nodes SET status='running', locked_by=:owner_token, lease_expires_at=:now+300s, fence_generation=:current_instance_generation WHERE id=:node AND status IN ('pending','failed') AND (locked_by IS NULL OR lease_expires_at < :now)`; `attempt=attempt+1`, `idempotency_key="wf-step:{instance}:{step}:{attempt}"` (per-attempt, existing scheme; Gate 2 adds a stable logical-operation key), `error_code=NULL`; instance `status='running'`; `step_started` event. `locked_by` is the engine's owner token (UUID minted per `Engine::open`, persisted in settings) — NOT the static string `"system:workflow"`. **0 rows matched → the node is owned by another live process → abort the advance (do not force the lock).** Generation bumps ONLY on ownership change (claim by a different token), NEVER on renewal | Audit on failure paths only | A crash after this tx leaves `running` + lease → §7 | Locking a `waiting`/`completed`/`state-check` node → refused by the next-step scan (advance never selects them); a claim matching 0 rows → abort, never forced |
+| S-3 | `running` → `completed` | Action returns `Completed` | Action executed without error | **Conditional outcome write (R1):** `UPDATE workflow_exec_nodes SET status='completed', locked_by=NULL, lease_expires_at=NULL, output_ref=<detail ≤4000 chars, secret-scanned> (NEW: scan + cap) ... WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; parent position advanced; `executed_steps` incremented; snapshot; `step_completed` event — one tx. **0 rows matched → `STALE_FENCE_REJECTED`: do NOT retry the write, do NOT re-execute the action; audit; return an error** (the lock was reclaimed meanwhile — the effect is uncertain → `state-check` + Gate 2 reconciliation) | Audit `workflow.step.completed` | Crash before this tx → node stays `running` → `state-check` | Stale fence (0 rows) → `STALE_FENCE_REJECTED`, never retried or forced (§8) |
 | S-4 | `running` → `waiting` | Action returns `Waiting` | Kind is `timer`/`signal`/`window`/`approval` | Timer row if timer/window (same tx); node `waiting`, lease cleared; instance `waiting`; `waiting` event | Audit as S-3 | Waiting nodes have no lease, so recovery leaves them untouched | — |
-| S-5 | `running` → `failed` (retryable) | Action returns `Failed{retryable:true}` | `attempt < max_attempts` | UPDATE row: `status='failed'`, `next_attempt_at=now+2^(attempt-1)s` (cap 60 s), `error_code`; `step_failed` + `step_retried` events | Audit `workflow.step.failed` with code + message (message gated by the audit boundary) | Retry happens only on a later explicit advance; no auto-drive | Non-retryable error codes (`ValidationFailed`, `PermissionDenied`, `UnsupportedCapability`, `Conflict`) never take this transition |
-| S-6 | `running` → `failed` (terminal) | Action returns `Failed{retryable:false}` or attempts exhausted | — | UPDATE row: `status='failed'`, `error_code`; `step_failed` event; then §1 I-6 | Audit as S-5 | Terminal for the node; the instance fails (compensation first) | — |
+| S-5 | `running` → `failed` (retryable) | Action returns `Failed{retryable:true}` | `attempt < max_attempts` | **Conditional outcome write (R1), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, next_attempt_at=now+2^(attempt-1)s` (cap 60 s), `error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; `step_failed` + `step_retried` events. **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error)** | Audit `workflow.step.failed` with code + message (message gated by the audit boundary) | Retry happens only on a later explicit advance; no auto-drive | Non-retryable error codes (`ValidationFailed`, `PermissionDenied`, `UnsupportedCapability`, `Conflict`) never take this transition; stale fence → `STALE_FENCE_REJECTED` |
+| S-6 | `running` → `failed` (terminal) | Action returns `Failed{retryable:false}` or attempts exhausted | — | **Conditional outcome write (R1), same pattern as S-3:** `UPDATE ... SET status='failed', locked_by=NULL, lease_expires_at=NULL, error_code` ... `WHERE id=:node AND locked_by=:mine AND fence_generation=:gen`; `step_failed` event; then §1 I-6 (failed FIRST, then post-terminal compensation). **0 rows → `STALE_FENCE_REJECTED` (no retry, no re-execution, audit, error); the instance does NOT fail on a stale fence** | Audit as S-5 | Terminal for the node; the instance fails (failed-first, then compensation — §1 I-6) | Stale fence → `STALE_FENCE_REJECTED`; the instance must not be failed by an executor that no longer owns the node |
 | S-7 | `running` → `state-check` | Startup recovery | Lease expired or absent | UPDATE row: `status='state-check'`, lease cleared; `uncertainNodes` appended; `resumed_after_restart` event | Audit `workflow.instance.resumed_after_restart` | Never auto-retried; only `checkStep` resolves it | A live lease is never pre-empted |
 | S-8 | `state-check` → `completed` / `failed` / `pending` | `workflow.checkStep` | See §1 I-9/I-10 | As §1 I-9/I-10 | Audit `workflow.step.check` | `completed` asserts the effect landed (operator's assertion, recorded with the operator's id); `retry` asserts re-execution is safe | Outcome outside {`completed`,`failed`,`retry`} → `VALIDATION_FAILED` |
 | S-9 | `waiting` → `completed` | Wait resolved (§1 I-3) | Signal name / timer / decision matches the waiting node | Node `completed` with `output_ref` detail; `signal_received` / `timer_fired` event; advance resumes | Audit per resolver | A wait resolved after its instance was cancelled is ignored (node already `cancelled`) | Resolving a node that is not `waiting` → `VALIDATION_FAILED` |
@@ -135,6 +170,21 @@ from local state alone: whether the external effect landed is knowable only
 by asking the external system (Gate 2 reconciliation) or the operator
 (`checkStep`). The state machine makes that ignorance explicit instead of
 guessing.
+
+**Fencing (R1):** every lock claim and every outcome write is conditional
+on ownership (S-2/S-3/S-5/S-6). A completion write matching 0 rows is
+`STALE_FENCE_REJECTED` — an invalid transition, never retried, never
+forced, never re-executed; it is audited and returns an error. The 300 s
+lease bounds the *lock*, not the call: a long-running action is never
+killed; the post-call conditional write decides, and if the lock was
+reclaimed meanwhile the write is rejected and the effect is uncertain →
+`state-check` + Gate 2 reconciliation. Lease renewal is owner-only and
+never bumps the generation (generation bumps only on ownership change —
+see §8). Leases are NOT released on clean shutdown (single expiry
+mechanism). Verified gap (not resolved by this revision): `checkStep`
+never removes the key from `uncertainSteps` in the current code, so the
+I-9/S-8 "entry removed" write is a design requirement, not verified
+behaviour.
 
 ## 3. Container lifecycle (condition / loop / parallel / sequential root)
 
@@ -250,38 +300,87 @@ not a container: `pending → running → completed` in one advance step, with
 the assignment recorded as a variable binding in the instance's variable
 scope (doc C §5) — it has no children and no waiting state.
 
-## 6. Compensation lifecycle
+## 6. Compensation lifecycle (REWRITTEN — R1)
 
-Compensation is a separate execution phase with its own position pointer
-(doc A §4.6), recorded on the instance row (`compensation_phase`,
+Compensation is a **post-terminal** execution phase with its own position
+pointer (doc A §4.6), recorded on the instance row (`compensation_phase`,
 `compensation_position`) and executed with ordinary node rows namespaced
-under the path `compensation.<key>`.
+under the path `compensation.<key>`. **Order (R1, deliberate change from
+today's code and correction of the R0 self-contradiction): the instance
+transitions to `failed` FIRST — one tx setting `status='failed'` +
+`compensation_phase='running'` + the `failed` event (§1 I-6) — and
+compensation then executes afterwards.** Today `fail_instance`
+(`workflow.rs:2234-2267`) runs compensation first and only then sets the
+instance `failed`, with no node rows for compensation steps, so a crash
+mid-compensation leaves the instance `running` with an exhausted failed
+step and no record of which compensation steps ran — the limbo that I-11
+closes. Cancel never runs compensation today, and that stays true: cancel
+refuses terminal instances, so it can never interrupt post-terminal
+compensation.
 
 | State | Meaning | Transitions |
 |---|---|---|
-| `not_started` | Instance has not failed, or failed with an empty compensation list | → `running` (instance fails with non-empty compensation) |
-| `running` | Compensation steps executing in order | → `completed` (all steps `completed`), → `partial` (a step `failed` or refused — recorded, never silent), → `cancelled` (instance cancelled mid-compensation — terminal, phase ends `partial`) |
+| `not_started` | Instance has not failed, or failed with an empty compensation list | → `running` (instance fails with a non-empty compensation list — the I-6 tx sets the phase directly) |
+| `pending` | Failure occurred but compensation has not begun (discovered limbo: instance `running` + exhausted failed step + no failed transition — recovery completed the failure handling via I-11) | → `running` (via `workflow.resume_compensation`); → `abandoned` (via `workflow.abandon_compensation`, I-12) |
+| `running` | Compensation steps executing in compensation-list declaration order (author-controlled) | → `completed` (all steps `completed`), → `partial` (≥1 step `failed`/refused — recorded, never silent), → `failed` (the phase itself could not run — definition unavailable, `DEFINITION_UNAVAILABLE`), → `needs_intervention` (recovery found an inconsistency it cannot resume automatically, e.g. a compensation node is `state-check` or the definition is missing), → `abandoned` (via `workflow.abandon_compensation`, I-12) |
 | `completed` | Every compensation step completed | Terminal; instance status is still `failed` |
 | `partial` | ≥1 compensation step failed/refused; the rest completed | Terminal; instance status is still `failed`; `failedSteps` recorded |
 | `failed` | The compensation phase itself could not run (e.g. definition version unavailable) | Terminal; instance status is still `failed` |
+| `needs_intervention` | Recovery found an inconsistency it cannot resume automatically | → `running` (via `workflow.resume_compensation` after the operator resolves the blocker), → `abandoned` (via `workflow.abandon_compensation`, I-12) |
+| `abandoned` | Operator abandoned compensation via `workflow.abandon_compensation` (I-12) or via cancel of a limbo instance (I-7) | Terminal; instance status is still `failed` |
 
 Rules: compensation steps are ordinary action nodes with node rows (NEW —
-today they have none, §A2.5). A crash mid-compensation resumes from
-`compensation_position` (the first uncompleted compensation step). A
-compensation step that is `state-check` after a crash is resolved by the
-same `checkStep` path. Compensation never changes the instance's terminal
+today they have none, §A2.5), one row per step under
+`compensation.<key>`, executed in declaration order. `describe` shows the
+phase + position + per-step rows. A crash mid-compensation resumes from
+`compensation_position` (the first uncompleted compensation step) via
+`workflow.resume_compensation` (NEW proposed RPC, `workflow:manage`).
+A compensation step that is `state-check` after a crash is resolved by
+the same `checkStep` path. **A compensation step returning `Waiting` is
+NOT counted as completed: its node goes `waiting`, the phase stays
+`running`, and the normal wait mechanism applies** — correcting today's
+behaviour, where a `Waiting` return is counted as completed and the wait
+is never honoured. Corrupt/unparseable definition at fail time → phase
+`failed` with `DEFINITION_UNAVAILABLE`, never silent empty compensation
+(today `parse_steps_json(...).unwrap_or_default()` silently yields an
+empty list). `molecule.workflow.step_compensated` is emitted per
+compensation step completion (the event type is registered today but
+never emitted). Compensation never changes the instance's terminal
 status: the instance is `failed` regardless of compensation outcome.
+
+**Removed (R1):** the R0 transition `running → cancelled` ("instance
+cancelled mid-compensation — terminal, phase ends `partial`") is
+**unreachable and deleted**. Cancel refuses terminal instances, and
+compensation now runs post-terminal, so no cancel can ever land
+mid-compensation. Abandonment of compensation is via
+`workflow.abandon_compensation` (I-12), not via cancel.
 
 ## 7. Recovery lifecycle (summary — full algorithm in doc D)
 
 | State | Meaning | Transitions |
 |---|---|---|
-| `idle` | Engine running normally; no recovery in progress | → `scanning` (engine startup, after migrations) |
+| `idle` | Engine running normally; no recovery in progress | → `scanning` (engine startup, after migrations) or → `maintaining` (maintenance tick, or `workflow.recover` RPC) |
+| `maintaining` | **Maintenance tick pass (NEW, R1):** the Electron-main lifecycle coordinator ticks every 60 s while the app is open and the engine is healthy, with an in-flight guard (skip if the previous tick has not returned), stopped on before-quit, calling the NEW proposed RPC `workflow.recover` (`workflow:manage`); also entered by an on-demand `workflow.recover` RPC. Runs the SAME `recover_instances` algorithm as startup recovery (quarantine + classify only, never advance — see below) | → `idle` (pass complete) or → `failed` (pass failure — logged + audited, retried next tick, engine keeps running) |
 | `scanning` | Reading non-terminal instances and their nodes | → `quarantining` (stale leases found) or → `idle` (nothing to do) |
 | `quarantining` | Marking stale nodes `state-check`, appending `uncertainNodes`, emitting `resumed_after_restart` — one tx per instance | → `awaiting_operator` (uncertain nodes exist) or → `resuming` (no uncertain nodes) |
 | `awaiting_operator` | Uncertain nodes wait for `checkStep` (or Gate 2 reconciliation) | → `resuming` (all uncertain nodes resolved) |
 | `resuming` | Safe instances re-driven via `advance_instance` (on the next authorized invocation — NOT automatically at startup, doc D §2) | → `idle` |
-| `failed` | Recovery itself failed | Engine startup aborts (existing rule); operator intervention required; no instance is advanced |
+| `failed` | Recovery itself failed | Startup recovery: engine startup aborts (existing rule); operator intervention required; no instance is advanced. Maintenance recovery: logged + audited, retried next tick, engine keeps running |
+
+**One algorithm, three invocation paths (R1):** startup recovery inside
+`Engine::open`, maintenance recovery (60 s tick / `workflow.recover`
+RPC), and on-demand `workflow.recover` all run the SAME
+`recover_instances` algorithm — quarantine + classify only, never
+advance, never fire timers, never dispatch the outbox — with different
+failure handling: a startup failure aborts startup; a maintenance failure
+is logged + audited and retried next tick. While the app is closed
+nothing runs; startup recovery catches it at next start. (Today there is
+no `wait_approval` concept, no lease renewal anywhere, and the only
+lease-expiry comparison is `restart_recovery` at startup — `processTimers`
+and outbox dispatch are manual UI-button RPCs only, and the only periodic
+code is Electron's 30 s `app.ping` heartbeat, which never calls
+`processTimers`. The maintenance tick is therefore NEW, not a description
+of current behaviour.)
 
 ## 8. Invalid transitions — general rules
 
@@ -303,3 +402,28 @@ status: the instance is `failed` regardless of compensation outcome.
    the `UNIQUE (instance_id, node_path)` constraint and the lock-claim
    predicate (`WHERE status IN ('pending','failed') AND lease expired or
    unowned`) are defence in depth for a future multi-process deployment.
+   **Fencing (R1):** the owner token is a UUID minted per `Engine::open`
+   and persisted in settings; node `locked_by` is that token, never the
+   static `"system:workflow"`. Instance rows carry `owner_token`,
+   `owner_generation` (`INTEGER NOT NULL DEFAULT 0`) and
+   `instance_lease_expires_at`; node rows carry `fence_generation`
+   (`INTEGER NOT NULL DEFAULT 0`, the instance generation under which the
+   node was locked). **Generation bumps ONLY on ownership change** (claim
+   by a different token), NEVER on renewal. Atomic instance claim:
+   `UPDATE workflow_instances SET owner_token=:new,
+   owner_generation=owner_generation+1,
+   instance_lease_expires_at=:now+300 WHERE id=:id AND (owner_token IS
+   NULL OR instance_lease_expires_at < :now OR owner_token=:new)`; 0 rows
+   → owned by another live process → skip. Renewal (owner only, no
+   generation bump): `UPDATE ... SET instance_lease_expires_at=:now+300
+   WHERE id=:id AND owner_token=:mine`. Node claim and every outcome write
+   are conditional on `locked_by` + `fence_generation` (S-2/S-3/S-5/S-6).
+7. **A stale executor cannot commit.** A completion (or waiting/failed)
+   write matching 0 rows is `STALE_FENCE_REJECTED`: it is refused with an
+   error, audited, and is **never retried, never forced, and never
+   re-executed** — the effect is uncertain and goes to `state-check` +
+   Gate 2 reconciliation. A stale fence is an invalid transition, not a
+   retryable failure.
+8. The 300 s lease bounds the lock, not the call; a long-running action is
+   never killed. Leases are NOT released on clean shutdown (single expiry
+   mechanism).
