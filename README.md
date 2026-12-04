@@ -193,8 +193,8 @@ management screens wired to the engine over stdio JSON-RPC.
   AAA Policy Editor, Approvals (request/approve/reject with required
   reason; self-approval refused by the engine and disabled in the UI),
   TACACS+/RADIUS config + clients + groups + accounting, Accounting,
-  Access Decisions, Security Events (read-only — no acknowledge method
-  exists), Secrets metadata (values never displayed after save; rotate
+  Access Decisions, Security Events (acknowledgeable —
+  `aaa.securityEvents.acknowledge`), Secrets metadata (values never displayed after save; rotate
   is engine-generated and shown exactly once), Settings, Health (real
   engine state), Overview (real values, resilient per-section loading —
   a section the current role cannot read shows Unavailable instead of
@@ -2582,7 +2582,9 @@ and password-recovery flow (no engine endpoint — features needing
 design decisions); A-D1 adjacent hazard — removing the Admin *role*
 from the last admin via `users.update` is not guarded (only status
 changes are); `auth.me` still not implemented; no `users.delete`;
-no per-user MFA enroll/reset; no security-event acknowledge; policy/
+no per-user MFA enroll/reset; no security-event acknowledge (Step 13,
+2026-12-01: CLOSED — `aaa.securityEvents.acknowledge` implemented);
+policy/
 config "proposed defaults" vs blank fields; packaging tool still
 unchosen; PyO3 deferred (stdio JSON-RPC Python client instead).
 
