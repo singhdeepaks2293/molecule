@@ -30,8 +30,10 @@ import {
   decodeEvidenceChunk,
   failureKindLabel,
   isRelayJobCancellable,
+  isRelayJobRejected,
   jobStateLabel,
   newIdempotencyKey,
+  rejectionLabel,
   rolloutStageLabel,
   runtimeStateExplanation,
   runtimeStateLabel,
@@ -523,7 +525,15 @@ export function RelayPage() {
 
   if (loading) return <LoadingState label="Loading relay state…" />;
 
-  const filteredJobs = jobStateFilter ? jobs.filter((j) => j.state === jobStateFilter) : jobs;
+  // The "rejected" filter is a COMPUTED pseudo-state (issue
+  // #16): the engine never stores "rejected" as a job state
+  // (D3 — stored status stays "closed"), so a rejected job is
+  // one whose failureCode is in the rejection-code set.
+  const filteredJobs = jobStateFilter
+    ? jobStateFilter === "rejected"
+      ? jobs.filter((j) => isRelayJobRejected(j))
+      : jobs.filter((j) => j.state === jobStateFilter)
+    : jobs;
 
   const jobColumns: Column<RelayJob>[] = [
     {
@@ -963,9 +973,22 @@ export function RelayPage() {
                 </dd>
                 <dt>Failure</dt>
                 <dd>
-                  {jobDetail.job.failureKind
-                    ? `${failureKindLabel(jobDetail.job.failureKind)}${jobDetail.job.failureCode ? ` (${jobDetail.job.failureCode})` : ""}`
-                    : "—"}
+                  {jobDetail.job.rejection ? (
+                    <>
+                      {jobDetail.job.rejection.message}{" "}
+                      <span className="form-note">
+                        rejected before target execution — {jobDetail.job.rejection.stage} ·{" "}
+                        {rejectionLabel(jobDetail.job.rejection.checkId)} ·{" "}
+                        {jobDetail.job.rejection.checkId} ·{" "}
+                        {jobDetail.job.rejection.failureCode}
+                        {jobDetail.job.rejection.redispatched ? " · re-dispatched" : ""}
+                      </span>
+                    </>
+                  ) : jobDetail.job.failureKind ? (
+                    `${failureKindLabel(jobDetail.job.failureKind)}${jobDetail.job.failureCode ? ` (${jobDetail.job.failureCode})` : ""}`
+                  ) : (
+                    "—"
+                  )}
                 </dd>
                 <dt>Created</dt>
                 <dd>{formatDateTime(jobDetail.job.createdAt)}</dd>
@@ -997,13 +1020,13 @@ export function RelayPage() {
                       header: "CI",
                       render: (t) => <code>{t.ciId}</code>,
                     },
-                    { key: "status", header: "Status", render: (t) => t.status },
+                    { key: "status", header: "Status", render: (t) => (t.status === "rejected" ? "Rejected" : t.status) },
                     {
                       key: "failure",
                       header: "Failure",
                       render: (t) =>
                         t.failureKind
-                          ? `${failureKindLabel(t.failureKind)}${t.failureCode ? ` (${t.failureCode})` : ""}`
+                          ? `${failureKindLabel(t.failureKind)}${t.failureCode ? ` (${t.failureCode})` : ""}${t.status === "rejected" && t.details?.checkId ? ` · ${t.details.checkId}` : ""}`
                           : "—",
                     },
                     {

@@ -129,3 +129,20 @@ def test_validate_job_message_refuses_absurd_max_targets():
     job = make_job(limits={"maxTargets": 500})
     ok, reason, _details = validate_job_message(job)
     assert not ok and reason == "over-limit"
+
+
+def test_fortios_check_five_refusal_carries_platform():
+    # §9.1 item 7 (issue #16): a FortiOS target asked for a
+    # capability outside the worker's FortiOS set is refused at
+    # check 5 with details.platform == "fortios" — and no driver
+    # is built (no device contact).
+    factory = FakeDriverFactory(outputs=fake_outputs_for("config.fetch"))
+    worker, _stdin, stdout, stderr = make_worker(factory=factory)
+    job = make_job(envelope=make_envelope(capability="config.apply"))
+    job["endpoint"] = dict(job["endpoint"])
+    job["endpoint"]["platform"] = "fortios"
+    result, _m = run_job_through_worker(worker, stdout, job)
+    assert result["status"] == "rejected"
+    assert result["reason"] == "unsupported-capability"
+    assert result["details"] == {"platform": "fortios"}
+    assert factory.drivers == []

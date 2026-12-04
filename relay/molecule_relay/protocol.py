@@ -40,6 +40,19 @@ PROGRESS_PHASES = ("connecting", "running", "uploading-evidence")
 
 RESULT_STATUSES = ("completed", "failed", "rejected")
 
+# Rejection details bound (issue #16, plan §3.2 rule 3): the
+# canonical bytes of a rejected result's `details` must fit in
+# this. Mirrors the Rust MAX_REJECTION_DETAILS_BYTES.
+MAX_REJECTION_DETAILS_BYTES = 4 * 1024
+
+# Correlation (issue #16, plan §3.4): `dispatchId` is a REQUIRED
+# field of every `result` message — a UUID v4 minted by the engine
+# per target dispatch, carried inside the signed envelope, and
+# echoed verbatim by the worker into every result for that
+# dispatch (completed, failed, rejected). A result without it is
+# malformed to the engine; a result carrying a different id is a
+# stale/duplicate/late result and is ignored.
+
 # The six engine-defined failure kinds (Relay Design §9 / Change doc).
 FAILURE_KINDS = (
     "connectivity",

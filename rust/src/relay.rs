@@ -135,6 +135,24 @@ pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
 ];
 pub const MAX_ADVERTISEMENT_BYTES: usize = 4096;
 
+/// Rejection validation (issue #16, plan §3): the engine validates
+/// every worker `rejected` result against this closed vocabulary
+/// (`validate_rejection`, below). The worker's kebab reason key is
+/// preserved in `rejection.reasonKey` / per-target
+/// `details.reasonKey`, but the engine-owned failure code comes
+/// from the mapping table — never the worker's raw text.
+pub const MAX_REJECTION_DETAILS_BYTES: usize = 4096;
+pub const KNOWN_REJECTION_REASONS: &[&str] = &[
+    "bad-signature",
+    "expired",
+    "nonce-replay",
+    "wrong-relay-group",
+    "unsupported-capability",
+    "plan-unexpected",
+    "plan-required",
+    "malformed-envelope",
+];
+
 /// The local worker's `relays` row (issue #21): a fixed id, so
 /// `relay.node.get` can address it without knowing a launch. It can
 /// never collide with a registered node id (`new_id("node")` is
@@ -225,6 +243,316 @@ pub fn validate_advertisement(v: &Value) -> Result<AdvertisedCapabilities, Strin
     Ok(AdvertisedCapabilities {
         worker_version,
         capabilities,
+    })
+}
+
+/// Worker reason -> (check id, engine failure code, safe UI
+/// message) (issue #16, plan §3.5). The safe message is a fixed
+/// engine string keyed by code — no worker free text reaches the
+/// UI. `CAPABILITY_NOT_SUPPORTED` is reused (not new): it is the
+/// code the unreachable `not-supported` per-target branch already
+/// produces, so the check-5 refusal and that path converge on one
+/// code, distinguished by reason key + check id in `details`.
+/// `malformed-envelope` maps to the fixed structural
+/// `envelope_check_0`: a malformed envelope fails required-field /
+/// shape validation before any numbered check runs, so no check
+/// number can be derived from it.
+fn rejection_mapping(reason: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match reason {
+        "bad-signature" => (
+            "envelope_check_1",
+            "ENVELOPE_BAD_SIGNATURE",
+            "The job was rejected because its authentication signature did not verify.",
+        ),
+        "expired" => (
+            "envelope_check_2",
+            "ENVELOPE_EXPIRED",
+            "The job was rejected because it arrived after its expiry time.",
+        ),
+        "nonce-replay" => (
+            "envelope_check_3",
+            "ENVELOPE_NONCE_REPLAY",
+            "The job was rejected because the worker had already accepted this job.",
+        ),
+        "wrong-relay-group" => (
+            "envelope_check_4",
+            "ENVELOPE_WRONG_GROUP",
+            "The job was rejected because it was addressed to a different relay group.",
+        ),
+        "unsupported-capability" => (
+            "envelope_check_5",
+            "CAPABILITY_NOT_SUPPORTED",
+            "The worker does not support this capability on this platform.",
+        ),
+        "plan-unexpected" => (
+            "envelope_check_6",
+            "ENVELOPE_PLAN_UNEXPECTED",
+            "The job was rejected because it carried a check plan for a capability that takes none.",
+        ),
+        "plan-required" => (
+            "envelope_check_6",
+            "ENVELOPE_PLAN_REQUIRED",
+            "The job was rejected because it did not carry the check plan this capability requires.",
+        ),
+        "malformed-envelope" => (
+            "envelope_check_0",
+            "ENVELOPE_MALFORMED",
+            "The job was rejected because its envelope was malformed.",
+        ),
+        _ => return None,
+    })
+}
+
+/// Display name for a known Relay platform, for the
+/// engine-composed rejection message. Only known platforms get a
+/// name (from this fixed table, never from worker text): the
+/// check-5 message names the platform ("…does not support this
+/// capability on FortiOS."), the other messages do not.
+fn platform_display_name(platform: &str) -> Option<&'static str> {
+    match platform {
+        "ios-xe" => Some("IOS-XE"),
+        "eos" => Some("EOS"),
+        "fortios" => Some("FortiOS"),
+        _ => None,
+    }
+}
+
+/// A validated worker rejection (issue #16, plan §3.2): the
+/// normalized, engine-constructed form. Never the worker's raw
+/// `details` object. (The validated platform is used inside
+/// `validate_rejection` to compose the safe message; it is not
+/// carried on the struct — no consumer reads it, and the stored
+/// shapes (§3.6, §5.2) have no platform field.)
+struct ValidatedRejection {
+    reason: String,
+    check_id: String,
+    stage: &'static str,
+    offending_field: Option<String>,
+    failure_code: String,
+    message: String,
+}
+
+/// True when `s` parses as a UUID version 4 (the dispatchId
+/// shape: `crypto::new_uuid()` mints v4).
+fn is_uuid_v4(s: &str) -> bool {
+    match uuid::Uuid::parse_str(s) {
+        Ok(u) => u.get_version_num() == 4,
+        Err(_) => false,
+    }
+}
+
+/// Validate a worker `rejected` result (issue #16, plan §3.2 —
+/// the eleven rules, modelled on `validate_advertisement`).
+/// Runs only after `run_job` verified the result signature and
+/// matched `jobId` + `dispatchId` (the signature is the trust
+/// root; this is the schema gate). Returns the normalized
+/// rejection, or a fixed failure reason (never worker text).
+///
+/// Rules 7/8/10 (job correlation, launch key, HMAC) are already
+/// enforced by `run_job` before this is called; rule 7 is
+/// re-checked here as defense in depth. Rules 9/11 (lifecycle
+/// eligibility, duplicate/late) are enforced by `run_job`'s
+/// dispatchId matching (§6.3): by the time a rejection reaches
+/// evaluation, its dispatch is live and its id is the awaited
+/// one.
+fn validate_rejection(result: &Value, job: &JobRow) -> Result<ValidatedRejection, String> {
+    // Rule 1 — schema/version: kind, protocol, required fields,
+    // dispatchId is a UUID v4, seq is a positive integer,
+    // startedAt/finishedAt are well-formed ISO-8601.
+    if result.get("kind").and_then(|v| v.as_str()) != Some("result") {
+        return Err("rejection is not a result message".to_string());
+    }
+    if result.get("protocol").and_then(|v| v.as_str()) != Some("molecule.relay/1") {
+        return Err("rejection protocol is not molecule.relay/1".to_string());
+    }
+    for field in [
+        "jobId",
+        "seq",
+        "dispatchId",
+        "status",
+        "reason",
+        "startedAt",
+        "finishedAt",
+    ] {
+        if result.get(field).is_none() {
+            return Err(format!("rejection is missing required field {field}"));
+        }
+    }
+    if !result
+        .get("seq")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|n| n >= 1)
+    {
+        return Err("rejection seq is not a positive integer".to_string());
+    }
+    let dispatch_id = result
+        .get("dispatchId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !is_uuid_v4(dispatch_id) {
+        return Err("rejection dispatchId is not a UUID v4".to_string());
+    }
+    for field in ["startedAt", "finishedAt"] {
+        let s = result.get(field).and_then(|v| v.as_str()).unwrap_or("");
+        if parse_rfc3339(s).is_none() {
+            return Err(format!(
+                "rejection {field} is not a well-formed ISO-8601 timestamp"
+            ));
+        }
+    }
+    // Rule 2 — message type / status: this validator only runs on
+    // the rejected branch.
+    if result.get("status").and_then(|v| v.as_str()) != Some("rejected") {
+        return Err("rejection status is not \"rejected\"".to_string());
+    }
+    // Rule 7 — job correlation (defense in depth; run_job already
+    // enforced it before returning the result).
+    if result.get("jobId").and_then(|v| v.as_str()) != Some(job.id.as_str()) {
+        return Err("rejection names a different jobId".to_string());
+    }
+    // Rule 3 — bounded size: the canonical bytes of `details`.
+    let details = result.get("details").cloned().unwrap_or(json!({}));
+    if !details.is_object() {
+        return Err("rejection details is not an object".to_string());
+    }
+    let details_bytes = serde_json::to_string(&details).unwrap_or_default().len();
+    if details_bytes > MAX_REJECTION_DETAILS_BYTES {
+        return Err(format!(
+            "rejection details exceed the {MAX_REJECTION_DETAILS_BYTES}-byte cap ({details_bytes} bytes)"
+        ));
+    }
+    // Rule 4 — known code vocabulary.
+    let reason = result.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    if !KNOWN_REJECTION_REASONS.contains(&reason) {
+        return Err("rejection failed validation: unknown reason".to_string());
+    }
+    // Rule 5 — check id from the fixed reason table (the worker
+    // never sends a check id; the engine derives it).
+    let (check_id, failure_code, base_message) = rejection_mapping(reason)
+        .ok_or_else(|| "rejection failed validation: unknown reason".to_string())?;
+    // Rule 6 — no prohibited content. The worker's `_new_result`
+    // shape carries failureKind/failureCode/capabilityResults/
+    // evidenceRefs as null/empty on every result, so "absent"
+    // means absent-or-null-or-empty here: a non-null code, a
+    // non-empty summary, or any capability result on a rejected
+    // result is a schema violation.
+    for field in [
+        "capabilityResults",
+        "evidenceRefs",
+        "facts",
+        "failureKind",
+        "failureCode",
+        "summary",
+        "offendingValue",
+        "rawEnvelope",
+        "targetList",
+    ] {
+        if let Some(v) = result.get(field) {
+            let prohibited = match v {
+                Value::Null => false,
+                Value::Array(a) => !a.is_empty(),
+                _ => true,
+            };
+            if prohibited {
+                return Err(format!("rejection carries prohibited field {field}"));
+            }
+        }
+    }
+    // No key containing password/secret/token/key/sig except `sig`
+    // itself — in the result's top-level keys or the details keys.
+    // (`dispatchId` carries no banned substring; `sig` is the one
+    // allowed key.)
+    const BANNED_KEY_SUBSTRINGS: &[&str] = &["password", "secret", "token", "key", "sig"];
+    let check_keys = |keys: &[String]| -> Result<(), String> {
+        for k in keys {
+            let lower = k.to_ascii_lowercase();
+            if lower == "sig" {
+                continue;
+            }
+            if BANNED_KEY_SUBSTRINGS.iter().any(|b| lower.contains(b)) {
+                return Err(format!("rejection carries prohibited key {k}"));
+            }
+        }
+        Ok(())
+    };
+    if let Some(obj) = result.as_object() {
+        check_keys(&obj.keys().cloned().collect::<Vec<_>>())?;
+    }
+    if let Some(obj) = details.as_object() {
+        check_keys(&obj.keys().cloned().collect::<Vec<_>>())?;
+    }
+    // Details are the validator's notes only: `missingField`
+    // and/or `platform`. Any other key is out of contract.
+    // Values are strings; `platform` is bounded to 64 chars and
+    // every other value to 256.
+    let mut offending_field: Option<String> = None;
+    let mut platform: Option<String> = None;
+    if let Some(obj) = details.as_object() {
+        for (k, v) in obj {
+            if k != "missingField" && k != "platform" {
+                return Err(format!("rejection details carry unknown key {k}"));
+            }
+            let s = match v.as_str() {
+                Some(s) => s,
+                None => {
+                    return Err(format!("rejection details value for {k} is not a string"));
+                }
+            };
+            let cap = if k == "platform" { 64 } else { 256 };
+            if s.len() > cap {
+                return Err(format!(
+                    "rejection details value for {k} exceeds {cap} chars"
+                ));
+            }
+        }
+        if let Some(mf) = obj.get("missingField").and_then(|v| v.as_str()) {
+            if mf.len() > 64
+                || !mf
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                return Err(
+                    "rejection offending field name is not a bounded field name".to_string()
+                );
+            }
+            offending_field = Some(mf.to_string());
+        }
+        if let Some(p) = obj.get("platform").and_then(|v| v.as_str()) {
+            if offending_field.is_none() {
+                offending_field = Some("platform".to_string());
+            }
+            // A platform outside the known set is dropped, not a
+            // validation failure: the engine dispatches
+            // inventory.collect with platform "unknown" and the
+            // worker echoes it — the rejection is still valid,
+            // just without a display name.
+            if platform_display_name(p).is_some() {
+                platform = Some(p.to_string());
+            }
+        }
+    }
+    // The safe message: the fixed table string. For the check-5
+    // message the known platform replaces "on this platform"
+    // ("…does not support this capability on FortiOS."); the
+    // other messages name no platform.
+    let message = if reason == "unsupported-capability" {
+        match &platform {
+            Some(p) => format!(
+                "The worker does not support this capability on {}.",
+                platform_display_name(p).unwrap_or(p.as_str())
+            ),
+            None => base_message.to_string(),
+        }
+    } else {
+        base_message.to_string()
+    };
+    Ok(ValidatedRejection {
+        reason: reason.to_string(),
+        check_id: check_id.to_string(),
+        stage: "envelope_validation",
+        offending_field,
+        failure_code: failure_code.to_string(),
+        message,
     })
 }
 pub const MAX_TARGETS_PER_JOB: usize = 20;
@@ -814,6 +1142,10 @@ pub struct RelaySupervisor {
     healthy_since: Option<Instant>,
     cached_resolution: Option<Result<RuntimeResolution, RuntimeProblem>>,
     unavailable_emitted: bool,
+    /// Stale/duplicate/late results ignored by `run_job`'s
+    /// dispatchId matching (issue #16, plan §6.3) — in-memory,
+    /// surfaced in `relay.health` as `staleResultsIgnored`.
+    stale_results_ignored: u64,
 }
 
 impl Default for RelaySupervisor {
@@ -831,6 +1163,7 @@ impl RelaySupervisor {
             healthy_since: None,
             cached_resolution: None,
             unavailable_emitted: false,
+            stale_results_ignored: 0,
         }
     }
 
@@ -1032,6 +1365,9 @@ impl RelaySupervisor {
                 "capabilities": advertised,
                 "advertisementError": advertised_error.map(Value::String).unwrap_or(Value::Null),
             },
+            // Stale/duplicate/late results ignored by `run_job`'s
+            // dispatchId matching (issue #16, plan §6.3).
+            "staleResultsIgnored": self.stale_results_ignored,
             "schemaVersion": engine.schema_version,
         })
     }
@@ -1526,8 +1862,11 @@ impl RelayChild {
 
 /// Outcome of one synchronous job run against the worker.
 pub enum JobRunOutcome {
-    /// A verified result arrived (signature + jobId checked).
-    Result { result: Value },
+    /// A verified result arrived (signature + jobId + dispatchId
+    /// checked). `redispatched` is true when the accepted result
+    /// answers the ack-timeout re-dispatch, not the first dispatch
+    /// (issue #16, plan §3.6).
+    Result { result: Value, redispatched: bool },
     /// The worker never acknowledged within 20 s, even after one
     /// re-dispatch: the job expires (design §6).
     AckTimeout,
@@ -1542,20 +1881,48 @@ pub enum JobRunOutcome {
     Malformed(String),
 }
 
+/// Rebuild a signed job line with a fresh dispatchId (issue #16,
+/// plan §3.4): the per-attempt dispatchId lives inside the signed
+/// envelope, so a re-dispatch re-signs the envelope with the
+/// per-launch key. Returns None if the line does not parse (the
+/// caller fails closed — the line was just built by
+/// `build_job_message`, so this is unreachable in practice).
+fn rebuild_job_line_with_dispatch_id(
+    job_line: &str,
+    dispatch_id: &str,
+    key: &[u8],
+) -> Option<String> {
+    let mut msg: Value = serde_json::from_str(job_line).ok()?;
+    let envelope = msg.get_mut("envelope")?.as_object_mut()?;
+    envelope.insert("dispatchId".to_string(), json!(dispatch_id));
+    // The signature covers the envelope sans `sig` (the worker
+    // strips it before verifying) — remove the old one before
+    // re-signing, then put the new one back.
+    envelope.remove("sig");
+    let sig = sign_value(key, &Value::Object(envelope.clone()));
+    envelope.insert("sig".to_string(), json!(sig));
+    Some(msg.to_string())
+}
+
 impl RelaySupervisor {
     /// Dispatch one job line to the worker and wait for its result.
     /// `job_line` is the signed job message (one line, no trailing
-    /// newline); `job_id` is the job being run; `deadline` is the
-    /// job wall-clock deadline. `on_ack` fires once when the worker
-    /// acknowledges (the caller records the acknowledged transition);
+    /// newline); `job_id` is the job being run; `dispatch_id` is
+    /// the per-attempt correlation id the engine minted for this
+    /// dispatch (issue #16, plan §3.4) — a result is accepted only
+    /// when it carries this id. `deadline` is the job wall-clock
+    /// deadline. `on_ack` fires once when the worker acknowledges
+    /// (the caller records the acknowledged transition);
     /// `on_progress` fires per progress phase (the caller records
     /// the latest phase). The caller owns all DB state transitions
     /// — this only speaks the protocol.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_job(
         &mut self,
         engine: &Engine,
         job_line: &str,
         job_id: &str,
+        dispatch_id: &str,
         deadline: Instant,
         on_ack: &mut dyn FnMut(),
         on_progress: &mut dyn FnMut(&str),
@@ -1568,7 +1935,17 @@ impl RelaySupervisor {
         let write_line = |stdin: &mut ChildStdin, line: &str| -> bool {
             writeln!(stdin, "{line}").is_ok() && stdin.flush().is_ok()
         };
-        if !write_line(&mut child.stdin, job_line) {
+        // The line currently in flight (the first dispatch's line,
+        // replaced by the re-dispatched line with its fresh
+        // dispatchId on ack timeout).
+        let mut current_line = job_line.to_string();
+        // The dispatch currently awaited: a result is accepted only
+        // when its dispatchId equals this.
+        let mut awaited_dispatch_id = dispatch_id.to_string();
+        // True once the ack-timeout re-dispatch has happened: any
+        // result accepted after that answers the re-dispatch.
+        let mut redispatched = false;
+        if !write_line(&mut child.stdin, &current_line) {
             return JobRunOutcome::WorkerDied;
         }
         let mut acked = false;
@@ -1612,13 +1989,44 @@ impl RelaySupervisor {
             let Some(line) = line else {
                 if !acked {
                     if dispatch_count == 1 {
-                        // One re-dispatch, then expire.
+                        // One re-dispatch, then expire. The
+                        // re-dispatch mints a FRESH dispatchId
+                        // (issue #16, plan §3.4): reusing the
+                        // first dispatch's id would leave the
+                        // stale-result hazard in place — a
+                        // rejection for the replayed line must be
+                        // distinguishable from the first
+                        // dispatch's answer. The line is rebuilt
+                        // with the new id inside the signed
+                        // envelope (re-signed with the per-launch
+                        // key); the awaited id moves with it.
                         dispatch_count = 2;
+                        redispatched = true;
+                        let new_dispatch_id = crypto::new_uuid();
+                        let key = match self.child.as_ref() {
+                            Some(c) => c.key.clone(),
+                            None => return JobRunOutcome::WorkerDied,
+                        };
+                        let new_line = match rebuild_job_line_with_dispatch_id(
+                            &current_line,
+                            &new_dispatch_id,
+                            key.as_slice(),
+                        ) {
+                            Some(l) => l,
+                            None => {
+                                return JobRunOutcome::Malformed(
+                                    "relay worker re-dispatch line could not be rebuilt with a fresh dispatchId"
+                                        .to_string(),
+                                );
+                            }
+                        };
+                        awaited_dispatch_id = new_dispatch_id;
+                        current_line = new_line;
                         let c = match self.child.as_mut() {
                             Some(c) => c,
                             None => return JobRunOutcome::WorkerDied,
                         };
-                        if !write_line(&mut c.stdin, job_line) {
+                        if !write_line(&mut c.stdin, &current_line) {
                             return JobRunOutcome::WorkerDied;
                         }
                         ack_deadline = Instant::now() + Duration::from_secs(ACK_TIMEOUT_SECS);
@@ -1655,11 +2063,6 @@ impl RelaySupervisor {
                     }
                 }
                 "result" => {
-                    if v.get("jobId").and_then(|j| j.as_str()) != Some(job_id) {
-                        return JobRunOutcome::Malformed(
-                            "relay worker result names a different jobId".to_string(),
-                        );
-                    }
                     // Verify the result signature with the
                     // per-launch key before trusting any field.
                     let sig = v.get("sig").and_then(|s| s.as_str()).unwrap_or("");
@@ -1676,7 +2079,54 @@ impl RelaySupervisor {
                             "relay worker result signature verification failed".to_string(),
                         );
                     }
-                    return JobRunOutcome::Result { result: v };
+                    // Dispatch correlation (issue #16, plan §3.4 /
+                    // §6.3): a result is accepted only when its
+                    // dispatchId equals the dispatch currently
+                    // awaited. A missing or malformed dispatchId
+                    // is a protocol violation (fail closed); a
+                    // well-formed but unexpected id — a stale,
+                    // duplicate, conflicting, or late result, or
+                    // one naming another job — is ignored +
+                    // audited and the supervisor keeps reading for
+                    // the real answer. The audit is best-effort
+                    // (it must never fail the current dispatch
+                    // because its audit write failed — a
+                    // deliberate R-13-2-family exception: the
+                    // audit row sits outside any state
+                    // transaction, there being no state change to
+                    // bundle it with).
+                    let got_dispatch = v.get("dispatchId").and_then(|d| d.as_str());
+                    let got_dispatch = match got_dispatch {
+                        None => {
+                            return JobRunOutcome::Malformed(
+                                "relay worker result has no dispatchId".to_string(),
+                            );
+                        }
+                        Some(d) if !is_uuid_v4(d) => {
+                            return JobRunOutcome::Malformed(
+                                "relay worker result dispatchId is not a UUID v4".to_string(),
+                            );
+                        }
+                        Some(d) => d,
+                    };
+                    let job_matches = v.get("jobId").and_then(|j| j.as_str()) == Some(job_id);
+                    if !job_matches || got_dispatch != awaited_dispatch_id {
+                        let _ = engine.audit(
+                            RELAY_ACTOR_ID,
+                            "relay.protocol.stale_result",
+                            job_id,
+                            "ignored",
+                            &format!(
+                                "stale result for job {job_id} dispatch {got_dispatch}: expected {awaited_dispatch_id}"
+                            ),
+                        );
+                        self.stale_results_ignored += 1;
+                        continue;
+                    }
+                    return JobRunOutcome::Result {
+                        result: v,
+                        redispatched,
+                    };
                 }
                 _ => {
                     // Unknown protocol line kinds are ignored (the
@@ -2258,13 +2708,47 @@ fn transition_job(
         actor,
         payload,
     )?;
+    // The audit reason names a rejection when the failed
+    // transition stores one (issue #16, plan §6.2): the reason is
+    // derived from the result document being stored in this same
+    // transaction, so the audit row and the stored rejection can
+    // never disagree. The outbox payload is unchanged (IDs +
+    // status + failure kind/code only).
+    let mut reason = format!("relay job {} -> {new_status}", job.id);
+    if new_status == "failed" {
+        if let Some(rj) = result_json {
+            if let Ok(doc) = serde_json::from_str::<Value>(rj) {
+                if let Some(rej) = doc.get("rejection") {
+                    let rk = rej.get("reasonKey").and_then(|v| v.as_str()).unwrap_or("");
+                    let ck = rej.get("checkId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !rk.is_empty() && !ck.is_empty() {
+                        let redispatched = rej
+                            .get("redispatched")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        reason = if redispatched {
+                            format!(
+                                "relay job {} -> failed (rejected: {rk} check: {ck} redispatched)",
+                                job.id
+                            )
+                        } else {
+                            format!(
+                                "relay job {} -> failed (rejected: {rk} check: {ck})",
+                                job.id
+                            )
+                        };
+                    }
+                }
+            }
+        }
+    }
     audit_row(
         conn,
         &actor.username,
         &format!("relay.job.{new_status}"),
         &job.id,
         "success",
-        &format!("relay job {} -> {new_status}", job.id),
+        &reason,
     )?;
     Ok(())
 }
@@ -2572,6 +3056,7 @@ fn build_job_message(
     evidence_dir: &str,
     plan_ref: Option<&str>,
     precheck: Option<&Value>,
+    dispatch_id: &str,
 ) -> String {
     let mut envelope = json!({
         "protocol": "molecule.relay/1",
@@ -2588,6 +3073,13 @@ fn build_job_message(
         "nonce": job.nonce,
         "connectTimeoutSeconds": CONNECT_TIMEOUT_SECS,
         "perCommandReadSeconds": PER_COMMAND_READ_SECS,
+        // Per-attempt correlation (issue #16, plan §3.4): a fresh
+        // UUID per target dispatch, inside the signed envelope
+        // (signed by sign_value below, verified by the worker's
+        // check 1) and echoed by the worker into every result for
+        // this dispatch, so the engine can tell a stale result
+        // from the answer it awaits.
+        "dispatchId": dispatch_id,
     });
     // Step 17 `precheck.run`: the envelope carries planRef (the
     // pack version id, non-null — the worker rejects a null planRef
@@ -3008,13 +3500,89 @@ fn evaluate_result(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    // Per-target rejections (issue #16, plan §6.1): ciId -> the
+    // whole verified result for that dispatch + whether it
+    // answered a re-dispatch. A target in this map is evaluated
+    // by the rejected branch below, never by the
+    // capabilityResults lookup.
+    let rejections = result
+        .get("rejections")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
     let mut target_outcomes: Vec<Value> = Vec::new();
     let mut evidence_ids: Vec<String> = Vec::new();
     let mut total_evidence_bytes: u64 = 0;
     let mut first_failure: Option<(String, String)> = None;
+    // The job-level rejection object (§3.6): written only when
+    // the FIRST failing target was a rejection (§6.1 step 4).
+    let mut job_rejection: Option<Value> = None;
     let mut backup_evidence_id: Option<String> = None;
     let mut job_failed = false;
     for t in targets {
+        // Rejected branch — BEFORE the capabilityResults lookup
+        // (loss point 2 of issue #16): a rejected result carries
+        // no per-target entries, so without this branch every
+        // target was misclassified as MISSING_TARGET_RESULT.
+        if let Some(rej_entry) = rejections.get(&t.ci_id) {
+            let rejected_result = rej_entry.get("result").cloned().unwrap_or(Value::Null);
+            let redispatched = rej_entry
+                .get("redispatched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match validate_rejection(&rejected_result, job) {
+                Ok(validated) => {
+                    job_failed = true;
+                    if first_failure.is_none() {
+                        first_failure = Some((
+                            "protocol-response".to_string(),
+                            validated.failure_code.clone(),
+                        ));
+                        let mut obj = json!({
+                            "reasonKey": validated.reason.clone(),
+                            "stage": validated.stage,
+                            "checkId": validated.check_id.clone(),
+                            "failureCode": validated.failure_code.clone(),
+                            "offendingField": validated.offending_field.clone(),
+                            "message": validated.message.clone(),
+                        });
+                        if redispatched {
+                            obj["redispatched"] = json!(true);
+                        }
+                        job_rejection = Some(obj);
+                    }
+                    target_outcomes.push(json!({
+                        "ciId": t.ci_id, "status": "rejected",
+                        "failureKind": "protocol-response", "failureCode": validated.failure_code,
+                        "summary": validated.message,
+                        "evidenceIds": [],
+                        "details": {"stage": validated.stage, "checkId": validated.check_id, "reasonKey": validated.reason, "offendingField": validated.offending_field},
+                    }));
+                }
+                Err(reason) => {
+                    // A rejected result that fails validation is
+                    // a protocol violation: the job fails closed
+                    // with MALFORMED_RESULT (§6.3/§6.4). Only the
+                    // validator's fixed failure reason is
+                    // recorded — never the raw worker details.
+                    // (Same shape as the secret-leak early return
+                    // above: finish_job directly, no evaluation.)
+                    return finish_job(
+                        engine,
+                        actor,
+                        job,
+                        "failed",
+                        Some("protocol-response"),
+                        Some("MALFORMED_RESULT"),
+                        &json!({"targets": [], "malformed": reason}),
+                        &[],
+                        targets,
+                        buffer_dir,
+                    );
+                }
+            }
+            continue;
+        }
         let entry = cap_results
             .iter()
             .find(|e| e.get("ciId").and_then(|c| c.as_str()) == Some(t.ci_id.as_str()));
@@ -3424,6 +3992,11 @@ fn evaluate_result(
         ("completed", None, None)
     };
     let mut result_doc = json!({"targets": target_outcomes});
+    // The job-level rejection object (§3.6) — present only when
+    // the first failing target was a rejection.
+    if let Some(rej) = job_rejection {
+        result_doc["rejection"] = rej;
+    }
     if let Some(b) = backup_evidence_id {
         result_doc["backupEvidenceId"] = json!(b);
     }
@@ -3969,8 +4542,19 @@ pub(crate) fn submit_job_inner(
     };
     let mut combined_results: Vec<Value> = Vec::new();
     let mut combined_refs: Vec<Value> = Vec::new();
+    // Per-target rejections (issue #16, plan §6.1): ciId -> the
+    // whole verified result for that dispatch + whether it
+    // answered a re-dispatch. The full result is preserved (not
+    // just reason/details) so `evaluate_result` can run the
+    // eleven-rule `validate_rejection` on it.
+    let mut combined_rejections: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut outcome: Option<JobRunOutcome> = None;
     for target in &resolved {
+        // One fresh dispatchId per target dispatch (issue #16,
+        // plan §3.4): the nonce is per-job and cannot distinguish
+        // target attempts, so the dispatchId is the per-attempt
+        // key.
+        let dispatch_id = crypto::new_uuid();
         let line = build_job_message(
             &job,
             target,
@@ -3978,6 +4562,7 @@ pub(crate) fn submit_job_inner(
             buffer_dir.to_str().unwrap_or(""),
             req.plan_ref.as_deref(),
             req.precheck.as_ref(),
+            &dispatch_id,
         );
         let job_id_c = job.id.clone();
         let actor_c = actor.clone();
@@ -4047,13 +4632,30 @@ pub(crate) fn submit_job_inner(
                 engine,
                 &line,
                 &job.id,
+                &dispatch_id,
                 deadline,
                 &mut on_ack,
                 &mut on_progress,
             )
         };
         match run {
-            JobRunOutcome::Result { result, .. } => {
+            JobRunOutcome::Result {
+                result,
+                redispatched,
+            } => {
+                // A top-level worker rejection is preserved here,
+                // per target, for `evaluate_result`'s rejected
+                // branch (§6.1) — this is loss point 1 of issue
+                // #16. The loop does NOT short-circuit on a
+                // rejection: a platform-A rejection says nothing
+                // about platform-B, so the remaining targets are
+                // still dispatched.
+                if result.get("status").and_then(|s| s.as_str()) == Some("rejected") {
+                    combined_rejections.insert(
+                        target.ci_id.clone(),
+                        json!({"result": result, "redispatched": redispatched}),
+                    );
+                }
                 if let Some(arr) = result.get("capabilityResults").and_then(|v| v.as_array()) {
                     combined_results.extend(arr.iter().cloned());
                 }
@@ -4093,8 +4695,11 @@ pub(crate) fn submit_job_inner(
                     )
                 });
             }
-            let combined =
-                json!({"capabilityResults": combined_results, "evidenceRefs": combined_refs});
+            let combined = json!({
+                "capabilityResults": combined_results,
+                "evidenceRefs": combined_refs,
+                "rejections": combined_rejections,
+            });
             let job_e = load_job(&engine.conn, &job.id)?
                 .ok_or_else(|| ApiError::unknown("relay job vanished before evaluation"))?;
             evaluate_result(engine, actor, &job_e, &resolved, &combined, &buffer_dir)?
@@ -4147,11 +4752,13 @@ pub(crate) fn submit_job_inner(
     // evidence that was stored lives in the evidence store now.
     let _ = std::fs::remove_dir_all(&buffer_dir);
     // A top-level worker rejection (status "rejected" in a result)
-    // is handled inside evaluate_result's per-target mapping; a
-    // job the worker refused outright never reaches evaluation —
-    // the submit path above covers it via the malformed/expired
-    // branches, and `rejected` stays available for a worker that
-    // reports it per target.
+    // is preserved per target in the dispatch loop's `rejections`
+    // map and handled by `evaluate_result`'s rejected branch
+    // (issue #16): the job fails with the mapped code, never
+    // MISSING_TARGET_RESULT. (The comment that used to stand here
+    // claimed the rejection was handled inside evaluate_result's
+    // per-target mapping and never reached evaluation — neither
+    // was true.)
     Ok(job_json(&finished))
 }
 
@@ -4302,6 +4909,7 @@ fn primary_endpoint_id(conn: &Connection, ci_id: &str) -> Option<String> {
 /// `status` is the GIVEN `state`; the row id is both GIVEN `id` and
 /// `jobId`; `completedAt` is the row's `finished_at`.
 fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
+    let result: Value = serde_json::from_str(&row.result_json).unwrap_or(json!({}));
     json!({
         "id": row.id,
         "jobId": row.id,
@@ -4314,6 +4922,10 @@ fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
         "idempotencyKey": row.idempotency_key,
         "failureKind": row.failure_kind,
         "failureCode": row.failure_code,
+        // The job-level rejection object (issue #16, plan §3.6),
+        // when the job failed via rejection — engine-constructed,
+        // therefore safe to expose verbatim. Null otherwise.
+        "rejection": result.get("rejection").cloned().unwrap_or(Value::Null),
         "credentialId": row.credential_id,
         "createdAt": row.created_at,
         "updatedAt": row.updated_at,
@@ -4417,6 +5029,9 @@ pub fn rpc_health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "capabilities": view["worker"]["capabilities"].clone(),
             "advertisementError": view["worker"]["advertisementError"].clone(),
         },
+        // Stale/duplicate/late results ignored by `run_job`'s
+        // dispatchId matching (issue #16, plan §6.3).
+        "staleResultsIgnored": view["staleResultsIgnored"].clone(),
         "runtime": runtime,
         "jobs": {"active": active, "total": total},
     }))

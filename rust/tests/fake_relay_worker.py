@@ -38,6 +38,43 @@ shape — three-layer (default, the v1 contract), details-only
 engine must fail the target closed), malformed (unknown
 schema_version: engine must fail the target closed). See
 three_layer_facts() and run_job().
+
+Issue #16 test modes (env-selected, per engine — set on the
+engine spawn's env, never process-global):
+  FAKE_WORKER_REJECT — reject every dispatch with this reason
+    key (a signed `rejected` result, dispatchId echoed).
+  FAKE_WORKER_REJECT_BY_TARGET_INDEX — "0:reason,1:reason": the
+    reason per dispatch index within a job (0-based, dispatch
+    order); overrides FAKE_WORKER_REJECT for listed indexes.
+  FAKE_WORKER_NONCE_REPLAY=1 — track seen nonces (the real
+    worker's check 3); a repeated nonce is rejected with
+    nonce-replay before any other check. A rejection never
+    consumes the nonce (recorded only on acceptance), so a
+    rejected dispatch can be re-dispatched without tripping
+    replay — exactly like the real worker.
+  FAKE_WORKER_SILENT_FIRST_DISPATCH=1 — accept the first job line
+    (record its nonce) then stay silent for
+    FAKE_WORKER_SILENT_SECONDS (default 25) and emit NOTHING for
+    it, so the engine re-dispatches at its 20 s ack timeout; the
+    replay then trips the nonce check above.
+  FAKE_WORKER_STALE_RESULT — "duplicate" (re-emit the identical
+    result line after the real one), "conflict" (after a rejected
+    result, emit a completed result for the same dispatchId),
+    "wrong-id" (before the real result, emit a result with a
+    random dispatchId), "wrong-job" (before the real result, emit
+    a result for jobId "job_unknown").
+  FAKE_WORKER_NO_DISPATCH_ID=1 — emit results without dispatchId
+    (the engine must fail the job MALFORMED_RESULT).
+  FAKE_WORKER_BAD_SIG=1 — sign results with a wrong key (the
+    engine must fail the job MALFORMED_RESULT).
+  FAKE_WORKER_REJECT_MALFORMED — "unknown-reason" |
+    "oversized-details" | "prohibited-summary" |
+    "with-capability-results": a rejected result that violates
+    the engine's rejection validation (must fail
+    MALFORMED_RESULT).
+  FAKE_WORKER_DISPATCH_LOG=<path> — append "jobId dispatchId"
+    per received job line, so tests can assert the ack-timeout
+    re-dispatch carried a fresh dispatchId.
 """
 
 import hashlib
@@ -47,6 +84,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 
 PROTOCOL = "molecule.relay/1"
@@ -242,6 +280,152 @@ def sign(key, obj):
     return hmac.new(key, canonical(obj).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def sign_result(key, obj):
+    """Sign a RESULT (not an envelope): FAKE_WORKER_BAD_SIG=1
+    signs with a wrong key, so the engine must fail the job
+    MALFORMED_RESULT. Envelope verification keeps using sign()
+    with the real key."""
+    if os.environ.get("FAKE_WORKER_BAD_SIG") == "1":
+        return hmac.new(b"Z" * 32, canonical(obj).encode("utf-8"), hashlib.sha256).hexdigest()
+    return sign(key, obj)
+
+
+def next_seq():
+    SEQ[0] += 1
+    return SEQ[0]
+
+
+# --- issue #16 test-mode state (per worker process) ---
+# Nonces accepted so far (FAKE_WORKER_NONCE_REPLAY=1 only).
+SEEN_NONCES = set()
+# Whether the silent-first dispatch already ran.
+SILENT_DONE = [False]
+# Dispatch index per job id (FAKE_WORKER_REJECT_BY_TARGET_INDEX).
+JOB_DISPATCH_COUNT = {}
+
+
+def dispatch_id_of(msg):
+    envelope = msg.get("envelope") or {}
+    return envelope.get("dispatchId")
+
+
+def log_dispatch(msg, envelope):
+    path = os.environ.get("FAKE_WORKER_DISPATCH_LOG") or ""
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (envelope.get("jobId"), envelope.get("dispatchId")))
+    except OSError:
+        pass
+
+
+def result_base(msg, envelope, ci_id, status):
+    """Common result skeleton: the dispatchId echo (issue #16)
+    and a seq assigned BEFORE signing (the engine's rejection
+    validation requires a positive-integer seq)."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = {
+        "protocol": PROTOCOL,
+        "kind": "result",
+        "jobId": envelope["jobId"],
+        "seq": next_seq(),
+        "status": status,
+        "failureKind": None,
+        "failureCode": None,
+        "capabilityResults": [],
+        "evidenceRefs": [],
+        "redactionLog": [],
+        "startedAt": now,
+        "finishedAt": now,
+    }
+    if os.environ.get("FAKE_WORKER_NO_DISPATCH_ID") != "1":
+        did = dispatch_id_of(msg)
+        if did:
+            result["dispatchId"] = did
+    return result
+
+
+def emit_rejected(key, msg, envelope, ci_id, reason):
+    """Emit a signed `rejected` result for this dispatch (no ack,
+    no progress — like the real worker, a rejection is the first
+    and only line for the dispatch)."""
+    result = result_base(msg, envelope, ci_id, "rejected")
+    result["reason"] = reason
+    details = {}
+    if reason == "unsupported-capability":
+        details = {"platform": (msg.get("endpoint") or {}).get("platform")}
+    elif reason == "malformed-envelope":
+        details = {"missingField": "nonce"}
+    malformed = os.environ.get("FAKE_WORKER_REJECT_MALFORMED") or ""
+    if malformed == "unknown-reason":
+        result["reason"] = "bogus-reason"
+    elif malformed == "oversized-details":
+        details = {"platform": "fortios", "padding": "x" * 5000}
+    elif malformed == "prohibited-summary":
+        result["summary"] = "worker exception text that must never be trusted"
+    elif malformed == "with-capability-results":
+        result["capabilityResults"] = [{
+            "ciId": ci_id,
+            "status": "completed",
+            "failureKind": None,
+            "failureCode": None,
+            "evidenceRefs": [],
+            "summary": "should not be here",
+        }]
+    result["details"] = details
+    result["sig"] = sign_result(key, result)
+    emit(result, add_seq=False)
+    return result
+
+
+def emit_stale_before(key, msg, envelope, ci_id):
+    """Emit a stale result BEFORE the real one (wrong-id /
+    wrong-job): signed with the real key, so the engine's
+    dispatchId matching (not the signature) is what ignores it."""
+    mode = os.environ.get("FAKE_WORKER_STALE_RESULT") or ""
+    if mode == "wrong-id":
+        result = result_base(msg, envelope, ci_id, "completed")
+        result["dispatchId"] = str(uuid.uuid4())
+        result["sig"] = sign_result(key, result)
+        emit(result, add_seq=False)
+    elif mode == "wrong-job":
+        result = result_base(msg, envelope, ci_id, "completed")
+        result["jobId"] = "job_unknown"
+        result["dispatchId"] = str(uuid.uuid4())
+        result["sig"] = sign_result(key, result)
+        emit(result, add_seq=False)
+
+
+def emit_stale_after(key, msg, envelope, ci_id, result):
+    """Emit a stale result AFTER the real one: "duplicate"
+    re-emits the identical line; "conflict" emits a completed
+    result for the same dispatchId."""
+    mode = os.environ.get("FAKE_WORKER_STALE_RESULT") or ""
+    if mode == "duplicate":
+        emit(result, add_seq=False)
+    elif mode == "conflict":
+        second = result_base(msg, envelope, ci_id, "completed")
+        second["sig"] = sign_result(key, second)
+        emit(second, add_seq=False)
+
+
+def reject_reason_for(job_id):
+    """The rejection reason for this dispatch, if any: per-index
+    selection first, then the blanket FAKE_WORKER_REJECT."""
+    n = JOB_DISPATCH_COUNT.get(job_id, 0)
+    JOB_DISPATCH_COUNT[job_id] = n + 1
+    by_index = os.environ.get("FAKE_WORKER_REJECT_BY_TARGET_INDEX") or ""
+    for part in by_index.split(","):
+        if not part.strip():
+            continue
+        idx, _, reason = part.partition(":")
+        if idx.strip() == str(n):
+            return reason.strip()
+    blanket = os.environ.get("FAKE_WORKER_REJECT") or ""
+    return blanket or None
+
+
 def fail_validation(detail):
     print(f"FAKE-WORKER-VALIDATION-FAILED: {detail}", file=sys.stderr, flush=True)
     sys.exit(2)
@@ -333,8 +517,16 @@ def validate_job_message(key, msg):
     if ci_id not in allowed:
         fail_validation(f"target ciId {ci_id!r} is not in allowedTargets {allowed!r}")
     evidence_dir = msg.get("evidenceDir")
-    if not evidence_dir or not os.path.isdir(evidence_dir):
-        fail_validation(f"evidenceDir {evidence_dir!r} is not a directory")
+    # Mirror the real worker's validate_job_message (envelope.py):
+    # presence + non-empty string only. The real worker's
+    # EvidenceBuffer recreates a missing dir (makedirs
+    # exist_ok=True), so a LATE line — one whose buffer dir the
+    # engine already deleted when its job expired — must not kill
+    # the worker here: the result is stale for the engine anyway,
+    # and the worker process is shared with the next job (issue
+    # #16, §9.2 item 6).
+    if not evidence_dir or not isinstance(evidence_dir, str):
+        fail_validation(f"evidenceDir {evidence_dir!r} is not a non-empty string")
     return envelope, ci_id
 
 
@@ -653,6 +845,7 @@ def run_precheck(key, msg, envelope, ci_id):
             "protocol": PROTOCOL,
             "kind": "result",
             "jobId": job_id,
+            "seq": next_seq(),
             "status": "failed",
             "failureKind": failure_kind,
             "failureCode": failure_code,
@@ -671,7 +864,11 @@ def run_precheck(key, msg, envelope, ci_id):
             "startedAt": now,
             "finishedAt": now,
         }
-        result["sig"] = sign(key, result)
+        if os.environ.get("FAKE_WORKER_NO_DISPATCH_ID") != "1":
+            did = dispatch_id_of(msg)
+            if did:
+                result["dispatchId"] = did
+        result["sig"] = sign_result(key, result)
         emit(result, add_seq=False)
 
     # planRef is non-null and required; null -> the worker rejects
@@ -807,6 +1004,7 @@ def run_precheck(key, msg, envelope, ci_id):
         "protocol": PROTOCOL,
         "kind": "result",
         "jobId": job_id,
+        "seq": next_seq(),
         "status": "completed",
         "failureKind": None,
         "failureCode": None,
@@ -816,7 +1014,11 @@ def run_precheck(key, msg, envelope, ci_id):
         "startedAt": now,
         "finishedAt": now,
     }
-    result["sig"] = sign(key, result)
+    if os.environ.get("FAKE_WORKER_NO_DISPATCH_ID") != "1":
+        did = dispatch_id_of(msg)
+        if did:
+            result["dispatchId"] = did
+    result["sig"] = sign_result(key, result)
     emit(result, add_seq=False)
 
 
@@ -828,6 +1030,38 @@ def run_job(key, msg):
     if capability == "precheck.run":
         run_precheck(key, msg, envelope, ci_id)
         return
+    # (issue #16) per-line dispatch log, before any branching.
+    log_dispatch(msg, envelope)
+    # (issue #16) nonce-replay emulation (the real worker's check
+    # 3): a repeated nonce is rejected before any other check.
+    if os.environ.get("FAKE_WORKER_NONCE_REPLAY") == "1":
+        if envelope.get("nonce") in SEEN_NONCES:
+            emit_stale_before(key, msg, envelope, ci_id)
+            result = emit_rejected(key, msg, envelope, ci_id, "nonce-replay")
+            emit_stale_after(key, msg, envelope, ci_id, result)
+            return
+    # (issue #16) silent-first dispatch: accept (record the nonce)
+    # then stay silent past the engine's 20 s ack timeout,
+    # emitting NOTHING for this line. The engine re-dispatches;
+    # the replay then trips the nonce check above.
+    if os.environ.get("FAKE_WORKER_SILENT_FIRST_DISPATCH") == "1" and not SILENT_DONE[0]:
+        SILENT_DONE[0] = True
+        SEEN_NONCES.add(envelope.get("nonce"))
+        time.sleep(float(os.environ.get("FAKE_WORKER_SILENT_SECONDS") or "25"))
+        return
+    # (issue #16) rejection selection: per-dispatch-index first,
+    # then the blanket reason. A rejection never consumes the
+    # nonce, so a later dispatch of the same job still reaches
+    # its own failing check.
+    reason = reject_reason_for(job_id)
+    if reason is not None:
+        emit_stale_before(key, msg, envelope, ci_id)
+        result = emit_rejected(key, msg, envelope, ci_id, reason)
+        emit_stale_after(key, msg, envelope, ci_id, result)
+        return
+    # Acceptance records the nonce (nonce tracking only).
+    if os.environ.get("FAKE_WORKER_NONCE_REPLAY") == "1":
+        SEEN_NONCES.add(envelope.get("nonce"))
     emit({"protocol": PROTOCOL, "kind": "acknowledged", "jobId": job_id})
     emit({"protocol": PROTOCOL, "kind": "progress", "jobId": job_id, "phase": "connecting"})
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -859,6 +1093,11 @@ def run_job(key, msg):
     else:
         fail_validation(f"fake worker cannot run capability {capability!r}")
     data = content.encode("utf-8")
+    # The engine deletes a job's buffer dir when the job ends, so
+    # a late line may name a dir that no longer exists — recreate
+    # it, like the real worker's EvidenceBuffer (makedirs
+    # exist_ok=True). The result is stale for the engine anyway.
+    os.makedirs(evidence_dir, exist_ok=True)
     path = os.path.join(evidence_dir, filename)
     with open(path, "wb") as fh:
         fh.write(data)
@@ -920,6 +1159,7 @@ def run_job(key, msg):
         "protocol": PROTOCOL,
         "kind": "result",
         "jobId": job_id,
+        "seq": next_seq(),
         "status": "completed",
         "failureKind": None,
         "failureCode": None,
@@ -929,9 +1169,15 @@ def run_job(key, msg):
         "startedAt": now,
         "finishedAt": now,
     }
-    result["sig"] = sign(key, result)
+    if os.environ.get("FAKE_WORKER_NO_DISPATCH_ID") != "1":
+        did = dispatch_id_of(msg)
+        if did:
+            result["dispatchId"] = did
+    result["sig"] = sign_result(key, result)
     # Signed before emit: no seq may be added after signing.
+    emit_stale_before(key, msg, envelope, ci_id)
     emit(result, add_seq=False)
+    emit_stale_after(key, msg, envelope, ci_id, result)
 
 
 def sanitize(value):

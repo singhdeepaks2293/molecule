@@ -12,7 +12,14 @@
  * same at the engine level. The permission gate is still covered:
  * an Approver (no relay permission at all) gets PERMISSION_DENIED
  * from `relay.health` over stdio AND sees the honest "No relay
- * permission" state in a second browser launch.
+ * permission" state in a second browser launch. Issue #16: the
+ * Part A engine runs the fake worker in reject mode, seeds one lab
+ * target, and submits a job the worker rejects at the envelope —
+ * the UI must render the safe rejection reason in the job detail
+ * (message, stage, check id, code, "rejected before target
+ * execution", no raw envelope/credential/worker text) and the
+ * "rejected" state filter must return that job (and hide it under
+ * "completed").
  *
  * Part B — design preview (VITE_DESIGN_PREVIEW=1 build): no login
  * is needed (preview auto-enters the shell) and the renderer
@@ -54,9 +61,9 @@ const ok = (name, cond, detail = "") => {
 // ---------------------------------------------------------------------------
 // Engine stdio client (same shape as scripts/step12-verify.mjs)
 // ---------------------------------------------------------------------------
-function startEngine(dataDir) {
+function startEngine(dataDir, extraEnv = {}) {
   const proc = spawn(ENGINE, [], {
-    env: { ...process.env, MOLECULE_DATA_DIR: dataDir },
+    env: { ...process.env, MOLECULE_DATA_DIR: dataDir, ...extraEnv },
     stdio: ["pipe", "pipe", "inherit"],
   });
   const lines = readline.createInterface({ input: proc.stdout });
@@ -95,12 +102,12 @@ function startEngine(dataDir) {
 // ---------------------------------------------------------------------------
 // CDP driver (same shape as scripts/step12-verify.mjs Part B)
 // ---------------------------------------------------------------------------
-async function launchElectron(dataDir) {
+async function launchElectron(dataDir, extraEnv = {}) {
   const electronBin = join(ROOT, "node_modules/.bin/electron");
   const proc = spawn("xvfb-run", ["-a", electronBin, ".", "--remote-debugging-port=9222", "--no-sandbox"], {
     cwd: ROOT,
     detached: true,
-    env: { ...process.env, MOLECULE_DATA_DIR: dataDir, ELECTRON_DISABLE_SECURITY_WARNINGS: "1" },
+    env: { ...process.env, MOLECULE_DATA_DIR: dataDir, ELECTRON_DISABLE_SECURITY_WARNINGS: "1", ...extraEnv },
     stdio: ["ignore", "ignore", "inherit"],
   });
   let targets = null;
@@ -185,7 +192,16 @@ async function loginViaCdp(drv, username = "check-admin") {
 mkdirSync(SCREEN_DIR, { recursive: true });
 console.log("Part A — real engine (normal build)");
 const dirA = mkdtempSync(join(tmpdir(), "molecule-step16-relay-ui-a-"));
-const engA = startEngine(dirA);
+// Issue #16: the Part A engine runs the fake worker in reject
+// mode, so a submitted job is rejected at the envelope and the
+// UI can be checked against a live rejected job.
+const REJECT_ENV = {
+  MOLECULE_RELAY_WORKER: join(ROOT, "rust/tests/fake_relay_worker.py"),
+  MOLECULE_RELAY_PYTHON: "/usr/bin/python3",
+  FAKE_WORKER_REJECT: "unsupported-capability",
+};
+const engA = startEngine(dirA, REJECT_ENV);
+let rejectedJobId = "";
 let drvA = null;
 try {
   const setup = await engA.api("auth.setupFirstAdmin", {
@@ -210,6 +226,32 @@ try {
   ok("seed: approver login works", apprLogin.ok, apprLogin.message ?? "");
   const apprHealth = await engA.api("relay.health", { sessionId: apprLogin.data.sessionId });
   ok("Approver relay.health refused PERMISSION_DENIED", !apprHealth.ok && apprHealth.code === "PERMISSION_DENIED", apprHealth.code ?? "");
+  // Issue #16: seed one lab target and submit a job the fake
+  // worker rejects at the envelope (unsupported-capability) —
+  // the job closes failed with CAPABILITY_NOT_SUPPORTED and a
+  // job-level rejection object; the UI must render the safe
+  // reason for it (checked in the browser below).
+  const ci = await engA.api("itsm.cmdb.createCi", { sessionId: adminSession, ciClass: "switch", name: "ui-rej-switch", ownerId: "check-admin", attributes: { managementIp: "10.0.99.91" } });
+  ok("seed: lab CI created", ci.ok, ci.message ?? "");
+  const ciId = ci.data.id;
+  const grp = await engA.api("relay.group.create", { sessionId: adminSession, name: "lab-ui-rej", rolloutStage: "canary", labOnly: true });
+  ok("seed: lab group created", grp.ok, grp.message ?? "");
+  const groupId = grp.data.id;
+  const member = await engA.api("relay.group.addMember", { sessionId: adminSession, groupId, ciId });
+  ok("seed: CI added to group", member.ok, member.message ?? "");
+  const ep = await engA.api("relay.endpoint.create", { sessionId: adminSession, ciId, kind: "ssh", address: "10.0.99.91", port: 22, transport: "ssh", isPrimary: true });
+  ok("seed: endpoint created", ep.ok, ep.message ?? "");
+  const facts = await engA.api("relay.device.setPlatformFacts", { sessionId: adminSession, ciId, platform: "ios-xe", platformVersion: "17.9.1", model: "PRE-SET-MODEL", serial: "PRE-SET-SERIAL", source: "manual", confidence: "unverified" });
+  ok("seed: platform facts set", facts.ok, facts.message ?? "");
+  const cred = await engA.api("relay.device.setCredential", { sessionId: adminSession, ciId, endpointId: ep.data.id, kind: "password", privilege: "read-only", username: "labuser", value: "lab-secret-password" });
+  ok("seed: credential set", cred.ok, cred.message ?? "");
+  const hk = await engA.api("relay.hostkey.trust", { sessionId: adminSession, host: "10.0.99.91", fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", endpointId: ep.data.id });
+  ok("seed: host key trusted", hk.ok, hk.message ?? "");
+  const rejJob = await engA.api("relay.job.submit", { sessionId: adminSession, capability: "inventory.collect", targetCiId: ciId, groupId, idempotencyKey: "ui-rej-1" });
+  ok("seed: rejected job submitted and closed", rejJob.ok && rejJob.data?.state === "closed", rejJob.message ?? JSON.stringify(rejJob.data ?? {}));
+  ok("engine: rejected job carries CAPABILITY_NOT_SUPPORTED", rejJob.data?.failureCode === "CAPABILITY_NOT_SUPPORTED", String(rejJob.data?.failureCode ?? ""));
+  ok("engine: rejected job carries the rejection object", rejJob.data?.rejection?.reasonKey === "unsupported-capability" && rejJob.data?.rejection?.checkId === "envelope_check_5", JSON.stringify(rejJob.data?.rejection ?? {}));
+  rejectedJobId = rejJob.data?.jobId ?? "";
   await engA.stop();
 
   drvA = await launchElectron(dirA);
@@ -223,6 +265,47 @@ try {
   ok("no permission gate for Admin", !(await drvA.textHas("No relay permission")));
   ok("no fake job rows", !(await drvA.textHas("Relay job RLY-")));
   await drvA.shot("01-relay-page-1440.png");
+  // Issue #16 (§9.6): the live rejected job renders the safe
+  // reason — engine-composed message, stage, check id, code —
+  // with no raw envelope, credential, or worker text, and the
+  // "rejected" filter returns it (and only it).
+  ok("rejected job row listed", await drvA.textHas(rejectedJobId));
+  const clicked = await drvA.evalJs(`(() => {
+    const btns = [...document.querySelectorAll("button.link-button")];
+    const b = btns.find((x) => x.textContent.includes(${JSON.stringify(rejectedJobId)}));
+    if (!b) return "job button not found";
+    b.click();
+    return "clicked";
+  })()`);
+  ok("rejected job row opens the detail dialog", clicked === "clicked", String(clicked));
+  await sleep(1500);
+  ok("job detail dialog opens", await drvA.textHas(`Relay job — ${rejectedJobId}`));
+  ok("detail shows the safe rejection message", await drvA.textHas("The worker does not support this capability on IOS-XE."));
+  ok("detail says rejected before target execution", await drvA.textHas("rejected before target execution"));
+  ok("detail shows the rejection stage", await drvA.textHas("envelope_validation"));
+  ok("detail shows the envelope check id", await drvA.textHas("envelope_check_5"));
+  ok("detail shows the failure code", await drvA.textHas("CAPABILITY_NOT_SUPPORTED"));
+  ok("detail shows the rejected target row", await drvA.textHas("Rejected"));
+  ok("detail shows no raw envelope text", !(await drvA.textHas("dispatchId")));
+  ok("detail shows no credential text", !(await drvA.textHas("lab-secret-password")));
+  ok("detail shows no worker exception text", !(await drvA.textHas("FAKE-WORKER")) && !(await drvA.textHas("Traceback")));
+  // Close the dialog (Esc), then exercise the "rejected" filter.
+  await drvA.evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+  await sleep(800);
+  ok("detail dialog closed", !(await drvA.textHas(`Relay job — ${rejectedJobId}`)));
+  const setFilter = async (value) => drvA.evalJs(`(() => {
+    const sel = document.querySelector("#relay-job-state-filter");
+    if (!sel) return "filter not found";
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(sel, ${JSON.stringify(value)});
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    return "set";
+  })()`);
+  ok("state filter set to rejected", (await setFilter("rejected")) === "set");
+  await sleep(800);
+  ok('"rejected" filter returns the rejected job', await drvA.textHas(rejectedJobId));
+  ok("state filter set to completed", (await setFilter("completed")) === "set");
+  await sleep(800);
+  ok('"completed" filter hides the rejected job', !(await drvA.textHas(rejectedJobId)));
   drvA.stop();
   drvA = null;
   await sleep(2000);

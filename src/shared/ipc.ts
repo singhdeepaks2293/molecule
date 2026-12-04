@@ -3364,6 +3364,9 @@ export interface RelayHealth {
   worker: { state: string; pid?: number | null; version?: string | null };
   runtime: { state: string; pythonPath?: string | null; venvReady?: boolean };
   jobs: { active: number; total: number };
+  /** Stale/duplicate/late worker results ignored by dispatchId
+   *  matching (issue #16, §6.3). */
+  staleResultsIgnored?: number;
 }
 
 /** One Relay job row (GIVEN shape for `relay.job.submit`).
@@ -3380,6 +3383,19 @@ export interface RelayJob {
   idempotencyKey: string;
   failureKind?: string | null;
   failureCode?: string | null;
+  /** Job-level envelope rejection (issue #16, §3.6): present
+   *  only when the job failed via a worker rejection — the
+   *  engine-composed safe message + fixed check id. Null
+   *  otherwise. */
+  rejection?: {
+    reasonKey: string;
+    stage: string;
+    checkId: string;
+    failureCode: string;
+    offendingField?: string | null;
+    message: string;
+    redispatched?: boolean;
+  } | null;
   createdAt: string;
   updatedAt?: string | null;
   completedAt?: string | null;
@@ -3406,6 +3422,15 @@ export interface RelayJobTarget {
     durationMs?: number | null;
   } | null;
   summary?: string | null;
+  /** Per-target rejection details (issue #16, §5.2): present
+   *  only when the target was rejected — {stage, checkId,
+   *  reasonKey, offendingField}, engine-constructed. */
+  details?: {
+    stage?: string;
+    checkId?: string;
+    reasonKey?: string;
+    offendingField?: string | null;
+  } | null;
 }
 
 /** One lifecycle event inside `relay.job.get` (GIVEN shape:

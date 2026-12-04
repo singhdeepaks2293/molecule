@@ -104,3 +104,28 @@ def test_real_classes_exist_with_expected_names():
         assert hasattr(netmiko_exceptions, name), "netmiko 4.8.0 lost %s" % name
     # And the class the design doc implied does NOT exist:
     assert not hasattr(netmiko_exceptions, "NetmikoReadTimeoutException")
+
+
+def test_rejected_results_carry_no_retryable():
+    # Issue #16 (§9.1 item 6): the worker emits no `retryable`
+    # flag on rejections — retry policy is owned by the engine
+    # (the workflow retryable list is pinned engine-side in
+    # relay_step16_tests.rs, §9.3 item 4; the rejection failure
+    # codes fall through to protocol-response, which is not in
+    # that list).
+    from tests.helpers import (
+        FakeDriverFactory,
+        fake_outputs_for,
+        make_envelope,
+        make_job,
+        make_worker,
+        run_job_through_worker,
+    )
+
+    factory = FakeDriverFactory(outputs=fake_outputs_for("config.fetch"))
+    worker, _stdin, stdout, stderr = make_worker(factory=factory)
+    job = make_job(envelope=make_envelope(capability="config.apply"))
+    result, _m = run_job_through_worker(worker, stdout, job)
+    assert result["status"] == "rejected"
+    assert result["reason"] == "unsupported-capability"
+    assert "retryable" not in result

@@ -220,6 +220,69 @@ export function failureKindLabel(kind: string | null | undefined): string {
   }
 }
 
+/** The job-level rejection object the engine exposes on
+ *  `RelayJob.rejection` when a job failed via a worker envelope
+ *  rejection (issue #16, Relay Design §3.6): the engine-composed
+ *  safe message + the fixed check id — never worker text.
+ *  `redispatched` is true only when the accepted rejection
+ *  answered an ack-timeout re-dispatch. */
+export interface RejectionInfo {
+  reasonKey: string;
+  stage: string;
+  checkId: string;
+  failureCode: string;
+  offendingField?: string | null;
+  message: string;
+  redispatched?: boolean;
+}
+
+/** Failure codes that mean "rejected by the worker before
+ *  target execution" (issue #16, §3.5): the seven ENVELOPE_*
+ *  codes plus CAPABILITY_NOT_SUPPORTED (check 5 reuses it). A
+ *  job whose failureCode is in this set is shown under the
+ *  "rejected" pseudo-state — the engine never stores
+ *  "rejected" as a job state (D3: stored status stays
+ *  "closed"), so the filter is computed from the code, not
+ *  from a stored state. */
+export const REJECTION_FAILURE_CODES = new Set([
+  "CAPABILITY_NOT_SUPPORTED",
+  "ENVELOPE_BAD_SIGNATURE",
+  "ENVELOPE_EXPIRED",
+  "ENVELOPE_NONCE_REPLAY",
+  "ENVELOPE_WRONG_GROUP",
+  "ENVELOPE_PLAN_UNEXPECTED",
+  "ENVELOPE_PLAN_REQUIRED",
+  "ENVELOPE_MALFORMED",
+]);
+
+/** True when the job failed via a worker envelope rejection
+ *  (issue #16): the "rejected" filter predicate. */
+export function isRelayJobRejected(job: { failureCode?: string | null }): boolean {
+  return !!job.failureCode && REJECTION_FAILURE_CODES.has(job.failureCode);
+}
+
+/** Display label for an envelope check id (issue #16, §3.5). */
+export function rejectionLabel(checkId: string): string {
+  switch (checkId) {
+    case "envelope_check_0":
+      return "Malformed envelope";
+    case "envelope_check_1":
+      return "Signature";
+    case "envelope_check_2":
+      return "Expiry";
+    case "envelope_check_3":
+      return "Nonce replay";
+    case "envelope_check_4":
+      return "Relay group";
+    case "envelope_check_5":
+      return "Capability support";
+    case "envelope_check_6":
+      return "Check plan";
+    default:
+      return checkId;
+  }
+}
+
 /** Rollout stages for Relay groups (Relay Design §6.1/§13). */
 export const ROLLOUT_STAGES = ["canary", "site", "region"] as const;
 

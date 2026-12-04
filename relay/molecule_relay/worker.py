@@ -108,6 +108,12 @@ class Worker:
         self.validator = EnvelopeValidator(key, relay_group, CAPABILITIES_BY_PLATFORM)
         self._seq = 0
         self._cancelled_jobs: set[str] = set()
+        # dispatchId of the job currently being handled (issue #16):
+        # the per-attempt correlation id from the inbound envelope,
+        # echoed into every result emitted for this dispatch
+        # (completed, failed, rejected). None when the envelope
+        # carried none — the worker never invents one.
+        self._current_dispatch_id: Optional[str] = None
         # jobId -> (buffer, retain_until_epoch, job_expires_at_epoch)
         self._pending_ack: dict[str, tuple[EvidenceBuffer, float, Optional[float]]] = {}
         self._current_job_id: Optional[str] = None
@@ -152,6 +158,9 @@ class Worker:
                 "finishedAt": utc_now_iso(),
                 "summary": "result exceeded the 1 MiB protocol line limit",
             }
+            # The fallback is still an answer to this dispatch.
+            if result.get("dispatchId") is not None:
+                minimal["dispatchId"] = result.get("dispatchId")
             minimal["sig"] = canonical.hmac_sign(self.key, canonical.strip_sig(minimal))
             self._emit(minimal)
 
@@ -192,7 +201,7 @@ class Worker:
 
     # ------------------------------------------------------------- results
     def _new_result(self, job_id: str, started_at: str) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "protocol": PROTOCOL,
             "kind": "result",
             "jobId": job_id,
@@ -206,6 +215,14 @@ class Worker:
             "startedAt": started_at,
             "finishedAt": utc_now_iso(),
         }
+        # Issue #16: echo the per-attempt dispatchId from the
+        # inbound envelope into every emitted result (completed,
+        # failed, rejected) so the engine can correlate the answer
+        # with the dispatch it awaits. Absent inbound, absent here
+        # — the worker never invents a dispatchId.
+        if self._current_dispatch_id is not None:
+            result["dispatchId"] = self._current_dispatch_id
+        return result
 
     def _rejected(self, job_id: str, started_at: str, reason: str, notes: dict[str, Any]) -> dict[str, Any]:
         result = self._new_result(job_id, started_at)
@@ -249,6 +266,11 @@ class Worker:
         job_id = envelope.get("jobId") if isinstance(envelope, dict) else msg.get("jobId")
         if not isinstance(job_id, str) or not job_id:
             job_id = "unknown"
+        # Issue #16: remember this dispatch's correlation id for
+        # the result echo (cleared in _finish_result — every
+        # handle_job return path goes through it).
+        dispatch_id = envelope.get("dispatchId") if isinstance(envelope, dict) else None
+        self._current_dispatch_id = dispatch_id if isinstance(dispatch_id, str) and dispatch_id else None
         self._seq = 1  # per-job seq: the job was seq 1, ours start at 2
         self._current_job_id = job_id
 
@@ -431,7 +453,11 @@ class Worker:
 
     def _finish_result(self, result: dict[str, Any], secrets: Optional[list[str]] = None) -> dict[str, Any]:
         result["finishedAt"] = utc_now_iso()
-        return self._scan_result(result, secrets)
+        scanned = self._scan_result(result, secrets)
+        # The dispatch is answered: drop its correlation id so a
+        # later job can never inherit it.
+        self._current_dispatch_id = None
+        return scanned
 
     # ------------------------------------------------------------ ack/cancel
     def handle_evidence_ack(self, msg: dict[str, Any]) -> None:

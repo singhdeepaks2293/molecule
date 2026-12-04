@@ -3164,3 +3164,941 @@ fn fortios_config_fetch_and_backup_complete() {
         "Configuration saved to flash:molecule-backup.conf."
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #16 — worker envelope-rejection reason preserved end to end.
+// The worker's rejected result is evaluated by `evaluate_result`'s
+// rejected branch (before the capabilityResults lookup), mapped
+// through the fixed §3.5 table, and surfaced as the job-level
+// `rejection` object, the target's `rejected` outcome, and the
+// audit reason — never as MISSING_TARGET_RESULT. `run_job`
+// correlates results by dispatchId: a stale/duplicate/conflicting
+// or late result is ignored + audited, never evaluated.
+// ---------------------------------------------------------------------------
+
+/// The §3.5 mapping table, as the engine implements it: (reason,
+/// check id, failure code, safe message for an ios-xe target).
+fn rejection_mapping_table() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("bad-signature", "envelope_check_1", "ENVELOPE_BAD_SIGNATURE",
+         "The job was rejected because its authentication signature did not verify."),
+        ("expired", "envelope_check_2", "ENVELOPE_EXPIRED",
+         "The job was rejected because it arrived after its expiry time."),
+        ("nonce-replay", "envelope_check_3", "ENVELOPE_NONCE_REPLAY",
+         "The job was rejected because the worker had already accepted this job."),
+        ("wrong-relay-group", "envelope_check_4", "ENVELOPE_WRONG_GROUP",
+         "The job was rejected because it was addressed to a different relay group."),
+        ("unsupported-capability", "envelope_check_5", "CAPABILITY_NOT_SUPPORTED",
+         "The worker does not support this capability on IOS-XE."),
+        ("plan-unexpected", "envelope_check_6", "ENVELOPE_PLAN_UNEXPECTED",
+         "The job was rejected because it carried a check plan for a capability that takes none."),
+        ("plan-required", "envelope_check_6", "ENVELOPE_PLAN_REQUIRED",
+         "The job was rejected because it did not carry the check plan this capability requires."),
+        ("malformed-envelope", "envelope_check_0", "ENVELOPE_MALFORMED",
+         "The job was rejected because its envelope was malformed."),
+    ]
+}
+
+/// The audit reason for one job's relay.job.failed transition.
+fn audit_failed_reason(db: &Connection, job_id: &str) -> String {
+    db.query_row(
+        "SELECT reason FROM audit WHERE action = 'relay.job.failed' AND resource = ?1 ORDER BY rowid DESC LIMIT 1",
+        params![job_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The RELAY_JOB_FAILED outbox payload for one job (the newest).
+fn outbox_failed_payload(db: &Connection, job_id: &str) -> Value {
+    let raw: String = db
+        .query_row(
+            "SELECT payload_json FROM itsm_outbox WHERE event_type = 'molecule.relay.job.failed' AND payload_json LIKE ?1 ORDER BY aggregate_sequence DESC LIMIT 1",
+            params![format!("%{job_id}%")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// How many outbox events of one type name this job.
+fn outbox_event_count(db: &Connection, job_id: &str, event_type: &str) -> i64 {
+    db.query_row(
+        "SELECT COUNT(*) FROM itsm_outbox WHERE entity_type = 'relay_job' AND entity_id = ?1 AND event_type = ?2",
+        params![job_id, event_type],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The stored result document (`relay_jobs.result_json`) for one job.
+fn stored_result_json(db: &Connection, job_id: &str) -> Value {
+    let raw: String = db
+        .query_row(
+            "SELECT result_json FROM relay_jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// How many RELAY_JOB_FAILED outbox events name this job.
+fn outbox_failed_count(db: &Connection, job_id: &str) -> i64 {
+    db.query_row(
+        "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.relay.job.failed' AND payload_json LIKE ?1",
+        params![format!("%{job_id}%")],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// How many stale-result audit rows name this job.
+fn stale_audit_count(db: &Connection, job_id: &str) -> i64 {
+    db.query_row(
+        "SELECT COUNT(*) FROM audit WHERE action = 'relay.protocol.stale_result' AND resource = ?1",
+        params![job_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// `relay.health`'s staleResultsIgnored counter (issue #16 §6.3).
+fn health_stale_ignored(rpc: &mut Rpc, admin: &str) -> i64 {
+    let health = rpc.ok("relay.health", json!({"sessionId": admin}));
+    health["staleResultsIgnored"].as_i64().unwrap()
+}
+
+/// A fresh temp path for the fake worker's FAKE_WORKER_DISPATCH_LOG.
+fn dispatch_log_path() -> std::path::PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!("mol-f16-dispatch-{}-{n}.log", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+#[test]
+fn rejection_mapping_table_all_eight_reasons() {
+    // §9.2 item 1: every reason in the §3.5 table, one engine per
+    // reason (the fake worker's reject mode is per-engine env).
+    // The job closes failed with the mapped code, the job-level
+    // rejection object, the target's rejected outcome, the audit
+    // reason naming reason + check, the outbox payload carrying
+    // IDs/status/kind/code only, and the audit chain verifies.
+    for (reason, check_id, code, message) in rejection_mapping_table() {
+        let mut rpc =
+            Rpc::new_with_extra_env(vec![("FAKE_WORKER_REJECT".to_string(), reason.to_string())]);
+        let (admin, op, _appr, _ro) = rpc.users();
+        let lab = lab_target(
+            &mut rpc,
+            &admin,
+            &op,
+            &format!("sw-rej-{reason}"),
+            "10.0.99.71",
+        );
+        let job = submit_inventory(&mut rpc, &admin, &lab, &format!("rej-{reason}"));
+        assert_eq!(job["state"], "closed", "reason {reason}");
+        assert_eq!(job["failureKind"], "protocol-response", "reason {reason}");
+        assert_eq!(job["failureCode"], code, "reason {reason}");
+        let job_id = job["jobId"].as_str().unwrap().to_string();
+        let detail = rpc.ok(
+            "relay.job.get",
+            json!({"sessionId": admin, "jobId": job_id}),
+        );
+        // Job-level rejection object (§3.6).
+        let rej = &detail["job"]["rejection"];
+        assert_eq!(rej["reasonKey"], reason, "reason {reason}");
+        assert_eq!(rej["checkId"], check_id, "reason {reason}");
+        assert_eq!(rej["stage"], "envelope_validation", "reason {reason}");
+        assert_eq!(rej["failureCode"], code, "reason {reason}");
+        assert_eq!(rej["message"], message, "reason {reason}");
+        assert!(rej.get("redispatched").is_none(), "reason {reason}");
+        if reason == "malformed-envelope" {
+            assert_eq!(rej["offendingField"], "nonce", "reason {reason}");
+        } else if reason == "unsupported-capability" {
+            // Plan §5.2: the offending field is the field NAME
+            // ("platform" for check 5, the missingField value for
+            // check 0) — never the worker's value.
+            assert_eq!(rej["offendingField"], "platform", "reason {reason}");
+        } else {
+            assert!(rej["offendingField"].is_null(), "reason {reason}");
+        }
+        // Per-target rejected outcome (§5.2).
+        let target = &detail["targets"][0];
+        assert_eq!(target["ciId"], lab.ci_id, "reason {reason}");
+        assert_eq!(target["status"], "rejected", "reason {reason}");
+        assert_eq!(
+            target["failureKind"], "protocol-response",
+            "reason {reason}"
+        );
+        assert_eq!(target["failureCode"], code, "reason {reason}");
+        assert_eq!(target["summary"], message, "reason {reason}");
+        assert_eq!(
+            target["details"]["stage"], "envelope_validation",
+            "reason {reason}"
+        );
+        assert_eq!(target["details"]["checkId"], check_id, "reason {reason}");
+        assert_eq!(target["details"]["reasonKey"], reason, "reason {reason}");
+        assert_eq!(
+            target["evidenceRefs"].as_array().unwrap().len(),
+            0,
+            "reason {reason}"
+        );
+        // No evidence, no facts: a rejection collects nothing.
+        let db = rpc.db();
+        let ev_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ev_rows, 0, "reason {reason}");
+        // Audit reason names the rejection (§6.2).
+        let audit = audit_failed_reason(&db, &job_id);
+        assert!(
+            audit.contains(&format!("(rejected: {reason} check: {check_id})")),
+            "reason {reason}: audit {audit}"
+        );
+        // Outbox payload: IDs + status + kind/code only (§6.4) —
+        // no reason text, no raw details.
+        let payload = outbox_failed_payload(&db, &job_id);
+        assert_eq!(payload["jobId"], job_id, "reason {reason}");
+        assert_eq!(
+            payload["capability"], "inventory.collect",
+            "reason {reason}"
+        );
+        assert_eq!(payload["ciId"], lab.ci_id, "reason {reason}");
+        assert_eq!(payload["groupId"], lab.group_id, "reason {reason}");
+        assert_eq!(
+            payload["failureKind"], "protocol-response",
+            "reason {reason}"
+        );
+        assert_eq!(payload["failureCode"], code, "reason {reason}");
+        assert_eq!(
+            payload.as_object().unwrap().len(),
+            6,
+            "reason {reason}: outbox payload must carry exactly the six fields, got {payload}"
+        );
+        assert!(
+            payload.to_string().len() < 256 * 1024,
+            "reason {reason}: outbox payload must fit the 256 KiB cap"
+        );
+        // §9.4 item 3: exactly one failed + one evaluated + one
+        // closed event — no duplicate transitions.
+        assert_eq!(
+            outbox_event_count(&db, &job_id, "molecule.relay.job.failed"),
+            1,
+            "reason {reason}"
+        );
+        assert_eq!(
+            outbox_event_count(&db, &job_id, "molecule.relay.job.evaluated"),
+            1,
+            "reason {reason}"
+        );
+        assert_eq!(
+            outbox_event_count(&db, &job_id, "molecule.relay.job.closed"),
+            1,
+            "reason {reason}"
+        );
+        // §9.4 item 6: the stored result doc carries no facts and
+        // no evidence refs — a rejection collects nothing.
+        let stored = stored_result_json(&db, &job_id);
+        assert!(stored.get("facts").is_none(), "reason {reason}");
+        assert!(stored.get("evidenceRefs").is_none(), "reason {reason}");
+        assert!(
+            stored["targets"][0].get("facts").is_none(),
+            "reason {reason}"
+        );
+        drop(db);
+        // The audit chain still verifies after the rejection.
+        let v = rpc.ok("audit.verifyChain", json!({"sessionId": admin}));
+        assert_eq!(v["valid"], true, "reason {reason}");
+        assert!(v["checked"].as_i64().unwrap() > 0, "reason {reason}");
+    }
+}
+
+#[test]
+fn rejection_missing_dispatch_id_fails_malformed() {
+    // §9.2 item 2: a result with no dispatchId is a protocol
+    // violation — the job fails closed with MALFORMED_RESULT, and
+    // carries no rejection object (nothing was validated).
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_NO_DISPATCH_ID".to_string(),
+        "1".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rej-nodid", "10.0.99.72");
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rej-nodid");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureKind"], "protocol-response");
+    assert_eq!(job["failureCode"], "MALFORMED_RESULT");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert!(detail["job"]["rejection"].is_null());
+}
+
+#[test]
+fn stale_wrong_dispatch_id_ignored_real_result_accepted() {
+    // §9.2 item 3: a signed result naming an unknown dispatchId
+    // is ignored + audited; the real result is then accepted and
+    // the job completes.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_STALE_RESULT".to_string(),
+        "wrong-id".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-stale-id", "10.0.99.73");
+    let before = health_stale_ignored(&mut rpc, &admin);
+    let job = submit_inventory(&mut rpc, &admin, &lab, "stale-id");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null(), "job must complete: {job}");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    assert!(health_stale_ignored(&mut rpc, &admin) > before);
+    let db = rpc.db();
+    assert_eq!(stale_audit_count(&db, &job_id), 1);
+    let reason: String = db
+        .query_row(
+            "SELECT reason FROM audit WHERE action = 'relay.protocol.stale_result' AND resource = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reason.contains(&job_id), "stale audit reason: {reason}");
+}
+
+#[test]
+fn duplicate_rejection_emits_one_failed_event() {
+    // §9.2 item 4: a two-target job whose rejected results are
+    // each duplicated: the job fails once — exactly one
+    // RELAY_JOB_FAILED event, and the duplicates are ignored.
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "FAKE_WORKER_REJECT".to_string(),
+            "unsupported-capability".to_string(),
+        ),
+        (
+            "FAKE_WORKER_STALE_RESULT".to_string(),
+            "duplicate".to_string(),
+        ),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-dup-a",
+        "10.0.99.74",
+        "sw-dup-b",
+        "10.0.99.75",
+    );
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "dup-rej"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    assert_eq!(outbox_failed_count(&db, &job_id), 1);
+    // §9.4 item 5: the duplicate rejection created no second
+    // failed transition either (one relay.job.failed audit row).
+    let failed_audits: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'relay.job.failed' AND resource = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(failed_audits, 1);
+    assert!(stale_audit_count(&db, &job_id) >= 1);
+    drop(db);
+    assert!(health_stale_ignored(&mut rpc, &admin) >= 1);
+}
+
+#[test]
+fn conflicting_duplicate_keeps_rejection_code() {
+    // §9.2 item 5: after a rejected result, a completed result
+    // for the same dispatchId is stale — the job stays failed
+    // with the rejection code, never completed. The stale line is
+    // only observed on the NEXT dispatch (run_job returns on the
+    // first result, leaving the duplicate in the pipe), so this
+    // is a two-target job: the first target's conflict is
+    // flushed — ignored + audited — during the second target's
+    // dispatch, before its own rejected result is read.
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "FAKE_WORKER_REJECT".to_string(),
+            "unsupported-capability".to_string(),
+        ),
+        (
+            "FAKE_WORKER_STALE_RESULT".to_string(),
+            "conflict".to_string(),
+        ),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-conflict-a",
+        "10.0.99.76",
+        "sw-conflict-b",
+        "10.0.99.77",
+    );
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "conflict-rej"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureKind"], "protocol-response");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert_eq!(
+        detail["job"]["rejection"]["reasonKey"],
+        "unsupported-capability"
+    );
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|t| t["status"] == "rejected"));
+    // The first target's conflict was ignored, not evaluated.
+    assert!(health_stale_ignored(&mut rpc, &admin) >= 1);
+    let db = rpc.db();
+    assert!(stale_audit_count(&db, &job_id) >= 1);
+    assert_eq!(outbox_failed_count(&db, &job_id), 1);
+}
+
+#[test]
+fn late_result_after_expiry_keeps_expired_job() {
+    // §9.2 item 6 (~45 s): a worker silent past the ack window
+    // expires the job ACK_TIMEOUT at 40 s; the late answer never
+    // revives it — but the next job for the same target completes.
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "FAKE_WORKER_SILENT_FIRST_DISPATCH".to_string(),
+            "1".to_string(),
+        ),
+        ("FAKE_WORKER_SILENT_SECONDS".to_string(), "45".to_string()),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-late", "10.0.99.77");
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "late-1");
+    assert_eq!(job1["state"], "expired");
+    assert_eq!(job1["failureKind"], "protocol-response");
+    assert_eq!(job1["failureCode"], "ACK_TIMEOUT");
+    let job2 = submit_inventory(&mut rpc, &admin, &lab, "late-2");
+    assert_eq!(job2["state"], "closed");
+    assert!(
+        job2["failureCode"].is_null(),
+        "second job must complete: {job2}"
+    );
+}
+
+#[test]
+fn rejection_malformed_variants_fail_closed() {
+    // §9.2 item 7: a rejected result that violates the engine's
+    // validation fails the job MALFORMED_RESULT — the worker's
+    // raw details are never trusted.
+    for variant in [
+        "unknown-reason",
+        "oversized-details",
+        "prohibited-summary",
+        "with-capability-results",
+    ] {
+        let mut rpc = Rpc::new_with_extra_env(vec![
+            (
+                "FAKE_WORKER_REJECT".to_string(),
+                "unsupported-capability".to_string(),
+            ),
+            (
+                "FAKE_WORKER_REJECT_MALFORMED".to_string(),
+                variant.to_string(),
+            ),
+        ]);
+        let (admin, op, _appr, _ro) = rpc.users();
+        let lab = lab_target(
+            &mut rpc,
+            &admin,
+            &op,
+            &format!("sw-mal-{variant}"),
+            "10.0.99.78",
+        );
+        let job = submit_inventory(&mut rpc, &admin, &lab, &format!("mal-{variant}"));
+        assert_eq!(job["state"], "closed", "variant {variant}");
+        assert_eq!(job["failureKind"], "protocol-response", "variant {variant}");
+        assert_eq!(job["failureCode"], "MALFORMED_RESULT", "variant {variant}");
+        let job_id = job["jobId"].as_str().unwrap().to_string();
+        let detail = rpc.ok(
+            "relay.job.get",
+            json!({"sessionId": admin, "jobId": job_id}),
+        );
+        assert!(detail["job"]["rejection"].is_null(), "variant {variant}");
+    }
+}
+
+#[test]
+fn rejection_bad_signature_fails_malformed() {
+    // §9.2 item 8: a rejected result signed with the wrong key
+    // fails signature verification — MALFORMED_RESULT, no
+    // rejection object.
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "FAKE_WORKER_REJECT".to_string(),
+            "unsupported-capability".to_string(),
+        ),
+        ("FAKE_WORKER_BAD_SIG".to_string(), "1".to_string()),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-badsig", "10.0.99.79");
+    let job = submit_inventory(&mut rpc, &admin, &lab, "badsig-rej");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureKind"], "protocol-response");
+    assert_eq!(job["failureCode"], "MALFORMED_RESULT");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert!(detail["job"]["rejection"].is_null());
+}
+
+#[test]
+fn stale_wrong_job_id_ignored() {
+    // §9.2 item 9: a signed result naming another job is ignored
+    // + audited; the real result is accepted and the job
+    // completes — no job row is affected by the foreign result.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_STALE_RESULT".to_string(),
+        "wrong-job".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-wrongjob", "10.0.99.80");
+    let before = health_stale_ignored(&mut rpc, &admin);
+    let job = submit_inventory(&mut rpc, &admin, &lab, "wrong-job");
+    assert_eq!(job["state"], "closed");
+    assert!(job["failureCode"].is_null(), "job must complete: {job}");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    assert!(health_stale_ignored(&mut rpc, &admin) > before);
+    let db = rpc.db();
+    assert_eq!(stale_audit_count(&db, &job_id), 1);
+    let reason: String = db
+        .query_row(
+            "SELECT reason FROM audit WHERE action = 'relay.protocol.stale_result' AND resource = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // The stale audit row names the job being read for (its
+    // reason carries the got/expected dispatchIds); the foreign
+    // jobId is proven by the job completing anyway.
+    assert!(reason.contains(&job_id), "stale audit reason: {reason}");
+}
+
+#[test]
+fn ack_timeout_redispatch_nonce_replay() {
+    // §9.2 item 10 (~25 s): the first dispatch stays silent past
+    // the 20 s ack timeout, so the engine re-dispatches with a
+    // FRESH dispatchId; the worker — same process, so its
+    // per-process seen-set still holds the nonce — rejects the
+    // replay with nonce-replay, and the accepted rejection
+    // carries redispatched: true.
+    let log = dispatch_log_path();
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "FAKE_WORKER_SILENT_FIRST_DISPATCH".to_string(),
+            "1".to_string(),
+        ),
+        ("FAKE_WORKER_SILENT_SECONDS".to_string(), "25".to_string()),
+        ("FAKE_WORKER_NONCE_REPLAY".to_string(), "1".to_string()),
+        (
+            "FAKE_WORKER_DISPATCH_LOG".to_string(),
+            log.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-redispatch", "10.0.99.81");
+    let job = submit_inventory(&mut rpc, &admin, &lab, "redispatch");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureKind"], "protocol-response");
+    assert_eq!(job["failureCode"], "ENVELOPE_NONCE_REPLAY");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let rej = &detail["job"]["rejection"];
+    assert_eq!(rej["reasonKey"], "nonce-replay");
+    assert_eq!(rej["checkId"], "envelope_check_3");
+    assert_eq!(rej["redispatched"], true);
+    let db = rpc.db();
+    let audit = audit_failed_reason(&db, &job_id);
+    assert!(
+        audit.contains("(rejected: nonce-replay check: envelope_check_3 redispatched)"),
+        "audit: {audit}"
+    );
+    drop(db);
+    // The dispatch log proves the re-dispatch carried a fresh id.
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let mut rows: Vec<(&str, &str)> = lines.lines().filter_map(|l| l.split_once(' ')).collect();
+    rows.retain(|(j, _)| *j == job_id);
+    assert_eq!(rows.len(), 2, "dispatch log: {lines}");
+    assert_ne!(rows[0].1, rows[1].1, "the two dispatchIds must differ");
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn rejection_multi_target_nonce_replay_second_target() {
+    // §9.3 item 5: with nonce tracking on, a two-target job
+    // replays the SAME nonce on both dispatches (nonce is
+    // per-job), so the second target is rejected nonce-replay
+    // while the first completes — the job fails with the
+    // rejection code. (The multi-target nonce scope itself is
+    // issue #24/G14; this test pins the CURRENT behaviour.)
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_NONCE_REPLAY".to_string(),
+        "1".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-nr-a",
+        "10.0.99.82",
+        "sw-nr-b",
+        "10.0.99.83",
+    );
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "nr-two"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureKind"], "protocol-response");
+    assert_eq!(job["failureCode"], "ENVELOPE_NONCE_REPLAY");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["status"], "completed");
+    assert_eq!(targets[1]["status"], "rejected");
+    assert_eq!(targets[1]["failureCode"], "ENVELOPE_NONCE_REPLAY");
+    assert_eq!(detail["job"]["rejection"]["reasonKey"], "nonce-replay");
+}
+
+#[test]
+fn rejection_all_targets_same_reason() {
+    // §9.3 item 6: every target rejects with the same reason —
+    // the job fails once with that code, both targets rejected.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_REJECT".to_string(),
+        "unsupported-capability".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-all-a",
+        "10.0.99.84",
+        "sw-all-b",
+        "10.0.99.85",
+    );
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "all-rej"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|t| t["status"] == "rejected"));
+    assert_eq!(
+        detail["job"]["rejection"]["reasonKey"],
+        "unsupported-capability"
+    );
+    let db = rpc.db();
+    assert_eq!(outbox_failed_count(&db, &job_id), 1);
+}
+
+#[test]
+fn rejection_mixed_reasons_first_target_wins() {
+    // §9.3 item 7: targets reject with different reasons — the
+    // FIRST failing target's code is the job-level code, and the
+    // job-level rejection object names the first reason.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_REJECT_BY_TARGET_INDEX".to_string(),
+        "0:unsupported-capability,1:expired".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (a, b) = lab_target_pair(
+        &mut rpc,
+        &admin,
+        &op,
+        "sw-mix-a",
+        "10.0.99.86",
+        "sw-mix-b",
+        "10.0.99.87",
+    );
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "mix-rej"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let detail = rpc.ok(
+        "relay.job.get",
+        json!({"sessionId": admin, "jobId": job_id}),
+    );
+    assert_eq!(
+        detail["job"]["rejection"]["reasonKey"],
+        "unsupported-capability"
+    );
+    assert_eq!(detail["job"]["rejection"]["checkId"], "envelope_check_5");
+    let targets = detail["targets"].as_array().unwrap();
+    assert_eq!(targets[0]["status"], "rejected");
+    assert_eq!(targets[0]["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    assert_eq!(targets[1]["status"], "rejected");
+    assert_eq!(targets[1]["failureCode"], "ENVELOPE_EXPIRED");
+}
+
+#[test]
+fn rejection_workflow_step_not_retried() {
+    // §9.3 items 3–4: a workflow step whose job is rejected fails
+    // the instance WITHOUT retry — CAPABILITY_NOT_SUPPORTED is
+    // not in the workflow retryable set (NETMIKO_TIMEOUT /
+    // WORKER_ERROR / ACK_TIMEOUT / WORKER_DIED only), so
+    // next_attempt_at stays NULL and exactly one relay job exists
+    // for the CI.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_REJECT".to_string(),
+        "unsupported-capability".to_string(),
+    )]);
+    let (admin, op, appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-wf-rej", "10.0.99.88");
+    let ch = rpc.ok("itsm.change.create", full_change_params(&op, &lab.ci_id));
+    let ch = request_and_approve(&mut rpc, &op, &appr, &ch);
+    let expires =
+        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    rpc.ok(
+        "workflow.definition.create",
+        json!({
+            "sessionId": admin,
+            "id": "wf-relay-reject",
+            "name": "Relay step rejected (issue #16)",
+            "trigger": {"eventType": "itsm.change.approved", "condition": null},
+            "steps": [
+                {"key": "submit-relay-job", "type": "relay.job.submit", "params": {"capability": "inventory.collect", "ciId": lab.ci_id}, "maxAttempts": 3}
+            ]
+        }),
+    );
+    let inst = rpc.ok(
+        "workflow.start",
+        json!({"sessionId": admin, "definitionId": "wf-relay-reject", "triggerEventId": "evt-relay-reject-1",
+               "delegation": {"executor": "admin", "changeId": ch["id"], "expiresAt": expires}}),
+    );
+    assert_eq!(inst["status"], "failed");
+    let inst_id = inst["id"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    let (ec, next, attempt): (Option<String>, Option<String>, i64) = db
+        .query_row(
+            "SELECT error_code, next_attempt_at, attempt FROM workflow_steps WHERE instance_id = ?1",
+            params![inst_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ec.as_deref(), Some("CAPABILITY_NOT_SUPPORTED"));
+    assert!(
+        next.is_none(),
+        "a non-retryable step must not schedule a retry, got {next:?}"
+    );
+    assert_eq!(attempt, 1, "the step ran exactly once");
+    let jobs: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM relay_jobs WHERE ci_id = ?1",
+            params![lab.ci_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1, "exactly one relay job for the CI");
+}
+
+#[test]
+fn rejection_creates_no_facts_evidence_or_baseline() {
+    // §9.5: a rejected inventory creates nothing — no facts
+    // update, no evidence rows, and the earlier baseline still
+    // stands (the rejected job is not baseline-eligible).
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rej-base", "10.0.99.89");
+    // Real inventory via the fake worker: the eligible baseline.
+    let job1 = submit_inventory(&mut rpc, &admin, &lab, "rej-base-1");
+    assert_eq!(job1["state"], "closed");
+    let job1_id = job1["jobId"].as_str().unwrap().to_string();
+    let first = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(first["baselineId"], job1_id);
+    assert_eq!(first["eligible"], true);
+    // Restart with the rejecting worker: the second inventory is
+    // rejected at the envelope, before any device contact.
+    rpc.stop();
+    let mut rpc = rpc;
+    rpc.extra_env = vec![(
+        "FAKE_WORKER_REJECT".to_string(),
+        "unsupported-capability".to_string(),
+    )];
+    rpc.restart();
+    let admin = rpc.login_as("admin");
+    let job2 = submit_inventory(&mut rpc, &admin, &lab, "rej-base-2");
+    assert_eq!(job2["state"], "closed");
+    assert_eq!(job2["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job2_id = job2["jobId"].as_str().unwrap().to_string();
+    // The stored platform facts are still the first job's.
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["facts"]["model"], "DRN-9300");
+    assert_eq!(facts["facts"]["source"], "inventory.collect");
+    // No evidence rows for the rejected job.
+    let db = rpc.db();
+    let ev_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+            params![job2_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ev_rows, 0);
+    drop(db);
+    // The baseline is still the first job, still eligible.
+    let again = rpc.ok(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(again["baselineId"], job1_id);
+    assert_ne!(again["baselineId"], job2_id);
+    assert_eq!(again["eligible"], true);
+    assert_eq!(again["matches"], true);
+}
+
+#[test]
+fn rejection_only_job_has_no_baseline() {
+    // §9.5 items 1 + 3: a rejected inventory.collect is the
+    // CI's ONLY inventory job — there is no baseline at all
+    // (compareBaseline refuses: no inventory baseline yet), and
+    // naming the rejected job explicitly is refused as
+    // ineligible (the rejected target's outcome is not
+    // "completed"). The pre-set platform facts are untouched.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_REJECT".to_string(),
+        "unsupported-capability".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rej-nobase", "10.0.99.90");
+    let job = submit_inventory(&mut rpc, &admin, &lab, "rej-nobase");
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    // No baseline: the CI's only inventory job is the rejected
+    // one, so there is no eligible baseline — and the refusal
+    // names the rejected outcome.
+    let (code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("No eligible inventory baseline")
+            && msg.contains("target outcome for this CI is 'rejected'"),
+        "unexpected message: {msg}"
+    );
+    // Naming the rejected job explicitly is refused as ineligible.
+    let (code, msg) = rpc.err(
+        "relay.device.compareBaseline",
+        json!({"sessionId": admin, "ciId": lab.ci_id, "baselineId": job_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("not an eligible inventory baseline"),
+        "unexpected message: {msg}"
+    );
+    // The pre-set platform facts are untouched by the rejection.
+    let facts = rpc.ok(
+        "relay.device.getPlatformFacts",
+        json!({"sessionId": admin, "ciId": lab.ci_id}),
+    );
+    assert_eq!(facts["facts"]["model"], "PRE-SET-MODEL");
+    assert_eq!(facts["facts"]["serial"], "PRE-SET-SERIAL");
+    // No evidence rows for the rejected job.
+    let db = rpc.db();
+    let ev_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ev_rows, 0);
+}
+
+#[test]
+fn rejection_config_fetch_creates_no_evidence() {
+    // §9.5 item 4: a rejected config.fetch creates no config
+    // evidence — no evidence row, and no file on disk in the
+    // engine's evidence store.
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "FAKE_WORKER_REJECT".to_string(),
+        "unsupported-capability".to_string(),
+    )]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-rej-cfg", "10.0.99.91");
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "config.fetch", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "rej-cfg"}),
+    );
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["failureCode"], "CAPABILITY_NOT_SUPPORTED");
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    let db = rpc.db();
+    let ev_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM device_evidence WHERE job_id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ev_rows, 0);
+    drop(db);
+    // No file on disk in the evidence store.
+    let evidence_dir = rpc.dir.join("evidence");
+    let mut files = 0;
+    if evidence_dir.exists() {
+        for entry in std::fs::read_dir(&evidence_dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_dir() {
+                files += std::fs::read_dir(entry.path()).unwrap().count();
+            } else {
+                files += 1;
+            }
+        }
+    }
+    assert_eq!(files, 0, "no evidence files must exist on disk");
+}

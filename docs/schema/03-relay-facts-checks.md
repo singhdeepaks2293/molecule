@@ -312,6 +312,7 @@ Result (`_new_result` / `_emit_result`, `worker.py:174–188`):
   "kind": "result",
   "jobId": "<id>",
   "seq": "<assigned at emit time>",
+  "dispatchId": "<echoes the dispatch's id — required, issue #16>",
   "status": "completed | failed | rejected",
   "failureKind": "<one of the six kinds, or null>",
   "failureCode": "<worker code, or null>",
@@ -406,9 +407,13 @@ created/… → expired | timed_out | cancelled   (no result)
   in `finish_job`; `finished_at` set on `closed`). Lease revocation
   (`molecule.relay.job.credential_lease_revoked`) is emitted on close,
   and a waiting workflow instance receives the `relay-job-result`
-  signal. A top-level worker `rejected` result is handled on the submit
-  path as a job failure (the submit-path comment notes the rejection is
-  covered via the malformed/expired handling — see Not documented).
+  signal. A top-level worker `rejected` result is preserved per
+  target by the dispatch loop in the combined doc's `rejections` map
+  (`{ciId: {result, redispatched}}`) and evaluated by
+  `evaluate_result`'s rejected branch (§A.9 step 2) — the job fails
+  with the mapped code and the job-level `rejection` object (issue
+  #16; the stale submit-path comment claiming otherwise was
+  corrected).
 - `expired`: expiry passed before dispatch/result; `timed_out`: wall-clock
   exceeded (`failureCode: "JOB_TIMEOUT"`); `cancelled`: cancel requested
   (see below). All three go through `terminate_without_result`: terminal
@@ -416,8 +421,11 @@ created/… → expired | timed_out | cancelled   (no result)
 - Terminal statuses (`TERMINAL_JOB_STATUSES`): `completed`, `failed`,
   `rejected`, `expired`, `timed_out`, `cancelled`, `closed`. Note
   `evaluated` is **not** in the terminal list, and `rejected` is listed
-  as terminal although no stored job status `rejected` was observed in
-  the submit/evaluate flow at HEAD (see Not documented).
+  although it is never a stored `relay_jobs.status`: `rejected` is a
+  worker *result* status (issue #16) — a rejected job is stored
+  `failed` (then `closed`) with the mapped failure code and the
+  `rejection` object. The UI's "rejected" filter is a computed
+  pseudo-state over the rejection-code set, not a stored state.
 
 `relay.job.submit` request params: `capability` (required),
 `targetCiId` and/or `targetCiIds[]`, `endpointId?`, `groupId?`,
@@ -428,7 +436,9 @@ pass, see Not documented), `expiresAt?` (RFC 3339; default now +
 (`job_public_json`, `relay.rs:3810+`): `jobId, idempotencyKey,
 capability, ciId, targetCiIds[], groupId, relayId, changeId,
 workflowInstanceId, stepRef, status, phase, failureKind, failureCode,
-results[]` (stored result-doc `targets`), `evidenceIds[]`,
+rejection` (the §A.11 job-level rejection object, null unless the job
+failed via rejection),
+`results[]` (stored result-doc `targets`), `evidenceIds[]`,
 `backupEvidenceId` (null unless `config.backup`), `credentialId`,
 `authorizedBy, createdBy, createdAt, updatedAt, startedAt, finishedAt,
 expiresAt`. The `nonce` is never returned. `phase` is stored but its
@@ -473,10 +483,29 @@ be `active`; (4) at most 5 in-flight jobs per group
    and the job fails `protocol-response / WORKER_SECRET_LEAK` with no
    evidence stored.
 2. **Per-target matching.** `capabilityResults[]` entries are matched to
-   targets by `ciId`. A target with no entry → outcome
+   targets by `ciId`. A target in the combined doc's `rejections` map
+   is evaluated by the **rejected branch first** (issue #16): the
+   rejection is validated (`validate_rejection` — the worker's reason
+   key maps through the fixed §9.1 table to check id, failure code and
+   an engine-composed safe message; the worker's raw details are never
+   trusted), the target outcome is `{ciId, status: "rejected",
+   failureKind: "protocol-response", failureCode: <mapped code>,
+   summary: <safe message>, evidenceIds: [], details: {stage,
+   checkId, reasonKey, offendingField}}`, the job fails, and the
+   first failing target's rejection becomes the job-level `rejection`
+   object in the stored result doc (`{reasonKey, stage:
+   "envelope_validation", checkId, failureCode, offendingField,
+   message}`, + `redispatched: true` when the accepted rejection
+   answered an ack-timeout re-dispatch). A rejected result that fails
+   validation fails the job closed with `MALFORMED_RESULT` instead.
+   A target with **neither** a `capabilityResults` entry **nor** a
+   `rejections` entry → outcome
    `{ciId, status: "failed", failureKind: "protocol-response",
    failureCode: "MISSING_TARGET_RESULT", summary: null, evidenceIds: []}`
-   and the job fails. Worker status `completed` → completed;
+   and the job fails. `MISSING_TARGET_RESULT` is reserved for a
+   genuinely absent result for a specific dispatched target — a
+   rejected target is never `MISSING_TARGET_RESULT`. Worker status
+   `completed` → completed;
    `not-supported` → failed `protocol-response /
    CAPABILITY_NOT_SUPPORTED`; any other status → failed, re-mapped from
    the code (see A.11); a failed target with an empty code →
@@ -635,6 +664,39 @@ job-level code). Worker rejection reasons (§A.6):
 `unsupported-capability`, `plan-unexpected`, `plan-required`,
 `malformed-envelope`; job-message failures: `malformed-job`,
 `missing-field`, `target-not-allowed`, `over-limit`.
+
+Rejection failure codes (issue #16 — engine-constructed from the
+worker's reason key through the fixed table in Relay Design §9.1;
+all `protocol-response`, none in the workflow retryable set):
+
+| Code | Check | Worker reason |
+|---|---|---|
+| `ENVELOPE_BAD_SIGNATURE` | `envelope_check_1` | `bad-signature` |
+| `ENVELOPE_EXPIRED` | `envelope_check_2` | `expired` |
+| `ENVELOPE_NONCE_REPLAY` | `envelope_check_3` | `nonce-replay` |
+| `ENVELOPE_WRONG_GROUP` | `envelope_check_4` | `wrong-relay-group` |
+| `CAPABILITY_NOT_SUPPORTED` | `envelope_check_5` | `unsupported-capability` |
+| `ENVELOPE_PLAN_UNEXPECTED` | `envelope_check_6` | `plan-unexpected` |
+| `ENVELOPE_PLAN_REQUIRED` | `envelope_check_6` | `plan-required` |
+| `ENVELOPE_MALFORMED` | `envelope_check_0` | `malformed-envelope` |
+
+`result_json.rejection` (the job-level rejection object, stored
+only when the job failed via rejection): `{reasonKey, stage:
+"envelope_validation", checkId, failureCode, offendingField,
+message}` (+ `redispatched: true` when the accepted rejection
+answered an ack-timeout re-dispatch). Exposed verbatim by
+`job_public_json` as `rejection` (null otherwise); the
+`relay.job.failed` audit reason names it
+(`relay job <id> -> failed (rejected: <reason> check: <check>)`).
+`relay.health` exposes `staleResultsIgnored` — the count of
+stale/duplicate/conflicting/late results ignored by dispatchId
+matching (§A.8). Per-attempt correlation: every dispatch mints a
+fresh `dispatchId` (UUID v4) inside the signed envelope; the worker
+echoes it into every result; a result is accepted only when its
+`dispatchId` equals the dispatch currently awaited (missing or
+malformed → `MALFORMED_RESULT`; well-formed but unexpected →
+ignored + audited as `relay.protocol.stale_result`, and the
+supervisor keeps reading).
 
 Design-doc §9 class names were explicitly **not verified** and three
 were wrong (no `NetmikoReadTimeoutException` — it is `ReadTimeout`; no
@@ -1889,11 +1951,13 @@ dry-run-report | backup`; no HEAD capability emits `dry-run-report`
   `relays` table enrols nodes, but no code read in this pass selects a
   registered node to run a job. Remote-node dispatch (if any) is not
   documented here.
-- **`relay.job` `rejected` stored status.** `rejected` is in
-  `TERMINAL_JOB_STATUSES` and a worker `rejected` result is handled on
-  the submit path, but no stored `relay_jobs.status = 'rejected'` write
-  was observed in the paths traced; whether a rejected job is stored as
-  `failed` or as `rejected` is not established.
+- **`relay.job` `rejected` stored status — ESTABLISHED (issue #16).**
+  `rejected` is in `TERMINAL_JOB_STATUSES` but is never a stored
+  `relay_jobs.status`: it is a worker *result* status. A rejected
+  job is stored `failed` (then `closed`) with the mapped failure
+  code and the `rejection` object in `result_json` (see §A.9 step
+  2). The UI's "rejected" filter is a computed pseudo-state over
+  the rejection-code set.
 - **Exact JSON of `relay.evidence.list` envelope and of
   `group_public_json` / `node_public_json` / `hostkey_public_json` /
   `credential_public_json` / `endpoint_public_json`.** The row columns

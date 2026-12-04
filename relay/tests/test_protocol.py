@@ -171,3 +171,149 @@ def test_heartbeat_emitted_when_idle():
     assert len(messages) == 1
     assert messages[0]["kind"] == "heartbeat"
     assert messages[0]["protocol"] == "molecule.relay/1"
+
+
+# ---------------------------------------------------------------------------
+# Issue #16 — worker rejection shape, signature, dispatchId echo (§9.1)
+# ---------------------------------------------------------------------------
+
+REJECTION_CASES = [
+    # (name, job builder) -> (expected reason, expected details)
+    ("bad-signature", lambda: make_job(envelope=_forged_envelope())),
+    ("expired", lambda: make_job(envelope=make_envelope(expiresAt="2020-01-01T00:00:00Z"))),
+    ("wrong-relay-group", lambda: make_job(envelope=make_envelope(relayGroup="rg-other-site"))),
+    ("unsupported-capability", lambda: make_job(envelope=make_envelope(capability="config.apply"))),
+    ("plan-unexpected", lambda: make_job(envelope=make_envelope(planRef="plan_1"))),
+    ("malformed-envelope", lambda: _missing_field_job()),
+]
+
+
+def _forged_envelope():
+    envelope = make_envelope()
+    envelope["sig"] = "0" * 64
+    return envelope
+
+
+def _missing_field_job():
+    envelope = make_envelope()
+    del envelope["nonce"]
+    envelope["sig"] = "0" * 64  # sig now invalid too — the field check fires first
+    return make_job(envelope=envelope)
+
+
+def _rejection_for(case):
+    """Run one rejection case through a fresh worker; return (result, factory)."""
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    result, _messages = run_job_through_worker(worker, stdout, case())
+    return result, factory
+
+
+def test_rejected_result_shape():
+    # §9.1 item 1: a rejected result carries status "rejected", a
+    # controlled reason, details with only missingField/platform —
+    # and no failureKind/failureCode/summary/capabilityResults/
+    # evidenceRefs/facts with a value.
+    result, factory = _rejection_for(lambda: make_job(envelope=make_envelope(capability="config.apply")))
+    assert result["status"] == "rejected"
+    assert result["reason"] == "unsupported-capability"
+    assert result["details"] == {"platform": "ios-xe"}
+    assert result.get("failureKind") is None
+    assert result.get("failureCode") is None
+    assert "summary" not in result
+    assert result.get("capabilityResults") == []
+    assert result.get("evidenceRefs") == []
+    assert "facts" not in result
+    assert factory.drivers == []  # no device contact
+
+
+def test_rejected_result_signature_verifies():
+    # §9.1 item 2: the rejected result verifies with hmac_verify
+    # against the launch key (cross-language vector — the same
+    # canonical bytes are verified by the Rust verify_signature in
+    # the engine test, §9.2 item 1), and NOT against another key.
+    result, _factory = _rejection_for(lambda: make_job(envelope=make_envelope(capability="config.apply")))
+    assert canonical.hmac_verify(KEY, canonical.strip_sig(result), result["sig"])
+    assert not canonical.hmac_verify(OTHER_KEY, canonical.strip_sig(result), result["sig"])
+
+
+def test_dispatch_id_echoed_into_every_result():
+    # §9.1 item 3: a job message carrying dispatchId produces a
+    # result carrying the same value — completed, failed, and
+    # rejected alike.
+    dispatch_id = "11111111-2222-4333-8444-555555555555"
+    # completed
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    result, _m = run_job_through_worker(
+        worker, stdout, make_job(envelope=make_envelope(dispatchId=dispatch_id))
+    )
+    assert result["status"] == "completed"
+    assert result["dispatchId"] == dispatch_id
+    # failed (job-message validation failure, step 0)
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    bad = make_job(envelope=make_envelope(dispatchId=dispatch_id))
+    del bad["credential"]
+    result, _m = run_job_through_worker(worker, stdout, bad)
+    assert result["status"] == "failed"
+    assert result["dispatchId"] == dispatch_id
+    # rejected
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    result, _m = run_job_through_worker(
+        worker, stdout, make_job(envelope=make_envelope(capability="config.apply", dispatchId=dispatch_id))
+    )
+    assert result["status"] == "rejected"
+    assert result["dispatchId"] == dispatch_id
+
+
+def test_dispatch_id_absent_inbound_is_not_invented():
+    # §9.1 item 4: no dispatchId inbound -> the worker echoes
+    # nothing (the engine-side Malformed is the engine test, §9.2
+    # item 2).
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    result, _m = run_job_through_worker(worker, stdout, make_job())
+    assert result["status"] == "completed"
+    assert "dispatchId" not in result
+
+
+def test_rejection_details_bound_for_every_reason():
+    # §9.1 item 5: the canonical bytes of `details` fit in 4 KiB
+    # for every reason code. The nonce-replay case needs a second
+    # run of the same job against one worker; plan-required needs
+    # a precheck.run job with a null planRef.
+    from tests.helpers import make_precheck_job
+
+    cases = list(REJECTION_CASES)
+    for _name, build in cases:
+        result, _factory = _rejection_for(build)
+        assert result["status"] == "rejected", _name
+        details_bytes = len(json.dumps(result["details"], sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        assert details_bytes <= 4 * 1024, (_name, details_bytes)
+    # nonce-replay
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    result1, _m = run_job_through_worker(worker, stdout, make_job())
+    assert result1["status"] == "completed"
+    result2, _m = run_job_through_worker(worker, stdout, make_job())
+    assert result2["status"] == "rejected"
+    assert result2["reason"] == "nonce-replay"
+    assert len(json.dumps(result2["details"], sort_keys=True, separators=(",", ":")).encode("utf-8")) <= 4 * 1024
+    # plan-required (precheck.run, null planRef)
+    worker, stdout, stderr, factory = _worker_with_fetch()
+    job = make_precheck_job(
+        checks=[{"name": "c1", "collect": "reachability"}],
+        templates=[],
+        plan_ref=None,
+    )
+    result, _m = run_job_through_worker(worker, stdout, job)
+    assert result["status"] == "rejected"
+    assert result["reason"] == "plan-required"
+    assert len(json.dumps(result["details"], sort_keys=True, separators=(",", ":")).encode("utf-8")) <= 4 * 1024
+
+
+def test_rejected_results_carry_no_retryable():
+    # §9.1 item 6: no `retryable` field on any rejected result —
+    # the worker must not start setting one (the engine owns retry
+    # policy; the workflow retryable list is pinned engine-side,
+    # §9.3 item 4).
+    for _name, build in REJECTION_CASES:
+        result, _factory = _rejection_for(build)
+        assert result["status"] == "rejected", _name
+        assert "retryable" not in result, _name

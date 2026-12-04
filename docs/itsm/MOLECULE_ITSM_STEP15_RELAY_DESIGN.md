@@ -271,9 +271,25 @@ the engine
   JSON-RPC, so the same parsers, the same line discipline, and
   the same "a malformed line is an error, not a crash" rule
   apply.
-- Every message carries `protocol: "molecule.relay/1"`,
-  `jobId`, and `seq` (a per-job monotonic integer starting at
-  1, so a duplicated or reordered line is detectable).
+- Every job-scoped message carries `protocol:
+  "molecule.relay/1"`, `jobId`, and `seq` (a per-job monotonic
+  integer starting at 1, so a duplicated or reordered line is
+  detectable). Heartbeats carry no `jobId`/`seq`: they are
+  worker-scoped, not job-scoped (G5 correction — the earlier
+  draft claimed every message carries all three).
+- Per-attempt correlation (issue #16): every dispatch mints a
+  fresh `dispatchId` (UUID v4) inside the signed envelope; the
+  worker echoes it into every result for that dispatch, so Core
+  accepts a result only when its `dispatchId` equals the dispatch
+  currently awaited. A well-formed but unexpected id — a stale,
+  duplicate, conflicting, or late result, or one naming another
+  job — is ignored + audited and Core keeps reading for the real
+  answer; a missing or malformed id fails the job closed with
+  `MALFORMED_RESULT`. On ack-timeout re-dispatch Core mints a
+  FRESH `dispatchId` (rebuild + re-sign, awaited id moves with
+  it): the re-dispatched line is a new dispatch, not a retry of
+  the old one — so a nonce-replay rejection for the replayed line
+  is distinguishable from the first dispatch's answer.
 - Messages are UTF-8 JSON. No message may contain a credential
   value, a config body, or raw device output except inside the
   designated, size-bounded, evidence-referenced fields (§4.5).
@@ -330,15 +346,32 @@ forever without a result still hits the result timeout (§2.3).
   "kind": "result",
   "jobId": "…",
   "seq": 3,
-  "status": "completed | failed",
+  "dispatchId": "…",          // echoes the dispatch's id (§2.1) — required
+  "status": "completed | failed | rejected",
   "failureKind": null | "connectivity | protocol-response | authentication | authorization | command-acceptance | resulting-state",
   "capabilityResults": [ /* one per target, §4.4 */ ],
   "evidenceRefs": [ /* §4.5 — content hashes + storage refs */ ],
+  "reason": "…",               // rejected only: one of the eight §9.1 reason keys
+  "details": { /* rejected only: missingField and/or platform, ≤ 4 KiB */ },
   "startedAt": "…",
   "finishedAt": "…",
   "sig": "…"   // HMAC-SHA256 over the canonical result, per-launch key
 }
 ```
+
+`rejected` is the worker's pre-evaluation decision (issue
+#16): the envelope failed one of the six §3.4 checks (or the
+capability is unsupported for the platform) BEFORE any device
+contact, so the result carries no `capabilityResults` and no
+evidence. It is a *result* status, not a stored job state —
+Core evaluates it into a stored `failed` with the mapped
+failure code (§9.1) and the job-level `rejection` object
+(`{reasonKey, stage, checkId, failureCode, offendingField,
+message}` — engine-composed, never worker text), then
+`evaluated` → `closed` (§6). A rejected result that fails
+Core's validation (unknown reason, oversized or
+out-of-contract details, prohibited content) fails the job
+closed with `MALFORMED_RESULT` instead.
 
 **Heartbeat (both directions, when idle):** `{"kind":
 "heartbeat", "at": "…"}` every 30 s while the worker is alive
@@ -1069,9 +1102,19 @@ device is refused at `created` — it never reaches dispatch.
 
 ```
 created → validated(Core) → dispatched → acknowledged → validated(worker)
-  → running → completed | failed | expired | cancelled | rejected
+  → running → completed | failed | expired | cancelled
   → evidence uploaded → evaluated(Core) → closed
 ```
+
+`rejected` is NOT a stored job state: it is the worker's
+pre-evaluation decision, carried as a *result* status (§2.2)
+when the envelope fails validation before any device contact.
+Core evaluates a rejected result into a stored `failed` (with
+the mapped failure code, §9.1, and the job-level `rejection`
+object), then `evaluated` → `closed` — so a rejected job is
+stored `closed` with `failureCode` in the rejection-code set,
+never `rejected`. The UI's "rejected" filter is a computed
+pseudo-state over that code set, not a stored state.
 
 Every transition is an event (`molecule.relay.*`, §6.1) plus
 an audit row, in the same transaction as the state change —
@@ -1084,12 +1127,12 @@ to every other mutating method.
 | `validated(Core)` | Core | Envelope signed, nonce recorded, expiry set, credential resolved (reference → value, in memory only). |
 | `dispatched` | Core → worker | Job written to the worker's stdin (local) or to the gateway for forwarding (remote). Dispatch is at-least-once: if the worker never acknowledges within the §2.3 window, Core re-dispatches once, then marks the job `expired` — it never dispatches the same job to two workers. |
 | `acknowledged` | Worker | Worker confirms receipt + envelope signature + group match (the first three §3.4 checks). Acknowledgement does not mean the job will succeed; it means the worker owns it now. |
-| `validated(worker)` | Worker | All six §3.4 checks pass; inventory built; plan re-validated. A failure here is `rejected`, not `failed` — nothing touched a device. |
+| `validated(worker)` | Worker | All six §3.4 checks pass; inventory built; plan re-validated. A failure here is a `rejected` *result*, not a stored `failed` — nothing touched a device — and Core stores it as `failed` with the mapped code + the `rejection` object (§9.1). |
 | `running` | Worker | Device contact begins. Progress messages (§2.2) update the job's displayed phase. |
 | `completed` / `failed` | Worker | Exactly one `result` message (§2.2). `failed` carries a `failureKind` (§9). A worker crash with no result is detected by Core's timeout and becomes `expired`, never silently `completed`. |
 | `expired` | Core | Timeout (§2.3) or delegation expiry mid-flight or job `expiresAt` passed. Partial work is reported as evidence if the worker managed to send it; otherwise the workflow step goes to `state-check`. |
 | `cancelled` | Core (operator or workflow) | An operator with `itsm.change:execute` (or the workflow, on compensation) cancels a job that has not completed. Core sends a `cancel` message; the worker aborts cleanly and reports what it had done as evidence. A cancel that arrives after the result was sent is a no-op (the result stands; the cancel is audited as a late cancel). |
-| `rejected` | Worker (or gateway) | Envelope failed validation (§3.4) or the capability is unsupported for the platform. No device was touched. |
+| `rejected` (result status, not a stored state) | Worker (or gateway) | Envelope failed validation (§3.4) or the capability is unsupported for the platform, decided BEFORE any device contact. No device was touched. Core stores the job `failed` with the §9.1 mapped code + the `rejection` object; the audit reason names it (`relay job … -> failed (rejected: <reason> check: <check>)`). |
 | `evidence uploaded` | Worker → Core | Evidence buffer transferred (local: moved into Core's evidence store; remote: streamed over the mTLS channel) and hash-verified against the result's `evidenceRefs`. A hash mismatch fails the job (`failed`, `failureKind: protocol-response`) — evidence that does not match its hash is not evidence. |
 | `evaluated(Core)` | Core | Core evaluates the result against the change record: does the `failureKind` map to the change's `failure_kind` field? Do the config hashes show the expected change? Does the evidence support the step's `expectedOutcome` (`itsm_change_steps.expected_outcome`)? Evaluation is a Core decision, recorded in `itsm_change_execution_log` (existing table, `rust/src/migrations.rs`) and in the change's `execution_state`. The worker's `completed` is an input to evaluation, not the evaluation itself. |
 | `closed` | Core | Terminal. The job row is retained per the retention policy (Evidence Design doc); the nonce is retained for the same window, then purged. |
@@ -1352,6 +1395,54 @@ enable/privilege-escalation exception class — `enable()` raises a
 plain `ValueError("Failed to enter enable mode...")`, detected by
 message; (3) there is NO Netmiko-specific SSH exception class —
 SSH failures surface as paramiko's `SSHException`.
+
+### 9.1 Worker envelope rejections (issue #16)
+
+A `rejected` result is validated by Core (`validate_rejection`,
+`rust/src/relay.rs`) against this fixed table — the worker's
+reason key is the only worker-controlled input, and the check
+id, failure code, and displayed message are all
+engine-composed from it. The worker never sends a check id.
+`details` may carry only `missingField` (the missing field's
+name) and/or `platform`, each a string, ≤ 4 KiB total; any
+other key, a non-string value, or prohibited content
+(`failureKind`/`failureCode`/`summary`/`capabilityResults`/
+`evidenceRefs`/`facts` with a value, or any key containing
+`password`/`secret`/`token`/`key`/`sig` other than `sig`
+itself) fails the job closed with `MALFORMED_RESULT`. The
+check-5 message names the platform only when it is known
+(`ios-xe` → "IOS-XE", `eos` → "EOS", `fortios` → "FortiOS");
+an unknown platform (the engine dispatches
+`inventory.collect` with platform `"unknown"`) keeps the
+table string verbatim. Check 0 (`malformed-envelope`) is the
+fixed structural id for a malformed envelope. The job-level
+`rejection` object is `{reasonKey, stage:
+"envelope_validation", checkId, failureCode, offendingField,
+message}` (+ `redispatched: true` when the accepted rejection
+answered an ack-timeout re-dispatch); `offendingField` is the
+field *name* only (`missingField` value or `"platform"`).
+Aggregation: the job fails if ANY target rejects; the FIRST
+failing target's code is the job-level code. A rejected job
+creates no facts, no evidence, and no baseline. The workflow
+retryable set (`NETMIKO_TIMEOUT` / `WORKER_ERROR` /
+`ACK_TIMEOUT` / `WORKER_DIED`) does not include any rejection
+code, so a rejected workflow step fails without retry.
+
+| Worker reason | Check | Failure code | Engine-composed safe message |
+|---|---|---|---|
+| `bad-signature` | `envelope_check_1` | `ENVELOPE_BAD_SIGNATURE` | The job was rejected because its authentication signature did not verify. |
+| `expired` | `envelope_check_2` | `ENVELOPE_EXPIRED` | The job was rejected because it arrived after its expiry time. |
+| `nonce-replay` | `envelope_check_3` | `ENVELOPE_NONCE_REPLAY` | The job was rejected because the worker had already accepted this job. |
+| `wrong-relay-group` | `envelope_check_4` | `ENVELOPE_WRONG_GROUP` | The job was rejected because it was addressed to a different relay group. |
+| `unsupported-capability` | `envelope_check_5` | `CAPABILITY_NOT_SUPPORTED` | The worker does not support this capability on this platform. (Known platform substituted: "…on IOS-XE." / "…on EOS." / "…on FortiOS.") |
+| `plan-unexpected` | `envelope_check_6` | `ENVELOPE_PLAN_UNEXPECTED` | The job was rejected because it carried a check plan for a capability that takes none. |
+| `plan-required` | `envelope_check_6` | `ENVELOPE_PLAN_REQUIRED` | The job was rejected because it did not carry the check plan this capability requires. |
+| `malformed-envelope` | `envelope_check_0` | `ENVELOPE_MALFORMED` | The job was rejected because its envelope was malformed. |
+
+`MISSING_TARGET_RESULT` is reserved for a genuinely absent
+result for a specific dispatched target: a target with no
+entry in `capabilityResults` AND no entry in the `rejections`
+map. A rejected target is never `MISSING_TARGET_RESULT`.
 
 | Driver signal (VERIFIED against netmiko 4.8.0) | Worker code | Failure kind | Notes |
 |---|---|---|---|
