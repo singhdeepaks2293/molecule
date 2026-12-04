@@ -227,15 +227,28 @@ after it resolves to `completed` or `failed` does the join re-evaluate. (This is
 `error_code: "PARALLEL_BRANCH_FAILED"` once all non-`uncertain` branches are terminal
 (completed branches keep their status; pending branches that never started become `cancelled`
 when the request is applied at their first selection — a `pending` branch with a cancellation
-request transitions directly to `cancelled` without executing any step). The parent does
+request transitions directly to `cancelled` without executing any step). The parent node does
 **not** wait for `uncertain` branches: the parent's failure is already determined by the
 failed branch, so waiting would only delay a known failure for information that cannot change
-it. The uncertain branch continues to reconcile independently afterwards (its resolution is
-recorded on its own rows; it cannot reopen the parent, per Gate 1 terminal-state
-protection). This is the precise form of the suspension rule: `failFast` is suspended for the
-uncertain branch *as a branch* (it is not cancelled, it reconciles on its own timeline), not
-for the parent join. The cross-gate report records this clarification (§2, and contradiction
-C-4 in §5, of the consistency report).
+it. **But the instance does not proceed to compensation while any branch is `uncertain`.**
+(CORRECTED — consolidated correction pass, 2026-12-04; the previous revision let the parent fail
+*and* instance failure start compensation while an external side effect was still uncertain, so
+compensation could run against an assumed outcome. That is withdrawn.) The instance failure
+transition (Gate 1 I-6, failed-first, OD-12 — unchanged) sets `compensation_phase =
+'needs_intervention'` instead of `'running'`/`'not_started'` whenever one or more nodes are
+`uncertain` or `state-check` at failure time, and compensation does not start until every such
+node is resolved through the resolution-only exception (Gate 1 §8 rule 2b): `workflow.reconcile`
+or `checkStep` may move the node to `completed` or `failed` (verdict with evidence); `retry` is
+refused on a terminal instance. When the last `uncertain`/`state-check` node resolves, the phase
+moves `needs_intervention → pending` in the same transaction (audit +
+`molecule.workflow.compensation.unblocked` event), and the operator resumes compensation via
+`workflow.resume_compensation` or abandons it. The uncertain branch's resolution is recorded on
+its own rows; it cannot reopen the parent, per Gate 1 terminal-state protection. This is the
+precise form of the suspension rule: `failFast` is suspended for the uncertain branch *as a
+branch* (it is not cancelled, it reconciles on its own timeline), not for the parent join — and
+the *instance* waits in `needs_intervention` for the branch's outcome before compensating. The
+full lifecycle is `phase-2-to-final-contract-matrix.md` §6. The cross-gate report records this
+clarification (§2, and contradiction C-4 in §5, of the consistency report).
 
 ### 3.2 `failFast: false`
 
@@ -256,7 +269,7 @@ not evaluate while any branch is `uncertain` (§3.3), because a branch that reso
 
 | `failFast` | Uncertain branch present | Join behaviour |
 |---|---|---|
-| `true` | Yes | Parent fails once all *other* branches are terminal; the uncertain branch reconciles independently afterwards and cannot reopen the parent |
+| `true` | Yes | Parent node fails once all *other* branches are terminal; the uncertain branch reconciles independently afterwards and cannot reopen the parent — but the *instance* does not proceed to compensation: `compensation_phase` is `needs_intervention` until the branch resolves (corrected — see §3.1) |
 | `false` | Yes | Join suspended: parent stays `running` until the uncertain branch resolves to `completed` or `failed`, then the join evaluates |
 
 The asymmetry is deliberate: under `failFast: true` the parent outcome is already determined
@@ -386,7 +399,10 @@ other branches' account while the uncertain branch reconciles independently afte
 In neither mode does an uncertain branch's unresolved effect leak into the parent's output:
 its map entry stays in placeholder form (`{"status": "uncertain"}`) until it resolves, and if
 the parent fails first (fail-fast), the entry is finalised as `{"status": "uncertain",
-"output_discarded": true}` — recorded, not hidden.
+"output_discarded": true}` — recorded, not hidden. Resolution on a `failed` instance follows Gate 1
+§8 rule 2b (completed/failed verdicts only, never `retry`); when the last `uncertain` node on the
+instance resolves, `compensation_phase` moves `needs_intervention → pending` in the same transaction
+and the operator resumes or abandons compensation (contract matrix §6).
 
 ### 5.3 Parent cancellation
 
@@ -398,7 +414,9 @@ harmlessly, §3.4). `uncertain` branches become `cancelled` only after they reso
 cancelled instance with an `uncertain` branch keeps the branch row `uncertain` (with the
 instance `cancelled`) until reconciliation resolves it, because cancelling an unknown effect
 does not make it known; the branch's resolution is recorded for audit, and cannot reopen the
-cancelled instance (Gate 1 terminal-state protection).
+cancelled instance (Gate 1 terminal-state protection). Resolution on a `cancelled` instance follows
+the same resolution-only exception (Gate 1 §8 rule 2b: completed/failed verdicts only, never
+`retry`, never re-execution — evidence only).
 
 ### 5.4 Crash matrix additions (parallel rows)
 
@@ -489,16 +507,21 @@ running + pending branches `cancelled`; the completed branch keeps its status an
 
 ## 8. Open decisions
 
-### G3-OD-1 — `failFast: true` + `uncertain`: parent waits, or fails without the branch? — RECOMMENDATION A (fails without waiting, branch reconciles independently; §3.1, §3.3)
+### G3-OD-1 — `failFast: true` + `uncertain`: parent waits, or fails without the branch? — RECOMMENDATION A (REVISED — consolidated correction pass, 2026-12-04; §3.1, §3.3)
 
-- **A (recommended):** the parent transitions to `failed` once all *other* branches are
-  terminal; the uncertain branch reconciles afterwards and cannot reopen the parent.
-  Rationale: the parent outcome is already determined; waiting would delay a known failure
-  for information that cannot change it.
+- **A (recommended, revised):** the parent *node* transitions to `failed` once all *other*
+  branches are terminal; the uncertain branch reconciles afterwards and cannot reopen the parent;
+  **but the instance does not proceed to compensation while the branch is `uncertain`** — the
+  instance failure sets `compensation_phase = 'needs_intervention'` until the branch resolves, and
+  only then does compensation start (operator-resumed). Rationale: the parent outcome is already
+  determined, so the join need not wait; but compensation must never run against an assumed outcome,
+  so the *instance* waits in a non-executing phase for the unknown effect to be established. The
+  previous form of this recommendation (parent fails *and* compensation starts) is withdrawn: it
+  violated the invariant that compensation never runs against an assumed outcome.
 - **B:** the parent waits for the uncertain branch before failing. Rejected: it delays a
   known failure and conflates "the branch's effect is unknown" with "the parent's outcome is
   unknown" — they are different unknowns.
-- **Blocks Phase 2** if undecided: determines the join evaluation rule.
+- **Blocks Phase 2** if undecided: determines the join evaluation rule and the compensation gate.
 
 ### G3-OD-2 — Discarded output: excluded from the map, or included with a marker? — RECOMMENDATION A (entry kept, value excluded, marker set; §4.3)
 
@@ -531,7 +554,7 @@ running + pending branches `cancelled`; the completed branch keeps its status an
 |---|---|
 | Gate 1 node rows + node paths (`steps.<key>`) | Branch rows extend the path scheme (`steps.<parent>.branches.<branch>`, `.steps.<key>` inside branches) |
 | Gate 1 one-tx-per-transition + fencing | Branch outcome writes and the parent transition are fenced conditional writes; a stale-fence outcome classifies the branch `uncertain` (Gate 2 §3.5) |
-| Gate 1 terminal-state protection (B §8 rules 2/2a/3) | A failed parent never reopens; an uncertain branch reconciling afterwards cannot reopen it (§3.1); compensation never waits (OD-20) |
+| Gate 1 terminal-state protection (B §8 rules 2/2a/2b/3) | A failed parent never reopens; an uncertain branch reconciling afterwards cannot reopen it (§3.1); compensation does not start while an uncertain node is outstanding — the instance waits in phase `needs_intervention` (contract matrix §6), which is not a waiting compensation step and does not violate OD-20 (waiting *compensation steps* remain prohibited) |
 | Gate 1 recovery: classify/quarantine only (D §8) | Recovery classifies branches independently (§5.1); never completes a parallel node |
 | Gate 1 OD-1 (parallel mode) | Recommendation A interleaved — adopted here as the v1 model (§1.1) |
 | Gate 1 caps (advance guard 100/call, depth 12, steps 500, definition 256 KiB) | Guard shared across branches (§1.3); depth cap applies to node paths (§6); steps cap counts all branch steps |
@@ -546,6 +569,8 @@ running + pending branches `cancelled`; the completed branch keeps its status an
 | Revision | Date | Inspection HEAD | Change |
 |---|---|---|---|
 | Gate 3 (initial) | 2026-12-04 | `8542131` | First design: interleaved round-robin model, branch identity/persistence, join semantics for both `failFast` modes, output contract with discard-rule resolution, crash semantics, acceptance tests A1–A7, open decisions G3-OD-1–G3-OD-4. Brief corrections recorded in §0.3 (no parallel/loop/branch code exists; 8-branch cap unenforced in code; §3.1/§4 tension resolved in §4.3). |
+| Gate 3 (consolidated correction) | 2026-12-04 | `e580460` | B5: failFast/uncertain/compensation contract corrected — parent node still fails without waiting, but the instance waits in `compensation_phase = 'needs_intervention'` while any branch is `uncertain` and compensation does not start until resolution (Gate 1 §8 rule 2b, added by the same pass; contract matrix §6). G3-OD-1 recommendation revised accordingly (still open). §5.2/§5.3 resolution-on-terminal-instance rules added. Design only; not approved. |
 
 **Status: GATE 3 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
-project owner's review; ready for review ≠ approved).
+project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass
+(2026-12-04, HEAD `e580460`); the corrections above are part of the review, not a new approval.

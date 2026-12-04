@@ -79,7 +79,7 @@ clarification concerns **what "suspended" means for the parent join**, because t
 
 | `failFast` | Uncertain branch present | Parent join (Gate 3 §3.3) | Branch fate |
 |---|---|---|---|
-| `true` | Yes | Parent transitions to `failed` once all *other* branches are terminal; it does **not** wait | Branch reconciles independently afterwards; cannot reopen the parent (Gate 1 terminal-state protection) |
+| `true` | Yes | Parent node transitions to `failed` once all *other* branches are terminal; it does **not** wait | Branch reconciles independently afterwards; cannot reopen the parent (Gate 1 terminal-state protection) — **but the instance does not proceed to compensation while the branch is `uncertain`**: `compensation_phase` is `needs_intervention` until it resolves (corrected — see §5 C-14) |
 | `false` | Yes | Join **suspended**: parent stays `running` until the branch resolves, then evaluates | Branch must resolve before the join evaluates |
 
 The brief's sentence ("requires reconciliation before the parent join can evaluate") is true
@@ -91,6 +91,16 @@ the *parent join's failure* under fail-fast is not an advance — it is the reco
 already-determined outcome). This was the one place where a literal reading of the brief
 would have produced a contradiction between the gates; the distinction resolves it. It is
 recorded as open decision G3-OD-1 (recommendation A, as specified).
+
+**Correction (consolidated correction pass, 2026-12-04 — B5).** The distinction above resolves the
+*join* question but left the *compensation* question open: the previous revision let the parent fail
+and instance failure start compensation while an external side effect was still uncertain, so
+compensation could run against an assumed outcome. Corrected contract (Gate 3 §3.1, contract matrix
+§6): the parent node still fails without waiting, but the instance failure sets
+`compensation_phase = 'needs_intervention'` while any node is `uncertain`/`state-check`, and
+compensation does not start until every such node is resolved through the resolution-only exception
+(Gate 1 §8 rule 2b). G3-OD-1's recommendation is revised accordingly (parent node fails; instance
+waits in `needs_intervention` before compensating) and remains open for owner decision.
 
 **Recovery uniformity check.** Gate 1 D §8 (recovery classifies/quarantines only, never
 advances, never transitions except limbo completion) is preserved by both gates: Gate 2 §4.1
@@ -179,11 +189,20 @@ resolution; this report does not introduce new design.
 | C-10 | `secret_scan.rs:35-40` doc comment claims dispatch refuses `$secretRef` — false in code | Recorded as a false claim; the OD-6 fix must correct the comment as well as add the check | Gate 4 §0.3 item 1, §1.3 |
 | C-11 | Gate 1 E §5 checklist says the crash matrix has 28 rows; D §9 has 33 (R4 added rows 29–33) | **Pre-existing Gate 1 doc inconsistency, not touched** (Gate 1 documents are out of scope for this task). Noted here for the #28 closeout work: E §5 should be corrected to 33 rows when the Gate 1 documents are next revised | This report §7 |
 
-No other contradictions were found. In particular: no gate contradicts Gate 1's phase names
-(§6 below), node states, fencing rule, terminal-state protection, OD-20/OD-21, or audit
-boundaries; and no two gates assign different meanings to any shared term
+No other contradictions were found at the time of the original report. The consolidated correction
+pass (2026-12-04) found and resolved eight further contradictions (C-12–C-19 below) in the gate
+documents; in particular, no two gates now assign different meanings to any shared term
 (`logical_operation_id`, `uncertain`, `verdict`, `output_ref`, `failFast`,
 `executionMode`, `OUTPUT_REJECTED`, `UNRESOLVED_SECRET_REFERENCE`).
+
+| C-12 | Gate 2 §2.3 placed logical-operation dedup *before* envelope authentication/authorization, so an unauthenticated or unauthorized caller could obtain a prior operation's stored result | Corrected to the required 12-step request-processing order (auth, envelope, expiry, caller, capability, plan, id/hash, then dedup) in Gate 2 §2.3 and contract matrix §4 (threat matrix T-1–T-9) | Gate 2 §2.3; contract matrix §4 |
+| C-13 | Gate 2 §2.3's four-state adapter record (`received \| in_progress \| succeeded \| failed`) could not distinguish a proven no-effect failure (retryable) from a partial effect or an unknown outcome (never retryable) | Extended to the seven-outcome taxonomy (`failed_no_effect` / `partial_effect` / `uncertain` / `reconciliation_required` added); only `failed_no_effect` auto-retries | Gate 2 §2.3/§3.1; contract matrix §5 |
+| C-14 | Gate 3 §3.1 let the parent fail *and* instance failure start compensation while a branch was `uncertain` — compensation against an assumed outcome | Parent node still fails without waiting; the instance waits in `compensation_phase = 'needs_intervention'` until the branch resolves (Gate 1 §8 rule 2b added); G3-OD-1 recommendation revised | Gate 3 §3.1/§3.3/§8; Gate 1 §1.1a/§8 rules 2a/2b; contract matrix §6 |
+| C-15 | Gate 4 described `$secretRef` as supported (§0.1/§1.2: references may appear, adapter resolves) while §1.3 refused it at dispatch | One v1 status: UNSUPPORTED as a resolution capability — stored shape-validated, refused at dispatch, no adapter resolution in v1 | Gate 4 §0.1/§1.2/§1.3; contract matrix §7/contract 18 |
+| C-16 | Gate 4 §1.3/§3.7 specified `"[REDACTED]"` masking for simulation output, contradicting the reject-not-redact rule at every other boundary and Phase 4's `OUTPUT_REJECTED` | Simulation output is rejected with `OUTPUT_REJECTED`, never masked; terminology unified | Gate 4 §1.3/§3.7; Phase 4 §2 FR-4.9; contract matrix §7/contract 19 |
+| C-17 | G2-OD-4 classified non-blocking in Gate 2 §8, Phase 2 §22, and the open-decisions register, but blocking in this report §8 and epic #29 | Resolved as BLOCKING on safety grounds (unresolved slot semantics can permit unsafe parallel execution or unbounded retention); recommendation reversed to HOLD (contract matrix §8.4) | Gate 2 §8; Phase 2 §22; open decisions §2; this report §8; dependency register §8 |
+| C-18 | G2-OD-5 "does not block Phase 2" in Gate 2 §8, but counted blocking in the consolidated registers | Resolved as blocking: the `workflow.reconcile` permission must be fixed before the RPC ships (role grants land in the Phase 2 migration) | Gate 2 §8; open decisions §2; Phase 2 §22 |
+| C-19 | Phase 2 §5/§9 used verdicts (`succeeded`/`failed`/`not_started`) that do not match Gate 2 §3.4's six verdicts (`external_succeeded`/`external_failed`/`external_in_progress`/`operator_completed`/`operator_failed`/`operator_retry`) | Unified on Gate 2's six verdicts everywhere; verdict records gain `evidence_source` (`adapter` vs `operator`, NB-2) | Phase 2 §5/§9/§10; Gate 2 §3.4/§6 |
 
 ## 6. Gate 1 consistency check
 
@@ -192,7 +211,7 @@ boundaries; and no two gates assign different meanings to any shared term
 | Compensation phases (8 values; terminal `completed`/`partial`/`failed`/`abandoned` immutable) | ✅ | No gate writes to a terminal phase; Gate 2 §2.1 gives compensation steps ids but no waiting; Gate 3 never places branches in compensation |
 | Node states (`pending`/`running`/`waiting`/`completed`/`failed`/`state-check`/`skipped`/`cancelled`) | ✅ | Gate 2 adds exactly one status (`uncertain`, §3.2) as a sibling of `state-check`; no existing state's meaning changes |
 | Fencing / `STALE_FENCE_REJECTED` (OD-14) | ✅ | Gate 2 §3.5: stale-fence writes classify `uncertain`, never retried; Gate 3 branch writes are fenced conditional writes (§9) |
-| Terminal-state protection (B §8 rules 2/2a/3) | ✅ | Gate 2 §4.3: nothing resolves an uncertain node except the three authorized paths; Gate 3 §3.1: an uncertain branch reconciling afterwards cannot reopen a failed parent |
+| Terminal-state protection (B §8 rules 2/2a/2b/3) | ✅ | Gate 2 §4.3: nothing resolves an uncertain node except the three authorized paths; Gate 3 §3.1: an uncertain branch reconciling afterwards cannot reopen a failed parent; rule 2b (added by the consolidated correction pass, B5) permits resolution-only transitions on `uncertain`/`state-check` forward nodes of a `failed` (`needs_intervention`) or `cancelled` instance — never `retry`, never re-execution, never reopening |
 | OD-20 (waiting compensation prohibited) | ✅ | Untouched by all three gates; Gate 2 §9 and Gate 3 §9 record it explicitly |
 | OD-21 (inherited fd/pipe token transport) | ✅ | Untouched; the maintenance tick's role in Gate 2 §4.1 (query + record verdicts) uses the OD-21 transport and OD-18/OD-17 authorization, and does not extend it |
 | Audit boundaries (OD-19: in-tx, fail-closed) | ✅ | Gate 2 §3.4, §4.1: verdict + transition + audit in one tx; Gate 4 §1.3 relies on OD-19 and does not re-specify it |
@@ -225,9 +244,9 @@ Blocking for Phase 2 unless marked otherwise. Recommendations are in the gate do
 | G2-OD-1 | `uncertain` vs `state-check`: two quarantines or one? | Gate 2 §8 | A — two, as specified | Yes |
 | G2-OD-2 | Who applies a reconciliation verdict? | Gate 2 §8 | A — separate operation (`workflow.reconcile` / advance), as specified | Yes |
 | G2-OD-3 | Non-idempotent refusal: validation or dispatch? | Gate 2 §8 | A — validation in re-execution scopes, coercion at top level | Yes |
-| G2-OD-4 | Orphaned Relay job slot: release on `uncertain` or hold? | Gate 2 §8 | A — release on `uncertain` | Yes |
-| G2-OD-5 | `workflow.reconcile` permission | Gate 2 §8 | A — `workflow:manage` | No |
-| G3-OD-1 | `failFast: true` + `uncertain`: parent waits or fails? | Gate 3 §8 | A — fails without waiting; branch reconciles independently | Yes |
+| G2-OD-4 | Orphaned Relay job slot: release on `uncertain` or hold? | Gate 2 §8 | B — hold until resolution (CORRECTED — was A) | Yes |
+| G2-OD-5 | `workflow.reconcile` permission | Gate 2 §8 | A — `workflow:manage` | Yes (CORRECTED — was No) |
+| G3-OD-1 | `failFast: true` + `uncertain`: parent waits or fails? | Gate 3 §8 | A (revised) — parent node fails without waiting; instance waits in `needs_intervention` before compensating | Yes |
 | G3-OD-2 | Discarded output: excluded or included with marker? | Gate 3 §8 | A — entry kept, value excluded, marker set | Yes |
 | G3-OD-3 | Waiting branch vs advance guard | Gate 3 §8 | A — yielded branches don't consume guard | No |
 | G3-OD-4 | Nested parallel budget: shared or per-node? | Gate 3 §8 | A — 8 per node | No |
@@ -246,6 +265,8 @@ the owner confirms them — a gate document recommends, it does not approve.
 | Revision | Date | Inspection HEAD | Change |
 |---|---|---|---|
 | Cross-gate consistency (initial) | 2026-12-04 | `8542131` | First report: verified the four brief alignments (stable identity, durable execution/recovery, secret-safe outputs, simulation restrictions); contradiction log C-1–C-11; Gate 1 consistency table; open-decision index G2/G3/G4-OD. |
+| Cross-gate consistency (consolidated correction) | 2026-12-04 | `e580460` | B5: failFast/uncertain/compensation clarification corrected (§2, C-14); Gate 1 rule 2b noted in §6. M4: G2-OD-4 recommendation corrected to hold (§8, C-17). Contradiction log extended C-12–C-19 (dedup ordering, outcome taxonomy, $secretRef status, simulation rejection, decision classifications, verdict vocabulary). G2-OD-5 corrected to blocking (C-18). Design only; not approved. |
 
 **Status: GATES 2–4 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
-project owner's review; ready for review ≠ approved).
+project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass
+(2026-12-04, HEAD `e580460`); the corrections above are part of the review, not a new approval.

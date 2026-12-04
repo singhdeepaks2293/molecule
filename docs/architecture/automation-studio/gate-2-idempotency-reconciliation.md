@@ -213,35 +213,73 @@ state, not by querying an external system. `automation.render` and `human.task` 
 ### 2.3 Adapter dedup semantics (the part the brief left implicit)
 
 Declaring `idempotencySupport: "logical-operation-id"` obliges the adapter to keep a durable
-**logical-operation record** keyed by `logical_operation_id`, with states
-`received | in_progress | succeeded | failed`, plus a hash of the request it was first given.
-On receiving a dispatch, the adapter applies these rules **in this order**:
+**logical-operation record** keyed by `logical_operation_id`, with the outcome taxonomy defined in
+`phase-2-to-final-contract-matrix.md` §5 — `received | in_progress | succeeded | failed_no_effect |
+partial_effect | uncertain | reconciliation_required` — plus a hash of the request it was first given.
+(CORRECTED — consolidated correction pass, 2026-12-04: the previous four-state record
+`received | in_progress | succeeded | failed` could not distinguish a proven no-effect failure, which
+may be retried, from a partial effect or an unknown outcome, which must never be blindly retried.
+`failed` is therefore split into `failed_no_effect` / `partial_effect`, and `uncertain` /
+`reconciliation_required` are added. Only `failed_no_effect` may be automatically re-executed.)
+On receiving a dispatch, the adapter applies the request-processing sequence defined in
+`phase-2-to-final-contract-matrix.md` §4, in this exact order — **authentication and authorization
+precede any deduplication-result disclosure** (CORRECTED — consolidated correction pass, 2026-12-04:
+the previous revision placed logical-operation dedup *before* all other checks, so an unauthenticated
+or unauthorized caller could obtain a prior operation's stored result by presenting its id. That
+ordering is withdrawn.):
 
-1. **Logical-operation dedup first, before any other check.** If a record exists for the
-   `logical_operation_id`:
-   - `in_progress` → do not start a second execution; return the in-progress status (the
-     engine treats it as "still running" and waits — §4.1).
-   - `succeeded` → return the stored outcome **without re-executing the effect**. The
-     stored outcome (output reference, evidence references) is returned verbatim.
-   - `failed` → **re-execute.** A recorded failure does not block a retry with the same key:
-     the adapter runs the effect again and overwrites the record with the new outcome. (If a
-     failed outcome blocked re-execution, a transient device failure would be permanent — the
-     opposite of idempotency.)
-   - Request-hash mismatch (same id, different request body) → refuse with a mismatch error
-     and do not execute. An id must never be reused for a different request.
-2. **Then the existing envelope checks** (signature, expiry, nonce, group, capability, plan —
-   the six §3.4 checks, `relay/molecule_relay/envelope.py:1-22`).
-3. Only then execute the effect, recording `in_progress` **before** starting it and the
-   terminal outcome **after** it, in the adapter's own durable store.
+1. Parse the request using strict size and format limits.
+2. Authenticate and validate the request envelope.
+3. Verify signature/HMAC or the applicable authenticity mechanism.
+4. Validate expiry and freshness.
+5. Validate the caller/group identity.
+6. Validate capability authorization.
+7. Validate the signed plan or approved operation context.
+8. Validate the logical operation identity and request hash (canonical hash of the request body).
+9. Consult the durable operation record (keyed by `logical_operation_id`).
+10. Apply the duplicate-operation and nonce-replay rules (table below).
+11. Execute only if this is a genuinely new, authorized operation.
+12. Persist and return a result only according to the durable outcome contract
+    (`phase-2-to-final-contract-matrix.md` §5).
+
+**Duplicate-operation and nonce-replay rules (step 10).** Only a caller that has passed steps 1–8
+for *that* operation may retrieve its stored outcome, and only through the same authenticated channel,
+returned verbatim with a `duplicate: true` marker. A refusal at steps 1–8 must not reveal whether the
+operation exists (generic refusal, no existence oracle).
+
+- Same logical operation, same canonical request hash:
+  - `in_progress` → do not start a second execution; return the in-progress status (the
+    engine treats it as "still running" and waits — §4.1).
+  - `succeeded` → return the stored outcome **without re-executing the effect**. The
+    stored outcome (output reference, evidence references) is returned verbatim.
+  - `failed_no_effect` → **re-execute.** A recorded proven-no-effect failure does not block
+    a retry with the same key: the adapter runs the effect again and overwrites the record
+    with the new outcome. (If a failed outcome blocked re-execution, a transient device
+    failure would be permanent — the opposite of idempotency.)
+  - `partial_effect` / `uncertain` / `reconciliation_required` → **never re-execute**; return
+    the recorded status/evidence. Only a reconciliation verdict (§4) may resolve these.
+- Same logical operation, different request hash → refuse with a mismatch error
+  (`OPERATION_REQUEST_MISMATCH`) and do not execute; do not return the earlier result. An id
+  must never be reused for a different request.
+- New logical operation → execute (step 11), recording `in_progress` **before** starting the
+  effect and the terminal outcome **after** it, in the adapter's own durable store.
+- Replayed nonce for a **known** operation → the dedup path answers from the stored record;
+  the nonce check must never fire for a known operation id. Replayed nonce for an **unknown**
+  operation → refuse with `NONCE_REPLAY`; no execution.
+- Invalid/expired envelope or unauthorized caller → refused at steps 2–7, before any dedup
+  lookup; no stored result is disclosed.
 
 **Ordering matters (verified finding).** Today the worker's only dedup is the in-memory
 per-process nonce seen-set (`relay/molecule_relay/envelope.py:95-101,128-154`), and the nonce
 is per-job — so a legitimate engine re-dispatch of an accepted job (same nonce, fresh
-`dispatchId`) is rejected as `nonce-replay`. Rule 1 exists precisely to fix that failure mode
-at the effect level: a re-dispatch bearing a known `logical_operation_id` is recognised as a
-duplicate delivery *before* the nonce check runs, and is answered from the stored record
-instead of being nonce-rejected. The nonce check keeps its role (replay protection for
-deliveries carrying *unknown* operation ids); it must never fire for a known operation id.
+`dispatchId`) is rejected as `nonce-replay`. The dedup path above exists precisely to fix that
+failure mode at the effect level: a re-dispatch bearing a known `logical_operation_id`, from an
+authenticated and authorized caller, is recognised as a duplicate delivery *after* the envelope
+checks pass and is answered from the stored record instead of being nonce-rejected. The nonce
+check keeps its role (replay protection for deliveries carrying *unknown* operation ids). The
+threat-oriented test matrix for this ordering (unauthenticated/unauthorized duplicates, modified
+payloads, expired envelopes, nonce replay, legitimate retries) is
+`phase-2-to-final-contract-matrix.md` §4, tests T-1–T-9.
 This is a design requirement on the worker, not a claim about today's code (see §7.4 and
 issue #24).
 
@@ -293,7 +331,11 @@ Gate 1's. Mapping:
 
 No other status names are introduced. In particular, `waiting` (forward nodes only, Gate 1 /
 OD-20) and `skipped` (untaken branches, Gate 1) keep their Gate 1 meanings, and `cancelled`
-(node-level, Gate 1 NEW) is unaffected.
+(node-level, Gate 1 NEW) is unaffected. **Note (corrected):** the brief's `failed` label covers two
+different adapter outcomes — `failed_no_effect` (provably nothing happened; retry permitted) and
+`partial_effect` (part applied; never auto-retried). Both map to node status `failed` only once a
+verdict establishes them; before that the node is `uncertain`. The adapter outcome taxonomy is
+`phase-2-to-final-contract-matrix.md` §5.
 
 ### 3.2 The `uncertain` status (NEW)
 
@@ -329,7 +371,7 @@ not a waiting state (no timer or signal will resolve it; only a query or an oper
 | `running` | `state-check` | Recovery classification (lease expired, not reconcilable) | Recovery | Lease expired; Gate 1 rule, unchanged |
 | `uncertain` | `completed` | Reconciliation verdict `external_succeeded` applied (§4.1) | `workflow.reconcile` (`workflow:manage`) or `advance_instance` applying a recorded verdict | Verdict recorded; output ref attached (external output ref, §4.1) |
 | `uncertain` | `failed` | Reconciliation verdict `external_failed` applied, or `checkStep` outcome `failed` | `workflow.reconcile` / `advance_instance` / `checkStep` (`workflow:manage`) | External error code recorded; triggers parent failure / compensation via `fail_instance` |
-| `uncertain` | `pending` | `checkStep` outcome `retry` | `checkStep` (`workflow:manage`) | Operator attests the effect did not land; `attempt` reset to 0; **same** `logical_operation_id` kept (§2.1) |
+| `uncertain` | `pending` | `checkStep` outcome `retry` | `checkStep` (`workflow:manage`) | Operator attests the effect did not land; `attempt` reset to 0; **same** `logical_operation_id` kept (§2.1). **Refused on a terminal instance** — on a `failed` instance (phase `needs_intervention`) or a `cancelled` instance, `retry` is refused; only `completed`/`failed` verdicts are permitted (Gate 1 §8 rule 2b; contract matrix §6). |
 | `uncertain` | `uncertain` | Reconciliation query timeout / adapter unreachable | Recovery / reconciler | Verdict history appended; `next_reconcile_at` advanced (§4.1); no status change |
 
 Repeated application of an already-applied verdict is an idempotent no-op (the verdict carries
@@ -352,9 +394,12 @@ There is **no durable `reconciled` node status**. Instead, each `uncertain` node
 
 Each verdict records `verdict_id` (UUID v4), `verdict` (enum above), `source`
 (`auto-reconciler` | `workflow.reconcile` | `workflow.checkStep` + actor id), `recorded_at`,
-and the evidence that supports it (external output ref, error code, or operator note). The
-verdict is written in the same transaction as the node status transition it causes (Gate 1
-one-tx model; audit row in the same tx per OD-19).
+`evidence_source` (`adapter` | `operator` — NEW in this correction pass: an operator attestation is
+a note, not evidence, so a later reviewer must be able to tell adapter-confirmed verdicts from
+operator-attested ones; this is NB-2's `source` field, specified here and left for owner confirmation
+as a schema addition), and the evidence that supports it (external output ref, error code, or
+operator note). The verdict is written in the same transaction as the node status transition it
+causes (Gate 1 one-tx model; audit row in the same tx per OD-19).
 
 ### 3.5 Blocking rule
 
@@ -515,9 +560,17 @@ job whose workflow node is classified `uncertain` is itself marked `uncertain` (
 status) and becomes subject to the same reconciliation query (by `logical_operation_id` —
 the job row carries it, §6); its credential lease is revoked only when the node resolves to
 `failed` or the job is confirmed terminal, never while the effect is unresolved. The
-concurrency slot is released when the job is marked `uncertain` (the job is no longer
-executing), not when the node resolves. (Open decision G2-OD-4 records the alternative —
-holding the slot until resolution — and why it was not chosen.)
+concurrency slot is **held** while the job is `uncertain` (CORRECTED — consolidated correction pass,
+2026-12-04; see §8 G2-OD-4 and `phase-2-to-final-contract-matrix.md` §8.4). An `uncertain` job's
+external operation may still be running, so releasing its slot would let another job start on the same
+group and exceed the designed 5-jobs-per-group bound against an effect whose outcome is unknown. The
+slot is released only when the node resolves (in the same transaction as the verdict) or by an explicit,
+authorized, audited operator release (`workflow.releaseRelaySlot`, `workflow:manage` — the node stays
+`uncertain` and still requires reconciliation). If a job stays `uncertain` without a successful
+reconciliation query for the backoff cap (1 h), its record becomes `reconciliation_required` and the
+blocked group is surfaced to the operator. Slots are recomputed from durable `relay_jobs` rows at
+startup, so a crash cannot lose a held slot. (Open decision G2-OD-4 records the previous
+recommendation — release on `uncertain` — as withdrawn, and why.)
 
 ## 6. Schema changes
 
@@ -546,7 +599,7 @@ Existing Gate 1-designed columns relied on: `instance_id`, `node_path` (UNIQUE t
 | `logical_operation_id` | TEXT (nullable for pre-Phase-2 rows) | Copied from the node row at dispatch; the reconciliation query key |
 | `reconciliation_status` | TEXT (default `'none'`) | `none \| uncertain \| reconciled_succeeded \| reconciled_failed` — mirrors the node verdict for the job row |
 
-A Relay job row in status `uncertain` releases its concurrency slot (§5.2) but keeps its
+A Relay job row in status `uncertain` **holds** its concurrency slot (§5.2, corrected) and keeps its
 credential lease until resolution.
 
 ### 6.3 Catalogue v2 additions
@@ -585,10 +638,11 @@ iteration 4's id is unchanged and the adapter's dedup record shows a single effe
 
 **Setup:** a `relay.job.submit` step; crash the engine after the Relay job succeeds but before
 the outcome transaction commits. **Expected on restart:** the node is classified `uncertain`
-(not `pending`, not `failed`, not retried); the Relay job row is `uncertain` and releases its
-concurrency slot; auto-reconciliation queries by `logical_operation_id`, receives
-`succeeded`, and the node transitions to `completed` with the external output ref attached;
-the workflow advances. At no point is the job re-dispatched.
+(not `pending`, not `failed`, not retried); the Relay job row is `uncertain` and **holds**
+its concurrency slot until the node resolves (corrected — the previous revision asserted release here);
+auto-reconciliation queries by `logical_operation_id`, receives
+`succeeded`, and the node transitions to `completed` with the external output ref attached; the slot is released in the same transaction as
+the verdict; the workflow advances. At no point is the job re-dispatched.
 
 ### 7.3 A3 — `checkStep` resolves an uncertain node
 
@@ -670,15 +724,23 @@ reconciliation query. **Expected:** no verdict is recorded; the node stays `unce
   in its own loop body is a trap; the author should learn at save time.
 - **Blocks Phase 2** if undecided: determines `validate_step` rules.
 
-### G2-OD-4 — Orphaned Relay job concurrency slot: release on `uncertain`, or hold until resolution? — RECOMMENDATION A (release on `uncertain`, as specified in §5.2)
+### G2-OD-4 — Orphaned Relay job concurrency slot: release on `uncertain`, or hold until resolution? — RECOMMENDATION B (hold until resolution; CORRECTED — consolidated correction pass, 2026-12-04)
 
-- **A (recommended):** release the slot when the job is marked `uncertain`; keep the credential
-  lease until resolution. Rationale: the job is no longer executing, so holding its slot blocks
-  unrelated work for the whole (possibly long) reconciliation window; the credential lease is
-  the safety-critical hold, not the slot.
-- **B:** hold the slot until the node resolves. Rejected: an unreachable adapter could wedge
-  the group (5 concurrent jobs) indefinitely.
-- **Blocks Phase 2** if undecided: determines `submit_job_inner` concurrency accounting.
+- **A:** release the slot when the job is marked `uncertain`; keep the credential lease until
+  resolution. **Withdrawn as the recommendation.** Rationale for withdrawal: an `uncertain` job's
+  external operation may still be running, so releasing its slot lets another job start on the same
+  group and exceed the designed 5-jobs-per-group bound against an effect whose outcome is unknown.
+  The previous rationale ("the job is no longer executing") assumed what the `uncertain` state by
+  definition does not establish.
+- **B (recommended):** hold the slot until the node resolves (verdict applied) or an explicit,
+  authorized, audited operator release (`workflow.releaseRelaySlot`, `workflow:manage` — node stays
+  `uncertain`). Rationale: holding is the conservative rule; the capacity cost (a group can wedge at
+  5 `uncertain` jobs) is bounded, surfaced (escalation to `reconciliation_required` after the 1 h
+  backoff cap, operator-visible alert), and recoverable by operator release; over-subscription is not
+  recoverable. Full consequences: `phase-2-to-final-contract-matrix.md` §8.4.
+- **Blocks Phase 2** if undecided: determines `submit_job_inner` concurrency accounting, and Phase 2
+  is not implementation-ready until the owner decides — unresolved slot semantics can permit unsafe
+  parallel execution or unbounded resource retention (see contract matrix §9, §6.4).
 
 ### G2-OD-5 — `workflow.reconcile` permission: `workflow:manage`, or a narrower permission? — RECOMMENDATION A (`workflow:manage`)
 
@@ -687,8 +749,11 @@ reconciliation query. **Expected:** no verdict is recorded; the node stays `unce
   no new role mapping (decision record §6: no new permissions without explicit mapping).
 - **B:** new narrow `workflow:reconcile` permission. Rejected for v1: adds a permission and a
   role-mapping decision for a single RPC; can be split later without changing the RPC.
-- **Does not block Phase 2** (either choice is implementable in the same shape); record the
-  owner's preference before implementation.
+- **Blocks Phase 2** (CORRECTED — consolidated correction pass, 2026-12-04: the "does not block" note
+  in this section contradicted the consolidated registers, which count G2-OD-5 among the Phase-2-blocking
+  decisions. The permission must be fixed before the RPC ships, because the role grants land in the
+  Phase 2 migration; either choice is implementable in the same shape, but the choice itself cannot be
+  deferred past the migration).
 
 ## 9. Dependencies and consistency with Gate 1
 
@@ -716,6 +781,8 @@ never bulk-backfilled (Gate 1 §9: no bulk rewrite of historical instances, ever
 | Revision | Date | Inspection HEAD | Change |
 |---|---|---|---|
 | Gate 2 (initial) | 2026-12-04 | `8542131` | First design: logical operation identity, adapter dedup contract, `uncertain` status, reconciliation algorithm, crash-point matrix, acceptance tests A1–A8, open decisions G2-OD-1–G2-OD-5. Brief corrections recorded in §0.3 (no `workflow_exec_nodes` in code; local exactly-once is a Gate 1 design target; no `uncertain`/`reconciled` status in code; brief status names mapped to Gate 1 vocabulary). |
+| Gate 2 (consolidated correction) | 2026-12-04 | `e580460` | B3: request-processing order corrected — authentication/authorization precede dedup-result disclosure (§2.3, 12-step sequence + threat matrix in the contract matrix §4). B4: adapter record taxonomy extended to seven outcomes (`failed` split into `failed_no_effect`/`partial_effect`; `uncertain`/`reconciliation_required` added); only `failed_no_effect` auto-retries; verdicts gain `evidence_source` (NB-2). M4: concurrency slot HELD while `uncertain` (G2-OD-4 recommendation reversed A→B, now BLOCKING). G2-OD-5 corrected to blocking. A2 corrected (slot held). Design only; not approved. |
 
 **Status: GATE 2 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
-project owner's review; ready for review ≠ approved).
+project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass
+(2026-12-04, HEAD `e580460`); the corrections above are part of the review, not a new approval.

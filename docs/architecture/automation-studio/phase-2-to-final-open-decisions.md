@@ -19,12 +19,17 @@
 | Gate 2 G2-OD-1–5 | 5 | 0 | 5 |
 | Gate 3 G3-OD-1–4 | 4 | 0 | 4 |
 | Gate 4 G4-OD-1–4 | 4 | 0 | 4 |
-| Phase 2–7 P*-OD-* | 22 | 0 | 22 |
+| Phase 2–7 P*-OD-* | 22 | 1 (P4-OD-1) | 23 |
 | New blockers found in this programme (NB-1–NB-4) | 4 | 0 | 4 |
-| **Total** | **58** | **2** | **60** |
+| **Total** | **58** | **3** | **61** |
 
-Eight of the thirteen Gate 2–4 decisions are classified Phase-2-blocking (G2-OD-1/2/3/5, G3-OD-1/2,
+(CORRECTED — consolidated correction pass, 2026-12-04; contract matrix §9. The previous table claimed
+22 phase decisions and 60 total; the actual rows total 23 (P3 5 + P4 5 + P5 4 + P6 5 + P7 4) and 61
+overall. P4-OD-1 is approved — see §5 and §7 — so the phase group is 22 open + 1 approved.)
+
+Nine of the thirteen Gate 2–4 decisions are classified Phase-2-blocking (G2-OD-1/2/3/4/5, G3-OD-1/2,
 G4-OD-1/4 — see §2 and Phase 2 §22); the owner confirms the classification when approving the gates.
+(CORRECTED from eight: G2-OD-4 is blocking — contract matrix §8.4/§9.)
 
 ## 1. Gate 1 open decisions (OD-1–OD-21)
 
@@ -71,7 +76,7 @@ Source: `gate-2-idempotency-reconciliation.md` §8. None approved yet.
 | G2-OD-1 | `uncertain` vs `state-check`: two quarantines or one? | A: two, as specified in §3.2 | Yes | Open |
 | G2-OD-2 | Who applies a reconciliation verdict: recovery, or a separate operation? | A: separate operation, as specified in §4.1 | Yes | Open |
 | G2-OD-3 | Non-idempotent dispatch refusal: validation or dispatch? | A: validation for re-execution scopes, coercion at top level, as specified in §2.4 | Yes | Open |
-| G2-OD-4 | Orphaned Relay job concurrency slot: release on `uncertain`, or hold until resolution? | A: release on `uncertain`, as specified in §5.2 | No | Open |
+| G2-OD-4 | Orphaned Relay job concurrency slot: release on `uncertain`, or hold until resolution? | B: hold until resolution (CORRECTED — was A: release on `uncertain`) | **Yes — BLOCKING** | Open |
 | G2-OD-5 | `workflow.reconcile` permission: `workflow:manage`, or a narrower permission? | A: `workflow:manage` | Yes | Open |
 
 ## 3. Gate 3 open decisions (G3-OD-1–4)
@@ -80,7 +85,7 @@ Source: `gate-3-parallel-execution.md` §8. None approved yet.
 
 | ID | Question | Recommendation | Blocking for Phase 2? | Status |
 |---|---|---|---|---|
-| G3-OD-1 | failFast true + uncertain: parent waits, or fails without the branch? | A: fails without waiting, branch reconciles independently (§3.1, §3.3) | Yes | Open |
+| G3-OD-1 | failFast true + uncertain: parent waits, or fails without the branch? | A (revised): parent node fails without waiting; instance waits in `needs_intervention` before compensating (§3.1, §3.3; contract matrix §6) | Yes | Open |
 | G3-OD-2 | Discarded output: excluded from the map, or included with a marker? | A: entry kept, value excluded, marker set (§4.3) | Yes | Open |
 | G3-OD-3 | Should a `waiting` branch count against the advance guard? | A: no | No | Open |
 | G3-OD-4 | Nested parallel nodes: one shared 8-branch budget, or 8 per node? | A: 8 per node (§1.4) | No | Open |
@@ -116,8 +121,8 @@ Source: §22 of each phase architecture document. None approved yet.
 
 | ID | Question | Recommendation | Status |
 |---|---|---|---|
-| P4-OD-1 | Simulation permission: `workflow:manage` (OD-6) — or a narrower `workflow:simulate`? | Keep `workflow:manage` per OD-6 | Open |
-| P4-OD-2 | Pre-existing enabled definitions after upgrade: keep running, or force re-publish before next run? | Keep running; gate only re-enable | Open |
+| P4-OD-1 | Simulation permission: `workflow:manage` (OD-6) — or a narrower `workflow:simulate`? | Keep `workflow:manage` per OD-6 | **Approved** — already decided in the approved decision record §OD-6 ("Decision: Require `workflow:manage`"; plan §23.2 OD-6). Do not put to the owner again. (Not Gate 1 OD-6, the `$secretRef` dispatch refusal.) |
+| P4-OD-2 | Pre-existing enabled definitions after upgrade: keep running, or force re-publish before next run? | Keep running; gate only re-enable (grandfathering procedure: contract matrix §3) | Open |
 | P4-OD-3 | Simulated approval outcome selection: author picks per run, or a fixed default? | Author picks per run (default approve) | Open |
 | P4-OD-4 | Simulation record retention: keep forever in v1, or a cap? | Keep forever in v1; retention designed separately | Open |
 | P4-OD-5 | `publishEligible`: computed live, or cached on publish? | Computed live at read time | Open |
@@ -139,7 +144,7 @@ Source: §22 of each phase architecture document. None approved yet.
 | P6-OD-2 | Invoker tick interval: same 60 s as the maintenance tick, or distinct (e.g. 30 s)? | Distinct 30 s interval, separately configurable | Open |
 | P6-OD-3 | Missed schedule firings during downtime: fire once, skip, or backfill all missed? | Fire once on recovery; never a burst | Open |
 | P6-OD-4 | Webhook v1.1 process: plan §7.3 + §23.6 BLOCKER-3 requirements as the design input, with a fresh topology approval? | Yes — webhooks need their own topology approval; nothing pre-built in Phase 6 | Open |
-| P6-OD-5 | `itsm.incident.create` rate discipline: per-workflow cap, or rely on loop/step caps alone? | Rely on loop/step caps in v1 | Open |
+| P6-OD-5 | `itsm.incident.create` rate discipline: per-workflow cap, or rely on loop/step caps alone? | Per-instance cap 10 + per-schedule cap 100/day (CORRECTED — was "rely on loop/step caps"); Admin may lower, never raise without a new owner decision | Open |
 
 ### Phase 7 — Hardening and release
 
@@ -171,6 +176,7 @@ task's GitHub issue policy) — collected here for epic #29, where they should b
 | OD-20 waiting compensation prohibited in v1 | Gate 1 R5, APPROVED — PROJECT OWNER DECISION | Phase 2 compensation design |
 | OD-21 maintenance token transport (inherited pipe/fd, never env var) | Gate 1 R5, APPROVED — PROJECT OWNER DECISION | Phase 2 tick transport (exact Windows mechanism still open — #28-B1) |
 | Exactly-once external execution cannot be assumed | Approved decision record §9 | Gate 2 at-least-once + idempotent-effect + reconciliation |
+| Simulation requires `workflow:manage` (P4-OD-1) | Approved decision record §OD-6 ("Decision: Require `workflow:manage`"); plan §23.2 OD-6 | Simulation permission is settled; P4-OD-1 is approved, not open (CORRECTED — consolidated correction pass, 2026-12-04) |
 | Legacy definitions readable but not automatically executable (dispatch-time validation) | Approved decision record | Phase 2 legacy handling |
 | Layered secret protection (scanning is one control, not a guarantee) | Approved decision record | Gate 4 + Phase 7 honesty pass |
 | Phase 1 only authorized; Phases 2–7 NOT granted | Decision record §9/§11 | This whole programme is design-only |
@@ -188,3 +194,4 @@ issue-hygiene instruction. No decision in this document authorizes implementatio
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Open decisions (initial) | 2026-12-04 | `8542131` | First consolidation: 19 open Gate 1 ODs + 2 approved, 13 Gate 2–4 ODs, 22 phase ODs, 4 new blockers NB-1–NB-4 for epic #29, 8 already-made decisions. Design only; not approved. |
+| Open decisions (consolidated correction) | 2026-12-04 | `e580460` | 6.1: P4-OD-1 marked APPROVED (approved decision record §OD-6), removed from the unresolved count. 6.2/6.5: recount — 23 phase decisions (not 22), 61 total (not 60), 58 open + 3 approved. 6.4: G2-OD-4 classified BLOCKING (was non-blocking in three documents, blocking in two); recommendation reversed to HOLD. G3-OD-1 recommendation revised (parent node fails; instance waits in `needs_intervention`). P6-OD-5 recommendation corrected to the incident caps. Phase-2-blocking Gate 2–4 decisions now 9 of 13 (was 8). Design only; not approved. |

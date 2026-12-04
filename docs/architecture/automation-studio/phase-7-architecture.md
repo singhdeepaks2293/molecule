@@ -33,6 +33,11 @@ re-runs the same 15 questions against *implemented* evidence).
 Out of scope: new features (any feature found missing in Phase 7 goes back as a new issue/phase, not smuggled
 into hardening); fixing #18/#19/#20/#23/#24 (they are separate issues with their own authorization — Phase 7
 records their impact on Studio claims honestly instead of fixing them); retention/deletion design (plan §19).
+**Scope protection (consolidated correction pass, 2026-12-04).** Phase 7 introduces: no new workflow action
+types; no new execution semantics; no new external integration; no new runtime engine; no new approval model.
+Any genuinely new feature discovered during Phase 7 is recorded as a separate backlog item requiring separate
+architecture review and authorization — it is never implemented inside the release checklist. Phase 7 verifies
+the approved contracts from earlier phases; it does not extend them.
 
 ## 2. Functional requirements
 
@@ -92,8 +97,11 @@ records their impact on Studio claims honestly instead of fixing them); retentio
   a regression test; a fix that changes semantics (e.g. a fencing or idempotency change) requires re-running
   the affected Gate acceptance tests (Gate 2 A1–A8, Gate 3 A1–A7, Gate 4 A1–A5, Gate 5 A+B) — not just the
   new test.
-- **No new RPCs, no new tables, no new permissions** in Phase 7 unless a security finding forces one, in
-  which case it is documented as a scope change and approved by the owner before implementation.
+- **No new RPCs, no new tables, no new permissions** in Phase 7. If a security finding appears to force one,
+  that is a scope change, not a Phase 7 fix: it is recorded as a separate backlog item, requires separate
+  architecture review and explicit owner approval before any implementation, and is never implemented inside
+  the release checklist. (CORRECTED — the previous "unless a security finding forces one" wording was a
+  loophole that could smuggle a feature into hardening.)
 - **Audit of the audit:** verify the hash chain end-to-end over a Studio-heavy database (transitions, verdicts,
   approvals, simulations, publishes, ticks); verify that no `let _ =` discarding of audit results remains on
   workflow paths (OD-19 completion check).
@@ -123,8 +131,10 @@ records their impact on Studio claims honestly instead of fixing them); retentio
 
 ## 9. SQLite schema and persistence requirements
 
-- **No new migration in Phase 7** unless a hardening fix forces one (then v29, additive only, revalidated
-  numbering at the time).
+- **No new migration in Phase 7.** If a hardening fix appears to require one (then v29, additive only,
+  revalidated numbering at the time), that is a scope change under §5: separate backlog item, separate
+  architecture review, explicit owner approval — never implemented silently inside Phase 7. (CORRECTED as
+  in §5.)
 - **Migration verification matrix (§2 FR-7.3):** for each upgrade step v22→v24→v25→v26→v27→v28: row counts
   before/after per table, definition readability (all seeds + a canonical v1 definition), instance
   executability (a pre-upgrade `running` instance resumes correctly after upgrade), approval/simulation/
@@ -174,7 +184,17 @@ records their impact on Studio claims honestly instead of fixing them); retentio
 - **Recovery test suite (final):** kill the engine at each Gate 2 crash point + mid-parallel (Gate 3 P-1–P-7)
   + mid-compensation + mid-publish + mid-tick; after restart, recovery classifies correctly, no duplicate
   side effects, no lost node rows, no committed-but-unaudited transitions. Each scenario is a named test
-  with a recorded outcome, not a narrative claim.
+  with a recorded outcome, not a narrative claim. **Stale `in_progress` recovery (M5)** is an explicit
+  acceptance test: every scenario R-1–R-8 in `phase-2-to-final-contract-matrix.md` §5 runs as a kill-test
+  (crash after lock/before request, during request, after external success/before outcome tx, mid-outcome
+  tx, adapter crash after applying the effect, engine crash while the adapter is `in_progress`, stale
+  `in_progress` beyond the backoff cap, `partial_effect` discovery) — asserting the classification, the
+  fencing of the previous owner, the absence of duplicate dispatch, and the escalation to
+  `reconciliation_required` where specified. **Parallel failure / uncertainty / compensation / late
+  reconciliation (B5)** is an explicit acceptance test: failFast true + uncertain branch (parent node fails,
+  instance waits in `needs_intervention`, compensation starts only after resolution), failFast false join
+  suspension, compensation-step uncertainty pausing compensation, and late-reconciliation verdicts for
+  terminal phases refused with `LATE_RECONCILIATION_REFUSED_TERMINAL`.
 - **Timeout/cancellation final check:** cancel a parallel run mid-flight (branches cancel atomically,
   completed branch outputs retained, uncertain branches reconcile); timeout an approval (rejects, never approves).
 - **Windows/POSIX:** the maintenance-token transport and the invoker are verified on both POSIX and Windows
@@ -227,6 +247,13 @@ records their impact on Studio claims honestly instead of fixing them); retentio
   clean, renderer build passes, `docker-check` where applicable.
 - **Gate re-runs:** Gate 5 A+B, Gate 2 A1–A8, Gate 3 A1–A7, Gate 4 A1–A5 — all re-run against the release
   build, not just at their phase.
+- **Corrected-contract re-runs:** the version-resolution matrix (contract matrix §3 — published-version
+  execution, draft-never-executes, grandfathering), the request-processing threat matrix (§4, T-1–T-9),
+  the outcome/retry/recovery tables (§5, incl. stale `in_progress` R-1–R-8), the parallel/compensation/
+  late-reconciliation lifecycle (§6), the secret data-flow matrix (§7, incl. human-task fields and
+  export/import), editor catalogue pinning (M2), the invoker-token transport (M3, incl. negative tests),
+  the Relay slot-hold rule (M4), and the incident caps (M6) — each re-run against the release build with
+  recorded evidence.
 - **Real-device testing:** Relay-mediated runs against lab targets where available (FortiGate/EOS/IOS-XE —
   reconfirm availability before testing); label every result honestly (real device vs mock vs simulated).
   Do not claim physical-device validation if only mocked/simulated tests ran (plan §17.5).
@@ -253,6 +280,20 @@ records their impact on Studio claims honestly instead of fixing them); retentio
 6. All 15 plan §20 documentation deliverables exist and match the built behaviour.
 7. Release notes complete (features, the one new dependency with licence/bundle/advisories, migration notes, limitations).
 8. Owner approves the release (separate decision).
+9. **Exit-criteria evidence (consolidated correction pass, 2026-12-04).** No criterion in this section
+   passes without evidence. The evidence report (FR-7.1) contains a pass/fail entry with a command + HEAD
+   for each of: migration and upgrade safety; historical-definition compatibility; catalogue-version
+   compatibility (v1/v2/v3 pinning and explicit upgrades); published-version execution (contract matrix
+   §3, incl. draft-never-executes and grandfathering); adapter idempotency and reconciliation; recovery
+   of stale `in_progress` records (R-1–R-8); parallel branch failure and uncertainty; compensation and
+   late reconciliation; secret-data controls (contract matrix §7); human-task security (M1); authorization
+   and separation of duties; audit integrity; simulation isolation; schedule and lifecycle recovery;
+   UI/engine consistency; unsupported-feature honesty; performance and resource limits; security and
+   pathological-definition tests.
+10. **No new feature smuggled in.** The release contains no workflow action type, execution semantic,
+    external integration, runtime engine, or approval model introduced solely in Phase 7; anything of that
+    kind found during Phase 7 is listed as a separate backlog item requiring separate architecture review
+    and authorization.
 
 ## 21. Explicit exclusions and limitations
 
@@ -276,3 +317,4 @@ records their impact on Studio claims honestly instead of fixing them); retentio
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Phase 7 architecture (initial) | 2026-12-04 | `8542131` | First design: hardening, migration verification, honesty pass, release. Incorporates plan §16/§17/§20/§21/§22. Design only; not approved; not implemented. |
+| Phase 7 architecture (consolidated correction) | 2026-12-04 | `e580460` | Scope protection: explicit no-new-feature list (§1) and the "security finding forces one" loophole closed — any forced addition is a separate backlog item requiring separate review + approval (§5/§9). Exit criteria extended with the evidence list (item 9) and the no-smuggled-feature criterion (item 10). M5/B5 recovery and late-reconciliation tests added (§14/§18). Design only; not approved. |

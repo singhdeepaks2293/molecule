@@ -11,22 +11,23 @@
 
 | Item | Evidence |
 |---|---|
-| Repository state | Branch `main`. **Inspection HEAD:** `8542131` ("Automation Studio Gate 1 Revision 5", pushed); working tree at inspection: 4 untracked Gate 2–4 files only. **HEAD moved during this programme** (outside this task's control): the owner committed those four Gate 2–4 files as `f15d1f9` ("Automation Studio Gates 2-4 (issue #26)", design and documentation only; no source, migration, database, or runtime change; commit message itself records "Verified against code at 8542131"). No code changed between `8542131` and `f15d1f9`, so the verified baseline in every document is unaffected. References in the phase documents to the Gate 2–4 files as "uncommitted" describe their state at inspection time; their design content is identical at `f15d1f9`. Working tree after this programme: the 11 new documents below, all untracked; HEAD `f15d1f9`; nothing staged, no commit/push by this programme |
+| Repository state | Branch `main`. **Inspection HEAD:** `8542131` ("Automation Studio Gate 1 Revision 5", pushed); working tree at inspection: 4 untracked Gate 2–4 files only. **HEAD moved during this programme** (outside this task's control): the owner committed those four Gate 2–4 files as `f15d1f9` ("Automation Studio Gates 2-4 (issue #26)", design and documentation only; no source, migration, database, or runtime change; commit message itself records "Verified against code at 8542131"). No code changed between `8542131` and `f15d1f9`, so the verified baseline in every document is unaffected. References in the phase documents to the Gate 2–4 files as "uncommitted" describe their state at inspection time; their design content is identical at `f15d1f9`. Working tree after this programme: the 11 new documents below, committed as `e580460` and pushed; HEAD `e580460`; nothing staged, no commit/push by this programme (CORRECTED: the owner committed and pushed the 11 files during/after the programme) |
 | Authoritative plan | `~/workspace/mol-studio-plan-authoritative.md` (§§0–23, incl. §23 decision record) |
 | Decision record (Phase 1 only) | `~/workspace/mol-studio-decision-record-approved.md` (Phases 2–7 NOT granted) |
 | Phase 1 implementation | Commit `229db2f` (catalogue v1, validation, secret scan, audit boundary; schema v24) — verified via `git show --stat` + source reads |
 | Gate 1 design | 5 documents, 6,620 lines, R5 — OD-20/OD-21 approved; formally **UNAPPROVED** (blockers in issue #28) |
-| Gates 2–4 design | 4 untracked files, 2,089 lines (721/551/566/251) — design complete, **not approved**, ready for review |
+| Gates 2–4 design | 4 files, 2,089 lines (721/551/566/251), committed as `f15d1f9` — design complete, **not approved**, ready for review (CORRECTED: "untracked" described inspection-time state; the owner committed them during the programme) |
 | Cross-gate consistency | `gate-2-3-4-cross-gate-consistency.md` — alignments verified, one clarification (failFast + uncertain), no live contradictions |
 | Engine / RPC / schema | `rust/src/workflow.rs`, `events.rs` (`eval_condition`), `handlers.rs`, `migrations.rs` (v24, `workflow_steps` v16), `docs/schema/01-json-rpc-methods.md` (416 methods), `python-sdk/molecule_sdk/client.py`, `src/main/`, `src/preload/`, `src/shared/ipc.ts` |
 | New documents (this programme) | `phase-2-architecture.md`, `phase-3-architecture.md`, `phase-4-architecture.md`, `phase-5-architecture.md`, `phase-6-architecture.md`, `phase-7-architecture.md`, `phase-2-to-final-dependency-register.md`, `phase-2-to-final-security-and-reliability-review.md`, `phase-2-to-final-implementation-sequence.md`, `phase-2-to-final-open-decisions.md`, this report |
+| Consolidated correction pass (2026-12-04, HEAD `e580460`) | One new document (`phase-2-to-final-contract-matrix.md` — the single authoritative index for the 26 cross-document contracts) plus corrections to Gates 2–4, Phase 2–7, and the programme documents (B1–B6, M1–M6, §6.1–§6.5). No source, migration, database, or runtime change; no commit/push by the correction pass. |
 
 ## 1. Consolidated architecture review — the 15 questions
 
 ### Q1. Does the complete architecture satisfy the authoritative project plan?
 
 **Answer: Yes, with two recorded deviations (both flagged, neither silent).**
-Every plan section is addressed: §2 canonical definitions (Phase 1 done + Phases 2/5), §3 catalogue (Phase 1 + v2 in Phase 6),
+Every plan section is addressed: §2 canonical definitions (Phase 1 done + Phases 2/5), §3 catalogue (Phase 1 + v2 in Phase 2 + v3 in Phase 6 — CORRECTED, was "v2 in Phase 6"),
 §4 execution model + containers (Phase 2, Gates 1–3), §5 expressions/secrets (Phase 2, Gate 4), §6 limits (Phase 2),
 §7 triggers (Phase 6 — see deviation D-1), §8 approvals (Phase 3), §9 actions (Phase 6 — the two new actions),
 §10 editors (Phases 5–6), §11 simulation/publishing (Phase 4), §12 monitoring (Phases 2–3 run views),
@@ -62,7 +63,11 @@ open-decisions document (§1), and the Phase 2 document (§19/§22). Gate 1 docu
 programme (verified: `git status` shows no modifications to the five Gate 1 files). Gates 2–4: designs incorporated
 into Phase 2 (and referenced from Phases 3–6 where they apply); their 13 decisions are carried into the
 open-decisions document with recommendations and blocking classifications; the gate documents themselves were
-**not** modified. The cross-gate consistency report's findings (stable identity aligned after correction;
+**not** modified. (CORRECTED by the consolidated correction pass, 2026-12-04: Gates 2–4 *were* corrected in
+that pass — B3/B4/M4 in Gate 2, B5 in Gate 3, B6 in Gate 4, plus the cross-gate report — as the brief
+authorized; and Gate 1's `gate-1-state-machine.md` received two minimal, explicitly flagged corrections
+required by the B5 dependency. No other Gate 1 technical decision was rewritten, and Gate 1 remains formally
+unapproved.) The cross-gate consistency report's findings (stable identity aligned after correction;
 failFast+uncertain clarification; secret-safe outputs aligned) are reflected in the Phase 2 document. No gate is
 treated as approved merely because its document exists.
 
@@ -149,7 +154,7 @@ dispatch refuses `$secretRef`) is corrected by the OD-6 fix prerequisite, not re
 ### Q13. Are migrations and compatibility risks addressed?
 
 **Answer: Yes, with one specified gap (NB-4).** Proposed numbering v25–v28 (v23 reserved for #9, revalidate
-at each phase start), additive-only migrations, per-phase upgrade/downgrade notes, catalogue-v1/v2 independence
+at each phase start), additive-only migrations, per-phase upgrade/downgrade notes, catalogue-v1/v2/v3 independence
 from schema versions, the OD-12 event-ordering break with its mitigation, and the Phase 7 migration matrix
 (v22→v28) are specified. **Gap NB-4 (Minor):** migration-runner crash atomicity (crash mid-multi-statement
 migration) is unspecified — the implementation plan must state the runner's guarantee before the first Studio
@@ -169,8 +174,8 @@ lacks a *specified harness*.
 **Answer: Yes, once the blocking decisions are made.** The phase documents are detailed enough to break into
 precise issues (each phase lists migrations, RPCs, events, schema changes, and tests); the dependency register
 gives the ordering; the sequence document gives per-phase boundaries and exit criteria. What the backlog
-cannot do yet is *start*: it needs Gate 1 approval (#28), Gates 2–4 approval, the 8 Phase-2-blocking Gate 2–4
-decisions, the remaining blocking Gate 1 ODs, the OD-6 fix authorization, and the NB-1–NB-4 resolutions.
+cannot do yet is *start*: it needs Gate 1 approval (#28), Gates 2–4 approval, the 9 Phase-2-blocking Gate 2–4
+decisions (CORRECTED from 8: G2-OD-4 is blocking), the remaining blocking Gate 1 ODs, the OD-6 fix authorization, and the NB-1–NB-4 resolutions.
 Backlog creation itself is a later, separately authorized step — not this task, and no issues were created here.
 
 ## 2. Findings (consolidated from the security and reliability review)
@@ -191,18 +196,18 @@ Backlog creation itself is a later, separately authorized step — not this task
 | F-4.1, F-5.3, F-6.1, F-9.1, F-10.1, F-13.1, F-14.1, F-17.2, F-1.2 | Minor | As listed in the security review §18 — each has a recorded mitigation and an owning phase |
 | F-15.1, F-2.1, F-9.2 | Informational | As listed in the security review §18 |
 
-**Counts:** 3 pre-tracked blockers + 2 new major blockers (NB-1, NB-3) + 4 other majors + 11 minors (incl. NB-2, NB-4) + 3 informational. No finding requires redesigning the architecture; the blockers require *decisions and one pre-Phase-2 fix*, not a new design.
+**Counts:** 3 pre-tracked blockers + 2 new major blockers (NB-1, NB-3) + 4 other majors + 11 minors (incl. NB-2, NB-4) + 3 informational = **23 findings in total** (CORRECTED — the category arithmetic always totalled 23; the "22 findings" figure stated elsewhere in this programme was a miscount, and the security review §20 has been corrected to match). One canonical ID per finding; a finding tracked in several documents is counted once. No finding requires redesigning the architecture; the blockers require *decisions and one pre-Phase-2 fix*, not a new design.
 
 ## 3. What is NOT decided (and therefore not ready)
 
 1. Gate 1 formal approval (issue #28 — two blockers).
-2. Gates 2–4 approval (design complete, review pending; 13 decisions, 8 Phase-2-blocking).
+2. Gates 2–4 approval (design complete, review pending; 13 decisions, 9 Phase-2-blocking — CORRECTED from 8: G2-OD-4 is blocking).
 3. Gate 1 blocking ODs OD-1/2/4/5/6/10/11/12/13/14/15/16/17/18/19 (OD-20/OD-21 approved).
 4. OD-6 fix authorization (separate fix, before Phase 2).
 5. New blockers NB-1–NB-4 (for epic #29).
-6. Phase-level decisions P3-OD-1–5, P4-OD-1–5, P5-OD-1–4, P6-OD-1–5, P7-OD-1–4 (22 items; most are not
-   Phase-2-blocking and can be decided when their phase approaches, but they must not be forgotten — they are
-   all listed in the open-decisions document).
+6. Phase-level decisions P3-OD-1–5, P4-OD-1–5, P5-OD-1–4, P6-OD-1–5, P7-OD-1–4 (23 items, 22 open after
+   P4-OD-1's approval — CORRECTED from 22; most are not Phase-2-blocking and can be decided when their
+   phase approaches, but they must not be forgotten — they are all listed in the open-decisions document).
 7. Implementation authorization for any phase (none granted by this programme).
 
 ## 4. Verdict
@@ -216,6 +221,10 @@ requires.
 
 **Final status: `PHASE 2–LAST DESIGN BLOCKED — PROJECT OWNER DECISIONS REQUIRED`**
 
+(Consolidated correction pass, 2026-12-04: the correction pass completed the B1–B6/M1–M6 design corrections
+and the §6 decision/finding recounts, but it did not change this verdict — owner decisions and Gate 1's
+#28 blockers still stand, so readiness remains BLOCKED on project-owner decisions, not on technical gaps.)
+
 This status means: design complete, consolidated review conducted, ready for the owner's architecture review —
 and implementation must not start until the owner approves the architecture (gates + decisions) and separately
 authorizes implementation, phase by phase. A READY status was not used because the task defines READY as
@@ -227,7 +236,7 @@ itself is complete and is ready for the owner to review.
 
 1. Owner reviews the 11 documents (starting with this report + the open-decisions document).
 2. Owner closes issue #28 (Gate 1) or records what remains.
-3. Owner reviews + approves (or amends) Gates 2–4, deciding at least the 8 Phase-2-blocking ODs.
+3. Owner reviews + approves (or amends) Gates 2–4, deciding at least the 9 Phase-2-blocking ODs (CORRECTED from 8).
 4. Owner decides the remaining blocking Gate 1 ODs and authorizes the OD-6 fix as a separate piece of work.
 5. Owner decides NB-1–NB-4 (added as tasks to epic #29).
 6. Owner approves the complete architecture (explicitly, as a decision — not by silence).
@@ -239,12 +248,17 @@ itself is complete and is ready for the owner to review.
   under `docs/architecture/automation-studio/`).
 - No database migration was run; no SQLite database was changed; no dependency was installed or updated;
   no package manifest or lockfile was changed; no runtime behaviour was changed.
-- No existing Gate 1 document was modified; no existing Gate 2–4 document was modified.
+- No existing Gate 1 document was modified; no existing Gate 2–4 document was modified. (CORRECTED by the
+  consolidated correction pass, 2026-12-04: Gates 2–4 *were* corrected in that pass — B3/B4/M4 in Gate 2,
+  B5 in Gate 3, B6 in Gate 4, plus the cross-gate report — as the brief authorized; and Gate 1's
+  `gate-1-state-machine.md` received two minimal, explicitly flagged corrections required by the B5
+  dependency (§1.1a `needs_intervention`, §8 rules 2a/2b). No other Gate 1 technical decision was
+  rewritten, and Gate 1 remains formally unapproved.)
 - No GitHub issue was created (including no separate issue for the Gate 1 blockers — #28 already exists —
   and none for NB-1–NB-4, which are collected in the open-decisions document for epic #29).
 - No commit, push, staging, or branch operation was performed. Working tree after this programme: the 11
-  new documents, all untracked; HEAD `f15d1f9` (the owner committed the four Gate 2–4 files during this
-  programme — see §0; this programme committed nothing). Nothing staged.
+  new documents, committed as `e580460` and pushed (the owner committed them during/after this programme —
+  see §0; this programme committed nothing). Nothing staged.
 - All 11 documents exist on disk with the expected content (verified by the file-write results + a final
   directory listing — see the final report).
 
@@ -253,3 +267,4 @@ itself is complete and is ready for the owner to review.
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Architecture readiness report (initial) | 2026-12-04 | `8542131` | First consolidated review: 15 questions answered, findings classified, verdict BLOCKED on owner decisions (design complete, implementation not authorized). Design only; not approved. |
+| Architecture readiness report (consolidated correction) | 2026-12-04 | `e580460` | Q1 catalogue "v2 in Phase 6" → v2 Phase 2 / v3 Phase 6; Q13 catalogue-v1/v2 → v1/v2/v3; §2 finding total stated as 23 (was miscounted as 22); §3 item 2 blocking count 8 → 9, item 6 phase decisions 22 → 23 (22 open after P4-OD-1 approval); §0/§6 "untracked"/"no Gate 2–4 modification" statements corrected to the committed state and the authorized Gate 2–4/Gate 1 corrections. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved. |

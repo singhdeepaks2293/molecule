@@ -17,8 +17,13 @@ Gate 4 is the Phase 2 design gate for two things that share one property — the
 
 1. **Secrets:** plaintext secret values must never enter persistent workflow state, step
    results, ordinary logs, audit payloads, events, outbox records, simulation output, error
-   messages, or renderer-visible responses. Only references (`{"$secretRef": "<name>"}`) may
-   appear in definitions, and they are never resolved inside the engine.
+   messages, or renderer-visible responses. References (`{"$secretRef": "<name>"}`) may appear
+   in definitions only in the sanctioned shape — and in v1 they are **not a usable capability**:
+   the sanctioned shape may be stored (shape-validated at save) but is refused at dispatch with
+   `UNRESOLVED_SECRET_REFERENCE`, and no engine or adapter resolution path exists in v1
+   (contract 18; §1.2/§1.3 below, corrected). A definition that needs a real secret value in v1
+   cannot obtain one through `$secretRef`; any future resolution needs its own design and
+   approval.
 2. **Expressions:** conditions and dynamic parameters use a restricted, deterministic expression
    language. Its first 9 operators must behave identically to the existing ECA evaluator
    (`events::eval_condition`), proved by a shared conformance fixture — so a condition means
@@ -104,14 +109,33 @@ messages, or renderer-visible responses.
 
 **Layered protection (approved decision record §3.3).** No single control carries this goal.
 The layers, in order, are: (1) structured input restrictions (definitions may only carry
-references, never values — §1.2); (2) secret-reference-only handling; (3) values-inclusive
-scanning (§1.3); (4) secret-safe error handling (§1.4); (5) restricted execution-time
-resolution (§1.2); (6) output/persistence controls (§1.3); (7) dispatch-time validation (§1.3,
-OD-6); (8) adversarial tests (§3). **Pattern scanning is one control, not a guarantee that
+references, never values — §1.2); (2) secret-reference-only handling, with dispatch-time refusal
+as the v1 boundary (contract 18); (3) values-inclusive scanning (§1.3); (4) secret-safe error
+handling (§1.4); (5) output/persistence controls (§1.3); (6) dispatch-time validation (§1.3,
+OD-6); (7) adversarial tests (§3). **Pattern scanning is one control, not a guarantee that
 every possible credential can be detected** (record §3.3; Gate 1 §10). A scanner that misses a
 short, unlabelled password is not a design failure — it is the known residual risk of a
-high-precision, low-recall scanner, and it is why layers (1), (2), and (5) exist: the system
-must be safe even when the scanner misses.
+high-precision, low-recall scanner, and it is why layers (1) and (2) exist: the system must be
+safe even when the scanner misses.
+
+**What the system guarantees, and what it does not (CORRECTED — consolidated correction pass,
+2026-12-04).** The system guarantees: (a) structured restrictions prevent plaintext secret values
+from being authored into definitions wherever the value matches a known secret shape or a
+secret-named key; (b) `$secretRef` values are never resolved inside the engine and any `$secretRef`
+reaching dispatch is refused; (c) values matching the scanner's high-precision rules are refused
+at every persistence boundary in §1.3; (d) error, audit, and event payloads carry codes and field
+paths, never values. The system does **not** guarantee detection of every possible secret: a short,
+unlabelled secret passes the scanner; non-string JSON values are never inspected by the string rules
+(numbers/booleans/null cannot carry a credential string, but a secret split across values or encoded
+to evade the rules is outside what the scanner can see — see §1.6); a secret pasted into free text
+that matches no rule passes the scanner. That residual risk must stay qualified in the release notes
+(Phase 7 §15) — never described as "secrets cannot leak" without the qualification. The complete
+20-path data-flow matrix (definitions, parameters, runtime inputs, trigger payloads, expressions,
+conditions, loop variables, adapter requests/responses, step outputs, instance state, simulation,
+human-task fields, approval comments and free text, logs, audit, events/outbox, errors, export/import)
+is `phase-2-to-final-contract-matrix.md` §7, which is authoritative where the two documents differ.
+A field that cannot be classified safely is refused, not admitted on a guess; prohibited content is
+always rejected, never redacted.
 
 ### 1.2 Secret handling contract
 
@@ -129,22 +153,30 @@ containing `secret` — `events.rs:752-766`); a `$secretRef` whose name is itsel
 is refused; a `$secretRef` under a secret-named outer key is refused (test,
 `workflow.rs:4605`).
 
-**Resolution boundary.** Resolution happens **only inside the authorized action-execution
-boundary** — i.e. at the adapter, at execution time, through the adapter's own credential
-channel. The workflow engine **never resolves `$secretRef` to a plaintext value**: it never
-holds the value in workflow state, never substitutes it into a condition or a parameter, never
-logs it, and never returns it. The `$secretRef` *name* may travel to the adapter (it is a
-handle, not a secret); the *value* travels only through the adapter's credential channel,
-never through workflow state.
+**Resolution boundary — v1 status: UNSUPPORTED as a resolution capability (CORRECTED —
+consolidated correction pass, 2026-12-04; contract 18).** The previous revision described the
+sanctioned reference form as supported (§0.1/§1.2) while §1.3 refused it at dispatch — a direct
+contradiction. The resolved position is: the sanctioned shape may be *stored* (shape-validated at
+save), but in v1 it is not a usable capability. The workflow engine **never resolves `$secretRef`
+to a plaintext value**: it never holds the value in workflow state, never substitutes it into a
+condition or a parameter, never logs it, and never returns it. **No adapter resolves `$secretRef`
+in v1 either**: there is no adapter resolution path in v1, and an adapter must not treat a
+reference object arriving in params as an instruction to fetch a secret — dispatch refuses the
+reference before any adapter is reached (§1.3, OD-6), so a reference can never reach a handler.
+The "adapter resolves it through its own credential channel" sentence in the previous revision is
+withdrawn for v1: adapter-side resolution is a *future* boundary needing its own complete design
+(resolution, authorization, lifetime, memory exposure, redaction, adapter boundaries, error handling,
+tests) and its own approval. Until such a design is approved, do not describe `$secretRef` as a
+usable v1 secret-resolution capability and do not imply a reference can be safely resolved by an
+adapter when the engine refuses it.
 
 > **Brief correction.** The brief's parenthetical — "the Relay worker fetching the secret via
 > the authenticated pipe" — is imprecise. Today the worker receives credentials inside the
 > signed dispatch envelope; there is no worker-side secret-store fetch. The design statement
-> is the boundary, not the mechanism: the engine passes the *name*, the adapter resolves it
-> through its own credential channel, and *how* the adapter obtains the value (envelope
-> credential today; a secret-store fetch in future) is an adapter contract, not a workflow
-> engine behaviour. Until that boundary exists in full (OD-6), a definition carrying a
-> reference is refused at dispatch (§1.3).
+> is the boundary, not the mechanism: in v1 the boundary is refusal at dispatch; *how* a future
+> adapter would obtain a value (envelope credential today; a secret-store fetch in future) is a
+> future adapter contract, not a workflow engine behaviour. Until that boundary exists in full
+> (OD-6), a definition carrying a reference is refused at dispatch (§1.3).
 
 **Secret references in definitions are never resolved inside state construction, branch
 evaluation, or loop materialisation** (Gate 1 §10). A branch condition or a loop item that
@@ -180,7 +212,7 @@ saves only, envelope fields) are scanned — the widened coverage is part of the
 | Snapshot write (`state_json`) | `scan_json` (**NEW**) | `OUTPUT_REJECTED`: the write is refused; the snapshot is rebuilt from rows (Gate 1) without the value |
 | Audit write | `validate_audit_content` (exists; `scan_text` per field) | Row rejected before insert (OD-19: inside the state tx, fail-closed — the transition rolls back) |
 | Event / outbox payload | `events::scan_for_secrets` — **keys-only today** (`events.rs:770`, "values are never inspected for content") | **NEW:** values-inclusive scan of workflow event payloads before enqueue; a detected value refuses the enqueue (the transition that would have emitted it fails visibly) |
-| Simulation output | Masking rule specified now, implemented in Phase 4 (§3.7) | Fields containing `$secretRef` rendered as `"[REDACTED]"` |
+| Simulation output | Rejection rule specified now, implemented in Phase 4 (§3.7, CORRECTED — consolidated correction pass, 2026-12-04) | A simulation result containing prohibited sensitive data is **rejected** with `OUTPUT_REJECTED`, exactly as a real output (contract 19). No `"[REDACTED]"` masking in v1: masking would imply the value was present and handled, while rejection is the honest control. Simulation must not become an alternate path for exposing protected runtime data. |
 | Error messages | Error codes only (§1.4) | A value can never appear because only codes are stored |
 
 **`OUTPUT_REJECTED` semantics.** When a step's output (or a branch's output, or the aggregated
@@ -204,6 +236,11 @@ string) is stored (Gate 1 §10). Concretely:
 - Operator notes (`checkStep`, reconciliation verdicts) are secret-scanned by
   `validate_audit_content` and rejected (never redacted) if secret-shaped — a note that
   pastes a credential is refused, and the operator is told only that the note was refused.
+- Every free-text field that accepts workflow data — approval `reason`, `checkStep` note,
+  reconciliation verdict note, cancel reason, human-task `instructions` (≤ 4,000 chars) and
+  `note` (≤ 500 chars), all ≤ 500 chars except instructions — is scanned the same way at write
+  and refused if secret-shaped (contract 20; Phase 3 §5/§9). Human-task text is plain text
+  only: it is never evaluated as an expression, template, or command.
 - No error path echoes a `$secretRef` *name* together with any value; the name alone is not
   secret, but it is never accompanied by material that could be a value.
 
@@ -241,6 +278,11 @@ These gaps are acceptable **because** the reference-only rule (§1.2) and the di
 refusal (§1.3) do not depend on the scanner: a definition cannot carry a plaintext value in
 the first place (validation refuses secret-shaped values at save), and a reference cannot leak
 into an action handler (dispatch refuses it). The scanner is the backstop, not the wall.
+**Do not claim absolute secret detection:** the architecture cannot guarantee it, and this document
+must not imply otherwise. A field that cannot be classified safely is refused, not admitted. Nested
+objects and arrays are recursed by the scan; numbers, booleans, and null are skipped by the string
+rules — a secret encoded to evade string rules is a documented residual risk (contract matrix §7),
+not a detected case.
 
 ## 2. Expression language specification
 
@@ -438,17 +480,20 @@ reference must still be refused when it is dispatched, because dispatch-time val
 historical definitions applies the secret scan (Gate 1: legacy definitions remain readable
 but must pass current dispatch-time checks before execution — record §3.5).
 
-### 3.7 Simulation disclosure
+### 3.7 Simulation disclosure (CORRECTED — consolidated correction pass, 2026-12-04)
 
-**Input:** a simulated run of a definition containing `$secretRef` fields.
-**Expected:** the simulation runner explicitly masks any field containing `$secretRef` with
-`"[REDACTED]"` in the UI output. **Status: Phase 4 requirement, specified now.** No
-`workflow.simulate` exists today (§0.3 item 2), so this test cannot run in Phase 2; it is
-specified here so the simulation design (Phase 4) inherits the masking rule rather than
-inventing it. The masking rule: any field whose value is, or contains, a `$secretRef`
-reference is rendered as `"[REDACTED]"`; the reference *name* is never shown alongside any
-value; simulated outputs are scanned by `scan_json` before rendering, exactly as real outputs
-are scanned before persistence.
+**Input:** a simulated run of a definition containing `$secretRef` fields, or a simulation whose
+stub output contains prohibited sensitive data.
+**Expected:** the simulation result is **rejected** with `OUTPUT_REJECTED` (safe error: code + field
+path only), exactly as a real output is rejected — never masked. The previous revision's
+`"[REDACTED]"` masking rule is withdrawn: masking is inconsistent with the reject-not-redact rule
+used at every other boundary (§1.3), and it would let simulation become an alternate path for
+handling protected data. The consistent terminology is `OUTPUT_REJECTED` in Gate 4 and Phase 4.
+**Status: Phase 4 requirement, specified now.** No `workflow.simulate` exists today (§0.3 item 2),
+so this test cannot run in Phase 2; it is specified here so the simulation design (Phase 4) inherits
+the rejection rule rather than inventing its own. Simulated outputs are scanned by `scan_json` before
+rendering, exactly as real outputs are scanned before persistence; a detected value refuses the
+simulation result, and the reference *name* is never shown alongside any value.
 
 ## 4. Acceptance criteria
 
@@ -561,6 +606,8 @@ exception escaping into the engine). The test fuzzes path shapes beyond the list
 | Revision | Date | Inspection HEAD | Change |
 |---|---|---|---|
 | Gate 4 (initial) | 2026-12-04 | `8542131` | First design: secret data-flow policy and persistence boundaries, `$secretRef` contract and OD-6 dispatch-time refusal, 18-operator expression language with conformance fixture, adversarial test matrix, acceptance criteria A1–A5, open decisions G4-OD-1–G4-OD-4. Brief corrections recorded in §0.3 (no dispatch-time refusal exists; no simulation or masking exists; no `workflow::eval_condition` exists; no expression limits exist; scanning covers only three call sites today). |
+| Gate 4 (consolidated correction) | 2026-12-04 | `e580460` | B6: one truthful secret-data policy — scanner is one control, never the primary boundary; honest guarantee/non-guarantee stated (§1.1); `$secretRef` resolved to one v1 status: UNSUPPORTED as a resolution capability, stored shape-validated but refused at dispatch, no adapter resolution in v1 (§0.1/§1.2); simulation rejection replaces `"[REDACTED]"` masking (§1.3/§3.7, terminology `OUTPUT_REJECTED` everywhere); free-text/human-task fields brought under the same policy (§1.4); unclassifiable fields refused (§1.6). Authoritative 20-path data-flow matrix: contract matrix §7. Design only; not approved. |
 
 **Status: GATE 4 READY FOR ARCHITECTURE REVIEW** (pending the parent verification and the
-project owner's review; ready for review ≠ approved).
+project owner's review; ready for review ≠ approved). Corrected in the consolidated correction pass
+(2026-12-04, HEAD `e580460`); the corrections above are part of the review, not a new approval.

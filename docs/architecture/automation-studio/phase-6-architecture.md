@@ -28,7 +28,7 @@
 Complete the authoring surface and the trigger system: a visual graph editor synchronized with the structured
 editor over the same canonical definition; interval schedule triggers that survive restart; the lifecycle
 invoker that fires timers/schedules and dispatches the outbox without becoming a second engine; and the two
-new domain actions (`cmdb.ci.list`, `itsm.incident.create`) with catalogue v2.
+new domain actions (`cmdb.ci.list`, `itsm.incident.create`) with catalogue v3 (CORRECTED — v2 is Phase 2 / Gate 2; see contract matrix §2).
 
 **Webhook scope decision (binding):** webhooks are **excluded from v1** (approved decision, Option A).
 Phase 6 therefore delivers schedule triggers + event/manual triggers + the graph editor + the two actions +
@@ -38,7 +38,7 @@ the invoker. It does **not** build a webhook endpoint, token storage, or webhook
 topology, it becomes its own separately-authorized phase.
 
 In scope: XYFlow graph editor + derived edges + deterministic auto-layout; graph/tree synchronization;
-schedule triggers (`workflow_schedules`); the execution invoker (BLOCKER-4 resolution); catalogue v2 with
+schedule triggers (`workflow_schedules`); the execution invoker (BLOCKER-4 resolution); catalogue v3 with
 the two new actions; run overlay (live instance progress on the graph).
 
 Out of scope: webhooks (excluded, above); cron expressions (out of v1, plan §19); manual graph layout
@@ -77,6 +77,13 @@ persistence (out of v1, plan §19); subflows; any new runtime dependency beyond 
    `itsm.incident:write`; params (title, description, severity, assignment); output: incident id; idempotent
    via `logical_operation_id` (Gate 2 — a retry after a crash must not create a duplicate incident; the ITSM
    adapter dedupes by the logical operation id or the action is refused in retryable scopes per G2-OD-3).
+   **Incident-creation limits (M6 — consolidated correction pass, 2026-12-04; contract matrix §8.6):**
+   per-instance cap 10 incidents (identical for manual, scheduled, and event-triggered executions);
+   per-schedule cap 100 incidents per day per schedule; an Admin may configure a *lower* cap (audited),
+   never a higher one without a new owner decision; a retry of the same logical operation does not count
+   twice; only successful creations consume the cap (a `failed_no_effect` attempt does not; a
+   `partial_effect` counts as one); reaching the cap fails the step with `INCIDENT_CAP_EXCEEDED` and the
+   cap hit is audited.
 9. **FR-6.9** Catalogue v2: the two new actions + their versions, permissions, simulation behaviours, and
    input/output schemas are seeded in `workflow_catalogue` (migration v28); existing definitions pin
    catalogue v1 and are unaffected; new definitions may pin v2; upgrades are explicit (no silent substitution).
@@ -96,24 +103,45 @@ persistence (out of v1, plan §19); subflows; any new runtime dependency beyond 
 
 | Component | Responsibility in Phase 6 |
 |---|---|
-| Rust engine | Schedule persistence + firing; invoker RPC (`workflow.tick` or equivalent — see §10); the two new actions; catalogue v2 |
+| Rust engine | Schedule persistence + firing; invoker RPC (`workflow.tick` or equivalent — see §10); the two new actions; catalogue v3 |
 | Electron main | Lifecycle coordination of the invoker tick (spawn/interval/shutdown); **not** execution authority |
 | React renderer | Graph editor (XYFlow), schedule configuration UI, run overlay |
 | Python SDK | Thin wrappers for schedules + new actions (via generic workflow start, not special paths) |
-| SQLite | `workflow_schedules` table; catalogue v2 rows; migration v28 (revalidate number) |
+| SQLite | `workflow_schedules` table; catalogue v3 rows; migration v28 (revalidate number) |
 
 ## 5. Rust engine responsibilities
 
 - **Graph semantics (none in Rust beyond validation):** Rust owns the tree; the graph is a renderer projection. Rust validates every tree mutation the graph editor sends (same path as Phase 5). Rust never stores graph coordinates, edges, or layout.
 - **Schedules:** `create/update/delete/list_schedule` (internal + RPC): validate `every_minutes` 1–10080, definition id + pinned version, enabled flag; compute `next_fire_at`; firing creates an instance via idempotent `workflow.start` with a deterministic `trigger_event_id` (`schedule-<schedule_id>-<fire_time>`) so a double-fire returns the same instance.
-- **Invoker RPC (NEW, e.g. `workflow.tick`):** permission `workflow:manage`-equivalent but invoked by main under the same lifecycle pattern as the maintenance tick — see §22 P6-OD-1 for the authorization decision (dedicated invoker token vs Admin session). One call: (1) process due timers (bounded), (2) fire due schedules (bounded), (3) advance runnable instances (bounded by the advance guard), (4) dispatch due outbox rows for the `workflow` consumer (bounded). Each sub-step is independently bounded and independently audited; a failure in one sub-step does not abort the others (errors are recorded, the tick continues, the next tick retries).
+- **Invoker RPC (NEW, e.g. `workflow.tick`):** authorized by a dedicated per-launch invoker token (see
+  §6 and `phase-2-to-final-contract-matrix.md` §8.3 — M3), **not** by a `workflow:manage` session and
+  **never** by reusing the maintenance token (one token, one method, one permission). New narrow permission
+  `workflow:invoke`, held only by the `system:invoker` principal (granted to no human role); actor
+  `system:invoker`. One call: (1) process due timers (bounded), (2) fire due schedules (bounded),
+  (3) advance runnable instances (bounded by the advance guard), (4) dispatch due outbox rows for the
+  `workflow` consumer (bounded). Each sub-step is independently bounded and independently audited; a
+  failure in one sub-step does not abort the others (errors are recorded, the tick continues, the next
+  tick retries).
 - **New actions:** `cmdb.ci.list` — read-only query against the existing CMDB tables via the existing ITSM read path (no new CMDB API); `itsm.incident.create` — calls the existing incident-creation path with the workflow's delegation/actor; both enforce their permissions via the existing permission check at dispatch; both carry `logical_operation_id` for dedup (Gate 2).
-- **Catalogue v2:** seed the two actions (version 1 each), update `catalogueVersion` to 2, keep v1 rows for pinned definitions; `workflow.catalog.get` returns the latest catalogue with a `versions` history so the editor can show v1 vs v2.
+- **Catalogue v3:** seed the two actions (version 1 each), update `catalogueVersion` to 3, keep v1 and v2 rows for pinned definitions; `workflow.catalog.get` returns the latest catalogue with a `versions` history so the editor can show v1 vs v2 vs v3. (CORRECTED — was "v2": v2 is the Phase 2 / Gate 2 capability-field version; contract matrix §2.)
 
 ## 6. Electron main-process responsibilities
 
 - **Invoker lifecycle (coordination only):** start the invoker tick when the engine is healthy and the app is open (bounded interval — see §22 P6-OD-2; the Phase 2 maintenance tick's 60 s cadence is a reference, not necessarily the invoker's cadence); in-flight guard; stop on before-quit; on engine restart, restart the tick; on tick failure, log + back off (never tight-loop).
 - **Separation from the maintenance tick:** the invoker tick and the maintenance tick are two separate timers, two separate RPCs, two separate audit actors. They must never be merged into one "background loop" — merging them would let a classify-only path gain execution authority or an execution path run without its own authorization.
+- **Invoker token transport (M3 — consolidated correction pass, 2026-12-04; full contract:
+  `phase-2-to-final-contract-matrix.md` §8.3).** Dedicated per-launch 32-byte CSPRNG token on a **separate**
+  pipe from the maintenance token: POSIX fd 4 (stdin 0, stdout 1, stderr 2, maintenance token fd 3,
+  invoker token fd 4); Windows separate anonymous pipe with an explicit inherit list
+  (`STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) naming exactly the invoker read handle. Main
+  mints the token at spawn, writes exactly 32 bytes once, and closes its ends; the engine reads exactly 32
+  bytes, expects EOF/end-of-stream, closes the handle/fd immediately after reading (before any spawn, before
+  serving RPCs), and retains the token in memory only. The token authorizes exactly `workflow.tick` under
+  `workflow:invoke`; it is never in the environment, command line, logs, or RPC responses; it is never the
+  maintenance token and never authorizes `workflow.recover`. Engine startup aborts fail-closed if the token
+  is missing, malformed, truncated, or unreadable. Implementation prerequisites (not invented here): the
+  exact Windows startup-parameter spelling (shared with Gate 1 blocker #1, #28-B1), and proof that Electron
+  main's spawn path supports an explicit Windows handle-inherit list.
 - Main never executes workflow logic, never fires schedules itself, never writes SQLite directly.
 
 ## 7. React/TypeScript renderer responsibilities
@@ -136,7 +164,7 @@ Migration **v28** (revalidate number at implementation start):
 | Table / change | Purpose |
 |---|---|
 | `workflow_schedules` (NEW, plan §14) | `id` (PK, `wf-sch-<uuid>`), `definition_id`, `definition_version` (pinned), `every_minutes` (1–10080), `enabled`, `next_fire_at`, `last_fired_at`, `created_by`, `created_at`, `updated_at`; index `(enabled, next_fire_at)` |
-| `workflow_catalogue` | Seed v2 rows: `cmdb.ci.list` v1, `itsm.incident.create` v1, with permissions, schemas, simulation behaviours; `catalogueVersion` 2; v1 rows retained |
+| `workflow_catalogue` | Seed v3 rows: `cmdb.ci.list` v1, `itsm.incident.create` v1, with permissions, schemas, simulation behaviours; `catalogueVersion` 3; v1 and v2 rows retained |
 | `workflow_definitions` | No change (schedules pin a version; the definition's own versioning is unchanged) |
 | No webhook tables | **Deliberately absent** — webhooks are excluded from v1 (§1) |
 
@@ -146,7 +174,7 @@ Migration **v28** (revalidate number at implementation start):
 |---|---|---|
 | `workflow.schedule.list/create/update/delete` | `workflow:manage` (create/update/delete), `workflow:read` (list) | Schedules are authoring objects like definitions |
 | `workflow.tick` (NEW — name to confirm, see §22 P6-OD-1) | Invoker principal (dedicated token or Admin — P6-OD-1) | Bounded: timers + schedules + advances + outbox dispatch; never callable by the renderer (denied by method name) |
-| `workflow.catalog.get` | `workflow:read` | Returns catalogue v2 (+ v1 history) |
+| `workflow.catalog.get` | `workflow:read` | Returns catalogue v3 (+ v1/v2 history) |
 | `workflow.start` | `workflow:manage` (existing) | Schedule firing calls it internally with deterministic trigger ids |
 | No `workflow.webhook.*` methods | — | Excluded from v1 |
 
@@ -183,7 +211,7 @@ Error codes: `SCHEDULE_INVALID_INTERVAL`, `SCHEDULE_DEFINITION_NOT_PUBLISHED` (s
 - **Invoker as a confused deputy:** the invoker runs workflows without a human present. Mitigations: it invokes only already-published, already-simulated definitions (via schedules) and already-started instances; it cannot create definitions, cannot publish, cannot approve, cannot reconcile; its token/principal is scoped to exactly one method; every invocation is audited as `system:invoker`.
 - **Schedule as a persistence mechanism for a malicious definition:** a schedule keeps a bad workflow running. Mitigation: schedules pin *published* versions only, and publishing requires simulation; disabling the definition stops future firings (firing checks `enabled` at fire time).
 - **Graph editor as an authority:** the graph must not become a second definition store — edges/coordinates are derived, never persisted; a tampered renderer state cannot change execution because Rust re-validates the tree on save.
-- **New-action abuse:** `itsm.incident.create` in a loop could spam incidents — bounded by the loop/step caps (Phase 2) and by the action's own rate discipline (see §22 P6-OD-5); `cmdb.ci.list` is read-only and cannot mutate.
+- **New-action abuse:** `itsm.incident.create` in a loop could spam incidents — bounded by the loop/step caps (Phase 2) **and** by the action's own caps (M6: 10 per instance, 100 per day per schedule; cap reached → `INCIDENT_CAP_EXCEEDED`, audited; see §22 P6-OD-5 and contract matrix §8.6). Loop/step caps alone were not sufficient: a 1,000-iteration loop could otherwise create 1,000 incidents. `cmdb.ci.list` is read-only and cannot mutate.
 - **Webhook exclusion:** no endpoint means no webhook attack surface in v1 — the absence is itself a security decision; it must be recorded in the release notes, not silently omitted.
 
 ## 16. Concurrency and performance considerations
@@ -195,11 +223,11 @@ Error codes: `SCHEDULE_INVALID_INTERVAL`, `SCHEDULE_DEFINITION_NOT_PUBLISHED` (s
 
 ## 17. Backward compatibility and migration strategy
 
-- Migration v28 additive only (`workflow_schedules` + catalogue v2 rows).
+- Migration v28 additive only (`workflow_schedules` + catalogue v3 rows).
 - Catalogue v1 definitions keep working; v2 is opt-in per definition (explicit upgrade through the editor, validated by Rust; no silent substitution — plan §3.3).
 - Event/manual triggers unchanged; `workflow.processTimers` remains available (explicit, `workflow:manage`) — the invoker *calls* it, it does not replace it.
 - No existing RPC changes; `workflow.tick` and `workflow.schedule.*` are additive.
-- Rollback of v28: schedules are inert without the invoker; catalogue v2 rows are ignored by older code (it reads v1). Documented, not automatic.
+- Rollback of v28: schedules are inert without the invoker; catalogue v3 rows are ignored by older code (it reads v1/v2). Documented, not automatic.
 
 ## 18. Testing and verification strategy
 
@@ -207,7 +235,8 @@ Error codes: `SCHEDULE_INVALID_INTERVAL`, `SCHEDULE_DEFINITION_NOT_PUBLISHED` (s
 - Graph failure fallback: force an XYFlow render error; assert the structured editor still works.
 - Schedule tests: create/fire/disable/delete; restart survival (schedule fires after a restart); missed-firing catch-up (exactly one instance, never a burst); double-fire idempotency (kill mid-fire → one instance); schedule on an unpublished/disabled definition refused/skipped.
 - Invoker tests: tick advances a runnable instance; tick fires due timers and schedules; tick dispatches outbox rows; tick failure in one sub-step does not abort the others; overlapping ticks do not double-execute (in-flight guard); tick never approves/publishes/reconciles (negative tests); engine restart re-establishes the invoker cleanly.
-- New-action tests: `cmdb.ci.list` returns only permitted CIs (permission enforced); `itsm.incident.create` creates exactly one incident across a crash + retry (dedup proven); both actions' simulation stubs return labelled outputs with zero side effects.
+- **New-action tests:** `cmdb.ci.list` returns only permitted CIs (permission enforced); `itsm.incident.create` creates exactly one incident across a crash + retry (dedup proven); both actions' simulation stubs return labelled outputs with zero side effects.
+- **Incident-cap tests (M6):** an 11th `itsm.incident.create` in one instance fails with `INCIDENT_CAP_EXCEEDED` and the instance follows the failure path; a retry of the same logical operation does not count twice; a `failed_no_effect` attempt does not consume the cap; a schedule creating 10/instance across the day stops at 100/day; a lower Admin-configured cap is enforced; raising a cap above the defaults is refused; the cap hit is audited.
 - Dependency audit for `@xyflow/react`: licence, bundle size delta, advisories, build compatibility — recorded in the release notes (Phase 7).
 - Regression: full suite vs baseline; clippy/fmt/typecheck clean; renderer build passes.
 
@@ -232,6 +261,7 @@ Error codes: `SCHEDULE_INVALID_INTERVAL`, `SCHEDULE_DEFINITION_NOT_PUBLISHED` (s
 6. New actions obey permissions and dedupe (incident exactly-once-per-logical-operation proven).
 7. Invoker advances execution without becoming a second engine (deletion test: remove the invoker, manual execution still works).
 8. Full regression green; docs refreshed (graph editor guide, trigger reference — plan §20 items 9/5).
+9. Incident-creation limits (M6): per-instance cap 10, per-schedule cap 100/day, dedup-aware counting, `INCIDENT_CAP_EXCEEDED` behavior, and audit are proven by test.
 
 ## 21. Explicit exclusions and limitations
 
@@ -250,10 +280,11 @@ Error codes: `SCHEDULE_INVALID_INTERVAL`, `SCHEDULE_DEFINITION_NOT_PUBLISHED` (s
 | P6-OD-2 | Invoker tick interval: same 60 s as the maintenance tick, or a distinct cadence (e.g. 30 s, matching the existing heartbeat)? | Distinct 30 s interval (execution latency matters more than classification latency), separately configurable, with the in-flight guard | The interval is a deployment tuning knob, not a semantic guarantee; missed work is due-based, so a slower tick only delays, never loses. |
 | P6-OD-3 | Missed schedule firings during downtime: fire once on recovery (recommended), skip, or backfill all missed? | Fire once on recovery; never a burst | Backfilling could create a burst of duplicate automations; skipping silently loses work. One catch-up firing is the safe middle. |
 | P6-OD-4 | Webhook v1.1: if the owner later wants webhooks, is the Phase 6 design input the plan §7.3 + §23.6 BLOCKER-3 mandatory requirements (auth, token rotation, replay, size/rate limits, audit, reachability, Electron vs web), with a fresh topology approval? | Yes — webhooks need their own topology approval; nothing in Phase 6 pre-builds them | This decision records the *process* for a future webhook phase, not a webhook design. |
-| P6-OD-5 | `itsm.incident.create` rate discipline: per-workflow cap on incidents created (e.g. max 10 per instance), or rely on loop/step caps alone? | Rely on loop/step caps in v1; add a per-action cap only if testing shows spam is reachable | A loop of 1,000 iterations each creating an incident is already bounded by the 5,000-step cap but could still create 1,000 incidents — the owner should confirm whether that needs a dedicated cap. |
+| P6-OD-5 | `itsm.incident.create` rate discipline: per-workflow cap on incidents created (e.g. max 10 per instance), or rely on loop/step caps alone? | **Per-instance cap 10 + per-schedule cap 100/day (CORRECTED — was "rely on loop/step caps")**; Admin may configure a lower cap, never a higher one without a new owner decision | A loop of 1,000 iterations each creating an incident is bounded by the 5,000-step cap but could still create 1,000 incidents — that is incident spam, not a workflow. The cap is the safety policy (contract matrix §8.6); the owner still confirms it. |
 
 ## 23. Revision record
 
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Phase 6 architecture (initial) | 2026-12-04 | `8542131` | First design: graph editor, schedule triggers, invoker, two new actions. Webhooks explicitly excluded from v1 (approved Option A). Incorporates plan §7/§10.2/§18.1/§23.4/§23.6, Gate 1 OD-16, Gate 2 dedup. Design only; not approved; not implemented. |
+| Phase 6 architecture (consolidated correction) | 2026-12-04 | `e580460` | B1: catalogue v3 (not v2) for the two new actions — v2 is Phase 2 / Gate 2 (§1/§5/§9/§10/§17). M3: invoker-token transport specified — dedicated per-launch token, separate pipe (POSIX fd 4), Windows explicit inherit list, permission `workflow:invoke`, actor `system:invoker`, never the maintenance token (§5/§6; full contract in the contract matrix §8.3; two implementation prerequisites recorded). M6: incident-creation caps — 10/instance, 100/day/schedule, dedup-aware counting, `INCIDENT_CAP_EXCEEDED` (FR-6.8, §15/§18/§20 item 9); P6-OD-5 recommendation corrected (still open). Design only; not approved. |

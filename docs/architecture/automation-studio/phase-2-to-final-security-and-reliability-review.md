@@ -46,6 +46,10 @@ designed end state, and the residual finding.
   existing ITSM permissions (`itsm.cmdb:read`, `itsm.incident:write`) rather than getting workflow-scoped
   permissions. That is correct reuse, but it means a user with broad ITSM write access can create incidents
   via workflows exactly as they could directly — the workflow adds scheduling/repetition, not new authority.
+  **Correction (M6, consolidated correction pass, 2026-12-04):** repetition is itself the risk at scale — the
+  Phase 6 limit of 1,000 incident creations per workflow run is replaced by a per-instance cap of 10 and a
+  per-schedule cap of 100/day, with dedup-aware counting and `INCIDENT_CAP_EXCEEDED` behaviour (P6-OD-5,
+  contract matrix §8.6). The workflow no longer adds unbounded repetition.
   The loop/step caps are the only additional control; see P6-OD-5 on a per-action incident cap.
 
 ## 3. Separation of duties
@@ -251,6 +255,7 @@ designed end state, and the residual finding.
 |---|---|---|---|---|
 | F-5.1 (= DEP-10) | Blocker | Secrets | OD-6 dispatch-time `$secretRef` refusal does not exist; pre-Phase-2 fix needed | Project owner (authorize fix) — already tracked, see open-decisions doc |
 | F-17.1 (= DEP-00a) | Blocker | Windows | Exact Windows handle-delivery mechanism unspecified; Gate 1 blocker #1 | Issue #28 |
+| #28-B2 (= DEP-00b) | Blocker (pre-tracked, #28) | Documentation integrity | R5 metadata inaccuracy in the five Gate 1 docs — the R5 header claims the revision was uncommitted/unpushed at an inspection HEAD that had already been committed | Issue #28 |
 | F-8.1 (NB-1) | Major | Idempotency | Relay worker dedup unproven — `relay.job.submit` in retryable scopes may have to be refused in v1 unless the worker gains dedup | Project owner (new blocker NB-1, for epic #29) |
 | F-1.1 | Major | Auth | No engine-side caller identity today; privileged boundary rests on token + deny-lists | Phase 2 implementation + Phase 7 deny-list tests |
 | F-3.1 | Major | SoD | SoD depends on one chokepoint being called by every future decision path | Phase 3 implementation discipline + Phase 7 re-run |
@@ -269,7 +274,7 @@ designed end state, and the residual finding.
 | F-16.1 (NB-4) | Minor | Migrations | Migration-runner crash atomicity unspecified | Project owner / implementation planning (new blocker NB-4, for epic #29) |
 | F-17.2 | Minor | Windows/POSIX | Core-dump guidance must reach the release notes | Phase 7 |
 | F-1.2 | Minor | Compat | `expectedVersion` optional for compatibility | Future hardening candidate |
-| F-2.1 | Informational | Permissions | New actions reuse ITSM permissions; workflow adds repetition, not authority | Noted; P6-OD-5 |
+| F-2.1 | Informational | Permissions | New actions reuse ITSM permissions; workflow adds repetition, not authority | Noted; P6-OD-5 — corrected (M6): per-instance cap 10 + per-schedule cap 100/day, dedup-aware counting, `INCIDENT_CAP_EXCEEDED` |
 | F-9.2 | Informational | Simulation | No simulation resume machinery, by design | Noted |
 
 ## 19. Overall assessment
@@ -288,3 +293,4 @@ before implementation starts.
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Security and reliability review (initial) | 2026-12-04 | `8542131` | First consolidated review: 22 findings (2 pre-tracked blockers, 6 major incl. 2 new blockers NB-1/NB-3, 11 minor incl. NB-2/NB-4, 3 informational). Design only; not approved. |
+| Security and reliability review (consolidated correction) | 2026-12-04 | `e580460` | Programme finding total corrected to 23 (this register holds 22 security/reliability findings; #28-B2 is the 23rd programme finding — documentation integrity, pre-tracked in #28 — added to §18 and cross-referenced from the readiness report §2). F-2.1 disposition updated to the M6 incident caps. Design only; not approved. |

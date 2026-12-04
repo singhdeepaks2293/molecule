@@ -28,7 +28,7 @@ programme does) without satisfying any of those gates.
 | # | Gate | Closes when | Tracked |
 |---|---|---|---|
 | G-0a | Gate 1 formal approval | #28 closed: exact Windows handle-delivery mechanism specified + R5 metadata corrected + final Gate 1 review + explicit owner approval | Issue #28 |
-| G-0b | Gates 2–4 review | Gates 2–4 designs reviewed; G2-OD-1–5, G3-OD-1–4, G4-OD-1–4 decided (at least the 8 Phase-2-blocking ones); approval recorded | Epic #29 (tasks to be added) |
+| G-0b | Gates 2–4 review | Gates 2–4 designs reviewed; G2-OD-1–5, G3-OD-1–4, G4-OD-1–4 decided (at least the 9 Phase-2-blocking ones — CORRECTED from 8: G2-OD-4 is blocking); approval recorded | Epic #29 (tasks to be added) |
 | G-0c | Gate 1 OD-1–19 batch | Blocking ODs decided (OD-1, 2, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19); deferrable ODs (OD-3, 7, 8, 9) given Phase 2 defaults or decisions | Epic #29 |
 | G-0d | OD-6 fix authorized + landed | Dispatch-time `$secretRef` refusal implemented as a separate, verified fix (not bundled silently into Phase 2) | Epic #29 (NB-tracked; see open-decisions doc) |
 | G-0e | Complete architecture approved | This programme's 11 documents reviewed; the consolidated readiness report's blockers resolved or explicitly accepted by the owner | This programme |
@@ -53,10 +53,11 @@ programme does) without satisfying any of those gates.
   `compensation_completed`.
 - **Tests required before acceptance:** Gate 5 A+B; Gate 2 A1–A8; Gate 3 A1–A7; Gate 4 A1–A5; conformance
   fixture (both evaluators); kill-test harness runs at each Gate 2 crash point (NB-3 — harness specified
-  before implementation starts); full regression vs baseline; clippy/fmt/typecheck clean.
+  before implementation starts), incl. the stale `in_progress` recovery scenarios R-1–R-8 (contract matrix §5,
+  M5); full regression vs baseline; clippy/fmt/typecheck clean.
 - **Upgrade/compat:** additive migration; legacy definitions execute as flat steps; event-ordering change
   called out to consumers.
-- **Exit criteria:** §20 of the Phase 2 document (all 9 items).
+- **Exit criteria:** §20 of the Phase 2 document (all 11 items — CORRECTED from 9: B2 version-resolution and M5 recovery items added).
 - **Can it be implemented independently?** No — it requires Gates 1–4 approved + OD-6 fix + #28 closed.
 - **Before the next phase:** Phase 2 accepted by the owner on the evidence; Gate 5 evidence filed.
 
@@ -76,7 +77,7 @@ programme does) without satisfying any of those gates.
   forged-approval security tests; full regression.
 - **Upgrade/compat:** additive; pre-existing Phase 2 placeholder `waiting` nodes are NOT retro-fitted with
   approvals (documented).
-- **Exit criteria:** §20 of the Phase 3 document (all 8 items).
+- **Exit criteria:** §20 of the Phase 3 document (all 9 items — CORRECTED from 8: M1 human-task protection item added).
 - **Can it be implemented independently?** No — needs Phase 2's waiting-node machinery.
 - **Before the next phase:** Phase 3 accepted; SoD matrix evidence filed.
 
@@ -117,7 +118,7 @@ programme does) without satisfying any of those gates.
   round-trip; two-editor stale refusal; legacy open + upgrade; forged-save refusal; full regression;
   renderer build passes.
 - **Upgrade/compat:** no migration; legacy definitions open read-only with explicit upgrade.
-- **Exit criteria:** §20 of the Phase 5 document (all 6 items).
+- **Exit criteria:** §20 of the Phase 5 document (all 7 items — CORRECTED from 6: M2 catalogue-pinning item added).
 - **Can it be implemented independently?** Partly — the editor UI could be built against a stub, but it
   cannot be *accepted* without the Phase 2–4 engine behind it.
 - **Before the next phase:** Phase 5 accepted; editor guide drafted (plan §20 item 8).
@@ -129,8 +130,8 @@ programme does) without satisfying any of those gates.
 - **Required earlier deliverables:** editing-session store + `expectedVersion` (Phase 5); publish gate
   (Phase 4 — schedules pin published versions); maintenance-tick split (Phase 2, OD-16).
 - **Implementation boundaries:** renderer graph editor + Rust schedules + invoker RPC + two new actions +
-  catalogue v2. **No webhooks** (excluded from v1).
-- **Expected migrations:** v28 — `workflow_schedules`; catalogue v2 seed rows.
+  catalogue v3. **No webhooks** (excluded from v1).
+- **Expected migrations:** v28 — `workflow_schedules`; catalogue v3 seed rows.
 - **Expected API changes:** NEW `workflow.schedule.list/create/update/delete`, `workflow.tick` (name per
   P6-OD-1); `workflow.catalog.get` returns v2 (+ v1 history). No `workflow.webhook.*` methods.
 - **Expected event changes:** NEW `molecule.workflow.schedule.created/.updated/.deleted/.fired`,
@@ -138,10 +139,12 @@ programme does) without satisfying any of those gates.
 - **Tests required before acceptance:** graph/tree sync property tests; derived-edges assertion; layout
   determinism; graph-failure fallback; schedule lifecycle + restart + catch-up + double-fire idempotency;
   invoker sub-step isolation + in-flight guard + negative tests (never approves/publishes/reconciles);
-  new-action permission + dedup tests (incl. the NB-1 Relay-dedup decision); dependency audit; full regression.
+  new-action permission + dedup tests (incl. the NB-1 Relay-dedup decision); incident-cap tests
+  (per-instance 10, per-schedule 100/day, dedup-aware counting, `INCIDENT_CAP_EXCEEDED`, audit — M6);
+  dependency audit; full regression.
 - **Upgrade/compat:** additive; catalogue v1 definitions unaffected (v2 opt-in); `workflow.processTimers`
   remains available.
-- **Exit criteria:** §20 of the Phase 6 document (all 8 items).
+- **Exit criteria:** §20 of the Phase 6 document (all 9 items — CORRECTED from 8: M6 incident-cap item added).
 - **Can it be implemented independently?** No — needs Phases 4–5 and the Phase 2 tick split.
 - **Before the next phase:** Phase 6 accepted; graph editor guide + trigger reference drafted.
 
@@ -159,7 +162,7 @@ programme does) without satisfying any of those gates.
   G3 A1–A7, G4 A1–A5); recovery kill-tests; permission audit; SoD re-run; hash-chain verification;
   migration matrix v22→v28; UI verification against the built app; real-device runs where available.
 - **Upgrade/compat:** migration guide consolidating all per-phase notes.
-- **Exit criteria:** §20 of the Phase 7 document (all 8 items) + owner release approval.
+- **Exit criteria:** §20 of the Phase 7 document (all 10 items — CORRECTED from 8: exit-criteria evidence item 9 and no-smuggled-feature item 10 added) + owner release approval.
 - **Can it be implemented independently?** No — it verifies everything before it.
 - **After this phase:** release cut from a clean tree at a verified HEAD, push only with explicit owner approval.
 
@@ -182,3 +185,4 @@ must be derived from the actual per-phase issue breakdown, not from this documen
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Implementation sequence (initial) | 2026-12-04 | `8542131` | First sequence: pre-implementation gates G-0a–G-0f, per-phase prerequisites/boundaries/migrations/APIs/events/tests/exit criteria, status vocabulary. Design only; not approved. |
+| Implementation sequence (consolidated correction) | 2026-12-04 | `e580460` | G-0b blocking count 8 → 9. Phase 2 tests add stale `in_progress` R-1–R-8 kill-tests (M5). Phase 6 catalogue v2 → v3; tests add incident-cap tests (M6). Exit-criteria counts corrected: Phase 2 9 → 11, Phase 3 8 → 9, Phase 5 6 → 7, Phase 6 8 → 9, Phase 7 8 → 10. Design only; not approved. |

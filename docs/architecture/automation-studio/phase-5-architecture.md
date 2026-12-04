@@ -40,7 +40,7 @@ may configure event/manual triggers here; schedule configuration UI lands with P
 
 ## 2. Functional requirements
 
-1. **FR-5.1** Action palette built **only** from `workflow.catalog.get` (actions, control steps, trigger types, NEVER list, expression operators). No hardcoded action list in the renderer — a catalogue change (v2 in Phase 6) appears in the palette with no renderer change.
+1. **FR-5.1** Action palette built **only** from `workflow.catalog.get` (actions, control steps, trigger types, NEVER list, expression operators). No hardcoded action list in the renderer — a catalogue change (v3 in Phase 6 — CORRECTED, was "v2"; see contract matrix §2) appears in the palette with no renderer change, subject to the pinning rules in FR-5.14.
 2. **FR-5.2** Trigger configuration: event trigger (pick from approved event families — ITSM/network/workflow; no invented `device-unreachable` event in v1), manual start; schedule/webhook configuration UI is *disabled with an explanation* until Phase 6 (webhooks excluded from v1 — see §21).
 3. **FR-5.3** Step cards + nested step tree: condition branches, loop children, parallel branches render as nested, collapsible trees; depth indicator with the 12-level cap shown; adding a step that would exceed depth/steps caps is refused in the UI *and* by the engine.
 4. **FR-5.4** Right-side properties panel: per-step configuration form generated from the catalogue's `inputSchema` (typed fields, required markers, permission hints from `requiredPermissions`); unsupported actions show their `supportNote` and cannot be added as executable steps.
@@ -53,6 +53,7 @@ may configure event/manual triggers here; schedule configuration UI lands with P
 11. **FR-5.11** Import: paste/upload a definition JSON; the engine validates format, schema version, catalogue compatibility, every action, references, permissions, limits, NEVER-list; valid imports land as **draft, unpublished, disabled**; invalid imports are refused with reasons; imports never execute automatically; POC envelope mapping applies (`notify.send` → `notification.send`; reject `relay.rollback` and unsupported `relay.rollback`); imported metadata is never trusted as authorization.
 12. **FR-5.12** Export: download the canonical definition JSON (exact stored bytes) + a human-readable summary; export includes the catalogue version and a `simulated`-style honesty note that the definition is a design artefact, not evidence of execution.
 13. **FR-5.13** Stale-write protection: the editor holds the definition version it loaded; saving sends `expectedVersion`; the engine refuses a save whose `expectedVersion` is not the latest (`STALE_DEFINITION_VERSION`) — the editor then reloads and shows a merge/retry prompt, never silently overwriting.
+14. **FR-5.14** Catalogue pinning (M2 — consolidated correction pass, 2026-12-04; contract matrix §8.2). The editor uses the catalogue version **pinned by the definition being edited**, never silently the latest: a new definition uses the current catalogue version; an existing definition loads its pinned catalogue version (`workflow.catalog.get` returns the pinned version's rows); the pinned version changes only through the explicit, validated upgrade operation (contract matrix §2 — Rust re-validates every step, reports added/removed/changed actions, refuses incompatible changes, never silently rewrites step parameters, mints a new definition version, and clears `published_version`). If the pinned version is unsupported (unknown to the engine), the editor shows a clear unsupported state (banner + disabled save/publish) and prevents invalid editing or publication. No surface — palette, action selector, properties panel, structured editor, graph editor (Phase 6), import, export, validation — silently exposes new actions to an older definition. The visual graph editor and the structured editor manipulate the same canonical definition through the shared editing-session store.
 
 ## 3. Non-functional requirements
 
@@ -87,7 +88,7 @@ may configure event/manual triggers here; schedule configuration UI lands with P
 
 - **New routes/components (PROPOSED structure):** `src/renderer/pages/WorkflowEditor.tsx` (editor shell: header with version/publish info, palette, tree, properties panel, JSON view tabs); `src/renderer/components/workflows/StepTree.tsx` (nested tree, dnd, keyboard nav); `StepCard.tsx`; `PropertiesPanel.tsx` (schema-driven forms from catalogue `inputSchema`); `ConditionBuilder.tsx`; `ExpressionPicker.tsx`; `JsonView.tsx` (read-only); `ImportExportDialog.tsx`; `ValidationPanel.tsx`.
 - **State:** one editing-session store (definition + loaded version + dirty flag + validation results); dirty navigation guard (leaving with unsaved changes prompts); every mutation produces a new canonical definition object in memory and marks dirty — nothing is saved implicitly.
-- **Catalogue-driven UI:** palette groups by catalogue `category`; forms generated from `inputSchema` (string/number/boolean/enum/object/array); `requiredPermissions` shown as a hint chip ("requires `itsm.cmdb:read`"); `supportNote` shown for unsupported actions; NEVER-list actions never appear in the palette.
+- **Catalogue-driven UI:** palette groups by catalogue `category`; forms generated from `inputSchema` (string/number/boolean/enum/object/array); `requiredPermissions` shown as a hint chip ("requires `itsm.cmdb:read`"); `supportNote` shown for unsupported actions; NEVER-list actions never appear in the palette. The palette, action selector, and properties panel all render the **pinned** catalogue version (FR-5.14); an unsupported pinned version shows the unsupported state and disables save/publish.
 - **Drag-and-drop:** HTML5 or a small dnd library already in the dependency tree — **no new dependency** in Phase 5 (the only permitted new dependency in the whole programme is `@xyflow/react` in Phase 6, plan §18.1). If the existing tree has no suitable dnd, use up/down buttons + cut/paste semantics instead of adding a dependency.
 - **Error display:** engine errors mapped to steps by key; secret-scan rejections show field path only.
 
@@ -146,7 +147,7 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 
 - One editor session per definition per user is the supported case; concurrent editors of the same definition are serialized by `expectedVersion` (last writer loses loudly, not silently).
 - Large definitions (500 steps): virtualized tree, incremental rendering, no full re-render per keystroke (properties panel edits update the in-memory definition; validation display is debounced).
-- Catalogue fetch is cached per editor session; a catalogue v2 (Phase 6) invalidates the cache.
+- Catalogue fetch is cached per editor session; a catalogue version change invalidates the cache (v3 arrives in Phase 6 — CORRECTED, was "v2").
 
 ## 17. Backward compatibility and migration strategy
 
@@ -157,6 +158,7 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 
 - Unit (renderer): palette renders only catalogue actions; schema-driven forms generate correct fields; tree operations (move/duplicate/delete) produce the expected in-memory definition; stale-version handling shows the reload prompt.
 - Integration: full authoring loop (create → add steps → configure → save → reload → simulate → publish) through the editor against the real engine; import valid/invalid files; export round-trip (export → import → identical canonical bytes); concurrent-edit stale refusal; legacy definition open + upgrade.
+- Catalogue-pinning tests (M2): a v1-pinned definition's palette shows only v1 actions (no `cmdb.ci.list` / `itsm.incident.create` before an explicit v3 upgrade); editing a v2-pinned definition uses v2 rows; an explicit upgrade re-validates and clears `published_version`; an unsupported pinned version shows the unsupported state and refuses save/publish; graph and structured editors produce identical canonical JSON for the same mutation.
 - Security tests: import of each Gate 4 adversarial case; forged save with `workflow:read` only (refused); oversized/over-nested import refused.
 - Regression: full suite vs baseline; clippy/fmt/typecheck clean; renderer build passes.
 
@@ -178,6 +180,7 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 4. Imported workflows remain drafts, unpublished, disabled, and never execute automatically.
 5. Stale writes are rejected (`STALE_DEFINITION_VERSION` proven by a two-editor test).
 6. Full regression green; docs refreshed (editor guide, plan §20 item 8).
+7. Catalogue pinning (M2): the editor respects the definition's pinned catalogue version on every surface; upgrades are explicit and validated; unsupported pinned versions cannot be edited into publication.
 
 ## 21. Explicit exclusions and limitations
 
@@ -201,3 +204,4 @@ Error codes: `STALE_DEFINITION_VERSION`, `IMPORT_VALIDATION_FAILED` (with per-is
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Phase 5 architecture (initial) | 2026-12-04 | `8542131` | First design: structured editor, import/export, stale-write protection. Incorporates plan §10.1/§13, Phase 1 catalogue, Phase 4 publish contracts. Design only; not approved; not implemented. |
+| Phase 5 architecture (consolidated correction) | 2026-12-04 | `e580460` | M2: catalogue pinning defined for every editor surface (FR-5.14; palette/properties use the pinned version; explicit validated upgrade only; unsupported pinned version blocks editing/publication). B1: catalogue v3 (not v2) is the Phase 6 version (FR-5.1, §16). Design only; not approved. |

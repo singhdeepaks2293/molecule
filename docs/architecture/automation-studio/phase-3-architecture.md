@@ -62,6 +62,13 @@ approvals are reused as a pattern, not modified.
 6. **FR-3.6** `human.task`: thin waiting-record wrapper — creates a human-task record (title, assignee,
    instructions, due date), parks the node in `waiting`, completes when the assignee marks it done via
    `workflow.signal` or a dedicated completion RPC; it is **not** an approval and confers no authorization.
+   **Free-text protection (M1 — consolidated correction pass, 2026-12-04; contract matrix §8.1):**
+   `instructions` ≤ 4,000 chars, `note` ≤ 500 chars; both are plain text only — never evaluated as an
+   expression, template, or command, never substituted with `{{ }}` references, never dispatched as work;
+   both are secret-scanned at write (`scan_json` / `validate_audit_content`) and refused (never redacted)
+   if secret-shaped, with a safe error (code + field path only); human-task text is never an execution
+   channel. Completion requires the assignee or a `workflow:manage` holder; create/complete/cancel are
+   audited with field paths + hashes, never values.
 7. **FR-3.7** Approval queue: list pending approvals with filters (requester, workflow, deadline,
    status); show full context + history; queue is read-only for non-approvers.
 8. **FR-3.8** Approval state survives restart: rows are durable; a restart during a pending approval
@@ -95,7 +102,7 @@ approvals are reused as a pattern, not modified.
 - **SoD engine (single chokepoint):** `check_approval_sod(requester, decider, delegation, instance)` — see §12. All decision paths (RPC, timeout worker, any future path) call it; there is no second SoD implementation.
 - **Timeout processing:** `process_approval_timeouts` — called from the same lifecycle invoker that fires timers (Phase 6 invoker; until then, from explicit `workflow.processTimers`-style invocation — see §22 P3-OD-2). It marks expired pending approvals `timeout_rejected`, fails the waiting nodes, and emits events + audit rows. It never approves. It is idempotent (re-running it changes nothing).
 - **Signal delivery:** approval decisions resume waiting nodes through the existing signal/step-completion path (`workflow_steps`/`workflow_exec_nodes` status `waiting` → `completed`/`failed`), reusing `signal_instance`/`checkStep` mechanics — no parallel resume mechanism.
-- **`human.task`:** `create_human_task` record + `complete_human_task`; completion requires the assignee (or a `workflow:manage` holder) and is audited; a human task never grants approval authority and never satisfies a `wait_approval` node.
+- **`human.task`:** `create_human_task` record + `complete_human_task`; completion requires the assignee (or a `workflow:manage` holder) and is audited; a human task never grants approval authority and never satisfies a `wait_approval` node. `instructions` (≤ 4,000 chars) and `note` (≤ 500 chars) are validated as plain text at write, secret-scanned and refused if secret-shaped, and never evaluated or executed (M1; contract matrix §8.1).
 
 ## 6. Electron main-process responsibilities
 
@@ -122,7 +129,7 @@ Migration **v26** (revalidate number at implementation start):
 |---|---|
 | `workflow_approvals` (NEW, plan §23.2 OD-1) | `id` (PK, `wf-appr-<uuid>`), `instance_id` (FK → `workflow_instances`), `definition_id`, `definition_version`, `node_path`, `step_key`, `logical_operation_id` (UNIQUE per node execution — duplicate creation refused), `workflow_name`, `requested_by`, `requested_action`, `target_resource`, `impact`, `risk`, `context_json` (secret-scanned, capped), `status` (`pending`/`approved`/`rejected`/`timeout_rejected`/`revoked`), `expires_at`, `created_at`, `decided_at`, `decided_by`, `decision_reason` (≤500 chars); index `(status, expires_at)`, `(instance_id, node_path)` |
 | `workflow_approval_decisions` (NEW) | `id`, `approval_id` (FK), `decider`, `decision` (`approved`/`rejected`), `reason`, `delegated_from` (nullable), `decided_at`; one row per approval enforced by UNIQUE(`approval_id`) + status check in the same tx |
-| `workflow_human_tasks` (NEW) | `id`, `instance_id`, `node_path`, `title`, `assignee`, `instructions`, `status` (`pending`/`completed`/`cancelled`), `due_at`, `created_at`, `completed_at`, `completed_by`, `note` |
+| `workflow_human_tasks` (NEW) | `id`, `instance_id`, `node_path`, `title`, `assignee`, `instructions` (TEXT, ≤ 4,000 chars, plain text only, secret-scanned at write, refused if secret-shaped), `status` (`pending`/`completed`/`cancelled`), `due_at`, `created_at`, `completed_at`, `completed_by`, `note` (TEXT, ≤ 500 chars, secret-scanned at write, refused if secret-shaped). Neither field is ever evaluated as an expression/template/command (M1). |
 | `workflow_exec_nodes` | No schema change; waiting nodes reference approvals by `node_path` + `logical_operation_id` |
 | Existing approval tables | **Untouched.** `approvals`, `itsm_change_approvals`, `itsm_approvals` are not modified and not reused for workflow approvals (OD-1 rationale: their subject models cannot safely represent workflow-step approvals). The ITSM *pattern* (policy/deciders/delegations shape) is reused as a design reference only. |
 
@@ -179,6 +186,7 @@ All new methods documented in `docs/schema/01-json-rpc-methods.md` with error co
 - **Self-approval via delegation:** requester delegates approval to themselves under another identity — refused by rule 6 (§12); delegation chains are validated at decision time, not just at creation.
 - **Timeout bypass:** setting `expires_at` far in the future, or calling the timeout worker early — expiry is engine-evaluated; the worker only ever rejects.
 - **Context leakage:** approval context must not carry secret values or unrestricted device command output (Gate 4 §1); context is capped and scanned at creation and again before any outbox enqueue.
+- **Human-task free text as an execution channel (M1):** instructions/note are plain text; the engine never evaluates, substitutes, or dispatches them, and no step, signal, or automation may be triggered from their content. A crafted instruction (e.g. containing `{{steps.x.output}}`, a command string, or a secret) is stored as inert text if it passes validation, or refused if it is secret-shaped — it is never executed. Tests assert that human-task text cannot change execution (Phase 3 §18).
 - **Renderer trust:** the queue UI is display; hiding/showing buttons is not a control.
 
 ## 16. Concurrency and performance considerations
@@ -199,6 +207,7 @@ All new methods documented in `docs/schema/01-json-rpc-methods.md` with error co
 - Unit: SoD matrix (all six rules, including delegation chains and `system:workflow`/`system:maintenance` as decider); already-decided refusal; expiry-before-decision ordering; idempotent approval creation on retry after crash; context secret-scan rejection.
 - Integration: full happy path (request → queue → approve → resume → complete); reject path (→ `APPROVAL_REJECTED` → compensation); timeout path (short `expires_at` → timeout_rejected → workflow fails; assert no approve code path exists); revoke path; restart with pending approval (state survives, deadline unchanged); concurrent double-decide (one wins, one gets `APPROVAL_ALREADY_DECIDED`); `human.task` create/complete/cancel; human task cannot satisfy a `wait_approval` node.
 - Security tests (plan §17.3 subset): forged approval (no session / wrong role / requester-as-approver / delegation self-approval / workflow self-approval); approval timeout bypass; secret marker in approval context/reason.
+- Human-task security tests (M1): oversized instructions/note refused; secret-shaped instructions/note refused with a safe error and nothing persisted; instructions containing `{{ }}` templates, step references, or command-like text are stored as inert text and never evaluated; completion by a non-assignee without `workflow:manage` refused; human-task text cannot satisfy a `wait_approval` node or trigger any execution.
 - Regression: full suite vs pre-change baseline; clippy/fmt/typecheck clean.
 
 ## 19. Dependencies on earlier phases
@@ -221,6 +230,7 @@ All new methods documented in `docs/schema/01-json-rpc-methods.md` with error co
 6. `human.task` works as a waiting record and cannot authorize.
 7. Queue shows pending approvals with full context; decisions flow end-to-end.
 8. Full regression green; docs refreshed.
+9. Human-task text protection (M1): instructions/note limits, scanning, plain-text-only handling, and authorization are proven by test; human-task text cannot become an execution channel.
 
 ## 21. Explicit exclusions and limitations
 
@@ -245,3 +255,4 @@ All new methods documented in `docs/schema/01-json-rpc-methods.md` with error co
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Phase 3 architecture (initial) | 2026-12-04 | `8542131` | First design: workflow approvals, SoD, timeout rejection, human.task. Incorporates plan §8/§23.2 OD-1, Gate 1 OD-10, Gate 2 reconciliation discipline, Gate 4 secret rules. Design only; not approved; not implemented. |
+| Phase 3 architecture (consolidated correction) | 2026-12-04 | `e580460` | M1/B6: human-task free-text protection defined — `instructions` ≤ 4,000 chars, `note` ≤ 500 chars, plain text only, secret-scanned at write, never evaluated or executed (FR-3.6, §5, §9, §15, §18, §20 item 9). Authoritative policy: contract matrix §7/§8.1. Design only; not approved. |

@@ -61,7 +61,10 @@ of simulations (out of scope for v1, plan §19).
 6. **FR-4.6** Publish gate: `workflow.definition.publish` (NEW RPC, Admin-only, `workflow:manage` — see
    §10) succeeds only if the exact `(definitionId, version, contentHash, catalogueVersion, actionVersions)`
    has a successful simulation. Any definition change invalidates prior eligibility. Publishing sets
-   `published_version`; enabling (`workflow.definition.enable`) requires a published version.
+   `published_version`; enabling (`workflow.definition.enable`) requires a published version. Execution
+   always resolves to the exact published version through the version-resolution contract
+   (`phase-2-to-final-contract-matrix.md` §3 — B2): a draft never executes merely because it is the
+   latest version, and a missing/invalid/ambiguous published version fails closed.
 7. **FR-4.7** Simulation persistence: `workflow_simulations` table (§9); simulation creates **no**
    `workflow_instances` row, **no** real outbox events, **no** Relay jobs, **no** approval rows.
 8. **FR-4.8** Simulation audit: audit rows labelled `simulated: true`; writing them requires
@@ -183,7 +186,25 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 ## 17. Backward compatibility and migration strategy
 
 - Migration v27 additive only (`workflow_simulations` + nullable `published_version`).
-- Existing definitions have `published_version = NULL` after upgrade: they are **unpublished** until simulated + published. This is a deliberate behaviour change with a migration consequence — previously-enabled definitions keep running (enablement is not retroactively revoked), but the *next* enable after a disable requires publishing. Documented in the Phase 7 migration guide; the upgrade path must be tested (existing enabled definitions continue to execute; only re-enable is gated).
+- **Grandfathering of pre-publication enabled definitions (B2 — CORRECTED, consolidated correction
+  pass, 2026-12-04).** The previous revision left existing enabled definitions at
+  `published_version = NULL` with no rule for how their executable version was identified, validated,
+  or established — an enabled definition with no published version has no deterministic execution
+  behavior under the §3 resolution contract. The deterministic upgrade procedure is
+  `phase-2-to-final-contract-matrix.md` §3 (migration v27, explicit audited step, not lazy): for each
+  definition with `enabled = 1` and `published_version IS NULL`, record a grandfather record (legacy
+  version number, content hash of the stored bytes, pinned catalogue version); validate the legacy
+  bytes with current validation (secret scan, NEVER list, limits, known catalogue version); if valid,
+  set `published_version` to the legacy version without minting a new version or changing a byte, mark
+  `grandfathered = 1`, and audit `workflow.definition.grandfathered`; if invalid, disable the definition
+  and surface it to an operator; if the original content cannot be reconstructed, do **not** invent a
+  version — disable and require author action. After grandfathering, a new version requires simulation +
+  publication, and disabling then re-enabling requires a published version. Previously-enabled
+  definitions keep running (enablement is not retroactively revoked). This procedure implements the
+  recommended "keep running" policy; P4-OD-2 (keep running vs force re-publish) remains an open owner
+  decision on the policy, and if the owner chooses "force re-publish", step (3) is replaced by disabling
+  until published. Documented in the Phase 7 migration guide; the upgrade path must be tested (existing
+  enabled definitions continue to execute; only re-enable is gated).
 - No existing RPC signature changes; `workflow.definition.get` gains two additive response fields.
 - Catalogue `simulation` behaviour fields already exist in v1 (Phase 1 seeded them); Phase 4 implements the runtime that honours them.
 
@@ -212,7 +233,7 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 2. Simulation is distinguishable everywhere (record, audit, RPC, UI, lists, outbox).
 3. Failed simulation blocks publishing; definition changes invalidate eligibility.
 4. Real execution and simulation remain isolated (no shared rows, no shared events).
-5. Publish + enable gating works end-to-end, including the upgrade path for pre-existing enabled definitions.
+5. Publish + enable gating works end-to-end, including the upgrade path for pre-existing enabled definitions (grandfathering procedure, contract matrix §3).
 6. Full regression green; docs refreshed.
 
 ## 21. Explicit exclusions and limitations
@@ -228,7 +249,7 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 
 | ID | Question | Recommendation | Notes |
 |---|---|---|---|
-| P4-OD-1 | Simulation permission: `workflow:manage` (OD-6) — or a narrower `workflow:simulate`? | Keep `workflow:manage` per OD-6 (already decided in the approved decision record) | A narrower permission would be a change to an approved decision; owner confirms. |
+| P4-OD-1 | Simulation permission: `workflow:manage` (OD-6) — or a narrower `workflow:simulate`? | Keep `workflow:manage` per OD-6 | **APPROVED — already decided in the approved decision record §OD-6 ("Decision: Require `workflow:manage`"; plan §23.2 OD-6). Do not put to the owner again. (Not to be confused with Gate 1 OD-6, the `$secretRef` dispatch-time refusal — a different decision with the same number.)** |
 | P4-OD-2 | Pre-existing enabled definitions after upgrade: keep running (recommended) vs force re-publish before next run? | Keep running; gate only re-enable | Forcing re-publish would stop production automations on upgrade. Owner confirms the upgrade behaviour. |
 | P4-OD-3 | Simulated approval outcome selection: author picks approve/reject/timeout per run, or a fixed default (approve)? | Author picks per run (default approve) | A fixed default would hide the reject/timeout paths from testing. |
 | P4-OD-4 | Simulation record retention: keep forever in v1, or a cap (e.g. latest 50 per definition)? | Keep forever in v1; retention designed separately (plan §19 excludes automatic retention deletion until separately designed) | A cap is a deletion policy and needs its own design. |
@@ -239,3 +260,4 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 | Revision | Date | HEAD | Note |
 |---|---|---|---|
 | Phase 4 architecture (initial) | 2026-12-04 | `8542131` | First design: shared-interpreter simulation, stub runtime, publish gate, enable gating. Incorporates plan §11/§23.2 OD-6, Gate 4 §3.7, Phase 2 interpreter. Design only; not approved; not implemented. |
+| Phase 4 architecture (consolidated correction) | 2026-12-04 | `e580460` | B2: deterministic grandfathering procedure for pre-publication enabled definitions (§17; authoritative matrix §3); version-resolution contract referenced (FR-4.6). 6.1: P4-OD-1 marked APPROVED, citing the approved decision record §OD-6 (simulation requires `workflow:manage`) — removed from the unresolved count. Design only; not approved. |
