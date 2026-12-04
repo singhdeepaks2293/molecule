@@ -210,6 +210,7 @@ import {
   type UserSummary,
   type VerifyChangeRequest,
   type VerifyMfaSetupResponse,
+  type WorkflowCatalog,
   type WorkflowDefinition,
   type WorkflowInstance,
   type WorkflowInstanceDetail,
@@ -670,6 +671,10 @@ export interface RendererApi {
   advanceWorkflow(instanceId: string): Promise<ApiResult<WorkflowInstance>>;
   processWorkflowTimers(limit?: number): Promise<ApiResult<WorkflowProcessTimersResult>>;
   checkWorkflowStep(req: Omit<Parameters<MoleculeApi["checkWorkflowStep"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
+  // ----- Automation Studio Phase 1 (issue #26): Rust-owned
+  // workflow catalogue. The renderer consumes it and must never
+  // duplicate these lists. -----
+  getWorkflowCatalog(): Promise<ApiResult<WorkflowCatalog>>;
   // ----- ITSM Step 16: local Relay. The engine is the authority
   // (migration v18 grants); `relay:read`
   // (Admin/Operator/Read-Only) reads health, jobs, groups, nodes,
@@ -2991,6 +2996,14 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
     checkWorkflowStep: (req) =>
       authed<WorkflowInstance>(null as unknown as WorkflowInstance, async (s) => {
         const res = await bridge!.checkWorkflowStep({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    // ----- Automation Studio Phase 1 (issue #26): Rust-owned
+    // workflow catalogue (migration v24). -----
+    getWorkflowCatalog: () =>
+      authed<WorkflowCatalog>(null as unknown as WorkflowCatalog, async (s) => {
+        const res = await bridge!.getWorkflowCatalog({ sessionId: s });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

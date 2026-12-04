@@ -288,10 +288,10 @@ try {
     ok("catalogue spans 20 topics (registered events)", topics.size === 20, `${topics.size} topics`);
   }
 
-  // --- Schema v22 on disk (v19 tables + v20 rotation + v21 fortios + v22 seed fix) ---
+  // --- Schema v24 on disk (v19 tables + v20 rotation + v21 fortios + v22 seed fix + v24 catalogue) ---
   let db = new DatabaseSync(join(dirA, "molecule.db"), { readOnly: true });
   const maxVer = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-  ok("schema_migrations latest version is 22", maxVer === 22, `v${maxVer}`);
+  ok("schema_migrations latest version is 24", maxVer === 24, `v${maxVer}`);
   for (const table of ["check_packs", "check_pack_versions", "check_runs", "check_results", "check_snapshots", "textfsm_templates", "textfsm_template_versions", "check_command_allowlist"]) {
     const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     ok(`v19 table exists: ${table}`, row.n === 1);

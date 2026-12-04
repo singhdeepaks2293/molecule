@@ -22,14 +22,16 @@ import { formatDateTime } from "../lib/itsm";
 import {
   PERM_WORKFLOW_MANAGE,
   PERM_WORKFLOW_READ,
-  SUPPORTED_ACTION_TYPES,
   actionCapabilityNote,
   actionTypeLabel,
+  catalogueActionTypes,
   instanceStatusLabel,
   isNeverActionType,
+  isSupportedActionType,
 } from "../lib/step14";
 import type {
   ApiError,
+  WorkflowCatalog,
   WorkflowDefinition,
   WorkflowDefinitionStep,
   WorkflowInstance,
@@ -50,16 +52,20 @@ import type { EventSchemaEntry } from "../lib/step5";
  *   page shows the honest "no permission" state for that role, not
  *   an empty list.
  * - The step editor offers only the engine's supported action
- *   types. NEVER-list types (`itsm.change.approve`,
+ *   types, read from the Rust-owned catalogue
+ *   (`workflow.catalog.get`, migration v24) — never a hardcoded
+ *   list here. NEVER-list types (`itsm.change.approve`,
  *   `itsm.change.verify`, secrets read/rotate, AAA writes, …) are
  *   refused in the UI with the rule named (`workflow.never-list`);
  *   the engine enforces the same list at save time AND at dispatch
- *   time, so a hand-edited definition row cannot bypass it.
- * - `relay.job.submit` steps show "Relay not implemented — no real
- *   Relay yet (Step 15+)"; `automation.render` shows "not
- *   supported until Step 17"; `human.task` shows "deferred".
- *   Nothing here renders execution evidence for a step that cannot
- *   execute.
+ *   time, so a hand-edited definition row cannot bypass it. When
+ *   the catalogue has not loaded, the action type falls back to
+ *   free text and the engine remains authoritative at save time.
+ * - `relay.job.submit` steps run for real against the Relay
+ *   (Step 16) under a human delegation; `automation.render` shows
+ *   "not supported — no template renderer exists"; `human.task`
+ *   shows "deferred". Nothing here renders execution evidence for
+ *   a step that cannot execute.
  */
 
 interface StepDraft {
@@ -96,7 +102,11 @@ function parseJsonObject(text: string): { ok: true; value: Record<string, unknow
   }
 }
 
-function validateSteps(drafts: StepDraft[], label: string): string[] {
+function validateSteps(
+  drafts: StepDraft[],
+  label: string,
+  catalogue: WorkflowCatalog | null,
+): string[] {
   const errors: string[] = [];
   const seen = new Set<string>();
   drafts.forEach((draft, i) => {
@@ -108,11 +118,14 @@ function validateSteps(drafts: StepDraft[], label: string): string[] {
     } else {
       seen.add(draft.key.trim());
     }
-    if (isNeverActionType(draft.type)) {
+    if (isNeverActionType(draft.type, catalogue)) {
       errors.push(
         `${label} step ${n} ("${draft.key || "?"}"): action type "${draft.type}" is on the workflow NEVER list (rule workflow.never-list) — system:workflow must never approve, verify its own execution, read secrets, or write AAA objects.`,
       );
-    } else if (!(SUPPORTED_ACTION_TYPES as readonly string[]).includes(draft.type)) {
+    } else if (catalogue && !isSupportedActionType(draft.type, catalogue)) {
+      // Only when the catalogue has loaded: without it the engine
+      // is authoritative at save time and the UI must not refuse a
+      // type it has not seen yet.
       errors.push(`${label} step ${n}: unknown action type "${draft.type}".`);
     }
     const params = parseJsonObject(draft.paramsText);
@@ -131,12 +144,14 @@ function DefinitionDialog({
   mode,
   initial,
   schemas,
+  catalogue,
   onClose,
   onSaved,
 }: {
   mode: "create" | "edit";
   initial?: WorkflowDefinition;
   schemas: EventSchemaEntry[];
+  catalogue: WorkflowCatalog | null;
   onClose: () => void;
   onSaved: (def: WorkflowDefinition) => void;
 }) {
@@ -176,8 +191,8 @@ function DefinitionDialog({
       nextErrors.push(`Trigger condition: ${condition.error}.`);
     }
     const conditionValue = condition.ok ? condition.value : null;
-    nextErrors.push(...validateSteps(steps, "Step"));
-    nextErrors.push(...validateSteps(compensation, "Compensation"));
+    nextErrors.push(...validateSteps(steps, "Step", catalogue));
+    nextErrors.push(...validateSteps(compensation, "Compensation", catalogue));
     setErrors(nextErrors);
     if (nextErrors.length > 0) return;
 
@@ -301,13 +316,19 @@ function DefinitionDialog({
         value={conditionText}
         onChange={(e) => setConditionText(e.target.value)}
       />
-      <StepsEditor label="Steps" drafts={steps} onChange={setSteps} />
+      <StepsEditor label="Steps" drafts={steps} onChange={setSteps} catalogue={catalogue} />
       <StepsEditor
         label="Compensation steps (optional)"
         hint="Run when the instance fails, via the same executor. Keep it to notifications and human tasks — itsm.change.rollback is not a Step 14 action."
         drafts={compensation}
         onChange={setCompensation}
+        catalogue={catalogue}
       />
+      <p className="form-note">
+        {catalogue
+          ? `Action catalogue v${catalogue.catalogueVersion} — ${catalogue.actions.length} actions, ${catalogue.neverList.length} NEVER-listed types. Action types, labels and capability notes come from the Rust-owned catalogue (workflow.catalog.get), never a hardcoded list here.`
+          : "Action catalogue is loading — action types are free text until it arrives; the engine remains authoritative at save time."}
+      </p>
       <p className="form-note">
         NEVER list (rule <code>workflow.never-list</code>): system:workflow
         must never approve, decide an approval, verify a change it executed,
@@ -331,11 +352,13 @@ function StepsEditor({
   hint,
   drafts,
   onChange,
+  catalogue,
 }: {
   label: string;
   hint?: string;
   drafts: StepDraft[];
   onChange: (next: StepDraft[]) => void;
+  catalogue: WorkflowCatalog | null;
 }) {
   const update = (i: number, patch: Partial<StepDraft>) => {
     onChange(drafts.map((d, j) => (j === i ? { ...d, ...patch } : d)));
@@ -374,14 +397,26 @@ function StepsEditor({
               />
             </div>
             <div style={{ minWidth: 220, flex: "3 1 220px" }}>
-              <Select
-                id={`wf-step-type-${label}-${i}`}
-                label="Action type"
-                value={draft.type}
-                options={[...SUPPORTED_ACTION_TYPES]}
-                onChange={(e) => update(i, { type: e.target.value })}
-                required
-              />
+              {catalogue ? (
+                <Select
+                  id={`wf-step-type-${label}-${i}`}
+                  label="Action type"
+                  value={draft.type}
+                  options={catalogueActionTypes(catalogue)}
+                  onChange={(e) => update(i, { type: e.target.value })}
+                  required
+                />
+              ) : (
+                <TextField
+                  id={`wf-step-type-${label}-${i}`}
+                  label="Action type"
+                  hint="Catalogue loading — free text until it arrives; the engine validates at save time."
+                  value={draft.type}
+                  onChange={(e) => update(i, { type: e.target.value })}
+                  autoComplete="off"
+                  required
+                />
+              )}
             </div>
             <div style={{ minWidth: 90, flex: "0 1 90px" }}>
               <TextField
@@ -399,8 +434,8 @@ function StepsEditor({
             </Button>
           </div>
           <p className="form-note" style={{ marginTop: 4 }}>
-            {actionTypeLabel(draft.type)}
-            {actionCapabilityNote(draft.type) ? ` — ${actionCapabilityNote(draft.type)}` : ""}
+            {actionTypeLabel(draft.type, catalogue)}
+            {actionCapabilityNote(draft.type, catalogue) ? ` — ${actionCapabilityNote(draft.type, catalogue)}` : ""}
           </p>
           <Textarea
             id={`wf-step-params-${label}-${i}`}
@@ -566,6 +601,7 @@ export function WorkflowsPage() {
   const canManage = isDesignPreview || hasPermission(PERM_WORKFLOW_MANAGE);
   const [definitions, setDefinitions] = useState<WorkflowDefinition[]>([]);
   const [schemas, setSchemas] = useState<EventSchemaEntry[]>([]);
+  const [catalogue, setCatalogue] = useState<WorkflowCatalog | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [selected, setSelected] = useState<WorkflowDefinition | null>(null);
@@ -601,6 +637,15 @@ export function WorkflowsPage() {
       })
       .catch(() => {
         // Trigger select falls back to free text.
+      });
+    void getApi()
+      .getWorkflowCatalog()
+      .then((res) => {
+        if (res.ok) setCatalogue(res.data);
+      })
+      .catch(() => {
+        // Action-type picker falls back to free text; the engine
+        // remains authoritative at save time.
       });
   }, [canRead, load]);
 
@@ -735,6 +780,12 @@ export function WorkflowsPage() {
                 <dd>{detail.name}</dd>
                 <dt>Version</dt>
                 <dd>v{detail.version}</dd>
+                <dt>Format</dt>
+                <dd>
+                  {detail.schemaVersion === 1
+                    ? `${detail.format ?? "molecule-flow/1"} (canonical) — catalogue v${detail.catalogueVersion ?? "?"}${detail.authoredBy ? ` — authored by ${detail.authoredBy}` : ""}${detail.description ? ` — ${detail.description}` : ""}`
+                    : "Legacy definition (schema v0) — grandfathered keys, validated at dispatch time."}
+                </dd>
                 <dt>Enabled</dt>
                 <dd>{detail.enabled ? "Enabled" : "Disabled — a disabled definition never starts"}</dd>
                 <dt>Trigger</dt>
@@ -758,7 +809,7 @@ export function WorkflowsPage() {
                     <dt>Versions</dt>
                     <dd>
                       {detail.versions
-                        .map((v) => `v${v.version}${v.enabled ? "" : " (disabled)"} — ${v.createdBy}, ${formatDateTime(v.createdAt)}`)
+                        .map((v) => `v${v.version} (schema v${v.schemaVersion})${v.enabled ? "" : " (disabled)"} — ${v.createdBy}, ${formatDateTime(v.createdAt)}`)
                         .join(" · ")}
                     </dd>
                   </>
@@ -793,11 +844,11 @@ export function WorkflowsPage() {
                 <ol>
                   {detail.steps.map((step) => (
                     <li key={step.key} style={{ marginBottom: 8 }}>
-                      <code>{step.key}</code> — {actionTypeLabel(step.type)}{" "}
+                      <code>{step.key}</code> — {actionTypeLabel(step.type, catalogue)}{" "}
                       <code>{step.type}</code> (max {step.maxAttempts} attempt{step.maxAttempts === 1 ? "" : "s"})
-                      {actionCapabilityNote(step.type) ? (
+                      {actionCapabilityNote(step.type, catalogue) ? (
                         <p className="form-note" style={{ margin: "2px 0 0" }}>
-                          {actionCapabilityNote(step.type)}
+                          {actionCapabilityNote(step.type, catalogue)}
                         </p>
                       ) : null}
                       <details>
@@ -817,11 +868,11 @@ export function WorkflowsPage() {
                   <ol>
                     {detail.compensation.map((step) => (
                       <li key={step.key} style={{ marginBottom: 8 }}>
-                        <code>{step.key}</code> — {actionTypeLabel(step.type)}{" "}
+                        <code>{step.key}</code> — {actionTypeLabel(step.type, catalogue)}{" "}
                         <code>{step.type}</code>
-                        {actionCapabilityNote(step.type) ? (
+                        {actionCapabilityNote(step.type, catalogue) ? (
                           <p className="form-note" style={{ margin: "2px 0 0" }}>
-                            {actionCapabilityNote(step.type)}
+                            {actionCapabilityNote(step.type, catalogue)}
                           </p>
                         ) : null}
                       </li>
@@ -866,6 +917,7 @@ export function WorkflowsPage() {
         <DefinitionDialog
           mode="create"
           schemas={schemas}
+          catalogue={catalogue}
           onClose={() => setShowCreate(false)}
           onSaved={(def) => {
             setShowCreate(false);
@@ -879,6 +931,7 @@ export function WorkflowsPage() {
           mode="edit"
           initial={detail}
           schemas={schemas}
+          catalogue={catalogue}
           onClose={() => setShowEdit(false)}
           onSaved={(def) => {
             setShowEdit(false);

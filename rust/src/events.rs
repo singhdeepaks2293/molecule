@@ -749,7 +749,9 @@ const INTEGRATION: &[&str] = &[
 /// secret under an innocent key is the caller's bug, and the
 /// allow-list is the backstop). `key` matches only as a bare key or a
 /// `*_key` suffix, so innocent words containing "key" are not refused.
-fn is_secret_key(key: &str) -> bool {
+/// Shared with `secret_scan` (Automation Studio Phase 1) so the
+/// workflow definition scan and the outbox scan use one key rule.
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.contains("password")
         || k.contains("secret")

@@ -1,7 +1,7 @@
 # Molecule — Schema Reference (central index)
 
 **Scope:** every schema, JSON contract, YAML config, and intent in the Molecule repo,
-documented from the code at **HEAD `3675af7`, schema v21** (GitHub issue #14); migration v22 added for issue #15.
+documented from the code at **HEAD `d078154`, schema v22** (GitHub issue #14); migration v24 added for Automation Studio Phase 1 (issue #26).
 **Generated:** 2026-12-03, refreshed 2026-12-04, from committed code only. The
 repo tree is clean at this HEAD (the #13/#17/#21 work is committed); the
 first draft's working-tree divergence (the #13 facts fix in flight) is
@@ -15,19 +15,19 @@ counting the code, not by copying a doc.
 
 | File | Area | Contents |
 |---|---|---|
-| `01-json-rpc-methods.md` | JSON-RPC API | Full 415-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
+| `01-json-rpc-methods.md` | JSON-RPC API | Full 416-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
 | `02-events-kafka.md` | Events & Kafka | 22-field envelope, 424-type registry (full list), 20 topics, 549-entry catalogue, outbox/DLQ, ECA |
 | `03-relay-facts-checks.md` | Relay, facts, checks | 38 relay methods, 19 checks methods, 9 TextFSM templates, 2 check packs, three-layer facts contract (as implemented in #13), fortios platform (v0, EXPERIMENTAL) |
-| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22, 121 tables at v22, 52 permissions, role grants |
-| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 15 workflow methods |
+| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 52 permissions, role grants |
+| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 16 workflow methods, Rust-owned catalogue (Phase 1) |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 
 ## Verified inventory counts
 
 | Area | Count | How verified |
 |---|---|---|
-| JSON-RPC methods | **415** | Two independent counts: `is_known_method` literals (handlers.rs:196–626) and `dispatch` arms (handlers.rs:628–1347; 396 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`) |
-| Method namespaces | **19** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 15, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
+| JSON-RPC methods | **416** | Two independent counts: `is_known_method` literals (handlers.rs:196–628) and `dispatch` arms (handlers.rs:630–1349; 397 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`) |
+| Method namespaces | **19** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 16, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
 | Event envelope fields | **22** | events.rs; all v1, `schema_id = <type>/v1` |
 | Event registry types | **424** | 424 `INSERT INTO event_schemas` lines, 424 unique names, 0 duplicates. Split: v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1. 213 emitted / 211 registered-not-yet-emitted |
 | Kafka topics | **20** | For registered events (28 distinct topics named in the catalogue incl. 8 proposed-only). `topic_for()` returns `None` for all §5 families |
@@ -35,12 +35,12 @@ counting the code, not by copying a doc.
 | Relay methods | **38** | health 1, job 4, group 7, node 5, hostkey 3, evidence 4, endpoint 5, device 7, platform 2 |
 | Checks methods | **19** | `checks.pack.*` 7, `checks.precheck.run` + `checks.run.*` 2, `textfsm.template.*` 8, `textfsm.coverage` 1 |
 | TextFSM templates (built-in) | **9** | ios-xe: show_version, show_inventory, show_ip_interface_brief, passwords; eos: show_version, show_inventory, show_ip_interface_brief; fortios (v21): get_system_status, get_system_interface; + 2 seeded packs (`pack_password-encryption`, 4 pre + 3 post checks; `pack_fortios-device-health`, 5 pre + 2 post checks) |
-| Migrations | **22** (v1–v22) | `MIGRATIONS` static (migrations.rs:3369–3530); `latest_version()` = 22; fresh-DB test applies exactly [1…22] |
-| Tables at v22 | **121** | 120 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
+| Migrations | **24 entries** (v1–v22 + v24; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static; `latest_version()` = 24; fresh-DB test applies exactly [1…22, 24] |
+| Tables at v24 | **122** | 121 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
 | RBAC permissions | **52** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 52 literals |
 | Built-in roles | Admin **52** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
 | Seed workflows | **9** | Migration v16, all v1, enabled; see `05-workflow.md` for verbatim definitions |
-| Workflow RPC methods | **15** | handlers.rs dispatch |
+| Workflow RPC methods | **16** | handlers.rs dispatch |
 | Config files | **22** | 20 strict config files + 2 config docs, + 20 script/harness files |
 | Environment variables | **28** | Distinct vars with read sites, incl. `MOLECULE_RELAY_*`, `MOLECULE_DATA_DIR`, `MOLECULE_WEB_PORT` |
 | Intent objects | **4** | AAA intent (implemented, Phase C); change intent (Step 15, no JSON schema); A1 first intent (open, no shape); Step 17 `{{ intent.* }}` template vars (docs-only) |
@@ -92,7 +92,7 @@ and the fake worker has four modes (`three-layer` default, `details-only`,
 `none`, `malformed`). FortiOS facts come from `get system status` +
 `get system interface` (§B.5).
 
-### Migrations v1–v22 (one line each; full detail in `04-migrations-rbac.md`)
+### Migrations v1–v24 (v23 reserved for issue #9; one line each; full detail in `04-migrations-rbac.md`)
 
 | v | What it added |
 |---|---|
@@ -118,6 +118,7 @@ and the fake worker has four modes (`three-layer` default, `details-only`,
 | 20 | Step 17 release: credential rotation — `device_credentials` rotation columns, `relay_jobs.credential_id`, `molecule.relay.credential_rotated` (no new tables) |
 | 21 | Issue #17: FortiOS as a Relay platform (v0, EXPERIMENTAL) — fortios capabilities row (`verified_at` NULL), 2 builtin FortiOS TextFSM templates + versions (7.4.x, Drones DRN-FGT), `pack_fortios-device-health` v1 (published), 3 allowlist rows, `relays.capabilities_json` column for worker capability advertisement (no new tables, no new event types) |
 | 22 | Issue #15: seeded relay steps missing capability — `workflow_definitions` gains version-2 rows for `wf-standard-change-execution` and `wf-emergency-change` (their relay step now carries `capability: config.backup`); v1 rows kept (definitions are append-only); `validate_step` refuses relay steps without a supported capability at authoring time (no new tables, no new event types, no new permission; issue #9 was slated for v22 and moves to v23) |
+| 24 | Automation Studio Phase 1 (issue #26): Rust-owned workflow catalogue + definition schema version — `workflow_definitions.schema_version` (`0` legacy / `1` canonical `molecule-flow/1`), new `workflow_catalogue` table seeded with catalogue v1 (13 actions, 13 NEVER entries, 3 control steps, 4 trigger types, 9 expression operators, 4 Relay capabilities); `workflow.catalog.get` RPC; v23 stays reserved for issue #9 (no new event types, no new permission) |
 
 Runner: one transaction per migration, SHA-256 checksum gate, v1 Phase C
 baseline adoption, abort on failure. `Engine::open` re-seeds role grants at
@@ -165,8 +166,8 @@ fixed (including the Operator enumeration, which now lists all 27 grants
 with `device:backup:read` added).
 
 **C-2 — Stale totals in README and docs.** README "358 total" (lines
-2003/2070) is a historical Step 14 count; current is 415 (README line 12 is
-correct). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
+2003/2070) is a historical Step 14 count; current is 416 (README line 12 says
+415 — the 2026-12-03 Step 17 status line, not yet refreshed). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
 figures are 424/549/20/213. Step 15 ground truth (358 methods,
 `relay.job.submit` refuses) is stale at HEAD.
 
@@ -316,8 +317,8 @@ Items no per-area file could document from the code (see the per-area
 
 ## Versioning notes
 
-- **Schema version:** v22 (`MIGRATIONS` tops out at 22; `latest_version()`
-  returns 22; fresh-DB test applies [1…22]). Runner: one transaction per
+- **Schema version:** v24 (`MIGRATIONS` tops out at 24; `latest_version()`
+  returns 24; fresh-DB test applies [1…22, 24]). Runner: one transaction per
   migration, SHA-256 checksum gate.
 - **Event schema:** all v1 (`schema_id = <type>/v1`); one supersession
   (`itsm.incident.sla_breached` → `itsm.sla.breached`, v8).
@@ -329,6 +330,6 @@ Items no per-area file could document from the code (see the per-area
 - **Check packs / TextFSM templates:** versioned (pack versions, template
   versions); 9 built-in v1 templates seeded (7 in v19, 2 fortios in v21);
   2 seeded packs v1 (password-encryption v19, fortios-device-health v21).
-- **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22).
+- **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22). Definition schema versions (Phase 1, migration v24): `schema_version` 0 = legacy, 1 = canonical `molecule-flow/1` (strict keys, pinned `actionVersion`, secret-scanned params); the Rust-owned catalogue lives in `workflow_catalogue` (v1).
 - **Search mappings:** versioned (`search_mappings` v1 seeds in v8).
 - **API:** `apiVersion: "1"` on every response; no per-method versioning.

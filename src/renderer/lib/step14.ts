@@ -6,11 +6,17 @@
  * Step 14 IPC contract (rust/src/workflow.rs + migration v16). The
  * shapes in src/shared/ipc.ts are the verified live-handler shapes
  * (`definition_json` / `instance_json` / `step_json` in
- * workflow.rs; 57-check smoke script scripts/step14-verify.mjs).
- * The helpers below are presentation only: labels, the action-type
- * lists copied from the engine's SUPPORTED_ACTION_TYPES /
- * NEVER_ACTION_TYPES, and honest capability wording. They never
- * hold secrets, never store credentials, and never invent state.
+ * workflow.rs; 66-check smoke script scripts/step14-verify.mjs).
+ * Since Automation Studio Phase 1 (issue #26, migration v24) the
+ * action catalogue is Rust-owned data in SQLite, served by
+ * `workflow.catalog.get`: the helpers below READ the catalogue
+ * (passed in by the pages) and never duplicate its lists. The
+ * Step 14 copies of SUPPORTED_ACTION_TYPES / NEVER_ACTION_TYPES
+ * were removed in Phase 1 — they had already drifted once
+ * (`secrets.read` in the smoke script vs `secret.read` in the
+ * engine). The helpers below are presentation only: labels and
+ * honest capability wording. They never hold secrets, never store
+ * credentials, and never invent state.
  *
  * Permissions (docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md §3):
  * - `workflow:read` (Admin/Operator/Read-Only): read definitions
@@ -26,15 +32,13 @@
  * when a call is refused.
  *
  * Honesty rules for these pages:
- * - No fake execution: `relay.job.submit` steps show "Relay not
- *   implemented — no real Relay yet (Step 15+)" and never render
- *   execution evidence; a step that failed with
- *   `RELAY_NOT_IMPLEMENTED` is shown as failed with that reason,
- *   never as a success.
- * - `automation.render` steps show "not supported until Step 17";
- *   `human.task` steps show "deferred — no human-task queue yet".
- * - A workflow instance that failed on a relay step shows the
- *   `RELAY_NOT_IMPLEMENTED` reason, not a success.
+ * - No fake execution: `relay.job.submit` runs for real against the
+ *   Relay (Step 16) under a human delegation; a failed relay step
+ *   shows the job's failure code, never a success.
+ * - `automation.render` steps show "not supported — no template
+ *   renderer exists"; `human.task` steps show "deferred — no
+ *   human-task queue yet". Nothing here renders execution evidence
+ *   for a step that cannot execute.
  * - `workflow.checkStep` outcomes are `completed` / `failed` /
  *   `retry` — the engine has no "skip" outcome, so the UI offers
  *   no skip. Advance never blindly re-executes a `state-check`
@@ -46,56 +50,33 @@
  * - Seed workflows come from the engine — never hardcoded.
  */
 
+import type { WorkflowCatalog } from "../../shared/ipc";
+
 export const PERM_WORKFLOW_READ = "workflow:read";
 export const PERM_WORKFLOW_MANAGE = "workflow:manage";
 export const PERM_WORKFLOW_SIGNAL = "workflow:signal";
 
-/** Action types a workflow step may name (Step 14 §9 — copied
- *  from `SUPPORTED_ACTION_TYPES` in rust/src/workflow.rs). Each
- *  maps to exactly one existing engine operation — never a back
- *  door. */
-export const SUPPORTED_ACTION_TYPES = [
-  "sla.evaluate",
-  "notification.send",
-  "itsm.change.requestApproval",
-  "itsm.change.schedule",
-  "itsm.change.checkConflicts",
-  "itsm.change.startPrecheck",
-  "itsm.change.completePrecheck",
-  "automation.render",
-  "relay.job.submit",
-  "wait.signal",
-  "wait.timer",
-  "wait.window",
-  "human.task",
-] as const;
+/** Action types from the Rust-owned catalogue (migration v24).
+ *  The catalogue is the single source of truth; when it has not
+ *  loaded yet this returns [] and the editor falls back to a
+ *  free-text action type (the engine remains authoritative at save
+ *  time). */
+export function catalogueActionTypes(
+  catalogue: WorkflowCatalog | null | undefined,
+): string[] {
+  return catalogue ? catalogue.actions.map((a) => a.type) : [];
+}
 
-/** Action types `system:workflow` must NEVER perform (Step 14 §6
- *  — copied from `NEVER_ACTION_TYPES` in rust/src/workflow.rs).
- *  Enforced at definition-save time AND at step-dispatch time;
- *  a denied attempt is audited with the rule named
- *  `workflow.never-list`. The create-definition dialog offers only
- *  supported types and refuses these with the rule named. */
-export const NEVER_ACTION_TYPES = [
-  "itsm.change.approve",
-  "itsm.change.decideApproval",
-  "itsm.approval.decide",
-  "itsm.change.verify",
-  "itsm.change.recordExecution",
-  "itsm.change.execute",
-  "aaa.secrets.read",
-  "aaa.secrets.rotate",
-  "secret.read",
-  "secret:reference:read",
-  "secret:reference:manage",
-  "aaa.apply:request",
-  "aaa.intent:write",
-] as const;
-
-export function isNeverActionType(actionType: string): boolean {
-  if ((NEVER_ACTION_TYPES as readonly string[]).includes(actionType)) return true;
-  // Fail-closed, as the engine does: any `aaa.*` operation or
-  // anything naming secret material is on the NEVER list.
+/** True when the action type is on the workflow NEVER list. The
+ *  catalogue's neverList is authoritative; when no catalogue is
+ *  loaded yet, the engine's fail-closed rule applies (any `aaa.*`
+ *  operation or anything naming secret material is NEVER), so the
+ *  UI can never offer a dangerous type while the catalogue loads. */
+export function isNeverActionType(
+  actionType: string,
+  catalogue?: WorkflowCatalog | null,
+): boolean {
+  if (catalogue && catalogue.neverList.some((n) => n.type === actionType)) return true;
   return (
     actionType.startsWith("aaa.") ||
     actionType.startsWith("secret") ||
@@ -103,8 +84,26 @@ export function isNeverActionType(actionType: string): boolean {
   );
 }
 
-export function isSupportedActionType(actionType: string): boolean {
-  return (SUPPORTED_ACTION_TYPES as readonly string[]).includes(actionType);
+/** The catalogue's stated reason for a NEVER-list entry, or null
+ *  when the type is not NEVER-listed in the catalogue. */
+export function neverListReason(
+  actionType: string,
+  catalogue?: WorkflowCatalog | null,
+): string | null {
+  const entry = catalogue?.neverList.find((n) => n.type === actionType);
+  return entry ? entry.reason : null;
+}
+
+/** True when the catalogue lists the action type. With no
+ *  catalogue loaded this is false — callers must skip the
+ *  supported-check (not refuse the type) until the catalogue
+ *  arrives, because the engine is authoritative at save time. */
+export function isSupportedActionType(
+  actionType: string,
+  catalogue?: WorkflowCatalog | null,
+): boolean {
+  if (!catalogue) return false;
+  return catalogue.actions.some((a) => a.type === actionType);
 }
 
 /** Instance statuses the engine writes (`workflow_instances.status`). */
@@ -155,51 +154,39 @@ export function stepStatusLabel(status: string): string {
   }
 }
 
-export function actionTypeLabel(actionType: string): string {
-  switch (actionType) {
-    case "sla.evaluate":
-      return "Evaluate SLA";
-    case "notification.send":
-      return "Send notification";
-    case "itsm.change.requestApproval":
-      return "Request change approval";
-    case "itsm.change.schedule":
-      return "Schedule change";
-    case "itsm.change.checkConflicts":
-      return "Check change conflicts";
-    case "itsm.change.startPrecheck":
-      return "Start change precheck";
-    case "itsm.change.completePrecheck":
-      return "Complete change precheck";
-    case "automation.render":
-      return "Render automation";
-    case "relay.job.submit":
-      return "Submit relay job";
-    case "wait.signal":
-      return "Wait for signal";
-    case "wait.timer":
-      return "Wait for timer";
-    case "wait.window":
-      return "Wait for window";
-    case "human.task":
-      return "Human task";
-    default:
-      return actionType;
-  }
+/** Display name for an action type, from the Rust-owned catalogue
+ *  (migration v24). With no catalogue loaded this returns the raw
+ *  type string — never a hardcoded label, so the renderer cannot
+ *  drift from the catalogue. */
+export function actionTypeLabel(
+  actionType: string,
+  catalogue?: WorkflowCatalog | null,
+): string {
+  const found = catalogue?.actions.find((a) => a.type === actionType);
+  if (found) return found.displayName;
+  const control = catalogue?.controlSteps.find((c) => c.type === actionType);
+  if (control) return control.displayName;
+  return actionType;
 }
 
 /**
- * Honest capability note for an action type: what the step can
- * actually do in Step 14. Returns null when the action runs for
- * real. Never renders execution evidence for a step that cannot
- * execute.
+ * Honest capability note for an action type, from the Rust-owned
+ * catalogue: what the step can actually do. Returns null when the
+ * action runs for real. Never renders execution evidence for a step
+ * that cannot execute. With no catalogue loaded, the two actions
+ * known-unsupported in the engine fall back to their honest notes;
+ * `relay.job.submit` has no note — it runs for real against the
+ * Relay (Step 16) under a human delegation.
  */
-export function actionCapabilityNote(actionType: string): string | null {
+export function actionCapabilityNote(
+  actionType: string,
+  catalogue?: WorkflowCatalog | null,
+): string | null {
+  const found = catalogue?.actions.find((a) => a.type === actionType);
+  if (found) return found.supported ? null : found.supportNote;
   switch (actionType) {
-    case "relay.job.submit":
-      return "Relay not implemented — no real Relay yet (Step 15+). The step validates the delegation and then refuses with RELAY_NOT_IMPLEMENTED; it never writes execution evidence.";
     case "automation.render":
-      return "Not supported until Step 17 — no template renderer exists yet. The step refuses with UNSUPPORTED_CAPABILITY rather than rendering nothing.";
+      return "Not supported — no template renderer exists. The step refuses with UNSUPPORTED_CAPABILITY rather than rendering nothing.";
     case "human.task":
       return "Deferred — no human-task queue exists yet. The step refuses with UNSUPPORTED_CAPABILITY instead of pretending a human was tasked.";
     default:

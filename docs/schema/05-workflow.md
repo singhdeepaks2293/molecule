@@ -218,13 +218,22 @@ CREATE INDEX IF NOT EXISTS idx_workflow_signals_instance
 
 ### 3.1 Stored shape
 
-A definition row stores two JSON blobs:
+A definition row stores two JSON blobs plus a schema-version column
+(migration v24, Automation Studio Phase 1):
 
 - `trigger_json`: a trigger object (see §3.2).
 - `steps_json`: either a bare JSON array of steps, or an object
   `{"steps": [...], "compensation": [...]}`. All 9 seeds use the
   object form. `validate_steps` accepts both; a bare array means
   `compensation = []`.
+- `schema_version INTEGER NOT NULL DEFAULT 0`: `0` = legacy
+  old-shape row, `1` = canonical `molecule-flow/1` definition.
+  Canonical rows store the full envelope in `steps_json` (see §14):
+  `{"format": "molecule-flow/1", "schemaVersion": 1,
+  "catalogueVersion": <current>, "description"?, "inputs"?,
+  "variables"?, "steps": [...], "outputs"?,
+  "compensation": [...]}`. Legacy rows keep the old shape and are
+  never rewritten by the migration (all historical rows are `0`).
 
 ### 3.2 Trigger schema
 
@@ -288,28 +297,49 @@ A condition is a JSON object, one of:
   (§9.2): `{"field": "payload.changeType", "op": "==", "value": "emergency"}`.
   All other seeds have `"condition": null`.
 
-### 3.4 Step schema (`StepDef`, workflow.rs lines 328–333)
+### 3.4 Step schema (`StepDef`, workflow.rs lines 328–334)
 
 ```jsonc
 {
-  "key": "<1-128 chars, required, unique across steps AND compensation>",
+  "key": "<1-128 chars, required, unique across steps AND compensation; canonical definitions require ^[A-Za-z][A-Za-z0-9_]{0,63}$>",
   "type": "<action type, required — see §4>",
-  "params": { /* JSON object, default {} */ },
-  "maxAttempts": <integer 1-10, default 3>
+  "params": { /* JSON object, default {} — secret-scanned, see §14 */ },
+  "maxAttempts": <integer 1-10, default 3>,
+  "actionVersion": "<pinned catalogue action version, e.g. \"1.0.0\" — required on canonical definitions, optional on legacy>"
 }
 ```
 
-Validation (`validate_step`, lines 502–553):
+Validation (`validate_step`, `validate_steps`):
 
-- `key` required, non-empty, ≤ 128 chars.
+- `key` required, non-empty, ≤ 128 chars. Canonical
+  `molecule-flow/1` definitions require strict keys
+  (`^[A-Za-z][A-Za-z0-9_]{0,63}$`); legacy definitions keep the
+  1–128 rule and existing keys (including the seeds' kebab-case
+  keys) are grandfathered, never rewritten.
 - `type` required. A NEVER-list type is refused with
   `PERMISSION_DENIED` naming rule `workflow.never-list` (§5). An
   unknown (not in `SUPPORTED_ACTION_TYPES`) type is refused with
   `UNSUPPORTED_CAPABILITY`, listing the supported types.
 - `maxAttempts` defaults to `DEFAULT_MAX_ATTEMPTS` (3) when absent;
   must be 1–10.
-- `params` defaults to `{}`; must be a JSON object.
+- `params` defaults to `{}`; must be a JSON object. Params are
+  secret-scanned (keys AND values, recursively) before persistence
+  (§14): suspected secret material is refused with the field path
+  named and the value never echoed. The sanctioned reference form
+  `{"$secretRef": "<name>"}` passes validation; dispatch refuses it
+  fail-closed until resolution exists (Phase 2+).
+- `actionVersion` (Phase 1): a string when present, 1–32 chars. The
+  pin is checked against the Rust-owned catalogue at save time
+  (`validate_action_versions`): an unknown version is refused, and a
+  canonical step without a pin is refused. Legacy steps may omit it.
 - Duplicate step keys across `steps` + `compensation` are refused.
+- `{{steps.<key>.output}}` / `{{steps.<key>.item}}` references in
+  params must name a step key that exists in the definition
+  (reference compatibility, §14). NOTE: the v1 resolver does not yet
+  substitute step-output references at dispatch — they are validated
+  now so v1-saved definitions are already Phase 2 compatible.
+- Definition caps (Phase 1, D-7): serialized definition ≤ 256 KiB;
+  steps + compensation ≤ 500.
 - Note the field name is `"type"`, not `"action"` (Step 14 doc §11
   records this as a found test-expectation mismatch).
 
@@ -361,9 +391,17 @@ definition, not the stored blobs:
   "version": <int>,
   "name": "<name>",
   "enabled": <bool>,
+  "schemaVersion": <0 legacy | 1 canonical>,
+  "format": "<\"molecule-flow/1\" — canonical rows only>",
+  "catalogueVersion": <int — canonical rows only>,
+  "description": "<string — canonical rows only, when authored>",
+  "inputs": { /* canonical rows only, when authored */ },
+  "variables": { /* canonical rows only, when authored */ },
+  "outputs": { /* canonical rows only, when authored */ },
+  "authoredBy": "<created_by — canonical rows only>",
   "triggerEventType": "<eventType from trigger_json, or \"\">",
   "condition": null | { /* condition object from trigger_json */ },
-  "steps": [ {"key":…, "type":…, "params":…, "maxAttempts":…}, … ],
+  "steps": [ {"key":…, "type":…, "params":…, "maxAttempts":…, "actionVersion":… /* when pinned */}, … ],
   "compensation": [ /* same shape */ ],
   "createdBy": "<created_by>",
   "createdAt": "<RFC 3339>"
@@ -371,7 +409,7 @@ definition, not the stored blobs:
 ```
 
 `workflow.definition.get` additionally adds `"versions": [
-{"version", "enabled", "createdBy", "createdAt"}, … ]` (all versions,
+{"version", "enabled", "createdBy", "createdAt", "schemaVersion"}, … ]` (all versions,
 ascending). If a stored `steps_json` fails validation at read time,
 `definition_json` falls back to empty steps/compensation
 (`validate_steps(...).unwrap_or_default()`) — a corrupt stored row is
@@ -1104,11 +1142,11 @@ Step 14 doc §7 table misprints this trigger as
 `itsm.change.ci_conflict_detected`; the seed says `itsm.cmdb.…` —
 see Discrepancies.)
 
-## 10. RPC methods — `workflow.*` (15 methods)
+## 10. RPC methods — `workflow.*` (16 methods)
 
-Dispatch in `rust/src/handlers.rs`: 15 names in `is_known_method`
-(lines 317–332) with dispatch arms at lines 948–956 and
-1040–1045. `workflow.start` / `.signal` / `.cancel` / `.describe`
+Dispatch in `rust/src/handlers.rs`: 16 names in `is_known_method`
+with dispatch arms in the Step 14 block plus `workflow.catalog.get`
+(Phase 1). `workflow.start` / `.signal` / `.cancel` / `.describe`
 run through the synchronous `WorkflowEngine` trait
 (`WorkflowService::new(engine)`); the definition/instance admin
 methods are free functions in workflow.rs. Every method requires a
@@ -1123,8 +1161,9 @@ refusals are `PERMISSION_DENIED`, not `UNSUPPORTED_CAPABILITY`.
 
 | # | Method | Permission | Request params (all params objects also carry the session, e.g. `sessionId`) | Response |
 |---|---|---|---|---|
-| 1 | `workflow.definition.create` | `workflow:manage` | `id?` (1–128 chars; default `wf-def-<uuid>`), `name` (required, 1–256), `trigger` (object `{eventType, condition?}`, default `{}`), `steps` (array or `{steps, compensation}`, default `{"steps":[]}`), `enabled?` (bool, default `true`) | Definition JSON (§3.6), version 1. Refuses if the id already exists ("use workflow.definition.update for a new version"). Emits `definition_created`; audit `workflow.definition.create`. |
-| 2 | `workflow.definition.update` | `workflow:manage` | `id` (required), `name?`, `trigger?`, `steps?`, `enabled?` (each defaults to the current latest version's value) | Definition JSON, **new version** (`current.version + 1`). Old version rows are never mutated. Emits `definition_updated`; audit notes the new version. |
+| 1 | `workflow.definition.create` | `workflow:manage` | `id?` (1–128 chars; default `wf-def-<uuid>`), `name` (required, 1–256), `trigger` (object `{eventType, condition?}`, default `{}`), `steps` (array or `{steps, compensation}`, default `{"steps":[]}`), `enabled?` (bool, default `true`); canonical envelope fields `format` (`"molecule-flow/1"`), `schemaVersion`, `catalogueVersion`, `description`, `inputs`, `variables`, `outputs` (§14) | Definition JSON (§3.6), version 1. Refuses if the id already exists ("use workflow.definition.update for a new version"). Emits `definition_created`; audit `workflow.definition.create`. |
+| 2 | `workflow.definition.update` | `workflow:manage` | `id` (required), `name?`, `trigger?`, `steps?`, `enabled?` (each defaults to the current latest version's value); `keyRenames?` (`{oldKey: newKey}` — renames step keys and rewrites `{{steps.<old>.output}}` references, §14); canonical envelope fields as for create | Definition JSON, **new version** (`current.version + 1`). Old version rows are never mutated. Emits `definition_updated`; audit notes the new version. |
+| 3 | `workflow.catalog.get` | `workflow:read` | (none) | The versioned Rust-owned workflow catalogue (§14): `format`, `catalogueVersion`, `actions`, `neverList`, `controlSteps`, `triggerTypes`, `expressionOperators`, `relayCapabilities`, `notes`. |
 | 3 | `workflow.definition.list` | `workflow:read` | `enabled?` (bool filter) | Array of definition JSON, latest version per id, ordered by `id`. |
 | 4 | `workflow.definition.get` | `workflow:read` | `id` (required), `version?` (int; default latest) | Definition JSON + `"versions"` array (all versions ascending: `version`, `enabled`, `createdBy`, `createdAt`). |
 | 5 | `workflow.definition.enable` | `workflow:manage` | `id` | Definition JSON (latest version, now enabled). Updates only the latest version's `enabled` flag. Emits `molecule.workflow.enabled`. |
@@ -1397,6 +1436,179 @@ audit rows via `Engine::audit` or the local `audit_row` helper.)
 | `workflow.signal.received` | `workflow.signal` (actor = human caller). |
 | `workflow.advance` | `workflow.advance` (actor = human caller). |
 | `workflow.processTimers` | `workflow.processTimers` (actor = human caller, reason = fired count). |
+
+## 14. Automation Studio Phase 1 — Rust-owned catalogue, canonical definitions, secret safety (issue #26, migration v24)
+
+Phase 1 implements the approved decision record §9 only: the
+definition format, the Rust-owned catalogue, definition validation,
+the secret-safety foundation, and the minimal renderer client. No
+interpreter, no loops/parallel/containers, no approvals/human.task,
+no simulation, no publishing gates, no graph editor, no webhooks, no
+new actions, no rollback action, no Temporal, no new crates, no
+background processing subsystem.
+
+### 14.1 Canonical definition format (`molecule-flow/1`)
+
+Combined definition fields: `format`, `schemaVersion`, `name`,
+`description`, `trigger`, `inputs`, `variables`, `steps`,
+`outputs`, `compensation`, `catalogueVersion`, `authoredBy`,
+`createdAt`. Storage is the existing `trigger_json`/`steps_json`
+model plus the `schema_version` column (§3.1): `name`, `authoredBy`
+(`created_by`) and `createdAt` (`created_at`) live on the row; the
+rest lives in the `steps_json` envelope. A save is canonical when
+the incoming steps object carries `format: "molecule-flow/1"` or
+the RPC params carry a top-level `format`; otherwise it is legacy.
+Top-level RPC fields (`description`, `inputs`, `variables`,
+`outputs`, `catalogueVersion`) fill envelope fields the steps
+object does not already carry; steps-object fields win. Legacy
+saves keep the old `{steps, compensation}` shape (`schemaVersion`
+0) and are never force-migrated. Canonical saves store the envelope
+verbatim as validated (not normalised through `StepDef`), so a
+canonical row round-trips exactly what was authored.
+
+### 14.2 Step keys
+
+Strict `^[A-Za-z][A-Za-z0-9_]{0,63}$` for NEW (canonical)
+definitions and keys. Existing keys — including the 9 seeds'
+kebab-case keys — are grandfathered: legacy saves and
+dispatch-time validation of historical definitions use the old
+1–128-character rule and never rewrite a key. A legacy definition
+can only become canonical by renaming its keys to the strict form
+(first via `keyRenames`, §14.5, or by authoring new steps).
+
+### 14.3 Rust-owned catalogue (`workflow_catalogue`, `workflow.catalog.get`)
+
+The catalogue is versioned data seeded in SQLite (migration v24),
+not a Rust constant: table `workflow_catalogue (version INTEGER
+PRIMARY KEY, catalogue_json TEXT NOT NULL, created_at TEXT NOT
+NULL)`, seeded deterministically with catalogue v1 (`created_at`
+fixed `2026-12-04T00:00:00Z`). `workflow.catalog.get`
+(`workflow:read`, `get_catalog`) returns the latest row verbatim.
+Catalogue v1 contents:
+
+- `format: "molecule-catalogue/1"`, `catalogueVersion: 1`.
+- `actions`: the 13 engine `SUPPORTED_ACTION_TYPES`, each with
+  `version` / `versions: ["1.0.0"]`, `displayName`, `category`,
+  `description`, `inputSchema`, `outputSchema`,
+  `requiredPermissions` (the workflow identity's permissions, or
+  `[]` where authority comes from a human delegation),
+  `requiresDelegation`, `supported`, `supportNote`, `simulation`
+  (`supported: false` for every action in v1 — simulation arrives
+  in Phase 4). `automation.render` and `human.task` are
+  `supported: false` with honest notes; they fail with
+  `UNSUPPORTED_CAPABILITY` at dispatch. `relay.job.submit` runs for
+  real (its `inputSchema` requires `capability`, one of the 4
+  read-only Relay capabilities).
+- `neverList`: the 13 engine `NEVER_ACTION_TYPES` with a reason
+  each.
+- `controlSteps`: `wait.signal`, `wait.timer`, `wait.window`.
+- `triggerTypes`: `event` / `manual` supported; `schedule`
+  unsupported (Phase 6); `webhook` unsupported (deferred from v1).
+- `expressionOperators`: the 9 operators `eval_condition` actually
+  supports (`==`, `!=`, `contains`, `in`, `exists`, `>`, `>=`, `<`,
+  `<=`).
+- `relayCapabilities`: `inventory.collect`, `config.fetch`,
+  `config.backup`, `precheck.run`.
+- `notes`: Phase 1 caveats (renderer must consume, never
+  duplicate; step outputs not yet persisted as structured data;
+  `automation.render`/`human.task` unsupported; no simulation in
+  v1).
+
+Action versions are pinned per step (`actionVersion`, §3.4) and
+checked against the catalogue at save time
+(`validate_action_versions`): an unknown pinned version is refused,
+and a canonical step without a pin is refused. An unknown
+`catalogueVersion` on a canonical save is refused. The catalogue
+and the engine's `SUPPORTED_ACTION_TYPES` / `NEVER_ACTION_TYPES`
+are cross-checked by tests (catalogue vs engine lists must match
+exactly) so a future drift is caught, not silently served.
+
+### 14.4 Definition validation in Rust
+
+`validate_steps(steps_json, strict_keys)` — `strict_keys` is true
+only for canonical saves; dispatch-time validation
+(`parse_steps_json`) and legacy saves pass false. Enforced:
+structure (steps/compensation arrays), format + schema version
+(canonical envelope required when strict), required fields,
+step keys (§14.2), catalogue references (action type must be
+supported; pin checked in `validate_action_versions`),
+parameter structure (params must be an object; `relay.job.submit`
+must name a supported capability), secret safety (§14.6),
+reference compatibility (`{{steps.<key>.output}}` /
+`{{steps.<key>.item}}` must name an existing step key), definition
+size limits (≤ 256 KiB serialized; ≤ 500 steps + compensation),
+safe errors (field path named, suspected values never echoed).
+`definition_json` (§3.6) renders the stored envelope for canonical
+rows.
+
+### 14.5 Reference rewriting (`keyRenames`)
+
+`workflow.definition.update` accepts optional `keyRenames`
+(`{oldKey: newKey}`): step keys in `steps`/`compensation` are
+renamed and every `{{steps.<old>.output}}` / `{{steps.<old>.item}}`
+reference is rewritten through the single chokepoint
+`rewrite_step_references` (pure function, D-2) before validation.
+A rename naming a key that does not exist is refused; a rename
+that would duplicate a key is refused by the uniqueness check.
+`keyRenames` on create is refused (a new definition has no existing
+keys to rename).
+
+### 14.6 Secret safety foundation (`rust/src/secret_scan.rs`)
+
+Values-inclusive scanning (keys AND values, nested JSON
+objects/arrays recursively) in `scan_json` / `value_looks_secret`:
+PEM private-key block, JWT (`eyJ` + 3 base64url segments), AWS
+access key (`AKIA` + 16 alphanumerics), credential assignment
+(keyword `[=:]` value ≥ 8 chars — a value containing `:` is a
+namespaced identifier like `secret:reference:read`, not an
+assignment), long opaque token (≥ 40 chars, no whitespace, mixed
+case + digit — the mixed-case requirement is what keeps instance
+ids, UUIDs and hex hashes out). The scan reuses the outbox key
+rule (`events::is_secret_key`, now `pub(crate)`). Applied at:
+step params (save + dispatch time), envelope fields
+(`inputs`/`variables`/`outputs`/`description`), and the audit
+boundary (below). Innocent values pass by design: hostnames, UUIDs,
+hex hashes, "token expired" prose, "password reset requested",
+namespaced action-type names.
+
+Sanctioned reference form: exactly `{"$secretRef": "<name>"}` (name
+1–128 chars, `[A-Za-z0-9_.-]`) under an innocent key. It passes
+validation but dispatch refuses it fail-closed until resolution
+exists (Phase 2+). A secret-named key holding a reference is still
+refused (the key name itself declares the field holds a secret).
+
+BLOCKER-2 — fail-closed validation inside `Engine::audit`
+(`engine.rs`) and the two `audit_row` helpers (`workflow.rs`,
+`relay.rs` — the second and third audit write paths, which must
+not bypass the boundary): `validate_audit_content` checks reason
+(≤ 4096 chars), actor/action/resource/result (≤ 1024 chars each),
+keys and values, before persistence. Unsafe content is REJECTED
+(never redacted — hash-chained rows cannot be rewritten). Callers
+that ignore the `Result` (`let _ = engine.audit(...)`, 177 sites)
+silently drop the row; the secret is still never persisted, which
+is the security property. Existing hash-chain records are
+untouched; no other AAA/RBAC/audit behaviour changed. Known
+limitation: a base64-encoded hash in an audit field would match
+the long-token rule (the engine stores hashes as hex, so this is a
+defensible fail-closed trade-off).
+
+### 14.7 Minimal renderer client
+
+Plumbing for `workflow.catalog.get` through `src/shared/ipc.ts`
+(`MoleculeMethod`, `MoleculeApi`, `WorkflowCatalog` types),
+`src/preload/preload.ts`, `src/renderer/lib/webBridge.ts`
+(`METHOD_MAP`), `src/renderer/lib/api.ts` (`RendererApi`,
+`buildApi`). The Workflows page fetches the catalogue on load and
+drives the action-type picker, NEVER refusal, labels and capability
+notes from it; the Workflow Instances page fetches it for labels
+and notes. `src/renderer/lib/step14.ts` no longer duplicates the
+action/NEVER lists (removed in Phase 1 after the catalogue fetch
+was verified): the helpers take an optional catalogue and fall back
+to the engine's fail-closed rules (NEVER: `aaa.*` / secret-named)
+and the raw type string (labels). When the catalogue has not
+loaded, the action-type picker falls back to free text and the
+engine remains authoritative at save time. The renderer never
+authorizes or validates execution. No graph editor.
 
 ## Discrepancies
 

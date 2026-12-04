@@ -1,4 +1,4 @@
-# Molecule — Migrations (schema v22) and RBAC permissions
+# Molecule — Migrations (schema v24) and RBAC permissions
 
 Schema reference for GitHub issue #14. Sources, all read at committed state:
 
@@ -9,17 +9,17 @@ Schema reference for GitHub issue #14. Sources, all read at committed state:
 
 **Read-only note.** The repo tree was treated as read-only while writing this file; no file under `~/workspace/molecule` was modified and no state-changing git command was run. At refresh time the tree is clean at HEAD `3675af7` (the #13/#17/#21 work is committed). Everything below documents the **committed** state at HEAD `3675af7`.
 
-**How the counts in this file were verified.** Migration count: 22 entries in the `MIGRATIONS` static (versions 1–22, strictly increasing; `run_migrations_with` rejects a non-increasing list). Table count: 120 distinct `CREATE TABLE` statements across `MIGRATION_V1_SQL` … `MIGRATION_V22_SQL` (counted per version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0, v22 0 = 120), plus the runner-owned `schema_migrations` table = **121 tables at v22**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: 52 string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:31-86`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v16 20, v17 181, v18 58, v19 16, v15 4, v9 3, v20 1, v21 0, v22 0) were verified by counting `INSERT INTO event_schemas` statements in each migration's SQL. Schema version 22 was verified three ways (see 'Schema version: verification').
+**How the counts in this file were verified.** Migration count: 24 entries in the `MIGRATIONS` static (versions 1–22 and 24, strictly increasing; v23 is reserved for issue #9 and has no migration; `run_migrations_with` rejects a non-increasing list). Table count: 121 distinct `CREATE TABLE` statements across `MIGRATION_V1_SQL` … `MIGRATION_V24_SQL` (counted per version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0, v22 0, v24 1 = 121), plus the runner-owned `schema_migrations` table = **122 tables at v24**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: 52 string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:31-86`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v16 20, v17 181, v18 58, v19 16, v15 4, v9 3, v20 1, v21 0, v22 0, v24 0) were verified by counting `INSERT INTO event_schemas` statements in each migration's SQL. Schema version 24 was verified three ways (see 'Schema version: verification').
 
 ---
 
-# Part A — Migrations (schema v22)
+# Part A — Migrations (schema v24)
 
 ## The migration runner
 
 Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struct), `:3228-3329` (`MIGRATIONS`), `:3331-3475` (runner).
 
-- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v22 in order; versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
+- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v22 and v24 in order (v23 is reserved for issue #9 and has no migration); versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
 - **When it runs.** `Engine::open` (`rust/src/engine.rs:338-339`) calls `crate::migrations::run_migrations(&mut conn)` **before the engine answers any request**, immediately after `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`. A failed migration aborts startup via `?` — the engine never starts on a half-migrated database. Workflow restart recovery and the Relay evidence orphan sweep run *after* migrations.
 - **Tracking.** The runner owns a `schema_migrations` table, created by the runner itself (not by any migration): `version INTEGER PRIMARY KEY, description TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL` (RFC 3339 UTC, via `engine::now_str`). `checksum(m)` is the SHA-256 hex of the migration SQL (`crypto::sha256_hex`). `record_applied` inserts one row per applied version; `applied_versions(conn)` returns applied versions ascending; `latest_version()` returns the max version in `MIGRATIONS` (0 if empty).
 - **One transaction per migration.** Each not-yet-applied migration runs inside a single transaction: its SQL is executed with `execute_batch`, then the `schema_migrations` row is recorded in the same transaction, then commit. If the SQL fails, the transaction is dropped (rolls back), nothing is recorded for that version, and startup aborts with `migration v<N> (<description>): failed, rolled back, startup aborted: <error>`. Re-running after fixing the cause resumes from the failed version.
@@ -30,11 +30,11 @@ Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struc
 
 ## Schema version: verification
 
-The schema version is **21**. Verified three independent ways, all from the code (no database was available or needed):
+The schema version is **24**. Verified three independent ways, all from the code (no database was available or needed):
 
-1. `MIGRATIONS` contains versions 1–22 and nothing higher (migrations.rs:3369-3530; the v22 entry is the last).
-2. `latest_version()` returns `MIGRATIONS.iter().map(|m| m.version).max()` (migrations.rs:3478-3480), and the migration tests assert it: `assert_eq!(latest_version(), 21)` (migrations.rs:3684, 3781, 4018). The `fresh_db_migrates_to_latest` test applies `run_migrations` to an in-memory database and asserts the applied list is exactly `[1, 2, …, 21]` and `applied_versions` returns the same list (migrations.rs:4007+).
-3. `Engine::open` sets `schema_version = crate::migrations::latest_version()` (engine.rs:339) after a successful `run_migrations`, so a running engine reports 21; `main.rs:134` surfaces `engine.schema_version`. Note the value is the *code's* latest version, not `MAX(version)` read back from `schema_migrations` — the two coincide in practice because startup aborts unless every migration applied, but the field is not a re-read of the ledger.
+1. `MIGRATIONS` contains versions 1–22 and 24 and nothing higher (the v24 entry is the last; v23 is reserved for issue #9).
+2. `latest_version()` returns `MIGRATIONS.iter().map(|m| m.version).max()`, and the migration tests assert it: `assert_eq!(latest_version(), 24)`. The `fresh_db_migrates_to_latest` test applies `run_migrations` to an in-memory database and asserts the applied list is exactly `[1, 2, …, 22, 24]` and `applied_versions` returns the same list.
+3. `Engine::open` sets `schema_version = crate::migrations::latest_version()` (engine.rs:339) after a successful `run_migrations`, so a running engine reports 24; `main.rs:134` surfaces `engine.schema_version`. Note the value is the *code's* latest version, not `MAX(version)` read back from `schema_migrations` — the two coincide in practice because startup aborts unless every migration applied, but the field is not a re-read of the ledger.
 
 ---
 
@@ -2282,9 +2282,27 @@ No seed rows. Data migration: `UPDATE intel_use_cases SET thresholds_json = '{"m
 
 ---
 
-## Final schema inventory at v22
+## Migration v24
 
-Every table in a v22 database: **120 tables created by migrations v1–v22** (per-version counts in the verification note above) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 121 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists are given in the per-version sections above; this inventory repeats them so the v22 schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
+> Automation Studio Phase 1 (issue #26): Rust-owned workflow catalogue + definition schema version. `workflow_definitions` gains `schema_version INTEGER NOT NULL DEFAULT 0` (0 = legacy, 1 = canonical `molecule-flow/1`); new `workflow_catalogue` table seeded deterministically with catalogue v1 (13 actions, 13 NEVER entries, control steps, trigger types, 9 expression operators, 4 Relay capabilities). v23 stays reserved for issue #9. No new event types, no new permissions.
+
+**Columns added (1).** `workflow_definitions.schema_version INTEGER NOT NULL DEFAULT 0` — every historical row keeps `0` (legacy); nothing is rewritten, no backfill.
+
+**New table (1).** `workflow_catalogue`:
+
+- `version INTEGER PRIMARY KEY` — catalogue version (v1 seeded by this migration).
+- `catalogue_json TEXT NOT NULL` — the versioned catalogue (`format: "molecule-catalogue/1"`).
+- `created_at TEXT NOT NULL` — fixed seed timestamp `2026-12-04T00:00:00Z` (deterministic; no clock reads).
+
+**Seed rows:** `workflow_catalogue` ×1 (version 1). The catalogue JSON is the single source of truth for the renderer: `workflow.catalog.get` returns it verbatim, and the renderer must consume it rather than duplicate the lists (the Step 14 copies in `src/renderer/lib/step14.ts` were removed in Phase 1 after the catalogue fetch was verified). Catalogue v1 contents: 13 actions (the engine's `SUPPORTED_ACTION_TYPES`, each with `version`/`versions` `["1.0.0"]`, display name, category, description, input/output schemas, required permissions, `requiresDelegation`, `supported`, `supportNote`, `simulation` — `automation.render` and `human.task` are `supported: false` with honest notes, `relay.job.submit` runs for real), 13 NEVER entries (the engine's `NEVER_ACTION_TYPES` with reasons), 3 control steps (`wait.signal`, `wait.timer`, `wait.window`), 4 trigger types (`event`/`manual` supported; `schedule` Phase 6; `webhook` deferred from v1), 9 expression operators (the 9 `eval_condition` actually supports: `==`, `!=`, `contains`, `in`, `exists`, `>`, `>=`, `<`, `<=`), 4 Relay capabilities.
+
+**1 new table. 0 new event types.** No new permission. The migration is forward-only and transactional (one `ALTER TABLE`, one `CREATE TABLE`, one `INSERT`); a carried-over v22 database upgrades to v24 with all 11 historical definition rows intact (tested by `v22_db_upgrades_to_v24_preserving_definitions`).
+
+---
+
+## Final schema inventory at v24
+
+Every table in a v24 database: **121 tables created by migrations v1–v22 and v24** (per-version counts in the verification note above) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 122 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists are given in the per-version sections above; this inventory repeats them so the v24 schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
 
 ### Since v1 — Phase C AAA schema (users, roles, sessions, audit, secrets, 
 
@@ -3883,7 +3901,14 @@ Every table in a v22 database: **120 tables created by migrations v1–v22** (pe
     - `steps_json TEXT NOT NULL DEFAULT '{"steps":[]}'`
     - `created_by TEXT NOT NULL`
     - `created_at TEXT NOT NULL`
+    - `schema_version INTEGER NOT NULL DEFAULT 0` (v24 — Automation Studio Phase 1: 0 = legacy old-shape row, 1 = canonical `molecule-flow/1` definition)
     - `PRIMARY KEY (id, version)`
+
+#### `workflow_catalogue` (v24) — Rust-owned workflow catalogue (Automation Studio Phase 1).
+
+    - `version INTEGER PRIMARY KEY` (catalogue version; v1 seeded by migration v24)
+    - `catalogue_json TEXT NOT NULL` (the versioned catalogue, `format: "molecule-catalogue/1"`)
+    - `created_at TEXT NOT NULL` (fixed seed timestamp `2026-12-04T00:00:00Z`)
 
 #### `workflow_instances` (v16) — Workflow engine (Step 14).
 

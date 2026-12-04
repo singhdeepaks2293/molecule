@@ -812,6 +812,10 @@ fn audit_row(
     result: &str,
     reason: &str,
 ) -> Result<(), ApiError> {
+    // BLOCKER-2 (Automation Studio Phase 1): same fail-closed
+    // boundary as `Engine::audit` — this helper is a second audit
+    // write path and must not bypass the validation.
+    crate::secret_scan::validate_audit_content(actor, action, resource, result, reason)?;
     let prev_hash: String = conn
         .query_row(
             "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",

@@ -227,6 +227,9 @@ pub(crate) struct WorkflowDefinition {
     pub steps_json: String,
     pub created_by: String,
     pub created_at: String,
+    /// Automation Studio Phase 1 (migration v24): 0 = legacy
+    /// old-shape row, 1 = canonical `molecule-flow/1` definition.
+    pub schema_version: i64,
 }
 
 fn definition_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowDefinition> {
@@ -239,11 +242,12 @@ fn definition_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowDefinition
         steps_json: r.get(5)?,
         created_by: r.get(6)?,
         created_at: r.get(7)?,
+        schema_version: r.get(8)?,
     })
 }
 
 const DEFINITION_COLS: &str =
-    "id, version, name, enabled, trigger_json, steps_json, created_by, created_at";
+    "id, version, name, enabled, trigger_json, steps_json, created_by, created_at, schema_version";
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkflowInstance {
@@ -330,6 +334,11 @@ struct StepDef {
     action_type: String,
     params: Value,
     max_attempts: i64,
+    /// Automation Studio Phase 1: the pinned catalogue action
+    /// version (e.g. "1.0.0"). `None` on legacy definitions; required
+    /// on canonical `molecule-flow/1` definitions and checked against
+    /// the Rust-owned catalogue at save time.
+    action_version: Option<String>,
 }
 
 fn is_terminal_status(status: &str) -> bool {
@@ -438,6 +447,10 @@ fn audit_row(
     result: &str,
     reason: &str,
 ) -> Result<(), ApiError> {
+    // BLOCKER-2 (Automation Studio Phase 1): same fail-closed
+    // boundary as `Engine::audit` — this helper is a second audit
+    // write path and must not bypass the validation.
+    crate::secret_scan::validate_audit_content(actor, action, resource, result, reason)?;
     let prev_hash: String = conn
         .query_row(
             "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",
@@ -497,9 +510,34 @@ fn validate_trigger_for_conn(conn: &Connection, trigger: &Value) -> Result<(), A
     Ok(())
 }
 
+/// Strict step-key rule for NEW (canonical) definitions:
+/// `^[A-Za-z][A-Za-z0-9_]{0,63}$`. Legacy definitions keep the old
+/// 1-128-character rule; existing keys (including the Step 14 seeds'
+/// kebab-case keys) are grandfathered and never rewritten.
+fn is_strict_step_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    key.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Canonical definition format (Automation Studio Phase 1).
+const CANONICAL_FORMAT: &str = "molecule-flow/1";
+/// Only schema version 1 exists in Phase 1.
+const CANONICAL_SCHEMA_VERSION: i64 = 1;
+/// Definition size cap (D-7): 256 KiB serialized.
+const MAX_DEFINITION_BYTES: usize = 256 * 1024;
+/// Step-count cap (D-7): 500 steps (steps + compensation combined).
+const MAX_DEFINITION_STEPS: usize = 500;
+
 /// Validate one step declaration. NEVER-list types are refused with
 /// the rule named; unknown types are refused as unsupported.
-fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
+/// `strict_keys` is true only for canonical `molecule-flow/1`
+/// saves; dispatch-time validation of historical definitions and
+/// legacy saves pass false (grandfathered keys).
+fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<StepDef, ApiError> {
     let obj = step.as_object().ok_or_else(|| {
         ApiError::validation(format!("Workflow {where_in} step must be a JSON object"))
     })?;
@@ -507,7 +545,13 @@ fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
         .get("key")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::validation(format!("Workflow {where_in} step needs a 'key'")))?;
-    if key.trim().is_empty() || key.len() > 128 {
+    if strict_keys {
+        if !is_strict_step_key(key) {
+            return Err(ApiError::validation(format!(
+                "Workflow {where_in} step key '{key}' must match ^[A-Za-z][A-Za-z0-9_]{{0,63}}$ (canonical molecule-flow/1 definitions only; existing keys are grandfathered, not rewritten)"
+            )));
+        }
+    } else if key.trim().is_empty() || key.len() > 128 {
         return Err(ApiError::validation(format!(
             "Workflow {where_in} step key must be 1-128 characters"
         )));
@@ -541,6 +585,11 @@ fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
             "Workflow step '{key}' params must be a JSON object"
         )));
     }
+    // BLOCKER-1 (Automation Studio Phase 1): step params are scanned
+    // for secret material — keys AND values, recursively — before the
+    // definition is persisted. The error names the field path only;
+    // the suspected value is never echoed.
+    crate::secret_scan::scan_json(&params, &format!("{where_in}.{key}.params"))?;
     // A `relay.job.submit` step must name its capability here, at
     // authoring time — the same rule dispatch enforces in
     // `relay::submit_for_workflow` (issue #15: the two Step 14 seeds
@@ -567,24 +616,135 @@ fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
             )));
         }
     }
+    // Pinned catalogue action version (Phase 1): a string when
+    // present; the pin is checked against the Rust-owned catalogue
+    // by `validate_action_versions` (save path only — dispatch does
+    // not need it, v1 has one implementation per action).
+    let action_version = match obj.get("actionVersion") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() || s.len() > 32 {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' actionVersion must be 1-32 characters"
+                )));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(ApiError::validation(format!(
+                "Workflow {where_in} step '{key}' actionVersion must be a string"
+            )))
+        }
+    };
     Ok(StepDef {
         key: key.to_string(),
         action_type: action_type.to_string(),
         params,
         max_attempts,
+        action_version,
     })
 }
 
 /// Validate a `steps_json` value (bare array, or
 /// `{steps: [...], compensation: [...]}`) and return both lists.
 /// Duplicate step keys across steps+compensation are refused.
-fn validate_steps(steps_json: &Value) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+/// `strict_keys` is true only for canonical `molecule-flow/1`
+/// saves: the envelope (format + schemaVersion) is then required,
+/// keys must be strict, and the definition size/step caps apply.
+/// Dispatch-time and legacy validation pass false.
+fn validate_steps(
+    steps_json: &Value,
+    strict_keys: bool,
+) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+    if steps_json.to_string().len() > MAX_DEFINITION_BYTES {
+        return Err(ApiError::validation(format!(
+            "Workflow definition exceeds the {MAX_DEFINITION_BYTES}-byte size limit"
+        )));
+    }
     let (steps_v, comp_v) = match steps_json {
         Value::Array(_) => (steps_json.clone(), json!([])),
-        Value::Object(map) => (
-            map.get("steps").cloned().unwrap_or(json!([])),
-            map.get("compensation").cloned().unwrap_or(json!([])),
-        ),
+        Value::Object(map) => {
+            if strict_keys {
+                // Canonical envelope required (format + schemaVersion);
+                // catalogueVersion/description/inputs/variables/outputs
+                // are validated when present.
+                match map.get("format") {
+                    Some(Value::String(f)) if f == CANONICAL_FORMAT => {}
+                    Some(Value::String(other)) => {
+                        return Err(ApiError::validation(format!(
+                            "Workflow definition format '{other}' is not supported (expected '{CANONICAL_FORMAT}')"
+                        )))
+                    }
+                    Some(_) => {
+                        return Err(ApiError::validation(
+                            "Workflow definition format must be the string 'molecule-flow/1'",
+                        ))
+                    }
+                    None => {
+                        return Err(ApiError::validation(
+                            "Canonical workflow definition needs 'format': 'molecule-flow/1'",
+                        ))
+                    }
+                }
+                match map.get("schemaVersion").and_then(|v| v.as_i64()) {
+                    Some(CANONICAL_SCHEMA_VERSION) => {}
+                    Some(other) => {
+                        return Err(ApiError::validation(format!(
+                            "Workflow definition schemaVersion {other} is not supported (expected {CANONICAL_SCHEMA_VERSION})"
+                        )))
+                    }
+                    None => {
+                        return Err(ApiError::validation(
+                            "Canonical workflow definition needs 'schemaVersion': 1",
+                        ))
+                    }
+                }
+                if let Some(cv) = map.get("catalogueVersion") {
+                    match cv.as_i64() {
+                        Some(v) if v >= 1 => {}
+                        _ => {
+                            return Err(ApiError::validation(
+                                "Workflow definition catalogueVersion must be a positive integer",
+                            ))
+                        }
+                    }
+                }
+                if let Some(d) = map.get("description") {
+                    match d.as_str() {
+                        Some(s) if s.len() <= 1024 => {}
+                        Some(_) => {
+                            return Err(ApiError::validation(
+                                "Workflow definition description must be at most 1024 characters",
+                            ))
+                        }
+                        None => {
+                            return Err(ApiError::validation(
+                                "Workflow definition description must be a string",
+                            ))
+                        }
+                    }
+                }
+                for field in ["inputs", "variables", "outputs"] {
+                    if let Some(v) = map.get(field) {
+                        if !v.is_object() {
+                            return Err(ApiError::validation(format!(
+                                "Workflow definition '{field}' must be a JSON object"
+                            )));
+                        }
+                        // Envelope data is persisted with the
+                        // definition: scan it for secret material too.
+                        crate::secret_scan::scan_json(v, field)?;
+                    }
+                }
+                if let Some(d) = map.get("description") {
+                    crate::secret_scan::scan_json(d, "description")?;
+                }
+            }
+            (
+                map.get("steps").cloned().unwrap_or(json!([])),
+                map.get("compensation").cloned().unwrap_or(json!([])),
+            )
+        }
         _ => return Err(ApiError::validation(
             "Workflow steps must be a JSON array or an object {steps: [...], compensation: [...]}",
         )),
@@ -595,10 +755,15 @@ fn validate_steps(steps_json: &Value) -> Result<(Vec<StepDef>, Vec<StepDef>), Ap
     let comp_arr = comp_v
         .as_array()
         .ok_or_else(|| ApiError::validation("Workflow 'compensation' must be a JSON array"))?;
+    if steps_arr.len() + comp_arr.len() > MAX_DEFINITION_STEPS {
+        return Err(ApiError::validation(format!(
+            "Workflow definition exceeds the {MAX_DEFINITION_STEPS}-step limit (steps + compensation)"
+        )));
+    }
     let mut seen: Vec<String> = Vec::new();
     let mut steps = Vec::new();
     for s in steps_arr {
-        let def = validate_step(s, "steps")?;
+        let def = validate_step(s, "steps", strict_keys)?;
         if seen.contains(&def.key) {
             return Err(ApiError::validation(format!(
                 "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
@@ -610,7 +775,7 @@ fn validate_steps(steps_json: &Value) -> Result<(Vec<StepDef>, Vec<StepDef>), Ap
     }
     let mut comp = Vec::new();
     for s in comp_arr {
-        let def = validate_step(s, "compensation")?;
+        let def = validate_step(s, "compensation", strict_keys)?;
         if seen.contains(&def.key) {
             return Err(ApiError::validation(format!(
                 "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
@@ -620,31 +785,422 @@ fn validate_steps(steps_json: &Value) -> Result<(Vec<StepDef>, Vec<StepDef>), Ap
         seen.push(def.key.clone());
         comp.push(def);
     }
+    // Reference compatibility (D-2): every `{{steps.<key>.output}}`
+    // / `{{steps.<key>.item}}` reference must name a step key that
+    // exists in this definition. Other namespaces (trigger.*,
+    // inputs.*, vars.*, run.*, error.*) are data references that
+    // cannot be checked at save time and are left alone.
+    for s in steps.iter().chain(comp.iter()) {
+        for referenced in step_reference_keys(&s.params) {
+            if !seen.contains(&referenced) {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{}' references unknown step '{{{{steps.{referenced}.output}}}}' (no step with key '{referenced}' exists in this definition)",
+                    s.key
+                )));
+            }
+        }
+    }
     Ok((steps, comp))
+}
+
+/// Collect the step keys named by `{{steps.<key>.output}}` /
+/// `{{steps.<key>.item}}` references inside a JSON value, recursing
+/// into objects and arrays.
+/// NOTE (Phase 1): the v1 resolver (`resolve_value`) does not yet
+/// substitute step-output references at dispatch — they are
+/// validated now so definitions saved in v1 are already compatible
+/// with the Phase 2 interpreter, which will resolve them.
+fn step_reference_keys(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some(idx) = rest.find("{{steps.") {
+                    let after = &rest[idx + "{{steps.".len()..];
+                    let key: String = after
+                        .chars()
+                        .take_while(|c| *c != '.' && *c != '}' && !c.is_whitespace())
+                        .collect();
+                    if !key.is_empty() {
+                        out.push(key);
+                    }
+                    rest = after;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Rewrite `{{steps.<old>.output}}` / `{{steps.<old>.item}}`
+/// references after a step rename — the single reference-rewriting
+/// chokepoint (D-2). Pure function: walks the JSON value and rewrites
+/// every string that names a renamed step. Other namespaces are
+/// untouched.
+pub(crate) fn rewrite_step_references(
+    value: &Value,
+    renames: &std::collections::HashMap<String, String>,
+) -> Value {
+    match value {
+        Value::String(s) => {
+            let mut out = s.clone();
+            for (old, new) in renames {
+                let from = format!("{{{{steps.{old}.");
+                let to = format!("{{{{steps.{new}.");
+                out = out.replace(&from, &to);
+            }
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| rewrite_step_references(v, renames))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut new_map = serde_json::Map::new();
+            for (k, v) in map {
+                new_map.insert(k.clone(), rewrite_step_references(v, renames));
+            }
+            Value::Object(new_map)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Parse an already-validated `steps_json` string. Save-time
 /// validation is the authority; a stored row that fails to parse
 /// here is a corrupt definition and fails closed.
+/// Dispatch-time validation of historical definitions: strict keys
+/// are NOT enforced (grandfathered keys), but NEVER-list,
+/// secret-scan, relay-capability and reference checks still apply.
 fn parse_steps_json(steps_json: &str) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
     let v: Value = serde_json::from_str(steps_json)
         .map_err(|_| ApiError::validation("Stored workflow steps_json is not valid JSON"))?;
-    validate_steps(&v)
+    validate_steps(&v, false)
+}
+
+/// One step as the renderer receives it. `actionVersion` is
+/// included only when the step pins one (legacy steps omit it).
+fn step_def_json(s: &StepDef) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("key".to_string(), json!(s.key));
+    obj.insert("type".to_string(), json!(s.action_type));
+    obj.insert("params".to_string(), s.params.clone());
+    obj.insert("maxAttempts".to_string(), json!(s.max_attempts));
+    if let Some(v) = &s.action_version {
+        obj.insert("actionVersion".to_string(), json!(v));
+    }
+    Value::Object(obj)
 }
 
 fn definition_json(def: &WorkflowDefinition) -> Value {
     let trigger: Value = serde_json::from_str(&def.trigger_json).unwrap_or(json!({}));
     let steps_v: Value = serde_json::from_str(&def.steps_json).unwrap_or(json!({"steps": []}));
-    let (steps, comp) = validate_steps(&steps_v).unwrap_or_default();
-    json!({
+    let (steps, comp) = validate_steps(&steps_v, false).unwrap_or_default();
+    let mut out = json!({
         "id": def.id, "version": def.version, "name": def.name,
         "enabled": def.enabled,
+        "schemaVersion": def.schema_version,
         "triggerEventType": trigger.get("eventType").and_then(|v| v.as_str()).unwrap_or(""),
         "condition": trigger.get("condition").cloned().unwrap_or(Value::Null),
-        "steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(),
-        "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(),
+        "steps": steps.iter().map(step_def_json).collect::<Vec<_>>(),
+        "compensation": comp.iter().map(step_def_json).collect::<Vec<_>>(),
         "createdBy": def.created_by, "createdAt": def.created_at,
+    });
+    // Canonical rows carry their envelope: the renderer shows the
+    // stored format/schema/catalogue versions and the authored
+    // fields, which live on the row (created_by/created_at).
+    if def.schema_version == CANONICAL_SCHEMA_VERSION {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("format".to_string(), json!(CANONICAL_FORMAT));
+            if let Some(cv) = steps_v.get("catalogueVersion") {
+                obj.insert("catalogueVersion".to_string(), cv.clone());
+            }
+            for field in ["description", "inputs", "variables", "outputs"] {
+                if let Some(v) = steps_v.get(field) {
+                    obj.insert(field.to_string(), v.clone());
+                }
+            }
+            obj.insert("authoredBy".to_string(), json!(def.created_by));
+        }
+    }
+    out
+}
+
+/// Load the latest versioned workflow catalogue from SQLite
+/// (Automation Studio Phase 1, migration v24). The catalogue is
+/// Rust-owned data; the renderer consumes it via
+/// `workflow.catalog.get` and must never duplicate these lists.
+fn load_catalogue(conn: &Connection) -> Result<Value, ApiError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT catalogue_json FROM workflow_catalogue ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let raw = raw.ok_or_else(|| {
+        ApiError::unknown("Workflow catalogue is not seeded (migration v24 did not run)")
+    })?;
+    serde_json::from_str(&raw)
+        .map_err(|_| ApiError::unknown("Stored workflow catalogue is not valid JSON"))
+}
+
+fn current_catalogue_version(conn: &Connection) -> Result<i64, ApiError> {
+    let v: Option<i64> = conn
+        .query_row("SELECT MAX(version) FROM workflow_catalogue", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten();
+    v.ok_or_else(|| {
+        ApiError::unknown("Workflow catalogue is not seeded (migration v24 did not run)")
     })
+}
+
+/// Check pinned action versions against the Rust-owned catalogue
+/// (save path only). A pinned version the catalogue does not list
+/// for that action is refused; a canonical definition whose step
+/// does not pin a version is refused; a legacy step may omit the
+/// pin.
+fn validate_action_versions(
+    conn: &Connection,
+    steps: &[StepDef],
+    comp: &[StepDef],
+    canonical: bool,
+) -> Result<(), ApiError> {
+    let catalogue = load_catalogue(conn)?;
+    let actions = catalogue
+        .get("actions")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| ApiError::unknown("Stored workflow catalogue has no actions array"))?;
+    for s in steps.iter().chain(comp.iter()) {
+        let entry = actions
+            .iter()
+            .find(|a| a.get("type").and_then(|t| t.as_str()) == Some(s.action_type.as_str()));
+        let Some(entry) = entry else {
+            return Err(ApiError::unknown(format!(
+                "Workflow step '{}' uses action type '{}', which the workflow catalogue does not list (catalogue and engine disagree — refusing rather than saving a definition the catalogue cannot describe)",
+                s.key, s.action_type
+            )));
+        };
+        let versions: Vec<&str> = entry
+            .get("versions")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        match &s.action_version {
+            Some(pin) => {
+                if !versions.contains(&pin.as_str()) {
+                    return Err(ApiError::validation(format!(
+                        "Workflow step '{}' pins unknown action version '{pin}' for '{}' (known: {})",
+                        s.key,
+                        s.action_type,
+                        versions.join(", ")
+                    )));
+                }
+            }
+            None if canonical => {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{}' (canonical molecule-flow/1) must pin an actionVersion for '{}' (known: {})",
+                    s.key,
+                    s.action_type,
+                    versions.join(", ")
+                )));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// `workflow.catalog.get` — workflow:read. Returns the versioned
+/// Rust-owned catalogue: version, actions (with versions, display
+/// names, categories, descriptions, input/output schemas, required
+/// permissions, simulation behaviour), control steps, trigger types,
+/// NEVER list, expression operators, Relay capabilities.
+pub fn get_catalog(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let _ctx = engine.require_session(params, "workflow.catalog.get", Some(PERM_WORKFLOW_READ))?;
+    load_catalogue(&engine.conn)
+}
+
+/// Build the stored `steps_json` + schema version for a
+/// create/update save (Automation Studio Phase 1).
+///
+/// Canonical when the incoming steps object carries
+/// `format: "molecule-flow/1"` or the RPC params carry a top-level
+/// `format`. Canonical saves are validated strictly (envelope,
+/// strict keys, pinned action versions, caps, secret scan) and
+/// stored as the full envelope with `schemaVersion` 1; legacy saves
+/// keep the old `{steps, compensation}` shape with schema version 0.
+/// Top-level RPC fields (`description`, `inputs`, `variables`,
+/// `outputs`, `catalogueVersion`) fill envelope fields the steps
+/// object does not already carry.
+fn build_stored_definition(
+    conn: &Connection,
+    params: &Value,
+    steps_json: &Value,
+) -> Result<(String, i64), ApiError> {
+    let incoming_format = steps_json
+        .get("format")
+        .and_then(|v| v.as_str())
+        .or_else(|| params.get("format").and_then(|v| v.as_str()));
+    match incoming_format {
+        Some(CANONICAL_FORMAT) => {
+            // Assemble the envelope: steps-object fields win over
+            // top-level RPC fields.
+            let mut envelope = serde_json::Map::new();
+            envelope.insert("format".to_string(), json!(CANONICAL_FORMAT));
+            let schema_version = steps_json
+                .get("schemaVersion")
+                .and_then(|v| v.as_i64())
+                .or_else(|| params.get("schemaVersion").and_then(|v| v.as_i64()))
+                .unwrap_or(CANONICAL_SCHEMA_VERSION);
+            envelope.insert("schemaVersion".to_string(), json!(schema_version));
+            let current = current_catalogue_version(conn)?;
+            let catalogue_version = steps_json
+                .get("catalogueVersion")
+                .and_then(|v| v.as_i64())
+                .or_else(|| params.get("catalogueVersion").and_then(|v| v.as_i64()))
+                .unwrap_or(current);
+            if catalogue_version != current {
+                return Err(ApiError::validation(format!(
+                    "Workflow definition catalogueVersion {catalogue_version} is not known (current catalogue version is {current})"
+                )));
+            }
+            envelope.insert(
+                "catalogueVersion".to_string(),
+                json!(catalogue_version),
+            );
+            for field in ["description", "inputs", "variables", "outputs"] {
+                if let Some(v) = steps_json.get(field).or_else(|| params.get(field)) {
+                    envelope.insert(field.to_string(), v.clone());
+                }
+            }
+            let (steps, comp) = match steps_json {
+                Value::Array(_) => (steps_json.clone(), json!([])),
+                _ => (
+                    steps_json.get("steps").cloned().unwrap_or(json!([])),
+                    steps_json
+                        .get("compensation")
+                        .cloned()
+                        .unwrap_or(json!([])),
+                ),
+            };
+            envelope.insert("steps".to_string(), steps);
+            envelope.insert("compensation".to_string(), comp);
+            let envelope_v = Value::Object(envelope);
+            let (steps, comp) = validate_steps(&envelope_v, true)?;
+            validate_action_versions(conn, &steps, &comp, true)?;
+            Ok((envelope_v.to_string(), CANONICAL_SCHEMA_VERSION))
+        }
+        Some(other) => Err(ApiError::validation(format!(
+            "Workflow definition format '{other}' is not supported (expected '{CANONICAL_FORMAT}'; omit 'format' for a legacy definition)"
+        ))),
+        None => {
+            let (steps, comp) = validate_steps(steps_json, false)?;
+            validate_action_versions(conn, &steps, &comp, false)?;
+            let stored = json!({
+                "steps": steps.iter().map(step_def_json).collect::<Vec<_>>(),
+                "compensation": comp.iter().map(step_def_json).collect::<Vec<_>>(),
+            });
+            Ok((stored.to_string(), 0))
+        }
+    }
+}
+
+/// Apply `keyRenames` ({oldKey: newKey}) to a steps JSON value:
+/// rename the step keys in `steps`/`compensation` and rewrite every
+/// `{{steps.<old>.output}}` reference via the single chokepoint.
+/// A rename naming a key that does not exist is refused.
+fn apply_key_renames(
+    steps_json: &Value,
+    renames: &serde_json::Map<String, Value>,
+) -> Result<Value, ApiError> {
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (old, new_v) in renames {
+        let new = new_v.as_str().ok_or_else(|| {
+            ApiError::validation(format!(
+                "Workflow keyRenames value for '{old}' must be a string"
+            ))
+        })?;
+        if old == new {
+            continue;
+        }
+        map.insert(old.clone(), new.to_string());
+    }
+    if map.is_empty() {
+        return Ok(steps_json.clone());
+    }
+    // The renamed keys must exist.
+    let mut existing: Vec<String> = Vec::new();
+    let mut collect = |arr: &Vec<Value>| {
+        for s in arr {
+            if let Some(k) = s.get("key").and_then(|v| v.as_str()) {
+                existing.push(k.to_string());
+            }
+        }
+    };
+    if let Some(arr) = steps_json.as_array() {
+        collect(arr);
+    }
+    if let Some(arr) = steps_json.get("steps").and_then(|v| v.as_array()) {
+        collect(arr);
+    }
+    if let Some(arr) = steps_json.get("compensation").and_then(|v| v.as_array()) {
+        collect(arr);
+    }
+    for old in map.keys() {
+        if !existing.contains(old) {
+            return Err(ApiError::validation(format!(
+                "Workflow keyRenames names unknown step key '{old}' (no step with that key exists in this definition)"
+            )));
+        }
+    }
+    // Rename the keys, then rewrite references through the chokepoint.
+    let mut out = steps_json.clone();
+    let rename_in = |arr: &mut Vec<Value>| {
+        for s in arr.iter_mut() {
+            if let Some(obj) = s.as_object_mut() {
+                if let Some(Value::String(k)) = obj.get("key") {
+                    if let Some(new) = map.get(k) {
+                        obj.insert("key".to_string(), json!(new));
+                    }
+                }
+            }
+        }
+    };
+    match &mut out {
+        Value::Array(arr) => rename_in(arr),
+        Value::Object(map) => {
+            if let Some(Value::Array(arr)) = map.get_mut("steps") {
+                rename_in(arr);
+            }
+            if let Some(Value::Array(arr)) = map.get_mut("compensation") {
+                rename_in(arr);
+            }
+        }
+        _ => {}
+    }
+    Ok(rewrite_step_references(&out, &map))
 }
 
 fn load_definition_latest(conn: &Connection, id: &str) -> Result<WorkflowDefinition, ApiError> {
@@ -2582,9 +3138,18 @@ pub fn create_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
     }
     let trigger = params.get("trigger").cloned().unwrap_or(json!({}));
     validate_trigger_for_conn(&engine.conn, &trigger)?;
+    // keyRenames is an update-only concept (a new definition has no
+    // existing keys to rename).
+    if let Some(r) = params.get("keyRenames").and_then(|v| v.as_object()) {
+        if !r.is_empty() {
+            return Err(ApiError::validation(
+                "Workflow keyRenames applies to workflow.definition.update only (a new definition has no existing keys to rename)",
+            ));
+        }
+    }
     let steps_json = params.get("steps").cloned().unwrap_or(json!({"steps": []}));
-    let (steps, comp) = validate_steps(&steps_json)?;
-    let steps_stored = json!({"steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(), "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>()});
+    let (steps_stored, schema_version) =
+        build_stored_definition(&engine.conn, params, &steps_json)?;
     let enabled = params
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -2608,8 +3173,8 @@ pub fn create_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         engine
             .conn
             .execute(
-                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)"),
-                params![id_c, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored.to_string(), ctx.username, now],
+                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+                params![id_c, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored, ctx.username, now, schema_version],
             )
             .map_err(ApiError::from)?;
         emit_workflow_event_for(
@@ -2652,11 +3217,16 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         .cloned()
         .unwrap_or_else(|| serde_json::from_str(&current.trigger_json).unwrap_or(json!({})));
     validate_trigger_for_conn(&engine.conn, &trigger)?;
-    let steps_json: Value = params.get("steps").cloned().unwrap_or_else(|| {
+    let mut steps_json: Value = params.get("steps").cloned().unwrap_or_else(|| {
         serde_json::from_str(&current.steps_json).unwrap_or(json!({"steps": []}))
     });
-    let (steps, comp) = validate_steps(&steps_json)?;
-    let steps_stored = json!({"steps": steps.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>(), "compensation": comp.iter().map(|s| json!({"key": s.key, "type": s.action_type, "params": s.params, "maxAttempts": s.max_attempts})).collect::<Vec<_>>()});
+    // keyRenames (optional): rename step keys and rewrite every
+    // `{{steps.<old>.output}}` reference before validation.
+    if let Some(renames) = params.get("keyRenames").and_then(|v| v.as_object()) {
+        steps_json = apply_key_renames(&steps_json, renames)?;
+    }
+    let (steps_stored, schema_version) =
+        build_stored_definition(&engine.conn, params, &steps_json)?;
     let enabled = params
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -2667,8 +3237,8 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         engine
             .conn
             .execute(
-                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-                params![id, new_version, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored.to_string(), ctx.username, now],
+                &format!("INSERT INTO workflow_definitions({DEFINITION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+                params![id, new_version, name, if enabled { 1 } else { 0 }, trigger.to_string(), steps_stored, ctx.username, now, schema_version],
             )
             .map_err(ApiError::from)?;
         emit_workflow_event_for(
@@ -2726,7 +3296,7 @@ pub fn get_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError
     let mut stmt = engine
         .conn
         .prepare(
-            "SELECT version, enabled, created_by, created_at FROM workflow_definitions WHERE id = ?1 ORDER BY version ASC",
+            "SELECT version, enabled, created_by, created_at, schema_version FROM workflow_definitions WHERE id = ?1 ORDER BY version ASC",
         )
         .map_err(ApiError::from)?;
     let rows = stmt
@@ -2736,6 +3306,7 @@ pub fn get_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError
                 "enabled": r.get::<_, i64>(1)? != 0,
                 "createdBy": r.get::<_, String>(2)?,
                 "createdAt": r.get::<_, String>(3)?,
+                "schemaVersion": r.get::<_, i64>(4)?,
             }))
         })
         .map_err(ApiError::from)?;
@@ -3719,7 +4290,7 @@ mod tests {
         for (id, version, steps_json) in &rows {
             let parsed: Value = serde_json::from_str(steps_json).unwrap();
             assert!(
-                validate_steps(&parsed).is_ok(),
+                validate_steps(&parsed, false).is_ok(),
                 "seeded definition {id} v{version} must validate: {steps_json}"
             );
             let steps = parsed["steps"].as_array().unwrap();
@@ -3778,6 +4349,380 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- Automation Studio Phase 1 (issue #26) ---
+
+    fn canonical_steps() -> Value {
+        json!({
+            "format": "molecule-flow/1",
+            "schemaVersion": 1,
+            "description": "Phase 1 test definition",
+            "steps": [
+                {"key": "evaluate_sla", "type": "sla.evaluate", "actionVersion": "1.0.0", "params": {"entityType": "incident"}, "maxAttempts": 3},
+            ],
+            "compensation": [],
+        })
+    }
+
+    #[test]
+    fn catalogue_get_returns_versioned_catalogue() {
+        let f = Fixture::new();
+        let out = f.ok(
+            "workflow.catalog.get",
+            json!({"sessionId": "tok-alice-admin"}),
+        );
+        assert_eq!(out["format"], json!("molecule-catalogue/1"));
+        assert_eq!(out["catalogueVersion"], json!(1));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 13);
+        assert_eq!(out["neverList"].as_array().unwrap().len(), 13);
+        assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 9);
+        assert_eq!(
+            out["relayCapabilities"],
+            json!([
+                "inventory.collect",
+                "config.fetch",
+                "config.backup",
+                "precheck.run"
+            ])
+        );
+        // Every engine-supported action is in the catalogue, and the
+        // catalogue lists no action the engine does not support.
+        let mut types: Vec<&str> = out["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.get("type").and_then(|t| t.as_str()))
+            .collect();
+        types.sort();
+        let mut engine_types = SUPPORTED_ACTION_TYPES.to_vec();
+        engine_types.sort();
+        assert_eq!(types, engine_types);
+        let mut never: Vec<&str> = out["neverList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n.get("type").and_then(|t| t.as_str()))
+            .collect();
+        never.sort();
+        let mut engine_never = NEVER_ACTION_TYPES.to_vec();
+        engine_never.sort();
+        assert_eq!(never, engine_never);
+    }
+
+    #[test]
+    fn canonical_definition_saves_with_schema_version_1() {
+        let f = Fixture::new();
+        let out = f.ok(
+            "workflow.definition.create",
+            def_params("wf-p1-canonical", "itsm.change.approved", canonical_steps()),
+        );
+        assert_eq!(out["schemaVersion"], json!(1));
+        assert_eq!(out["format"], json!("molecule-flow/1"));
+        assert_eq!(out["catalogueVersion"], json!(1));
+        assert_eq!(out["description"], json!("Phase 1 test definition"));
+        assert_eq!(out["authoredBy"], json!("alice-admin"));
+        assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
+        let sv: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT schema_version FROM workflow_definitions WHERE id = 'wf-p1-canonical'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sv, 1);
+    }
+
+    #[test]
+    fn canonical_definition_refuses_kebab_case_keys() {
+        let f = Fixture::new();
+        let mut steps = canonical_steps();
+        steps["steps"][0]["key"] = json!("evaluate-sla");
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-p1-kebab", "itsm.change.approved", steps),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("must match"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn canonical_definition_requires_pinned_action_version() {
+        let f = Fixture::new();
+        // No pin at all.
+        let mut steps = canonical_steps();
+        steps["steps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("actionVersion");
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-p1-nopin", "itsm.change.approved", steps.clone()),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("must pin an actionVersion"),
+            "unexpected error: {}",
+            err.message
+        );
+        // Unknown pinned version.
+        steps["steps"][0]["actionVersion"] = json!("9.9.9");
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-p1-badpin", "itsm.change.approved", steps),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("unknown action version"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn canonical_definition_refuses_unknown_format_and_catalogue() {
+        let f = Fixture::new();
+        let mut steps = canonical_steps();
+        steps["format"] = json!("molecule-flow/99");
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-p1-badfmt", "itsm.change.approved", steps),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("not supported"),
+            "unexpected error: {}",
+            err.message
+        );
+        let mut steps = canonical_steps();
+        steps["catalogueVersion"] = json!(99);
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-p1-badcat", "itsm.change.approved", steps),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("catalogueVersion 99 is not known"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn legacy_definition_grandfathered_keys_and_schema_version_0() {
+        let f = Fixture::new();
+        let out = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-legacy",
+                "itsm.change.approved",
+                json!({
+                    "steps": [
+                        {"key": "evaluate-sla", "type": "sla.evaluate", "params": {"entityType": "incident"}, "maxAttempts": 3},
+                    ],
+                    "compensation": [],
+                }),
+            ),
+        );
+        assert_eq!(out["schemaVersion"], json!(0));
+        assert!(out.get("format").is_none());
+        let sv: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT schema_version FROM workflow_definitions WHERE id = 'wf-p1-legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sv, 0);
+    }
+
+    #[test]
+    fn secret_in_step_params_refused_without_echo() {
+        let f = Fixture::new();
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----";
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-p1-secret",
+                    "itsm.change.approved",
+                    json!({
+                        "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"note": pem}, "maxAttempts": 3}],
+                        "compensation": [],
+                    }),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            !err.message.contains("MIIEvgIBADANBgkqhkiG9w0BAQEFAASC"),
+            "error echoed the secret value: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("steps.evaluate_sla.params.note"),
+            "error must name the field path: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn secret_reference_form_saves_but_secret_named_key_refused() {
+        let f = Fixture::new();
+        // Sanctioned reference under an innocent key saves.
+        let out = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-ref",
+                "itsm.change.approved",
+                json!({
+                    "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"credential": {"$secretRef": "db-password"}}, "maxAttempts": 3}],
+                    "compensation": [],
+                }),
+            ),
+        );
+        assert_eq!(out["id"], json!("wf-p1-ref"));
+        // A secret-named key is refused even when its value is a reference.
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-p1-refkey",
+                    "itsm.change.approved",
+                    json!({
+                        "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"password": {"$secretRef": "db-password"}}, "maxAttempts": 3}],
+                        "compensation": [],
+                    }),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("password"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn dangling_step_reference_refused() {
+        let f = Fixture::new();
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-p1-dangle",
+                    "itsm.change.approved",
+                    json!({
+                        "steps": [
+                            {"key": "notify", "type": "notification.send", "params": {"to": ["{{steps.missing_step.output}}"]}, "maxAttempts": 3},
+                        ],
+                        "compensation": [],
+                    }),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("missing_step"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn key_rename_rewrites_references() {
+        let f = Fixture::new();
+        f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-rename",
+                "itsm.change.approved",
+                json!({
+                    "steps": [
+                        {"key": "check", "type": "sla.evaluate", "params": {"entityType": "incident"}, "maxAttempts": 3},
+                        {"key": "notify", "type": "notification.send", "params": {"to": ["{{steps.check.output}}"]}, "maxAttempts": 3},
+                    ],
+                    "compensation": [],
+                }),
+            ),
+        );
+        let out = f.ok(
+            "workflow.definition.update",
+            json!({
+                "sessionId": "tok-alice-admin",
+                "id": "wf-p1-rename",
+                "keyRenames": {"check": "check_sla"},
+            }),
+        );
+        assert_eq!(out["version"], json!(2));
+        assert_eq!(out["steps"][0]["key"], json!("check_sla"));
+        assert_eq!(
+            out["steps"][1]["params"]["to"][0],
+            json!("{{steps.check_sla.output}}")
+        );
+        // Renaming a key that does not exist is refused.
+        let err = f
+            .call(
+                "workflow.definition.update",
+                json!({
+                    "sessionId": "tok-alice-admin",
+                    "id": "wf-p1-rename",
+                    "keyRenames": {"nope": "renamed"},
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("unknown step key 'nope'"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn audit_boundary_rejects_secret_and_oversize_reasons() {
+        let f = Fixture::new();
+        let before: i64 = f
+            .engine
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+            .unwrap();
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----";
+        let _ = f
+            .engine
+            .audit("alice-admin", "test.action", "res", "success", pem)
+            .unwrap_err();
+        let after: i64 = f
+            .engine
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after, "rejected audit row must not be persisted");
+        let long = "x".repeat(5000);
+        assert!(f
+            .engine
+            .audit("alice-admin", "test.action", "res", "success", &long)
+            .is_err());
+        // A normal audit still writes.
+        f.engine
+            .audit("alice-admin", "test.action", "res", "success", "ok")
+            .unwrap();
+        let after2: i64 = f
+            .engine
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after2, before + 1);
     }
 
     #[test]

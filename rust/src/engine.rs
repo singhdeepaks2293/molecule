@@ -572,6 +572,14 @@ impl Engine {
         result: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
+        // BLOCKER-2 (Automation Studio Phase 1): fail-closed validation
+        // boundary. Hash-chained rows must never carry credentials and
+        // must never be rewritten, so unsafe content is REJECTED here,
+        // before persistence — never redacted after the fact. Callers
+        // that ignore this Result drop the row; the secret is still
+        // never persisted, which is the security property that matters.
+        crate::secret_scan::validate_audit_content(actor, action, resource, result, reason)
+            .map_err(EngineError::from)?;
         let prev_hash: String = self
             .conn
             .query_row(

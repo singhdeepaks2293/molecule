@@ -321,6 +321,8 @@ pub fn is_known_method(method: &str) -> bool {
             | "workflow.definition.get"
             | "workflow.definition.enable"
             | "workflow.definition.disable"
+            // ----- Automation Studio Phase 1 (issue #26): Rust-owned catalogue -----
+            | "workflow.catalog.get"
             | "workflow.start"
             | "workflow.signal"
             | "workflow.cancel"
@@ -951,6 +953,8 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "workflow.definition.get" => crate::workflow::get_definition(engine, params),
         "workflow.definition.enable" => crate::workflow::enable_definition(engine, params),
         "workflow.definition.disable" => crate::workflow::disable_definition(engine, params),
+        // Automation Studio Phase 1 (issue #26): Rust-owned catalogue.
+        "workflow.catalog.get" => crate::workflow::get_catalog(engine, params),
         "workflow.start" => crate::workflow::WorkflowService::new(engine).start(params),
         "workflow.signal" => crate::workflow::WorkflowService::new(engine).signal(params),
         "workflow.cancel" => crate::workflow::WorkflowService::new(engine).cancel(params),

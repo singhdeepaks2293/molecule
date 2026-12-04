@@ -9,7 +9,7 @@
  * start + signal + cancel happy path; idempotent re-start (same
  * trigger event id returns duplicate:true, one instance);
  * wait.timer via workflow.processTimers; the NEVER list
- * (approve / verify / secrets.read refused PERMISSION_DENIED at
+ * (approve / verify / secret.read refused PERMISSION_DENIED at
  * save time); relay.job.submit dispatch validation (Step 16: the
  * Step 14 RELAY_NOT_IMPLEMENTED refusal is gone — the step now
  * attempts a real submit, and this fixture's step params carry no
@@ -260,7 +260,7 @@ try {
   for (const [id, action] of [
     ["wf-bad-approve", "itsm.change.approve"],
     ["wf-bad-verify", "itsm.change.verify"],
-    ["wf-bad-secret", "secrets.read"],
+    ["wf-bad-secret", "secret.read"],
   ]) {
     const bad = await engA.api("workflow.definition.create", {
       sessionId: admin, id, name: `Bad ${action}`,
@@ -269,6 +269,48 @@ try {
     });
     ok(`NEVER list: ${action} refused at save time`, !bad.ok && bad.code === "PERMISSION_DENIED", `${bad.code ?? ""} ${bad.message ?? ""}`);
   }
+
+  // --- Automation Studio Phase 1 (issue #26): Rust-owned catalogue
+  // + canonical definitions + secret safety ---
+  const cat = await engA.api("workflow.catalog.get", { sessionId: admin });
+  ok("workflow.catalog.get returns catalogue v1", cat.ok && cat.data?.catalogueVersion === 1, cat.message ?? "");
+  ok("catalogue lists 13 actions", cat.ok && cat.data?.actions?.length === 13, `${cat.data?.actions?.length ?? "?"} actions`);
+  ok("catalogue lists 13 NEVER entries", cat.ok && cat.data?.neverList?.length === 13, `${cat.data?.neverList?.length ?? "?"} entries`);
+  ok("catalogue lists 9 expression operators", cat.ok && cat.data?.expressionOperators?.length === 9, `${cat.data?.expressionOperators?.length ?? "?"} operators`);
+  const canon = await engA.api("workflow.definition.create", {
+    sessionId: admin, id: "wf-p1-canonical", name: "Phase 1 canonical",
+    trigger: { eventType: "itsm.incident.created", condition: null },
+    steps: {
+      format: "molecule-flow/1", schemaVersion: 1, description: "Phase 1 smoke",
+      steps: [{ key: "evaluate_sla", type: "sla.evaluate", actionVersion: "1.0.0", params: { entityType: "incident" }, maxAttempts: 3 }],
+      compensation: [],
+    },
+  });
+  ok("canonical molecule-flow/1 definition saves with schemaVersion 1", canon.ok && canon.data?.schemaVersion === 1, canon.message ?? "");
+  ok("canonical definition reports its catalogue version", canon.ok && canon.data?.catalogueVersion === 1, `${canon.data?.catalogueVersion ?? "?"}`);
+  const canonBadKey = await engA.api("workflow.definition.create", {
+    sessionId: admin, id: "wf-p1-badkey", name: "Phase 1 bad key",
+    trigger: { eventType: "itsm.incident.created", condition: null },
+    steps: {
+      format: "molecule-flow/1", schemaVersion: 1,
+      steps: [{ key: "evaluate-sla", type: "sla.evaluate", actionVersion: "1.0.0", params: {}, maxAttempts: 3 }],
+      compensation: [],
+    },
+  });
+  ok("canonical definition refuses kebab-case step keys", !canonBadKey.ok && (canonBadKey.message ?? "").includes("must match"), canonBadKey.message ?? "");
+  const legacy = await engA.api("workflow.definition.create", {
+    sessionId: admin, id: "wf-p1-legacy", name: "Phase 1 legacy",
+    trigger: { eventType: "itsm.incident.created", condition: null },
+    steps: [{ key: "evaluate-sla", type: "sla.evaluate", params: { entityType: "incident" }, maxAttempts: 3 }],
+  });
+  ok("legacy definition keeps grandfathered keys with schemaVersion 0", legacy.ok && legacy.data?.schemaVersion === 0, legacy.message ?? "");
+  const secretDef = await engA.api("workflow.definition.create", {
+    sessionId: admin, id: "wf-p1-secret", name: "Phase 1 secret",
+    trigger: { eventType: "itsm.incident.created", condition: null },
+    steps: [{ key: "evaluate_sla", type: "sla.evaluate", params: { note: "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----" }, maxAttempts: 3 }],
+  });
+  ok("secret material in step params is refused", !secretDef.ok, secretDef.message ?? "");
+  ok("secret refusal does not echo the suspected value", !secretDef.ok && !(secretDef.message ?? "").includes("MIIEvgIBADANBgkqhkiG9w0BAQEFAASC"), secretDef.message ?? "");
 
   // --- Relay honest refusal with a valid delegation ---
   const ch = await engA.api("itsm.change.create", fullChangeParams(op));

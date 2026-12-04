@@ -252,6 +252,7 @@ const METHOD_MAP: Record<
   getStatus: "app.getStatus",
   getSyncRun: "integration.sync.getRun",
   getTacacsConfig: "aaa.tacacs.getConfig",
+  getWorkflowCatalog: "workflow.catalog.get",
   getWorkflowDefinition: "workflow.definition.get",
   getWorkflowInstance: "workflow.getInstance",
   importOpenApi: "integration.generic.importOpenApi",

@@ -172,6 +172,7 @@ import type {
   IntelUseCaseThresholds,
   IntelProvider,
   IntelStatus,
+  WorkflowCatalog,
   WorkflowDefinition,
   WorkflowDelegation,
   WorkflowInstance,
@@ -708,6 +709,10 @@ const api: MoleculeApi = {
     invoke<WorkflowProcessTimersResult>("workflow.processTimers", { ...req }),
   checkWorkflowStep: (req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }) =>
     invoke<WorkflowInstance>("workflow.checkStep", { ...req }),
+  // ----- Automation Studio Phase 1 (issue #26): Rust-owned
+  // workflow catalogue (migration v24). -----
+  getWorkflowCatalog: (req: { sessionId: string }) =>
+    invoke<WorkflowCatalog>("workflow.catalog.get", { ...req }),
   // ----- ITSM Step 16: local Relay (pass-throughs only; the Rust
   // engine is the sole authority — see src/shared/ipc.ts). -----
   getRelayHealth: (req: { sessionId: string }) =>

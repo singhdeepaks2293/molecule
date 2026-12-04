@@ -36,6 +36,7 @@ import {
 } from "../lib/step14";
 import type {
   ApiError,
+  WorkflowCatalog,
   WorkflowInstance,
   WorkflowInstanceDetail,
 } from "../../shared/ipc";
@@ -61,10 +62,11 @@ import type { Step5Event } from "../lib/step5";
  *   refuses while a step is in `state-check`: never a blind
  *   re-execute. The operator must inspect the uncertain step and
  *   record what actually happened.
- * - A `relay.job.submit` step shows "Relay not implemented — no
- *   real Relay yet (Step 15+)" and never renders execution
- *   evidence; an instance that failed on one shows the
- *   `RELAY_NOT_IMPLEMENTED` reason, not a success.
+ * - A `relay.job.submit` step runs for real against the Relay
+ *   (Step 16) under a human delegation; an instance that failed on
+ *   one shows the job's failure code, not a success. Action labels
+ *   and capability notes come from the Rust-owned catalogue
+ *   (`workflow.catalog.get`, migration v24).
  * - Delegation is shown wherever a relay step exists, with the
  *   fail-closed meaning: absent, mismatched, expired, or
  *   suspended/revoked executor refuses the step.
@@ -313,6 +315,7 @@ export function WorkflowInstancesPage() {
   const [instances, setInstances] = useState<WorkflowInstance[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  const [catalogue, setCatalogue] = useState<WorkflowCatalog | null>(null);
   const [detail, setDetail] = useState<WorkflowInstanceDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -374,6 +377,15 @@ export function WorkflowInstancesPage() {
   useEffect(() => {
     if (!canRead) return;
     void load();
+    void getApi()
+      .getWorkflowCatalog()
+      .then((res) => {
+        if (res.ok) setCatalogue(res.data);
+      })
+      .catch(() => {
+        // Labels/notes fall back to the raw type string; the engine
+        // remains authoritative.
+      });
   }, [canRead, load]);
 
   // Deep link: ?instanceId= opens the detail on mount / navigation.
@@ -725,11 +737,11 @@ export function WorkflowInstancesPage() {
               <ol>
                 {detail.steps.map((row) => {
                   const type = stepTypeByKey.get(row.stepKey) ?? "";
-                  const note = type ? actionCapabilityNote(type) : null;
+                  const note = type ? actionCapabilityNote(type, catalogue) : null;
                   return (
                     <li key={row.id} style={{ marginBottom: 12 }}>
                       <code>{row.stepKey}</code>
-                      {type ? ` — ${actionTypeLabel(type)} ` : ""}—{" "}
+                      {type ? ` — ${actionTypeLabel(type, catalogue)} ` : ""}—{" "}
                       <Badge tone={stepTone(row.status)}>{stepStatusLabel(row.status)}</Badge>{" "}
                       (attempt {row.attempt}/{row.maxAttempts})
                       {row.errorCode ? (

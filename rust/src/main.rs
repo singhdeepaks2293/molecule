@@ -26,6 +26,7 @@ mod kafka;
 mod migrations;
 mod relay;
 mod search;
+mod secret_scan;
 mod workflow;
 
 use std::{

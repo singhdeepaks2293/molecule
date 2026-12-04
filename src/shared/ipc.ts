@@ -982,7 +982,7 @@ export type MoleculeMethod =
   | "intel.changerisk.gate.list"
   | "intel.changerisk.gate.get"
   // ITSM Step 14 — workflow engine foundation (migration v16,
-  // rust/src/workflow.rs). 15 methods, additive under apiVersion
+  // rust/src/workflow.rs). 16 methods, additive under apiVersion
   // "1". `workflow:read` (Admin/Operator/Read-Only) reads
   // definitions and instances; `workflow:manage` (Admin only)
   // creates/updates/enables/disables definitions and starts,
@@ -994,6 +994,7 @@ export type MoleculeMethod =
   | "workflow.definition.get"
   | "workflow.definition.enable"
   | "workflow.definition.disable"
+  | "workflow.catalog.get"
   | "workflow.start"
   | "workflow.signal"
   | "workflow.cancel"
@@ -1350,8 +1351,8 @@ export interface MoleculeApi {
   // is `completed` | `failed` | `retry` — the only way past
   // `state-check`; `workflow.advance` refuses while a step is in
   // `state-check`. -----
-  createWorkflowDefinition(req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition>>;
-  updateWorkflowDefinition(req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition>>;
+  createWorkflowDefinition(req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }> | { format: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; outputs?: Record<string, unknown> }; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; enabled?: boolean; format?: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; outputs?: Record<string, unknown> }): Promise<ApiResult<WorkflowDefinition>>;
+  updateWorkflowDefinition(req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }> | { format: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; outputs?: Record<string, unknown> }; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; enabled?: boolean; keyRenames?: Record<string, string>; format?: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; outputs?: Record<string, unknown> }): Promise<ApiResult<WorkflowDefinition>>;
   listWorkflowDefinitions(req: { sessionId: string; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<WorkflowDefinition>>;
   enableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
@@ -1365,6 +1366,10 @@ export interface MoleculeApi {
   advanceWorkflow(req: { sessionId: string; instanceId: string }): Promise<ApiResult<WorkflowInstance>>;
   processWorkflowTimers(req: { sessionId: string; limit?: number }): Promise<ApiResult<WorkflowProcessTimersResult>>;
   checkWorkflowStep(req: { sessionId: string; instanceId: string; stepKey: string; outcome: "completed" | "failed" | "retry"; note?: string }): Promise<ApiResult<WorkflowInstance>>;
+  // ----- Automation Studio Phase 1 (issue #26): Rust-owned
+  // workflow catalogue (migration v24). The renderer consumes it
+  // via this method and must never duplicate these lists. -----
+  getWorkflowCatalog(req: { sessionId: string }): Promise<ApiResult<WorkflowCatalog>>;
   // ----- ITSM Step 16: local Relay (migration v18; Relay Design
   // §6.2 PROPOSED methods + permissions). The engine is the sole
   // authority; the UI only calls these through getApi() and shows
@@ -3227,22 +3232,37 @@ export interface IntelGateVerdict {
 // ---------------------------------------------------------------------------
 
 /** One step as declared in a workflow definition. `params` is the
- *  step's raw JSON params object. */
+ *  step's raw JSON params object. `actionVersion` is the pinned
+ *  catalogue action version (canonical `molecule-flow/1`
+ *  definitions only; legacy steps omit it). */
 export interface WorkflowDefinitionStep {
   key: string;
   type: string;
   params: Record<string, unknown>;
   maxAttempts: number;
+  actionVersion?: string;
 }
 
 /** One workflow definition (latest version per id from
  *  `workflow.definition.list`; `workflow.definition.get` adds
- *  `versions`). `condition` is the trigger condition JSON, or null. */
+ *  `versions`). `condition` is the trigger condition JSON, or null.
+ *  `schemaVersion` is 0 for legacy definitions and 1 for canonical
+ *  `molecule-flow/1` definitions; the `format` / `catalogueVersion`
+ *  / `description` / `inputs` / `variables` / `outputs` /
+ *  `authoredBy` fields are present only on canonical rows. */
 export interface WorkflowDefinition {
   id: string;
   version: number;
   name: string;
   enabled: boolean;
+  schemaVersion: number;
+  format?: string;
+  catalogueVersion?: number;
+  description?: string;
+  inputs?: Record<string, unknown>;
+  variables?: Record<string, unknown>;
+  outputs?: Record<string, unknown>;
+  authoredBy?: string;
   triggerEventType: string;
   condition: Record<string, unknown> | null;
   steps: WorkflowDefinitionStep[];
@@ -3257,6 +3277,62 @@ export interface WorkflowDefinitionVersion {
   enabled: boolean;
   createdBy: string;
   createdAt: string;
+  schemaVersion: number;
+}
+
+/** The Rust-owned workflow catalogue (Automation Studio Phase 1,
+ *  migration v24), as returned by `workflow.catalog.get`. The
+ *  renderer consumes it and must never duplicate these lists. */
+export interface WorkflowCatalogAction {
+  type: string;
+  version: string;
+  versions: string[];
+  displayName: string;
+  category: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  requiredPermissions: string[];
+  requiresDelegation: boolean;
+  supported: boolean;
+  supportNote: string | null;
+  simulation: { supported: boolean; note: string };
+}
+
+export interface WorkflowCatalogNeverEntry {
+  type: string;
+  reason: string;
+}
+
+export interface WorkflowCatalogControlStep {
+  type: string;
+  displayName: string;
+  description: string;
+}
+
+export interface WorkflowCatalogTriggerType {
+  type: string;
+  supported: boolean;
+  description?: string;
+  note?: string;
+}
+
+export interface WorkflowCatalogOperator {
+  name: string;
+  symbol: string;
+  description: string;
+}
+
+export interface WorkflowCatalog {
+  format: string;
+  catalogueVersion: number;
+  notes: string[];
+  actions: WorkflowCatalogAction[];
+  neverList: WorkflowCatalogNeverEntry[];
+  controlSteps: WorkflowCatalogControlStep[];
+  triggerTypes: WorkflowCatalogTriggerType[];
+  expressionOperators: WorkflowCatalogOperator[];
+  relayCapabilities: string[];
 }
 
 /** A delegation recorded on an instance at `workflow.start` time:
