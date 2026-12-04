@@ -1,6 +1,6 @@
 # Gate 1 — State Machines
 
-> **Gate 1 Revision 7 (R7) — Windows transport technical completion (CreatePipe inheritance correction, bounded token-read policy, failure table) + metadata corrections, 2026-12-04.**
+> **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision. R7 makes no commit or push unless separately authorized.
@@ -21,23 +21,30 @@
 > committed and pushed 2026-12-04; full SHA
 > `3a504c0934f72753f4ea57a216de85a79770e21a`, verified against `git log`
 > and `git ls-remote origin main` at R7 start).
-> Current inspection HEAD: `3a504c0`, branch `main`, schema v24, working
-> tree at R7 start: clean (`git status --short` empty at R7 start,
-> verified 2026-12-04; the R7 revisions are uncommitted working-tree
-> changes to the five Gate 1 `.md` files only at the time of writing —
-> see the header and doc E §6 R7 verification). R7 makes no commit or
+> R7 revision commit: `54239a9` ("Automation Studio Gate 1 Revision 7",
+> committed and pushed 2026-12-04; full SHA
+> `54239a9bc387a70941d867f2380d947ead18dd29`, verified against `git log`
+> and `git ls-remote origin main` at R8 start).
+> Current inspection HEAD: `54239a9`, branch `main`, schema v24, working
+> tree at R8 start: clean (`git status --short` empty at R8 start,
+> verified 2026-12-05; the R7 revisions are committed as `54239a9` and pushed 2026-12-04 —
+> see the header and doc E §6 R8 verification). R8 makes no commit or
 > push unless separately authorized.
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `3a504c0` — the
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `54239a9` — the
 > range contains only documentation commits (verified by
-> `git log e4f0f99..3a504c0`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
-> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`), so the file:line evidence stands.
+> `git log e4f0f99..54239a9`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`, `54239a9`), so the file:line evidence stands.
 > The R4 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R4 was committed as
 > `08435a3` and pushed 2026-12-04. The R5 claim that the five documents
 > were "uncommitted working-tree changes" with "no commit or push" is
 > likewise corrected here: R5 was committed as `8542131` and pushed
 > 2026-12-04. The R5 revisions in this file are committed at `8542131`.
+> The R7 claim that the five documents were "uncommitted working-tree changes"
+> with "no commit or push" is likewise corrected here: R7 was committed as
+> `54239a9` and pushed 2026-12-04. The R7 revisions in this file are committed at
+> `54239a9`.
 >
 > Verified-vs-proposed: behaviour marked "Today" was verified in the code
 > at `e4f0f99` (no engine code changed between `e4f0f99` and `1598b64` —
@@ -86,6 +93,8 @@
 > **R6 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R6 does not approve Gate 1. (1) Metadata: inspection HEAD `e580460`, R5 committed as `8542131` and pushed 2026-12-04 (the R5 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) Windows transport summary (§7): the handle value is passed as the first stdin line `HANDLE:<value>` before the JSON-RPC stream, the parent closes `hWrite` immediately after writing, `CreatePipe` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` — the exact contract is in doc A §7.1 (R6); the R5 "startup parameter" deferral is withdrawn.
 
 **R7 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R7 does not approve Gate 1. (1) Metadata: inspection HEAD `3a504c0`, R6 committed as `3a504c0` and pushed 2026-12-04 (the R6 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) Windows transport summary (§7): `CreatePipe` makes both ends inheritable initially — main clears `HANDLE_FLAG_INHERIT` on the write handle with `SetHandleInformation`, aborting on failure (R7); the engine validates the handle type (`GetFileType` → `FILE_TYPE_PIPE`) and verifies EOF within the bounded token-read policy (5 s, `TOKEN_READ_TIMEOUT`); the full contract is in doc A §7.1 (R7). (3) New open decision OD-22 (unexpected inherited handle: abort vs warn) is recorded in doc E.
+
+**R8 correction record (this document, 2026-12-05).** Design only — no implementation is authorized, and R8 does not approve Gate 1. (1) Metadata: inspection HEAD `54239a9`, R7 committed as `54239a9` and pushed 2026-12-04 (the R7 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) Windows transport summary (§7): overlapped I/O withdrawn — the token read is done on a dedicated reader thread with `WaitForSingleObject` and the full cancellation contract (R8); the allowlist is completed to `{ hStdInput, hStdOutput, hStdError, hRead }` with an exact per-handle inheritance table — stdio handles must be BOTH listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES` (R8); the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock (R8); the bootstrap parser must not consume NDJSON bytes (R8); OD-22 detection is parent-side (R8); the full contract is in doc A §7.1 (R8).
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -604,7 +613,7 @@ code is Electron's 30 s `app.ping` heartbeat, which never calls
 `processTimers`. The maintenance tick is therefore NEW, not a description
 of current behaviour.)
 
-**Maintenance token transport (R4, corrected R5 — Correction A, exact Windows contract specified in R6;
+**Maintenance token transport (R4, corrected R5 — Correction A, exact Windows contract specified in R6, transport corrections in R7 and R8;
 D-R4-2; OD-21, APPROVED in R5).** The v1 transport is an INHERITED PIPE.
 Environment-variable transport is REJECTED for the token. **POSIX
 lifecycle (full contract: doc A §7.1):** (1) Electron main generates
@@ -616,7 +625,9 @@ spawn configuration; (4) main writes exactly 32 bytes, exactly once;
 read-end copy after spawn; (6) the engine reads fd 3 in a loop until
 exactly 32 bytes are accumulated — short/interrupted reads retried,
 end-of-file expected after the 32nd byte (bounded in time, R7: whole
-sequence 5 s — expiry aborts startup with `TOKEN_READ_TIMEOUT`), any extra
+sequence 5 s; R8: the 5 s bound covers the WHOLE handshake — 32-byte
+token + EOF — one deadline, monotonic clock; expiry aborts startup with
+`TOKEN_READ_TIMEOUT`), any extra
 byte is a
 malformed / duplicate delivery; (7) the engine closes fd 3
 immediately after reading, before spawning any child and before
@@ -634,19 +645,28 @@ automatically equivalent to a POSIX file descriptor — handle values
 are process-local, inheritance is opt-in per handle, and none of the
 POSIX fd numbering (fd 3) applies. Main creates a dedicated anonymous
 pipe (`CreatePipe` makes both ends inheritable initially; main clears
-`HANDLE_FLAG_INHERIT` on the write handle with
+`HANDLE_FLAG_INHERIT` on the token pipe's write handle with
 `SetHandleInformation`, aborting on failure — R7 — so only the read
-end remains inheritable); creates the
-engine with an explicit inherit list naming exactly that handle
-(`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` via `STARTUPINFOEX`), so
-unrelated handles are not inherited; passes the handle value to the
+end remains inheritable; R8 precision: only the TOKEN pipe's write end
+is cleared — the child's stdout/stderr handles ARE the write ends of
+the parent's stdout/stderr pipes and MUST be inherited, per-handle
+table in doc A §7.1 step 2); creates the
+engine with an explicit inherit list `{ hStdInput, hStdOutput, hStdError, hRead }`
+(`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` via `STARTUPINFOEX` — R8: stdio
+handles must be BOTH listed AND assigned via `STARTUPINFO` with
+`STARTF_USESTDHANDLES`; the list is the complete inheritance boundary),
+so unrelated handles are not inherited; passes the handle value to the
 Rust engine as the first line of the child's stdin (`HANDLE:<value>`,
 before the JSON-RPC stream — R6 exact contract; the R5 "startup
 parameter" deferral is withdrawn — never token bytes, never in argv or
 the environment); the engine validates the handle type (`GetFileType`
-→ `FILE_TYPE_PIPE`, R7), reads exactly 32 bytes, verifies EOF within
-the bounded policy (R7: whole sequence 5 s; expiry →
-`TOKEN_READ_TIMEOUT`),
+→ `FILE_TYPE_PIPE`, R7), reads the `HANDLE:` line, then exactly 32 bytes,
+verifies EOF within the bounded policy (R7: whole sequence 5 s; R8: the
+5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF —
+one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`; the read
+is done on a dedicated reader thread with `WaitForSingleObject` and the
+full cancellation contract — overlapped I/O withdrawn, R8; the bootstrap
+parser must not consume NDJSON bytes, R8),
 closes the handle immediately after reading (before any spawn or RPC),
 spawns relay workers with inheritance disabled for the token handle,
 fails closed on a missing/invalid/truncated/unreadable handle, and

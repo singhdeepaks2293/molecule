@@ -2,7 +2,7 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> **Gate 1 Revision 7 (R7) — Windows transport technical completion (CreatePipe inheritance correction, bounded token-read policy, failure table) + metadata corrections, 2026-12-04.**
+> **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision. R7 makes no commit or push unless separately authorized.
@@ -23,17 +23,20 @@
 > committed and pushed 2026-12-04; full SHA
 > `3a504c0934f72753f4ea57a216de85a79770e21a`, verified against `git log`
 > and `git ls-remote origin main` at R7 start).
-> Current inspection HEAD: `3a504c0`, branch `main`, schema v24, working
-> tree at R7 start: clean (`git status --short` empty at R7 start,
-> verified 2026-12-04; the R7 revisions are uncommitted working-tree
-> changes to the five Gate 1 `.md` files only at the time of writing —
-> see the header and doc E §6 R7 verification). R7 makes no commit or
+> R7 revision commit: `54239a9` ("Automation Studio Gate 1 Revision 7",
+> committed and pushed 2026-12-04; full SHA
+> `54239a9bc387a70941d867f2380d947ead18dd29`, verified against `git log`
+> and `git ls-remote origin main` at R8 start).
+> Current inspection HEAD: `54239a9`, branch `main`, schema v24, working
+> tree at R8 start: clean (`git status --short` empty at R8 start,
+> verified 2026-12-05; the R7 revisions are committed as `54239a9` and pushed 2026-12-04 —
+> see the header and doc E §6 R8 verification). R8 makes no commit or
 > push unless separately authorized.
 > **Code-inspection baseline:** the engine code verified in §2 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `3a504c0` —
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `54239a9` —
 > the range contains only documentation commits (verified by
-> `git log e4f0f99..3a504c0`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
-> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`), so the file:line
+> `git log e4f0f99..54239a9`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`, `54239a9`), so the file:line
 > evidence stands. The R1 claim that the five documents were "uncommitted
 > working-tree files" with "no commit or push" is corrected here: R1 was
 > committed as `f9aa7d1` and pushed. The R2 claim that the five documents
@@ -48,7 +51,10 @@
 > documents were "uncommitted working-tree changes" with "no commit or
 > push" is likewise corrected here: R5 was committed as `8542131` and
 > pushed 2026-12-04. The R5 revisions in this file are committed at
-> `8542131`.
+> `8542131`. The R7 claim that the five documents were "uncommitted working-tree changes"
+> with "no commit or push" is likewise corrected here: R7 was committed as
+> `54239a9` and pushed 2026-12-04. The R7 revisions in this file are committed at
+> `54239a9`.
 > **Verified vs proposed:** §2 (including §2.9, added in R1, §2.10, added
 > in R2, and §2.11, added in R3) records behaviour **verified** against
 > the code at `e4f0f99`, with file:line evidence; everything in §3 onward
@@ -132,9 +138,9 @@ snapshot.
 
 | Item | Value |
 |---|---|
-| Branch / HEAD | `main` / `3a504c0` "Automation Studio Gate 1 Revision 6 (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`; R5 inspection at `08435a3`; R6 inspection at `e580460`; R7 inspection at `3a504c0`) |
-| Parent | `38b00d6` (Phase 2–7 consolidated correction; the R6 revision was `3a504c0`, the R5 revision was `8542131`, the R4 revision was `08435a3`, the R3 revision was `1598b64`, the R2 revision was `ef6ca6e`, the R1 revision was `f9aa7d1`, the R0 revision was `e4f0f99`, Phase 1 baseline `229db2f`, #15 seed-workflow fix `d078154`) |
-| Working tree | Clean at R7 start (`git status --short` empty at R7 start, verified 2026-12-04; the R7 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only at the time of writing — see the header and doc E §6 R7 verification) |
+| Branch / HEAD | `main` / `54239a9` "Automation Studio Gate 1 Revision 7 (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`; R5 inspection at `08435a3`; R6 inspection at `e580460`; R7 inspection at `3a504c0`; R8 inspection at `54239a9`) |
+| Parent | `3a504c0` (parent of `54239a9`; Phase 2–7 consolidated correction; the R7 revision was `54239a9`, the R6 revision was `3a504c0`, the R5 revision was `8542131`, the R4 revision was `08435a3`, the R3 revision was `1598b64`, the R2 revision was `ef6ca6e`, the R1 revision was `f9aa7d1`, the R0 revision was `e4f0f99`, Phase 1 baseline `229db2f`, #15 seed-workflow fix `d078154`) |
+| Working tree | Clean at R7 start (`git status --short` empty at R7 start, verified 2026-12-04); R7 revisions committed as `54239a9` and pushed 2026-12-04 (R8 correction — the R7 "uncommitted working-tree changes" claim is corrected here, as the R1–R5 claims were corrected in R7). Clean at R8 start (`git status --short` empty at R8 start, verified 2026-12-05) |
 | Schema version | v24 (`MIGRATIONS` max; `latest_version()`, `rust/src/migrations.rs:4266`); v23 has no migration (reserved for issue #9) |
 | Workflow engine | `rust/src/workflow.rs`, 5,084 lines; `rust/src/secret_scan.rs`, 394 lines (new in Phase 1) |
 | Methods / events / tables | 416 JSON-RPC methods, 424 event types, 122 tables |
@@ -826,6 +832,28 @@ completed) and records the new open decision OD-22 (unexpected
 inherited handle: abort vs warn). R7 does not approve Gate 1: #28
 remains open until the final Gate 1 review is completed and the
 project owner explicitly approves; R7 makes no commit or push unless
+separately authorized.
+
+**Metadata (R8):** R8 re-inspected the tree at `54239a9` (HEAD, branch
+`main`, schema v24). Working tree at R8 start: clean (`git status
+--short` empty, verified 2026-12-05). `git log e4f0f99..54239a9` shows
+exactly ten commits (`f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+`8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`, `54239a9`), all containing
+only documentation files — no engine code changed between `e4f0f99`
+and `54239a9`, so all R0–R7 file:line evidence stands. **Correction
+(R8):** R7 was committed as `54239a9` and pushed 2026-12-04, so the R7
+revisions are no longer uncommitted working-tree changes; the R7
+revisions in this file are committed at `54239a9`. R8 corrects the R7
+Windows transport contract (§7.1: overlapped I/O withdrawn — the token
+read is done on a dedicated reader thread with `WaitForSingleObject`
+and the full cancellation contract; the allowlist is completed to
+`{ hStdInput, hStdOutput, hStdError, hRead }` with an exact per-handle
+inheritance table; the 5 s bound covers the WHOLE handshake —
+`HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock; the
+bootstrap parser must not consume NDJSON bytes; OD-22 detection is
+parent-side). R8 does not approve Gate 1: #28
+remains open until the final Gate 1 review is completed and the
+project owner explicitly approves; R8 makes no commit or push unless
 separately authorized.
 
 ## 3. Architectural objectives — how this design meets them
@@ -1670,8 +1698,13 @@ is a documented startup contract, not a number the engine guesses.
    is a malformed / duplicate delivery, not a second token. The
    end-of-file verification read is bounded in time (R7: the entire
    read sequence must complete within 5 s, via a timed wait —
-   `poll`/`select` on POSIX, overlapped I/O on Windows); expiry aborts
-   startup fail-closed with `TOKEN_READ_TIMEOUT`.
+   `poll`/`select` on POSIX, a dedicated reader thread plus
+   `WaitForSingleObject` on the thread handle on Windows — R8:
+   overlapped I/O on an anonymous pipe is not a correct mechanism
+   here, because an anonymous pipe opened without
+   `FILE_FLAG_OVERLAPPED` cannot be used with overlapped I/O, and the
+   R7 text did not create or open the pipe for overlapped operation);
+   expiry aborts startup fail-closed with `TOKEN_READ_TIMEOUT`.
 7. **Close immediately after reading.** The engine closes fd 3
    immediately after the 32 bytes are read — before spawning any child
    process (including Python relay workers) and before serving RPCs.
@@ -1740,19 +1773,57 @@ security guarantees through native Windows mechanisms:
    Stated precisely (R7): the write-handle call is REQUIRED (abort on
    failure); the read-handle call is optional-but-explicit. The pipe
    carries the 32-byte token and nothing else.
-2. **Spawn with an explicit inherit list.** Main creates the engine
+2. **Spawn with an explicit inherit list (CORRECTED in R8).** Main creates the engine
    process with `CreateProcess`, `bInheritHandles = TRUE`, and
    `EXTENDED_STARTUPINFO_PRESENT`, using a `STARTUPINFOEX` whose
    attribute list carries exactly one entry —
-   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with the inherit list `{ hRead }`
-   — built with `InitializeProcThreadAttributeList` /
+   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with the inherit list
+   `{ hStdInput, hStdOutput, hStdError, hRead }` — built with
+   `InitializeProcThreadAttributeList` /
    `UpdateProcThreadAttribute` and freed with
-   `DeleteProcThreadAttributeList` after the spawn. Only `hRead` is
-   inherited by the engine; no other inheritable handle in main is
-   passed to the child. This restricted inheritance is the critical
-   security step: by default every `bInheritHandle = TRUE` handle
-   would be inherited by every child, which is not what this contract
-   wants.
+   `DeleteProcThreadAttributeList` after the spawn. The R7 list
+   (`{ hRead }`) was incomplete: with a handle list present, the child
+   inherits ONLY the listed handles, so a list naming only `hRead`
+   would leave the engine without its standard handles. The stdio
+   handles must be BOTH listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+   AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES`; the
+   list is the complete inheritance boundary — a handle not in the
+   list is not inherited, however its flag is set. Each stdio handle
+   needs `HANDLE_FLAG_INHERIT` set. The exact per-handle inheritance
+   table for the Phase 2 spawn is:
+
+   | Handle | Role | Inherited? | How |
+   |---|---|---|---|
+   | `hStdInput` | Engine's stdin (NDJSON JSON-RPC stream, `HANDLE:` line first) | YES | Listed in the handle list; assigned via `STARTUPINFO.hStdInput` with `STARTF_USESTDHANDLES`; `HANDLE_FLAG_INHERIT` set |
+   | `hStdOutput` | Engine's stdout (NDJSON JSON-RPC responses) | YES | Listed; assigned via `STARTUPINFO.hStdOutput` with `STARTF_USESTDHANDLES`; `HANDLE_FLAG_INHERIT` set. This handle IS the write end of the parent-owned stdout pipe — it must be inherited, not cleared (see the precision note below) |
+   | `hStdError` | Engine's stderr (diagnostics) | YES | Listed; assigned via `STARTUPINFO.hStdError` with `STARTF_USESTDHANDLES`; `HANDLE_FLAG_INHERIT` set. Same write-end precision as `hStdOutput` |
+   | `hRead` | Token-pipe read end (32-byte maintenance token) | YES | Listed; `HANDLE_FLAG_INHERIT` set by `CreatePipe` (step 1); not a stdio handle, so no `STARTUPINFO` assignment |
+   | `hWrite` | Token-pipe write end (parent's write end) | NO — never listed, flag cleared in step 1 | Parent retains it only until the single write, then closes it (step 9) |
+
+   Precision (R8): do NOT read step 1 as "clear the write end of every
+   pipe". Only the token pipe's write end (`hWrite`) has its inheritable
+   flag cleared, because the engine must never hold it. The child's
+   stdout and stderr handles ARE the write ends of the parent-owned
+   stdout/stderr pipes, and they MUST be inherited — clearing them
+   would leave the engine with no stdout/stderr. The rule is per
+   handle by role (table above), not per pipe end.
+
+   Parent-side verification (R8 — OD-22 detection, parent side): before
+   calling `CreateProcess`, main constructs the exact allowlist above
+   and verifies it contains exactly the four approved handles
+   (`hStdInput`, `hStdOutput`, `hStdError`, `hRead`) and no other
+   handle; it assigns the three stdio handles via `STARTUPINFO` with
+   `STARTF_USESTDHANDLES`; and it aborts process creation on any
+   violation (missing handle, extra handle, stdio not assigned). The
+   child additionally validates the named token handle (step 4 —
+   `GetFileType` must return `FILE_TYPE_PIPE`). `GetProcessHandleCount`
+   may be logged as a diagnostic, but it is not proof of handle
+   identity or inheritance correctness — it counts handles, it does
+   not name them. Only `hRead` is inherited for the token purpose; no
+   other inheritable handle in main is passed to the child. This
+   restricted inheritance is the critical security step: by default
+   every `bInheritHandle = TRUE` handle would be inherited by every
+   child, which is not what this contract wants.
 
    **Two controls, not one (R7).** (a) A handle's *inheritable flag*
    (`HANDLE_FLAG_INHERIT`, set by `CreatePipe`'s
@@ -1783,43 +1854,94 @@ security guarantees through native Windows mechanisms:
    security). The exact spelling of the startup parameter is therefore
    FIXED by this contract — it is not a Phase 2 implementation detail.
    Main must not write any JSON-RPC until the `HANDLE:` line is written.
-4. **Read exactly 32 bytes.** At startup, before serving any RPC, the
-   engine reads the first stdin line, parses the handle, validates
-   the handle type (Windows `GetFileType` must return
-   `FILE_TYPE_PIPE`; any other type, or a failed type query, is
-   refused with `TOKEN_HANDLE_INVALID` — the exact API binding is a
-   Phase 2 implementation detail), and reads the handle in a loop
-   until exactly 32 bytes have been accumulated (short reads retried,
-   not treated as the token), then performs a bounded read expecting
-   end-of-stream; any additional byte is a malformed / duplicate
-   delivery. The entire token-read sequence — 32 bytes plus EOF
-   verification — is bounded in time (R7: 5 s timeout, overlapped I/O
-   with a bounded wait; adopted from the independent review's
-   proposal — a local, immediate, single 32-byte write by the parent
-   completes in milliseconds, so 5 s is generous headroom while
-   keeping a startup hang to 5 s; the rejected alternative, a 30 s
-   bound on the EOF wait alone, left the 32-byte read itself
-   unbounded and the hang longer). If the sequence does not complete
-   within 5 s, startup aborts with `TOKEN_READ_TIMEOUT`. The bound
+   The `HANDLE:` line read is inside the single 5 s whole-handshake
+   deadline (R8, step 4): the deadline covers the `HANDLE:` line, the
+   32-byte token read, and the EOF check together — one deadline from
+   the start of the handshake, measured on a monotonic clock, never
+   reset per stage.
+4. **Read exactly 32 bytes — reader-thread design (REWRITTEN in R8).** At startup, before serving any RPC, the
+   engine performs the whole handshake under ONE 5 s deadline, measured
+   on a monotonic clock from the start of the handshake and never reset
+   per stage: the `HANDLE:` line read, the 32-byte token read, and the
+   EOF check together must complete within 5 s. A local, immediate,
+   single 32-byte write by the parent completes in milliseconds, so
+   5 s is generous headroom while keeping a startup hang to 5 s; the
+   rejected alternative, a 30 s bound on the EOF wait alone, left the
+   32-byte read itself unbounded and the hang longer (R7). The bound
    exists because a retained write handle held by any process would
    otherwise make the read block forever; the bound converts that
-   silent hang into a fail-closed startup abort. The token is held in
-   `Zeroizing<[u8; 32]>` (`zeroize` is already an engine dependency —
-   `rust/Cargo.toml:41` — so this adds no new dependency) and zeroized
-   on drop. Reference implementation (specification, not compiled code
-   — the error-code names are the contract's startup-failure codes;
-   the Rust enum shape is a Phase 2 implementation detail):
+   silent hang into a fail-closed startup abort.
+   The read itself is done on a dedicated reader thread, NOT with
+   overlapped I/O (R8: the R7 "overlapped I/O with a bounded wait"
+   wording is withdrawn — an anonymous pipe opened without
+   `FILE_FLAG_OVERLAPPED` cannot be used with overlapped I/O, and the
+   contract does not create or open the pipe for overlapped operation).
+   The reader thread performs synchronous `ReadFile` calls; the
+   coordinating thread waits on the reader thread's handle with
+   `WaitForSingleObject` and the REMAINING handshake deadline.
+   Cancellation contract (R8 — all of this is required, not optional):
+   (a) on expiry of the remaining deadline, the coordinating thread
+   calls `CancelSynchronousIo` for the reader thread, then WAITS for
+   the reader thread to finish before freeing any buffer the reader
+   may still be writing into or closing any handle the reader may
+   still be using — freeing or closing early is a use-after-free;
+   (b) a timeout is a startup failure (`TOKEN_READ_TIMEOUT`); (c) a
+   cancellation failure — `CancelSynchronousIo` fails, or the reader
+   thread does not exit after cancellation — is a startup failure
+   (`TOKEN_READ_FAILED`); (d) an unexpected completion — the reader
+   thread exits without delivering the complete handshake (short read
+   then EOF, zero bytes, a read error) — is a startup failure with
+   the matching code (`TOKEN_SHORT_READ`, `TOKEN_READ_FAILED`); (e)
+   malformed data — a first stdin line that is not `HANDLE:<value>`,
+   a handle value that is not a pipe (`GetFileType` does not return
+   `FILE_TYPE_PIPE`), extra bytes after the 32nd — is a startup
+   failure (`TOKEN_HANDLE_PARSE_FAILED`, `TOKEN_HANDLE_INVALID`,
+   `TOKEN_EXTRA_BYTES`). There is no partial acceptance: any of (b)–(e)
+   aborts startup before any RPC is served and before maintenance
+   authority is established.
+   The first stdin line is parsed from the same buffered stdin reader
+   that the JSON-RPC parser will continue from, or read byte-at-a-time;
+   the bootstrap parser MUST NOT consume bytes belonging to the
+   subsequent NDJSON stream — it stops exactly after the `\n` of the
+   `HANDLE:` line, and every byte after that `\n` belongs to the
+   NDJSON stream and must reach the JSON-RPC parser intact. A line
+   reader whose buffer is dropped after the line (discarding prefetched
+   NDJSON bytes) violates this contract. The handle value is parsed
+   (a decimal integer; not secret), the handle type is validated
+   (Windows `GetFileType` must return `FILE_TYPE_PIPE`; any other
+   type, or a failed type query, is refused with
+   `TOKEN_HANDLE_INVALID` — the exact API binding is a Phase 2
+   implementation detail), and the handle is read in a loop until
+   exactly 32 bytes have been accumulated (short reads retried, not
+   treated as the token), then a bounded read expecting end-of-stream;
+   any additional byte is a malformed / duplicate delivery. The token
+   is held in `Zeroizing<[u8; 32]>` (`zeroize` is already an engine
+   dependency — `rust/Cargo.toml:41` — so this adds no new dependency)
+   and zeroized on drop. Reference implementation (specification, not
+   compiled code — the error-code names are the contract's
+   startup-failure codes; the Rust enum shape is a Phase 2
+   implementation detail). The sketch shows the reader-thread shape
+   and the cancellation contract; the synchronous `ReadFile` on the
+   reader thread is the mechanism, and the coordinating thread's
+   `WaitForSingleObject` + `CancelSynchronousIo` + join is the bound:
 
    ```rust
+   // Specification sketch — the R7 sketch read stdin synchronously on
+   // the startup thread and is withdrawn in R8. The function below
+   // runs on the dedicated reader thread; the coordinating thread
+   // (pseudocode after it) owns the deadline and the cancellation.
    use std::fs::File;
    use std::io::{BufRead, Read};
    use std::os::windows::io::{FromRawHandle, RawHandle};
    use zeroize::Zeroizing;
 
-   fn read_maintenance_token(stdin: &mut impl BufRead)
+   fn reader_thread_main(stdin: &mut impl BufRead)
        -> Result<Zeroizing<[u8; 32]>, StartupError>
    {
-       // 1. Read the first line from stdin: `HANDLE:<value>\n`.
+       // 1. Read the first line from stdin: `HANDLE:<value>\n` — from
+       //    the SAME buffered reader the JSON-RPC parser will continue
+       //    from, so no prefetched NDJSON byte is lost. Stop exactly
+       //    after the `\n`.
        let mut line = String::new();
        stdin.read_line(&mut line)
            .map_err(|_| StartupError::TokenHandleParseFailed)?;
@@ -1851,14 +1973,14 @@ security guarantees through native Windows mechanisms:
                Err(_) => return Err(StartupError::TokenReadFailed),
            }
        }
-       // 6. Expect end-of-stream within the bounded token-read policy
-       //    (R7: the entire read sequence — 32 bytes + EOF
-       //    verification — must complete within 5 s; expiry is
-       //    refused with `TokenReadTimeout`). Any extra byte is a
-       //    malformed delivery. EOF arrives because main closes hWrite
+       // 6. Expect end-of-stream. Any extra byte is a malformed
+       //    delivery. The whole handshake — HANDLE: line + 32 bytes +
+       //    EOF — must complete within the single 5 s deadline owned
+       //    by the coordinating thread (R8); expiry is refused with
+       //    `TokenReadTimeout`. EOF arrives because main closes hWrite
        //    immediately after the single write (step 9) — if main kept
        //    hWrite open, the unbounded R6 read would block forever;
-       //    that was the R6-corrected defect, and the R7 bound
+       //    that was the R6-corrected defect, and the R7/R8 bound
        //    converts it into a fail-closed abort instead of a hang.
        let mut extra = [0u8; 1];
        match token_file.read(&mut extra) {
@@ -1870,6 +1992,24 @@ security guarantees through native Windows mechanisms:
        drop(token_file);
        Ok(token)
    }
+
+   // Coordinating thread (startup path) — pseudocode; the Win32
+   // bindings (`WaitForSingleObject`, `CancelSynchronousIo`) are a
+   // Phase 2 implementation detail. One 5 s deadline for the WHOLE
+   // handshake, monotonic clock, never reset per stage.
+   // let deadline = Instant::now() + Duration::from_secs(5);
+   // let reader = spawn_reader_thread(stdin, token_handle);
+   // match WaitForSingleObject(reader.handle(), deadline.remaining()) {
+   //     Signalled => reader.join_result(), // Ok(token), or (b)/(d)/(e)
+   //     Timeout => {
+   //         // Cancel, then JOIN before touching buffers/handles.
+   //         CancelSynchronousIo(reader.thread_id())
+   //             .map_err(|_| StartupError::TokenReadFailed)?;
+   //         reader.join() // must exit; if it does not, TokenReadFailed
+   //             .map_err(|_| StartupError::TokenReadFailed)?;
+   //         Err(StartupError::TokenReadTimeout)
+   //     }
+   // }
    ```
 5. **Close immediately after reading.** The engine closes the handle
    immediately after the 32 bytes are read — before spawning any child
@@ -1925,13 +2065,15 @@ security guarantees through native Windows mechanisms:
    | Read returns 0 bytes before 32 bytes are read | `TokenShortRead` | Abort startup with `TOKEN_SHORT_READ` |
    | Read returns an error after some bytes | Read error | Abort startup with `TOKEN_READ_FAILED` |
    | More than 32 bytes are available (no EOF after 32) | `TokenExtraBytes` | Abort startup with `TOKEN_EXTRA_BYTES` |
-   | Token-read sequence does not complete within 5 s (32 bytes + EOF verification) | Bounded token-read wait expires (R7: 5 s timeout on the entire sequence) | Abort startup with `TOKEN_READ_TIMEOUT`; no maintenance authority is established; a fresh spawn mints a fresh token |
-   | Unexpected inherited handle (the engine receives a handle it was not told to expect, or the allowlist names an unrelated handle) | Startup validation finds an unexpected handle | Security defect: abort startup, do not continue; no maintenance authority is established |
+   | Whole handshake does not complete within 5 s (HANDLE: line + 32 bytes + EOF verification) | Single whole-handshake deadline expires (R7: 5 s timeout on the token-read sequence; R8: the bound covers the WHOLE handshake — HANDLE: line included — one deadline, monotonic clock, never reset per stage) | Abort startup with `TOKEN_READ_TIMEOUT`; no maintenance authority is established; a fresh spawn mints a fresh token |
+   | `HANDLE:` line is not received within the 5 s whole-handshake deadline | Reader thread still blocked on the line read when the deadline expires (R8) | Abort startup with `TOKEN_READ_TIMEOUT` (coordinating thread cancels the reader thread per the step-4 cancellation contract, then joins it before touching buffers or handles) |
+   | Reader-thread cancellation fails (`CancelSynchronousIo` fails, or the reader thread does not exit after cancellation) | Cancellation contract, step 4 (c) (R8) | Abort startup with `TOKEN_READ_FAILED`; no maintenance authority is established |
+   | Unexpected inherited handle (the engine receives a handle it was not told to expect, or the allowlist names an unrelated handle) | Parent-side allowlist verification before spawn (step 2 — the allowlist must contain exactly `{ hStdInput, hStdOutput, hStdError, hRead }`; OD-22 detection is parent-side), or the engine's startup validation finding an unexpected handle | Security defect: abort startup, do not continue; no maintenance authority is established. `GetProcessHandleCount` is diagnostic only — it counts handles, it does not name them, and it is not proof of handle identity or inheritance correctness |
    | Parent crashes before writing | Read returns 0 bytes immediately | Abort startup with `TOKEN_SHORT_READ` |
-   | Parent crashes between `CreatePipe` and the token write, and a write handle is retained by another process (no EOF delivered) | No EOF within the 5 s token-read timeout | Abort startup with `TOKEN_READ_TIMEOUT` |
+   | Parent crashes between `CreatePipe` and the token write, and a write handle is retained by another process (no EOF delivered) | No EOF within the 5 s whole-handshake timeout | Abort startup with `TOKEN_READ_TIMEOUT` |
    | Parent crashes mid-write (partial write) | Short read: fewer than 32 bytes, then EOF | Abort startup with `TOKEN_SHORT_READ` |
    | Parent crashes after writing but before closing `hWrite` | The OS closes the parent's handles on process exit, delivering EOF | Safe: the engine reads the 32 bytes and observes EOF, so the token is accepted — the write had completed before the crash |
-   | Parent writes but does not close `hWrite` | Token-read timeout expires after 5 s (R7: the read no longer blocks forever) | Abort startup with `TOKEN_READ_TIMEOUT`. This is the bug the R6 correction fixes — the parent MUST close `hWrite` after writing (step 9); the contract places the obligation on main, and the R7 bound converts a violation into a fail-closed abort instead of a silent hang |
+   | Parent writes but does not close `hWrite` | Whole-handshake timeout expires after 5 s (R7: the read no longer blocks forever; R8: the bound covers the whole handshake, not just the token read) | Abort startup with `TOKEN_READ_TIMEOUT`. This is the bug the R6 correction fixes — the parent MUST close `hWrite` after writing (step 9); the contract places the obligation on main, and the R7/R8 bound converts a violation into a fail-closed abort instead of a silent hang |
    | Engine crashes after reading the token but before zeroizing it | Engine process is gone; no live detection is possible | Residual risk (documented, not claimed away): the token may be present in a core dump; mitigation is `Zeroizing<[u8; 32]>` (zeroized on drop) and disabling/restricting core dumps for the engine (documented, not guaranteed); no fail-closed action is available once the engine has crashed |
 9. **Cleanup — CORRECTED in R6.** Main closes its write end
    IMMEDIATELY after writing the 32 bytes, and closes its own copy of
@@ -1940,7 +2082,7 @@ security guarantees through native Windows mechanisms:
    draft of this contract said main keeps the write end open for the
    engine's lifetime — that was WRONG: with `hWrite`
    still open, the engine's EOF read in step 4 would block forever
-   without the R7 bound; the bound converts that violation into a
+   without the R7/R8 bound; the bound converts that violation into a
    fail-closed `TOKEN_READ_TIMEOUT` abort instead of a hang. The POSIX
    contract (step 5) already closes the
    write end immediately after the write; Windows now matches it
@@ -1968,10 +2110,11 @@ exclusions stand unchanged: active same-UID attack (ptrace,
 same-user plugins are excluded; remote network attackers are out of
 scope.
 
-**Additional threats (R7 — controls vs residual risks).** Parent
+**Additional threats (R7 — controls vs residual risks; R8 whole-handshake bound).** Parent
 accidentally retaining a write handle: prevented by the immediate
-close in step 9; if main ever retains it, the engine's bounded EOF
-read (step 4, whole sequence 5 s) converts the resulting hang into a
+close in step 9; if main ever retains it, the engine's bounded
+whole-handshake read (step 4 — `HANDLE:` line + 32 bytes + EOF within
+one 5 s deadline) converts the resulting hang into a
 fail-closed `TOKEN_READ_TIMEOUT` abort instead of a silent startup
 hang — a control, not merely a hope. A child inheriting a write
 handle: prevented twice — the write handle's inheritable flag is
@@ -1980,7 +2123,12 @@ unexpected inherited handle is ever observed, startup aborts as a
 security defect (failure table). Handle-value spoofing or malformed
 startup input: a first stdin line that is not `HANDLE:<value>`, or a
 value that is not a pipe handle, fails closed
-(`TOKEN_HANDLE_PARSE_FAILED` / `TOKEN_HANDLE_INVALID`); the handle
+(`TOKEN_HANDLE_PARSE_FAILED` / `TOKEN_HANDLE_INVALID`); a first stdin
+line that is not received within the whole-handshake deadline fails
+closed with `TOKEN_READ_TIMEOUT` (step 4, reader-thread cancellation
+contract); and the bootstrap parser must not consume NDJSON bytes
+(step 4) — a line reader that discards prefetched stream bytes would
+corrupt the JSON-RPC stream that follows. The handle
 value is not secret, but it is strictly parsed and type-checked
 (`GetFileType`, step 4), never trusted blindly. Handle leakage after
 startup: the engine closes the handle immediately after reading
@@ -2009,7 +2157,12 @@ on Windows, read the HANDLE line first, then hand stdin to the JSON-RPC
 parser; on POSIX, hand stdin directly to the JSON-RPC parser. The
 web-server spawn path (`scripts/web-server.mjs`) must also write the
 HANDLE line on Windows. Main must not write any JSON-RPC until the
-HANDLE line is written. This is an architectural decision, not a detail.
+HANDLE line is written. R8: the `HANDLE:` line read is inside the
+single 5 s whole-handshake deadline, and the bootstrap parser must not
+consume bytes belonging to the subsequent NDJSON stream — the line
+reader stops exactly after the `\n` and hands every later byte to the
+JSON-RPC parser intact (same buffered reader, or byte-at-a-time reads).
+This is an architectural decision, not a detail.
 
 **Gap 2 — native addon prerequisite (R6, recorded not invented).**
 Node.js cannot call `CreateProcess` with `STARTUPINFOEX` directly.
@@ -2029,16 +2182,16 @@ verified; no new dependency. Alternative considered: manual zeroization
 with `std::ptr::write_volatile` — rejected: `Zeroizing` is already the
 engine's zeroization mechanism.
 
-**Cross-platform comparison (R5, Correction A; Windows column corrected in R6 and R7).** One table; the
+**Cross-platform comparison (R5, Correction A; Windows column corrected in R6, R7 and R8).** One table; the
 guarantees are equivalent even where the OS mechanisms differ. The
 platforms do not share identical primitives.
 
 | Step | POSIX | Windows |
 |---|---|---|
-| Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated anonymous pipe (or equivalent secure inherited-handle mechanism); `CreatePipe` makes both ends inheritable initially — main MUST clear `HANDLE_FLAG_INHERIT` on the write handle with `SetHandleInformation` (abort on failure, R7), so only the read end remains inheritable; used only for the token |
-| Child process inheritance | Read end inherited explicitly as fd 3 via the spawn configuration; write end never inherited by the engine | Engine created with inheritance enabled for the intended read handle only (explicit inherit list); unrelated handles not inherited |
-| Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle; handle value delivered as the first stdin line `HANDLE:<value>` before the JSON-RPC stream (R6 exact contract — the R5 "documented startup parameter" deferral is withdrawn) |
-| Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed (R7: whole sequence bounded to 5 s; expiry → `TOKEN_READ_TIMEOUT`) | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed (R7: whole sequence bounded to 5 s; expiry → `TOKEN_READ_TIMEOUT`) |
+| Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated anonymous pipe (or equivalent secure inherited-handle mechanism); `CreatePipe` makes both ends inheritable initially — main MUST clear `HANDLE_FLAG_INHERIT` on the token pipe's write handle with `SetHandleInformation` (abort on failure, R7), so only the read end remains inheritable; used only for the token. R8 precision: only the TOKEN pipe's write end is cleared — the child's stdout/stderr handles ARE the write ends of the parent's stdout/stderr pipes and MUST be inherited (per-handle table, step 2) |
+| Child process inheritance | Read end inherited explicitly as fd 3 via the spawn configuration; write end never inherited by the engine | Engine created with `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` = `{ hStdInput, hStdOutput, hStdError, hRead }` (R8: stdio handles must be BOTH listed AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES`; the list is the complete inheritance boundary); unrelated handles not inherited |
+| Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle; handle value delivered as the first stdin line `HANDLE:<value>` before the JSON-RPC stream (R6 exact contract — the R5 "documented startup parameter" deferral is withdrawn). R8: the `HANDLE:` line read is inside the 5 s whole-handshake deadline, and the bootstrap parser must not consume NDJSON bytes |
+| Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — 32-byte token + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`) | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`. Reader-thread + `WaitForSingleObject` + `CancelSynchronousIo` + join, step 4 — overlapped I/O withdrawn) |
 | Close after read | Engine closes fd 3 immediately after reading, before any spawn and before serving RPCs | Engine closes the handle immediately after reading, before any spawn and before serving RPCs |
 | Relay worker isolation | fd 3 closed before any spawn; relay spawns use close-on-exec / explicit descriptor lists; token never in any child environment | Handle closed before any spawn; relay/other children spawned with inheritance disabled for the token handle (or an explicit inherit list excluding it); token never in any child environment or command line |
 | Startup failure | Missing / malformed / truncated / unreadable fd 3, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process | Missing / invalid / truncated / unreadable handle, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process |

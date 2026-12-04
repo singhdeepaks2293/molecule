@@ -49,7 +49,8 @@ of simulations (out of scope for v1, plan §19).
    The stub boundary is a compile-time separation: the interpreter takes a runtime trait; real and stub are
    two implementations; the stub implementation contains no import of the real adapters. The simulation must
    not imply durable worker dedup (R7): a simulated `relay.job.submit` returns a labelled stub outcome and
-   proves nothing about the worker's dedup behaviour — NB-1 stays open, and simulation results never
+   proves nothing about the worker's dedup behaviour — NB-1 decided (option (b), 2026-12-05, R8):
+   Relay loop/retry/parallel idempotency is refused in v1, and simulation results never
    represent Relay idempotency as implemented.
 3. **FR-4.3** Simulated approvals: `wait_approval` nodes in simulation produce a labelled simulated
    outcome (configurable per simulation run: approve/reject/timeout — chosen by the author for the test,
@@ -264,4 +265,5 @@ Error codes: `PUBLISH_REQUIRES_SIMULATION`, `DEFINITION_NOT_PUBLISHED`, `SIMULAT
 |---|---|---|---|
 | Phase 4 architecture (initial) | 2026-12-04 | `8542131` | First design: shared-interpreter simulation, stub runtime, publish gate, enable gating. Incorporates plan §11/§23.2 OD-6, Gate 4 §3.7, Phase 2 interpreter. Design only; not approved; not implemented. |
 | Phase 4 architecture (consolidated correction) | 2026-12-04 | `e580460` | B2: deterministic grandfathering procedure for pre-publication enabled definitions (§17; authoritative matrix §3); version-resolution contract referenced (FR-4.6). 6.1: P4-OD-1 marked APPROVED, citing the approved decision record §OD-6 (simulation requires `workflow:manage`) — removed from the unresolved count. Design only; not approved. |
-| Phase 4 architecture (R7 correction) | 2026-12-04 | `3a504c0` | FR-4.2: simulation must not imply durable worker dedup — a simulated `relay.job.submit` proves nothing about the worker's dedup behaviour (NB-1 stays open). Design only; not approved; not committed. |
+| Phase 4 architecture (R7 correction) | 2026-12-04 | `3a504c0` | FR-4.2: simulation must not imply durable worker dedup — a simulated `relay.job.submit` proves nothing about the worker's dedup behaviour (NB-1 stays open). Design only; not approved; committed as `54239a9` and pushed 2026-12-04 (R8 correction). |
+| Phase 4 architecture (R8 correction) | 2026-12-05 | `54239a9` | NB-1 DECIDED (option (b)): simulation must not imply Relay loop/retry/parallel idempotency; the refusal rule is the decided v1 contract. Design only; not approved; not committed. |

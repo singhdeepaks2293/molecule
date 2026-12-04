@@ -254,9 +254,8 @@ the approved contracts from earlier phases; it does not extend them.
   export/import), editor catalogue pinning (M2), the invoker-token transport (M3, incl. negative tests),
   the Relay slot-hold rule (M4), and the incident caps (M6) — each re-run against the release build with
   recorded evidence.
-- **NB-1 (R7):** the Relay refusal tests (definition validation + dispatch defence-in-depth) are re-run
-  against the release build while NB-1 is open; if the owner chose option (a), the worker-dedup tests
-  (durable mapping, restart-safe dedup, query-by-id reconciliation) replace the refusal tests — the release
+- **NB-1 (R7; DECIDED option (b), 2026-12-05, R8):** the Relay refusal tests (definition validation + dispatch defence-in-depth, incl. the parallel-branch refusal `ADAPTER_NOT_RETRYABLE_IN_PARALLEL`) are re-run
+  against the release build; the worker-dedup tests (durable mapping, restart-safe dedup, query-by-id reconciliation) do NOT replace them — the owner chose option (b), not option (a) (option (a) is deferred to v1.1) — the release
   is never accepted on the seed declaration alone.
 - **Real-device testing:** Relay-mediated runs against lab targets where available (FortiGate/EOS/IOS-XE —
   reconfirm availability before testing); label every result honestly (real device vs mock vs simulated).
@@ -322,4 +321,5 @@ the approved contracts from earlier phases; it does not extend them.
 |---|---|---|---|
 | Phase 7 architecture (initial) | 2026-12-04 | `8542131` | First design: hardening, migration verification, honesty pass, release. Incorporates plan §16/§17/§20/§21/§22. Design only; not approved; not implemented. |
 | Phase 7 architecture (consolidated correction) | 2026-12-04 | `e580460` | Scope protection: explicit no-new-feature list (§1) and the "security finding forces one" loophole closed — any forced addition is a separate backlog item requiring separate review + approval (§5/§9). Exit criteria extended with the evidence list (item 9) and the no-smuggled-feature criterion (item 10). M5/B5 recovery and late-reconciliation tests added (§14/§18). Design only; not approved. |
-| Phase 7 architecture (R7 correction) | 2026-12-04 | `3a504c0` | §17 migration guide now lists v1→v2 AND v2→v3 upgrades. §20 adds the NB-1 verification conditional: Relay refusal tests re-run while NB-1 is open; worker-dedup tests replace them only if the owner chose option (a). Design only; not approved; not committed. |
+| Phase 7 architecture (R7 correction) | 2026-12-04 | `3a504c0` | §17 migration guide now lists v1→v2 AND v2→v3 upgrades. §20 adds the NB-1 verification conditional: Relay refusal tests re-run while NB-1 is open; worker-dedup tests replace them only if the owner chose option (a). Design only; not approved; committed as `54239a9` and pushed 2026-12-04 (R8 correction). |
+| Phase 7 architecture (R8 correction) | 2026-12-05 | `54239a9` | NB-1 DECIDED (option (b)): refusal tests re-run; worker-dedup tests do not replace them. Design only; not approved; not committed. |

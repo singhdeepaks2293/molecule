@@ -1,6 +1,6 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 7 (R7) — Windows transport technical completion (CreatePipe inheritance correction, bounded token-read policy, failure table) + metadata corrections, 2026-12-04.**
+> **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision. R7 makes no commit or push unless separately authorized.
@@ -21,17 +21,20 @@
 > committed and pushed 2026-12-04; full SHA
 > `3a504c0934f72753f4ea57a216de85a79770e21a`, verified against `git log`
 > and `git ls-remote origin main` at R7 start).
-> Current inspection HEAD: `3a504c0`, branch `main`, schema v24, working
-> tree at R7 start: clean (`git status --short` empty at R7 start,
-> verified 2026-12-04; the R7 revisions are uncommitted working-tree
-> changes to the five Gate 1 `.md` files only at the time of writing —
-> see the header and doc E §6 R7 verification). R7 makes no commit or
+> R7 revision commit: `54239a9` ("Automation Studio Gate 1 Revision 7",
+> committed and pushed 2026-12-04; full SHA
+> `54239a9bc387a70941d867f2380d947ead18dd29`, verified against `git log`
+> and `git ls-remote origin main` at R8 start).
+> Current inspection HEAD: `54239a9`, branch `main`, schema v24, working
+> tree at R8 start: clean (`git status --short` empty at R8 start,
+> verified 2026-12-05; the R7 revisions are committed as `54239a9` and pushed 2026-12-04 —
+> see the header and doc E §6 R8 verification). R8 makes no commit or
 > push unless separately authorized.
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `3a504c0` — the
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `54239a9` — the
 > range contains only documentation commits (verified by
-> `git log e4f0f99..3a504c0`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
-> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`), so the file:line
+> `git log e4f0f99..54239a9`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`, `38b00d6`, `3a504c0`, `54239a9`), so the file:line
 > evidence stands.
 > The R4 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R4 was committed as
@@ -42,7 +45,10 @@
 > The R6 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R6 was committed as
 > `3a504c0` and pushed 2026-12-04. The R6 revisions in this file are committed at
-> `3a504c0`. R7 makes no commit or push unless separately authorized.
+> `3a504c0`. The R7 claim that the five documents were "uncommitted working-tree changes"
+> with "no commit or push" is likewise corrected here: R7 was committed as
+> `54239a9` and pushed 2026-12-04. The R7 revisions in this file are committed at
+> `54239a9`. R8 makes no commit or push unless separately authorized.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
 > changed between `e4f0f99` and `08435a3`, which contains only these five
@@ -272,7 +278,13 @@ ALTER TABLE workflow_instances
 -- pipe at engine spawn, writes the 32-byte CSPRNG token once, and
 -- closes its write end; the engine reads exactly 32 bytes at startup
 -- (short/interrupted reads retried; end-of-file/stream expected after
--- the 32nd byte — any extra byte is a malformed / duplicate delivery),
+-- the 32nd byte — any extra byte is a malformed / duplicate delivery;
+-- R8: the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32
+-- bytes + EOF on Windows, 32 bytes + EOF on POSIX — one deadline,
+-- monotonic clock; the Windows read is done on a dedicated reader
+-- thread with `WaitForSingleObject` and the full cancellation contract
+-- — overlapped I/O withdrawn; the bootstrap parser must not consume
+-- NDJSON bytes),
 -- closes the descriptor/handle immediately after reading, and holds
 -- the token in memory only. POSIX form: the read end is inherited as
 -- an extra stdio fd (fd 3), both pipe ends close-on-exec, main closes
@@ -280,10 +292,13 @@ ALTER TABLE workflow_instances
 -- spawning relay workers. Windows form: a dedicated anonymous pipe (or
 -- equivalent secure inherited-handle mechanism); `CreatePipe` makes
 -- both ends inheritable initially, so main clears
--- `HANDLE_FLAG_INHERIT` on the write handle with
+-- `HANDLE_FLAG_INHERIT` on the token pipe's write handle with
 -- `SetHandleInformation` (abort on failure, R7) and only the read
 -- end remains inheritable; the engine is created with an explicit
--- inherit list naming exactly that handle, and the handle is
+-- inherit list `{ hStdInput, hStdOutput, hStdError, hRead }` (R8: stdio
+-- handles must be BOTH listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+-- AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES`; the list
+-- is the complete inheritance boundary), and the handle is
 -- obtained by the engine through a documented startup contract
 -- (handle identifier only — never token bytes, never in argv or the
 -- environment; exact spelling `HANDLE:<value>` first stdin line, doc A

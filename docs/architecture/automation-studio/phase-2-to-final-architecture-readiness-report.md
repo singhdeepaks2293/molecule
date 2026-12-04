@@ -127,15 +127,16 @@ starts. This is a test-harness gap, not an architecture gap, and it is recorded 
 
 ### Q10. Are idempotency and reconciliation fully specified?
 
-**Answer: Yes, with one decision outstanding (NB-1).** Logical operation identity, adapter capability contract
+**Answer: Yes — NB-1 decided (option (b), 2026-12-05; R8).** Logical operation identity, adapter capability contract
 and dedup semantics, refusal rule (G2-OD-3), `uncertain` status + blocking rule, verdict records, automatic
 vs manual reconciliation, crash-point matrix, and acceptance tests A1–A8 are specified (Gate 2 + Phase 2).
-**Outstanding NB-1 (Major):** adapter dedup is a contract on adapters; the Relay worker's dedup is unproven
-(and #23/#24 are open), so `relay.job.submit` in retryable scopes may have to be refused in v1 unless the
-worker gains dedup. The owner must decide between a Relay change and a v1 refusal. Recorded as a new blocker
-for epic #29. Independent review recommendation (recorded only, NOT a decision): Option B for v1 — refuse
-loop/retry-scoped Relay jobs, with the exact two-layer refusal rule recorded in NB-1 (open-decisions
-register). NB-1 stays open.
+**Decided NB-1 (Major, R8):** adapter dedup is a contract on adapters; the Relay worker's dedup is unproven
+(and #23/#24 are open), so `relay.job.submit` in retryable scopes is refused in v1 — the owner decided
+option (b) (2026-12-05), following the independent reviews' recommendation. The v2 seed declares
+`idempotencySupport: "none"` / `reconciliationSupport: "none"`; Relay is top-level only at `maxAttempts` 1,
+refused in loop bodies and parallel branches; manual retry via `checkStep` keeps the same
+`logicalOperationId`. Recorded as a blocker for epic #29; the decision is recorded in NB-1 (open-decisions
+register, Gate 2 §2.2).
 
 ### Q11. Are parallel execution semantics fully specified?
 
@@ -251,10 +252,10 @@ itself is complete and is ready for the owner to review.
 2. Owner closes issue #28 (Gate 1) or records what remains.
 3. Owner reviews + approves (or amends) Gates 2–4, deciding at least the 9 Phase-2-blocking ODs (CORRECTED from 8).
 4. Owner decides the remaining blocking Gate 1 ODs and authorizes the OD-6 fix as a separate piece of work.
-5. Owner decides NB-1–NB-4 (added as tasks to epic #29).
+5. Owner decides NB-2–NB-4 (added as tasks to epic #29; NB-1 decided in R8, option (b)).
 6. Owner approves the complete architecture (explicitly, as a decision — not by silence).
 7. Only then: separately authorize the GitHub backlog creation, and separately authorize Phase 2 implementation.
-8. Owner reviews the independent-review input recorded in R7 (NB-1 Option B recommendation; OD-22 abort-vs-warn decision point) and decides NB-1 and OD-22.
+8. Owner reviews the independent-review input recorded in R7 (NB-1 Option B recommendation; OD-22 abort-vs-warn decision point) and decides OD-22 (NB-1 decided in R8, option (b)).
 9. Architecture page (issue #25) is updated for the Studio design work once the design settles (non-blocking follow-up; the page was last updated for Phase 1).
 
 ## 6. Confirmations
@@ -283,4 +284,5 @@ itself is complete and is ready for the owner to review.
 |---|---|---|---|
 | Architecture readiness report (initial) | 2026-12-04 | `8542131` | First consolidated review: 15 questions answered, findings classified, verdict BLOCKED on owner decisions (design complete, implementation not authorized). Design only; not approved. |
 | Architecture readiness report (consolidated correction) | 2026-12-04 | `e580460` | Q1 catalogue "v2 in Phase 6" → v2 Phase 2 / v3 Phase 6; Q13 catalogue-v1/v2 → v1/v2/v3; §2 finding total stated as 23 (was miscounted as 22); §3 item 2 blocking count 8 → 9, item 6 phase decisions 22 → 23 (22 open after P4-OD-1 approval); §0/§6 "untracked"/"no Gate 2–4 modification" statements corrected to the committed state and the authorized Gate 2–4/Gate 1 corrections. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved. |
-| Architecture readiness report (R7 correction) | 2026-12-04 | `3a504c0` | Q4 dependency count 46 → 32 rows (the "46" was the ID range, not a row count). Q10 NB-1: independent review's Option B recommendation recorded (recommendation only; NB-1 stays open). §3 item 3 adds OD-22; item 8 adds the architecture-page (#25) follow-up. §4 records the R7 completion and the independent review's verdict (design complete, not implementation-authorized). §5 adds steps 8–9. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved; not committed. |
+| Architecture readiness report (R7 correction) | 2026-12-04 | `3a504c0` | Q4 dependency count 46 → 32 rows (the "46" was the ID range, not a row count). Q10 NB-1: independent review's Option B recommendation recorded (recommendation only; NB-1 stays open). §3 item 3 adds OD-22; item 8 adds the architecture-page (#25) follow-up. §4 records the R7 completion and the independent review's verdict (design complete, not implementation-authorized). §5 adds steps 8–9. Verdict unchanged: BLOCKED on owner decisions. Design only; not approved; committed as `54239a9` and pushed 2026-12-04 (R8 correction). |
+| Architecture readiness report (R8 correction) | 2026-12-05 | `54239a9` | Q10: NB-1 DECIDED (option (b)) — seed `"none"` / `"none"`, top-level only, refused in loops + parallel branches; §5 steps 5/8 updated (NB-1 decided; OD-22 still open). Design only; not approved; not committed. |
