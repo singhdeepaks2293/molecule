@@ -208,7 +208,7 @@ Backlog creation itself is a later, separately authorized step — not this task
 2. Gates 2–4 approval (design complete, review pending; 13 decisions, 9 Phase-2-blocking — CORRECTED from 8: G2-OD-4 is blocking).
 3. Gate 1 blocking ODs OD-1/2/4/5/6/10/11/12/13/14/15/16/17/18/19/22 (OD-20/OD-21 approved; OD-W1/OD-W2 approved in R6; OD-22 added by R7).
 4. OD-6 fix authorization (separate fix, before Phase 2).
-5. New blockers NB-1–NB-4 (for epic #29).
+5. New blockers NB-2–NB-4 (for epic #29; NB-1 decided in R8, option (b)).
 6. Phase-level decisions P3-OD-1–5, P4-OD-1–5, P5-OD-1–4, P6-OD-1–5, P7-OD-1–4 (23 items, 22 open after
    P4-OD-1's approval — CORRECTED from 22; most are not Phase-2-blocking and can be decided when their
    phase approaches, but they must not be forgotten — they are all listed in the open-decisions document).
@@ -219,8 +219,8 @@ Backlog creation itself is a later, separately authorized step — not this task
 
 **The complete Phase 2–final architecture design is finished and internally consistent. Implementation
 readiness is BLOCKED on project-owner decisions — not on technical gaps.** The design answers all 15 review
-questions; the blockers are approvals, decisions, one small pre-Phase-2 code fix (OD-6), and four newly found
-items (NB-1–NB-4) that need owner decisions before implementation planning. No positive readiness verdict
+questions; the blockers are approvals, decisions, one small pre-Phase-2 code fix (OD-6), and three newly found
+items (NB-2–NB-4) that need owner decisions before implementation planning (NB-1 decided in R8, option (b)). No positive readiness verdict
 (readiness *to implement*) is given, because material design decisions remain unresolved — exactly as the task
 requires.
 
@@ -238,6 +238,8 @@ the 59 open decisions. An independent review (Qwen, 2026-12-05) agrees: the desi
 implementation-authorized; its priority order is Gate 1 final review + approval, the NB-1 decision,
 G-0a–G-0f closure, the blocking owner decisions, the architecture-page update (#25), and the deferred issue
 queue. Readiness remains BLOCKED on project-owner decisions, not on technical gaps.)
+
+(R8, 2026-12-05: NB-1 is DECIDED (owner decision, option (b)) — the Relay seed declares `relay.job.submit` `idempotencySupport: "none"` / `reconciliationSupport: "none"`, top-level only at maxAttempts 1, refused in loops and parallel branches. The R7 note above is superseded on two points: the open count is now 58 open / 6 decided-or-approved (64 total), not 59 open / 5 approved; and the NB-1 decision is no longer a pending priority. Readiness remains BLOCKED on project-owner decisions, not on technical gaps.)
 
 This status means: design complete, consolidated review conducted, ready for the owner's architecture review —
 and implementation must not start until the owner approves the architecture (gates + decisions) and separately

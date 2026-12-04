@@ -3,7 +3,7 @@
 > **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
-> by this revision. R7 makes no commit or push unless separately authorized.
+> by this revision. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
 > R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
 > committed and pushed 2026-12-04).
@@ -28,8 +28,7 @@
 > Current inspection HEAD: `54239a9`, branch `main`, schema v24, working
 > tree at R8 start: clean (`git status --short` empty at R8 start,
 > verified 2026-12-05; the R7 revisions are committed as `54239a9` and pushed 2026-12-04 —
-> see the header and doc E §6 R8 verification). R8 makes no commit or
-> push unless separately authorized.
+> see the header and doc E §6 R8 verification). R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
 > at `e4f0f99`; no engine code changed between `e4f0f99` and `54239a9` — the
 > range contains only documentation commits (verified by
@@ -48,7 +47,7 @@
 > `3a504c0`. The R7 claim that the five documents were "uncommitted working-tree changes"
 > with "no commit or push" is likewise corrected here: R7 was committed as
 > `54239a9` and pushed 2026-12-04. The R7 revisions in this file are committed at
-> `54239a9`. R8 makes no commit or push unless separately authorized.
+> `54239a9`. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
 > changed between `e4f0f99` and `08435a3`, which contains only these five

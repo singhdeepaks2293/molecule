@@ -3,8 +3,7 @@
 > **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05
 > (issue #26).** Scope: design and research only. No implementation is
 > authorized by this document. No source code, migration, database, or
-> other file was modified by this revision. R8 makes no commit or push
-> unless separately authorized.
+> other file was modified by this revision. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 >
 > Baseline commit `229db2f` (Phase 1); R0 Gate 1 documentation commit
 > `e4f0f99` (committed and pushed 2026-12-04); R1 revision commit

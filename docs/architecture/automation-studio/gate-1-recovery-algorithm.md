@@ -7,8 +7,7 @@
 > HEAD `3a504c0` ("Automation Studio Gate 1 Revision 6",
 > committed and pushed 2026-12-04). Scope: design and research
 > only. No implementation is authorized by this document, and no source code,
-> migration, database, or other file is changed by it. R7 makes no commit or
-> push unless separately authorized.
+> migration, database, or other file is changed by it. R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
 > R0 Gate 1 documentation commit: `e4f0f99` ("Automation Studio Gate 1 design",
 > committed and pushed 2026-12-04).
@@ -33,8 +32,7 @@
 > Current inspection HEAD: `54239a9`, branch `main`, schema v24, working
 > tree at R8 start: clean (`git status --short` empty at R8 start,
 > verified 2026-12-05; the R7 revisions are committed as `54239a9` and pushed 2026-12-04 —
-> see the header and doc E §6 R8 verification). R8 makes no commit or
-> push unless separately authorized.
+> see the header and doc E §6 R8 verification). R8 was committed as `240a3bd` and pushed 2026-12-05 (the R8 work itself made no commit or push).
 > **Code-inspection baseline:** the engine code verified in §1–§2 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
 > `54239a9` — the range contains only documentation commits (verified by

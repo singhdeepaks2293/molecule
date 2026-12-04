@@ -60,7 +60,7 @@ which is the correct reading, since neither table exists yet.
 **One related check — retry stability.** Gate 2 §2.1 (id stable across retries, including
 `checkStep` outcome `retry`) and Gate 3 §5.1 (completed branches never re-executed) agree: a
 branch step that completed keeps its id and is never re-run, so its id is never re-minted; a
-branch step that failed and retries keeps its id, so the adapter dedupes the re-attempt. No
+branch step that failed and retries keeps its id, so the adapter dedupes the re-attempt — but only where the adapter declares and implements logical-operation-ID dedup (Gate 2 §2.3); for a Relay adapter declaring `idempotencySupport: "none"`, a manual retry depends on the operator's attestation that the effect did not occur or is safe to repeat. No
 conflict.
 
 ## 2. Durable execution and recovery — VERIFIED, with one clarification
