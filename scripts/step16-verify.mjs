@@ -203,7 +203,7 @@ try {
   {
     const db = new DatabaseSync(join(dirA, "molecule.db"), { readOnly: true });
     const maxVer = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-    ok("schema_migrations latest version is 21", maxVer === 21, `v${maxVer}`);
+    ok("schema_migrations latest version is 22", maxVer === 22, `v${maxVer}`);
     for (const table of ["relay_jobs", "relay_groups", "relay_group_members", "relays", "relay_host_keys", "device_endpoints", "device_platform_facts", "device_credentials", "device_platform_capabilities", "device_evidence"]) {
       const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
       ok(`v18 table exists: ${table}`, row.n === 1);

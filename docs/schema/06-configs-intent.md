@@ -973,7 +973,8 @@ divergences from the committed tree, not from the docs.)
     must not take its "no Relay tables exist / 358 methods" ground truth as
     current (Step 16 added migration v18, 58 event types, 37 `relay.*`
     methods; Step 17 added v19/v20, and issue #17 added v21 (fortios
-    platform, 2 TextFSM templates, fortios-device-health pack). The doc
+    platform, 2 TextFSM templates, fortios-device-health pack), and
+    issue #15 added v22 (seed relay-step capability fix). The doc
     itself says it is the design Step 16 builds from, but nothing in it
     marks the ground-truth section as superseded.
 11. **`relay/requirements-relay.txt` says the lockfile was "generated

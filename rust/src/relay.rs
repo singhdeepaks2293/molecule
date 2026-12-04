@@ -4778,7 +4778,7 @@ pub(crate) fn submit_for_workflow(
     let capability = p_opt_str(params, "capability").unwrap_or("").to_string();
     if capability.is_empty() {
         return Err(ApiError::validation(
-            "relay.job.submit step needs a capability in the step params (inventory.collect, config.fetch, or config.backup)",
+            "relay.job.submit step needs a capability in the step params (inventory.collect, config.fetch, config.backup, or precheck.run)",
         ));
     }
     let mut target_ci_ids: Vec<String> = Vec::new();

@@ -541,6 +541,32 @@ fn validate_step(step: &Value, where_in: &str) -> Result<StepDef, ApiError> {
             "Workflow step '{key}' params must be a JSON object"
         )));
     }
+    // A `relay.job.submit` step must name its capability here, at
+    // authoring time — the same rule dispatch enforces in
+    // `relay::submit_for_workflow` (issue #15: the two Step 14 seeds
+    // shipped with `params: {}`, passed this validation, and could
+    // only fail later at dispatch). Refusing here means a workflow
+    // can never be saved in a shape dispatch will refuse; the
+    // dispatch check stays as defence-in-depth for instances pinned
+    // to an older definition version.
+    if action_type == "relay.job.submit" {
+        let capability = params
+            .get("capability")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if capability.is_empty() {
+            return Err(ApiError::validation(format!(
+                "Workflow {where_in} step '{key}' (relay.job.submit) needs a 'capability' in params (one of {})",
+                crate::relay::READ_ONLY_CAPABILITIES.join(", ")
+            )));
+        }
+        if !crate::relay::READ_ONLY_CAPABILITIES.contains(&capability) {
+            return Err(ApiError::validation(format!(
+                "Workflow {where_in} step '{key}' names unsupported capability '{capability}' (one of {})",
+                crate::relay::READ_ONLY_CAPABILITIES.join(", ")
+            )));
+        }
+    }
     Ok(StepDef {
         key: key.to_string(),
         action_type: action_type.to_string(),
@@ -3641,7 +3667,7 @@ mod tests {
             def_params(
                 "wf-relay",
                 "itsm.incident.created",
-                json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-missing"}, "maxAttempts": 1}]),
+                json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-missing", "capability": "inventory.collect"}, "maxAttempts": 1}]),
             ),
         );
         let inst = f.ok(
@@ -3665,6 +3691,186 @@ mod tests {
             )
             .unwrap_or(0);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn seeded_workflow_definitions_validate() {
+        // Issue #15 regression: every seeded workflow definition, as
+        // stored, must validate under the same rules dispatch
+        // enforces — in particular every `relay.job.submit` step must
+        // name a supported capability. The two Step 14 seeds shipped
+        // with `params: {}` for that step and passed validation, so
+        // they could only fail later at dispatch; migration v22 mints
+        // version-2 rows for them (capability `config.backup`).
+        let f = Fixture::new();
+        let mut stmt = f
+            .engine
+            .conn
+            .prepare(
+                "SELECT id, version, steps_json FROM workflow_definitions WHERE version = (SELECT MAX(version) FROM workflow_definitions d2 WHERE d2.id = workflow_definitions.id) ORDER BY id ASC",
+            )
+            .unwrap();
+        let rows: Vec<(String, i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 9, "v16 must seed nine workflow definitions");
+        for (id, version, steps_json) in &rows {
+            let parsed: Value = serde_json::from_str(steps_json).unwrap();
+            assert!(
+                validate_steps(&parsed).is_ok(),
+                "seeded definition {id} v{version} must validate: {steps_json}"
+            );
+            let steps = parsed["steps"].as_array().unwrap();
+            for step in steps {
+                if step["type"].as_str() == Some("relay.job.submit") {
+                    let cap = step["params"]["capability"].as_str().unwrap_or("");
+                    assert!(
+                        !cap.is_empty()
+                            && crate::relay::READ_ONLY_CAPABILITIES.contains(&cap),
+                        "seeded definition {id} v{version} relay step must name a supported capability, got {cap:?}"
+                    );
+                }
+            }
+        }
+        // The two fixed seeds are version 2 with config.backup; the
+        // other seven are still version 1.
+        for (id, version, _) in &rows {
+            let want = if id == "wf-standard-change-execution" || id == "wf-emergency-change" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(*version, want, "seed {id} must be version {want}");
+        }
+        // History preserved: the v1 rows still exist with the empty
+        // relay params, and v2 differs from v1 only there.
+        for id in ["wf-standard-change-execution", "wf-emergency-change"] {
+            let (v1_json, v2_json): (String, String) = f
+                .engine
+                .conn
+                .query_row(
+                    "SELECT (SELECT steps_json FROM workflow_definitions WHERE id = ?1 AND version = 1), (SELECT steps_json FROM workflow_definitions WHERE id = ?1 AND version = 2)",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let v1: Value = serde_json::from_str(&v1_json).unwrap();
+            let v2: Value = serde_json::from_str(&v2_json).unwrap();
+            assert_eq!(v1["compensation"], v2["compensation"]);
+            let s1 = v1["steps"].as_array().unwrap();
+            let s2 = v2["steps"].as_array().unwrap();
+            assert_eq!(s1.len(), s2.len());
+            for (a, b) in s1.iter().zip(s2.iter()) {
+                assert_eq!(a["key"], b["key"]);
+                assert_eq!(a["type"], b["type"]);
+                assert_eq!(a["maxAttempts"], b["maxAttempts"]);
+                if a["type"].as_str() == Some("relay.job.submit") {
+                    assert_eq!(a["params"], json!({}));
+                    assert_eq!(b["params"], json!({"capability": "config.backup"}));
+                } else {
+                    assert_eq!(
+                        a["params"], b["params"],
+                        "seed {id} step {} params differ",
+                        a["key"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relay_submit_step_capability_refused_at_authoring() {
+        // Issue #15: the capability rule is enforced at authoring
+        // time now (validate_step), not only at dispatch — a workflow
+        // can never be saved in a shape dispatch will refuse.
+        let f = Fixture::new();
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-no-cap",
+                    "itsm.incident.created",
+                    json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-x"}, "maxAttempts": 1}]),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("capability"),
+            "unexpected: {}",
+            err.message
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-bad-cap",
+                    "itsm.incident.created",
+                    json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-x", "capability": "config.apply"}, "maxAttempts": 1}]),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("unsupported capability"),
+            "unexpected: {}",
+            err.message
+        );
+        // A supported capability saves fine.
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-good-cap",
+                "itsm.incident.created",
+                json!([{"key": "r", "type": "relay.job.submit", "params": {"changeId": "chg-x", "capability": "config.backup"}, "maxAttempts": 1}]),
+            ),
+        );
+    }
+
+    #[test]
+    fn relay_submit_for_workflow_requires_capability() {
+        // Issue #15, dispatch side: submit_for_workflow itself still
+        // refuses a capability-less step (defence-in-depth for
+        // instances pinned to an older definition version, which the
+        // authoring rule can no longer produce). The capability check
+        // runs before any target resolution, so a bare instance and
+        // change id are enough to reach it.
+        let f = Fixture::new();
+        let inst = WorkflowInstance {
+            id: "wf-inst-cap-test".to_string(),
+            definition_id: "wf-standard-change-execution".to_string(),
+            definition_version: 1,
+            status: "running".to_string(),
+            trigger_event_id: "evt-cap-test".to_string(),
+            correlation_id: None,
+            aggregate_type: None,
+            aggregate_id: None,
+            state_json: "{}".to_string(),
+            current_step: None,
+            started_by: "alice-admin".to_string(),
+            authorized_by: None,
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+            completed_at: None,
+        };
+        let exec = SessionCtx {
+            id: "sess-cap-test".to_string(),
+            username: "alice-admin".to_string(),
+            roles: vec!["Admin".to_string()],
+            permissions: vec!["relay:submit".to_string()],
+            mfa_verified: true,
+        };
+        let err =
+            crate::relay::submit_for_workflow(&f.engine, &inst, "chg-cap-test", &json!({}), &exec)
+                .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("needs a capability"),
+            "unexpected: {}",
+            err.message
+        );
     }
 
     #[test]

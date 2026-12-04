@@ -255,7 +255,7 @@ try {
   {
     const db = new DatabaseSync(join(dirA, "molecule.db"));
     const maxVersion = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v;
-    ok("schema version is 21 (migration v21 applied)", maxVersion === 21, `version ${maxVersion}`);
+    ok("schema version is 22 (migration v22 applied)", maxVersion === 22, `version ${maxVersion}`);
     const registryCount = db.prepare("SELECT COUNT(*) AS n FROM event_schemas").get().n;
     ok("event_schemas holds 424 rows", registryCount === 424, `${registryCount} rows`);
     for (const col of ["trace_id", "idempotency_key", "data_classification"]) {

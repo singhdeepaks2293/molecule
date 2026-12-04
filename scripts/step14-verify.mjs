@@ -186,7 +186,7 @@ try {
     "wf-sla-breach-followup", "wf-drift-remediation-proposal",
   ];
   ok("all nine seed ids present", seedIds.every((id) => defList.some((d) => d.id === id)));
-  ok("all seeds version 1 and enabled", defList.every((d) => d.version === 1 && d.enabled === true));
+  ok("all seeds versioned as expected and enabled", defList.every((d) => (["wf-standard-change-execution", "wf-emergency-change"].includes(d.id) ? d.version === 2 : d.version === 1) && d.enabled === true), `${defList.length} definitions`);
   const schemas = await engA.api("events.schema.list", { sessionId: admin });
   const schemaList = schemas.ok ? schemas.data : [];
   ok("event registry holds 424 types at v1 (168 baseline + 181 Kafka expansion + 58 Step 16 relay + 16 Step 17 checks + 1 Step 17 release rotation)", schemas.ok && schemaList.length === 424, `${schemaList.length} types`);
@@ -280,20 +280,22 @@ try {
   ok("change approved", decided.ok && decided.data.lifecycleState === "approved");
   const sched = await engA.api("itsm.change.schedule", { sessionId: op, id: chId, version: decided.data.version });
   ok("change scheduled", sched.ok && sched.data.lifecycleState === "scheduled");
-  const relayDef = await engA.api("workflow.definition.create", {
+  // Issue #15: a relay step without a capability is refused at
+  // authoring time now (validate_step enforces the same rule
+  // dispatch enforces), so the no-capability case never reaches
+  // dispatch. With a capability the definition saves.
+  const relayDefBad = await engA.api("workflow.definition.create", {
     sessionId: admin, id: "wf-relay-honest", name: "Relay dispatch validation",
     trigger: { eventType: "itsm.incident.created", condition: null },
     steps: [{ key: "relay", type: "relay.job.submit", params: { changeId: chId } }],
   });
-  ok("relay definition created", relayDef.ok);
-  const relayStarted = await engA.api("workflow.start", {
-    sessionId: admin, definitionId: "wf-relay-honest", triggerEventId: "evt-relay-1",
-    delegation: { executor: "op1", changeId: chId, expiresAt: futureTs() },
+  ok("relay step without a capability is refused at authoring (issue #15)", !relayDefBad.ok && relayDefBad.code === "VALIDATION_FAILED", `${relayDefBad.code ?? ""} ${relayDefBad.message ?? ""}`);
+  const relayDef = await engA.api("workflow.definition.create", {
+    sessionId: admin, id: "wf-relay-honest", name: "Relay dispatch validation",
+    trigger: { eventType: "itsm.incident.created", condition: null },
+    steps: [{ key: "relay", type: "relay.job.submit", params: { changeId: chId, capability: "inventory.collect" } }],
   });
-  ok("relay instance fails (dispatch validation, no capability in step params)", relayStarted.ok && relayStarted.data.status === "failed", relayStarted.data?.status ?? relayStarted.message);
-  const relayDesc = await engA.api("workflow.describe", { sessionId: admin, instanceId: relayStarted.data.id });
-  const relayStep = relayDesc.data.steps?.[0];
-  ok("relay step error is VALIDATION_FAILED, not RELAY_NOT_IMPLEMENTED (Step 16: real submit attempted)", relayStep?.status === "failed" && relayStep?.errorCode === "VALIDATION_FAILED", relayStep?.errorCode ?? "no step");
+  ok("relay definition created (with capability)", relayDef.ok && relayDef.data.steps?.[0]?.params?.capability === "inventory.collect", relayDef.message ?? "");
   const chAfter = await engA.api("itsm.change.get", { sessionId: admin, id: chId });
   ok("refused relay writes no execution evidence (change still not-executed, scheduled)", chAfter.ok && chAfter.data.executionState === "not-executed" && chAfter.data.lifecycleState === "scheduled", chAfter.data?.executionState ?? "");
   ok("no itsm.change.execution_completed event", !(await hasEvent(engA.api, admin, "itsm.change.execution_completed")));
@@ -304,7 +306,7 @@ try {
     trigger: { eventType: "itsm.incident.created", condition: null },
     steps: [
       { key: "wait-go", type: "wait.signal", params: { signalName: "go" } },
-      { key: "relay", type: "relay.job.submit", params: { changeId: chId } },
+      { key: "relay", type: "relay.job.submit", params: { changeId: chId, capability: "inventory.collect" } },
     ],
   });
   ok("suspended-executor definition created", suspDef.ok);

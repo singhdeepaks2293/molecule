@@ -304,9 +304,17 @@ fn workflow_seeds_permissions_and_registry() {
     ] {
         assert!(ids.contains(&seed), "seed definition {seed} missing");
     }
-    assert!(defs
-        .iter()
-        .all(|d| d["version"] == 1 && d["enabled"] == true));
+    // Issue #15: the two seeds whose relay step was fixed are version
+    // 2 (capability config.backup, migration v22); the rest are v1.
+    assert!(defs.iter().all(|d| {
+        let want = if d["id"] == "wf-standard-change-execution" || d["id"] == "wf-emergency-change"
+        {
+            2
+        } else {
+            1
+        };
+        d["version"].as_i64() == Some(want) && d["enabled"] == true
+    }));
 
     // The workflow event types are registered at v1.
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
@@ -569,7 +577,7 @@ fn workflow_never_list_denied_at_definition_time() {
             "id": "wf-relay-no-delegation",
             "name": "Relay without delegation",
             "trigger": {"eventType": "itsm.incident.created", "condition": null},
-            "steps": [{"key": "relay", "type": "relay.job.submit", "params": {"changeId": "chg-nope"}}]
+            "steps": [{"key": "relay", "type": "relay.job.submit", "params": {"changeId": "chg-nope", "capability": "inventory.collect"}}]
         }),
     );
     let started = rpc.ok(
@@ -603,17 +611,18 @@ fn workflow_relay_attempts_real_submit_and_delegation_failure_closes_step() {
     let mut rpc = Rpc::new();
     let (admin, op, appr, _ro) = rpc.users();
 
-    // --- (a) Valid delegation, approved+scheduled change: the relay
-    // step now attempts a REAL submit (Step 16 supersedes the Step 14
-    // RELAY_NOT_IMPLEMENTED refusal). This fixture's step params name
-    // no capability, so the real submit fails closed at dispatch
-    // validation (VALIDATION_FAILED) and writes NO execution evidence
-    // into the change record. A full successful job via the fake
-    // worker is covered by relay_step16_tests
+    // --- (a) A relay step without a capability is refused at
+    // authoring time now (issue #15: validate_step enforces the
+    // same rule dispatch enforces — Step 16 superseded the Step 14
+    // RELAY_NOT_IMPLEMENTED refusal, and #15 moved the refusal to
+    // save time). No instance is created and no execution evidence
+    // is written into the change record. With a capability the
+    // definition saves, and the step carries it. A full successful
+    // job via the fake worker is covered by relay_step16_tests
     // (relay_workflow_step_submits_real_job).
     let ch = approved_scheduled_change(&mut rpc, &op, &appr);
     let ch_id = ch["id"].as_str().unwrap().to_string();
-    rpc.ok(
+    let (code, _) = rpc.err(
         "workflow.definition.create",
         json!({
             "sessionId": admin,
@@ -623,24 +632,18 @@ fn workflow_relay_attempts_real_submit_and_delegation_failure_closes_step() {
             "steps": [{"key": "relay", "type": "relay.job.submit", "params": {"changeId": ch_id}}]
         }),
     );
-    let started = rpc.ok(
-        "workflow.start",
+    assert_eq!(code, "VALIDATION_FAILED");
+    let def = rpc.ok(
+        "workflow.definition.create",
         json!({
             "sessionId": admin,
-            "definitionId": "wf-relay-honest",
-            "triggerEventId": "evt-relay-1",
-            "delegation": {"executor": "op1", "changeId": ch_id, "expiresAt": future_ts()}
+            "id": "wf-relay-honest",
+            "name": "Relay honest refusal",
+            "trigger": {"eventType": "itsm.incident.created", "condition": null},
+            "steps": [{"key": "relay", "type": "relay.job.submit", "params": {"changeId": ch_id, "capability": "inventory.collect"}}]
         }),
     );
-    assert_eq!(started["status"], "failed");
-    let desc = rpc.ok(
-        "workflow.describe",
-        json!({"sessionId": admin, "instanceId": started["id"]}),
-    );
-    let steps = desc["steps"].as_array().unwrap();
-    assert_eq!(steps[0]["status"], "failed");
-    assert_eq!(steps[0]["errorCode"], "VALIDATION_FAILED");
-    assert_ne!(steps[0]["errorCode"], "RELAY_NOT_IMPLEMENTED");
+    assert_eq!(def["steps"][0]["params"]["capability"], "inventory.collect");
     let ch_after = rpc.ok("itsm.change.get", json!({"sessionId": admin, "id": ch_id}));
     assert_eq!(ch_after["executionState"], "not-executed");
     assert_eq!(ch_after["lifecycleState"], "scheduled");
@@ -661,7 +664,7 @@ fn workflow_relay_attempts_real_submit_and_delegation_failure_closes_step() {
             "trigger": {"eventType": "itsm.incident.created", "condition": null},
             "steps": [
                 {"key": "wait-go", "type": "wait.signal", "params": {"signalName": "go"}},
-                {"key": "relay", "type": "relay.job.submit", "params": {"changeId": ch_id}}
+                {"key": "relay", "type": "relay.job.submit", "params": {"changeId": ch_id, "capability": "inventory.collect"}}
             ]
         }),
     );

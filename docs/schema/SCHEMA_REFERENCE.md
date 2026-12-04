@@ -1,7 +1,7 @@
 # Molecule — Schema Reference (central index)
 
 **Scope:** every schema, JSON contract, YAML config, and intent in the Molecule repo,
-documented from the code at **HEAD `3675af7`, schema v21** (GitHub issue #14).
+documented from the code at **HEAD `3675af7`, schema v21** (GitHub issue #14); migration v22 added for issue #15.
 **Generated:** 2026-12-03, refreshed 2026-12-04, from committed code only. The
 repo tree is clean at this HEAD (the #13/#17/#21 work is committed); the
 first draft's working-tree divergence (the #13 facts fix in flight) is
@@ -18,7 +18,7 @@ counting the code, not by copying a doc.
 | `01-json-rpc-methods.md` | JSON-RPC API | Full 415-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
 | `02-events-kafka.md` | Events & Kafka | 22-field envelope, 424-type registry (full list), 20 topics, 549-entry catalogue, outbox/DLQ, ECA |
 | `03-relay-facts-checks.md` | Relay, facts, checks | 38 relay methods, 19 checks methods, 9 TextFSM templates, 2 check packs, three-layer facts contract (as implemented in #13), fortios platform (v0, EXPERIMENTAL) |
-| `04-migrations-rbac.md` | Migrations & RBAC | v1–v21, 121 tables at v21, 52 permissions, role grants |
+| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22, 121 tables at v22, 52 permissions, role grants |
 | `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 15 workflow methods |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 
@@ -35,8 +35,8 @@ counting the code, not by copying a doc.
 | Relay methods | **38** | health 1, job 4, group 7, node 5, hostkey 3, evidence 4, endpoint 5, device 7, platform 2 |
 | Checks methods | **19** | `checks.pack.*` 7, `checks.precheck.run` + `checks.run.*` 2, `textfsm.template.*` 8, `textfsm.coverage` 1 |
 | TextFSM templates (built-in) | **9** | ios-xe: show_version, show_inventory, show_ip_interface_brief, passwords; eos: show_version, show_inventory, show_ip_interface_brief; fortios (v21): get_system_status, get_system_interface; + 2 seeded packs (`pack_password-encryption`, 4 pre + 3 post checks; `pack_fortios-device-health`, 5 pre + 2 post checks) |
-| Migrations | **21** (v1–v21) | `MIGRATIONS` static (migrations.rs:3369–3476); `latest_version()` = 21; fresh-DB test applies exactly [1…21] |
-| Tables at v21 | **121** | 120 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
+| Migrations | **22** (v1–v22) | `MIGRATIONS` static (migrations.rs:3369–3530); `latest_version()` = 22; fresh-DB test applies exactly [1…22] |
+| Tables at v22 | **121** | 120 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
 | RBAC permissions | **52** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 52 literals |
 | Built-in roles | Admin **52** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
 | Seed workflows | **9** | Migration v16, all v1, enabled; see `05-workflow.md` for verbatim definitions |
@@ -92,7 +92,7 @@ and the fake worker has four modes (`three-layer` default, `details-only`,
 `none`, `malformed`). FortiOS facts come from `get system status` +
 `get system interface` (§B.5).
 
-### Migrations v1–v21 (one line each; full detail in `04-migrations-rbac.md`)
+### Migrations v1–v22 (one line each; full detail in `04-migrations-rbac.md`)
 
 | v | What it added |
 |---|---|
@@ -117,6 +117,7 @@ and the fake worker has four modes (`three-layer` default, `details-only`,
 | 19 | ITSM Step 17: pre/post checks + TextFSM — packs, runs, results, snapshots, templates, allowlist (8 tables) |
 | 20 | Step 17 release: credential rotation — `device_credentials` rotation columns, `relay_jobs.credential_id`, `molecule.relay.credential_rotated` (no new tables) |
 | 21 | Issue #17: FortiOS as a Relay platform (v0, EXPERIMENTAL) — fortios capabilities row (`verified_at` NULL), 2 builtin FortiOS TextFSM templates + versions (7.4.x, Drones DRN-FGT), `pack_fortios-device-health` v1 (published), 3 allowlist rows, `relays.capabilities_json` column for worker capability advertisement (no new tables, no new event types) |
+| 22 | Issue #15: seeded relay steps missing capability — `workflow_definitions` gains version-2 rows for `wf-standard-change-execution` and `wf-emergency-change` (their relay step now carries `capability: config.backup`); v1 rows kept (definitions are append-only); `validate_step` refuses relay steps without a supported capability at authoring time (no new tables, no new event types, no new permission; issue #9 was slated for v22 and moves to v23) |
 
 Runner: one transaction per migration, SHA-256 checksum gate, v1 Phase C
 baseline adoption, abort on failure. `Engine::open` re-seeds role grants at
@@ -315,8 +316,8 @@ Items no per-area file could document from the code (see the per-area
 
 ## Versioning notes
 
-- **Schema version:** v21 (`MIGRATIONS` tops out at 21; `latest_version()`
-  returns 21; fresh-DB test applies [1…21]). Runner: one transaction per
+- **Schema version:** v22 (`MIGRATIONS` tops out at 22; `latest_version()`
+  returns 22; fresh-DB test applies [1…22]). Runner: one transaction per
   migration, SHA-256 checksum gate.
 - **Event schema:** all v1 (`schema_id = <type>/v1`); one supersession
   (`itsm.incident.sla_breached` → `itsm.sla.breached`, v8).
@@ -328,6 +329,6 @@ Items no per-area file could document from the code (see the per-area
 - **Check packs / TextFSM templates:** versioned (pack versions, template
   versions); 9 built-in v1 templates seeded (7 in v19, 2 fortios in v21);
   2 seeded packs v1 (password-encryption v19, fortios-device-health v21).
-- **Workflow definitions:** versioned rows; all 9 seeds are v1.
+- **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22).
 - **Search mappings:** versioned (`search_mappings` v1 seeds in v8).
 - **API:** `apiVersion: "1"` on every response; no per-method versioning.

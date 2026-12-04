@@ -900,7 +900,12 @@ Read-only (must never mutate the change). Fails closed, audited as
 ## 9. The 9 seed workflows (migration v16, verbatim)
 
 All version 1, `enabled = 1`, `created_by = 'migration-v16'`,
-`created_at = '2026-12-02T00:00:00Z'`. Trigger and steps are quoted
+`created_at = '2026-12-02T00:00:00Z'`. Two of these rows have since
+been superseded: migration v22 (issue #15) minted version-2 rows for
+`wf-standard-change-execution` and `wf-emergency-change` whose
+`submit-relay-job` step carries `"capability": "config.backup"` —
+see §12 item 5. The definitions below are the v1 rows as v16
+seeded them. Trigger and steps are quoted
 exactly as stored (JSON re-serialised here with the same keys and
 values; key order preserved from the INSERTs). `steps_json` for
 every seed is `{"steps": […], "compensation": […]}`.
@@ -1444,17 +1449,28 @@ Code (HEAD `3675af7`) vs existing docs. "Doc" below means
    complete. (Whether Step 17's check/template machinery counts as
    the "renderer" is a scope question for the coordinator — the
    workflow step itself is unchanged.)
-5. **Seed relay steps cannot succeed as seeded.** The doc (§7)
-   presents `wf-standard-change-execution` and
-   `wf-emergency-change` as ending in `relay.job.submit` without
-   noting a parameter gap. Both seeds pass `"params": {}` for that
-   step, but `relay::submit_for_workflow` requires a non-empty
-   `capability` param (§12) and (failing that check) the step fails
+5. **Seed relay steps cannot succeed as seeded — FIXED in migration
+   v22 (issue #15).** The doc (§7) presents
+   `wf-standard-change-execution` and `wf-emergency-change` as ending
+   in `relay.job.submit` without noting a parameter gap. Both seeds
+   passed `"params": {}` for that step, but
+   `relay::submit_for_workflow` requires a non-empty `capability`
+   param (§12) and (failing that check) the step fails
    `VALIDATION_FAILED`; before that, the step also fails closed on
-   the missing delegation (§8.2). No seed supplies a capability,
-   `ciId`/`targetCiIds`, or a delegation. The doc's §9 verification
-   used a hand-supplied delegation on an approved+scheduled change,
-   not the seed as stored.
+   the missing delegation (§8.2). Migration v22 mints version-2 rows
+   for both seeds with the relay step carrying
+   `"capability": "config.backup"` (backup-before-apply: the
+   workflow's own precheck demands a backup be present, and the
+   execution step records a fresh backup of the affected device
+   config); the v1 rows are kept (definitions are append-only).
+   `validate_step` now also refuses a `relay.job.submit` step
+   without a supported capability at authoring time, so no workflow
+   can be saved in a shape dispatch will refuse. Targets still come
+   from the change's steps at dispatch, so the seeds name no
+   `ciId`/`targetCiIds`, and no seed supplies a delegation (that is
+   still supplied per execution). The doc's §9 verification used a
+   hand-supplied delegation on an approved+scheduled change, not the
+   seed as stored.
 6. **Doc §6 says the outbox consumer is "always registered" and
    §3 says the method total is 343 → 358.** The method list itself
    matches the code (15 methods, same names/permissions). The 358

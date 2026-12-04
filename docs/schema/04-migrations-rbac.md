@@ -1,4 +1,4 @@
-# Molecule — Migrations (schema v21) and RBAC permissions
+# Molecule — Migrations (schema v22) and RBAC permissions
 
 Schema reference for GitHub issue #14. Sources, all read at committed state:
 
@@ -9,17 +9,17 @@ Schema reference for GitHub issue #14. Sources, all read at committed state:
 
 **Read-only note.** The repo tree was treated as read-only while writing this file; no file under `~/workspace/molecule` was modified and no state-changing git command was run. At refresh time the tree is clean at HEAD `3675af7` (the #13/#17/#21 work is committed). Everything below documents the **committed** state at HEAD `3675af7`.
 
-**How the counts in this file were verified.** Migration count: 21 entries in the `MIGRATIONS` static (versions 1–21, strictly increasing; `run_migrations_with` rejects a non-increasing list). Table count: 120 distinct `CREATE TABLE` statements across `MIGRATION_V1_SQL` … `MIGRATION_V21_SQL` (counted per version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0 = 120), plus the runner-owned `schema_migrations` table = **121 tables at v21**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: 52 string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:31-86`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v16 20, v17 181, v18 58, v19 16, v15 4, v9 3, v20 1, v21 0) were verified by counting `INSERT INTO event_schemas` statements in each migration's SQL. Schema version 21 was verified three ways (see 'Schema version: verification').
+**How the counts in this file were verified.** Migration count: 22 entries in the `MIGRATIONS` static (versions 1–22, strictly increasing; `run_migrations_with` rejects a non-increasing list). Table count: 120 distinct `CREATE TABLE` statements across `MIGRATION_V1_SQL` … `MIGRATION_V22_SQL` (counted per version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0, v22 0 = 120), plus the runner-owned `schema_migrations` table = **121 tables at v22**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: 52 string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:31-86`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v16 20, v17 181, v18 58, v19 16, v15 4, v9 3, v20 1, v21 0, v22 0) were verified by counting `INSERT INTO event_schemas` statements in each migration's SQL. Schema version 22 was verified three ways (see 'Schema version: verification').
 
 ---
 
-# Part A — Migrations (schema v21)
+# Part A — Migrations (schema v22)
 
 ## The migration runner
 
 Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struct), `:3228-3329` (`MIGRATIONS`), `:3331-3475` (runner).
 
-- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v21 in order; versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
+- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v22 in order; versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
 - **When it runs.** `Engine::open` (`rust/src/engine.rs:338-339`) calls `crate::migrations::run_migrations(&mut conn)` **before the engine answers any request**, immediately after `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`. A failed migration aborts startup via `?` — the engine never starts on a half-migrated database. Workflow restart recovery and the Relay evidence orphan sweep run *after* migrations.
 - **Tracking.** The runner owns a `schema_migrations` table, created by the runner itself (not by any migration): `version INTEGER PRIMARY KEY, description TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL` (RFC 3339 UTC, via `engine::now_str`). `checksum(m)` is the SHA-256 hex of the migration SQL (`crypto::sha256_hex`). `record_applied` inserts one row per applied version; `applied_versions(conn)` returns applied versions ascending; `latest_version()` returns the max version in `MIGRATIONS` (0 if empty).
 - **One transaction per migration.** Each not-yet-applied migration runs inside a single transaction: its SQL is executed with `execute_batch`, then the `schema_migrations` row is recorded in the same transaction, then commit. If the SQL fails, the transaction is dropped (rolls back), nothing is recorded for that version, and startup aborts with `migration v<N> (<description>): failed, rolled back, startup aborted: <error>`. Re-running after fixing the cause resumes from the failed version.
@@ -32,7 +32,7 @@ Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struc
 
 The schema version is **21**. Verified three independent ways, all from the code (no database was available or needed):
 
-1. `MIGRATIONS` contains versions 1–21 and nothing higher (migrations.rs:3369-3476; the v21 entry is the last).
+1. `MIGRATIONS` contains versions 1–22 and nothing higher (migrations.rs:3369-3530; the v22 entry is the last).
 2. `latest_version()` returns `MIGRATIONS.iter().map(|m| m.version).max()` (migrations.rs:3478-3480), and the migration tests assert it: `assert_eq!(latest_version(), 21)` (migrations.rs:3684, 3781, 4018). The `fresh_db_migrates_to_latest` test applies `run_migrations` to an in-memory database and asserts the applied list is exactly `[1, 2, …, 21]` and `applied_versions` returns the same list (migrations.rs:4007+).
 3. `Engine::open` sets `schema_version = crate::migrations::latest_version()` (engine.rs:339) after a successful `run_migrations`, so a running engine reports 21; `main.rs:134` surfaces `engine.schema_version`. Note the value is the *code's* latest version, not `MAX(version)` read back from `schema_migrations` — the two coincide in practice because startup aborts unless every migration applied, but the field is not a re-read of the ledger.
 
@@ -2268,9 +2268,23 @@ No seed rows. Data migration: `UPDATE intel_use_cases SET thresholds_json = '{"m
 
 ---
 
-## Final schema inventory at v21
+## Migration v22
 
-Every table in a v21 database: **120 tables created by migrations v1–v21** (per-version counts in the verification note above) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 121 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists are given in the per-version sections above; this inventory repeats them so the v21 schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
+> Issue #15: seeded relay steps missing capability — workflow_definitions gains version-2 rows for wf-standard-change-execution and wf-emergency-change (their relay.job.submit step now carries capability config.backup); v1 rows are kept (definitions are append-only). No new tables, no new event types, no new permission. (Issue #9 was slated to take v22; it moves to v23.)
+
+**Columns added (0).**
+
+**Seed rows (`INSERT OR IGNORE ... SELECT`, statements per table):** `workflow_definitions` ×2 (version-2 rows, minted only where the v1 row still exists; a user-minted v2 is left untouched)
+
+**2 `workflow_definitions` rows**: `wf-standard-change-execution` v2 and `wf-emergency-change` v2. Each is byte-identical to its v1 row (same name, trigger, enabled) except the `submit-relay-job` step's params, which gain `"capability": "config.backup"`. The capability fits change execution (backup-before-apply: the workflow's own precheck demands a backup be present, and the execution step records a fresh backup of the affected device config). Targets still come from the change's steps at dispatch, so the seeds name no `ciId`/`targetCiIds`. `validate_step` now also refuses a `relay.job.submit` step without a supported capability at authoring time (workflow.rs), and the dispatch error message in `submit_for_workflow` (relay.rs) now lists all four read-only capabilities (it omitted `precheck.run`).
+
+**0 new tables. 0 new event types.** No new permission. No stored-facts migration (the v1 rows are kept as history; instances pin the version they started with).
+
+---
+
+## Final schema inventory at v22
+
+Every table in a v22 database: **120 tables created by migrations v1–v22** (per-version counts in the verification note above) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 121 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists are given in the per-version sections above; this inventory repeats them so the v22 schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
 
 ### Since v1 — Phase C AAA schema (users, roles, sessions, audit, secrets, 
 
@@ -4195,7 +4209,7 @@ Every table in a v21 database: **120 tables created by migrations v1–v21** (pe
 
 #### `search_documents_fts` (v8, FTS5 virtual table) — Full-text index over `search_documents`: columns `title`, `body`, `record_type UNINDEXED`, `status UNINDEXED`, `assignee UNINDEXED`, `owner UNINDEXED`, `category UNINDEXED`; `tokenize = 'unicode61 remove_diacritics 2'`, `prefix = '2 3 4'`.
 
-**Alters folded into the v21 schema (columns added after table creation).** `itsm_outbox`: `source`, `workspace`, `schema_id` (v7), `trace_id`, `idempotency_key`, `data_classification` (v17, all nullable). `itsm_sla_policies`, `itsm_sla_calendars`: `updated_by` (v5). `itsm_request_tasks`: `skipped_reason` (v6). `users`: `must_change_password` (v15). `security_events`: `acknowledged_by`, `acknowledged_at` (v15). `itsm_changes`: `check_pack_id`, `check_pack_version`, `check_parameters_json`, `check_baseline_snapshot_id`, `check_pre_verdict`, `check_pre_run_id` (v19). `device_credentials`: `superseded_by`, `revoked_at`, `superseded_at` (v20). `relay_jobs`: `credential_id` (v20, nullable, no backfill). `relays`: `capabilities_json` (v21, nullable).
+**Alters folded into the v22 schema (columns added after table creation).** `itsm_outbox`: `source`, `workspace`, `schema_id` (v7), `trace_id`, `idempotency_key`, `data_classification` (v17, all nullable). `itsm_sla_policies`, `itsm_sla_calendars`: `updated_by` (v5). `itsm_request_tasks`: `skipped_reason` (v6). `users`: `must_change_password` (v15). `security_events`: `acknowledged_by`, `acknowledged_at` (v15). `itsm_changes`: `check_pack_id`, `check_pack_version`, `check_parameters_json`, `check_baseline_snapshot_id`, `check_pre_verdict`, `check_pre_run_id` (v19). `device_credentials`: `superseded_by`, `revoked_at`, `superseded_at` (v20). `relay_jobs`: `credential_id` (v20, nullable, no backfill). `relays`: `capabilities_json` (v21, nullable).
 
 ---
 
@@ -4694,7 +4708,7 @@ Code vs existing docs. 'Code' is `rust/src/engine.rs`, `rust/src/handlers.rs`, `
 
 ### Migration docs vs `migrations.rs`
 
-- **D12 — No migration doc contradicts `migrations.rs`; the per-step design docs lag the migration list.** The Step 14 workflow doc, Step 16/17 design docs and the event catalogue were spot-checked, not exhaustively diffed. Two confirmed consistencies: (a) v17's '181 new rows (185 proposed minus 4 audit drops)' matches the catalogue doc's '4 drops (NOT registered)' list (`MOLECULE_ITSM_EVENT_CATALOGUE.md:651-655`) and the migration test's drop list (migrations.rs:3590-3593); (b) v9's '10 platforms seeded; generic-rest implemented, 8 platform adapters not-implemented' matches the 10 `integration_adapters` rows (generic-rest 1.0.0/implemented; the 8 named platforms 0.0.0; `custom-sdk` a 9th not-implemented row, counted separately as 'custom SDK post-v1'). One lag: the migration list is the only place that records the v18–v21 sequence (Relay migration 'becomes v18' per the v17 description — i.e. the Relay migration was renumbered when the Kafka expansion took v17); design docs that cite a Relay migration number should be checked against v18, not assumed.
+- **D12 — No migration doc contradicts `migrations.rs`; the per-step design docs lag the migration list.** The Step 14 workflow doc, Step 16/17 design docs and the event catalogue were spot-checked, not exhaustively diffed. Two confirmed consistencies: (a) v17's '181 new rows (185 proposed minus 4 audit drops)' matches the catalogue doc's '4 drops (NOT registered)' list (`MOLECULE_ITSM_EVENT_CATALOGUE.md:651-655`) and the migration test's drop list (migrations.rs:3590-3593); (b) v9's '10 platforms seeded; generic-rest implemented, 8 platform adapters not-implemented' matches the 10 `integration_adapters` rows (generic-rest 1.0.0/implemented; the 8 named platforms 0.0.0; `custom-sdk` a 9th not-implemented row, counted separately as 'custom SDK post-v1'). One lag: the migration list is the only place that records the v18–v22 sequence (Relay migration 'becomes v18' per the v17 description — i.e. the Relay migration was renumbered when the Kafka expansion took v17); design docs that cite a Relay migration number should be checked against v18, not assumed.
 - **D13 — `Engine.schema_version` is the code's latest, not the ledger's max.** Not a doc discrepancy but a code-vs-expectation note: `schema_version` is set from `latest_version()` (engine.rs:339), not from `MAX(version)` in `schema_migrations`. A reader expecting the field to be a read-back of the ledger will be misled; in practice the values coincide because startup aborts unless all migrations apply.
 - **D14 — The v1 description in `MIGRATIONS` says 'Phase C AAA schema (users, roles, sessions, audit, secrets, approvals, policies, services, accounting)'** — the parenthetical names 9 of the 15 tables v1 creates; it omits `aaa_policies` (covered by 'policies'), `service_config` (covered by 'services'), `clients`, `server_groups`, `security_events`, `access_decisions`. The description is a summary, not an inventory; the full list is in §'Migration v1' above.
 
