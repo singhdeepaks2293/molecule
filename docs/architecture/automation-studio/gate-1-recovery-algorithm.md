@@ -1,10 +1,11 @@
 # Gate 1 — Recovery Algorithm
 
-> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
-> This revision corrects the R4 metadata and records the project-owner
-> approval of OD-20 and OD-21 (doc E); it is a documentation correction
-> only, against inspection HEAD `08435a3` ("Automation Studio Gate 1
-> Revision 4", committed and pushed 2026-12-04). Scope: design and research
+> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
+> This revision specifies the exact Windows maintenance-token transport
+> contract (Blocker 1, issue #28) and corrects the R5 metadata (Blocker 2,
+> issue #28); it is a documentation correction only, against inspection
+> HEAD `e580460` ("Automation Studio Phase 2–7 complete architecture
+> design", committed and pushed 2026-12-04). Scope: design and research
 > only. No implementation is authorized by this document, and no source code,
 > migration, database, or other file is changed by it.
 > Phase 1 baseline commit: `229db2f` ("Automation Studio Phase 1", issue #26).
@@ -18,24 +19,31 @@
 > committed and pushed 2026-12-04).
 > R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
-> tree verified clean at R5 start (`git status --short` empty).
+> R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
+> tree at R6 start: 16 modified files + 1 untracked file (consolidated
+> Phase 2–7 correction work in progress; full breakdown in doc E §6
+> R6 verification).
 > **Code-inspection baseline:** the engine code verified in §1–§2 was
 > inspected at `e4f0f99`; no engine code changed between `e4f0f99` and
-> `08435a3` — the range contains only the four documentation commits
-> `f9aa7d1`, `ef6ca6e`, `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the
-> file:line evidence stands. The R1 claim that the documents were
-> uncommitted with "no commit or push" is corrected here: R1 was committed
-> as `f9aa7d1` and pushed. The R2 claim that the five documents were
-> "uncommitted working-tree changes" with "no commit or push" is likewise
-> corrected here: R2 was committed as `ef6ca6e` and pushed 2026-12-04.
-> The R3 claim that the five documents were "uncommitted working-tree
-> changes" with "no commit or push" is likewise corrected here: R3 was
-> committed as `1598b64` and pushed 2026-12-04. The R4 claim that the five
+> `e580460` — the range contains only documentation commits (verified by
+> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`), so the file:line evidence stands. The
+> R1 claim that the documents were uncommitted with "no commit or push"
+> is corrected here: R1 was committed as `f9aa7d1` and pushed. The R2
+> claim that the five documents were "uncommitted working-tree changes"
+> with "no commit or push" is likewise corrected here: R2 was committed
+> as `ef6ca6e` and pushed 2026-12-04. The R3 claim that the five
 > documents were "uncommitted working-tree changes" with "no commit or
-> push" is likewise corrected here: R4 was committed as `08435a3` and
-> pushed 2026-12-04. The R5 revisions in this file are uncommitted
-> working-tree changes; no commit or push was made by R5.
+> push" is likewise corrected here: R3 was committed as `1598b64` and
+> pushed 2026-12-04. The R4 claim that the five documents were
+> "uncommitted working-tree changes" with "no commit or push" is likewise
+> corrected here: R4 was committed as `08435a3` and pushed 2026-12-04.
+> The R5 claim that the five documents were "uncommitted working-tree
+> changes" with "no commit or push" is likewise corrected here: R5 was
+> committed as `8542131` and pushed 2026-12-04. The R5 revisions in this
+> file are committed at `8542131`.
 >
 > **R4 correction record.** This revision applies the shared R4 decision
 > record (D-R4-1 – D-R4-3) and the R4 header template (D-R4-4); where this
@@ -57,10 +65,14 @@
 > abandoned (not_started is initial); state-check compensation nodes are
 > operator-resolved via checkStep, not a needs_intervention trigger
 > (§3 step 6, §6.6, §9 rows 29–30). (4) R5 metadata per D-R4-4:
-> inspection HEAD 08435a3; R4 committed as 08435a3 and pushed 2026-12-04; R5
-> revisions uncommitted, no commit or push by R5. R5 approves OD-20 and
+> inspection HEAD e580460; R4 committed as 08435a3 and pushed 2026-12-04; R5
+> committed as 8542131 and pushed 2026-12-04. R5 approves OD-20 and
 > OD-21 (doc E); the R4 revision as a whole is not approved by this revision.
+> R6 does not approve Gate 1: issue #28 remains open until the final Gate 1
+> review is completed and the project owner explicitly approves.
 > The full OD-20 / OD-21 text lives in doc E.
+>
+> **R6 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R6 does not approve Gate 1. (1) Metadata: inspection HEAD `e580460`, R5 committed as `8542131` and pushed 2026-12-04 (the R5 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) The exact Windows maintenance-token transport contract is specified in doc A §7.1 (R6); the R5 deferral is withdrawn. The maintenance-token references in §1/§3 and §9 rows 32–33 point at doc A §7.1 and need no change.
 >
 > **Verified vs proposed behaviour.** Statements marked "today" / "verified"
 > were confirmed in the code at `e4f0f99` (see the verified-facts note in
@@ -91,9 +103,9 @@
 > [C — Execution-State Schema](gate-1-execution-state-schema.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3`
-> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection
-> baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `e580460`
+> (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; R5 `8542131`; code-inspection
+> baseline `e4f0f99` — no engine code changed between `e4f0f99` and `e580460`), schema v24.
 > Design only — no implementation is authorized by this document. The
 > pseudocode in §3 is a specification, not code to be compiled; do not
 > implement it under this gate.

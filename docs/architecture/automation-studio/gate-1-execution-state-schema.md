@@ -1,6 +1,6 @@
 # Gate 1 — Execution-State Schema
 
-> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
+> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -15,17 +15,24 @@
 > committed and pushed 2026-12-04).
 > R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
-> tree verified clean at R5 start (`git status --short` empty).
+> R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
+> tree at R6 start: 16 modified files + 1 untracked file (consolidated
+> Phase 2–7 correction work in progress; full breakdown in doc E §6
+> R6 verification).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` — the
-> range contains only the four documentation commits `f9aa7d1`, `ef6ca6e`,
-> `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `e580460` — the
+> range contains only documentation commits (verified by
+> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`), so the file:line
 > evidence stands.
 > The R4 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R4 was committed as
-> `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R5.
+> `08435a3` and pushed 2026-12-04. The R5 claim that the five documents
+> were "uncommitted working-tree changes" with "no commit or push" is
+> likewise corrected here: R5 was committed as `8542131` and pushed
+> 2026-12-04. The R5 revisions in this file are committed at `8542131`.
 > **Design only — no implementation is authorized by this document.**
 > Verified behaviour (read-only inspection at `e4f0f99` — no engine code
 > changed between `e4f0f99` and `08435a3`, which contains only these five
@@ -46,7 +53,7 @@
 > D-R4-1), and the maintenance-token transport (§3.1, D-R4-2 /
 > OD-21): the token travels by inherited file descriptor / pipe, never
 > by environment variable, and the R3 claim that it "never leaves
-> main's and the engine's memory" is withdrawn as stated (see §3.1). R5 corrects the R4 metadata and records the owner approval of OD-20 and OD-21 (doc E).
+> main's and the engine's memory" is withdrawn as stated (see §3.1). R5 corrects the R4 metadata and records the owner approval of OD-20 and OD-21 (doc E). R6 specifies the exact Windows transport contract (doc A §7.1) and corrects the R5 metadata.
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -55,7 +62,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `e580460` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; R5 `8542131`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `e580460`), schema v24.
 > Design only — no implementation is authorized by this document. The DDL in
 > §3 is a **proposed** schema for the Phase 2 migration; no migration is
 > created or modified by this gate (the migration number is rechecked at

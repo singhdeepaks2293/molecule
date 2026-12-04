@@ -2,7 +2,7 @@
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
-> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
+> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -17,12 +17,17 @@
 > committed and pushed 2026-12-04).
 > R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
-> tree verified clean at R5 start (`git status --short` empty).
+> R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
+> tree at R6 start: 16 modified files + 1 untracked file (consolidated
+> Phase 2–7 correction work in progress; full breakdown in doc E §6
+> R6 verification).
 > **Code-inspection baseline:** the engine code verified in §2 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` —
-> the range contains only the four documentation commits `f9aa7d1`,
-> `ef6ca6e`, `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `e580460` —
+> the range contains only documentation commits (verified by
+> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`), so the file:line
 > evidence stands. The R1 claim that the five documents were "uncommitted
 > working-tree files" with "no commit or push" is corrected here: R1 was
 > committed as `f9aa7d1` and pushed. The R2 claim that the five documents
@@ -33,8 +38,11 @@
 > here: R3 was committed as `1598b64` and pushed 2026-12-04. The R4
 > claim that the five documents were "uncommitted working-tree changes"
 > with "no commit or push" is likewise corrected here: R4 was committed
-> as `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R5.
+> as `08435a3` and pushed 2026-12-04. The R5 claim that the five
+> documents were "uncommitted working-tree changes" with "no commit or
+> push" is likewise corrected here: R5 was committed as `8542131` and
+> pushed 2026-12-04. The R5 revisions in this file are committed at
+> `8542131`.
 > **Verified vs proposed:** §2 (including §2.9, added in R1, §2.10, added
 > in R2, and §2.11, added in R3) records behaviour **verified** against
 > the code at `e4f0f99`, with file:line evidence; everything in §3 onward
@@ -45,12 +53,14 @@
 > **(R2)** where they first appear; R3 normative decisions are labelled
 > **(R3)** where they first appear; R4 normative decisions are labelled
 > **(R4)** where they first appear. R5 records the owner approval of OD-20
-> and OD-21 (doc E) and corrects the R4 metadata. §2.12, added in R4,
-> records the R4 correction record; the R5 metadata correction is recorded
+> and OD-21 (doc E) and corrects the R4 metadata. R6 specifies the exact
+> Windows maintenance-token transport contract (§7.1, OD-21) and corrects
+> the R5 metadata. §2.12, added in R4, records the R4 correction record;
+> the R5 metadata correction and the R6 metadata correction are recorded
 > there.
 > This document was written read-only against the repo tree: no source file,
 > migration, database, or dependency was modified. The R5 revisions in this
-> file are uncommitted working-tree changes; the R4 documents are committed
+> file are committed at `8542131`; the R4 documents are committed
 > at `08435a3`.
 >
 > Conventions: field names are quoted exactly as they appear in code or stored
@@ -116,9 +126,9 @@ snapshot.
 
 | Item | Value |
 |---|---|
-| Branch / HEAD | `main` / `08435a3` "Automation Studio Gate 1 Revision 4 (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`; R5 inspection at `08435a3`) |
-| Parent | `1598b64` (R3 revision; the R2 parent was `ef6ca6e`, the R1 parent was `f9aa7d1`, the R0 parent was `d078154`, #15 seed-workflow fix) |
-| Working tree | Clean before and after inspection (R5: `git status --short` empty at R5 start; the R5 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only) |
+| Branch / HEAD | `main` / `e580460` "Automation Studio Phase 2–7 complete architecture design (issue #26)" (R0 inspection was at `229db2f`; R4 inspection at `1598b64`; R5 inspection at `08435a3`; R6 inspection at `e580460`) |
+| Parent | `f15d1f9` (Gates 2–4; the R5 revision was `8542131`, the R4 revision was `08435a3`, the R3 revision was `1598b64`, the R2 revision was `ef6ca6e`, the R1 revision was `f9aa7d1`, the R0 revision was `e4f0f99`, Phase 1 baseline `229db2f`, #15 seed-workflow fix `d078154`) |
+| Working tree | Not clean at R6 start (R6: `git status --short` at R6 start → 16 modified files + 1 untracked file, the consolidated Phase 2–7 correction work in progress; the R6 revisions are uncommitted working-tree changes to the five Gate 1 `.md` files only at the time of writing — see the header and doc E §6 R6 verification) |
 | Schema version | v24 (`MIGRATIONS` max; `latest_version()`, `rust/src/migrations.rs:4266`); v23 has no migration (reserved for issue #9) |
 | Workflow engine | `rust/src/workflow.rs`, 5,084 lines; `rust/src/secret_scan.rs`, 394 lines (new in Phase 1) |
 | Methods / events / tables | 416 JSON-RPC methods, 424 event types, 122 tables |
@@ -126,8 +136,9 @@ snapshot.
 
 Nothing has changed in the ENGINE code since Phase 1: HEAD, tree, and
 migration sequence are exactly as the Phase 1 verification report recorded
-them, and the only commits since Phase 1 are the Gate 1 documentation
-commits (`e4f0f99`, `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3` — no source, migration, or
+them, and the commits since Phase 1 are documentation only
+(`e4f0f99`, `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`, `8542131` —
+Gate 1; `f15d1f9` — Gates 2–4; `e580460` — Phase 2–7; no source, migration, or
 database change in any of them).
 
 ### 2.2 The execution model today: flat, linear, three transactions per step
@@ -767,9 +778,28 @@ the R4 revisions in this file are uncommitted working-tree changes; no
 commit or push was made by R4. **Correction (R5):** R4 was committed as
 `08435a3` and pushed 2026-12-04, so the R4 revisions are no longer
 uncommitted working-tree changes; the R5 revisions in this file are
-uncommitted working-tree changes and no commit or push was made by R5.
+committed at `8542131` (committed and pushed 2026-12-04 — see
+**Metadata (R6)** below).
 R5 approves OD-20 and OD-21 (doc E); it does not approve the R4 revision
 as a whole.
+**Metadata (R6):** R6 re-inspected the tree at `e580460` (HEAD, branch
+`main`, schema v24). Working tree at R6 start: 16 modified files + 1
+untracked file — the consolidated Phase 2–7 correction work in progress
+(15 Phase 2–7 / Gates 2–4 correction files +
+`gate-1-state-machine.md`, modified by that correction pass; 1 untracked
+file `phase-2-to-final-contract-matrix.md`); no Gate 1 document other
+than `gate-1-state-machine.md` was modified at R6 start.
+`git log e4f0f99..e580460` shows exactly seven commits (`f9aa7d1`,
+`ef6ca6e`, `1598b64`, `08435a3`, `8542131`, `f15d1f9`, `e580460`), all
+containing only documentation files — no engine code changed between
+`e4f0f99` and `e580460`, so all R0/R1/R2/R3/R4/R5 file:line evidence
+stands. **Correction (R6):** R5 was committed as `8542131` and pushed
+2026-12-04, so the R5 revisions are no longer uncommitted working-tree
+changes; the R5 revisions in this file are committed at `8542131`. R6
+specifies the exact Windows maintenance-token transport contract (§7.1,
+OD-21 — #28 Blocker 1) and corrects the R5 metadata (#28 Blocker 2).
+R6 does not approve Gate 1: #28 remains open until the final Gate 1
+review is completed and the project owner explicitly approves.
 
 ## 3. Architectural objectives — how this design meets them
 
@@ -1564,7 +1594,7 @@ before forwarding (return 403, no engine call). Both denials are future
 implementation work (today the proxy forwards everything and main
 forwards everything); the acceptance tests in §11 prove them.
 
-**Maintenance token transport contract (R5, Correction A — OD-21).**
+**Maintenance token transport contract (R5, Correction A; exact Windows contract specified in R6 — OD-21).**
 The R4 "inherited fd/pipe" description is the POSIX form of the
 contract; this subsection states the exact contract for both supported
 platforms. The security model is unchanged from R4 (OD-21 approved):
@@ -1576,7 +1606,10 @@ only `workflow.recover` under `workflow:recover`, invalidated when the
 engine process exits, regenerated for every new engine process. No new
 authentication framework, cryptographic protocol, or security subsystem
 is introduced. The R4 threat model and residual risks below are
-retained unchanged.
+retained unchanged. R6 withdraws the R5 deferral of the Windows
+handle-identifier mechanism ("exact parameter spelling is a Phase 2
+implementation detail"): the exact mechanism is specified below
+(step 3 — the handle value as the first stdin line).
 
 **POSIX transport contract — exact lifecycle.** "fd 3" below is the
 POSIX form: stdin is 0, stdout is 1, stderr is 2, and the token pipe's
@@ -1653,31 +1686,103 @@ created with inheritance enabled — none of the POSIX fd numbering
 (fd 3) applies on Windows. The Windows contract delivers the same
 security guarantees through native Windows mechanisms:
 
-1. **Create.** Electron main creates a dedicated anonymous pipe (or an
-   equivalent secure inherited-handle mechanism) used for nothing but
-   this token. Only the read end is made inheritable; the write end is
-   not inheritable.
+1. **Create.** Electron main creates a dedicated anonymous pipe used for
+   nothing but this token, via `CreatePipe` with a `SECURITY_ATTRIBUTES`
+   whose `bInheritHandle` is `TRUE` for the read end and whose
+   `lpSecurityDescriptor` is the default DACL; buffer size 0 (system
+   default). Only the read end is made inheritable; the write end is
+   not inheritable. The pipe carries the 32-byte token and nothing else.
 2. **Spawn with an explicit inherit list.** Main creates the engine
-   process with handle inheritance enabled for the intended read
-   handle only (an explicit inheritance list naming exactly that
-   handle), so unrelated handles are not inherited unnecessarily.
-   No other handle is inherited for this purpose.
-3. **Pass the handle through a documented startup contract.** The
-   engine obtains the inherited read handle through the startup
-   contract: main conveys the handle's identifier (a handle value
-   only — never token bytes) as a documented startup parameter, and
-   the Rust engine reads the token from that inherited handle at
-   startup, before serving any RPC. The token itself is never copied
-   into command-line arguments or environment variables, in either
-   direction. The exact spelling of the startup parameter is a Phase 2
-   implementation detail fixed by that contract; what this contract
-   fixes is the interface and the responsibility boundary — main
-   creates and passes the handle, the engine obtains and reads it,
-   neither side invents a second channel.
-4. **Read exactly 32 bytes.** The engine reads the handle in a loop
-   until exactly 32 bytes have been accumulated (short reads retried,
-   not treated as the token), then expects end-of-stream; any
-   additional byte is a malformed / duplicate delivery.
+   process with `CreateProcess`, `bInheritHandles = TRUE`, and
+   `EXTENDED_STARTUPINFO_PRESENT`, using a `STARTUPINFOEX` whose
+   attribute list carries exactly one entry —
+   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with the inherit list `{ hRead }`
+   — built with `InitializeProcThreadAttributeList` /
+   `UpdateProcThreadAttribute` and freed with
+   `DeleteProcThreadAttributeList` after the spawn. Only `hRead` is
+   inherited by the engine; no other inheritable handle in main is
+   passed to the child. This restricted inheritance is the critical
+   security step: by default every `bInheritHandle = TRUE` handle
+   would be inherited by every child, which is not what this contract
+   wants.
+3. **Pass the handle identifier on stdin (R6 — the R5 deferral is
+   withdrawn).** Main writes the handle value as a decimal integer on
+   the child's stdin as the very first line, `HANDLE:<value>\n`,
+   before the JSON-RPC stream begins; lines 2+ are the NDJSON
+   JSON-RPC stream. The handle value is NOT secret: a `HANDLE` is a
+   pointer-sized integer, and it is useless to another process without
+   `DuplicateHandle` access to the engine process; the 32-byte token
+   read from the pipe is the secret. The value is not passed in the
+   environment or on the command line (both are visible to any process
+   via Task Manager / process inspection), and not on a second pipe
+   (a second inheritance mechanism for a non-secret value buys no
+   security). The exact spelling of the startup parameter is therefore
+   FIXED by this contract — it is not a Phase 2 implementation detail.
+   Main must not write any JSON-RPC until the `HANDLE:` line is written.
+4. **Read exactly 32 bytes.** At startup, before serving any RPC, the
+   engine reads the first stdin line, parses the handle, and reads the
+   handle in a loop until exactly 32 bytes have been accumulated
+   (short reads retried, not treated as the token), then performs a
+   bounded read expecting end-of-stream; any additional byte is a
+   malformed / duplicate delivery. The token is held in
+   `Zeroizing<[u8; 32]>` (`zeroize` is already an engine dependency —
+   `rust/Cargo.toml:41` — so this adds no new dependency) and zeroized
+   on drop. Reference implementation (specification, not compiled code
+   — the error-code names are the contract's startup-failure codes;
+   the Rust enum shape is a Phase 2 implementation detail):
+
+   ```rust
+   use std::fs::File;
+   use std::io::{BufRead, Read};
+   use std::os::windows::io::{FromRawHandle, RawHandle};
+   use zeroize::Zeroizing;
+
+   fn read_maintenance_token(stdin: &mut impl BufRead)
+       -> Result<Zeroizing<[u8; 32]>, StartupError>
+   {
+       // 1. Read the first line from stdin: `HANDLE:<value>\n`.
+       let mut line = String::new();
+       stdin.read_line(&mut line)
+           .map_err(|_| StartupError::TokenHandleParseFailed)?;
+       // 2. Parse the handle value (a decimal integer; not secret).
+       let handle_value = line
+           .strip_prefix("HANDLE:")
+           .and_then(|s| s.trim().parse::<isize>().ok())
+           .ok_or(StartupError::TokenHandleParseFailed)?;
+       // 3. Take ownership of the inherited handle. `from_raw_handle`
+       //    does NOT validate: an invalid value surfaces as a read
+       //    error with zero bytes read, reported as
+       //    TOKEN_HANDLE_INVALID (see the failure table, step 8).
+       let raw_handle = handle_value as RawHandle;
+       let mut token_file = unsafe { File::from_raw_handle(raw_handle) };
+       // 4. Read exactly 32 bytes (short reads retried in the loop).
+       let mut token = Zeroizing::new([0u8; 32]);
+       let mut total_read = 0;
+       while total_read < 32 {
+           match token_file.read(&mut token[total_read..]) {
+               Ok(0) => return Err(StartupError::TokenShortRead(total_read)),
+               Ok(n) => total_read += n,
+               Err(_) if total_read == 0 =>
+                   return Err(StartupError::TokenHandleInvalid),
+               Err(_) => return Err(StartupError::TokenReadFailed),
+           }
+       }
+       // 5. Expect end-of-stream: any extra byte is a malformed
+       //    delivery. EOF arrives because main closes hWrite
+       //    immediately after the single write (step 9) — if main kept
+       //    hWrite open, this read would block forever; that was the
+       //    R6-corrected defect.
+       let mut extra = [0u8; 1];
+       match token_file.read(&mut extra) {
+           Ok(0) => {} // EOF, as expected
+           Ok(_) => return Err(StartupError::TokenExtraBytes),
+           Err(_) => return Err(StartupError::TokenReadFailed),
+       }
+       // 6. Close the handle (`File::drop` calls `CloseHandle`).
+       drop(token_file);
+       Ok(token)
+   }
+   ```
 5. **Close immediately after reading.** The engine closes the handle
    immediately after the 32 bytes are read — before spawning any child
    process (including Python relay workers) and before serving RPCs.
@@ -1689,18 +1794,89 @@ security guarantees through native Windows mechanisms:
    children are spawned with handle inheritance disabled for the
    token handle (inheritance off, or an explicit inherit list that
    excludes it); the handle is already closed before any spawn, so
-   there is nothing for a child to inherit.
+   there is nothing for a child to inherit. The engine spawns the
+   relay worker with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming only
+   the handles the worker should inherit — its stdio NDJSON channel
+   and the per-launch HMAC key pipe (the engine already passes the
+   worker its HMAC key over an inherited fd 3 — `relay.rs:5` — never
+   argv, never env). Defence in depth: even if the close-before-spawn
+   in step 5 failed, the token handle is not in the worker's inherit
+   list.
 8. **Fail closed.** If the handle is missing, invalid, truncated,
    unreadable, or any read errors, engine startup aborts before any
    RPC is served and before maintenance authority is established.
-   The failure is reported to main without token material.
-9. **Cleanup.** On startup failure both pipe ends are closed by their
+   The failure is reported to main without token material (exit status
+   / stderr, no token bytes). There is no retry of delivery to the same
+   engine process and no fallback transport; a fresh spawn mints a
+   fresh token. Failure table — all fail-closed; error codes are logged
+   and audited without the token value:
+
+   | Failure mode | Detection | Response |
+   |---|---|---|
+   | First stdin line is not `HANDLE:<value>` | Parse failure | Abort startup with `TOKEN_HANDLE_PARSE_FAILED` |
+   | Handle value is not a valid `HANDLE` | Read error with zero bytes read (`File::from_raw_handle` does not validate) | Abort startup with `TOKEN_HANDLE_INVALID` |
+   | Read returns 0 bytes before 32 bytes are read | `TokenShortRead` | Abort startup with `TOKEN_SHORT_READ` |
+   | Read returns an error after some bytes | Read error | Abort startup with `TOKEN_READ_FAILED` |
+   | More than 32 bytes are available (no EOF after 32) | `TokenExtraBytes` | Abort startup with `TOKEN_EXTRA_BYTES` |
+   | Parent crashes before writing | Read returns 0 bytes immediately | Abort startup with `TOKEN_SHORT_READ` |
+   | Parent writes but does not close `hWrite` | Read blocks forever after 32 bytes | This is the bug the R6 correction fixes — the parent MUST close `hWrite` after writing (step 9); the engine cannot distinguish this from a slow writer, so the contract places the obligation on main |
+9. **Cleanup — CORRECTED in R6.** Main closes its write end
+   IMMEDIATELY after writing the 32 bytes, and closes its own copy of
+   the read end after spawn. Closing the write end is what lets the
+   engine observe end-of-file after the 32 bytes (step 4). The first
+   draft of this contract said main keeps the write end open for the
+   engine's lifetime — that was WRONG: with `hWrite`
+   still open, the engine's bounded EOF read in step 4 blocks forever
+   and startup hangs. The POSIX contract (step 5) already closes the
+   write end immediately after the write; Windows now matches it
+   exactly. On startup failure both pipe ends are closed by their
    owners (main closes the write end and its copy of the read end; the
    engine closes the inherited handle if it holds it). There is no
    retry of delivery to the same engine process and no fallback
    transport; a fresh spawn mints a fresh token.
 
-**Cross-platform comparison (R5, Correction A).** One table; the
+**Residual risks (R6 — stated, not claimed away).** Core dumps may
+capture heap memory including the token — mitigation: the token is
+held in `Zeroizing<[u8; 32]>` and zeroized on drop; Windows core dumps
+are disabled by default for console applications, but this is not
+guaranteed. In-launch replay: an attacker who can observe the handle
+value on stdin would need to have compromised the parent process to do
+so, at which point the game is already lost; the handle value itself is
+not secret, and the window of exposure is minimal because the engine
+closes the handle immediately after reading. The R4 threat model
+exclusions stand unchanged: active same-UID attack (ptrace,
+`/proc/<pid>/mem`), privileged administrators / root, and compromised
+same-user plugins are excluded; remote network attackers are out of
+scope.
+
+**Gap 1 — stdin protocol divergence (ARCHITECTURAL DECISION, R6).**
+POSIX stdin is pure JSON-RPC from byte 0; Windows stdin starts with
+`HANDLE:<value>\n`, then JSON-RPC. `main.rs` must branch on platform:
+on Windows, read the HANDLE line first, then hand stdin to the JSON-RPC
+parser; on POSIX, hand stdin directly to the JSON-RPC parser. The
+web-server spawn path (`scripts/web-server.mjs`) must also write the
+HANDLE line on Windows. Main must not write any JSON-RPC until the
+HANDLE line is written. This is an architectural decision, not a detail.
+
+**Gap 2 — native addon prerequisite (R6, recorded not invented).**
+Node.js cannot call `CreateProcess` with `STARTUPINFOEX` directly.
+Options: (a) a small native addon (C++ via `node-addon-api`), or (b) a
+small Rust helper binary that Electron spawns. The choice is an
+implementation decision, not an architectural one. `child_process.spawn`
+does not expose `STARTUPINFOEX` and does not work. This prerequisite
+must be satisfied before the Windows transport can be implemented.
+
+**OD-W1 — handle-value passing mechanism: stdin first line (APPROVED in
+R6).** Alternative considered: a separate pipe for the handle value —
+rejected: it doubles the inheritance complexity for a non-secret value.
+
+**OD-W2 — token zeroization: `Zeroizing<[u8; 32]>` (APPROVED in R6).**
+`zeroize` is already an engine dependency (`rust/Cargo.toml:41`),
+verified; no new dependency. Alternative considered: manual zeroization
+with `std::ptr::write_volatile` — rejected: `Zeroizing` is already the
+engine's zeroization mechanism.
+
+**Cross-platform comparison (R5, Correction A; Windows column corrected in R6).** One table; the
 guarantees are equivalent even where the OS mechanisms differ. The
 platforms do not share identical primitives.
 
@@ -1708,12 +1884,12 @@ platforms do not share identical primitives.
 |---|---|---|
 | Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated anonymous pipe (or equivalent secure inherited-handle mechanism); only the read end made inheritable, write end not inheritable; used only for the token |
 | Child process inheritance | Read end inherited explicitly as fd 3 via the spawn configuration; write end never inherited by the engine | Engine created with inheritance enabled for the intended read handle only (explicit inherit list); unrelated handles not inherited |
-| Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle, identified by a documented startup parameter carrying the handle identifier only (never token bytes) |
+| Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle; handle value delivered as the first stdin line `HANDLE:<value>` before the JSON-RPC stream (R6 exact contract — the R5 "documented startup parameter" deferral is withdrawn) |
 | Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed |
 | Close after read | Engine closes fd 3 immediately after reading, before any spawn and before serving RPCs | Engine closes the handle immediately after reading, before any spawn and before serving RPCs |
 | Relay worker isolation | fd 3 closed before any spawn; relay spawns use close-on-exec / explicit descriptor lists; token never in any child environment | Handle closed before any spawn; relay/other children spawned with inheritance disabled for the token handle (or an explicit inherit list excluding it); token never in any child environment or command line |
 | Startup failure | Missing / malformed / truncated / unreadable fd 3, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process | Missing / invalid / truncated / unreadable handle, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process |
-| Cleanup | Main closes the write end after the single write and its read-end copy after spawn; engine closes fd 3 after reading; on failed startup both ends are closed, pipe and token are never reused | Main closes the write end and its read-end copy; engine closes the inherited handle if it holds it; on failed startup both ends are closed, pipe and token are never reused |
+| Cleanup | Main closes the write end after the single write and its read-end copy after spawn; engine closes fd 3 after reading; on failed startup both ends are closed, pipe and token are never reused | Main closes the write end IMMEDIATELY after the single write (the close delivers EOF — R6 correction of the first draft, which wrongly kept hWrite open) and its read-end copy after spawn; engine closes the handle after reading; on failed startup both ends are closed, pipe and token are never reused |
 
 **Trust-boundary diagram (proposed).**
 
@@ -2096,7 +2272,7 @@ result, or user-visible response** — including via containers or loops.
 | Secret values in checkpoints / persisted state | The checkpoint snapshot is built from rows that have already passed the output scan. **R1:** the snapshot contains no values at all (§5.2), so the snapshot re-scan becomes a **structural assert on refs / hashes** — the writer verifies the snapshot holds only the allowed ref/hash/counter/position shape and refuses (audit, never truncate) any value-shaped field. The `$secretRef` refusal is still OD-6, unchanged (§2.6). |
 | Secret values in recovery diagnostics | Recovery emits step keys, node paths, and error codes only — never values, payloads, or inputs. `resumed_after_restart` payloads carry counts and ids (existing pattern). |
 | Secret values in audit and events | Unchanged Phase 1 rules: events carry ids/states/codes/counts only; audit goes through `validate_audit_content`. |
-| Maintenance token (R4 — OD-18/OD-21) | In-memory only, never persisted to SQLite, never written to a log, never returned in any RPC response, never included in an audit row or event payload. Minted per engine spawn (32-byte CSPRNG) and delivered via an inherited pipe (POSIX: extra stdio fd 3; Windows: inherited anonymous-pipe handle — full transport contract in §7.1, R5 Correction A) — never via environment, never in any process environment. Rotated per launch; rotation = revocation. The token is not a secret *value* in state — it never enters any state row. |
+| Maintenance token (R4 — OD-18/OD-21) | In-memory only, never persisted to SQLite, never written to a log, never returned in any RPC response, never included in an audit row or event payload. Minted per engine spawn (32-byte CSPRNG) and delivered via an inherited pipe (POSIX: extra stdio fd 3; Windows: inherited anonymous-pipe handle — full transport contract in §7.1, R5 Correction A, exact Windows contract specified in R6) — never via environment, never in any process environment. Rotated per launch; rotation = revocation. The token is not a secret *value* in state — it never enters any state row. |
 | Audit rows (R3 — OD-19 target) | TODAY the audit row is outside the state tx (best-effort, silently dropped on refusal — §2.11). TARGET: every workflow audit row inside the same tx as its state transition, so a failed audit rolls the transition back. Audit content boundary unchanged (`validate_audit_content` rejects, never redacts). |
 
 **Why recovery does not depend on plaintext credentials:** a node's
@@ -2161,7 +2337,7 @@ are:
     scheduled execution are Phase 6. The tick path runs as actor
     `system:maintenance` under the new narrow permission
     `workflow:recover`, authenticated by the per-launch maintenance token
-    (OD-18; transport corrected R4, R5 Correction A — OD-21: delivered via
+    (OD-18; transport corrected R4, R5 Correction A, exact Windows contract specified in R6 — OD-21: delivered via
     inherited pipe at spawn — POSIX fd 3, Windows inherited handle, §7.1 —
     never via environment): main holds the engine's
     stdio handles and the token, the engine verifies the token in memory,
@@ -2274,14 +2450,18 @@ are:
     side effect; (n) audit attribution — the tick path is audited as
     actor `system:maintenance` with the `maintenance_tick` marker, and
     the on-demand path as the Admin user's id; (o) Windows transport and
-    startup failure (R5, Correction A) — on Windows the token is
-    delivered via the inherited anonymous-pipe handle (never argv/env);
-    if the handle is missing, invalid, truncated, or unreadable, engine
-    startup aborts before any RPC is served, no maintenance authority
-    is established, and both pipe ends are closed; a fresh spawn mints
-    a fresh token. The POSIX startup-failure case is the same: a
-    missing, malformed, truncated, or unreadable fd 3 aborts startup
-    the same way (§7.1).
+    startup failure (R5, Correction A; exact contract specified in R6) —
+    on Windows the token is delivered via the inherited anonymous-pipe
+    handle (never argv/env); the handle value is passed as the first
+    stdin line `HANDLE:<value>` before the JSON-RPC stream; the parent
+    closes hWrite immediately after writing the 32 bytes (the close
+    delivers the EOF the engine checks for — the R6 correction of the
+    first draft, which wrongly kept hWrite open); if the handle is
+    missing, invalid, truncated, or unreadable, engine startup aborts
+    before any RPC is served, no maintenance authority is established,
+    and both pipe ends are closed; a fresh spawn mints a fresh token.
+    The POSIX startup-failure case is the same: a missing, malformed,
+    truncated, or unreadable fd 3 aborts startup the same way (§7.1).
 21. (R3 — audit and transactions; doc D §7, OD-19) Each scenario has an
     expected DURABLE result: (a) state tx succeeds and audit fails —
     TARGET (OD-19): the audit row is inside the state tx, so the failed

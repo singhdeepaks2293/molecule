@@ -1,6 +1,6 @@
 # Gate 1 — State Machines
 
-> **Gate 1 Revision 5 (R5) — metadata + owner approvals (OD-20, OD-21), 2026-12-04.**
+> **Gate 1 Revision 6 (R6) — Windows transport contract (Blocker 1) + metadata corrections (Blocker 2), 2026-12-04.**
 > Scope: design and research only. No implementation is authorized by this
 > document. No source code, migration, database, or other file was modified
 > by this revision.
@@ -15,16 +15,23 @@
 > committed and pushed 2026-12-04).
 > R4 revision commit: `08435a3` ("Automation Studio Gate 1 Revision 4",
 > committed and pushed 2026-12-04).
-> Current inspection HEAD: `08435a3`, branch `main`, schema v24, working
-> tree verified clean at R5 start (`git status --short` empty).
+> R5 revision commit: `8542131` ("Automation Studio Gate 1 Revision 5",
+> committed and pushed 2026-12-04).
+> Current inspection HEAD: `e580460`, branch `main`, schema v24, working
+> tree at R6 start: 16 modified files + 1 untracked file (consolidated
+> Phase 2–7 correction work in progress; full breakdown in doc E §6
+> R6 verification).
 > **Code-inspection baseline:** the engine code verified in §1 was inspected
-> at `e4f0f99`; no engine code changed between `e4f0f99` and `08435a3` — the
-> range contains only the four documentation commits `f9aa7d1`, `ef6ca6e`,
-> `1598b64`, and `08435a3` (verified by `git log e4f0f99..08435a3`), so the file:line evidence stands.
+> at `e4f0f99`; no engine code changed between `e4f0f99` and `e580460` — the
+> range contains only documentation commits (verified by
+> `git log e4f0f99..e580460`: `f9aa7d1`, `ef6ca6e`, `1598b64`, `08435a3`,
+> `8542131`, `f15d1f9`, `e580460`), so the file:line evidence stands.
 > The R4 claim that the five documents were "uncommitted working-tree
 > changes" with "no commit or push" is corrected here: R4 was committed as
-> `08435a3` and pushed 2026-12-04. The R5 revisions in this file are
-> uncommitted working-tree changes; no commit or push was made by R5.
+> `08435a3` and pushed 2026-12-04. The R5 claim that the five documents
+> were "uncommitted working-tree changes" with "no commit or push" is
+> likewise corrected here: R5 was committed as `8542131` and pushed
+> 2026-12-04. The R5 revisions in this file are committed at `8542131`.
 >
 > Verified-vs-proposed: behaviour marked "Today" was verified in the code
 > at `e4f0f99` (no engine code changed between `e4f0f99` and `1598b64` —
@@ -68,7 +75,9 @@
 > `completed`, `partial`, `failed`, `abandoned`; cancel of a limbo
 > instance is an ordinary FORWARD cancel, not a rule-2a transition.
 > (4) New open decisions OD-20 (waiting compensation prohibited) and
-> OD-21 (fd/pipe token transport), added in R4 as BLOCKING — both APPROVED in R5 (APPROVED — PROJECT OWNER DECISION) — full text in doc E.
+> OD-21 (fd/pipe token transport), added in R4 as BLOCKING — both APPROVED in R5 (APPROVED — PROJECT OWNER DECISION) — full text in doc E; the exact Windows contract is specified in R6 (doc A §7.1).
+>
+> **R6 correction record (this document, 2026-12-04).** Design only — no implementation is authorized, and R6 does not approve Gate 1. (1) Metadata: inspection HEAD `e580460`, R5 committed as `8542131` and pushed 2026-12-04 (the R5 "uncommitted working-tree changes / no commit or push" claim is corrected). (2) Windows transport summary (§7): the handle value is passed as the first stdin line `HANDLE:<value>` before the JSON-RPC stream, the parent closes `hWrite` immediately after writing, `CreatePipe` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` — the exact contract is in doc A §7.1 (R6); the R5 "startup parameter" deferral is withdrawn.
 
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
@@ -77,7 +86,7 @@
 > [D — Recovery Algorithm](gate-1-recovery-algorithm.md),
 > [E — Open Decisions](gate-1-open-decisions.md).
 >
-> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `08435a3` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `08435a3`), schema v24.
+> Baseline: repo `~/workspace/molecule`, branch `main`, HEAD `e580460` (R0 baseline `229db2f`; R1 `f9aa7d1`; R2 `ef6ca6e`; R3 `1598b64`; R4 `08435a3`; R5 `8542131`; code-inspection baseline `e4f0f99` — no engine code changed between `e4f0f99` and `e580460`), schema v24.
 > Design only — no implementation is authorized by this document.
 >
 > Conventions: statuses are exact TEXT values as stored in SQLite. "Today"
@@ -587,7 +596,7 @@ code is Electron's 30 s `app.ping` heartbeat, which never calls
 `processTimers`. The maintenance tick is therefore NEW, not a description
 of current behaviour.)
 
-**Maintenance token transport (R4, corrected R5 — Correction A;
+**Maintenance token transport (R4, corrected R5 — Correction A, exact Windows contract specified in R6;
 D-R4-2; OD-21, APPROVED in R5).** The v1 transport is an INHERITED PIPE.
 Environment-variable transport is REJECTED for the token. **POSIX
 lifecycle (full contract: doc A §7.1):** (1) Electron main generates
@@ -610,22 +619,25 @@ is served, with no maintenance authority established and no retry of
 delivery to the same process. Inheritance is a delivery mechanism, not
 a security proof: the contract never assumes a descriptor remains
 protected merely because it was originally inherited. **Windows
-contract (full contract: doc A §7.1):** a Windows `HANDLE` is not
+contract (full contract: doc A §7.1; exact contract specified in R6):** a Windows `HANDLE` is not
 automatically equivalent to a POSIX file descriptor — handle values
 are process-local, inheritance is opt-in per handle, and none of the
 POSIX fd numbering (fd 3) applies. Main creates a dedicated anonymous
-pipe (or an equivalent secure inherited-handle mechanism) with only
-the read end inheritable; creates the engine with an explicit inherit
-list naming exactly that handle, so unrelated handles are not
-inherited; passes the handle to the Rust engine through a documented
-startup contract (the handle identifier only, as a startup parameter
-— never token bytes, never in argv or the environment); the engine
-reads exactly 32 bytes, closes the handle immediately after reading
-(before any spawn or RPC), spawns relay workers with inheritance
-disabled for the token handle, fails closed on a missing/invalid/
-truncated/unreadable handle, and both pipe ends are closed on startup
-failure. The cross-platform comparison table is in doc A §7.1. The
-token must NEVER be in any process environment, on either platform.
+pipe with only the read end inheritable (`CreatePipe`); creates the
+engine with an explicit inherit list naming exactly that handle
+(`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` via `STARTUPINFOEX`), so
+unrelated handles are not inherited; passes the handle value to the
+Rust engine as the first line of the child's stdin (`HANDLE:<value>`,
+before the JSON-RPC stream — R6 exact contract; the R5 "startup
+parameter" deferral is withdrawn — never token bytes, never in argv or
+the environment); the engine reads exactly 32 bytes, closes the handle
+immediately after reading (before any spawn or RPC), spawns relay
+workers with inheritance disabled for the token handle, fails closed
+on a missing/invalid/truncated/unreadable handle, and both pipe ends
+are closed on startup failure — with main closing `hWrite` immediately
+after writing, so the engine's EOF check succeeds (R6 correction of
+the first draft). The cross-platform comparison table is in doc A §7.1.
+The token must NEVER be in any process environment, on either platform.
 Threat model (8 actors): (1) renderer-controlled JS
 — cannot obtain the token (no env, no fd, no IPC path; the IPC deny-list
 refuses `workflow.recover` by method name). (2) Preload-exposed API
