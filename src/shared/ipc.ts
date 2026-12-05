@@ -50,6 +50,7 @@ export type ErrorCode =
   | "UNSUPPORTED_CAPABILITY"
   | "CONFLICT"
   | "STALE_FENCE_REJECTED"
+  | "WAITING_COMPENSATION_PROHIBITED"
   | "UNKNOWN";
 
 export interface ApiError {

@@ -565,6 +565,12 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "stateCheckNodeCount",
         "limboCompleted",
         "recoveryRunId",
+        // Automation Studio Phase 2 W5 (issue #26): failed-first
+        // ordering — the compensation phase (+ the
+        // DEFINITION_UNAVAILABLE marker when the definition could
+        // not be loaded/parsed) on `molecule.workflow.failed`.
+        "compensationPhase",
+        "compensationError",
         "stepCount",
         "failedSteps",
         "outcome",

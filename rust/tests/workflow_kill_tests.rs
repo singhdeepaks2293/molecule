@@ -108,7 +108,7 @@
 //! or of no-effect (`prepost/engine.py` run_compare).
 
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
@@ -1373,14 +1373,20 @@ fn kill_during_relay_dispatch_marks_uncertain() {
 #[test]
 fn kill_mid_compensation_never_reruns() {
     // K7 / Gate 1 D12: kill INSIDE compensation, after the first
-    // compensation step. The instance must be limbo-completed by
-    // recovery (failed, compensation pending) — never resumed into
-    // a second compensation run — and the second compensation step
+    // compensation step. W5 (failed-first ordering, OD-12): the
+    // instance is ALREADY failed with compensation_phase='running'
+    // at the kill — fail_instance sets status=failed + phase +
+    // the failed event in ONE tx BEFORE compensation runs — so
+    // recovery is a no-op for it (it is terminal) and no second
+    // compensation run ever starts. The second compensation step
     // must never have run. Per-step "completed compensation steps
-    // never re-run" proof needs W5's compensation node rows; what
-    // is proven here is the whole-run shape: one
+    // never re-run" proof is the W5 unit test
+    // `compensation_resume_skips_completed_steps` (it re-invokes
+    // the compensation run with a completed comp-1 row seeded);
+    // what is proven here is the whole-run shape: one
     // compensation_started, comp step 1's effect only, no
-    // compensation_completed.
+    // compensation_completed, and the instance failed + running
+    // (not limbo-completed to pending, as in W4).
     let mut rpc = Rpc::new_with_extra_env(
         vec![(
             "MOLECULE_TEST_CRASH_POINT".to_string(),
@@ -1410,10 +1416,12 @@ fn kill_mid_compensation_never_reruns() {
     );
     rpc.wait_marker("mid-compensation");
     rpc.kill();
-    // Durable state at the kill: the main step failed, compensation
-    // started once, comp step 1 ran, comp step 2 never started, and
-    // the instance is still `running` (fail_instance crashed
-    // mid-compensation, before the terminal transition).
+    // Durable state at the kill (W5 failed-first ordering): the
+    // main step failed, the instance is ALREADY `failed` with
+    // compensation_phase='running' (the terminal transition ran
+    // before compensation started), compensation started once, comp
+    // step 1 ran (its node row is `completed` under
+    // `compensation.comp-1`), and comp step 2 never started.
     let instance_id = {
         let db = rpc.db();
         let id: String = db
@@ -1423,9 +1431,45 @@ fn kill_mid_compensation_never_reruns() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(instance_status(&db, &id), "running");
+        assert_eq!(instance_status(&db, &id), "failed");
+        let phase: String = db
+            .query_row(
+                "SELECT compensation_phase FROM workflow_instances WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            phase, "running",
+            "W5 failed-first: the instance is failed with compensation running at the kill (not still running, not limbo-pending)"
+        );
         let (status, _, _, _) = step_row(&db, &id, "bad");
         assert_eq!(status, "failed");
+        let comp1: Option<String> = db
+            .query_row(
+                "SELECT status FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path = 'compensation.comp-1'",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            comp1.as_deref(),
+            Some("completed"),
+            "comp step 1's durable node row must be completed at the kill"
+        );
+        let comp2: Option<String> = db
+            .query_row(
+                "SELECT status FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path = 'compensation.comp-2'",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            comp2, None,
+            "comp step 2 must have no node row yet at the kill"
+        );
         assert_eq!(
             instance_outbox_count(&db, &id, "molecule.workflow.compensation_started"),
             1,
@@ -1452,13 +1496,12 @@ fn kill_mid_compensation_never_reruns() {
             )
             .unwrap();
         assert_eq!(comp2, 0, "the second compensation step must never have run");
-        // Stand in for 300 s passing (lease seeding, engine stopped).
-        expire_instance_lease(&db, &id);
         id
     };
-    // Restart disarmed: recovery limbo-completes the instance
-    // (failed, compensation pending) — it does NOT re-run
-    // compensation.
+    // Restart disarmed: recovery is a no-op for the instance — it
+    // is already terminal (failed, compensation running) — and
+    // does NOT re-run compensation (W7's resume_compensation is
+    // the only path that resumes it).
     rpc.set_crash_points(None);
     rpc.restart();
     let _ = rpc.login_as("admin");
@@ -1466,7 +1509,7 @@ fn kill_mid_compensation_never_reruns() {
     assert_eq!(
         instance_status(&db, &instance_id),
         "failed",
-        "limbo must complete the instance as failed"
+        "the instance stays failed across the restart"
     );
     let phase: String = db
         .query_row(
@@ -1476,8 +1519,8 @@ fn kill_mid_compensation_never_reruns() {
         )
         .unwrap();
     assert_eq!(
-        phase, "pending",
-        "limbo completion leaves compensation pending (W7 resumes it)"
+        phase, "running",
+        "recovery must not change the compensation phase (no limbo completion for an already-failed instance)"
     );
     assert_eq!(
         instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation_started"),

@@ -369,6 +369,18 @@ pub(crate) struct WorkflowInstance {
     /// Automation Studio Phase 2 (W4, OD-14): when this owner's
     /// instance lease lapses. `None` means no lease is held.
     pub instance_lease_expires_at: Option<String>,
+    /// Automation Studio Phase 2 (W5, OD-12): the compensation
+    /// phase (`not_started` | `pending` | `running` | `completed` |
+    /// `partial` | `failed` | `needs_intervention` | `abandoned`).
+    /// Surfaced in `instance_json` so the phase is observable via
+    /// `workflow.describe`.
+    pub compensation_phase: String,
+    /// Automation Studio Phase 2 (W5, OD-12): the resume cursor —
+    /// the 0-based index into the top-level compensation node list
+    /// of the first node not in a terminal state. A hint only; the
+    /// compensation node rows are authoritative (a crash inside a
+    /// leaf's outcome tx leaves it stale).
+    pub compensation_position: i64,
 }
 
 fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
@@ -392,10 +404,12 @@ fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
         owner_token: r.get(16)?,
         owner_generation: r.get(17)?,
         instance_lease_expires_at: r.get(18)?,
+        compensation_phase: r.get(19)?,
+        compensation_position: r.get(20)?,
     })
 }
 
-const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, interpreter_version, owner_token, owner_generation, instance_lease_expires_at";
+const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, interpreter_version, owner_token, owner_generation, instance_lease_expires_at, compensation_phase, compensation_position";
 
 #[derive(Clone, Debug)]
 struct WorkflowStep {
@@ -918,6 +932,24 @@ fn validate_step(
     if action_type == CONTROL_WAIT_APPROVAL {
         return Err(ApiError::validation(format!(
             "Workflow {where_in} step '{key}' uses '{CONTROL_WAIT_APPROVAL}', which is refused at validation (P-C / OD-10): the Automation Studio Phase 2 interpreter has no approval step; use the ITSM approval actions (itsm.change.requestApproval) instead"
+        )));
+    }
+    // W5 (OD-20, APPROVED — PROJECT OWNER DECISION): a waiting step
+    // (`wait.signal` / `wait.timer` / `wait.window`) inside the
+    // compensation list is REFUSED at validation. Compensation nodes
+    // have no `waiting` state — a compensation run can never pause
+    // for a signal or a timer — so such a definition can never be
+    // saved. `validate_control_step` passes `where_in` through to
+    // its recursive `validate_step` calls, so a wait nested inside
+    // a compensation control node is refused too. (The OD-20 doc
+    // names the generic VALIDATION_FAILED; W5 uses the more
+    // specific WAITING_COMPENSATION_PROHIBITED code — the intent,
+    // refused at validation naming the step key, is preserved.)
+    if where_in == "compensation"
+        && matches!(action_type, "wait.signal" | "wait.timer" | "wait.window")
+    {
+        return Err(ApiError::waiting_compensation_prohibited(format!(
+            "Workflow compensation step '{key}' uses '{action_type}', which is refused at validation (OD-20): compensation has no waiting state — a compensation step can never wait on a signal or a timer"
         )));
     }
     // W3 (Gate 2 NB-1): a Relay step runs at most once — its
@@ -2032,6 +2064,34 @@ fn lease_is_live(lease_expires_at: &Option<String>) -> bool {
 /// and the row's stored attempt is left untouched). Used by the
 /// request-hash refusal, the dispatch refusal, and the ordinary
 /// terminal-failure arm of `exec_leaf_node`.
+/// Emit `molecule.workflow.step_compensated` inside the caller's tx
+/// (W5). One per compensation leaf/set_variable node that reaches a
+/// terminal outcome — completed or failed. Control containers get
+/// none (their completion is visible via step_completed/step_failed);
+/// skipped nodes get none. Registered in v17, never emitted before
+/// W5.
+fn emit_step_compensated(
+    engine: &Engine,
+    inst_now: &WorkflowInstance,
+    node: &TreeNode,
+    attempt: i64,
+    status: &str,
+    error_code: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut payload = json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt, "status": status});
+    if let Some(code) = error_code {
+        payload["errorCode"] = json!(code);
+    }
+    emit_instance_event(
+        engine,
+        inst_now,
+        "molecule.workflow.step_compensated",
+        payload,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_leaf_node_failed(
     engine: &Engine,
     inst_now: &WorkflowInstance,
@@ -2040,6 +2100,7 @@ fn record_leaf_node_failed(
     attempt_no: i64,
     error_code: &str,
     message: &str,
+    compensation: bool,
 ) -> Result<OneOutcome, ApiError> {
     // W4 (OD-14 / OD-19): the outcome write is fenced and the
     // audit is inside the tx, as in the leaf Completed arm. The
@@ -2082,6 +2143,18 @@ fn record_leaf_node_failed(
             "molecule.workflow.step_failed",
             json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
         )?;
+        // W5: in compensation mode a failed compensation leaf also
+        // emits step_compensated in the same tx as the outcome.
+        if compensation {
+            emit_step_compensated(
+                engine,
+                inst_now,
+                node,
+                attempt_no,
+                "failed",
+                Some(error_code),
+            )?;
+        }
         audit_row(
             &engine.conn,
             WORKFLOW_ACTOR_ID,
@@ -2098,6 +2171,11 @@ fn record_leaf_node_failed(
     if let Err(e) = outcome {
         audit_stale_fence_rejection(engine, &inst_now.id, &e);
         return Err(e);
+    }
+    // W5 (K7): crash point mid-compensation, after a compensation
+    // leaf's outcome is recorded.
+    if compensation {
+        crash_point("mid-compensation");
     }
     Ok(OneOutcome::Failed {
         error_code: error_code.to_string(),
@@ -2394,6 +2472,8 @@ fn instance_json(inst: &WorkflowInstance) -> Value {
         "createdAt": inst.created_at, "updatedAt": inst.updated_at,
         "completedAt": inst.completed_at,
         "interpreterVersion": inst.interpreter_version,
+        "compensationPhase": inst.compensation_phase,
+        "compensationPosition": inst.compensation_position,
         "state": serde_json::from_str::<Value>(&inst.state_json).unwrap_or(json!({})),
     })
 }
@@ -3343,11 +3423,112 @@ fn emit_instance_event(
     )
 }
 
-/// Run compensation steps after an instance fails. Compensation uses
-/// the same step executor (same permission checks, same NEVER list);
-/// a compensation step that refuses (e.g. human.task) ends the
-/// compensation as partial — recorded, never silent.
-fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDef]) {
+/// W5 (OD-12): does this instance have an unresolved FORWARD node
+/// (uncertain or state-check) — in `workflow_exec_nodes` (any node
+/// whose path does NOT start with `compensation.`) or in the flat
+/// `workflow_steps` table? A state-check COMPENSATION node is NOT a
+/// trigger (doc B §4.6 — it is operator-resolved via checkStep);
+/// only forward nodes count.
+fn has_unresolved_forward_nodes(conn: &Connection, instance_id: &str) -> Result<bool, ApiError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path NOT LIKE 'compensation.%' AND status IN ('uncertain', 'state-check')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if count > 0 {
+        return Ok(true);
+    }
+    let flat: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_steps WHERE instance_id = ?1 AND status IN ('uncertain', 'state-check')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(flat > 0)
+}
+
+/// Count compensation node rows in a terminal state
+/// (completed/skipped/failed), and count the failed ones (kind !=
+/// 'branch' — a parallel branch failure counts as the branch leaf +
+/// the parallel node = 2 rows, so `failedSteps` is "failed
+/// compensation node rows").
+fn compensation_node_counts(conn: &Connection, instance_id: &str) -> Result<(i64, i64), ApiError> {
+    let terminal: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%' AND status IN ('completed', 'skipped', 'failed')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let failed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%' AND status = 'failed' AND kind != 'branch'",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok((terminal, failed))
+}
+
+/// W5: the resume cursor — the 0-based index into the top-level
+/// compensation node list of the first node not in a terminal state
+/// (completed/skipped/failed). A control node is terminal when its
+/// own row is completed/failed (a completed control node walked its
+/// whole subtree). Computed from the node rows — the rows are
+/// authoritative, the position is a hint (a crash inside a leaf's
+/// outcome tx leaves it stale, pointing at the just-completed node).
+fn compute_compensation_position(
+    conn: &Connection,
+    instance_id: &str,
+    comp: &[TreeNode],
+) -> Result<i64, ApiError> {
+    for (i, node) in comp.iter().enumerate() {
+        let path = format!("compensation.{}", node.key);
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path = ?2",
+                params![instance_id, path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        match status.as_deref() {
+            Some("completed") | Some("skipped") | Some("failed") => {}
+            _ => return Ok(i as i64),
+        }
+    }
+    Ok(comp.len() as i64)
+}
+
+/// Best-effort update of the compensation resume cursor (a plain
+/// UPDATE, not in a tx with an event — the position is a hint; the
+/// node rows are authoritative).
+fn update_compensation_position(engine: &Engine, instance_id: &str, position: i64) {
+    let _ = engine.conn.execute(
+        "UPDATE workflow_instances SET compensation_position = ?1, updated_at = ?2 WHERE id = ?3",
+        params![position, now_str(), instance_id],
+    );
+}
+
+/// Run compensation steps after an instance fails (W5, OD-12).
+/// Compensation is a durable post-terminal phase: the instance is
+/// already `failed` when this runs (fail_instance sets
+/// status=failed + compensation_phase=running + the failed event +
+/// audit in ONE tx first — failed-first ordering). The compensation
+/// tree is executed through the interpreter in compensation mode
+/// (node rows under `compensation.<key>`), NOT flattened — control
+/// nodes run with their own semantics, and a compensation step uses
+/// the same executor (same permission checks, same NEVER list). The
+/// run is re-entrant and resumable: completed/skipped/failed nodes
+/// are never re-executed (the rows are authoritative;
+/// `compensation_position` is a hint). A compensation step that
+/// refuses (e.g. human.task) ends the compensation as partial —
+/// recorded, never silent. This is the function W7's
+/// `workflow.resume_compensation` will call.
+fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNode]) {
     if comp.is_empty() {
         return;
     }
@@ -3355,56 +3536,190 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDe
         Ok(i) => i,
         Err(_) => return,
     };
-    let _ = crate::itsm::in_tx(engine, |engine| {
-        emit_instance_event(
-            engine,
-            &inst,
-            "molecule.workflow.compensation_started",
-            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepCount": comp.len()}),
-        )?;
-        Ok(())
-    });
-    let mut outcomes: Vec<Value> = Vec::new();
-    for step in comp {
-        let outcome = execute_step_action(engine, &inst, step, None);
-        let (status, detail) = match &outcome {
-            StepOutcome::Completed { detail } => ("completed", detail.clone()),
-            StepOutcome::Waiting { kind, detail } => ("waiting", format!("{kind}: {detail}")),
-            StepOutcome::Failed {
-                error_code,
-                message,
-                ..
-            } => ("failed", format!("{error_code}: {message}")),
-        };
-        outcomes.push(json!({"stepKey": step.key, "type": step.action_type, "status": status, "detail": detail}));
-        // P-D (NB-3) K7: crash point mid-compensation, after each
-        // compensation step (Gate 1 D12).
-        crash_point("mid-compensation");
+    // Only a failed instance with phase `running` runs compensation
+    // (fail_instance sets `running`; W7's resume_compensation
+    // re-invokes this for a `running` instance; a `pending` instance
+    // waits for W7). Any other phase is not a compensation run.
+    if inst.status != "failed" || inst.compensation_phase != "running" {
+        return;
     }
-    let failed = outcomes.iter().filter(|o| o["status"] == "failed").count();
-    let outcome_str = if failed == 0 { "completed" } else { "partial" };
-    let _ = crate::itsm::in_tx(engine, |engine| {
-        emit_instance_event(
-            engine,
-            &inst,
-            "molecule.workflow.compensation_completed",
-            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed}),
-        )?;
-        // W4 (OD-19): audit inside the same tx as the event.
-        audit_row(
-            &engine.conn,
-            WORKFLOW_ACTOR_ID,
-            "workflow.compensation",
-            &inst.id,
-            if failed == 0 { "success" } else { "failed" },
-            &format!("compensation {outcome_str} ({failed} failed step(s))"),
-        )?;
-        Ok(())
-    });
+    // Emit compensation_started once per instance (own tx) — the K7
+    // kill test asserts on its count. A resume after a crash does
+    // NOT re-emit it (compensation node rows already exist): the
+    // event marks that compensation began for this instance, not
+    // each run attempt.
+    let comp_rows_exist = load_exec_nodes_for_instance(&engine.conn, &inst.id)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .any(|n| n.node_path.starts_with("compensation."))
+        })
+        .unwrap_or(false);
+    if !comp_rows_exist {
+        let _ = crate::itsm::in_tx(engine, |engine| {
+            emit_instance_event(
+                engine,
+                &inst,
+                "molecule.workflow.compensation_started",
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepCount": comp.len()}),
+            )?;
+            Ok(())
+        });
+    }
+    let mut ctx = match InterpCtx::new(&engine.conn, &inst) {
+        Ok(c) => c,
+        Err(e) => {
+            // The context cannot be built (e.g. a corrupt variables
+            // row) — audit the abort best-effort and leave the
+            // phase `running` for a later resume; never propagate
+            // (the instance is already failed).
+            let _ = crate::itsm::in_tx(engine, |engine| {
+                audit_row(
+                    &engine.conn,
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.compensation",
+                    &inst.id,
+                    "failed",
+                    &format!("compensation aborted: cannot build interpreter context: {e}"),
+                )?;
+                Ok(())
+            });
+            return;
+        }
+    };
+    ctx.compensation = true;
+    // Progress guard: each Failed pass must increase the count of
+    // terminal compensation nodes; a pass that makes no progress
+    // means a node keeps failing without exhausting (a pre-lock
+    // refusal — hash mismatch / dispatch refusal — does not consume
+    // an attempt, so the node re-dispatches and fails again). Stop
+    // the run rather than looping forever; the phase stays `running`
+    // and the stall is audited. The operator can abandon it via
+    // W7's abandon_compensation.
+    let mut terminal_before = compensation_node_counts(&engine.conn, &inst.id)
+        .map(|(t, _)| t)
+        .unwrap_or(0);
+    loop {
+        let outcome = advance_sequence(engine, &mut ctx, comp, "", 100);
+        // Update the resume cursor after each pass (best-effort —
+        // the rows are authoritative).
+        if let Ok(pos) = compute_compensation_position(&engine.conn, &inst.id, comp) {
+            update_compensation_position(engine, &inst.id, pos);
+        }
+        match outcome {
+            Ok(OneOutcome::Done) => {
+                // Walk complete — compute the phase outcome from
+                // the node rows and finish in ONE tx (OD-19).
+                let failed = compensation_node_counts(&engine.conn, &inst.id)
+                    .map(|(_, f)| f)
+                    .unwrap_or(0);
+                let outcome_str = if failed == 0 { "completed" } else { "partial" };
+                let _ = crate::itsm::in_tx(engine, |engine| {
+                    let pos = compute_compensation_position(&engine.conn, &inst.id, comp)
+                        .unwrap_or(comp.len() as i64);
+                    engine
+                        .conn
+                        .execute(
+                            "UPDATE workflow_instances SET compensation_phase = ?1, compensation_position = ?2, updated_at = ?3 WHERE id = ?4",
+                            params![outcome_str, pos, now_str(), inst.id],
+                        )
+                        .map_err(ApiError::from)?;
+                    emit_instance_event(
+                        engine,
+                        &inst,
+                        "molecule.workflow.compensation_completed",
+                        json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed}),
+                    )?;
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.compensation",
+                        &inst.id,
+                        if failed == 0 { "success" } else { "failed" },
+                        &format!("compensation {outcome_str} ({failed} failed step(s))"),
+                    )?;
+                    Ok(())
+                });
+                return;
+            }
+            Ok(OneOutcome::Failed { .. }) => {
+                // The failed node is now skipped on re-entry, so
+                // loop again and walk past it — unless no progress
+                // was made (see the guard above).
+                let terminal_now = compensation_node_counts(&engine.conn, &inst.id)
+                    .map(|(t, _)| t)
+                    .unwrap_or(terminal_before);
+                if terminal_now <= terminal_before {
+                    let _ = crate::itsm::in_tx(engine, |engine| {
+                        audit_row(&engine.conn, WORKFLOW_ACTOR_ID, "workflow.compensation", &inst.id, "failed", "compensation stalled: a pass returned Failed without completing any node (a node keeps failing without exhausting its attempts — likely a pre-lock refusal); leaving phase 'running' for operator intervention")?;
+                        Ok(())
+                    });
+                    return;
+                }
+                terminal_before = terminal_now;
+                // Continue looping.
+            }
+            Ok(OneOutcome::Paused) | Ok(OneOutcome::Waiting) => {
+                // Retry backoff / guard exhausted (Paused), or a
+                // live-lease in-flight leaf (Waiting) — stop the
+                // run, leave phase `running`; W7's
+                // resume_compensation picks it up.
+                return;
+            }
+            Ok(OneOutcome::Progress) => {
+                // advance_sequence never returns Progress (it
+                // consumes it internally) — unreachable, but stop
+                // defensively rather than looping.
+                return;
+            }
+            Err(e) => {
+                // An uncertain/state-check compensation node, a
+                // secret-scan refusal, or a DB error aborts the
+                // pass — audit best-effort and leave the phase
+                // `running` for a later resume (W7 resolves the
+                // uncertain node, then resumes). Never propagate:
+                // the instance is already failed.
+                let _ = crate::itsm::in_tx(engine, |engine| {
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.compensation",
+                        &inst.id,
+                        "failed",
+                        &format!("compensation aborted: {e}"),
+                    )?;
+                    Ok(())
+                });
+                return;
+            }
+        }
+    }
 }
 
-/// Fail an instance: run compensation, then mark failed + event +
-/// audit, all in one transaction for the terminal transition.
+/// Fail an instance (W5, OD-12): FAILED-FIRST ordering. One tx
+///   sets status=failed + compensation_phase + emits the failed event
+///   + audit (OD-19); compensation then runs as a durable
+///     post-terminal phase — it never runs before the instance is marked
+///     failed. The `failed` event now precedes `compensation_completed`:
+///     consumers must check `compensation_phase` after `failed`.
+///
+/// Phase outcomes:
+///
+/// - `failed` — the definition could not be loaded or parsed
+///   (DEFINITION_UNAVAILABLE — the old
+///   `parse_steps_json(...).unwrap_or_default()` silent empty
+///   compensation is withdrawn).
+/// - `needs_intervention` — an unresolved forward node
+///   (uncertain/state-check) exists at failure, so compensation
+///   waits for W7 resolution.
+/// - `not_started` — failed with an empty compensation list.
+/// - `running` — compensation runs now.
+///
+/// NOTE (doc gap): the Gate 1 transition table does not list
+/// `not_started` → `needs_intervention`, but OD-12 (final plan) and
+/// G3-OD-1 explicitly require the fail path to set
+/// `needs_intervention` directly when uncertain/state-check nodes
+/// exist at failure — W5 implements that.
 fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str, reason: &str) {
     let inst = match load_instance(&engine.conn, &instance.id) {
         Ok(i) => i,
@@ -3413,42 +3728,71 @@ fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str,
     if is_terminal_status(&inst.status) {
         return;
     }
-    let def =
+    // Load + parse the definition. A load/parse failure is NOT a
+    // silent empty compensation: the phase is `failed` and the
+    // reason names DEFINITION_UNAVAILABLE.
+    let (comp, def_err): (Vec<TreeNode>, Option<String>) =
         match load_definition_version(&engine.conn, &inst.definition_id, inst.definition_version) {
-            Ok(d) => d,
-            Err(_) => return,
+            Ok(d) => match parse_steps_json(&d.steps_json) {
+                Ok((_, c)) => (c, None),
+                Err(e) => (Vec::new(), Some(format!("DEFINITION_UNAVAILABLE: {e}"))),
+            },
+            Err(e) => (Vec::new(), Some(format!("DEFINITION_UNAVAILABLE: {e}"))),
         };
-    let (_, comp) = parse_steps_json(&def.steps_json).unwrap_or_default();
-    // W2 note: compensation runs the flat leaf path (as today). A
-    // compensation tree containing control nodes is flattened to its
-    // leaves in definition order; control-aware compensation
-    // semantics are W5's work.
-    let mut comp_leaves: Vec<StepDef> = Vec::new();
-    for n in &comp {
-        n.flatten_leaves(&mut comp_leaves);
-    }
-    run_compensation(engine, &inst, &comp_leaves);
+    // W5 (OD-12): an unresolved FORWARD node (uncertain or
+    // state-check) at failure means compensation waits —
+    // `needs_intervention` — until W7 resolves it. (A state-check
+    // COMPENSATION node is not a trigger; only forward nodes count.)
+    let unresolved = has_unresolved_forward_nodes(&engine.conn, &inst.id).unwrap_or(false);
+    let (phase, run_compensation_now, comp_error): (&str, bool, Option<&str>) = if def_err.is_some()
+    {
+        ("failed", false, Some("DEFINITION_UNAVAILABLE"))
+    } else if unresolved {
+        ("needs_intervention", false, None)
+    } else if comp.is_empty() {
+        ("not_started", false, None)
+    } else {
+        ("running", true, None)
+    };
     // W4 (OD-19): the terminal transition's audit row is inside
-    // the same tx as the status + event — a crash cannot leave a
-    // failed instance with no audit row (or vice versa).
+    // the same tx as the status + phase + event — a crash cannot
+    // leave a failed instance with no audit row (or vice versa).
     let _ = crate::itsm::in_tx(engine, |engine| {
-        set_instance_status(engine, &inst, "failed", inst.current_step.as_deref(), true)?;
-        emit_instance_event(
-            engine,
-            &inst,
-            "molecule.workflow.failed",
-            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "errorCode": error_code, "status": "failed"}),
-        )?;
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = 'failed', compensation_phase = ?1, compensation_position = 0, current_step = ?2, updated_at = ?3, completed_at = ?3 WHERE id = ?4",
+                params![phase, inst.current_step, now_str(), inst.id],
+            )
+            .map_err(ApiError::from)?;
+        let mut payload = json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "errorCode": error_code, "status": "failed", "compensationPhase": phase});
+        if let Some(ce) = comp_error {
+            payload["compensationError"] = json!(ce);
+        }
+        emit_instance_event(engine, &inst, "molecule.workflow.failed", payload)?;
+        let audit_reason = if let Some(ref err) = def_err {
+            format!("{error_code}: {reason} (compensation unavailable: {err})")
+        } else if unresolved {
+            format!("{error_code}: {reason} (compensation waiting: unresolved forward node(s) — needs_intervention)")
+        } else {
+            format!("{error_code}: {reason}")
+        };
         audit_row(
             &engine.conn,
             WORKFLOW_ACTOR_ID,
             "workflow.instance.failed",
             &inst.id,
             "failed",
-            &format!("{error_code}: {reason}"),
+            &audit_reason,
         )?;
         Ok(())
     });
+    // Compensation runs AFTER the terminal transition, as a durable
+    // post-terminal phase. (Not for `failed` / `needs_intervention`
+    // / `not_started`.)
+    if run_compensation_now {
+        run_compensation(engine, &inst, &comp);
+    }
 }
 
 /// Complete an instance (all steps done).
@@ -3929,6 +4273,14 @@ struct InterpCtx {
     /// guard; W10's 5,000-step cap is enforced against this + the
     /// instance's total executed count).
     executed_leaves: i64,
+    /// Automation Studio Phase 2 (W5, OD-12/OD-20): true when this
+    /// context walks the compensation tree (node paths under
+    /// `compensation.<key>`), false for the forward run. In
+    /// compensation mode the interpreter never sets the instance
+    /// back to `running`/`waiting`, never creates a timer row, and
+    /// a failed node is skipped (record-and-continue) instead of
+    /// failing the run — the instance is already terminal (`failed`).
+    compensation: bool,
 }
 
 impl InterpCtx {
@@ -3981,6 +4333,7 @@ impl InterpCtx {
             vars,
             current_items: std::collections::HashMap::new(),
             executed_leaves: 0,
+            compensation: false,
         })
     }
 }
@@ -4525,6 +4878,7 @@ fn exec_leaf_node(
                     "leaf '{}' retry presents a different request under the same logical operation id ({logical_id}): the resolved params changed since the first dispatch; refusing rather than reusing the id for a different request",
                     node.key
                 ),
+                ctx.compensation,
             );
         }
     }
@@ -4541,7 +4895,14 @@ fn exec_leaf_node(
         Some(node_path),
     )? {
         return record_leaf_node_failed(
-            engine, &instance, &mut row, node, attempt_no, &code, &message,
+            engine,
+            &instance,
+            &mut row,
+            node,
+            attempt_no,
+            &code,
+            &message,
+            ctx.compensation,
         );
     }
     crash_point("before-lock-tx");
@@ -4562,7 +4923,12 @@ fn exec_leaf_node(
         row.error_code = None;
         row.input_ref = Some(resolved_params.to_string());
         save_exec_node(&engine.conn, &row)?;
-        set_instance_status(engine, &instance, "running", Some(&node.key), false)?;
+        // W5: in compensation mode the instance stays `failed` —
+        // setting it back to `running` would reopen the forward
+        // lifecycle. The node row still records the lock.
+        if !ctx.compensation {
+            set_instance_status(engine, &instance, "running", Some(&node.key), false)?;
+        }
         emit_instance_event(
             engine,
             &instance,
@@ -4603,6 +4969,11 @@ fn exec_leaf_node(
                     "molecule.workflow.step_completed",
                     json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no}),
                 )?;
+                // W5: in compensation mode a completed compensation
+                // leaf also emits step_compensated in the same tx.
+                if ctx.compensation {
+                    emit_step_compensated(engine, &inst_now, node, attempt_no, "completed", None)?;
+                }
                 audit_row(
                     &engine.conn,
                     WORKFLOW_ACTOR_ID,
@@ -4618,11 +4989,39 @@ fn exec_leaf_node(
                 return Err(e);
             }
             crash_point("after-outcome-tx");
+            // W5 (K7): crash point mid-compensation, after a
+            // compensation leaf's outcome is recorded.
+            if ctx.compensation {
+                crash_point("mid-compensation");
+            }
             ctx.step_outputs
                 .insert(node.key.clone(), Value::String(detail));
             Ok(OneOutcome::Progress)
         }
         StepOutcome::Waiting { kind, detail } => {
+            if ctx.compensation {
+                // W5 (OD-20): compensation has no waiting state. A
+                // compensation step that returns Waiting is recorded
+                // failed — no timer row, no instance status change,
+                // no `waiting` event — and the compensation run walks
+                // past it (record-and-continue). `record_leaf_node_failed`
+                // emits step_failed + step_compensated + audit in the
+                // outcome tx, and fires the mid-compensation crash
+                // point.
+                return record_leaf_node_failed(
+                    engine,
+                    &inst_now,
+                    &mut row,
+                    node,
+                    attempt_no,
+                    "WAITING_COMPENSATION_UNSUPPORTED",
+                    &format!(
+                        "compensation step '{}' returned Waiting ({kind}: {detail}) — waiting compensation is prohibited in v1 (OD-20); recorded failed, compensation continues",
+                        node.key
+                    ),
+                    true,
+                );
+            }
             // wait.timer / wait.window create an owned timer row in
             // the SAME transaction as the waiting transition. The
             // timer purpose names the NODE path (not the step key),
@@ -4743,6 +5142,7 @@ fn exec_leaf_node(
                 attempt_no,
                 &error_code,
                 &message,
+                ctx.compensation,
             )
         }
     }
@@ -4762,7 +5162,17 @@ fn advance_sequence_one(
     parent_path: &str,
 ) -> Result<OneOutcome, ApiError> {
     for node in nodes {
-        let node_path = child_node_path(parent_path, &format!("steps.{}", node.key));
+        // W5: the top-level segment is `compensation.` in
+        // compensation mode, `steps.` in the forward run. Child
+        // paths inherit the root from parent_path, so only the top
+        // level (an empty parent_path) switches; a child keeps the
+        // `steps.` segment (`compensation.<cond>.then.steps.<key>`).
+        let segment = if parent_path.is_empty() && ctx.compensation {
+            format!("compensation.{}", node.key)
+        } else {
+            format!("steps.{}", node.key)
+        };
+        let node_path = child_node_path(parent_path, &segment);
         // A `state-check` node refuses to advance until a human
         // checks it (same rule as the flat path). A `waiting` LEAF
         // stops here (its signal/timer resolves it externally). A
@@ -4825,25 +5235,50 @@ fn advance_sequence_one(
                     }
                 }
                 "failed" => {
-                    // Retryable-with-backoff is handled inside
-                    // exec_leaf_node (it returns Paused); a failed
-                    // node with no attempts left fails the sequence.
-                    if existing.attempt >= existing.max_attempts {
-                        return Ok(OneOutcome::Failed {
-                            error_code: existing
-                                .error_code
-                                .clone()
-                                .unwrap_or_else(|| "STEP_FAILED".to_string()),
-                            message: format!(
-                                "node '{}' exhausted its {} attempts",
-                                node.key, existing.max_attempts
-                            ),
-                        });
-                    }
-                    if let Some(next_at) = &existing.next_attempt_at {
-                        if let Some(t) = parse_rfc3339(next_at) {
-                            if chrono::Utc::now() < t {
-                                return Ok(OneOutcome::Paused);
+                    if ctx.compensation {
+                        if node.is_control() {
+                            // W5: a failed control node's failure is
+                            // terminal and already recorded (condition
+                            // eval failure, loop OUTPUT_REJECTED,
+                            // parallel PARALLEL_BRANCH_FAILED /
+                            // OUTPUT_REJECTED) — re-entering it would
+                            // fail again forever. Record-and-continue:
+                            // skip past it to the next node.
+                            continue;
+                        }
+                        if existing.attempt >= existing.max_attempts {
+                            // W5: a permanently-failed leaf is
+                            // skipped (record-and-continue) — the
+                            // compensation run walks past it to the
+                            // next node; the failure is counted in
+                            // the phase outcome.
+                            continue;
+                        }
+                        // Attempts left: fall through to the dispatch
+                        // below — exec_leaf_node retries (backoff
+                        // elapsed) or returns Paused (backoff
+                        // pending), exactly as in the forward run.
+                    } else {
+                        // Retryable-with-backoff is handled inside
+                        // exec_leaf_node (it returns Paused); a failed
+                        // node with no attempts left fails the sequence.
+                        if existing.attempt >= existing.max_attempts {
+                            return Ok(OneOutcome::Failed {
+                                error_code: existing
+                                    .error_code
+                                    .clone()
+                                    .unwrap_or_else(|| "STEP_FAILED".to_string()),
+                                message: format!(
+                                    "node '{}' exhausted its {} attempts",
+                                    node.key, existing.max_attempts
+                                ),
+                            });
+                        }
+                        if let Some(next_at) = &existing.next_attempt_at {
+                            if let Some(t) = parse_rfc3339(next_at) {
+                                if chrono::Utc::now() < t {
+                                    return Ok(OneOutcome::Paused);
+                                }
                             }
                         }
                     }
@@ -4925,7 +5360,7 @@ fn exec_set_variable(
         Some(&node.key),
         node.max_attempts,
     )?;
-    crate::itsm::in_tx(engine, |engine| {
+    let outcome = crate::itsm::in_tx(engine, |engine| {
         row.status = "running".to_string();
         row.attempt = 1;
         row.input_ref = Some(raw_value.to_string());
@@ -4940,8 +5375,58 @@ fn exec_set_variable(
             "molecule.workflow.step_completed",
             json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_SET_VARIABLE, "attempt": 1}),
         )?;
+        // W5: in compensation mode a completed set_variable also
+        // emits step_compensated in the same tx.
+        if ctx.compensation {
+            emit_step_compensated(engine, &instance, node, 1, "completed", None)?;
+        }
         Ok(())
-    })?;
+    });
+    if let Err(e) = outcome {
+        if ctx.compensation {
+            // W5: a compensation set_variable whose tx fails (e.g.
+            // the secret scan in set_variable_row rejects a
+            // runtime-resolved value — the literal is already
+            // scanned at save time, so this is defence-in-depth)
+            // is recorded failed and the run continues — the error
+            // never propagates out of the compensation run.
+            let err_msg = e.to_string();
+            let _ = crate::itsm::in_tx(engine, |engine| {
+                let mut failed_row = row.clone();
+                failed_row.status = "failed".to_string();
+                failed_row.error_code = Some("SET_VARIABLE_FAILED".to_string());
+                save_exec_node(&engine.conn, &failed_row)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_failed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_SET_VARIABLE, "attempt": 1, "errorCode": "SET_VARIABLE_FAILED"}),
+                )?;
+                emit_step_compensated(
+                    engine,
+                    &instance,
+                    node,
+                    1,
+                    "failed",
+                    Some("SET_VARIABLE_FAILED"),
+                )?;
+                audit_row(
+                    &engine.conn,
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.failed",
+                    &instance.id,
+                    "failed",
+                    &format!("set_variable '{name}': SET_VARIABLE_FAILED: {err_msg}"),
+                )?;
+                Ok(())
+            });
+            return Ok(OneOutcome::Failed {
+                error_code: "SET_VARIABLE_FAILED".to_string(),
+                message: format!("set_variable '{name}' failed in compensation: {err_msg}"),
+            });
+        }
+        return Err(e);
+    }
     ctx.vars.insert(name, value.clone());
     ctx.step_outputs.insert(node.key.clone(), value);
     ctx.executed_leaves += 1;
@@ -5274,6 +5759,47 @@ fn advance_loop_node(
 /// the aggregated map (G3-OD-2). `failFast: false`: every branch
 /// runs to a terminal state; the parent completes iff all branches
 /// completed, else fails — but all outputs are retained.
+/// Gate 3 §3.1 (W5): does this parallel branch contain an
+/// uncertain or state-check node — i.e. is it SUSPENDED pending
+/// human resolution (W7 reconcile / checkStep)? Only descendant
+/// nodes count (the `LIKE '{branch_path}.%'` excludes the branch
+/// row itself, which is never uncertain/state-check).
+fn branch_has_unresolved_node(
+    conn: &Connection,
+    instance_id: &str,
+    branch_path: &str,
+) -> Result<bool, ApiError> {
+    let pattern = format!("{branch_path}.%");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE ?2 AND status IN ('uncertain', 'state-check')",
+            params![instance_id, pattern],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(count > 0)
+}
+
+/// W5 (parallel resume): does this parallel branch still contain a
+/// `waiting` descendant node? A branch whose wait has resolved (no
+/// waiting descendant left) is ready to resume; a branch that still
+/// has one stays waiting.
+fn branch_has_waiting_node(
+    conn: &Connection,
+    instance_id: &str,
+    branch_path: &str,
+) -> Result<bool, ApiError> {
+    let pattern = format!("{branch_path}.%");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE ?2 AND status = 'waiting'",
+            params![instance_id, pattern],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(count > 0)
+}
+
 fn advance_parallel_node(
     engine: &Engine,
     ctx: &mut InterpCtx,
@@ -5326,8 +5852,17 @@ fn advance_parallel_node(
         row.error_code.as_deref() == Some("PARALLEL_BRANCH_FAILED") && node.fail_fast;
     for (bkey, bnodes) in &node.branches {
         let bpath = format!("{node_path}.branches.{bkey}");
-        let brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
+        let mut brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
             .ok_or_else(|| ApiError::unknown(format!("parallel branch row {bpath} missing")))?;
+        // W5 (Gate 3 §3.1): a branch containing an uncertain or
+        // state-check node is SUSPENDED this pass — it is neither
+        // advanced nor cancelled, even under failFast. Advancing it
+        // would hit the advance refusal (Err) and stop the whole run
+        // from ever failing; cancelling it would destroy the
+        // evidence the operator needs to resolve it.
+        if branch_has_unresolved_node(&engine.conn, &ctx.instance_id, &bpath)? {
+            continue;
+        }
         match brow.status.as_str() {
             "completed" | "failed" | "cancelled" | "skipped" => {
                 if brow.status == "failed" {
@@ -5352,9 +5887,31 @@ fn advance_parallel_node(
                     })?;
                     continue;
                 }
-                // A waiting branch stays waiting (the join re-reads
-                // branch rows below); nothing to do in this pass.
-                continue;
+                // W5 (parallel resume): a `waiting` branch whose
+                // wait has resolved (no `waiting` descendant left)
+                // resumes — reset it to `running` and fall through
+                // to advance it below. A branch that still has a
+                // waiting descendant stays waiting (the join
+                // re-reads branch rows below). W2 never reset a
+                // `waiting` branch row, so a parallel branch with a
+                // wait leaf deadlocked after the wait resolved; W5
+                // closes that gap because the Gate 3 §3.1 test needs
+                // a branch to resume after a wait.
+                if branch_has_waiting_node(&engine.conn, &ctx.instance_id, &bpath)? {
+                    continue;
+                }
+                crate::itsm::in_tx(engine, |engine| {
+                    let mut b = brow.clone();
+                    b.status = "running".to_string();
+                    save_exec_node(&engine.conn, &b)?;
+                    Ok(())
+                })?;
+                // Reload so the arms below (Done/Progress/...) save
+                // from fresh state, not the pre-reset row.
+                brow =
+                    load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?.ok_or_else(|| {
+                        ApiError::unknown(format!("parallel branch row {bpath} missing"))
+                    })?;
             }
             _ => {}
         }
@@ -5424,6 +5981,13 @@ fn advance_parallel_node(
                             continue;
                         }
                         let opath = format!("{node_path}.branches.{other_key}");
+                        // W5 (Gate 3 §3.1): a suspended branch
+                        // (uncertain/state-check node inside) is
+                        // never cancelled — it waits for resolution,
+                        // and its evidence is kept.
+                        if branch_has_unresolved_node(&engine.conn, &ctx.instance_id, &opath)? {
+                            continue;
+                        }
                         if let Some(mut ob) =
                             load_exec_node(&engine.conn, &ctx.instance_id, &opath)?
                         {
@@ -5443,6 +6007,13 @@ fn advance_parallel_node(
     }
     // Evaluate the join from the branch rows.
     let mut all_terminal = true;
+    // W5 (Gate 3 §3.1): whether every NON-suspended branch is
+    // terminal. A suspended branch (uncertain/state-check node
+    // inside) is excluded from the join — under failFast, a failed
+    // branch can still fail the parent while the suspended branch
+    // waits for resolution (W7). Without a failure, a suspended
+    // branch keeps the parent suspended (all_terminal is false).
+    let mut all_non_suspended_terminal = true;
     let mut any_branch_failed = false;
     let mut any_branch_waiting = false;
     let mut any_branch_paused = false;
@@ -5452,6 +6023,7 @@ fn advance_parallel_node(
         let bpath = format!("{node_path}.branches.{bkey}");
         let brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
             .ok_or_else(|| ApiError::unknown(format!("parallel branch row {bpath} missing")))?;
+        let suspended = branch_has_unresolved_node(&engine.conn, &ctx.instance_id, &bpath)?;
         match brow.status.as_str() {
             "completed" | "cancelled" => {}
             "failed" => {
@@ -5466,9 +6038,15 @@ fn advance_parallel_node(
             "waiting" => {
                 all_terminal = false;
                 any_branch_waiting = true;
+                if !suspended {
+                    all_non_suspended_terminal = false;
+                }
             }
             _ => {
                 all_terminal = false;
+                if !suspended {
+                    all_non_suspended_terminal = false;
+                }
             }
         }
     }
@@ -5509,7 +6087,16 @@ fn advance_parallel_node(
         }
         Ok(json!({"executionMode": "interleaved-v1", "branches": branches_map}))
     };
-    if all_terminal {
+    // W5 (Gate 3 §3.1): the join is ready when every branch is
+    // terminal, OR — under failFast — when a branch failed and
+    // every NON-suspended branch is terminal. The suspended branch
+    // does not block the parent's failure; its nodes are resolved
+    // later via W7, and the instance then enters
+    // `needs_intervention` (OD-12) instead of hanging forever on
+    // the advance refusal.
+    let join_ready =
+        all_terminal || (node.fail_fast && any_branch_failed && all_non_suspended_terminal);
+    if join_ready {
         let output = build_map()?;
         // Secret-scan the aggregated map before persisting (Gate 4 §4.4).
         if let Err(e) =
@@ -6834,6 +7421,8 @@ fn start_from_event(
             owner_token: Some(engine.owner_token.clone()),
             owner_generation: 0,
             instance_lease_expires_at: Some(instance_lease_until()),
+            compensation_phase: "not_started".to_string(),
+            compensation_position: 0,
         };
         emit_instance_event(
             engine,
@@ -7573,6 +8162,8 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
             owner_token: Some(engine.owner_token.clone()),
             owner_generation: 0,
             instance_lease_expires_at: Some(instance_lease_until()),
+            compensation_phase: "not_started".to_string(),
+            compensation_position: 0,
         };
         emit_instance_event(
             engine,
@@ -9360,6 +9951,8 @@ mod tests {
             owner_token: None,
             owner_generation: 0,
             instance_lease_expires_at: None,
+            compensation_phase: "not_started".to_string(),
+            compensation_position: 0,
         };
         let exec = SessionCtx {
             id: "sess-cap-test".to_string(),
@@ -9964,6 +10557,8 @@ mod tests {
                 owner_token: None,
                 owner_generation: 0,
                 instance_lease_expires_at: None,
+                compensation_phase: "not_started".to_string(),
+                compensation_position: 0,
             };
             emit_instance_event(
                 &f.engine,
@@ -10643,5 +11238,314 @@ mod tests {
             )
             .unwrap();
         assert_eq!(attempt, 1);
+    }
+
+    /// W5 (OD-12): per-step "completed compensation steps never
+    /// re-run" proof. Seed a FAILED instance with phase `running`
+    /// and a `completed` comp-1 node row (as if a first compensation
+    /// run completed comp-1 and then crashed), then re-invoke the
+    /// compensation run: comp-1 must NOT re-execute (no second
+    /// step_started, its logical operation id unchanged) and comp-2
+    /// must run exactly once. The K7 kill test proves the
+    /// whole-run shape (crash mid-compensation, no second run);
+    /// this proves the per-step resume.
+    #[test]
+    fn w5_compensation_resume_skips_completed_steps() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w5-resume",
+                "itsm.incident.created",
+                json!({
+                    "steps": [{"key": "bad", "type": "automation.render", "params": {}, "maxAttempts": 1}],
+                    "compensation": [
+                        {"key": "comp-1", "type": "notification.send", "params": {"to": ["alice-admin"], "title": "comp 1", "body": "Compensation step 1."}},
+                        {"key": "comp-2", "type": "notification.send", "params": {"to": ["alice-admin"], "title": "comp 2", "body": "Compensation step 2."}},
+                    ],
+                }),
+            ),
+        );
+        // Seed a failed instance (phase `running`) directly — the
+        // real start path would run compensation to completion, and
+        // a crash point would hang this in-process test.
+        let inst_id = format!("wf-inst-w5-resume-{}", crypto::new_uuid());
+        let now = now_str();
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, owner_token, instance_lease_expires_at, compensation_phase, compensation_position) VALUES (?1, 'wf-w5-resume', 1, 'failed', 'evt-w5-resume', NULL, NULL, NULL, '{\"input\":{},\"triggerEvent\":null,\"stepResults\":{},\"delegation\":null,\"uncertainSteps\":[],\"chainDepth\":0}', NULL, 'alice-admin', NULL, ?2, ?2, NULL, ?3, ?4, 'running', 0)",
+                sqlparams![inst_id, now, f.engine.owner_token, instance_lease_until()],
+            )
+            .unwrap();
+        // Seed comp-1 as already completed by the first run (with
+        // its logical operation id and output, but NO step_started
+        // / step_compensated events — those belong to the first run,
+        // which this seed stands in for).
+        let comp1_logical = format!("wf-node:{inst_id}:compensation.comp-1");
+        let mut row = ensure_exec_node(
+            &f.engine.conn,
+            &inst_id,
+            "compensation.comp-1",
+            Some(""),
+            "leaf",
+            Some("notification.send"),
+            Some("comp-1"),
+            3,
+        )
+        .unwrap();
+        row.status = "completed".to_string();
+        row.attempt = 1;
+        row.logical_operation_id = Some(comp1_logical.clone());
+        row.output_ref = Some("\"sent\"".to_string());
+        save_exec_node(&f.engine.conn, &row).unwrap();
+        // Load the compensation tree from the definition and resume.
+        let def = load_definition_version(&f.engine.conn, "wf-w5-resume", 1).unwrap();
+        let (_, comp) = parse_steps_json(&def.steps_json).unwrap();
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        run_compensation(&f.engine, &inst, &comp);
+        // comp-1 untouched: still completed, same logical id, and
+        // no step_started / step_compensated event for it in this run.
+        let row1 = load_exec_node(&f.engine.conn, &inst_id, "compensation.comp-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row1.status, "completed");
+        assert_eq!(
+            row1.logical_operation_id.as_deref(),
+            Some(comp1_logical.as_str())
+        );
+        assert_eq!(row1.attempt, 1, "comp-1 must not re-execute");
+        // comp-2 ran exactly once.
+        let row2 = load_exec_node(&f.engine.conn, &inst_id, "compensation.comp-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row2.status, "completed");
+        assert_eq!(row2.attempt, 1);
+        let count = |event: &str, key: &str| -> i64 {
+            f.engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = ?2 AND payload_json LIKE ?3",
+                    sqlparams![inst_id, event, format!("%\"stepKey\":\"{key}\"%")],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            count("molecule.workflow.step_started", "comp-1"),
+            0,
+            "comp-1 must not re-execute"
+        );
+        assert_eq!(count("molecule.workflow.step_started", "comp-2"), 1);
+        assert_eq!(
+            count("molecule.workflow.step_compensated", "comp-1"),
+            0,
+            "no duplicate step_compensated for comp-1"
+        );
+        assert_eq!(count("molecule.workflow.step_compensated", "comp-2"), 1);
+        let sent: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'itsm.notification.sent'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sent, 1,
+            "only comp-2's notification may be sent in the resume"
+        );
+        // The run finished: phase completed, position past the end,
+        // and compensation_started was NOT re-emitted (it marks
+        // that compensation began for this instance, once).
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        assert_eq!(inst.compensation_phase, "completed");
+        assert_eq!(inst.compensation_position, 2);
+        let started: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_started'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 0, "a resume does not re-emit compensation_started");
+        let completed: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_completed'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(completed, 1);
+    }
+
+    /// W5 (OD-12): an unresolved FORWARD node (uncertain) at
+    /// failure sets `needs_intervention` and compensation waits —
+    /// even though the definition has a non-empty compensation list.
+    #[test]
+    fn w5_fail_instance_needs_intervention_when_unresolved_forward_node() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w5-ni",
+                "itsm.incident.created",
+                json!({
+                    "steps": [
+                        {"key": "wait-go", "type": "wait.signal", "params": {"signalName": "go"}},
+                        {"key": "bad", "type": "automation.render", "params": {}, "maxAttempts": 1},
+                    ],
+                    "compensation": [
+                        {"key": "comp-1", "type": "notification.send", "params": {"to": ["alice-admin"], "title": "comp 1", "body": "Compensation step 1."}},
+                    ],
+                }),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w5-ni", "triggerEventId": "evt-w5-ni-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // Seed an uncertain forward node for a step the run has not
+        // reached (as if a crash left a relay dispatch unrecorded).
+        let mut row = ensure_exec_node(
+            &f.engine.conn,
+            &inst_id,
+            "steps.bad",
+            Some(""),
+            "leaf",
+            Some("automation.render"),
+            Some("bad"),
+            1,
+        )
+        .unwrap();
+        row.status = "uncertain".to_string();
+        row.attempt = 1;
+        row.logical_operation_id = Some(format!("wf-node:{inst_id}:steps.bad"));
+        save_exec_node(&f.engine.conn, &row).unwrap();
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        fail_instance(&f.engine, &inst, "STEP_FAILED", "test failure");
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        assert_eq!(inst.status, "failed");
+        assert_eq!(inst.compensation_phase, "needs_intervention");
+        // No compensation ran: no compensation node rows, no
+        // compensation_started event, no notification sent.
+        let comp_rows: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(comp_rows, 0, "compensation must wait for resolution");
+        let started: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_started'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 0);
+        let sent: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'itsm.notification.sent'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent, 0);
+        // The failed event carries the phase.
+        let failed_payload: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT payload_json FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.failed'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&failed_payload).unwrap();
+        assert_eq!(payload["compensationPhase"], "needs_intervention");
+    }
+
+    /// W5 (OD-12): a definition that cannot be loaded or parsed at
+    /// fail time is NOT a silent empty compensation (the old
+    /// `parse_steps_json(...).unwrap_or_default()` is withdrawn):
+    /// the phase is `failed` and the reason names
+    /// DEFINITION_UNAVAILABLE.
+    #[test]
+    fn w5_fail_instance_definition_unavailable_phase_failed() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w5-corrupt",
+                "itsm.incident.created",
+                json!({
+                    "steps": [
+                        {"key": "wait-go", "type": "wait.signal", "params": {"signalName": "go"}},
+                    ],
+                    "compensation": [
+                        {"key": "comp-1", "type": "notification.send", "params": {"to": ["alice-admin"], "title": "comp 1", "body": "Compensation step 1."}},
+                    ],
+                }),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w5-corrupt", "triggerEventId": "evt-w5-corrupt-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // Corrupt the stored definition directly (definitions are
+        // immutable through the API once instances exist, so this
+        // is a defence-in-depth path, not a normal save).
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_definitions SET steps_json = 'not json{{{' WHERE id = 'wf-w5-corrupt'",
+                [],
+            )
+            .unwrap();
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        fail_instance(&f.engine, &inst, "STEP_FAILED", "test failure");
+        let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
+        assert_eq!(inst.status, "failed");
+        assert_eq!(inst.compensation_phase, "failed");
+        // No compensation ran.
+        let comp_rows: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(comp_rows, 0);
+        let failed_payload: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT payload_json FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.failed'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&failed_payload).unwrap();
+        assert_eq!(payload["compensationPhase"], "failed");
+        assert_eq!(payload["compensationError"], "DEFINITION_UNAVAILABLE");
     }
 }

@@ -44,6 +44,16 @@ pub enum ErrorCode {
     /// write is rejected, never retried, never re-executed.
     #[serde(rename = "STALE_FENCE_REJECTED")]
     StaleFenceRejected,
+    /// Automation Studio Phase 2 W5 (OD-20): a definition names a
+    /// waiting step (`wait.signal` / `wait.timer` / `wait.window`)
+    /// inside its compensation list. Compensation nodes have no
+    /// `waiting` state — a waiting compensation step is refused at
+    /// validation and the definition is not saved. (The OD-20 doc
+    /// names the generic VALIDATION_FAILED; W5 uses this more
+    /// specific code — the intent, refused at validation naming the
+    /// step key, is preserved.)
+    #[serde(rename = "WAITING_COMPENSATION_PROHIBITED")]
+    WaitingCompensationProhibited,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -72,6 +82,10 @@ impl ApiError {
 
     pub fn stale_fence(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::StaleFenceRejected, message)
+    }
+
+    pub fn waiting_compensation_prohibited(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::WaitingCompensationProhibited, message)
     }
 
     pub fn unsupported(message: impl Into<String>) -> Self {
