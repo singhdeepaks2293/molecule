@@ -95,12 +95,25 @@ use crate::{
 pub const PERM_WORKFLOW_READ: &str = "workflow:read";
 pub const PERM_WORKFLOW_MANAGE: &str = "workflow:manage";
 pub const PERM_WORKFLOW_SIGNAL: &str = "workflow:signal";
+/// Automation Studio Phase 2 W6 (OD-17): `workflow.recover` —
+/// Admin only. The maintenance tick does not use this permission
+/// (it authenticates with the per-launch token as
+/// `system:maintenance`); this permission is the Admin on-demand
+/// path.
+pub const PERM_WORKFLOW_RECOVER: &str = "workflow:recover";
 
 /// Service identity for workflow step execution (modelled on
 /// `system:eca`). Not a user/role, no session/password/TOTP, fixed
 /// permission set, acts only on a delivered event, an owned timer,
 /// or a signal.
 pub const WORKFLOW_ACTOR_ID: &str = "system:workflow";
+
+/// Automation Studio Phase 2 W6 (OD-17): the actor recorded for a
+/// recovery pass invoked by the maintenance tick (or, on the Admin
+/// on-demand path, the Admin user's username is recorded instead).
+/// Distinct from `WORKFLOW_ACTOR_ID` (`system:workflow`), which the
+/// per-instance recovery audit rows inside `restart_recovery` carry.
+pub const MAINTENANCE_ACTOR_ID: &str = "system:maintenance";
 
 /// Outbox consumer id for workflows (added to `event_deliveries`
 /// consumer ids in `events::consumers_for`).
@@ -7586,6 +7599,86 @@ pub fn start_from_eca(engine: &Engine, action: &Value, row: &OutboxRow) -> (bool
 /// Fire due timers (workflow.processTimers): each due timer marks
 /// its step completed, emits `timer_fired`, and advances the
 /// instance. Returns the fired timer ids.
+/// Automation Studio Phase 2 W6 (OD-11/OD-16/OD-17/OD-18):
+/// `workflow.recover` — run the W4 restart-recovery pass on demand.
+/// Two callers, checked in this order. First, the maintenance tick:
+/// params carry `maintenanceToken` (64 lowercase-hex chars = the
+/// 32-byte per-launch token), verified with a constant-time
+/// comparison against the token read from fd 3 at startup, BEFORE any
+/// permission check (OD-18). On match the actor is
+/// `system:maintenance`. A presented token that does not match — or
+/// no token held by this engine (started without fd 3) — is denied
+/// and never falls through to the session path. The token value is
+/// never logged or returned. Second, Admin on-demand: no token → a
+/// logged-in Admin session with `workflow:recover` (Admin only,
+/// OD-17); actor = the Admin user's username.
+///
+/// The pass is the W4 `restart_recovery` path: one pass over every
+/// non-terminal instance, per instance in its own SAVEPOINT, live
+/// owned instances skipped, limbo completed as failed with
+/// `compensation_phase` `pending` (compensation itself does NOT run
+/// — W7's `resume_compensation` owns it), `needs_intervention`
+/// instances left fenced, a second pass is a no-op. The tick
+/// classifies/quarantines only — it never advances, never fires
+/// timers, never dispatches the outbox (OD-16). A pass-level audit
+/// row records who invoked the pass (the per-instance rows inside
+/// `restart_recovery` carry `system:workflow`).
+pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let actor = if params.get("maintenanceToken").is_some() {
+        // Token attempt: the key being present means the caller is
+        // authenticating as the maintenance tick, not as a user. A
+        // malformed or non-matching token is denied outright — it
+        // never falls through to the session path.
+        let presented = params
+            .get("maintenanceToken")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ApiError::denied("Invalid maintenance token"))?;
+        let presented_bytes = data_encoding::HEXLOWER
+            .decode(presented.trim().as_bytes())
+            .map_err(|_| ApiError::denied("Invalid maintenance token"))?;
+        let presented_arr: [u8; 32] = presented_bytes
+            .try_into()
+            .map_err(|_| ApiError::denied("Invalid maintenance token"))?;
+        match &engine.maintenance_token {
+            Some(held) if crate::crypto::ct_eq_32(held, &presented_arr) => {
+                MAINTENANCE_ACTOR_ID.to_string()
+            }
+            _ => {
+                // Failed privileged access attempt: record it in the
+                // audit chain (no token value in the reason) and deny.
+                let _ = engine.audit(
+                    MAINTENANCE_ACTOR_ID,
+                    "workflow.recover",
+                    "workflow.recover",
+                    "denied",
+                    "invalid maintenance token",
+                );
+                return Err(ApiError::denied("Invalid maintenance token"));
+            }
+        }
+    } else {
+        // Admin on-demand path (OD-17).
+        let ctx =
+            engine.require_session(params, "workflow.recover", Some(PERM_WORKFLOW_RECOVER))?;
+        ctx.username
+    };
+    let resumed = restart_recovery(&engine.conn, &engine.instance_id, &engine.owner_token)?;
+    engine
+        .audit(
+            &actor,
+            "workflow.recover",
+            "workflow.recover",
+            "success",
+            &format!("recovery pass: {} instance(s) resumed", resumed.len()),
+        )
+        .map_err(ApiError::from)?;
+    Ok(json!({
+        "recovered": resumed,
+        "recoveredCount": resumed.len(),
+        "actor": actor,
+    }))
+}
+
 pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx =
         engine.require_session(params, "workflow.processTimers", Some(PERM_WORKFLOW_MANAGE))?;

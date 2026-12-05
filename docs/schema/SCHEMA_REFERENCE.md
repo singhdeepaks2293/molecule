@@ -15,18 +15,18 @@ counting the code, not by copying a doc.
 
 | File | Area | Contents |
 |---|---|---|
-| `01-json-rpc-methods.md` | JSON-RPC API | Full 416-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
+| `01-json-rpc-methods.md` | JSON-RPC API | Full 417-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
 | `02-events-kafka.md` | Events & Kafka | 22-field envelope, 424-type registry (full list), 20 topics, 549-entry catalogue, outbox/DLQ, ECA |
 | `03-relay-facts-checks.md` | Relay, facts, checks | 38 relay methods, 19 checks methods, 9 TextFSM templates, 2 check packs, three-layer facts contract (as implemented in #13), fortios platform (v0, EXPERIMENTAL) |
-| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 52 permissions, role grants |
-| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 16 workflow methods, Rust-owned catalogue (Phase 1) |
+| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 53 permissions, role grants |
+| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 17 workflow methods, Rust-owned catalogue (Phase 1) |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 
 ## Verified inventory counts
 
 | Area | Count | How verified |
 |---|---|---|
-| JSON-RPC methods | **416** | Two independent counts: `is_known_method` literals (handlers.rs:196–628) and `dispatch` arms (handlers.rs:630–1349; 397 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`) |
+| JSON-RPC methods | **417** | Two independent counts: `is_known_method` literals (handlers.rs:196–631) and `dispatch` arms (handlers.rs:633–1358; 398 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`) |
 | Method namespaces | **19** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 16, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
 | Event envelope fields | **22** | events.rs; all v1, `schema_id = <type>/v1` |
 | Event registry types | **424** | 424 `INSERT INTO event_schemas` lines, 424 unique names, 0 duplicates. Split: v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1. 213 emitted / 211 registered-not-yet-emitted |
@@ -38,7 +38,7 @@ counting the code, not by copying a doc.
 | Migrations | **24 entries** (v1–v22 + v24; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static; `latest_version()` = 24; fresh-DB test applies exactly [1…22, 24] |
 | Tables at v24 | **122** | 121 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
 | RBAC permissions | **52** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 52 literals |
-| Built-in roles | Admin **52** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
+| Built-in roles | Admin **53** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
 | Seed workflows | **9** | Migration v16, all v1, enabled; see `05-workflow.md` for verbatim definitions |
 | Workflow RPC methods | **16** | handlers.rs dispatch |
 | Config files | **22** | 20 strict config files + 2 config docs, + 20 script/harness files |
@@ -166,7 +166,7 @@ fixed (including the Operator enumeration, which now lists all 27 grants
 with `device:backup:read` added).
 
 **C-2 — Stale totals in README and docs.** README "358 total" (lines
-2003/2070) is a historical Step 14 count; current is 416 (README line 12 says
+2003/2070) is a historical Step 14 count; current is 417 (README line 12 says
 415 — the 2026-12-03 Step 17 status line, not yet refreshed). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
 figures are 424/549/20/213. Step 15 ground truth (358 methods,
 `relay.job.submit` refuses) is stale at HEAD.

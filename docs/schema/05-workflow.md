@@ -1142,15 +1142,15 @@ Step 14 doc §7 table misprints this trigger as
 `itsm.change.ci_conflict_detected`; the seed says `itsm.cmdb.…` —
 see Discrepancies.)
 
-## 10. RPC methods — `workflow.*` (16 methods)
+## 10. RPC methods — `workflow.*` (17 methods)
 
-Dispatch in `rust/src/handlers.rs`: 16 names in `is_known_method`
+Dispatch in `rust/src/handlers.rs`: 17 names in `is_known_method`
 with dispatch arms in the Step 14 block plus `workflow.catalog.get`
-(Phase 1). `workflow.start` / `.signal` / `.cancel` / `.describe`
+(Phase 1) and `workflow.recover` (Phase 2 W6). `workflow.start` / `.signal` / `.cancel` / `.describe`
 run through the synchronous `WorkflowEngine` trait
 (`WorkflowService::new(engine)`); the definition/instance admin
 methods are free functions in workflow.rs. Every method requires a
-session (`engine.require_session(params, <method>, <permission>)`);
+session (`engine.require_session(params, <method>, <permission>)`) — except `workflow.recover`, which also accepts the per-launch maintenance token (no session; see its row);
 each method's permission is listed below. Response shapes are the
 §3.6 definition JSON, the §7.1 instance JSON, or a JSON array of
 those, unless stated otherwise. Errors are `ApiError`s with codes
@@ -1177,6 +1177,7 @@ refusals are `PERMISSION_DENIED`, not `UNSUPPORTED_CAPABILITY`.
 | 13 | `workflow.advance` | `workflow:manage` | `instanceId` | Instance JSON after `advance_instance`. Refuses (validation error) while a step is in `state-check`. Audit `workflow.advance`. |
 | 14 | `workflow.processTimers` | `workflow:manage` | `limit?` (default 100, clamp 1–1000) | `{"fired": [<timer ids>], "firedCount": <n>}` (§7.4). Audit `workflow.processTimers` with the count. |
 | 15 | `workflow.checkStep` | `workflow:manage` | `instanceId`, `stepKey`, `outcome` (`completed` \| `failed` \| `retry` — only these three), `note?` (≤ 500 chars) | Instance JSON after resolving the check (and advancing, except the `failed` outcome, which fails the instance and returns it). Refuses terminal instances and steps not in `state-check`. Audit `workflow.step.check`. |
+| 16 | `workflow.recover` | `workflow:recover` (Admin on-demand path) — or the per-launch maintenance token (no session; actor `system:maintenance`) | `maintenanceToken?` (64-hex; when present it must match the token held by the engine, else `PERMISSION_DENIED` — the token is checked first and never falls through to a session) | `{"recovered": <bool>, "recoveredCount": <n>, "actor": <"system:maintenance" \| admin user id>}` — the W4 restart-recovery pass (per-instance savepoints, live-owned instances skipped, limbo → failed with phase `pending`, no compensation run, `needs_intervention` left fenced). Idempotent: a second pass is a no-op. Audit `workflow.recover` (pass-level row, actor = caller). |
 
 Additional notes:
 

@@ -20,6 +20,20 @@ use sha2::{Digest, Sha256};
 use totp_lite::{totp_custom, Sha1};
 use zeroize::Zeroizing;
 
+/// Constant-time equality for 32-byte tokens (Automation Studio
+/// Phase 2 W6, OD-18): no early exit, no branching on secret bytes.
+/// Used to compare a presented maintenance token against the
+/// per-launch token held in memory. The loop is deliberately
+/// branch-free over the secret bytes; the single comparison at the
+/// end is on the accumulated difference, not on any secret byte.
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// OWASP Argon2id parameters required by the Phase C contract.
 pub fn argon2id() -> Argon2<'static> {
     Argon2::new(

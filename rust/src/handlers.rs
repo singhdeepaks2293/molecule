@@ -332,6 +332,9 @@ pub fn is_known_method(method: &str) -> bool {
             | "workflow.advance"
             | "workflow.processTimers"
             | "workflow.checkStep"
+            // Automation Studio Phase 2 W6 (OD-11/OD-16/OD-17):
+            // maintenance tick + Admin on-demand recovery.
+            | "workflow.recover"
             | "search.query"
             | "search.status"
             | "search.reindex"
@@ -1047,6 +1050,12 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "workflow.advance" => crate::workflow::advance(engine, params),
         "workflow.processTimers" => crate::workflow::process_timers(engine, params),
         "workflow.checkStep" => crate::workflow::check_step(engine, params),
+        // Automation Studio Phase 2 W6 (OD-11/OD-16/OD-17/OD-18):
+        // maintenance tick (per-launch token, `system:maintenance`)
+        // or Admin on-demand (`workflow:recover`). Auth is enforced
+        // inside `workflow::recover` — the tick path is verified
+        // before any permission check.
+        "workflow.recover" => crate::workflow::recover(engine, params),
 
         // ----- ITSM Step 6: global search (SQLite FTS5) -----
         "search.query" => crate::search::search_query(engine, params),

@@ -25,7 +25,7 @@
  *   the screens can be visually reviewed without a backend.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { app } from "electron";
@@ -132,6 +132,20 @@ const HEARTBEAT_INTERVAL_MS = (() => {
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let heartbeatInFlight = false;
 
+/**
+ * Automation Studio Phase 2 W6 (OD-18): the per-launch maintenance
+ * token — 32 CSPRNG bytes minted fresh at every engine spawn (one
+ * per engine lifetime; rotation = revocation). Passed to the engine
+ * over an extra stdio pipe (fd 3 in the child); held in memory only
+ * on both sides, never logged, persisted, or returned. The
+ * maintenance tick presents it (hex) on every `workflow.recover`
+ * call; the engine verifies it with a constant-time comparison
+ * before any permission check. `null` when no engine is running
+ * (or the token write failed — the tick path is then unavailable
+ * and only the Admin session path can recover).
+ */
+let maintenanceToken: Buffer | null = null;
+
 function startHeartbeat(): void {
   stopHeartbeat();
   heartbeatTimer = setInterval(() => {
@@ -156,6 +170,67 @@ function stopHeartbeat(): void {
     heartbeatTimer = null;
   }
   heartbeatInFlight = false;
+}
+
+/**
+ * Automation Studio Phase 2 W6 (OD-11/OD-16): maintenance tick.
+ * While the engine is ready, `workflow.recover` is called every
+ * MAINTENANCE_INTERVAL_MS (default 60 s; the
+ * `MOLECULE_MAINTENANCE_MS` env override exists for tests) so
+ * crashed/stale workflow instances are recovered while the app
+ * runs, not only at startup. The tick classifies/quarantines only
+ * — it never advances, never fires timers, never dispatches the
+ * outbox (the W4 recovery path guarantees that). It authenticates
+ * with the per-launch maintenance token (OD-18), actor
+ * `system:maintenance`; no Admin needs to be logged in. A failure
+ * is logged and retried on the next tick; a tick already in flight
+ * is never overlapped (in-flight guard, OD-11). Stopped on
+ * before-quit (via stopEngine) and on crash.
+ */
+const MAINTENANCE_TIMEOUT_MS = 30000;
+const MAINTENANCE_INTERVAL_MS = (() => {
+  const raw = Number(process.env.MOLECULE_MAINTENANCE_MS);
+  if (Number.isFinite(raw) && raw >= 1000) return Math.floor(raw);
+  return 60000;
+})();
+
+let maintenanceTimer: NodeJS.Timeout | null = null;
+let maintenanceInFlight = false;
+
+function maintenanceLogLine(line: string): void {
+  // Same rotating log as the engine stderr lines, with a
+  // [maintenance] prefix so tick failures are findable. Logging
+  // must never break the engine (engineLogLine already swallows).
+  engineLogLine(`[maintenance] ${line}`);
+}
+
+function startMaintenanceTick(): void {
+  stopMaintenanceTick();
+  maintenanceTimer = setInterval(() => {
+    if (maintenanceInFlight || engineState.status !== "ready" || !child || !maintenanceToken) return;
+    maintenanceInFlight = true;
+    const tokenHex = maintenanceToken.toString("hex");
+    void callEngineRaw("workflow.recover", { maintenanceToken: tokenHex }, MAINTENANCE_TIMEOUT_MS).then((res) => {
+      maintenanceInFlight = false;
+      if (!res.ok) {
+        // Failure is logged and retried on the next tick (OD-11).
+        // The token is never logged.
+        maintenanceLogLine(
+          `maintenance tick failed: ${res.error?.code ?? "UNKNOWN"} — ${res.error?.message ?? "no detail"}`,
+        );
+      }
+    });
+  }, MAINTENANCE_INTERVAL_MS);
+  // The interval must not keep the app alive on its own.
+  maintenanceTimer.unref?.();
+}
+
+function stopMaintenanceTick(): void {
+  if (maintenanceTimer !== null) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
+  maintenanceInFlight = false;
 }
 
 /**
@@ -295,13 +370,33 @@ function spawnEngine(): ChildProcessWithoutNullStreams | null {
     setState("missing", ENGINE_MISSING_MESSAGE);
     return null;
   }
+  // Automation Studio Phase 2 W6 (OD-18): mint a fresh per-launch
+  // maintenance token (32 CSPRNG bytes) for this engine lifetime.
+  // It is passed to the child over an extra stdio pipe (fd 3) and
+  // is never logged, persisted, or returned.
+  maintenanceToken = randomBytes(32);
   const proc = spawn(binary, [], {
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
     env: {
       ...process.env,
       MOLECULE_DATA_DIR: dataDir(),
     },
   });
+  // Hand the token to the child over fd 3, then close the write end
+  // (the child reads exactly 32 bytes, then sees EOF). If the write
+  // fails the tick path is unavailable — clear the token so it is
+  // never presented to a different engine lifetime.
+  const tokenPipe = proc.stdio[3];
+  if (tokenPipe && "write" in tokenPipe && "end" in tokenPipe) {
+    try {
+      (tokenPipe as NodeJS.WritableStream).write(maintenanceToken);
+      (tokenPipe as NodeJS.WritableStream).end();
+    } catch {
+      maintenanceToken = null;
+    }
+  } else {
+    maintenanceToken = null;
+  }
   proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (chunk: string) => {
     stdoutBuffer += chunk;
@@ -342,7 +437,10 @@ function spawnEngine(): ChildProcessWithoutNullStreams | null {
 async function handleCrash(detail: string): Promise<void> {
   // A crash (or a wedged engine found by the heartbeat) stops the
   // heartbeat first: the restart below re-arms it on success.
+  // The maintenance tick stops with it (W6/OD-11) and is re-armed
+  // by startEngine on a successful restart.
   stopHeartbeat();
+  stopMaintenanceTick();
   if (!autoRestartAttempted) {
     autoRestartAttempted = true;
     setState("down", `${detail} Restarting the engine…`);
@@ -381,6 +479,10 @@ export async function startEngine(): Promise<boolean> {
   }
   setState("ready", "Engine running.");
   startHeartbeat();
+  // Automation Studio Phase 2 W6 (OD-11): the maintenance tick
+  // runs while the engine is ready; stopped on before-quit (via
+  // stopEngine) and on crash (via handleCrash).
+  startMaintenanceTick();
   return true;
 }
 
@@ -388,6 +490,10 @@ export async function startEngine(): Promise<boolean> {
 export async function stopEngine(): Promise<void> {
   stopping = true;
   stopHeartbeat();
+  stopMaintenanceTick();
+  // The token dies with this engine lifetime (OD-18: rotation =
+  // revocation) — never present it to a later engine.
+  maintenanceToken = null;
   const proc = child;
   child = null;
   failPendingCalls();

@@ -984,12 +984,17 @@ export type MoleculeMethod =
   | "intel.changerisk.gate.list"
   | "intel.changerisk.gate.get"
   // ITSM Step 14 — workflow engine foundation (migration v16,
-  // rust/src/workflow.rs). 16 methods, additive under apiVersion
+  // rust/src/workflow.rs). 17 methods, additive under apiVersion
   // "1". `workflow:read` (Admin/Operator/Read-Only) reads
   // definitions and instances; `workflow:manage` (Admin only)
   // creates/updates/enables/disables definitions and starts,
   // cancels, advances, processes timers and checks steps;
   // `workflow:signal` (Admin/Operator) delivers signals.
+  // `workflow.recover` (Automation Studio Phase 2 W6) runs the
+  // recovery pass: `workflow:recover` (Admin only) on the Admin
+  // on-demand path; the maintenance tick authenticates with the
+  // per-launch token instead of a session (actor
+  // `system:maintenance`).
   | "workflow.definition.create"
   | "workflow.definition.update"
   | "workflow.definition.list"
@@ -1006,6 +1011,7 @@ export type MoleculeMethod =
   | "workflow.advance"
   | "workflow.processTimers"
   | "workflow.checkStep"
+  | "workflow.recover"
   // ITSM Step 16 — local Relay (migration v18). 37 methods,
   // additive under apiVersion "1". Permissions per the migration
   // v18 grants (authoritative; Relay Design §6.2 as built):

@@ -13,19 +13,19 @@
 so the working-tree divergence noted in the first draft of this file no
 longer exists. No `rpc_*` signature, method name, or permission changed
 in any of those three commits — the method inventory below is unchanged
-from the first draft (416 methods, re-counted at this HEAD).
+from the first draft (417 methods, re-counted at this HEAD).
 
-## Method count — verified: **416**
+## Method count — verified: **417**
 
-The claimed total of **416 methods is correct**.
+The claimed total of **417 methods is correct**.
 
-How it was counted (two independent counts, both 416):
+How it was counted (two independent counts, both 417):
 
-1. **`is_known_method`** (`rust/src/handlers.rs:196-628`): a `matches!` list of string literals. Extracting every `"x.y"` literal in that function gives **416 distinct names**, no duplicates.
-2. **`dispatch`** (`rust/src/handlers.rs:630-1349`): counting distinct method-name literals in `match` arms gives **416** — but only if the grouped arm is counted correctly: 397 single-method arms **plus one grouped arm** at `handlers.rs:1021-1043` that routes **19 methods** through a single arm to `crate::checks::dispatch` (10 `checks.*` + 9 `textfsm.*`). A naive per-line count of `"name" =>` arms returns 398, because that grouped arm contributes only its last line (`"textfsm.coverage" => {`) to such a count; the other 18 names sit on `|` continuation lines. That is the likely origin of any 397 figure: it undercounts by exactly the 18 continuation-line names.
-3. Cross-check: every name in `is_known_method` has a `dispatch` arm and vice versa — the two sets are identical. (One extra dotted string appears inside `dispatch`, `molecule.security.settings_changed` at `handlers.rs:853`, but it is an **event name** passed to `emit_aaa`, not a method, and is excluded from the count. Three method names — `auth.logout`, `users.revokeSessions`, `settings.set` — also appear a second time inside their own arm bodies as audit-action strings; those are not extra arms.)
+1. **`is_known_method`** (`rust/src/handlers.rs:196-631`): a `matches!` list of string literals. Extracting every `"x.y"` literal in that function gives **417 distinct names**, no duplicates.
+2. **`dispatch`** (`rust/src/handlers.rs:633-1358`): counting distinct method-name literals in `match` arms gives **417** — but only if the grouped arm is counted correctly: 398 single-method arms **plus one grouped arm** at `handlers.rs:1021-1043` that routes **19 methods** through a single arm to `crate::checks::dispatch` (10 `checks.*` + 9 `textfsm.*`). A naive per-line count of `"name" =>` arms returns 399, because that grouped arm contributes only its last line (`"textfsm.coverage" => {`) to such a count; the other 18 names sit on `|` continuation lines. That is the likely origin of any 397 figure: it undercounts by exactly the 18 continuation-line names.
+3. Cross-check: every name in `is_known_method` has a `dispatch` arm and vice versa — the two sets are identical. (One extra dotted string appears inside `dispatch`, `molecule.security.settings_changed` at `handlers.rs:877`, but it is an **event name** passed to `emit_aaa`, not a method, and is excluded from the count. Three method names — `auth.logout`, `users.revokeSessions`, `settings.set` — also appear a second time inside their own arm bodies as audit-action strings; those are not extra arms.)
 
-Counts by namespace prefix (first segment; sums to 416):
+Counts by namespace prefix (first segment; sums to 417):
 
 | Prefix | Count | Prefix | Count |
 |---|---|---|---|
@@ -34,7 +34,7 @@ Counts by namespace prefix (first segment; sums to 416):
 | `relay.` | 38 | `users.` | 7 |
 | `aaa.` | 35 | `roles.` | 4 |
 | `integration.` | 30 | `sessions.` | 3 |
-| `workflow.` | 16 | `app.` | 2 |
+| `workflow.` | 17 | `app.` | 2 |
 | `events.` | 14 | `audit.` | 2 |
 | `search.` | 12 | `policies.` | 2 |
 | `auth.` | 11 | `settings.` | 2 |
@@ -476,7 +476,7 @@ Handler locations are the handler function definition (`file:line`); for inline 
 | `events.schema.get` | `events::get_schema` — `rust/src/events.rs:1101` | `events:read` |
 | `events.schema.list` | `events::list_schemas` — `rust/src/events.rs:1038` | `events:read` |
 
-### `workflow.*` — 16 methods
+### `workflow.*` — 17 methods
 
 | Method | Handler | Permission |
 |---|---|---|
@@ -494,6 +494,7 @@ Handler locations are the handler function definition (`file:line`); for inline 
 | `workflow.getInstance` | `workflow::get_instance` — `rust/src/workflow.rs:3166` | `workflow:read` |
 | `workflow.listInstances` | `workflow::list_instances` — `rust/src/workflow.rs:3172` | `workflow:read` |
 | `workflow.processTimers` | `workflow::process_timers` — `rust/src/workflow.rs:2446` | `workflow:manage` |
+| `workflow.recover` | `workflow::recover` — `rust/src/workflow.rs:7626` | `workflow:recover` (Admin on-demand path); the maintenance tick authenticates with the per-launch token instead of a session (actor `system:maintenance`) |
 | `workflow.signal` | `workflow::WorkflowService::signal -> signal_instance` — `rust/src/workflow.rs:2956` | `workflow:signal` |
 | `workflow.start` | `workflow::WorkflowService::start -> start_instance` — `rust/src/workflow.rs:2775` | `workflow:manage` |
 
@@ -1032,7 +1033,7 @@ Discrepancies are places where a doc in `docs/` or `README.md` disagrees with th
 1. **README.md line 196 — Security Events "read-only — no acknowledge method exists" — FIXED in the #14 commit.** The current code has `aaa.securityEvents.acknowledge` (`handlers.rs:837` → `acknowledge_security_event`, `handlers.rs:4208`; permission `any of audit:read, aaa.intent:read` in the dispatch arm). The same README contradicted itself: lines 1904 and 1942–1944 describe the acknowledge method (triage marker, `aaa.intent:read` so a read-only user can acknowledge), and lines 2785–2789 record "`aaa.securityEvents.acknowledge` implemented". Line 196 sat in a Phase C feature list that was not updated when acknowledge landed; the #14 commit corrects it to "Security Events (acknowledgeable — `aaa.securityEvents.acknowledge`)". The Phase D open-items paragraph (line 2585) still lists "no security-event acknowledge" as a dated Phase D item; it carries a Step 13 closure annotation in the same style as the line 2785 item. No live contradiction remains.
 2. **`docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md` §0 — "the engine enforces exactly 13 permissions" is stale.** The matrix is explicitly a Step 1 design note ("NOT IMPLEMENTED — design note only", dated 2026-12-01), so §0 was true when written — but it is still presented as the "Verified baseline (what exists today)" and is now false: `ALL_PERMISSIONS` (`engine.rs:31-85`) has **52** entries, Admin holds all 52, and the four built-in roles hold 52 / 27 / 15 / 10 permissions respectively (see §Auth model). The matrix's own later annotations already record the implemented additions (e.g. §1 marks `itsm.problem:read/write`, `itsm.request:read/write` IMPLEMENTED Step 4; §3.11 records `intel:admin` implemented Step 9 *instead of* the D-01-decided `ml:configure`, which was **never seeded** — `ml:configure` appears nowhere in `rust/src/`). A reader taking §0 at face value will undercount the permission set by 39. The fix is a dated correction note on §0, not a rewrite of the design history.
 3. **Same matrix, §3.10/§3.11 vs code — these agree and are *not* discrepancies (recorded to avoid re-checking):** §3.10's "no `search:read`; `search:admin` gates `search.reindex`, `search.reconcile`, `search.mappings.update` only; `search.status`/`search.mappings.list` session-readable" matches `search.rs` exactly; §3.11's "read intelligence status/providers/use cases: any valid session" matches `intel.status` / `intel.provider.list` / `intel.provider.health` / `intel.decision.list` / `intel.decision.get` / `intel.feedback.record` (all session-only in the code). One nuance the matrix does not state: `intel.feedback.list` is `intel:admin`, not session-only, and `intel.features.extract` / `intel.decision.request` use the *record's* `:read` permission dynamically (`record_permissions`, `itsm_step9.rs:212-222`), not a fixed permission.
-4. **README.md line 12 vs lines 2003/2070 — intermediate count, not a live discrepancy.** Line 12 says "415 JSON-RPC methods" — that is the 2026-12-03 Step 17 status line (HEAD `6a254e9`); this inventory verifies **416** at the current HEAD (Automation Studio Phase 1 adds `workflow.catalog.get`). The README status line was not updated by Phase 1 (it is refreshed per milestone); the discrepancy is a stale README, not a live count error. Lines 2003/2070 say "358 total" — that is the Step 14 changelog entry (343 + 15), a historical count that the changelog narrative never re-states at the end. No action needed unless the changelog is meant to be re-read as current state.
+4. **README.md line 12 vs lines 2003/2070 — intermediate count, not a live discrepancy.** Line 12 says "415 JSON-RPC methods" — that is the 2026-12-03 Step 17 status line (HEAD `6a254e9`); this inventory verifies **417** at the current HEAD (Automation Studio Phase 1 adds `workflow.catalog.get`; Phase 2 W6 adds `workflow.recover`). The README status line was not updated by Phase 1 (it is refreshed per milestone); the discrepancy is a stale README, not a live count error. Lines 2003/2070 say "358 total" — that is the Step 14 changelog entry (343 + 15), a historical count that the changelog narrative never re-states at the end. No action needed unless the changelog is meant to be re-read as current state.
 5. **`relay.evidence.delete` doc comment vs its permission (code-internal, noted for the schema series).** The handler comment (`relay.rs`, above `rpc_evidence_delete`) says "Admin only (`relay:evidence_read`)" — i.e. the comment claims Admin-only while the enforced permission is `relay:evidence_read`, which Read-Only also holds (via `checks:read`-style grants? — no: Read-Only holds `relay:read`, **not** `relay:evidence_read`; see `BUILTIN_ROLES`). In fact only Admin holds `relay:evidence_read` among built-in roles, so the comment's outcome is right for built-in roles but the mechanism is a distinct permission, not Admin-ness, and a custom role with `relay:evidence_read` could delete evidence. The table records the enforced permission (`relay:evidence_read`), not the comment's paraphrase. Same pattern: `relay.evidence.delete` is the only delete in the relay surface gated by a `:read`-suffixed permission — worth a rename or a comment fix, not a code change.
 6. **No `kafka.*` namespace (README line 12 says "20 Kafka topics" — topics, not methods).** Any doc or client that assumes `kafka.*` methods exist will fail with `-32601`; the Kafka surface is `events.kafka.status` / `events.kafka.configure` only. This is a naming note, not a code/doc contradiction found in a doc — no doc checked here claims `kafka.*` methods.
 
@@ -1049,5 +1050,5 @@ Anything in this section was **not** documented (or only partially) because the 
 - **`relay.device.compareBaseline` full contract.** The result keys quoted in §relay (`ciId`, `baselineId`, `comparedAt`, `eligible`, `matches`, `differences[{field, expected, actual}]`) were read from the handler, but the *request* params, the `eligible`/`baseline_eligibility` rules, and the facts shape it compares were not fully extracted — and the committed code's facts handling is the subject of the uncommitted working-tree change noted at the top (facts top-level vs `details.facts` fallback) and of issue #13. Do not treat the quoted shape as final until the #13 fix lands and a passing run is observed.
 - **`relay.device.setPlatformFacts` / `getPlatformFacts` and `relay.platform.listCapabilities` / `setCapability` shapes.** Inventory only (names, handlers, permissions). The platform-facts JSON shape is the same facts contract as `compareBaseline` (see above).
 - **Session/token field formats.** `sessionId` values are opaque tokens (hashed server-side); their length/format is not specified in the code read and is not documented here. `AuthPolicy` defaults (min password length, lockout threshold/minutes, session idle minutes, recovery-code count) live in `engine.rs:200-240` (`AuthPolicy::default`) and were not transcribed — the values matter for `auth.login`/`auth.setupFirstAdmin` errors and should be added by the policy-schema pass.
-- **Renderer-side contract (`src/shared/ipc.ts`, `src/renderer/lib/api.ts`).** This file documents the Rust engine only. Whether the TypeScript `MoleculeApi` exposes all 416 methods (the README notes 358 at Step 14 and later additions) was not checked — a renderer-coverage check belongs in a follow-up. (Automation Studio Phase 1 added `workflow.catalog.get` to the renderer plumbing — `ipc.ts`, `preload.ts`, `webBridge.ts`, `api.ts` — and the Workflows pages consume it; the remaining renderer coverage was not re-audited.)
+- **Renderer-side contract (`src/shared/ipc.ts`, `src/renderer/lib/api.ts`).** This file documents the Rust engine only. Whether the TypeScript `MoleculeApi` exposes all 417 methods (the README notes 358 at Step 14 and later additions) was not checked — a renderer-coverage check belongs in a follow-up. (Automation Studio Phase 1 added `workflow.catalog.get` to the renderer plumbing — `ipc.ts`, `preload.ts`, `webBridge.ts`, `api.ts` — and the Workflows pages consume it; the remaining renderer coverage was not re-audited.)
 - **Counts quoted from README line 12 for non-method schemas** ("424 registered event types, 20 Kafka topics") were **not** verified here; they belong to the event-catalogue and Kafka companion files.

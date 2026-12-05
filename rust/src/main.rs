@@ -61,6 +61,47 @@ fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Automation Studio Phase 2 W6 (OD-18): read the per-launch
+/// maintenance token from the inherited pipe (fd 3). The Electron
+/// main process mints 32 CSPRNG bytes at engine spawn and writes
+/// them to the write end of an extra stdio pipe; the engine reads
+/// exactly 32 bytes here, once, at startup. Poll with a short
+/// timeout so a launch without the token fd (manual start, tests,
+/// an old main) never blocks startup: no token (or a short read)
+/// means the tick path is unavailable and only the Admin session
+/// path can call `workflow.recover`. The token is held in memory
+/// only (`Zeroizing`), never logged or returned.
+fn read_maintenance_token() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    let fd: std::os::unix::io::RawFd = 3;
+    // Wait briefly for the 32 bytes; the parent writes them
+    // immediately after spawn, so this is normally instant.
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+    if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    let mut got = 0usize;
+    while got < 32 {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf[got..].as_mut_ptr() as *mut libc::c_void,
+                (32 - got) as libc::size_t,
+            )
+        };
+        if n <= 0 {
+            return None; // EOF or error: short read, no token.
+        }
+        got += n as usize;
+    }
+    Some(zeroize::Zeroizing::new(buf))
+}
+
 fn jsonrpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -122,13 +163,21 @@ fn main() {
     }
 
     let dir = data_dir();
-    let engine = match engine::Engine::open(&dir) {
+    let mut engine = match engine::Engine::open(&dir) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("molecule-engine: failed to start: {err}");
             std::process::exit(1);
         }
     };
+    // Automation Studio Phase 2 W6 (OD-18): read the per-launch
+    // maintenance token (fd 3) before serving requests. `None` when
+    // the engine was started without it — the tick path is then
+    // unavailable and only the Admin session path can call
+    // `workflow.recover`.
+    if let Some(token) = read_maintenance_token() {
+        engine.set_maintenance_token(token);
+    }
     info!(
         data_dir = %dir.display(),
         secret_store = engine.secret_store.as_str(),

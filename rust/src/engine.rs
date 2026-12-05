@@ -69,6 +69,12 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "workflow:read",
     "workflow:manage",
     "workflow:signal",
+    // Automation Studio Phase 2 W6 (OD-17): `workflow.recover` —
+    // Admin only (Admin holds ALL_PERMISSIONS; no other built-in
+    // role lists it). The maintenance tick does not use this
+    // permission — it authenticates with the per-launch token
+    // (OD-18) as actor `system:maintenance`.
+    "workflow:recover",
     "search:admin",
     "integration:admin",
     "itsm.sync:manage",
@@ -295,6 +301,16 @@ pub struct Engine {
     /// `owner_token`, replacing any previous value) for
     /// diagnostics, per Gate 1 doc D §6.1.
     pub owner_token: String,
+    /// Automation Studio Phase 2 W6 (OD-18): the per-launch
+    /// maintenance token — 32 random bytes minted by the Electron
+    /// main process at engine spawn, passed over the inherited pipe
+    /// (fd 3), read once at startup, held in memory only (never
+    /// persisted, logged, or returned). `None` when the engine was
+    /// started without the token fd (manual launch, tests) — the
+    /// tick path is then unavailable and only the Admin session path
+    /// can call `workflow.recover`. Set once by `main` via
+    /// `set_maintenance_token`, before the request loop starts.
+    pub maintenance_token: Option<Zeroizing<[u8; 32]>>,
     /// Highest schema-migration version applied to this database.
     pub schema_version: u32,
     /// Versions newly applied by this startup's migration run (empty on a
@@ -430,11 +446,23 @@ impl Engine {
             data_dir: data_dir.to_path_buf(),
             instance_id,
             owner_token,
+            // W6 (OD-18): no token until `main` reads fd 3 (or the
+            // engine was started without it — manual launch, tests).
+            maintenance_token: None,
             schema_version,
             migrations_applied,
             relay: Mutex::new(crate::relay::RelaySupervisor::new()),
             dummy_hash,
         })
+    }
+
+    /// Set the per-launch maintenance token (Automation Studio
+    /// Phase 2 W6, OD-18). Called once by `main` after reading fd 3,
+    /// before the request loop starts. Never called by tests or by
+    /// any other path — the token is minted by the Electron main
+    /// process at engine spawn, not by the engine.
+    pub fn set_maintenance_token(&mut self, token: Zeroizing<[u8; 32]>) {
+        self.maintenance_token = Some(token);
     }
 
     /// Load the data-encryption key (DEK).
