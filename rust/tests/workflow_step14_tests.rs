@@ -734,6 +734,15 @@ fn workflow_restart_recovery_marks_state_check_not_blind_retry() {
             params![instance_id],
         )
         .unwrap();
+        // W4 (OD-14): the instance lease must also have lapsed —
+        // a restarted engine skips an instance owned by another
+        // live process — so the seed expires it too (standing in
+        // for 300 s passing, as for the step lease above).
+        conn.execute(
+            "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            params![instance_id],
+        )
+        .unwrap();
     }
 
     // Restart: recovery expires the stale lease, marks the step for

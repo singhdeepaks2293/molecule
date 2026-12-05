@@ -285,6 +285,16 @@ pub struct Engine {
     pub secret_store_detail: String,
     pub data_dir: PathBuf,
     pub instance_id: String,
+    /// Automation Studio Phase 2 W4 (OD-14): the owner token for
+    /// this engine process — a UUID minted fresh at each
+    /// `Engine::open`, held in memory only, never logged or
+    /// returned. It is the `locked_by` / `owner_token` value this
+    /// process stamps when it claims an instance or locks a node;
+    /// a token minted by a crashed process is simply abandoned and
+    /// its leases expire. Also persisted to settings (key
+    /// `owner_token`, replacing any previous value) for
+    /// diagnostics, per Gate 1 doc D §6.1.
+    pub owner_token: String,
     /// Highest schema-migration version applied to this database.
     pub schema_version: u32,
     /// Versions newly applied by this startup's migration run (empty on a
@@ -372,6 +382,16 @@ impl Engine {
             }
         };
 
+        // Automation Studio Phase 2 W4 (OD-14, Gate 1 doc D §6.1):
+        // mint this process's owner token fresh at every open, before
+        // restart recovery runs (recovery claims instances with it).
+        // Persisted to settings, replacing any previous owner's
+        // token; the in-memory value is what fencing uses. A crashed
+        // process's token is abandoned; its leases expire after at
+        // most 300 s and the next recovery reclaims them.
+        let owner_token = crypto::new_uuid();
+        Self::set_setting(&conn, "owner_token", &owner_token)?;
+
         // Step 14 restart recovery: non-terminal workflow instances
         // resume after a restart — stale step leases expire,
         // `workflow.resumed_after_restart` is emitted per affected
@@ -381,7 +401,8 @@ impl Engine {
         // instance id is known (recovery events carry it). A
         // recovery failure aborts startup: a half-recovered
         // workflow store must not serve requests.
-        crate::workflow::restart_recovery(&conn, &instance_id).map_err(EngineError::Api)?;
+        crate::workflow::restart_recovery(&conn, &instance_id, &owner_token)
+            .map_err(EngineError::Api)?;
 
         // Data-encryption key: OS credential store first, key-file fallback.
         let (dek, secret_store, secret_store_detail) = Self::load_dek(data_dir)?;
@@ -408,6 +429,7 @@ impl Engine {
             secret_store_detail,
             data_dir: data_dir.to_path_buf(),
             instance_id,
+            owner_token,
             schema_version,
             migrations_applied,
             relay: Mutex::new(crate::relay::RelaySupervisor::new()),

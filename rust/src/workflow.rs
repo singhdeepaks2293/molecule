@@ -353,6 +353,22 @@ pub(crate) struct WorkflowInstance {
     /// version that ran this instance (`"1.0"`), or `None` for
     /// flat-path instances and instances that have not advanced yet.
     pub interpreter_version: Option<String>,
+    /// Automation Studio Phase 2 (W4, OD-14): the owner token of
+    /// the engine process that currently owns this instance, or
+    /// `None` for an unclaimed instance. Never surfaced in
+    /// `instance_json` — it is a fencing token, not data.
+    pub owner_token: Option<String>,
+    /// Automation Studio Phase 2 (W4, OD-14): the fencing
+    /// generation. Bumps if and only if a claim commits while the
+    /// previous lease was lapsed or absent; renewal never bumps it.
+    /// Loaded from the row but never read in Rust — fencing reads it
+    /// via SQL (`current_owner_generation`, the fenced UPDATE's
+    /// parent subquery) — so the dead-code lint is silenced here.
+    #[allow(dead_code)]
+    pub owner_generation: i64,
+    /// Automation Studio Phase 2 (W4, OD-14): when this owner's
+    /// instance lease lapses. `None` means no lease is held.
+    pub instance_lease_expires_at: Option<String>,
 }
 
 fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
@@ -373,10 +389,13 @@ fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
         updated_at: r.get(13)?,
         completed_at: r.get(14)?,
         interpreter_version: r.get(15)?,
+        owner_token: r.get(16)?,
+        owner_generation: r.get(17)?,
+        instance_lease_expires_at: r.get(18)?,
     })
 }
 
-const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, interpreter_version";
+const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, interpreter_version, owner_token, owner_generation, instance_lease_expires_at";
 
 #[derive(Clone, Debug)]
 struct WorkflowStep {
@@ -674,6 +693,7 @@ fn error_code_name(e: &ApiError) -> &'static str {
         crate::error::ErrorCode::ValidationFailed => "VALIDATION_FAILED",
         crate::error::ErrorCode::UnsupportedCapability => "UNSUPPORTED_CAPABILITY",
         crate::error::ErrorCode::Conflict => "CONFLICT",
+        crate::error::ErrorCode::StaleFenceRejected => "STALE_FENCE_REJECTED",
         crate::error::ErrorCode::Unknown => "UNKNOWN",
         _ => "UNKNOWN",
     }
@@ -2021,30 +2041,64 @@ fn record_leaf_node_failed(
     error_code: &str,
     message: &str,
 ) -> Result<OneOutcome, ApiError> {
-    crate::itsm::in_tx(engine, |engine| {
+    // W4 (OD-14 / OD-19): the outcome write is fenced and the
+    // audit is inside the tx, as in the leaf Completed arm. The
+    // fence depends on whether this process holds the node's lock:
+    // a post-dispatch failure holds it (fenced by owner token +
+    // generation); a pre-lock refusal (hash mismatch / dispatch
+    // refusal) never took it, so the write is guarded on the node
+    // still being `failed` instead — a concurrent transition wins
+    // rather than being clobbered. Either way a fence rejection
+    // rolls the tx back, is audited, and is returned — the instance
+    // is not failed twice and the node is not re-executed. Note the
+    // refusal does NOT consume an attempt (the row's attempt is
+    // left as loaded, as before W4).
+    let locked_by_us = row.locked_by.as_deref() == Some(engine.owner_token.as_str());
+    let outcome = crate::itsm::in_tx(engine, |engine| {
         row.status = "failed".to_string();
         row.locked_by = None;
         row.lease_expires_at = None;
         row.error_code = Some(error_code.to_string());
-        save_exec_node(&engine.conn, row)?;
+        if locked_by_us {
+            save_exec_node_fenced(&engine.conn, row, &engine.owner_token)?;
+        } else {
+            let rows = engine
+                .conn
+                .execute(
+                    "UPDATE workflow_exec_nodes SET status = 'failed', locked_by = NULL, lease_expires_at = NULL, error_code = ?1, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'failed'",
+                    params![error_code, now_str(), row.id],
+                )
+                .map_err(ApiError::from)?;
+            if rows != 1 {
+                return Err(ApiError::validation(format!(
+                    "Workflow exec node '{}' is no longer failed; refusing the terminal write rather than clobbering it",
+                    row.node_path
+                )));
+            }
+        }
         emit_instance_event(
             engine,
             inst_now,
             "molecule.workflow.step_failed",
             json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
         )?;
+        audit_row(
+            &engine.conn,
+            WORKFLOW_ACTOR_ID,
+            "workflow.step.failed",
+            &inst_now.id,
+            "failed",
+            &format!(
+                "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                node.key
+            ),
+        )?;
         Ok(())
-    })?;
-    let _ = engine.audit(
-        WORKFLOW_ACTOR_ID,
-        "workflow.step.failed",
-        &inst_now.id,
-        "failed",
-        &format!(
-            "step '{}' attempt {attempt_no}: {error_code}: {message}",
-            node.key
-        ),
-    );
+    });
+    if let Err(e) = outcome {
+        audit_stale_fence_rejection(engine, &inst_now.id, &e);
+        return Err(e);
+    }
     Ok(OneOutcome::Failed {
         error_code: error_code.to_string(),
         message: message.to_string(),
@@ -2064,6 +2118,7 @@ fn fail_flat_step_before_dispatch(
     error_code: &str,
     message: &str,
 ) -> Result<Value, ApiError> {
+    // W4 (OD-19): audit inside the same tx as the row + event.
     crate::itsm::in_tx(engine, |engine| {
         engine
             .conn
@@ -2078,15 +2133,16 @@ fn fail_flat_step_before_dispatch(
             "molecule.workflow.step_failed",
             json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step.key, "actionType": step.action_type, "errorCode": error_code}),
         )?;
+        audit_row(
+            &engine.conn,
+            WORKFLOW_ACTOR_ID,
+            "workflow.step.failed",
+            &instance.id,
+            "failed",
+            &format!("step '{}': {error_code}: {message}", step.key),
+        )?;
         Ok(())
     })?;
-    let _ = engine.audit(
-        WORKFLOW_ACTOR_ID,
-        "workflow.step.failed",
-        &instance.id,
-        "failed",
-        &format!("step '{}': {error_code}: {message}", step.key),
-    );
     fail_instance(engine, instance, error_code, message);
     Ok(instance_json(&load_instance(&engine.conn, &instance.id)?))
 }
@@ -2864,6 +2920,7 @@ fn execute_step_action(
     engine: &Engine,
     instance: &WorkflowInstance,
     step: &StepDef,
+    logical_operation_id: Option<&str>,
 ) -> StepOutcome {
     if let Err(e) = check_never_list(engine, instance, &step.action_type) {
         return failed_from_api(e);
@@ -3116,7 +3173,7 @@ fn execute_step_action(
             //    is "closed" for BOTH outcomes (finish_job always
             //    closes) — success is "closed" with no failure code,
             //    not "completed".
-            match crate::relay::submit_for_workflow(engine, instance, &change_id, &params, &exec_ctx) {
+            match crate::relay::submit_for_workflow(engine, instance, &change_id, &params, &exec_ctx, logical_operation_id) {
                 Ok(job) => {
                     let job_id = job
                         .get("jobId")
@@ -3309,7 +3366,7 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDe
     });
     let mut outcomes: Vec<Value> = Vec::new();
     for step in comp {
-        let outcome = execute_step_action(engine, &inst, step);
+        let outcome = execute_step_action(engine, &inst, step, None);
         let (status, detail) = match &outcome {
             StepOutcome::Completed { detail } => ("completed", detail.clone()),
             StepOutcome::Waiting { kind, detail } => ("waiting", format!("{kind}: {detail}")),
@@ -3333,15 +3390,17 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDe
             "molecule.workflow.compensation_completed",
             json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed}),
         )?;
+        // W4 (OD-19): audit inside the same tx as the event.
+        audit_row(
+            &engine.conn,
+            WORKFLOW_ACTOR_ID,
+            "workflow.compensation",
+            &inst.id,
+            if failed == 0 { "success" } else { "failed" },
+            &format!("compensation {outcome_str} ({failed} failed step(s))"),
+        )?;
         Ok(())
     });
-    let _ = engine.audit(
-        WORKFLOW_ACTOR_ID,
-        "workflow.compensation",
-        &inst.id,
-        if failed == 0 { "success" } else { "failed" },
-        &format!("compensation {outcome_str} ({failed} failed step(s))"),
-    );
 }
 
 /// Fail an instance: run compensation, then mark failed + event +
@@ -3369,6 +3428,9 @@ fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str,
         n.flatten_leaves(&mut comp_leaves);
     }
     run_compensation(engine, &inst, &comp_leaves);
+    // W4 (OD-19): the terminal transition's audit row is inside
+    // the same tx as the status + event — a crash cannot leave a
+    // failed instance with no audit row (or vice versa).
     let _ = crate::itsm::in_tx(engine, |engine| {
         set_instance_status(engine, &inst, "failed", inst.current_step.as_deref(), true)?;
         emit_instance_event(
@@ -3377,15 +3439,16 @@ fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str,
             "molecule.workflow.failed",
             json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "errorCode": error_code, "status": "failed"}),
         )?;
+        audit_row(
+            &engine.conn,
+            WORKFLOW_ACTOR_ID,
+            "workflow.instance.failed",
+            &inst.id,
+            "failed",
+            &format!("{error_code}: {reason}"),
+        )?;
         Ok(())
     });
-    let _ = engine.audit(
-        WORKFLOW_ACTOR_ID,
-        "workflow.instance.failed",
-        &inst.id,
-        "failed",
-        &format!("{error_code}: {reason}"),
-    );
 }
 
 /// Complete an instance (all steps done).
@@ -3397,6 +3460,7 @@ fn complete_instance(engine: &Engine, instance: &WorkflowInstance) {
     if is_terminal_status(&inst.status) {
         return;
     }
+    // W4 (OD-19): audit inside the terminal tx, as in fail_instance.
     let _ = crate::itsm::in_tx(engine, |engine| {
         set_instance_status(engine, &inst, "completed", None, true)?;
         emit_instance_event(
@@ -3405,15 +3469,16 @@ fn complete_instance(engine: &Engine, instance: &WorkflowInstance) {
             "molecule.workflow.completed",
             json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "status": "completed"}),
         )?;
+        audit_row(
+            &engine.conn,
+            WORKFLOW_ACTOR_ID,
+            "workflow.instance.completed",
+            &inst.id,
+            "success",
+            "",
+        )?;
         Ok(())
     });
-    let _ = engine.audit(
-        WORKFLOW_ACTOR_ID,
-        "workflow.instance.completed",
-        &inst.id,
-        "success",
-        "",
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4480,12 +4545,19 @@ fn exec_leaf_node(
         );
     }
     crash_point("before-lock-tx");
+    // W4 (OD-14): the lock establishes the fence — locked_by is
+    // this process's owner token and fence_generation is the parent
+    // instance's CURRENT generation, so a later outcome write can
+    // be conditional on both. The instance's ownership was
+    // established (renew/claim) at the top of `advance_instance`.
+    let fence_generation = current_owner_generation(&engine.conn, &ctx.instance_id)?;
     crate::itsm::in_tx(engine, |engine| {
         row.status = "running".to_string();
         row.attempt = attempt_no;
         row.idempotency_key = Some(idempotency_key.clone());
         row.logical_operation_id = Some(logical_op_id.clone());
-        row.locked_by = Some(WORKFLOW_ACTOR_ID.to_string());
+        row.locked_by = Some(engine.owner_token.clone());
+        row.fence_generation = fence_generation;
         row.lease_expires_at = Some(lease_until.clone());
         row.error_code = None;
         row.input_ref = Some(resolved_params.to_string());
@@ -4502,17 +4574,28 @@ fn exec_leaf_node(
     crash_point("after-lock-before-dispatch");
     // --- Execute the action (its own transaction) ---
     let inst_now = load_instance(&engine.conn, &ctx.instance_id)?;
-    let outcome = execute_step_action(engine, &inst_now, &resolved_step);
+    let outcome = execute_step_action(
+        engine,
+        &inst_now,
+        &resolved_step,
+        row.logical_operation_id.as_deref(),
+    );
     ctx.executed_leaves += 1;
     match outcome {
         StepOutcome::Completed { detail } => {
             crash_point("after-effect-before-outcome-tx");
-            crate::itsm::in_tx(engine, |engine| {
+            // W4 (OD-14 / OD-19): the outcome write is fenced
+            // (0 rows → STALE_FENCE_REJECTED, never retried or
+            // re-executed) and the audit row is inside the same tx
+            // as the node row + event, so a kill at K5 rolls all
+            // three back as a unit. A fence rejection is audited
+            // (best-effort, after the rollback) and returned.
+            let outcome = crate::itsm::in_tx(engine, |engine| {
                 row.status = "completed".to_string();
                 row.locked_by = None;
                 row.lease_expires_at = None;
                 row.output_ref = Some(detail.clone());
-                save_exec_node(&engine.conn, &row)?;
+                save_exec_node_fenced(&engine.conn, &row, &engine.owner_token)?;
                 crash_point("mid-outcome-tx");
                 emit_instance_event(
                     engine,
@@ -4520,15 +4603,20 @@ fn exec_leaf_node(
                     "molecule.workflow.step_completed",
                     json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no}),
                 )?;
+                audit_row(
+                    &engine.conn,
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.completed",
+                    &inst_now.id,
+                    "success",
+                    &format!("step '{}' ({})", node.key, node.action_type),
+                )?;
                 Ok(())
-            })?;
-            let _ = engine.audit(
-                WORKFLOW_ACTOR_ID,
-                "workflow.step.completed",
-                &inst_now.id,
-                "success",
-                &format!("step '{}' ({})", node.key, node.action_type),
-            );
+            });
+            if let Err(e) = outcome {
+                audit_stale_fence_rejection(engine, &inst_now.id, &e);
+                return Err(e);
+            }
             crash_point("after-outcome-tx");
             ctx.step_outputs
                 .insert(node.key.clone(), Value::String(detail));
@@ -4557,7 +4645,9 @@ fn exec_leaf_node(
             } else {
                 None
             };
-            crate::itsm::in_tx(engine, |engine| {
+            // W4 (OD-14 / OD-19): fenced outcome write + audit
+            // inside the tx, as in the Completed arm.
+            let outcome = crate::itsm::in_tx(engine, |engine| {
                 if let Some((timer_id, fire_at, purpose)) = &timer {
                     engine.conn.execute(
                         "INSERT INTO workflow_timers(id, instance_id, fire_at, purpose, fired) VALUES (?1, ?2, ?3, ?4, 0)",
@@ -4568,7 +4658,9 @@ fn exec_leaf_node(
                 row.locked_by = None;
                 row.lease_expires_at = None;
                 row.output_ref = Some(detail.clone());
-                save_exec_node(&engine.conn, &row)?;
+                // W4 (OD-14): the waiting transition is fenced like
+                // any outcome write — a reclaimed instance refuses it.
+                save_exec_node_fenced(&engine.conn, &row, &engine.owner_token)?;
                 set_instance_status(engine, &inst_now, "waiting", Some(&node.key), false)?;
                 emit_instance_event(
                     engine,
@@ -4576,8 +4668,21 @@ fn exec_leaf_node(
                     "molecule.workflow.waiting",
                     json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "status": "waiting"}),
                 )?;
+                // W4 (OD-19): audit inside the transition tx.
+                audit_row(
+                    &engine.conn,
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.waiting",
+                    &inst_now.id,
+                    "success",
+                    &format!("step '{}' ({}) waiting", node.key, node.action_type),
+                )?;
                 Ok(())
-            })?;
+            });
+            if let Err(e) = outcome {
+                audit_stale_fence_rejection(engine, &inst_now.id, &e);
+                return Err(e);
+            }
             Ok(OneOutcome::Waiting)
         }
         StepOutcome::Failed {
@@ -4590,13 +4695,15 @@ fn exec_leaf_node(
                 let delay = retry_delay_secs(attempt_no);
                 let next_at = (chrono::Utc::now() + chrono::Duration::seconds(delay))
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                crate::itsm::in_tx(engine, |engine| {
+                // W4 (OD-14 / OD-19): fenced outcome write + audit
+                // inside the tx, as in the Completed arm.
+                let outcome = crate::itsm::in_tx(engine, |engine| {
                     row.status = "failed".to_string();
                     row.next_attempt_at = Some(next_at.clone());
                     row.locked_by = None;
                     row.lease_expires_at = None;
                     row.error_code = Some(error_code.clone());
-                    save_exec_node(&engine.conn, &row)?;
+                    save_exec_node_fenced(&engine.conn, &row, &engine.owner_token)?;
                     emit_instance_event(
                         engine,
                         &inst_now,
@@ -4609,18 +4716,23 @@ fn exec_leaf_node(
                         "molecule.workflow.step_retried",
                         json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "maxAttempts": node.max_attempts}),
                     )?;
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.step.failed",
+                        &inst_now.id,
+                        "failed",
+                        &format!(
+                            "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                            node.key
+                        ),
+                    )?;
                     Ok(())
-                })?;
-                let _ = engine.audit(
-                    WORKFLOW_ACTOR_ID,
-                    "workflow.step.failed",
-                    &inst_now.id,
-                    "failed",
-                    &format!(
-                        "step '{}' attempt {attempt_no}: {error_code}: {message}",
-                        node.key
-                    ),
-                );
+                });
+                if let Err(e) = outcome {
+                    audit_stale_fence_rejection(engine, &inst_now.id, &e);
+                    return Err(e);
+                }
                 return Ok(OneOutcome::Paused);
             }
             record_leaf_node_failed(
@@ -4675,6 +4787,19 @@ fn advance_sequence_one(
                 "state-check" => {
                     return Err(ApiError::validation(format!(
                         "Workflow instance {} node '{node_path}' is in state-check after a restart: check it with workflow.checkStep before any retry (never a blind re-execute)",
+                        ctx.instance_id
+                    )));
+                }
+                "uncertain" => {
+                    // W4: an external-effect node whose outcome is
+                    // unknown (a relay job exists but its result was
+                    // never recorded) refuses to advance exactly like
+                    // a state-check node — it is resolved by Gate 2
+                    // reconciliation (W7) or by workflow.checkStep
+                    // once W7 extends it to uncertain nodes, never
+                    // by a blind re-execute.
+                    return Err(ApiError::validation(format!(
+                        "Workflow instance {} node '{node_path}' is uncertain after a restart (an external effect may have landed with no recorded outcome): resolve it with workflow reconciliation or workflow.checkStep before any retry (never a blind re-execute)",
                         ctx.instance_id
                     )));
                 }
@@ -5587,6 +5712,13 @@ fn set_instance_interpreter_version(
 ///   `running` with a stale lease — restart recovery marks it
 ///   `state-check`, never re-executes it blindly.
 fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiError> {
+    // W4 (OD-14): establish this process's ownership before
+    // touching the instance — renewal first (same token, live
+    // lease), then claim (lapsed or absent lease). An instance
+    // owned by another live process is not advanced
+    // (INSTANCE_LEASED). The lease covers this advance call
+    // (300 s); the loop below does not re-establish per step.
+    establish_instance_ownership(&engine.conn, instance_id, &engine.owner_token)?;
     let mut guard = 0;
     loop {
         guard += 1;
@@ -5758,12 +5890,20 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
         }
         // P-D (NB-3) K1: crash point before the lock tx (Gate 2 C1 / D3).
         crash_point("before-lock-tx");
+        // W4 (OD-14): the lock is held by this process's owner
+        // token, not the static service identity — recovery can
+        // tell which process held a stale lock. (The flat
+        // `workflow_steps` row has no fence_generation column, so
+        // the flat outcome writes are not per-row fenced; the
+        // instance-level ownership established at the top of
+        // `advance_instance` is the flat path's fence. See the W4
+        // report for the follow-up.)
         crate::itsm::in_tx(engine, |engine| {
             engine
                 .conn
                 .execute(
                     "UPDATE workflow_steps SET status = 'running', attempt = ?1, idempotency_key = ?2, locked_by = ?3, lease_expires_at = ?4, input_ref = ?5, error_code = NULL WHERE id = ?6",
-                    params![attempt_no, idempotency_key, WORKFLOW_ACTOR_ID, lease_until, resolved_params.to_string(), step_row_id],
+                    params![attempt_no, idempotency_key, engine.owner_token, lease_until, resolved_params.to_string(), step_row_id],
                 )
                 .map_err(ApiError::from)?;
             set_instance_status(engine, &inst_for_event, "running", Some(&step.key), false)?;
@@ -5781,7 +5921,7 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
         // --- Execute the action (its own transaction, via the
         // existing engine operation) ---
         let inst_now = load_instance(&engine.conn, instance_id)?;
-        let outcome = execute_step_action(engine, &inst_now, step);
+        let outcome = execute_step_action(engine, &inst_now, step, None);
         // --- Record the outcome (own transaction) ---
         match outcome {
             StepOutcome::Completed { detail } => {
@@ -5807,15 +5947,19 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                         "molecule.workflow.step_completed",
                         json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no}),
                     )?;
+                    // W4 (OD-19): audit inside the outcome tx, so a
+                    // kill at K5 rolls the audit row back with the
+                    // node row + event.
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.step.completed",
+                        &inst_now.id,
+                        "success",
+                        &format!("step '{}' ({})", step.key, step.action_type),
+                    )?;
                     Ok(())
                 })?;
-                let _ = engine.audit(
-                    WORKFLOW_ACTOR_ID,
-                    "workflow.step.completed",
-                    &inst_now.id,
-                    "success",
-                    &format!("step '{}' ({})", step.key, step.action_type),
-                );
                 // P-D (NB-3) K6: crash point after the outcome tx
                 // commits (Gate 2 C5 / D7).
                 crash_point("after-outcome-tx");
@@ -5865,6 +6009,15 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                         "molecule.workflow.waiting",
                         json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "status": "waiting"}),
                     )?;
+                    // W4 (OD-19): audit inside the transition tx.
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.step.waiting",
+                        &inst_now.id,
+                        "success",
+                        &format!("step '{}' ({}) waiting", step.key, step.action_type),
+                    )?;
                     Ok(())
                 })?;
                 return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
@@ -5899,18 +6052,20 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                             "molecule.workflow.step_retried",
                             json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "maxAttempts": step.max_attempts}),
                         )?;
+                        // W4 (OD-19): audit inside the transition tx.
+                        audit_row(
+                            &engine.conn,
+                            WORKFLOW_ACTOR_ID,
+                            "workflow.step.failed",
+                            &inst_now.id,
+                            "failed",
+                            &format!(
+                                "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                                step.key
+                            ),
+                        )?;
                         Ok(())
                     })?;
-                    let _ = engine.audit(
-                        WORKFLOW_ACTOR_ID,
-                        "workflow.step.failed",
-                        &inst_now.id,
-                        "failed",
-                        &format!(
-                            "step '{}' attempt {attempt_no}: {error_code}: {message}",
-                            step.key
-                        ),
-                    );
                     return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
                 }
                 crate::itsm::in_tx(engine, |engine| {
@@ -5927,18 +6082,20 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                         "molecule.workflow.step_failed",
                         json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": step.key, "actionType": step.action_type, "attempt": attempt_no, "errorCode": error_code}),
                     )?;
+                    // W4 (OD-19): audit inside the transition tx.
+                    audit_row(
+                        &engine.conn,
+                        WORKFLOW_ACTOR_ID,
+                        "workflow.step.failed",
+                        &inst_now.id,
+                        "failed",
+                        &format!(
+                            "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                            step.key
+                        ),
+                    )?;
                     Ok(())
                 })?;
-                let _ = engine.audit(
-                    WORKFLOW_ACTOR_ID,
-                    "workflow.step.failed",
-                    &inst_now.id,
-                    "failed",
-                    &format!(
-                        "step '{}' attempt {attempt_no}: {error_code}: {message}",
-                        step.key
-                    ),
-                );
                 fail_instance(engine, &inst_now, &error_code, &message);
                 return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
             }
@@ -5981,6 +6138,185 @@ fn params_fire_at_window(params: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Automation Studio Phase 2 (W4, OD-14): execution ownership / fencing.
+//
+// Owner token UUID per `Engine::open`; instance `owner_token` +
+// `owner_generation`; node `locked_by` = owner token +
+// `fence_generation`. Renewal and claim are two statements with
+// disjoint predicates (Gate 1 R2, doc D §6.3):
+//   renewal — same token, live lease only, never bumps the generation;
+//   claim — lease lapsed or absent only, always bumps when it commits.
+// Generation bumps if and only if a claim commits while the previous
+// lease was lapsed or absent; a same-token reclaim after expiry DOES
+// bump. Every outcome write compares against the parent instance's
+// CURRENT generation (`STALE_FENCE_REJECTED` on 0 rows, no retry, no
+// re-execution). Fencing prevents double-WRITE, not double-EFFECT
+// (Gate 2 owns the latter via stable logical operation ids).
+// ---------------------------------------------------------------------------
+
+/// Instance-lease lifetime (300 s, same as the step lease, doc D §6.2).
+pub const INSTANCE_LEASE_SECS: i64 = 300;
+
+/// RFC 3339 timestamp 300 s from now — the lease a new claim/renewal holds.
+fn instance_lease_until() -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(INSTANCE_LEASE_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Renewal (OD-14, R2): same token, live lease only, never bumps
+/// the generation. Returns true when exactly one row was renewed.
+fn renew_instance_lease(
+    conn: &Connection,
+    instance_id: &str,
+    owner_token: &str,
+    now: &str,
+) -> Result<bool, ApiError> {
+    let rows = conn
+        .execute(
+            "UPDATE workflow_instances SET instance_lease_expires_at = ?1 WHERE id = ?2 AND owner_token = ?3 AND instance_lease_expires_at >= ?4",
+            params![instance_lease_until(), instance_id, owner_token, now],
+        )
+        .map_err(ApiError::from)?;
+    Ok(rows == 1)
+}
+
+/// Claim (OD-14, R2): lease lapsed or absent only, always bumps the
+/// generation when it commits. The `owner_token = :new` disjunct is
+/// deliberately absent — a live lease held by the same token is a
+/// renewal, never a claim. Returns true when exactly one row was claimed.
+fn claim_instance_lease(
+    conn: &Connection,
+    instance_id: &str,
+    owner_token: &str,
+    now: &str,
+) -> Result<bool, ApiError> {
+    let rows = conn
+        .execute(
+            "UPDATE workflow_instances SET owner_token = ?1, owner_generation = owner_generation + 1, instance_lease_expires_at = ?2 WHERE id = ?3 AND (owner_token IS NULL OR instance_lease_expires_at < ?4)",
+            params![owner_token, instance_lease_until(), instance_id, now],
+        )
+        .map_err(ApiError::from)?;
+    Ok(rows == 1)
+}
+
+/// Establish this process's ownership of an instance: renewal first
+/// (same token, live lease), then claim (lapsed or absent lease).
+/// Returns the instance's current `owner_generation` on success.
+/// When neither statement matches, another live process owns the
+/// instance — `INSTANCE_LEASED` (Conflict): the caller must not
+/// touch it. Call inside the caller's transaction where one exists
+/// (recovery's per-instance savepoint), so a rollback undoes a claim
+/// and consumes no generation bump.
+fn establish_instance_ownership(
+    conn: &Connection,
+    instance_id: &str,
+    owner_token: &str,
+) -> Result<i64, ApiError> {
+    let now = now_str();
+    if renew_instance_lease(conn, instance_id, owner_token, &now)? {
+        return current_owner_generation(conn, instance_id);
+    }
+    if claim_instance_lease(conn, instance_id, owner_token, &now)? {
+        return current_owner_generation(conn, instance_id);
+    }
+    Err(ApiError::new(
+        crate::error::ErrorCode::Conflict,
+        format!(
+            "INSTANCE_LEASED: workflow instance {instance_id} is owned by another live engine process; this process must not advance or recover it"
+        ),
+    ))
+}
+
+/// The parent instance's CURRENT owner generation (the fence anchor
+/// for conditional outcome writes).
+fn current_owner_generation(conn: &Connection, instance_id: &str) -> Result<i64, ApiError> {
+    conn.query_row(
+        "SELECT owner_generation FROM workflow_instances WHERE id = ?1",
+        params![instance_id],
+        |r| r.get(0),
+    )
+    .map_err(ApiError::from)
+}
+
+/// Persist an exec node's fields with the OD-14 fence: the write
+/// commits only when this process still holds the lock
+/// (`locked_by` = our owner token) AND the node's stamped fence
+/// still equals the parent instance's CURRENT generation. A
+/// reclaimed instance (generation bumped by another owner) makes
+/// this return 0 rows → `STALE_FENCE_REJECTED`: the caller must not
+/// retry or re-execute; the node stays `running` and the next
+/// recovery pass classifies it. `state_version` increments exactly
+/// as `save_exec_node` does.
+fn save_exec_node_fenced(
+    conn: &Connection,
+    node: &ExecNode,
+    owner_token: &str,
+) -> Result<(), ApiError> {
+    let now = now_str();
+    let rows = conn
+        .execute(
+            "UPDATE workflow_exec_nodes SET parent_path = ?1, kind = ?2, action_type = ?3, step_key = ?4, status = ?5, attempt = ?6, max_attempts = ?7, next_attempt_at = ?8, idempotency_key = ?9, logical_operation_id = ?10, locked_by = ?11, fence_generation = ?12, lease_expires_at = ?13, input_ref = ?14, output_ref = ?15, error_code = ?16, next_child_index = ?17, iteration_index = ?18, completed_iterations = ?19, current_item_key = ?20, item_count = ?21, empty_input = ?22, selected_branch = ?23, decision_id = ?24, waiting_child_path = ?25, reconciliation_verdict = ?26, next_reconcile_at = ?27, state_version = ?28, updated_at = ?29 WHERE id = ?30 AND locked_by = ?31 AND fence_generation = (SELECT owner_generation FROM workflow_instances WHERE id = ?32)",
+            params![
+                node.parent_path,
+                node.kind,
+                node.action_type,
+                node.step_key,
+                node.status,
+                node.attempt,
+                node.max_attempts,
+                node.next_attempt_at,
+                node.idempotency_key,
+                node.logical_operation_id,
+                node.locked_by,
+                node.fence_generation,
+                node.lease_expires_at,
+                node.input_ref,
+                node.output_ref,
+                node.error_code,
+                node.next_child_index,
+                node.iteration_index,
+                node.completed_iterations,
+                node.current_item_key,
+                node.item_count,
+                node.empty_input,
+                node.selected_branch,
+                node.decision_id,
+                node.waiting_child_path,
+                node.reconciliation_verdict,
+                node.next_reconcile_at,
+                node.state_version + 1,
+                now,
+                node.id,
+                owner_token,
+                node.instance_id,
+            ],
+        )
+        .map_err(ApiError::from)?;
+    if rows != 1 {
+        return Err(ApiError::stale_fence(format!(
+            "STALE_FENCE_REJECTED: workflow instance {} node '{}' was reclaimed (owner generation moved) after this process locked it; the outcome write is refused, never retried or re-executed",
+            node.instance_id, node.node_path
+        )));
+    }
+    Ok(())
+}
+
+/// Audit a `STALE_FENCE_REJECTED` outcome write (best-effort, after
+/// the rolled-back tx) so the rejection is on the record. Any other
+/// error is left alone — it is not a fence rejection.
+fn audit_stale_fence_rejection(engine: &Engine, instance_id: &str, err: &ApiError) {
+    if err.code == crate::error::ErrorCode::StaleFenceRejected {
+        let _ = engine.audit(
+            WORKFLOW_ACTOR_ID,
+            "workflow.step.stale_fence_rejected",
+            instance_id,
+            "failed",
+            &err.message,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Restart recovery (runs at engine startup)
 // ---------------------------------------------------------------------------
 
@@ -5990,8 +6326,118 @@ fn params_fire_at_window(params: &Value) -> Option<String> {
 /// (`workflow.checkStep`) before any retry. NEVER a blind
 /// re-execute. Returns the resumed instance ids. Idempotent: a
 /// second run finds no stale leases and emits nothing.
-pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<String>, ApiError> {
+/// Limbo detection (recovery doc §3 step 5): an instance still
+/// `running`/`waiting` whose only remaining work is a terminally
+/// failed step/node — the crash window between the failed-node write
+/// and `fail_instance`. Returns the failed row's error code and
+/// whether it came from a flat step or an exec node, or `None` when
+/// the instance is not limbo. A parallel sibling still `running` or
+/// `waiting` means the join has not evaluated yet, so the instance is
+/// NOT limbo: the sibling is classified by recovery and the instance
+/// fails later via the normal join path once the sibling resolves.
+/// Containers are ignored here — they sit `running` while a child
+/// executes and are re-derived from their children on resume.
+fn limbo_failure(
+    conn: &Connection,
+    instance_id: &str,
+    now: &str,
+) -> Result<Option<(String, &'static str)>, ApiError> {
+    let in_flight_nodes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND kind IN ('leaf','set_variable') AND status IN ('running','waiting')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let in_flight_steps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_steps WHERE instance_id = ?1 AND status IN ('running','waiting')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if in_flight_nodes > 0 || in_flight_steps > 0 {
+        return Ok(None);
+    }
+    let failed_node: Option<Option<String>> = conn
+        .query_row(
+            "SELECT error_code FROM workflow_exec_nodes WHERE instance_id = ?1 AND kind IN ('leaf','set_variable') AND status = 'failed' AND attempt >= max_attempts AND (next_attempt_at IS NULL OR next_attempt_at <= ?2) LIMIT 1",
+            params![instance_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(code) = failed_node {
+        return Ok(Some((
+            code.unwrap_or_else(|| "STEP_FAILED".to_string()),
+            "exec node",
+        )));
+    }
+    let failed_step: Option<Option<String>> = conn
+        .query_row(
+            "SELECT error_code FROM workflow_steps WHERE instance_id = ?1 AND status = 'failed' AND attempt >= max_attempts AND (next_attempt_at IS NULL OR next_attempt_at <= ?2) LIMIT 1",
+            params![instance_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if let Some(code) = failed_step {
+        return Ok(Some((
+            code.unwrap_or_else(|| "STEP_FAILED".to_string()),
+            "flat step",
+        )));
+    }
+    Ok(None)
+}
+
+/// Restart recovery (Gate 1 recovery algorithm §3; Automation Studio
+/// Phase 2 W4, issue #26). One pass over every non-terminal instance,
+/// per instance in its own SAVEPOINT (a crash at `mid-recovery`
+/// leaves no half-recovered instance — D17 — and a second pass is a
+/// no-op):
+///   1. Skip instances owned by another live process (doc §3 step 2).
+///      Ownership is established inside the savepoint (renewal first,
+///      then claim); a rollback undoes a claim and consumes no
+///      generation bump. A `Conflict` (INSTANCE_LEASED) here means
+///      another live process owns the instance (race with the
+///      pre-check) — the instance is skipped this pass, not fatal.
+///   2. Limbo completion (doc §3 step 5): an instance still
+///      `running`/`waiting` after a terminal step/node failure is
+///      completed in one tx (status `failed`, `compensation_phase`
+///      `pending`, `failed` event, audit row). Compensation itself
+///      does NOT run here — `resume_compensation` (W7) picks up the
+///      `pending` phase.
+///   3. Stale-node classification: a `running` leaf/set_variable
+///      node whose lease expired (or is absent) is quarantined. A
+///      `relay.job.submit` node with a `relay_jobs` row for its
+///      logical operation id becomes `uncertain` (dispatch reached
+///      the adapter; the effect is unknown, verifiable via Gate 2
+///      reconciliation); every other stale node — and every stale
+///      flat step — becomes `state-check` (dispatch never happened,
+///      or a local effect that never landed). Containers are never
+///      quarantined: they hold no lease and are re-derived from
+///      their children on resume.
+///   4. The snapshot records the quarantined node paths
+///      (`uncertainNodes` for `uncertain` nodes, `stateCheckNodes`
+///      for `state-check` nodes — kept separate so W7 reconciliation
+///      finds exactly the `uncertain` ones; flat steps keep
+///      `uncertainSteps`), and `molecule.workflow.resumed_after_restart`
+///      is emitted with the counts. State + event + audit are one tx
+///      (OD-19).
+///
+/// `uncertain` nodes are created here but can only be resolved by
+/// Gate 2 reconciliation / `workflow.checkStep` once W7 extends it
+/// (W4 does not resolve them).
+pub fn restart_recovery(
+    conn: &Connection,
+    instance_id: &str,
+    owner_token: &str,
+) -> Result<Vec<String>, ApiError> {
     let now = now_str();
+    // W4: one run id per recovery pass, included in audit reasons
+    // (recovery doc §7) so a pass's rows can be traced together.
+    let run_id = crate::crypto::new_uuid();
+    let _ = instance_id;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {INSTANCE_COLS} FROM workflow_instances WHERE status IN ('running', 'waiting') ORDER BY created_at ASC"
@@ -6007,53 +6453,179 @@ pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<Stri
     drop(stmt);
     let mut resumed: Vec<String> = Vec::new();
     for inst in instances {
-        // Stale lease: running step whose lease expired (or a running
-        // step with no lease at all — it can only be a crashed lock).
-        let stale: Vec<WorkflowStep> = {
-            let mut s = conn
-                .prepare(&format!(
-                    "SELECT {STEP_COLS} FROM workflow_steps WHERE instance_id = ?1 AND status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?2)"
-                ))
-                .map_err(ApiError::from)?;
-            let rs = s
-                .query_map(params![inst.id, now], step_from_row)
-                .map_err(ApiError::from)?;
-            let mut out = Vec::new();
-            for r in rs {
-                out.push(r.map_err(ApiError::from)?);
-            }
-            out
-        };
-        if stale.is_empty() {
-            continue;
-        }
-        let expired_leases = stale.len() as i64;
-        let uncertain_keys: Vec<String> = stale.iter().map(|s| s.step_key.clone()).collect();
-        // State + event in ONE transaction: mark state-check, record
-        // the uncertain steps, emit resumed_after_restart.
-        let state_v: Value = serde_json::from_str(&inst.state_json).unwrap_or(json!({}));
-        let mut state_obj = state_v.as_object().cloned().unwrap_or_default();
-        let mut uncertain: Vec<Value> = state_obj
-            .get("uncertainSteps")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for k in &uncertain_keys {
-            if !uncertain.iter().any(|v| v.as_str() == Some(k.as_str())) {
-                uncertain.push(json!(k));
+        // Step 2: skip an instance owned by another live process
+        // (it might still be advancing). It is claimed on a later
+        // pass — maintenance tick, W6 — after its lease lapses.
+        if let Some(other) = &inst.owner_token {
+            if other != owner_token {
+                if let Some(exp) = &inst.instance_lease_expires_at {
+                    if exp.as_str() >= now.as_str() {
+                        continue;
+                    }
+                }
             }
         }
-        state_obj.insert("uncertainSteps".to_string(), Value::Array(uncertain));
-        let new_state = Value::Object(state_obj).to_string();
         conn.execute_batch("SAVEPOINT wf_recovery")?;
-        let applied = (|| -> Result<(), ApiError> {
-            for step in &stale {
+        // Ownership is established inside the savepoint, so a
+        // rollback below undoes a claim and consumes no generation
+        // bump.
+        match establish_instance_ownership(conn, &inst.id, owner_token) {
+            Ok(_) => {}
+            Err(e) if e.code == crate::error::ErrorCode::Conflict => {
+                let _ = conn.execute_batch("RELEASE SAVEPOINT wf_recovery");
+                continue;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT wf_recovery; RELEASE SAVEPOINT wf_recovery",
+                );
+                return Err(e);
+            }
+        }
+        let applied = (|| -> Result<bool, ApiError> {
+            // --- Limbo completion (doc §3 step 5) ---
+            if let Some((error_code, origin)) = limbo_failure(conn, &inst.id, &now)? {
+                conn.execute(
+                    "UPDATE workflow_instances SET status = 'failed', compensation_phase = 'pending', completed_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now, inst.id],
+                )
+                .map_err(ApiError::from)?;
+                emit_workflow_event(
+                    conn,
+                    &inst.id,
+                    "molecule.workflow.failed",
+                    inst.correlation_id.as_deref(),
+                    Some(&inst.trigger_event_id),
+                    json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "errorCode": error_code, "status": "failed", "recoveryRunId": run_id, "limboCompleted": true}),
+                )?;
+                audit_row(
+                    conn,
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.instance.failed",
+                    &inst.id,
+                    "failed",
+                    &format!("[recovery {run_id}] limbo completed: instance still '{}' after a terminal {origin} failure ({error_code}) — the crash window between the failed-node write and the terminal transition; marked failed with compensation pending", inst.status),
+                )?;
+                return Ok(true);
+            }
+            // --- Stale-node classification ---
+            // Stale lease: running step whose lease expired (or a
+            // running step with no lease at all — it can only be a
+            // crashed lock).
+            let stale_steps: Vec<WorkflowStep> = {
+                let mut s = conn
+                    .prepare(&format!(
+                        "SELECT {STEP_COLS} FROM workflow_steps WHERE instance_id = ?1 AND status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?2)"
+                    ))
+                    .map_err(ApiError::from)?;
+                let rs = s
+                    .query_map(params![inst.id, now], step_from_row)
+                    .map_err(ApiError::from)?;
+                let mut out = Vec::new();
+                for r in rs {
+                    out.push(r.map_err(ApiError::from)?);
+                }
+                out
+            };
+            // Stale exec node: a `running` leaf/set_variable node
+            // whose lease expired (or is absent). Containers are
+            // excluded — they never hold a lease (only the leaf lock
+            // stamps one) and are re-derived from children on resume.
+            let stale_nodes: Vec<ExecNode> = {
+                let mut s = conn
+                    .prepare(&format!(
+                        "SELECT {EXEC_NODE_COLS} FROM workflow_exec_nodes WHERE instance_id = ?1 AND kind IN ('leaf','set_variable') AND status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?2)"
+                    ))
+                    .map_err(ApiError::from)?;
+                let rs = s
+                    .query_map(params![inst.id, now], exec_node_from_row)
+                    .map_err(ApiError::from)?;
+                let mut out = Vec::new();
+                for r in rs {
+                    out.push(r.map_err(ApiError::from)?);
+                }
+                out
+            };
+            if stale_steps.is_empty() && stale_nodes.is_empty() {
+                return Ok(false);
+            }
+            // Classify each stale exec node: a relay node with a job
+            // row for its logical operation id is `uncertain`
+            // (dispatch reached the adapter; the effect is unknown);
+            // every other stale node is `state-check`.
+            let mut uncertain_nodes: Vec<String> = Vec::new();
+            let mut state_check_nodes: Vec<String> = Vec::new();
+            for node in &stale_nodes {
+                let uncertain = node.action_type.as_deref() == Some("relay.job.submit")
+                    && match &node.logical_operation_id {
+                        Some(id) => crate::relay::job_exists_for_logical_operation(conn, id)?,
+                        None => false,
+                    };
+                let target = if uncertain {
+                    "uncertain"
+                } else {
+                    "state-check"
+                };
+                conn.execute(
+                    "UPDATE workflow_exec_nodes SET status = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3",
+                    params![target, now, node.id],
+                )
+                .map_err(ApiError::from)?;
+                if uncertain {
+                    uncertain_nodes.push(node.node_path.clone());
+                } else {
+                    state_check_nodes.push(node.node_path.clone());
+                }
+            }
+            for step in &stale_steps {
                 conn.execute(
                     "UPDATE workflow_steps SET status = 'state-check', locked_by = NULL, lease_expires_at = NULL WHERE id = ?1",
                     params![step.id],
                 )
                 .map_err(ApiError::from)?;
             }
+            // Snapshot: append the quarantined node paths
+            // (`uncertainNodes` / `stateCheckNodes`, deduped) and
+            // step keys (`uncertainSteps`, as before).
+            let state_v: Value = serde_json::from_str(&inst.state_json).unwrap_or(json!({}));
+            let mut state_obj = state_v.as_object().cloned().unwrap_or_default();
+            let mut uncertain: Vec<Value> = state_obj
+                .get("uncertainSteps")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for k in stale_steps.iter().map(|s| s.step_key.clone()) {
+                if !uncertain.iter().any(|v| v.as_str() == Some(k.as_str())) {
+                    uncertain.push(json!(k));
+                }
+            }
+            state_obj.insert("uncertainSteps".to_string(), Value::Array(uncertain));
+            let mut uncertain_ns: Vec<Value> = state_obj
+                .get("uncertainNodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for p in &uncertain_nodes {
+                if !uncertain_ns.iter().any(|v| v.as_str() == Some(p.as_str())) {
+                    uncertain_ns.push(json!(p));
+                }
+            }
+            state_obj.insert("uncertainNodes".to_string(), Value::Array(uncertain_ns));
+            let mut state_check_ns: Vec<Value> = state_obj
+                .get("stateCheckNodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for p in &state_check_nodes {
+                if !state_check_ns
+                    .iter()
+                    .any(|v| v.as_str() == Some(p.as_str()))
+                {
+                    state_check_ns.push(json!(p));
+                }
+            }
+            state_obj.insert("stateCheckNodes".to_string(), Value::Array(state_check_ns));
+            let new_state = Value::Object(state_obj).to_string();
             conn.execute(
                 "UPDATE workflow_instances SET state_json = ?1, updated_at = ?2 WHERE id = ?3",
                 params![new_state, now, inst.id],
@@ -6065,7 +6637,7 @@ pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<Stri
                 "molecule.workflow.resumed_after_restart",
                 inst.correlation_id.as_deref(),
                 Some(&inst.trigger_event_id),
-                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "expiredLeases": expired_leases, "uncertainStepCount": uncertain_keys.len()}),
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "expiredLeases": stale_steps.len() + stale_nodes.len(), "uncertainStepCount": stale_steps.len(), "uncertainNodes": uncertain_nodes, "uncertainNodeCount": uncertain_nodes.len(), "stateCheckNodes": state_check_nodes, "stateCheckNodeCount": state_check_nodes.len()}),
             )?;
             audit_row(
                 conn,
@@ -6073,18 +6645,22 @@ pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<Stri
                 "workflow.instance.resumed_after_restart",
                 &inst.id,
                 "success",
-                &format!("resumed after restart: {expired_leases} stale lease(s) expired, step(s) marked state-check: {}", uncertain_keys.join(", ")),
+                &format!("[recovery {run_id}] resumed after restart: {} stale lease(s) expired — {} exec node(s) quarantined ({} uncertain, {} state-check), {} flat step(s) marked state-check", stale_steps.len() + stale_nodes.len(), stale_nodes.len(), uncertain_nodes.len(), state_check_nodes.len(), stale_steps.len()),
             )?;
-            Ok(())
+            Ok(true)
         })();
         match applied {
-            Ok(()) => {
+            Ok(true) => {
                 conn.execute_batch("RELEASE SAVEPOINT wf_recovery")
                     .map_err(ApiError::from)?;
                 resumed.push(inst.id.clone());
                 // P-D (NB-3) K8: crash point mid-recovery, between
                 // per-instance SAVEPOINTs (Gate 1 D17).
                 crash_point("mid-recovery");
+            }
+            Ok(false) => {
+                conn.execute_batch("RELEASE SAVEPOINT wf_recovery")
+                    .map_err(ApiError::from)?;
             }
             Err(e) => {
                 let _ = conn.execute_batch(
@@ -6094,7 +6670,6 @@ pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<Stri
             }
         }
     }
-    let _ = instance_id;
     Ok(resumed)
 }
 
@@ -6219,8 +6794,8 @@ fn start_from_event(
         engine
             .conn
             .execute(
-                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, ?10, ?10, NULL)",
-                params![instance_id, definition.id, definition.version, trigger.event_id, correlation, aggregate_type, aggregate_id, state.to_string(), started_by, now],
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, owner_token, instance_lease_expires_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, ?10, ?10, NULL, ?11, ?12)",
+                params![instance_id, definition.id, definition.version, trigger.event_id, correlation, aggregate_type, aggregate_id, state.to_string(), started_by, now, engine.owner_token, instance_lease_until()],
             )
             .map_err(ApiError::from)?;
         // D-14: immutable start inputs — event-triggered starts
@@ -6256,6 +6831,9 @@ fn start_from_event(
             updated_at: now.clone(),
             completed_at: None,
             interpreter_version: None,
+            owner_token: Some(engine.owner_token.clone()),
+            owner_generation: 0,
+            instance_lease_expires_at: Some(instance_lease_until()),
         };
         emit_instance_event(
             engine,
@@ -6458,6 +7036,14 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
             );
             continue;
         }
+        // W4 (OD-14): a timer fire writes this instance's nodes, so
+        // establish this process's ownership first. An instance
+        // owned by another live process is skipped this tick (its
+        // timer fires on a later tick, after the lease lapses and
+        // this process claims it) — never written across owners.
+        if establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token).is_err() {
+            continue;
+        }
         // The waiting step this timer belongs to: purpose is
         // "timer:<stepKey>" or "window-open:<stepKey>" (flat path),
         // or "timer-node:<node_path>" / "window-open-node:<node_path>"
@@ -6490,12 +7076,23 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
             if is_node_timer {
                 // Interpreter path: complete the waiting node row.
                 // A cancelled branch's timer fires harmlessly (the
-                // node is not waiting, so nothing changes).
-                if let Some(mut node) = load_exec_node(&engine.conn, &instance_id, &purpose_key)? {
+                // node is not waiting, so nothing changes). W4
+                // (OD-14): the completion is conditional on the node
+                // still being `waiting` — a concurrent transition
+                // wins instead of being clobbered. (The lock-holder
+                // fence does not apply here: a waiting node's lock
+                // was already cleared when it went to waiting; the
+                // guard is instance ownership, established above,
+                // plus the still-waiting status.)
+                if let Some(node) = load_exec_node(&engine.conn, &instance_id, &purpose_key)? {
                     if node.status == "waiting" {
-                        node.status = "completed".to_string();
-                        node.output_ref = Some(format!("timer fired at {fire_at}"));
-                        save_exec_node(&engine.conn, &node)?;
+                        engine
+                            .conn
+                            .execute(
+                                "UPDATE workflow_exec_nodes SET status = 'completed', output_ref = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
+                                params![format!("timer fired at {fire_at}"), now_str(), node.id],
+                            )
+                            .map_err(ApiError::from)?;
                     }
                 }
             } else if !step_key.is_empty() {
@@ -6933,8 +7530,8 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
         engine
             .conn
             .execute(
-                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?11, NULL)",
-                params![instance_id, definition_id, def.version, trigger_event_id_c, correlation, aggregate_type, aggregate_id, state.to_string(), ctx.username, authorized_by, now],
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, owner_token, instance_lease_expires_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?11, NULL, ?12, ?13)",
+                params![instance_id, definition_id, def.version, trigger_event_id_c, correlation, aggregate_type, aggregate_id, state.to_string(), ctx.username, authorized_by, now, engine.owner_token, instance_lease_until()],
             )
             .map_err(ApiError::from)?;
         // D-14: immutable start inputs (one row per instance).
@@ -6973,6 +7570,9 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
             updated_at: now.clone(),
             completed_at: None,
             interpreter_version: None,
+            owner_token: Some(engine.owner_token.clone()),
+            owner_generation: 0,
+            instance_lease_expires_at: Some(instance_lease_until()),
         };
         emit_instance_event(
             engine,
@@ -7461,6 +8061,11 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         ));
     }
     let instance = load_instance(&engine.conn, &instance_id)?;
+    // W4 (OD-14): checkStep writes establish ownership first —
+    // renewal (same token, live lease) then claim — before any
+    // node write. An instance owned by another live process is
+    // not checked here (INSTANCE_LEASED).
+    establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
     if is_terminal_status(&instance.status) {
         return Err(ApiError::validation(format!(
             "Workflow instance {instance_id} is '{}' (terminal)",
@@ -7518,47 +8123,69 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     match outcome.as_str() {
         "completed" => {
+            // W4 (OD-14 / OD-19): the write is conditional on the
+            // node still being state-check (0 rows = it changed
+            // under this check), and the audit is inside the tx.
             crate::itsm::in_tx(engine, |engine| {
-                engine
+                let rows = engine
                     .conn
                     .execute(
-                        "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE id = ?2",
+                        "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE id = ?2 AND status = 'state-check'",
                         params![format!("state-check: operator confirmed completed ({note})"), row.id],
                     )
                     .map_err(ApiError::from)?;
+                if rows != 1 {
+                    return Err(ApiError::validation(format!(
+                        "Step '{step_key}' is no longer state-check; it changed while this check was running — re-read the instance and try again"
+                    )));
+                }
                 emit_instance_event(
                     engine,
                     &instance,
                     "molecule.workflow.step_completed",
                     json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": row.attempt}),
                 )?;
+                audit_row(
+                    &engine.conn,
+                    &ctx.username,
+                    "workflow.step.check",
+                    &instance_id,
+                    "success",
+                    &format!("step '{step_key}' state-check: completed ({note})"),
+                )?;
                 Ok(())
             })?;
         }
         "failed" => {
             crate::itsm::in_tx(engine, |engine| {
-                engine
+                let rows = engine
                     .conn
                     .execute(
-                        "UPDATE workflow_steps SET status = 'failed', error_code = 'STATE_CHECK_FAILED' WHERE id = ?1",
+                        "UPDATE workflow_steps SET status = 'failed', error_code = 'STATE_CHECK_FAILED' WHERE id = ?1 AND status = 'state-check'",
                         params![row.id],
                     )
                     .map_err(ApiError::from)?;
+                if rows != 1 {
+                    return Err(ApiError::validation(format!(
+                        "Step '{step_key}' is no longer state-check; it changed while this check was running — re-read the instance and try again"
+                    )));
+                }
                 emit_instance_event(
                     engine,
                     &instance,
                     "molecule.workflow.step_failed",
                     json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": row.attempt, "errorCode": "STATE_CHECK_FAILED"}),
                 )?;
+                audit_row(
+                    &engine.conn,
+                    &ctx.username,
+                    "workflow.step.check",
+                    &instance_id,
+                    "failed",
+                    &format!("step '{step_key}' state-check: failed ({note})"),
+                )?;
                 Ok(())
             })?;
-            let _ = engine.audit(
-                &ctx.username,
-                "workflow.step.check",
-                &instance_id,
-                "failed",
-                &format!("step '{step_key}' state-check: failed ({note})"),
-            );
             fail_instance(
                 engine,
                 &instance,
@@ -7569,30 +8196,36 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         }
         _ => {
             crate::itsm::in_tx(engine, |engine| {
-                engine
+                let rows = engine
                     .conn
                     .execute(
-                        "UPDATE workflow_steps SET status = 'pending', attempt = 0, next_attempt_at = NULL, error_code = NULL WHERE id = ?1",
+                        "UPDATE workflow_steps SET status = 'pending', attempt = 0, next_attempt_at = NULL, error_code = NULL WHERE id = ?1 AND status = 'state-check'",
                         params![row.id],
                     )
                     .map_err(ApiError::from)?;
+                if rows != 1 {
+                    return Err(ApiError::validation(format!(
+                        "Step '{step_key}' is no longer state-check; it changed while this check was running — re-read the instance and try again"
+                    )));
+                }
                 emit_instance_event(
                     engine,
                     &instance,
                     "molecule.workflow.step_retried",
                     json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": "state-check", "attempt": 0, "maxAttempts": row.max_attempts}),
                 )?;
+                audit_row(
+                    &engine.conn,
+                    &ctx.username,
+                    "workflow.step.check",
+                    &instance_id,
+                    "success",
+                    &format!("step '{step_key}' state-check: retry ({note})"),
+                )?;
                 Ok(())
             })?;
         }
     }
-    let _ = engine.audit(
-        &ctx.username,
-        "workflow.step.check",
-        &instance_id,
-        "success",
-        &format!("step '{step_key}' state-check: {outcome} ({note})"),
-    );
     advance_instance(engine, &instance_id)
 }
 
@@ -8724,6 +9357,9 @@ mod tests {
             updated_at: "2026-12-04T00:00:00Z".to_string(),
             completed_at: None,
             interpreter_version: None,
+            owner_token: None,
+            owner_generation: 0,
+            instance_lease_expires_at: None,
         };
         let exec = SessionCtx {
             id: "sess-cap-test".to_string(),
@@ -8732,9 +9368,15 @@ mod tests {
             permissions: vec!["relay:submit".to_string()],
             mfa_verified: true,
         };
-        let err =
-            crate::relay::submit_for_workflow(&f.engine, &inst, "chg-cap-test", &json!({}), &exec)
-                .unwrap_err();
+        let err = crate::relay::submit_for_workflow(
+            &f.engine,
+            &inst,
+            "chg-cap-test",
+            &json!({}),
+            &exec,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
         assert!(
             err.message.contains("needs a capability"),
@@ -8778,7 +9420,8 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed = restart_recovery(&f.engine.conn, &f.engine.instance_id).unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let steps = steps_of_instance(&f.engine.conn, &inst_id).unwrap();
         let stuck = steps.iter().find(|s| s.step_key == "w").unwrap();
@@ -8796,7 +9439,8 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         // A second recovery run is a no-op (idempotent).
-        let resumed2 = restart_recovery(&f.engine.conn, &f.engine.instance_id).unwrap();
+        let resumed2 =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
         assert!(resumed2.is_empty());
         // advance refuses while a step is in state-check (never a
         // blind re-execute).
@@ -8818,6 +9462,428 @@ mod tests {
             json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "name": "go", "payload": {}}),
         );
         assert_eq!(done["status"], "completed");
+    }
+
+    #[test]
+    fn w4_renewal_never_bumps_generation_and_claim_after_expiry_bumps() {
+        // OD-14 (R2): renewal is same-token + live lease only and
+        // never bumps; a claim (lease lapsed or absent) always
+        // bumps when it commits — including a same-token reclaim
+        // after expiry.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w4-gen",
+                "itsm.incident.created",
+                json!([{"key": "w", "type": "wait.signal", "params": {"signalName": "go"}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w4-gen", "triggerEventId": "evt-w4-gen-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let gen = |f: &Fixture| -> i64 {
+            f.engine
+                .conn
+                .query_row(
+                    "SELECT owner_generation FROM workflow_instances WHERE id = ?1",
+                    sqlparams![inst_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            establish_instance_ownership(&f.engine.conn, &inst_id, &f.engine.owner_token).unwrap(),
+            0
+        );
+        assert_eq!(
+            establish_instance_ownership(&f.engine.conn, &inst_id, &f.engine.owner_token).unwrap(),
+            0,
+            "renewal must never bump the generation"
+        );
+        assert_eq!(gen(&f), 0);
+        // Expire the lease: a same-token reclaim after expiry DOES bump.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        assert_eq!(
+            establish_instance_ownership(&f.engine.conn, &inst_id, &f.engine.owner_token).unwrap(),
+            1
+        );
+        assert_eq!(gen(&f), 1);
+        // And a claim by a different engine token bumps again.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        assert_eq!(
+            establish_instance_ownership(&f.engine.conn, &inst_id, "engine-2-token").unwrap(),
+            2
+        );
+        let token: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT owner_token FROM workflow_instances WHERE id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(token, "engine-2-token");
+        // A live lease held by another token is refused.
+        let err = establish_instance_ownership(&f.engine.conn, &inst_id, &f.engine.owner_token)
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Conflict);
+        assert!(
+            err.message.contains("INSTANCE_LEASED"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn w4_fenced_outcome_write_rejected_after_reclaim() {
+        // OD-14: after another engine claims the instance (the
+        // generation bumped), the old owner's outcome write is
+        // refused with STALE_FENCE_REJECTED and the row is
+        // unchanged. Recovery — not a direct write — is what then
+        // quarantines the stale node.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w4-fence",
+                "itsm.incident.created",
+                json!([
+                    {"key": "gate", "type": "control.condition", "condition": {"field": "inputs.ok", "op": "==", "value": true},
+                     "then": [{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}], "else": []}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w4-fence", "input": {"ok": true}, "triggerEventId": "evt-w4-fence-1"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let leaf_path = "steps.gate.then.steps.n";
+        // The notify leaf completed during start; put it back to
+        // `running` under the engine's lock (fence generation 0,
+        // lease already expired so recovery can classify it).
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_exec_nodes SET status = 'running', attempt = 1, locked_by = ?1, fence_generation = 0, lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?2 AND node_path = ?3",
+                sqlparams![f.engine.owner_token, inst_id, leaf_path],
+            )
+            .unwrap();
+        // Reclaim the instance with a new token (lease expired
+        // first): generation bumps to 1.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        assert_eq!(
+            establish_instance_ownership(&f.engine.conn, &inst_id, "engine-2-token").unwrap(),
+            1
+        );
+        // The old owner can no longer write the outcome.
+        let mut node = load_exec_node(&f.engine.conn, &inst_id, leaf_path)
+            .unwrap()
+            .unwrap();
+        node.status = "completed".to_string();
+        let err = save_exec_node_fenced(&f.engine.conn, &node, &f.engine.owner_token).unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::StaleFenceRejected);
+        let node_now = load_exec_node(&f.engine.conn, &inst_id, leaf_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node_now.status, "running",
+            "a rejected fence must not change the row"
+        );
+        // Recovery (as the new owner) quarantines the stale node
+        // instead of writing an outcome for it.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = 'running' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, "engine-2-token").unwrap();
+        assert_eq!(resumed, vec![inst_id.clone()]);
+        let node_now = load_exec_node(&f.engine.conn, &inst_id, leaf_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(node_now.status, "state-check");
+    }
+
+    #[test]
+    fn w4_recovery_classifies_relay_node_uncertain_with_job() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w4-unc",
+                "itsm.incident.created",
+                json!([
+                    {"key": "gate", "type": "control.condition", "condition": {"field": "inputs.ok", "op": "==", "value": true},
+                     "then": [
+                        {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}},
+                        {"key": "r", "type": "relay.job.submit", "params": {"capability": "inventory.collect"}, "maxAttempts": 1}
+                     ], "else": []}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w4-unc", "input": {"ok": true}, "triggerEventId": "evt-w4-unc-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let relay_path = "steps.gate.then.steps.r";
+        let logical_id = "wf-node-w4-unc-1";
+        // Seed the crashed relay leaf + its job row (the leaf was
+        // never reached — the wait runs first — so the row is
+        // inserted directly, as in the stdio test).
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_exec_nodes(id, instance_id, node_path, parent_path, kind, action_type, step_key, status, attempt, max_attempts, logical_operation_id, locked_by, fence_generation, lease_expires_at, state_version, created_at, updated_at) VALUES (?1, ?2, ?3, 'steps.gate', 'leaf', 'relay.job.submit', 'r', 'running', 1, 1, ?4, ?5, 0, '2020-01-01T00:00:00Z', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                sqlparams![format!("wf-node-{logical_id}"), inst_id, relay_path, logical_id, f.engine.owner_token],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, group_id, nonce, expires_at, authorized_by, created_by, status, logical_operation_id, created_at, updated_at) VALUES (?1, ?2, 'inventory.collect', 'ci-w4', 'grp-w4', 'nonce-w4', '2030-01-01T00:00:00Z', 'admin', 'admin', 'dispatched', ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                sqlparams![format!("job-{logical_id}"), format!("idem-{logical_id}"), logical_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert_eq!(resumed, vec![inst_id.clone()]);
+        let node = load_exec_node(&f.engine.conn, &inst_id, relay_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.status, "uncertain");
+        assert!(node.locked_by.is_none());
+        let state: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT state_json FROM workflow_instances WHERE id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(v["uncertainNodes"], json!([relay_path]));
+        // A second recovery run is a no-op.
+        let resumed2 =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert!(resumed2.is_empty());
+        // Advance refuses while the node is uncertain — but only
+        // once the interpreter actually reaches it: the wait ahead
+        // of it resolves first. The signal call itself returns the
+        // refusal (the wait's completion is already durable in its
+        // own tx), and a direct advance refuses the same way.
+        let err = f
+            .call(
+                "workflow.signal",
+                json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "name": "go", "payload": {}}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("uncertain"),
+            "unexpected: {}",
+            err.message
+        );
+        let wait = load_exec_node(&f.engine.conn, &inst_id, "steps.gate.then.steps.w")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wait.status, "completed",
+            "the signal was consumed before the refusal"
+        );
+        let err = advance_instance(&f.engine, &inst_id).unwrap_err();
+        assert!(
+            err.message.contains("uncertain"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn w4_recovery_limbo_completes_failed_instance() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w4-limbo",
+                "itsm.incident.created",
+                json!([
+                    {"key": "bad", "type": "automation.render", "params": {}, "maxAttempts": 1},
+                    {"key": "n2", "type": "notification.send", "params": {"to": ["alice-admin"]}}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w4-limbo", "triggerEventId": "evt-w4-limbo-1"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // Reconstruct the crash window (as in the stdio test): the
+        // failed-step write committed, but `fail_instance` never
+        // ran — remove the `failed` event + audit row it wrote.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = 'running' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "DELETE FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.failed'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "DELETE FROM audit WHERE resource = ?1 AND action = 'workflow.instance.failed'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert_eq!(resumed, vec![inst_id.clone()]);
+        let (status, phase): (String, String) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status, compensation_phase FROM workflow_instances WHERE id = ?1",
+                sqlparams![inst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(phase, "pending");
+        let n: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.failed'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "exactly one failed event (the limbo one)");
+        let resumed2 =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert!(resumed2.is_empty(), "a second recovery must be a no-op");
+    }
+
+    #[test]
+    fn w4_recovery_skips_instance_with_live_lease_held_by_another_engine() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w4-skip",
+                "itsm.incident.created",
+                json!([{"key": "w", "type": "wait.signal", "params": {"signalName": "go"}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w4-skip", "triggerEventId": "evt-w4-skip-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // Crashed step, but the instance is owned by another live
+        // engine (foreign token, lease far in the future).
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'running', attempt = 1, locked_by = 'other-engine', lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET status = 'running', owner_token = 'other-engine', instance_lease_expires_at = '2999-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert!(
+            resumed.is_empty(),
+            "a live lease held by another engine must skip recovery"
+        );
+        let status: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        // Once the lease lapses, the next pass claims and recovers it.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let resumed =
+            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        assert_eq!(resumed, vec![inst_id.clone()]);
+        let status: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "state-check");
     }
 
     #[test]
@@ -8895,6 +9961,9 @@ mod tests {
                 updated_at: now_str(),
                 completed_at: None,
                 interpreter_version: None,
+                owner_token: None,
+                owner_generation: 0,
+                instance_lease_expires_at: None,
             };
             emit_instance_event(
                 &f.engine,

@@ -38,6 +38,12 @@ pub enum ErrorCode {
     Conflict,
     #[serde(rename = "UNSUPPORTED_CAPABILITY")]
     UnsupportedCapability,
+    /// Automation Studio Phase 2 W4 (OD-14): a conditional outcome
+    /// write found 0 rows — the instance was reclaimed (owner
+    /// generation bumped) after this writer locked its node. The
+    /// write is rejected, never retried, never re-executed.
+    #[serde(rename = "STALE_FENCE_REJECTED")]
+    StaleFenceRejected,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -62,6 +68,10 @@ impl ApiError {
 
     pub fn denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    pub fn stale_fence(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::StaleFenceRejected, message)
     }
 
     pub fn unsupported(message: impl Into<String>) -> Self {

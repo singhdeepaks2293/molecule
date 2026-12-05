@@ -553,6 +553,18 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "purpose",
         "expiredLeases",
         "uncertainStepCount",
+        // Automation Studio Phase 2 W4 (issue #26): restart
+        // recovery's exec-node quarantine — `uncertain` vs
+        // `state-check` node paths and counts on
+        // `molecule.workflow.resumed_after_restart`, and the limbo
+        // marker + run id on the recovery-completed
+        // `molecule.workflow.failed`.
+        "uncertainNodes",
+        "uncertainNodeCount",
+        "stateCheckNodes",
+        "stateCheckNodeCount",
+        "limboCompleted",
+        "recoveryRunId",
         "stepCount",
         "failedSteps",
         "outcome",

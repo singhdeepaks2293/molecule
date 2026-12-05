@@ -49,6 +49,7 @@ export type ErrorCode =
   | "VALIDATION_FAILED"
   | "UNSUPPORTED_CAPABILITY"
   | "CONFLICT"
+  | "STALE_FENCE_REJECTED"
   | "UNKNOWN";
 
 export interface ApiError {

@@ -29,10 +29,13 @@
 //!   K5 "mid-outcome-tx"                 [R-4 — inside the outcome tx,
 //!     after the node-row UPDATE, before the outbox-event insert]
 //!   K6 "after-outcome-tx"               [C5 / D7]
-//!   K7 "mid-compensation" / "mid-cancel" [D12 / D18 — hook placed,
-//!     no green test yet; see follow-ups]
-//!   K8 "mid-recovery"                   [D17 — hook placed, no green
-//!     test yet; see follow-ups]
+//!   K7 "mid-compensation" / "mid-cancel" [D12 / D18 — hook placed;
+//!     "mid-compensation" has a green test in W4
+//!     (`kill_mid_compensation_never_reruns`); "mid-cancel" still
+//!     needs a D18 test once `cancel_instance` covers non-terminal
+//!     nodes in one tx]
+//!   K8 "mid-recovery"                   [D17 — hook placed; green
+//!     test in W4 (`kill_mid_recovery_leaves_no_half_recovered_instance`)]
 //!
 //! Seeding is used ONLY where real time cannot be waited out: the
 //! step lease is 300 s (`STEP_LEASE_SECS`), so after a kill the
@@ -40,23 +43,35 @@
 //! restart that must classify the step — labelled as such in each
 //! test. Seeding never substitutes for the kill itself.
 //!
-//! W4 / W7 FOLLOW-UPS (recorded, not written red — the full suite
-//! must stay green; these land when the named work item lands):
-//! * K5 audit half (W4 / OD-19): the outcome audit is written
-//!   AFTER the outcome tx commits today (`workflow.rs`
-//!   outcome-`Completed` arm), so a kill at K5 cannot yet prove
-//!   "audit rolls back with the transition". Test to add at W4:
-//!   `kill_mid_outcome_tx_rolls_back_audit_row` — arm K5, kill,
-//!   restart, assert no `audit` row for `workflow.step.completed`
-//!   for the instance. Unblocked when audit moves inside the tx.
-//! * `uncertain` classification (W4 / v25 schema): today recovery
-//!   marks external-effect steps `state-check` only; the `uncertain`
-//!   branch lands with the v25 schema. Tests to extend at W4:
-//!   `kill_after_lock_before_dispatch_marks_state_check_not_blind_retry`
-//!   and `kill_during_relay_dispatch_marks_state_check` — assert
-//!   `uncertain` for the external-effect (relay) step once the
-//!   status exists, with `state-check` kept for local steps.
-//! * R-3/R-5/R-6/R-7/R-8 resolution (W4/W7): all need
+//! W4 DONE (Automation Studio Phase 2 W4, issue #26) — the
+//! follow-ups above are closed here, not just recorded:
+//! * K5 audit half (OD-19): audit moved inside the outcome tx, so
+//!   `kill_mid_outcome_tx_rolls_back_node_row_and_outbox` now also
+//!   asserts no `workflow.step.completed` audit row survives the
+//!   kill. D §9 rows 25/28 ("audit-write failure rolls the
+//!   transition back", "crash between state commit and audit is
+//!   impossible") are addressed by the same construction: the audit
+//!   is inside the tx, so there is no between.
+//! * `uncertain` classification: recovery marks an interpreter
+//!   relay node `uncertain` when a `relay_jobs` row exists for its
+//!   logical operation id, `state-check` otherwise (flat steps keep
+//!   `state-check` — they have no `uncertain`). Proven by
+//!   `kill_during_relay_dispatch_marks_uncertain` (live dispatch,
+//!   interpreter definition); the flat K3 test keeps its
+//!   `state-check` assertion.
+//! * K7/K8 green tests: `kill_mid_compensation_never_reruns` (D12)
+//!   and `kill_mid_recovery_leaves_no_half_recovered_instance`
+//!   (D17) are written and green.
+//! * K10 "mid-lease-renewal": closed by construction — a renewal
+//!   is a single UPDATE (either extended or not), so there is no
+//!   multi-statement window to hook; timing/seed fallback stands.
+//! * "mid-limbo": no hook placed — the limbo completion is a single
+//!   in_tx (the same mechanism the K5 test proves for the outcome
+//!   tx); a dedicated hook would prove nothing new.
+//!
+//! W7 FOLLOW-UPS (recorded, not written red — the full suite must
+//! stay green; these land when the named work item lands):
+//! * R-3/R-5/R-6/R-7/R-8 resolution: all need
 //!   `workflow.reconcile` + the v25 schema (`workflow_exec_nodes`,
 //!   `logical_operation_id`, verdict history) and/or new fake-worker
 //!   modes ("apply effect then lose the record", "partial result").
@@ -66,30 +81,11 @@
 //!   variant, R-6), `stale_in_progress_escalates_after_backoff_cap`
 //!   (seeded `next_reconcile_at`, R-7), `partial_effect_never_retried`
 //!   (R-8). The reconcilable-adapter fake-worker query mode is a
-//!   W4 dependency of the same tests.
-//! * D §9 rows 25/28 impossibility proofs (W4 / OD-19): "audit-write
-//!   failure rolls the transition back" and "crash between state
-//!   commit and audit persistence is impossible" need audit inside
-//!   the tx — "cannot occur" test shape, not a classification
-//!   assertion. Unblocked by OD-19.
-//! * K7/K8 green tests (W4): `kill_mid_compensation_never_reruns`
-//!   (D12 — completed compensation steps never re-run,
-//!   `compensation_phase` needs the v25 schema) and
-//!   `kill_mid_recovery_leaves_no_half_recovered_instance` (D17 —
-//!   arm K8, kill during startup recovery, restart disarmed, assert
-//!   no half-recovered instance and a second recovery is a no-op).
-//!   The K7 "mid-cancel" hook also needs a D18 test once
-//!   `cancel_instance` covers non-terminal nodes in one tx.
+//!   W7 dependency of the same tests.
 //! * K9 "mid-maintenance-tick" (W7): no tick pass exists yet (the
 //!   60 s tick calling `workflow.recover` is not in the engine);
 //!   the hook point cannot be placed until it does. D19 + R-7's
 //!   tick-driven escalation follow it.
-//! * K10 "mid-lease-renewal" (W4 or later): no lease-renewal UPDATE
-//!   exists in the engine today, so there is nothing to hook;
-//!   timing/seed fallback is acceptable (a renewal is a single
-//!   UPDATE — either extended or not).
-//! * "mid-limbo" (W4 or later): no limbo-completion code exists
-//!   today (D20); the hook point is recorded here, not placed.
 //! * Gate 3 §5.4 parallel rows P-1–P-7 (W2/W12): `control.parallel`
 //!   does not exist yet; the harness must include them once it does.
 //! * Phase 7 §14 mid-publish / mid-tick kill-tests: out of P-D
@@ -477,6 +473,62 @@ fn expire_step_lease(db: &Connection, instance_id: &str) {
     assert_eq!(n, 1, "expected exactly one running step to expire");
 }
 
+/// Seed helper — the instance-lease half of the same 300 s stand-in
+/// (W4 / OD-14): a restarted engine refuses an instance whose lease
+/// is still live and held by another token (INSTANCE_LEASED), so
+/// every test that restarts and then advances or recovers must
+/// expire the instance lease too. K1/K6 have no running step, so
+/// they call only this one.
+fn expire_instance_lease(db: &Connection, instance_id: &str) {
+    let n = db
+        .execute(
+            "UPDATE workflow_instances SET instance_lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            params![instance_id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "expected exactly one instance lease to expire");
+}
+
+/// The engine process that currently owns an instance (its fencing
+/// token). A step locked by that engine carries the same value in
+/// `locked_by` — W4 stamps the engine's owner token there instead
+/// of the old `system:workflow` constant.
+fn instance_owner_token(db: &Connection, instance_id: &str) -> Option<String> {
+    db.query_row(
+        "SELECT owner_token FROM workflow_instances WHERE id = ?1",
+        params![instance_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// (status, locked_by, lease_expires_at, logical_operation_id) for
+/// one exec node row.
+fn node_row(
+    db: &Connection,
+    instance_id: &str,
+    node_path: &str,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    db.query_row(
+        "SELECT status, locked_by, lease_expires_at, logical_operation_id FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path = ?2",
+        params![instance_id, node_path],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap_or_else(|e| panic!("no workflow_exec_nodes row for {instance_id}/{node_path}: {e}"))
+}
+
+/// Seed helper — expire a running exec node's lease (the 300 s
+/// stand-in for nodes, mirroring expire_step_lease for flat steps).
+fn expire_node_lease(db: &Connection, instance_id: &str, node_path: &str) {
+    let n = db
+        .execute(
+            "UPDATE workflow_exec_nodes SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?1 AND node_path = ?2 AND status = 'running'",
+            params![instance_id, node_path],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "expected exactly one running node to expire");
+}
+
 fn instance_count(db: &Connection) -> i64 {
     db.query_row("SELECT COUNT(*) FROM workflow_instances", [], |r| r.get(0))
         .unwrap()
@@ -529,6 +581,9 @@ fn kill_before_lock_leaves_pending_and_relocks() {
         assert_eq!(locked_by, None, "no owner may hold the lock");
         assert_eq!(lease, None, "no lease may be held");
         assert_eq!(attempt, 0, "no attempt may have started");
+        // W4: the restarted engine must be able to own the instance
+        // (its lease is expired, standing in for 300 s passing).
+        expire_instance_lease(&db, &id);
         id
     };
     // Restart disarmed: re-advance must lock normally and complete
@@ -558,9 +613,11 @@ fn kill_before_lock_leaves_pending_and_relocks() {
 #[test]
 fn kill_after_lock_before_dispatch_marks_state_check_not_blind_retry() {
     // K2 / Gate 2 C2 / D4 (R-1 shape): kill after the lock tx
-    // commits, before the external request is sent. Today recovery
-    // marks the step `state-check`; the `uncertain` branch for
-    // external-effect actions lands with the v25 schema in W4.
+    // commits, before the external request is sent. Recovery marks
+    // the step `state-check` — never a blind re-execute. The
+    // `uncertain` branch is interpreter-only (a relay node with a
+    // job row; see `kill_during_relay_dispatch_marks_uncertain`):
+    // this flat local step stays `state-check`.
     let mut rpc = Rpc::new_with_extra_env(
         vec![(
             "MOLECULE_TEST_CRASH_POINT".to_string(),
@@ -595,7 +652,11 @@ fn kill_after_lock_before_dispatch_marks_state_check_not_blind_retry() {
             status, "running",
             "lock tx must have committed before the kill"
         );
-        assert_eq!(locked_by.as_deref(), Some("system:workflow"));
+        assert_eq!(
+            locked_by,
+            instance_owner_token(&db, &id),
+            "the lock holder must be the engine that owns the instance (W4 owner token)"
+        );
         assert!(lease.is_some(), "the lock must hold a lease");
         assert_eq!(attempt, 1);
         assert_eq!(
@@ -605,6 +666,7 @@ fn kill_after_lock_before_dispatch_marks_state_check_not_blind_retry() {
         );
         // Stand in for 300 s passing (lease seeding, engine stopped).
         expire_step_lease(&db, &id);
+        expire_instance_lease(&db, &id);
         id
     };
     // Restart: recovery expires the stale lease and marks the step
@@ -625,7 +687,7 @@ fn kill_after_lock_before_dispatch_marks_state_check_not_blind_retry() {
     let (status, locked_by, lease, attempt) = step_row(&db, &instance_id, "notify-1");
     assert_eq!(
         status, "state-check",
-        "uncertain step must be state-checked (uncertain lands in W4)"
+        "the crashed step must be state-checked, never blindly retried"
     );
     assert_eq!(locked_by, None, "the stale lock must be cleared on reclaim");
     assert_eq!(lease, None);
@@ -657,9 +719,9 @@ fn kill_after_effect_before_outcome_tx_marks_state_check() {
     // K4 / Gate 2 C4 / D6 (R-3 shape): kill after the action
     // returned Completed, before the outcome tx opens. The effect
     // (notification events) is durable, the step outcome is not —
-    // the case reconciliation exists for. Today recovery marks the
-    // step `state-check`; the `uncertain` branch lands with the
-    // v25 schema in W4.
+    // the case reconciliation exists for. Recovery marks the step
+    // `state-check` (flat local step; `uncertain` is interpreter
+    // relay-node only — see `kill_during_relay_dispatch_marks_uncertain`).
     let mut rpc = Rpc::new_with_extra_env(
         vec![(
             "MOLECULE_TEST_CRASH_POINT".to_string(),
@@ -692,7 +754,11 @@ fn kill_after_effect_before_outcome_tx_marks_state_check() {
             status, "running",
             "no outcome tx may have committed before the kill"
         );
-        assert_eq!(locked_by.as_deref(), Some("system:workflow"));
+        assert_eq!(
+            locked_by,
+            instance_owner_token(&db, &id),
+            "the lock holder must be the engine that owns the instance (W4 owner token)"
+        );
         assert!(lease.is_some());
         assert_eq!(attempt, 1);
         assert_eq!(
@@ -709,6 +775,7 @@ fn kill_after_effect_before_outcome_tx_marks_state_check() {
         );
         // Stand in for 300 s passing (lease seeding, engine stopped).
         expire_step_lease(&db, &id);
+        expire_instance_lease(&db, &id);
         id
     };
     rpc.set_crash_points(None);
@@ -718,7 +785,7 @@ fn kill_after_effect_before_outcome_tx_marks_state_check() {
     let (status, locked_by, _, _) = step_row(&db, &instance_id, "notify-1");
     assert_eq!(
         status, "state-check",
-        "uncertain step must be state-checked (uncertain lands in W4)"
+        "the crashed step must be state-checked, never blindly retried"
     );
     assert_eq!(locked_by, None);
     drop(db);
@@ -731,12 +798,13 @@ fn kill_after_effect_before_outcome_tx_marks_state_check() {
 
 #[test]
 fn kill_mid_outcome_tx_rolls_back_node_row_and_outbox() {
-    // K5 / R-4 shape (node-row + outbox halves only): kill INSIDE
-    // the outcome tx, after the node-row UPDATE, before the
-    // outbox-event insert. The tx must roll back as a unit — the
-    // step must NOT be completed and no outcome event may exist.
-    // The audit half is a W4 follow-up (OD-19: audit still sits
-    // outside the outcome tx today, so it cannot be asserted here).
+    // K5 / R-4 shape (node-row + outbox + audit): kill INSIDE the
+    // outcome tx, after the node-row UPDATE, before the outbox-event
+    // insert. The tx must roll back as a unit — the step must NOT be
+    // completed, no outcome event may exist, and (W4 / OD-19) no
+    // `workflow.step.completed` audit row may exist either: the
+    // audit row is inside the outcome tx, so a kill at K5 rolls it
+    // back with the transition.
     let mut rpc = Rpc::new_with_extra_env(
         vec![(
             "MOLECULE_TEST_CRASH_POINT".to_string(),
@@ -784,6 +852,7 @@ fn kill_mid_outcome_tx_rolls_back_node_row_and_outbox() {
         );
         // Stand in for 300 s passing (lease seeding, engine stopped).
         expire_step_lease(&db, &id);
+        expire_instance_lease(&db, &id);
         id
     };
     // Restart: recovery classifies the rolled-back step state-check
@@ -795,6 +864,19 @@ fn kill_mid_outcome_tx_rolls_back_node_row_and_outbox() {
     let (status, locked_by, _, _) = step_row(&db, &instance_id, "notify-1");
     assert_eq!(status, "state-check");
     assert_eq!(locked_by, None);
+    // W4 (OD-19): the outcome audit row is inside the outcome tx,
+    // so the kill must have rolled it back too.
+    let audit_n: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE resource = ?1 AND action = 'workflow.step.completed'",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        audit_n, 0,
+        "no workflow.step.completed audit row may survive a kill inside the outcome tx"
+    );
     drop(db);
     let (code, _) = rpc.err(
         "workflow.advance",
@@ -854,6 +936,10 @@ fn kill_after_outcome_commit_advances_without_reexecution() {
             0,
             "step 2 must not have started"
         );
+        // W4: the restarted engine must be able to own the instance
+        // for the resume advance (its lease is expired, standing in
+        // for 300 s passing).
+        expire_instance_lease(&db, &id);
         id
     };
     // Restart disarmed: resume must run step 2 and complete the
@@ -986,11 +1072,15 @@ fn kill_during_relay_dispatch_marks_state_check() {
     // K3 / Gate 2 C3 / D5 (R-2 shape): kill during the external
     // request. The fake worker accepts the first dispatch then stays
     // silent past the 20 s ack timeout, giving a long in-flight
-    // window with no engine hook needed. Today recovery marks the
-    // step `state-check`; the `uncertain` branch lands with the
-    // v25 schema in W4. The job must never be re-dispatched.
-    let log =
-        std::env::temp_dir().join(format!("molecule-kill-dispatch-log-{}", std::process::id()));
+    // window with no engine hook needed. Recovery marks the step
+    // `state-check` — this is a FLAT step, so it stays `state-check`
+    // even in W4 (`uncertain` is interpreter relay-node only; see
+    // `kill_during_relay_dispatch_marks_uncertain`). The job must
+    // never be re-dispatched.
+    let log = std::env::temp_dir().join(format!(
+        "molecule-kill-dispatch-log-{}-flat",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&log);
     let mut rpc = Rpc::new_with_extra_env(
         vec![
@@ -1064,6 +1154,7 @@ fn kill_during_relay_dispatch_marks_state_check() {
         );
         // Stand in for 300 s passing (lease seeding, engine stopped).
         expire_step_lease(&db, &id);
+        expire_instance_lease(&db, &id);
         id
     };
     // Restart: recovery marks the step state-check; the job is
@@ -1075,7 +1166,7 @@ fn kill_during_relay_dispatch_marks_state_check() {
     let (status, locked_by, _, _) = step_row(&db, &instance_id, "submit-relay-job");
     assert_eq!(
         status, "state-check",
-        "uncertain step must be state-checked (uncertain lands in W4)"
+        "a flat relay step stays state-check (uncertain is interpreter-only)"
     );
     assert_eq!(locked_by, None, "the stale lock must be cleared on reclaim");
     drop(db);
@@ -1095,4 +1186,448 @@ fn kill_during_relay_dispatch_marks_state_check() {
         "the relay job must have been dispatched exactly once, never re-dispatched: {lines}"
     );
     let _ = std::fs::remove_file(&log);
+}
+
+// ---------------------------------------------------------------------------
+// W4 — `uncertain` classification (live dispatch, interpreter)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_during_relay_dispatch_marks_uncertain() {
+    // K3-interp / Gate 2 C3 / D5 (R-2 shape) in W4: kill during the
+    // external request of an INTERPRETER relay leaf (a control
+    // condition wrapping the relay step). The fake worker accepts
+    // the first dispatch then stays silent past the 20 s ack
+    // timeout. Recovery must mark the node `uncertain` — dispatch
+    // reached the adapter (a relay_jobs row exists for the node's
+    // logical operation id), so the effect is unknown and is never
+    // blindly re-executed. The job's logical_operation_id is the
+    // population proof for W4's relay threading.
+    let log = std::env::temp_dir().join(format!(
+        "molecule-kill-dispatch-log-{}-interp",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log);
+    let mut rpc = Rpc::new_with_extra_env(
+        vec![
+            (
+                "FAKE_WORKER_SILENT_FIRST_DISPATCH".to_string(),
+                "1".to_string(),
+            ),
+            ("FAKE_WORKER_SILENT_SECONDS".to_string(), "25".to_string()),
+            (
+                "FAKE_WORKER_DISPATCH_LOG".to_string(),
+                log.to_string_lossy().into_owned(),
+            ),
+        ],
+        true,
+    );
+    let (admin, op, appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-kill-k3i", "10.0.99.91");
+    let ch = rpc.ok("itsm.change.create", full_change_params(&op, &lab.ci_id));
+    let ch = request_and_approve(&mut rpc, &op, &appr, &ch);
+    let expires =
+        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    rpc.ok(
+        "workflow.definition.create",
+        json!({
+            "sessionId": admin,
+            "id": "wf-kill-k3i",
+            "name": "Relay step kill test (interpreter)",
+            "trigger": {"eventType": "itsm.change.approved", "condition": null},
+            "steps": [
+                {"key": "gate", "type": "control.condition",
+                 "condition": {"field": "inputs.ok", "op": "==", "value": true},
+                 "then": [
+                    {"key": "submit-relay-job", "type": "relay.job.submit", "params": {"capability": "inventory.collect", "ciId": lab.ci_id}, "maxAttempts": 1}
+                 ],
+                 "else": []}
+            ]
+        }),
+    );
+    let relay_path = "steps.gate.then.steps.submit-relay-job";
+    rpc.send(
+        "workflow.start",
+        json!({"sessionId": admin, "definitionId": "wf-kill-k3i", "triggerEventId": "evt-kill-k3i-1",
+               "input": {"ok": true},
+               "delegation": {"executor": "admin", "changeId": ch["id"], "expiresAt": expires}}),
+    );
+    let job_id = rpc.wait_relay_in_flight();
+    rpc.kill();
+    // Durable state at the kill: the node is running (lock
+    // committed) and the relay job is non-terminal — the effect was
+    // dispatched exactly once and its outcome is unknown.
+    let instance_id = {
+        let db = rpc.db();
+        let id: String = db
+            .query_row(
+                "SELECT id FROM workflow_instances WHERE definition_id = 'wf-kill-k3i'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (status, locked_by, lease, logical_id) = node_row(&db, &id, relay_path);
+        assert_eq!(status, "running");
+        assert_eq!(
+            locked_by,
+            instance_owner_token(&db, &id),
+            "the lock holder must be the engine that owns the instance (W4 owner token)"
+        );
+        assert!(lease.is_some());
+        let logical_id = logical_id.expect("the leaf lock must mint a logical operation id");
+        // W4 population proof: the job row carries the node's id.
+        let job_logical_id: Option<String> = db
+            .query_row(
+                "SELECT logical_operation_id FROM relay_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            job_logical_id.as_deref(),
+            Some(logical_id.as_str()),
+            "relay_jobs.logical_operation_id must be the dispatching node's id"
+        );
+        let job_status: String = db
+            .query_row(
+                "SELECT status FROM relay_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            ["dispatched", "acknowledged", "running"].contains(&job_status.as_str()),
+            "relay job must be non-terminal at the kill, got {job_status}"
+        );
+        assert_eq!(
+            instance_outbox_count(&db, &id, "molecule.workflow.step_completed"),
+            0,
+            "no outcome event may exist yet"
+        );
+        // Stand in for 300 s passing (lease seeding, engine stopped).
+        expire_node_lease(&db, &id, relay_path);
+        expire_instance_lease(&db, &id);
+        id
+    };
+    // Restart: recovery marks the node `uncertain`; the job is
+    // never re-dispatched (the dispatch log still shows exactly
+    // one dispatch for the job id).
+    rpc.restart();
+    let admin = rpc.login_as("admin");
+    let db = rpc.db();
+    let (status, locked_by, lease, _) = node_row(&db, &instance_id, relay_path);
+    assert_eq!(
+        status, "uncertain",
+        "a relay node with a job row must be uncertain, not state-check"
+    );
+    assert_eq!(locked_by, None, "the stale lock must be cleared on reclaim");
+    assert_eq!(lease, None);
+    // The condition container is never quarantined — it holds no
+    // lease and is re-derived from its children on resume.
+    let (container_status, _, _, _) = node_row(&db, &instance_id, "steps.gate");
+    assert!(
+        !matches!(container_status.as_str(), "state-check" | "uncertain"),
+        "a container must never be quarantined, got {container_status}"
+    );
+    // The snapshot records the uncertain node.
+    let state: String = db
+        .query_row(
+            "SELECT state_json FROM workflow_instances WHERE id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let state_v: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(
+        state_v["uncertainNodes"],
+        json!([relay_path]),
+        "the snapshot must record the uncertain node"
+    );
+    drop(db);
+    let (code, msg) = rpc.err(
+        "workflow.advance",
+        json!({"sessionId": admin, "instanceId": instance_id}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(
+        msg.contains("uncertain"),
+        "refusal must name the node state: {msg}"
+    );
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let dispatches: Vec<&str> = lines
+        .lines()
+        .filter(|l| l.split_once(' ').map(|(j, _)| j == job_id).unwrap_or(false))
+        .collect();
+    assert_eq!(
+        dispatches.len(),
+        1,
+        "the relay job must have been dispatched exactly once, never re-dispatched: {lines}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+// ---------------------------------------------------------------------------
+// W4 — K7 mid-compensation, K8 mid-recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_mid_compensation_never_reruns() {
+    // K7 / Gate 1 D12: kill INSIDE compensation, after the first
+    // compensation step. The instance must be limbo-completed by
+    // recovery (failed, compensation pending) — never resumed into
+    // a second compensation run — and the second compensation step
+    // must never have run. Per-step "completed compensation steps
+    // never re-run" proof needs W5's compensation node rows; what
+    // is proven here is the whole-run shape: one
+    // compensation_started, comp step 1's effect only, no
+    // compensation_completed.
+    let mut rpc = Rpc::new_with_extra_env(
+        vec![(
+            "MOLECULE_TEST_CRASH_POINT".to_string(),
+            "mid-compensation".to_string(),
+        )],
+        false,
+    );
+    let admin = rpc.first_admin();
+    rpc.ok(
+        "workflow.definition.create",
+        json!({
+            "sessionId": admin,
+            "id": "wf-kill-k7",
+            "name": "Mid-compensation kill test",
+            "trigger": {"eventType": "itsm.incident.created", "condition": null},
+            "steps": {"steps": [
+                {"key": "bad", "type": "automation.render", "params": {}, "maxAttempts": 1}
+            ], "compensation": [
+                {"key": "comp-1", "type": "notification.send", "params": {"to": ["admin"], "title": "Kill test comp 1", "body": "Compensation step 1."}},
+                {"key": "comp-2", "type": "notification.send", "params": {"to": ["admin"], "title": "Kill test comp 2", "body": "Compensation step 2."}}
+            ]}
+        }),
+    );
+    rpc.send(
+        "workflow.start",
+        json!({"sessionId": admin, "definitionId": "wf-kill-k7", "triggerEventId": "evt-kill-k7-1"}),
+    );
+    rpc.wait_marker("mid-compensation");
+    rpc.kill();
+    // Durable state at the kill: the main step failed, compensation
+    // started once, comp step 1 ran, comp step 2 never started, and
+    // the instance is still `running` (fail_instance crashed
+    // mid-compensation, before the terminal transition).
+    let instance_id = {
+        let db = rpc.db();
+        let id: String = db
+            .query_row(
+                "SELECT id FROM workflow_instances WHERE definition_id = 'wf-kill-k7'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instance_status(&db, &id), "running");
+        let (status, _, _, _) = step_row(&db, &id, "bad");
+        assert_eq!(status, "failed");
+        assert_eq!(
+            instance_outbox_count(&db, &id, "molecule.workflow.compensation_started"),
+            1,
+            "compensation must have started exactly once"
+        );
+        assert_eq!(
+            instance_outbox_count(&db, &id, "molecule.workflow.compensation_completed"),
+            0,
+            "compensation must not have completed before the kill"
+        );
+        let sent: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'itsm.notification.sent'",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent, 1, "only the first compensation step may have run");
+        let comp2: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'itsm.notification.sent' AND payload_json LIKE '%Kill test comp 2%'",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(comp2, 0, "the second compensation step must never have run");
+        // Stand in for 300 s passing (lease seeding, engine stopped).
+        expire_instance_lease(&db, &id);
+        id
+    };
+    // Restart disarmed: recovery limbo-completes the instance
+    // (failed, compensation pending) — it does NOT re-run
+    // compensation.
+    rpc.set_crash_points(None);
+    rpc.restart();
+    let _ = rpc.login_as("admin");
+    let db = rpc.db();
+    assert_eq!(
+        instance_status(&db, &instance_id),
+        "failed",
+        "limbo must complete the instance as failed"
+    );
+    let phase: String = db
+        .query_row(
+            "SELECT compensation_phase FROM workflow_instances WHERE id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        phase, "pending",
+        "limbo completion leaves compensation pending (W7 resumes it)"
+    );
+    assert_eq!(
+        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation_started"),
+        1,
+        "recovery must not start compensation a second time"
+    );
+    let sent: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'itsm.notification.sent'",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sent, 1,
+        "no compensation step may run on recovery (comp step 2 still never ran)"
+    );
+    // A second restart is a no-op for the instance.
+    drop(db);
+    rpc.restart();
+    let db = rpc.db();
+    assert_eq!(
+        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation_started"),
+        1,
+        "a second recovery must not re-run compensation either"
+    );
+    assert_eq!(instance_status(&db, &instance_id), "failed");
+}
+
+#[test]
+fn kill_mid_recovery_leaves_no_half_recovered_instance() {
+    // K8 / Gate 1 D17: kill DURING startup recovery, between
+    // per-instance SAVEPOINTs. Each instance's recovery is one
+    // savepoint, so the kill can only land between instances —
+    // never inside one. Two stale instances: the first is fully
+    // recovered before the hook fires, the second is untouched.
+    // The next restart recovers the second and is a no-op for the
+    // first (exactly one resumed_after_restart event per instance).
+    let mut rpc = Rpc::new_with_extra_env(vec![], false);
+    let admin = rpc.first_admin();
+    for (def_id, trigger) in [
+        ("wf-kill-k8a", "evt-kill-k8a-1"),
+        ("wf-kill-k8b", "evt-kill-k8b-1"),
+    ] {
+        rpc.ok(
+            "workflow.definition.create",
+            notify_definition(&admin, def_id, 1),
+        );
+        rpc.ok(
+            "workflow.start",
+            json!({"sessionId": admin, "definitionId": def_id, "triggerEventId": trigger}),
+        );
+    }
+    rpc.kill();
+    // Seed the crash state (engine stopped): both steps back to
+    // `running` with expired leases, both instances back to
+    // `running` with expired instance leases.
+    let (id_a, id_b) = {
+        let db = rpc.db();
+        let ids: Vec<String> = ["wf-kill-k8a", "wf-kill-k8b"]
+            .iter()
+            .map(|def_id| {
+                db.query_row(
+                    "SELECT id FROM workflow_instances WHERE definition_id = ?1",
+                    params![def_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .collect();
+        for id in &ids {
+            let token = instance_owner_token(&db, id).unwrap();
+            db.execute(
+                "UPDATE workflow_steps SET status = 'running', attempt = 1, locked_by = ?1, lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?2 AND step_key = 'notify-1'",
+                params![token, id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE workflow_instances SET status = 'running' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            expire_instance_lease(&db, id);
+        }
+        (ids[0].clone(), ids[1].clone())
+    };
+    // Restart with mid-recovery armed: recovery commits instance
+    // A's savepoint, then pauses at the hook. Kill it there.
+    rpc.set_crash_points(Some("mid-recovery"));
+    rpc.restart();
+    rpc.wait_marker("mid-recovery");
+    rpc.kill();
+    // At the kill, exactly one instance is fully recovered (its
+    // savepoint committed before the hook fired) and the other is
+    // untouched. Which one is first is ORDER BY created_at — the
+    // two share a second sometimes — so the assertion is
+    // order-agnostic: one state-check, one still running, one
+    // recovery event total.
+    {
+        let db = rpc.db();
+        let mut recovered = 0;
+        let mut untouched = 0;
+        for id in [&id_a, &id_b] {
+            let (status, _, _, _) = step_row(&db, id, "notify-1");
+            match status.as_str() {
+                "state-check" => recovered += 1,
+                "running" => untouched += 1,
+                other => panic!("unexpected step status after mid-recovery kill: {other}"),
+            }
+        }
+        assert_eq!(
+            (recovered, untouched),
+            (1, 1),
+            "exactly one instance must be recovered and one untouched at the kill"
+        );
+        let events: i64 = [&id_a, &id_b]
+            .iter()
+            .map(|id| instance_outbox_count(&db, id, "molecule.workflow.resumed_after_restart"))
+            .sum();
+        assert_eq!(
+            events, 1,
+            "exactly one recovery event total at the kill (the committed savepoint)"
+        );
+    }
+    // Restart disarmed: recovery finishes B and is a no-op for A.
+    rpc.set_crash_points(None);
+    rpc.restart();
+    let _ = rpc.login_as("admin");
+    let db = rpc.db();
+    for (id, label) in [(&id_a, "first"), (&id_b, "second")] {
+        let (status, _, _, _) = step_row(&db, id, "notify-1");
+        assert_eq!(
+            status, "state-check",
+            "the {label} instance must be state-check"
+        );
+        assert_eq!(
+            instance_outbox_count(&db, id, "molecule.workflow.resumed_after_restart"),
+            1,
+            "exactly one recovery event for the {label} instance (no duplicates)"
+        );
+    }
+    // A further restart is a no-op for both.
+    drop(db);
+    rpc.restart();
+    let db = rpc.db();
+    for id in [&id_a, &id_b] {
+        assert_eq!(
+            instance_outbox_count(&db, id, "molecule.workflow.resumed_after_restart"),
+            1,
+            "a second recovery must emit no new event"
+        );
+    }
 }

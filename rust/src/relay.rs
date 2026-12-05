@@ -2803,6 +2803,13 @@ pub(crate) struct SubmitRequest {
     pub(crate) workflow_instance_id: Option<String>,
     pub(crate) step_ref: Option<String>,
     pub(crate) idempotency_key: Option<String>,
+    /// Automation Studio Phase 2 W4: the workflow exec node's
+    /// logical operation id (`wf-node:<instance>:<node_path>`),
+    /// recorded on the job row so restart recovery (and Gate 2
+    /// reconciliation, W7) can join a job back to the node that
+    /// dispatched it. `None` for direct submits and flat-path steps
+    /// (no exec node exists there).
+    pub(crate) logical_operation_id: Option<String>,
     pub(crate) expires_at: Option<String>,
     /// Step 17: the pack version id, sent as the envelope's
     /// `planRef` (non-null; the worker rejects a null planRef for
@@ -4421,14 +4428,15 @@ pub(crate) fn submit_job_inner(
     let change_o = req.change_id.clone();
     let instance_o = req.workflow_instance_id.clone();
     let step_o = req.step_ref.clone();
+    let logical_op_o = req.logical_operation_id.clone();
     let nonce_o = nonce.clone();
     let expires_o = expires_at.clone();
     in_tx(engine, |engine| {
         engine
             .conn
             .execute(
-                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, change_id, workflow_instance_id, step_ref, status, nonce, expires_at, credential_id, authorized_by, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'created', ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
-                params![job_id_o, key_o, cap_o, ci_o, target_json, group_o, change_o, instance_o, step_o, nonce_o, expires_o, resolved[0].credential_id, actor_o.username.clone(), actor_o.username, now]
+                "INSERT INTO relay_jobs(id, idempotency_key, capability, ci_id, target_ci_ids_json, group_id, change_id, workflow_instance_id, step_ref, logical_operation_id, status, nonce, expires_at, credential_id, authorized_by, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'created', ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                params![job_id_o, key_o, cap_o, ci_o, target_json, group_o, change_o, instance_o, step_o, logical_op_o, nonce_o, expires_o, resolved[0].credential_id, actor_o.username.clone(), actor_o.username, now]
             )
             .map_err(ApiError::from)?;
         // Existence check: the job must be readable back in the
@@ -4778,6 +4786,7 @@ pub(crate) fn submit_for_workflow(
     change_id: &str,
     params: &Value,
     executor: &SessionCtx,
+    logical_operation_id: Option<&str>,
 ) -> Result<Value, ApiError> {
     let capability = p_opt_str(params, "capability").unwrap_or("").to_string();
     if capability.is_empty() {
@@ -4826,11 +4835,32 @@ pub(crate) fn submit_for_workflow(
             workflow_instance_id: Some(instance.id.clone()),
             step_ref: p_opt_str(params, "stepRef").map(|s| s.to_string()),
             idempotency_key: p_opt_str(params, "idempotencyKey").map(|s| s.to_string()),
+            logical_operation_id: logical_operation_id.map(|s| s.to_string()),
             expires_at: p_opt_str(params, "expiresAt").map(|s| s.to_string()),
             plan_ref: None,
             precheck: None,
         },
     )
+}
+
+/// Automation Studio Phase 2 W4: does a relay job exist for this
+/// logical operation id? Restart recovery uses it to tell a relay
+/// node whose dispatch reached the adapter (job exists → the effect
+/// is unknown → `uncertain`) from one killed before dispatch (no
+/// job → no effect → `state-check`). The job row is created before
+/// the worker is invoked, so absence proves dispatch never happened.
+pub(crate) fn job_exists_for_logical_operation(
+    conn: &Connection,
+    logical_operation_id: &str,
+) -> Result<bool, ApiError> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM relay_jobs WHERE logical_operation_id = ?1",
+            params![logical_operation_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(n > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -5118,6 +5148,7 @@ pub fn rpc_job_submit(engine: &Engine, params: &Value) -> Result<Value, ApiError
             workflow_instance_id,
             step_ref: p_opt(params, "stepRef"),
             idempotency_key: p_opt(params, "idempotencyKey"),
+            logical_operation_id: None,
             expires_at: p_opt(params, "expiresAt"),
             plan_ref: None,
             precheck: None,

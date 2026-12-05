@@ -3261,6 +3261,10 @@ pub(crate) fn run_pack_phase(
             workflow_instance_id: None,
             step_ref: Some(phase.to_string()),
             idempotency_key: None,
+            // W4: a checks-driven precheck job is not a workflow
+            // exec-node dispatch, so it carries no logical
+            // operation id.
+            logical_operation_id: None,
             expires_at: None,
             plan_ref: Some(version.id.clone()),
             precheck: Some(precheck_payload),
