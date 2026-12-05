@@ -900,10 +900,21 @@ fn validate_step(
             "Workflow {where_in} step '{key}' uses '{CONTROL_WAIT_APPROVAL}', which is refused at validation (P-C / OD-10): the Automation Studio Phase 2 interpreter has no approval step; use the ITSM approval actions (itsm.change.requestApproval) instead"
         )));
     }
+    // W3 (Gate 2 NB-1): a Relay step runs at most once — its
+    // default maxAttempts is 1, not the generic 3 ("maxAttempts 1
+    // (the default)"). An explicit maxAttempts > 1 is refused
+    // later by validate_retry_scopes; without this default every
+    // Relay step that omits maxAttempts would be refused.
     let max_attempts = obj
         .get("maxAttempts")
         .and_then(|v| v.as_i64())
-        .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        .unwrap_or_else(|| {
+            if action_type == "relay.job.submit" {
+                1
+            } else {
+                DEFAULT_MAX_ATTEMPTS
+            }
+        });
     if !(1..=10).contains(&max_attempts) {
         return Err(ApiError::validation(format!(
             "Workflow step '{key}' maxAttempts must be 1-10 (got {max_attempts})"
@@ -1767,6 +1778,348 @@ pub fn get_catalog(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     load_catalogue(&engine.conn)
 }
 
+// ---------------------------------------------------------------------------
+// Retries + idempotency (Automation Studio Phase 2 W3, Gate 2)
+// ---------------------------------------------------------------------------
+
+/// Actions whose effects are local engine transactions only: a
+/// failure proves no external effect (the local transaction rolled
+/// back), so the step-level retry loop applies to them, and a
+/// loop/parallel body may re-execute them safely — the ITSM state
+/// machine guards each transition. Gate 2 §2.2: local-only actions
+/// declare neither idempotency nor reconciliation support because
+/// uncertainty is resolved by inspecting local state, not by
+/// querying an external system.
+fn action_is_local_only(action_type: &str) -> bool {
+    matches!(
+        action_type,
+        "sla.evaluate"
+            | "itsm.change.requestApproval"
+            | "itsm.change.schedule"
+            | "itsm.change.checkConflicts"
+            | "itsm.change.startPrecheck"
+            | "itsm.change.completePrecheck"
+    )
+}
+
+/// True when the action never dispatches an external effect, so the
+/// Gate 2 §2.4 refusal rule does not apply to it: local-only
+/// actions (see `action_is_local_only`) and waits, which park the
+/// node — no adapter is ever called for a wait step.
+fn action_never_dispatches_external_effect(action_type: &str) -> bool {
+    action_is_local_only(action_type)
+        || matches!(action_type, "wait.signal" | "wait.timer" | "wait.window")
+}
+
+/// The catalogue's `idempotencySupport` for one action type
+/// (`"logical-operation-id"` | `"none"`; absent = `"none"`, Gate 2
+/// §2.2). A definition validated against catalogue v1 (no such
+/// fields) is never assumed idempotent.
+fn catalogue_idempotency_support(catalogue: &Value, action_type: &str) -> &'static str {
+    let support = catalogue
+        .get("actions")
+        .and_then(|a| a.as_array())
+        .and_then(|actions| {
+            actions
+                .iter()
+                .find(|a| a.get("type").and_then(|t| t.as_str()) == Some(action_type))
+        })
+        .and_then(|entry| entry.get("idempotencySupport"))
+        .and_then(|v| v.as_str());
+    match support {
+        Some("logical-operation-id") => "logical-operation-id",
+        _ => "none",
+    }
+}
+
+/// True when the action's effect lives outside the engine AND the
+/// adapter does not dedupe by logical operation id (Gate 2 §2.4).
+/// In v1 no action declares `"logical-operation-id"` (the Relay
+/// seed declares `"none"` per NB-1 Option B; every other action
+/// omits the field, which also reads as `"none"`), so this is true
+/// for every external-effect action: `relay.job.submit` and
+/// `notification.send`.
+fn action_is_external_non_idempotent(catalogue: &Value, action_type: &str) -> bool {
+    !action_never_dispatches_external_effect(action_type)
+        && catalogue_idempotency_support(catalogue, action_type) == "none"
+}
+
+/// Gate 2 §2.4 + G2-OD-3 dispatch defence-in-depth: refuse to
+/// dispatch a non-idempotent external action in a re-execution
+/// scope, or on any attempt past the first. Returns the
+/// (error_code, message) refusal, or None when dispatch may
+/// proceed. The cheap conditions (attempt number, node path) are
+/// checked BEFORE the catalogue is loaded, so the common
+/// first-dispatch top-level path never parses the catalogue.
+/// `node_path` is None on the flat path (flat definitions contain
+/// no control steps, so only the attempt rule can fire there).
+fn dispatch_refusal_for(
+    conn: &Connection,
+    action_type: &str,
+    step_key: &str,
+    attempt_no: i64,
+    node_path: Option<&str>,
+) -> Result<Option<(String, String)>, ApiError> {
+    let in_loop = node_path
+        .map(|p| p.contains(".iterations["))
+        .unwrap_or(false);
+    let in_parallel = node_path.map(|p| p.contains(".branches.")).unwrap_or(false);
+    // NB-1 (DECIDED, R8): only Relay is refused in a re-execution
+    // scope outright — its worker has no durable dedup and its
+    // effect is a device change. Other "none" actions
+    // (notification.send) may execute once per loop iteration /
+    // parallel branch: each iteration/branch is a distinct logical
+    // node, so one effect per item is the intended effect, and
+    // re-execution of the same node is stopped by the attempt rule
+    // below. The cheap path still covers every first dispatch that
+    // is not a Relay step in a loop/parallel scope.
+    let is_relay = action_type == "relay.job.submit";
+    if attempt_no <= 1 && !(is_relay && (in_loop || in_parallel)) {
+        return Ok(None);
+    }
+    let catalogue = load_catalogue(conn)?;
+    if !action_is_external_non_idempotent(&catalogue, action_type) {
+        return Ok(None);
+    }
+    if is_relay && in_loop {
+        return Ok(Some((
+            "ADAPTER_NOT_RETRYABLE_IN_LOOP".to_string(),
+            format!("Workflow step '{step_key}' ({action_type}) uses a non-idempotent action (idempotencySupport 'none') inside control.loop: dispatch refused (Gate 2 §2.4, NB-1 Option B) — a loop body re-executes by construction and a non-idempotent effect inside it cannot be made safe"),
+        )));
+    }
+    if is_relay && in_parallel {
+        return Ok(Some((
+            "ADAPTER_NOT_RETRYABLE_IN_PARALLEL".to_string(),
+            format!("Workflow step '{step_key}' ({action_type}) uses a non-idempotent action (idempotencySupport 'none') inside control.parallel: dispatch refused (Gate 2 §2.4, NB-1 Option B) — a parallel branch re-executes by construction and a non-idempotent effect inside it cannot be made safe"),
+        )));
+    }
+    if attempt_no > 1 {
+        return Ok(Some((
+            "ADAPTER_NOT_RETRYABLE".to_string(),
+            format!("Workflow step '{step_key}' ({action_type}) uses a non-idempotent action (idempotencySupport 'none'): attempt {attempt_no} refused — a non-idempotent step is never auto-retried (Gate 2 §2.4)"),
+        )));
+    }
+    Ok(None)
+}
+
+/// Gate 2 §2.4 + NB-1 validation refusal (save path): walk the
+/// definition tree tracking re-execution scope and refuse
+/// relay.job.submit where it cannot be made safe. Runs over steps
+/// AND compensation, for canonical and legacy saves. No catalogue
+/// load is needed: the only action refused here is Relay, matched
+/// by action type (NB-1).
+fn validate_retry_scopes(steps: &[TreeNode], comp: &[TreeNode]) -> Result<(), ApiError> {
+    for n in steps.iter().chain(comp.iter()) {
+        validate_retry_scopes_node(n, false, false)?;
+    }
+    Ok(())
+}
+
+fn validate_retry_scopes_node(
+    node: &TreeNode,
+    in_loop: bool,
+    in_parallel: bool,
+) -> Result<(), ApiError> {
+    if node.is_control() {
+        match node.action_type.as_str() {
+            CONTROL_CONDITION => {
+                for child in node.then_nodes.iter().chain(node.else_nodes.iter()) {
+                    validate_retry_scopes_node(child, in_loop, in_parallel)?;
+                }
+            }
+            CONTROL_LOOP => {
+                for child in &node.loop_body {
+                    validate_retry_scopes_node(child, true, in_parallel)?;
+                }
+            }
+            CONTROL_PARALLEL => {
+                for (_, bnodes) in &node.branches {
+                    for child in bnodes {
+                        validate_retry_scopes_node(child, in_loop, true)?;
+                    }
+                }
+            }
+            _ => {} // control.set_variable has no children
+        }
+        return Ok(());
+    }
+    // NB-1 (DECIDED, R8): relay.job.submit declares
+    // idempotencySupport "none" — maxAttempts > 1 is refused
+    // anywhere. Only maxAttempts 1, top level or inside
+    // control.condition, is allowed for a Relay step in v1.
+    if node.action_type == "relay.job.submit" && node.max_attempts > 1 {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{}' (relay.job.submit) sets maxAttempts {}: refused (ADAPTER_NOT_RETRYABLE, Gate 2 NB-1 Option B) — the Relay adapter declares idempotencySupport 'none', so a Relay step runs at most once (maxAttempts 1, top level or inside control.condition only); a failed Relay step is resolved by the operator via workflow.checkStep, never auto-retried",
+            node.key, node.max_attempts
+        )));
+    }
+    // NB-1 (DECIDED, R8): only relay.job.submit is refused in a
+    // re-execution scope (loop iteration or parallel branch) — its
+    // worker has no durable dedup and its effect is a device
+    // change. Other "none" actions (notification.send) are allowed
+    // once per iteration/branch: each iteration/branch is a
+    // distinct logical node, so one effect per item is the intended
+    // effect, and re-execution of the same node is stopped by the
+    // dispatch refusal (attempt > 1), the non-retryable failure
+    // flags, and the 4C attestation on manual retry. Gate 2 §2.4's
+    // rationale preserves notification.send ("fire-and-forget ...
+    // keeps working"), and the W2 interpreter tests use it as the
+    // observable leaf in loops/parallel.
+    if node.action_type == "relay.job.submit" {
+        if in_loop {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{}' ({}) uses a non-idempotent action (idempotencySupport 'none') inside control.loop: refused (ADAPTER_NOT_RETRYABLE_IN_LOOP, Gate 2 §2.4, NB-1 Option B) — a loop body re-executes by construction and a non-idempotent effect inside it cannot be made safe",
+                node.key, node.action_type
+            )));
+        }
+        if in_parallel {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{}' ({}) uses a non-idempotent action (idempotencySupport 'none') inside control.parallel: refused (ADAPTER_NOT_RETRYABLE_IN_PARALLEL, Gate 2 §2.4, NB-1 Option B) — a parallel branch re-executes by construction and a non-idempotent effect inside it cannot be made safe",
+                node.key, node.action_type
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical hash of a resolved step request (Gate 2 §2.3 step 8):
+/// SHA-256 over the resolved params JSON. `serde_json::Value`
+/// serialises maps in sorted-key order, so the same resolved
+/// request always hashes the same way. A retry must present the
+/// same request under the same logical operation id — a different
+/// hash is refused with OPERATION_REQUEST_MISMATCH, never executed.
+/// (VireoNet's retry loop re-runs the same step with the same
+/// params; Molecule additionally enforces that the request did not
+/// change under the stable id.)
+fn request_hash(params: &Value) -> String {
+    crypto::sha256_hex(&params.to_string())
+}
+
+/// True when an RFC 3339 lease timestamp is still in the future.
+/// A missing or unparsable lease is not live (fail closed).
+fn lease_is_live(lease_expires_at: &Option<String>) -> bool {
+    lease_expires_at
+        .as_deref()
+        .and_then(parse_rfc3339)
+        .map(|t| chrono::Utc::now() < t)
+        .unwrap_or(false)
+}
+
+/// Record a terminal leaf-node failure (own tx): node row failed +
+/// step_failed event, plus the audit row. `attempt_no` is the
+/// attempt being recorded (the refused attempt number for the
+/// request-hash and dispatch refusals, where no execution happened
+/// and the row's stored attempt is left untouched). Used by the
+/// request-hash refusal, the dispatch refusal, and the ordinary
+/// terminal-failure arm of `exec_leaf_node`.
+fn record_leaf_node_failed(
+    engine: &Engine,
+    inst_now: &WorkflowInstance,
+    row: &mut ExecNode,
+    node: &TreeNode,
+    attempt_no: i64,
+    error_code: &str,
+    message: &str,
+) -> Result<OneOutcome, ApiError> {
+    crate::itsm::in_tx(engine, |engine| {
+        row.status = "failed".to_string();
+        row.locked_by = None;
+        row.lease_expires_at = None;
+        row.error_code = Some(error_code.to_string());
+        save_exec_node(&engine.conn, row)?;
+        emit_instance_event(
+            engine,
+            inst_now,
+            "molecule.workflow.step_failed",
+            json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.step.failed",
+        &inst_now.id,
+        "failed",
+        &format!(
+            "step '{}' attempt {attempt_no}: {error_code}: {message}",
+            node.key
+        ),
+    );
+    Ok(OneOutcome::Failed {
+        error_code: error_code.to_string(),
+        message: message.to_string(),
+    })
+}
+
+/// Record a terminal flat-step failure before dispatch (own tx for
+/// the row + event), audit it, then fail the instance. Used by the
+/// request-hash refusal and the dispatch refusal in
+/// `advance_instance` — the step never executed, so there is no
+/// backoff and no retry: the instance fails with the refusal code.
+fn fail_flat_step_before_dispatch(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    step_row_id: &str,
+    step: &StepDef,
+    error_code: &str,
+    message: &str,
+) -> Result<Value, ApiError> {
+    crate::itsm::in_tx(engine, |engine| {
+        engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'failed', locked_by = NULL, lease_expires_at = NULL, error_code = ?1 WHERE id = ?2",
+                params![error_code, step_row_id],
+            )
+            .map_err(ApiError::from)?;
+        emit_instance_event(
+            engine,
+            instance,
+            "molecule.workflow.step_failed",
+            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step.key, "actionType": step.action_type, "errorCode": error_code}),
+        )?;
+        Ok(())
+    })?;
+    let _ = engine.audit(
+        WORKFLOW_ACTOR_ID,
+        "workflow.step.failed",
+        &instance.id,
+        "failed",
+        &format!("step '{}': {error_code}: {message}", step.key),
+    );
+    fail_instance(engine, instance, error_code, message);
+    Ok(instance_json(&load_instance(&engine.conn, &instance.id)?))
+}
+
+/// Find a leaf step's action type by key, searching a tree
+/// (then/else branches, loop bodies, parallel branches) the same
+/// way `find_leaf_param` does. Used by `check_step` to establish
+/// which adapter a manual retry would re-execute.
+fn find_leaf_action_type(nodes: &[TreeNode], key: &str) -> Option<String> {
+    for node in nodes {
+        if node.key == key && !node.is_control() {
+            return Some(node.action_type.clone());
+        }
+        let children: Vec<&TreeNode> = node
+            .then_nodes
+            .iter()
+            .chain(node.else_nodes.iter())
+            .chain(node.loop_body.iter())
+            .collect();
+        for child in children {
+            if let Some(v) = find_leaf_action_type(std::slice::from_ref(child), key) {
+                return Some(v);
+            }
+        }
+        for (_, bnodes) in &node.branches {
+            if let Some(v) = find_leaf_action_type(bnodes, key) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 /// Build the stored `steps_json` + schema version for a
 /// create/update save (Automation Studio Phase 1).
 ///
@@ -1835,6 +2188,7 @@ fn build_stored_definition(
             let envelope_v = Value::Object(envelope);
             let (steps, comp) = validate_steps(&envelope_v, true)?;
             validate_action_versions(conn, &steps, &comp, true)?;
+            validate_retry_scopes(&steps, &comp)?;
             Ok((envelope_v.to_string(), CANONICAL_SCHEMA_VERSION))
         }
         Some(other) => Err(ApiError::validation(format!(
@@ -1843,6 +2197,7 @@ fn build_stored_definition(
         None => {
             let (steps, comp) = validate_steps(steps_json, false)?;
             validate_action_versions(conn, &steps, &comp, false)?;
+            validate_retry_scopes(&steps, &comp)?;
             let stored = json!({
                 "steps": steps.iter().map(step_def_json).collect::<Vec<_>>(),
                 "compensation": comp.iter().map(step_def_json).collect::<Vec<_>>(),
@@ -2488,6 +2843,19 @@ fn failed_from_api(e: ApiError) -> StepOutcome {
     }
 }
 
+/// A failure that must never auto-retry (Gate 2 §2.4): the error
+/// code/message from `failed_from_api`, with `retryable` forced
+/// false. Used for non-idempotent external actions, where the
+/// engine cannot prove a failure had no effect — a re-execution
+/// might repeat an effect that already landed.
+fn failed_never_retry(e: ApiError) -> StepOutcome {
+    let mut outcome = failed_from_api(e);
+    if let StepOutcome::Failed { retryable, .. } = &mut outcome {
+        *retryable = false;
+    }
+    outcome
+}
+
 /// Execute one step's action. Every action calls the EXISTING engine
 /// operation — never a back door. The workflow identity's permission
 /// is checked explicitly before each call; delegation-gated actions
@@ -2602,7 +2970,13 @@ fn execute_step_action(
                 );
                 match r {
                     Ok(_) => sent += 1,
-                    Err(e) => return failed_from_api(e),
+                    // W3 (Gate 2 §2.4): notification.send declares
+                    // idempotencySupport "none". An enqueue failure
+                    // part-way through the recipient list is a
+                    // partial effect (earlier recipients already got
+                    // the notification), so it is never auto-retried
+                    // — the operator re-runs the workflow instead.
+                    Err(e) => return failed_never_retry(e),
                 }
             }
             StepOutcome::Completed {
@@ -2729,10 +3103,19 @@ fn execute_step_action(
             //    instance (relay.rs `signal_workflow_instance`,
             //    called from finish_job) — never as a trigger hop.
             //    A failed job fails the step with the job's failure
-            //    code; only transient failures are retryable. NOTE:
-            //    the finished row's status is "closed" for BOTH
-            //    outcomes (finish_job always closes) — success is
-            //    "closed" with no failure code, not "completed".
+            //    code. W3 (Gate 2 §2.3/§2.4, NB-1): a Relay failure
+            //    is NEVER auto-retried — the adapter declares
+            //    idempotencySupport "none", so a dispatched job's
+            //    failure is not proven no-effect (the device command
+            //    may have partially applied; a submit error may
+            //    follow job creation). Only a proven no-effect
+            //    failure may auto-retry, and the Relay worker cannot
+            //    prove one, so every Relay failure is terminal for
+            //    the step; the operator resolves it via
+            //    workflow.checkStep. NOTE: the finished row's status
+            //    is "closed" for BOTH outcomes (finish_job always
+            //    closes) — success is "closed" with no failure code,
+            //    not "completed".
             match crate::relay::submit_for_workflow(engine, instance, &change_id, &params, &exec_ctx) {
                 Ok(job) => {
                     let job_id = job
@@ -2773,17 +3156,11 @@ fn execute_step_action(
                             message: format!(
                                 "relay job {job_id} ended {status} for change {change_id} ({failure_kind}/{code})"
                             ),
-                            retryable: matches!(
-                                code.as_str(),
-                                "NETMIKO_TIMEOUT"
-                                    | "WORKER_ERROR"
-                                    | "ACK_TIMEOUT"
-                                    | "WORKER_DIED"
-                            ),
+                            retryable: false,
                         }
                     }
                 }
-                Err(e) => failed_from_api(e),
+                Err(e) => failed_never_retry(e),
             }
         }
         "wait.signal" => {
@@ -4062,6 +4439,46 @@ fn exec_leaf_node(
     let resolved_params = resolve_value_interp(&step.params, &instance, ctx);
     let mut resolved_step = step.clone();
     resolved_step.params = resolved_params.clone();
+    // W3 (Gate 2 §2.3 step 8): a retry must present the same
+    // request under the same logical operation id. The first
+    // dispatch stored the resolved request in `input_ref`; a retry
+    // whose resolved request hashes differently is refused with
+    // OPERATION_REQUEST_MISMATCH — an id must never be reused for a
+    // different request. Rows with no stored request (pre-W3 rows)
+    // adopt the current request at lock time below.
+    if let Some(stored) = &row.input_ref {
+        if request_hash(&resolved_params) != crypto::sha256_hex(stored) {
+            let logical_id = row.logical_operation_id.clone().unwrap_or_default();
+            return record_leaf_node_failed(
+                engine,
+                &instance,
+                &mut row,
+                node,
+                attempt_no,
+                "OPERATION_REQUEST_MISMATCH",
+                &format!(
+                    "leaf '{}' retry presents a different request under the same logical operation id ({logical_id}): the resolved params changed since the first dispatch; refusing rather than reusing the id for a different request",
+                    node.key
+                ),
+            );
+        }
+    }
+    // W3 (Gate 2 §2.4 / G2-OD-3): dispatch defence-in-depth —
+    // refuse a non-idempotent external action on any attempt past
+    // the first, or inside a loop iteration / parallel branch.
+    // Validation refuses these definitions at save time; this is
+    // the backstop for definitions saved before W3.
+    if let Some((code, message)) = dispatch_refusal_for(
+        &engine.conn,
+        &node.action_type,
+        &node.key,
+        attempt_no,
+        Some(node_path),
+    )? {
+        return record_leaf_node_failed(
+            engine, &instance, &mut row, node, attempt_no, &code, &message,
+        );
+    }
     crash_point("before-lock-tx");
     crate::itsm::in_tx(engine, |engine| {
         row.status = "running".to_string();
@@ -4206,34 +4623,15 @@ fn exec_leaf_node(
                 );
                 return Ok(OneOutcome::Paused);
             }
-            crate::itsm::in_tx(engine, |engine| {
-                row.status = "failed".to_string();
-                row.locked_by = None;
-                row.lease_expires_at = None;
-                row.error_code = Some(error_code.clone());
-                save_exec_node(&engine.conn, &row)?;
-                emit_instance_event(
-                    engine,
-                    &inst_now,
-                    "molecule.workflow.step_failed",
-                    json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
-                )?;
-                Ok(())
-            })?;
-            let _ = engine.audit(
-                WORKFLOW_ACTOR_ID,
-                "workflow.step.failed",
-                &inst_now.id,
-                "failed",
-                &format!(
-                    "step '{}' attempt {attempt_no}: {error_code}: {message}",
-                    node.key
-                ),
-            );
-            Ok(OneOutcome::Failed {
-                error_code,
-                message,
-            })
+            record_leaf_node_failed(
+                engine,
+                &inst_now,
+                &mut row,
+                node,
+                attempt_no,
+                &error_code,
+                &message,
+            )
         }
     }
 }
@@ -4279,6 +4677,27 @@ fn advance_sequence_one(
                         "Workflow instance {} node '{node_path}' is in state-check after a restart: check it with workflow.checkStep before any retry (never a blind re-execute)",
                         ctx.instance_id
                     )));
+                }
+                "running" => {
+                    // W3 (Gate 2 §2.3): an in-progress node starts
+                    // no duplicate execution. A live lease means the
+                    // outcome may still arrive — wait. An expired
+                    // lease is fail-closed: the node needs recovery
+                    // classification before any retry, never a blind
+                    // re-execute. Control nodes fall through: a
+                    // `running` container re-derives its position
+                    // from its child rows on every entry and
+                    // dispatches nothing itself, so re-entering it
+                    // is safe.
+                    if !node.is_control() {
+                        if lease_is_live(&existing.lease_expires_at) {
+                            return Ok(OneOutcome::Waiting);
+                        }
+                        return Err(ApiError::validation(format!(
+                            "Workflow instance {} node '{node_path}' is 'running' with an expired lease after a restart: recovery must classify it before any retry (never a blind re-execute)",
+                            ctx.instance_id
+                        )));
+                    }
                 }
                 "failed" => {
                     // Retryable-with-backoff is handled inside
@@ -5096,9 +5515,21 @@ fn advance_instance_interp(
             Ok(instance_json(&load_instance(&engine.conn, instance_id)?))
         }
         OneOutcome::Waiting => {
-            // The waiting leaf already set the instance status to
-            // `waiting` (in exec_leaf_node / the container's waiting
-            // transition); return the current instance JSON.
+            // W3: the waiting leaf sets the instance status to
+            // `waiting` when it executes — but an already-waiting
+            // leaf returns Waiting without dispatching, while a
+            // retried leaf earlier in the same advance set the
+            // instance to `running`. Settle the status here (no
+            // event: the leaf did not transition in this call).
+            if instance.status != "waiting" {
+                set_instance_status(
+                    engine,
+                    &instance,
+                    "waiting",
+                    instance.current_step.as_deref(),
+                    false,
+                )?;
+            }
             Ok(instance_json(&load_instance(&engine.conn, instance_id)?))
         }
         OneOutcome::Paused => Ok(instance_json(&instance)),
@@ -5209,6 +5640,23 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                         r.step_key
                     )));
                 }
+                Some(r) if r.status == "running" => {
+                    // W3 (Gate 2 §2.3): an in-progress step starts
+                    // no duplicate execution. A live lease means the
+                    // step may still deliver its outcome — wait. An
+                    // expired lease is fail-closed: restart recovery
+                    // (Engine::open) classifies it state-check; an
+                    // expired lease seen here needs that
+                    // classification before any retry, never a blind
+                    // re-execute.
+                    if lease_is_live(&r.lease_expires_at) {
+                        return Ok(instance_json(&instance));
+                    }
+                    return Err(ApiError::validation(format!(
+                        "Workflow instance {instance_id} step '{}' is 'running' with an expired lease: restart recovery must classify it state-check before any retry (never a blind re-execute)",
+                        r.step_key
+                    )));
+                }
                 Some(r) if r.status == "failed" => {
                     // Retryable only when attempts remain AND the
                     // backoff has elapsed.
@@ -5265,14 +5713,57 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let idempotency_key = format!("wf-step:{instance_id}:{}:{attempt_no}", step.key);
         let inst_for_event = load_instance(&engine.conn, instance_id)?;
+        // Resolve the request now: the resolved params are stored
+        // as the step's `input_ref` at lock time, so a later retry
+        // can prove it presents the same request (W3, Gate 2 §2.3).
+        let resolved_params = resolve_step_params(step, &inst_for_event);
+        // W3 (Gate 2 §2.3 step 8): request-hash check — a retry
+        // must present the same request under the same logical
+        // operation. A different hash is refused, never executed.
+        // Rows with no stored request (pre-W3 rows) adopt the
+        // current request at lock time below.
+        if let Some(r) = next_row {
+            if let Some(stored) = &r.input_ref {
+                if request_hash(&resolved_params) != crypto::sha256_hex(stored) {
+                    return fail_flat_step_before_dispatch(
+                        engine,
+                        &inst_for_event,
+                        &step_row_id,
+                        step,
+                        "OPERATION_REQUEST_MISMATCH",
+                        &format!(
+                            "step '{}' retry presents a different request: the resolved params changed since the first dispatch; refusing rather than reusing the operation identity for a different request",
+                            step.key
+                        ),
+                    );
+                }
+            }
+        }
+        // W3 (Gate 2 §2.4 / G2-OD-3): dispatch defence-in-depth —
+        // refuse a non-idempotent external action on any attempt
+        // past the first. Validation refuses these definitions at
+        // save time; this is the backstop for definitions saved
+        // before W3.
+        if let Some((code, message)) =
+            dispatch_refusal_for(&engine.conn, &step.action_type, &step.key, attempt_no, None)?
+        {
+            return fail_flat_step_before_dispatch(
+                engine,
+                &inst_for_event,
+                &step_row_id,
+                step,
+                &code,
+                &message,
+            );
+        }
         // P-D (NB-3) K1: crash point before the lock tx (Gate 2 C1 / D3).
         crash_point("before-lock-tx");
         crate::itsm::in_tx(engine, |engine| {
             engine
                 .conn
                 .execute(
-                    "UPDATE workflow_steps SET status = 'running', attempt = ?1, idempotency_key = ?2, locked_by = ?3, lease_expires_at = ?4, error_code = NULL WHERE id = ?5",
-                    params![attempt_no, idempotency_key, WORKFLOW_ACTOR_ID, lease_until, step_row_id],
+                    "UPDATE workflow_steps SET status = 'running', attempt = ?1, idempotency_key = ?2, locked_by = ?3, lease_expires_at = ?4, input_ref = ?5, error_code = NULL WHERE id = ?6",
+                    params![attempt_no, idempotency_key, WORKFLOW_ACTOR_ID, lease_until, resolved_params.to_string(), step_row_id],
                 )
                 .map_err(ApiError::from)?;
             set_instance_status(engine, &inst_for_event, "running", Some(&step.key), false)?;
@@ -6989,6 +7480,42 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             row.status
         )));
     }
+    // W3 (Gate 2 §2.1/§4.2, 4C qualification): a manual retry keeps
+    // the same logical operation id, and duplicate-effect
+    // protection from that id applies ONLY where the adapter
+    // declares and implements logical-operation-ID dedup. For a step
+    // whose adapter declares idempotencySupport "none" (Relay,
+    // notification.send), a retry is a fresh execution of an effect
+    // that may already have landed, so it requires the operator's
+    // explicit attestation — a non-empty note stating the effect did
+    // not occur or is safe to repeat. The note is audited with the
+    // operator's identity below. (Exec-node checkStep resolution is
+    // W7's work; this rule applies to the flat-path checkStep that
+    // exists today.)
+    if outcome == "retry" {
+        let def = load_definition_version(
+            &engine.conn,
+            &instance.definition_id,
+            instance.definition_version,
+        )?;
+        let (trees, comp_trees) = parse_steps_json(&def.steps_json)?;
+        let action_type = trees
+            .iter()
+            .chain(comp_trees.iter())
+            .find_map(|n| find_leaf_action_type(std::slice::from_ref(n), &step_key))
+            .ok_or_else(|| {
+                ApiError::unknown(format!(
+                    "Step '{step_key}' is not in definition '{}' version {} (cannot establish its action type for the retry attestation check)",
+                    instance.definition_id, instance.definition_version
+                ))
+            })?;
+        let catalogue = load_catalogue(&engine.conn)?;
+        if action_is_external_non_idempotent(&catalogue, &action_type) && note.trim().is_empty() {
+            return Err(ApiError::validation(format!(
+                "workflow.checkStep retry of step '{step_key}' ({action_type}) requires operator attestation: the action declares idempotencySupport 'none', so a manual retry may repeat an effect that already landed — pass a non-empty note attesting the effect did not occur or is safe to repeat (Gate 2 §4.2, 4C qualification)"
+            )));
+        }
+    }
     match outcome.as_str() {
         "completed" => {
             crate::itsm::in_tx(engine, |engine| {
@@ -8479,5 +9006,573 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bad_instances, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // W3: retries + idempotency (Gate 2)
+    // ------------------------------------------------------------------
+
+    fn w3_relay_step(key: &str, max_attempts: i64) -> Value {
+        json!({"key": key, "type": "relay.job.submit", "params": {"capability": "inventory.collect"}, "maxAttempts": max_attempts})
+    }
+
+    fn w3_notify_step(key: &str) -> Value {
+        json!({"key": key, "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 3})
+    }
+
+    #[test]
+    fn w3_relay_max_attempts_refused_at_validation() {
+        let f = Fixture::new();
+        // NB-1 Option B: a Relay step runs at most once.
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w3-relay-retry",
+                    "itsm.incident.created",
+                    json!([w3_relay_step("r", 3)]),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
+        assert!(
+            err.message.contains("ADAPTER_NOT_RETRYABLE"),
+            "unexpected: {}",
+            err.message
+        );
+        // maxAttempts 1 saves fine (top level).
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-relay-ok",
+                "itsm.incident.created",
+                json!([w3_relay_step("r", 1)]),
+            ),
+        );
+    }
+
+    #[test]
+    fn w3_relay_in_loop_and_parallel_refused_at_validation() {
+        let f = Fixture::new();
+        // Relay inside a loop (any depth: nested in a condition).
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w3-relay-loop",
+                    "itsm.incident.created",
+                    json!([{"key": "c", "type": "control.condition", "condition": {"field": "inputs.ok", "op": "==", "value": true}, "then": [{"key": "loop1", "type": "control.loop", "items": ["a"], "body": [w3_relay_step("r", 1)]}]}]),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("ADAPTER_NOT_RETRYABLE_IN_LOOP"),
+            "unexpected: {}",
+            err.message
+        );
+        // Relay inside a parallel branch.
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w3-relay-par",
+                    "itsm.incident.created",
+                    json!([{"key": "par1", "type": "control.parallel", "branches": [{"key": "a", "steps": [w3_relay_step("r", 1)]}]}]),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("ADAPTER_NOT_RETRYABLE_IN_PARALLEL"),
+            "unexpected: {}",
+            err.message
+        );
+        // Relay inside a loop in COMPENSATION is refused too (the
+        // rule walks the whole definition).
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w3-relay-comp-loop",
+                    "itsm.incident.created",
+                    json!({"steps": [w3_notify_step("n")], "compensation": [{"key": "loop1", "type": "control.loop", "items": ["a"], "body": [w3_relay_step("r", 1)]}]}),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("ADAPTER_NOT_RETRYABLE_IN_LOOP"),
+            "unexpected: {}",
+            err.message
+        );
+        // NB-1 refuses only Relay in re-execution scopes:
+        // notification.send (also "none") inside a loop or a
+        // parallel branch SAVES — one effect per item/branch is the
+        // intended effect, and re-execution of the same node is
+        // stopped by the dispatch refusal (attempt > 1), the
+        // non-retryable failure flags, and the 4C attestation.
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-notify-loop-ok",
+                "itsm.incident.created",
+                json!([{"key": "loop1", "type": "control.loop", "items": ["a"], "body": [w3_notify_step("n")]}]),
+            ),
+        );
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-notify-par-ok",
+                "itsm.incident.created",
+                json!([{"key": "par1", "type": "control.parallel", "branches": [{"key": "a", "steps": [w3_notify_step("n")]}]}]),
+            ),
+        );
+    }
+
+    #[test]
+    fn w3_retry_scope_positive_controls() {
+        let f = Fixture::new();
+        // Non-idempotent actions are fine at top level and inside
+        // control.condition (not a re-execution scope).
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-ok-cond",
+                "itsm.incident.created",
+                json!([
+                    w3_notify_step("n"),
+                    {"key": "c", "type": "control.condition", "condition": {"field": "inputs.ok", "op": "==", "value": true}, "then": [w3_relay_step("r", 1)], "else": []},
+                ]),
+            ),
+        );
+        // Local-only actions (itsm.change.*) may run inside a loop:
+        // their effects are local transactions (Gate 2 §2.2).
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-ok-local-loop",
+                "itsm.incident.created",
+                json!([{"key": "loop1", "type": "control.loop", "items": ["a"], "body": [{"key": "c", "type": "itsm.change.checkConflicts", "params": {"changeId": "chg-x"}, "maxAttempts": 3}]}]),
+            ),
+        );
+        // Waits may run inside a loop: they park the node and never
+        // dispatch an external effect.
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-ok-wait-loop",
+                "itsm.incident.created",
+                json!([{"key": "loop1", "type": "control.loop", "items": ["a"], "body": [{"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}]}]),
+            ),
+        );
+    }
+
+    #[test]
+    fn w3_dispatch_refusal_rules() {
+        let f = Fixture::new();
+        let conn = &f.engine.conn;
+        // Relay, attempt 2 at top level: refused.
+        let r = dispatch_refusal_for(conn, "relay.job.submit", "r", 2, None).unwrap();
+        assert_eq!(
+            r.as_ref().map(|(c, _)| c.as_str()),
+            Some("ADAPTER_NOT_RETRYABLE")
+        );
+        // Relay, first attempt inside a loop iteration: refused.
+        let r = dispatch_refusal_for(
+            conn,
+            "relay.job.submit",
+            "r",
+            1,
+            Some("steps.loop1.iterations[0].steps.r"),
+        )
+        .unwrap();
+        assert_eq!(
+            r.as_ref().map(|(c, _)| c.as_str()),
+            Some("ADAPTER_NOT_RETRYABLE_IN_LOOP")
+        );
+        // notification.send, first attempt inside a parallel branch:
+        // allowed — one effect per branch is the intended effect
+        // (NB-1 refuses only Relay in re-execution scopes).
+        assert!(dispatch_refusal_for(
+            conn,
+            "notification.send",
+            "n",
+            1,
+            Some("steps.par1.branches.a.steps.n"),
+        )
+        .unwrap()
+        .is_none());
+        // notification.send, second attempt inside a loop iteration:
+        // refused by the attempt rule (never auto-retried).
+        let r = dispatch_refusal_for(
+            conn,
+            "notification.send",
+            "n",
+            2,
+            Some("steps.loop1.iterations[0].steps.n"),
+        )
+        .unwrap();
+        assert_eq!(
+            r.as_ref().map(|(c, _)| c.as_str()),
+            Some("ADAPTER_NOT_RETRYABLE")
+        );
+        // First attempt at top level: no refusal (fast path, no
+        // catalogue load needed).
+        assert!(
+            dispatch_refusal_for(conn, "notification.send", "n", 1, None)
+                .unwrap()
+                .is_none()
+        );
+        // Local-only actions are exempt even on retry / in a loop.
+        assert!(
+            dispatch_refusal_for(conn, "itsm.change.checkConflicts", "c", 2, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(dispatch_refusal_for(
+            conn,
+            "itsm.change.checkConflicts",
+            "c",
+            1,
+            Some("steps.loop1.iterations[0].steps.c"),
+        )
+        .unwrap()
+        .is_none());
+        // Waits are exempt in a loop.
+        assert!(dispatch_refusal_for(
+            conn,
+            "wait.signal",
+            "w",
+            1,
+            Some("steps.loop1.iterations[0].steps.w"),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn w3_checkstep_retry_needs_attestation_for_non_idempotent() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-attest",
+                "itsm.incident.created",
+                json!([w3_notify_step("n"), {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w3-attest", "triggerEventId": "evt-w3-attest-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // Quarantine the notification step as state-check (as if the
+        // engine had crashed mid-send).
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'state-check' WHERE instance_id = ?1 AND step_key = 'n'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        // Retry with no note: refused — a notification.send retry
+        // needs the operator's attestation (4C).
+        let err = f
+            .call(
+                "workflow.checkStep",
+                json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "n", "outcome": "retry", "note": ""}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("attestation"),
+            "unexpected: {}",
+            err.message
+        );
+        // Retry with the attestation: accepted; the step runs again
+        // (attempt 2, completed) and the instance stays on the
+        // waiting step. (The instance row still reads "running"
+        // here: the flat path returns early at the already-waiting
+        // step without re-marking it — pre-existing behaviour, not
+        // W3's concern.)
+        let checked = f.ok(
+            "workflow.checkStep",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "n", "outcome": "retry", "note": "verified the notification was not delivered; safe to retry"}),
+        );
+        assert_eq!(checked["status"], "running");
+        let (status, attempt): (String, i64) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status, attempt FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'n'",
+                sqlparams![inst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            attempt, 1,
+            "the attested retry re-executed the step (checkStep resets attempt to 0, so the re-run is attempt 1)"
+        );
+        // A wait step needs no attestation: it never dispatched an
+        // external effect.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'state-check' WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let checked = f.ok(
+            "workflow.checkStep",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "w", "outcome": "retry", "note": ""}),
+        );
+        assert_eq!(checked["status"], "waiting");
+    }
+
+    #[test]
+    fn w3_checkstep_retry_needs_attestation_for_relay() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-attest-relay",
+                "itsm.incident.created",
+                json!([{"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}, w3_relay_step("r", 1)]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w3-attest-relay", "triggerEventId": "evt-w3-attest-relay-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        // The Relay step never ran (the wait is first); insert its
+        // row as state-check, as if it had been quarantined.
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_steps(id, instance_id, step_key, status, attempt, max_attempts) VALUES (?1, ?2, 'r', 'state-check', 1, 1)",
+                sqlparams![format!("wf-step-w3-relay-{}", inst_id), inst_id],
+            )
+            .unwrap();
+        // Retry with no note: refused (Relay declares "none", 4C).
+        let err = f
+            .call(
+                "workflow.checkStep",
+                json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "r", "outcome": "retry", "note": ""}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("attestation"),
+            "unexpected: {}",
+            err.message
+        );
+        // Retry with the attestation: accepted; the step returns to
+        // pending with attempt reset (the wait still gates it, so it
+        // does not execute yet).
+        let checked = f.ok(
+            "workflow.checkStep",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "stepKey": "r", "outcome": "retry", "note": "checked the device directly; the job never landed, safe to retry"}),
+        );
+        assert_eq!(checked["status"], "waiting");
+        let (status, attempt): (String, i64) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status, attempt FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'r'",
+                sqlparams![inst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(attempt, 0);
+    }
+
+    #[test]
+    fn w3_legacy_relay_definition_dispatch_refused_on_retry() {
+        // A definition saved BEFORE W3 (Relay maxAttempts 3) cannot
+        // be created through the save path any more — but an instance
+        // pinned to one must still be safe: the dispatch refusal is
+        // the backstop. Craft the legacy rows directly.
+        let f = Fixture::new();
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_definitions(id, version, name, enabled, trigger_json, steps_json, created_by, created_at) VALUES ('wf-w3-legacy-relay', 1, 'Legacy relay', 1, '{\"eventType\":\"itsm.incident.created\",\"condition\":null}', '{\"steps\":[{\"key\":\"r\",\"type\":\"relay.job.submit\",\"params\":{\"capability\":\"inventory.collect\"},\"maxAttempts\":3}],\"compensation\":[]}', 'w3-test', '2026-12-05T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_instances(id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at) VALUES ('wf-inst-w3-legacy', 'wf-w3-legacy-relay', 1, 'running', 'evt-w3-legacy', NULL, NULL, NULL, '{}', NULL, 'alice-admin', NULL, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        f.engine
+            .conn
+            .execute(
+                "INSERT INTO workflow_steps(id, instance_id, step_key, status, attempt, max_attempts, next_attempt_at) VALUES ('wf-step-w3-legacy', 'wf-inst-w3-legacy', 'r', 'failed', 1, 3, '2020-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let out = f.ok(
+            "workflow.advance",
+            json!({"sessionId": "tok-alice-admin", "instanceId": "wf-inst-w3-legacy"}),
+        );
+        assert_eq!(out["status"], "failed");
+        let code: Option<String> = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT error_code FROM workflow_steps WHERE instance_id = 'wf-inst-w3-legacy' AND step_key = 'r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(code.as_deref(), Some("ADAPTER_NOT_RETRYABLE"));
+        // The Relay job was never dispatched on the refused attempt.
+        let jobs: i64 = f
+            .engine
+            .conn
+            .query_row("SELECT COUNT(*) FROM relay_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, 0);
+    }
+
+    #[test]
+    fn w3_flat_running_step_not_duplicated() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-flat-run",
+                "itsm.incident.created",
+                json!([w3_notify_step("n"), {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w3-flat-run", "triggerEventId": "evt-w3-flat-run-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let started_before: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.workflow.step_started' AND entity_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(started_before, 2);
+        // Simulate a concurrent executor holding the wait step: the
+        // row is 'running' with a live lease.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'running', lease_expires_at = '2999-01-01T00:00:00Z' WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let out = f.ok(
+            "workflow.advance",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id}),
+        );
+        assert_eq!(out["status"], "waiting");
+        let (status, attempt): (String, i64) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT status, attempt FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(attempt, 1, "the in-progress step must not start again");
+        let started_after: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.workflow.step_started' AND entity_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(started_after, 2, "no duplicate execution started");
+        // An expired lease is fail-closed, never a blind re-execute.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_steps SET status = 'running', lease_expires_at = '2020-01-01T00:00:00Z' WHERE instance_id = ?1 AND step_key = 'w'",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let err = f
+            .call(
+                "workflow.advance",
+                json!({"sessionId": "tok-alice-admin", "instanceId": inst_id}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("expired lease"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn w3_flat_completed_step_not_reexecuted() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w3-flat-done",
+                "itsm.incident.created",
+                json!([w3_notify_step("n"), {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w3-flat-done", "triggerEventId": "evt-w3-flat-done-1"}),
+        );
+        assert_eq!(inst["status"], "waiting");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let count_notified: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'itsm.notification.sent' AND entity_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_notified, 1);
+        let out = f.ok(
+            "workflow.advance",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id}),
+        );
+        assert_eq!(out["status"], "waiting");
+        let count_after: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'itsm.notification.sent' AND entity_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after, 1, "the completed step must not send again");
+        let attempt: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT attempt FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'n'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempt, 1);
     }
 }

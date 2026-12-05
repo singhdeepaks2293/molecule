@@ -3889,6 +3889,11 @@ fn rejection_workflow_step_not_retried() {
         "FAKE_WORKER_REJECT".to_string(),
         "unsupported-capability".to_string(),
     )]);
+    // W3 (Gate 2 NB-1 Option B): a Relay step runs at most once
+    // (maxAttempts 1) — a definition with maxAttempts 3 is refused
+    // at validation, so the step here is maxAttempts 1. The
+    // assertions below are unchanged: the rejected job fails the
+    // instance WITHOUT retry.
     let (admin, op, appr, _ro) = rpc.users();
     let lab = lab_target(&mut rpc, &admin, &op, "sw-wf-rej", "10.0.99.88");
     let ch = rpc.ok("itsm.change.create", full_change_params(&op, &lab.ci_id));
@@ -3903,7 +3908,7 @@ fn rejection_workflow_step_not_retried() {
             "name": "Relay step rejected (issue #16)",
             "trigger": {"eventType": "itsm.change.approved", "condition": null},
             "steps": [
-                {"key": "submit-relay-job", "type": "relay.job.submit", "params": {"capability": "inventory.collect", "ciId": lab.ci_id}, "maxAttempts": 3}
+                {"key": "submit-relay-job", "type": "relay.job.submit", "params": {"capability": "inventory.collect", "ciId": lab.ci_id}, "maxAttempts": 1}
             ]
         }),
     );
