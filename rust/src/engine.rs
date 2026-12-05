@@ -322,6 +322,10 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 impl Engine {
     pub fn open(data_dir: &Path) -> Result<Self, EngineError> {
         std::fs::create_dir_all(data_dir).map_err(EngineError::Io)?;
+        // P-D (NB-3): read the test-only crash-point env var once,
+        // before restart recovery runs (K8 fires during recovery).
+        // Unset = the hook is entirely inert.
+        crate::workflow::init_crash_points(data_dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -118,6 +118,89 @@ pub const WORKFLOW_PERMISSIONS: &[&str] =
 /// Default step lease: a step that holds its lease longer than this
 /// without completing is stale after a restart (restart recovery).
 pub const STEP_LEASE_SECS: i64 = 300;
+
+// ---------------------------------------------------------------------------
+// Test-only crash points (P-D / NB-3, Automation Studio prerequisite).
+//
+// Env var `MOLECULE_TEST_CRASH_POINT`, read ONCE at engine startup
+// by `init_crash_points` (called from `Engine::open`, before restart
+// recovery runs), names a comma-separated list of armed points
+// (K1/K2/K4/K5/K6/K7/K8 below). Unset — the normal case — the hook
+// is entirely inert: `crash_point` returns immediately and the
+// shipped binary behaves exactly as before. This is runtime
+// env-gating in the shipped binary, matching the existing env-mode
+// precedent (`FAKE_WORKER_*`, `MOLECULE_RELAY_WORKER`); there is no
+// cargo feature and no special build, so `cargo test --release`
+// exercises the same binary users run.
+//
+// When armed, reaching a point writes `CRASH_POINT_REACHED <name>`
+// to stderr (stderr is safe: stdout is the NDJSON channel) and a
+// marker file `<data_dir>/crash-point-<name>`, then BLOCKS in a
+// sleep loop until the process is killed. The hook PAUSES only: it
+// never self-kills and never writes engine state, so a kill test
+// proves SIGKILL + WAL durability rather than a cooperative exit.
+// Linux-only scope (SIGKILL is POSIX); no Windows/macOS code.
+//
+// Hook points implemented (see `rust/tests/workflow_kill_tests.rs`
+// for the Gate 2 / Gate 1 D row mapping and the W4/W7 follow-ups):
+//   K1 "before-lock-tx"               — advance_instance, before the lock tx
+//   K2 "after-lock-before-dispatch"   — after the lock tx commits, before execute_step_action
+//   K4 "after-effect-before-outcome-tx" — after execute_step_action returns Completed, before the outcome tx
+//   K5 "mid-outcome-tx"              — inside the outcome tx, after the node-row UPDATE, before the outbox-event insert
+//   K6 "after-outcome-tx"            — after the outcome tx commits, before the next loop iteration
+//   K7 "mid-compensation"            — run_compensation loop, after each compensation step
+//   K7 "mid-cancel"                  — cancel_instance tx, after the instance-row UPDATE, before the event insert
+//   K8 "mid-recovery"                — restart_recovery, after each instance's SAVEPOINT releases
+// Not implemented (no code exists to hook yet — see the test-file
+// header): K3 needs no engine hook (fake-worker silent window);
+// K9 needs the maintenance tick / `workflow.recover` (W7);
+// K10 needs a lease-renewal UPDATE, which does not exist;
+// "mid-limbo" needs limbo-completion code, which does not exist.
+// ---------------------------------------------------------------------------
+
+/// Env var arming the test-only crash points (see above).
+pub const CRASH_POINT_ENV: &str = "MOLECULE_TEST_CRASH_POINT";
+
+static CRASH_POINTS: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+static CRASH_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Read `MOLECULE_TEST_CRASH_POINT` once at engine startup and
+/// remember the data dir for crash-point marker files. Called from
+/// `Engine::open` before restart recovery runs (K8 fires during
+/// recovery). In-process re-opens (unit-test fixtures) keep the
+/// first call's values; the var is unset in normal runs, so the
+/// hook stays inert there.
+pub fn init_crash_points(data_dir: &std::path::Path) {
+    let _ = CRASH_DATA_DIR.set(data_dir.to_path_buf());
+    let _ = CRASH_POINTS.set(
+        std::env::var(CRASH_POINT_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
+}
+
+/// Pause at a crash point when armed; return immediately otherwise.
+/// Pause-only: logs + marker file, then sleeps until killed.
+fn crash_point(name: &str) {
+    let armed = CRASH_POINTS
+        .get()
+        .map(|points| points.contains(name))
+        .unwrap_or(false);
+    if !armed {
+        return;
+    }
+    eprintln!("CRASH_POINT_REACHED {name}");
+    if let Some(dir) = CRASH_DATA_DIR.get() {
+        let _ = std::fs::write(dir.join(format!("crash-point-{name}")), b"reached\n");
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
 /// Default max attempts for a step (overridable per step, 1..=10).
 pub const DEFAULT_MAX_ATTEMPTS: i64 = 3;
 /// Retry backoff cap in seconds (exponential, 2^n, capped).
@@ -2217,6 +2300,9 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[StepDe
             } => ("failed", format!("{error_code}: {message}")),
         };
         outcomes.push(json!({"stepKey": step.key, "type": step.action_type, "status": status, "detail": detail}));
+        // P-D (NB-3) K7: crash point mid-compensation, after each
+        // compensation step (Gate 1 D12).
+        crash_point("mid-compensation");
     }
     let failed = outcomes.iter().filter(|o| o["status"] == "failed").count();
     let outcome_str = if failed == 0 { "completed" } else { "partial" };
@@ -2409,6 +2495,8 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let idempotency_key = format!("wf-step:{instance_id}:{}:{attempt_no}", step.key);
         let inst_for_event = load_instance(&engine.conn, instance_id)?;
+        // P-D (NB-3) K1: crash point before the lock tx (Gate 2 C1 / D3).
+        crash_point("before-lock-tx");
         crate::itsm::in_tx(engine, |engine| {
             engine
                 .conn
@@ -2426,6 +2514,9 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             )?;
             Ok(())
         })?;
+        // P-D (NB-3) K2: crash point after the lock tx commits, before
+        // dispatch (Gate 2 C2 / D4, R-1 shape).
+        crash_point("after-lock-before-dispatch");
         // --- Execute the action (its own transaction, via the
         // existing engine operation) ---
         let inst_now = load_instance(&engine.conn, instance_id)?;
@@ -2433,6 +2524,9 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
         // --- Record the outcome (own transaction) ---
         match outcome {
             StepOutcome::Completed { detail } => {
+                // P-D (NB-3) K4: crash point after the effect, before
+                // the outcome tx (Gate 2 C4 / D6, R-3 shape).
+                crash_point("after-effect-before-outcome-tx");
                 crate::itsm::in_tx(engine, |engine| {
                     engine
                         .conn
@@ -2441,6 +2535,11 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                             params![detail, step_row_id],
                         )
                         .map_err(ApiError::from)?;
+                    // P-D (NB-3) K5: crash point INSIDE the outcome
+                    // tx, after the node-row UPDATE, before the
+                    // outbox-event insert (R-4: the tx must roll
+                    // back as a unit when the process is killed here).
+                    crash_point("mid-outcome-tx");
                     emit_instance_event(
                         engine,
                         &inst_now,
@@ -2456,6 +2555,9 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                     "success",
                     &format!("step '{}' ({})", step.key, step.action_type),
                 );
+                // P-D (NB-3) K6: crash point after the outcome tx
+                // commits (Gate 2 C5 / D7).
+                crash_point("after-outcome-tx");
                 // Continue the loop: next step.
             }
             StepOutcome::Waiting { kind, detail } => {
@@ -2719,6 +2821,9 @@ pub fn restart_recovery(conn: &Connection, instance_id: &str) -> Result<Vec<Stri
                 conn.execute_batch("RELEASE SAVEPOINT wf_recovery")
                     .map_err(ApiError::from)?;
                 resumed.push(inst.id.clone());
+                // P-D (NB-3) K8: crash point mid-recovery, between
+                // per-instance SAVEPOINTs (Gate 1 D17).
+                crash_point("mid-recovery");
             }
             Err(e) => {
                 let _ = conn.execute_batch(
@@ -3684,6 +3789,9 @@ pub fn cancel_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             instance.current_step.as_deref(),
             true,
         )?;
+        // P-D (NB-3) K7: crash point mid-cancellation, inside the
+        // cancel tx after the instance-row UPDATE (Gate 1 D18).
+        crash_point("mid-cancel");
         emit_instance_event(
             engine,
             &instance,
