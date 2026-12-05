@@ -349,6 +349,10 @@ pub(crate) struct WorkflowInstance {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    /// Automation Studio Phase 2 (W2, OD-15): the interpreter
+    /// version that ran this instance (`"1.0"`), or `None` for
+    /// flat-path instances and instances that have not advanced yet.
+    pub interpreter_version: Option<String>,
 }
 
 fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
@@ -368,10 +372,11 @@ fn instance_from_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowInstance> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         completed_at: r.get(14)?,
+        interpreter_version: r.get(15)?,
     })
 }
 
-const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at";
+const INSTANCE_COLS: &str = "id, definition_id, definition_version, status, trigger_event_id, correlation_id, aggregate_type, aggregate_id, state_json, current_step, started_by, authorized_by, created_at, updated_at, completed_at, interpreter_version";
 
 #[derive(Clone, Debug)]
 struct WorkflowStep {
@@ -422,6 +427,235 @@ struct StepDef {
     /// on canonical `molecule-flow/1` definitions and checked against
     /// the Rust-owned catalogue at save time.
     action_version: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Automation Studio Phase 2 (W2): interpreter control steps
+// ---------------------------------------------------------------------------
+
+/// Control-step action types. These are interpreter constructs, not
+/// catalogue actions: they never appear in `SUPPORTED_ACTION_TYPES`
+/// and are never dispatched to an action handler. `control.condition`
+/// / `control.loop` / `control.parallel` are containers;
+/// `control.set_variable` is a leaf that writes a workflow variable.
+pub const CONTROL_CONDITION: &str = "control.condition";
+pub const CONTROL_LOOP: &str = "control.loop";
+pub const CONTROL_PARALLEL: &str = "control.parallel";
+pub const CONTROL_SET_VARIABLE: &str = "control.set_variable";
+/// `control.wait_approval` is REFUSED at validation (P-C / OD-10):
+/// approvals are not part of the Phase 2 interpreter. It is listed
+/// here only so the refusal names it explicitly.
+pub const CONTROL_WAIT_APPROVAL: &str = "control.wait_approval";
+pub const CONTROL_STEP_TYPES: &[&str] = &[
+    CONTROL_CONDITION,
+    CONTROL_LOOP,
+    CONTROL_PARALLEL,
+    CONTROL_SET_VARIABLE,
+];
+/// Max loop iterations (plan W2 / §6). A loop whose item list (or
+/// count) exceeds this is refused at validation; the runtime also
+/// refuses to start an iteration past it.
+pub const MAX_LOOP_ITERATIONS: i64 = 1000;
+/// Max parallel branches per parallel node (plan W2 / G3-OD-4: 8
+/// branches per node, not one shared budget).
+pub const MAX_PARALLEL_BRANCHES: usize = 8;
+/// Max nesting depth of control containers (plan §6 / Gate 5 A).
+pub const MAX_NESTING_DEPTH: usize = 12;
+/// Interpreter version recorded on instances that run through the
+/// tree interpreter (OD-15: `workflow_instances.interpreter_version`).
+pub const INTERPRETER_VERSION: &str = "1.0";
+
+/// True when `action_type` names one of the four implemented
+/// control steps.
+fn is_control_step_type(action_type: &str) -> bool {
+    CONTROL_STEP_TYPES.contains(&action_type)
+}
+
+/// One node of a workflow definition tree. Leaf nodes carry a
+/// `StepDef` (an action step); control nodes carry their children
+/// (`then`/`else`, loop `body`, parallel `branches`) plus the
+/// control-specific fields. The tree is the validated form of a
+/// definition's `steps_json`; the flat `StepDef` list is derived
+/// from it for the legacy flat execution path.
+#[derive(Clone, Debug)]
+struct TreeNode {
+    key: String,
+    action_type: String,
+    params: Value,
+    max_attempts: i64,
+    action_version: Option<String>,
+    /// `control.condition`: the restricted condition object.
+    condition: Option<Value>,
+    /// `control.condition`: steps run when the condition is true.
+    then_nodes: Vec<TreeNode>,
+    /// `control.condition`: steps run when the condition is false.
+    else_nodes: Vec<TreeNode>,
+    /// `control.loop`: the items source — a `{{...}}` expression
+    /// string, or a literal JSON array.
+    loop_items: Option<Value>,
+    /// `control.loop`: a literal repeat count (alternative to items).
+    loop_count: Option<i64>,
+    /// `control.loop`: steps run once per item.
+    loop_body: Vec<TreeNode>,
+    /// `control.parallel`: branches as `(branch_key, steps)` pairs,
+    /// in author order. Shape: `branches: [{key, steps: [...]}]`.
+    branches: Vec<(String, Vec<TreeNode>)>,
+    /// `control.parallel`: stop all branches on the first failure
+    /// (default true).
+    fail_fast: bool,
+    /// `control.set_variable`: the bare variable name (without the
+    /// `vars.` prefix).
+    var_name: Option<String>,
+    /// `control.set_variable`: the value to store (any JSON value).
+    var_value: Option<Value>,
+}
+
+impl TreeNode {
+    fn is_control(&self) -> bool {
+        is_control_step_type(&self.action_type)
+    }
+
+    /// The leaf `StepDef` for this node. Only meaningful for leaf
+    /// nodes; control nodes have no action to dispatch.
+    fn to_step_def(&self) -> StepDef {
+        StepDef {
+            key: self.key.clone(),
+            action_type: self.action_type.clone(),
+            params: self.params.clone(),
+            max_attempts: self.max_attempts,
+            action_version: self.action_version.clone(),
+        }
+    }
+
+    /// True when this subtree contains any control node.
+    fn subtree_has_control(&self) -> bool {
+        if self.is_control() {
+            return true;
+        }
+        self.then_nodes
+            .iter()
+            .chain(self.else_nodes.iter())
+            .chain(self.loop_body.iter())
+            .any(|n| n.subtree_has_control())
+            || self
+                .branches
+                .iter()
+                .flat_map(|(_, ns)| ns.iter())
+                .any(|n| n.subtree_has_control())
+    }
+
+    /// All leaf `StepDef`s in this subtree, in definition order.
+    fn flatten_leaves(&self, out: &mut Vec<StepDef>) {
+        if self.is_control() {
+            for n in self
+                .then_nodes
+                .iter()
+                .chain(self.else_nodes.iter())
+                .chain(self.loop_body.iter())
+            {
+                n.flatten_leaves(out);
+            }
+            for (_, ns) in &self.branches {
+                for n in ns {
+                    n.flatten_leaves(out);
+                }
+            }
+        } else {
+            out.push(self.to_step_def());
+        }
+    }
+
+    /// All step keys in this subtree (this node + every descendant),
+    /// in definition order.
+    fn all_keys(&self, out: &mut Vec<String>) {
+        out.push(self.key.clone());
+        for n in self
+            .then_nodes
+            .iter()
+            .chain(self.else_nodes.iter())
+            .chain(self.loop_body.iter())
+        {
+            n.all_keys(out);
+        }
+        for (_, ns) in &self.branches {
+            for n in ns {
+                n.all_keys(out);
+            }
+        }
+    }
+
+    /// Serialise this node back to its authored JSON shape (used by
+    /// `definition_json` and the save path's stored-steps echo).
+    fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("key".to_string(), json!(self.key));
+        obj.insert("type".to_string(), json!(self.action_type));
+        obj.insert("params".to_string(), self.params.clone());
+        obj.insert("maxAttempts".to_string(), json!(self.max_attempts));
+        if let Some(v) = &self.action_version {
+            obj.insert("actionVersion".to_string(), json!(v));
+        }
+        match self.action_type.as_str() {
+            CONTROL_CONDITION => {
+                if let Some(c) = &self.condition {
+                    obj.insert("condition".to_string(), c.clone());
+                }
+                obj.insert(
+                    "then".to_string(),
+                    json!(self
+                        .then_nodes
+                        .iter()
+                        .map(|n| n.to_json())
+                        .collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "else".to_string(),
+                    json!(self
+                        .else_nodes
+                        .iter()
+                        .map(|n| n.to_json())
+                        .collect::<Vec<_>>()),
+                );
+            }
+            CONTROL_LOOP => {
+                if let Some(items) = &self.loop_items {
+                    obj.insert("items".to_string(), items.clone());
+                }
+                if let Some(count) = self.loop_count {
+                    obj.insert("count".to_string(), json!(count));
+                }
+                obj.insert(
+                    "body".to_string(),
+                    json!(self
+                        .loop_body
+                        .iter()
+                        .map(|n| n.to_json())
+                        .collect::<Vec<_>>()),
+                );
+            }
+            CONTROL_PARALLEL => {
+                obj.insert(
+                    "branches".to_string(),
+                    json!(self
+                        .branches
+                        .iter()
+                        .map(|(k, ns)| json!({"key": k, "steps": ns.iter().map(|n| n.to_json()).collect::<Vec<_>>() }))
+                        .collect::<Vec<_>>()),
+                );
+                obj.insert("failFast".to_string(), json!(self.fail_fast));
+            }
+            CONTROL_SET_VARIABLE => {
+                if let Some(name) = &self.var_name {
+                    obj.insert("name".to_string(), json!(name));
+                }
+                if let Some(value) = &self.var_value {
+                    obj.insert("value".to_string(), value.clone());
+                }
+            }
+            _ => {}
+        }
+        Value::Object(obj)
+    }
 }
 
 fn is_terminal_status(status: &str) -> bool {
@@ -620,7 +854,22 @@ const MAX_DEFINITION_STEPS: usize = 500;
 /// `strict_keys` is true only for canonical `molecule-flow/1`
 /// saves; dispatch-time validation of historical definitions and
 /// legacy saves pass false (grandfathered keys).
-fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<StepDef, ApiError> {
+/// Validate one step object into a `TreeNode`. Leaf steps keep the
+/// Step 14 validation (NEVER list, supported action, relay
+/// capability, secret scan, reference compatibility is checked by
+/// the caller against the full key set). Control steps
+/// (`control.condition` / `control.loop` / `control.parallel` /
+/// `control.set_variable`) are validated structurally and their
+/// children are validated recursively; `control.wait_approval` is
+/// REFUSED here (P-C / OD-10). `depth` is the container nesting
+/// depth (top-level steps are 0); it is capped at
+/// `MAX_NESTING_DEPTH`.
+fn validate_step(
+    step: &Value,
+    where_in: &str,
+    strict_keys: bool,
+    depth: usize,
+) -> Result<TreeNode, ApiError> {
     let obj = step.as_object().ok_or_else(|| {
         ApiError::validation(format!("Workflow {where_in} step must be a JSON object"))
     })?;
@@ -642,15 +891,13 @@ fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<Step
     let action_type = obj.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         ApiError::validation(format!("Workflow {where_in} step '{key}' needs a 'type'"))
     })?;
-    if is_never_action_type(action_type) {
-        return Err(ApiError::denied(format!(
-            "Workflow step '{key}' uses action type '{action_type}', which is on the workflow NEVER list (rule workflow.never-list): system:workflow must never approve, verify its own execution, read secrets, or write AAA objects"
-        )));
-    }
-    if !is_supported_action_type(action_type) {
-        return Err(ApiError::unsupported(format!(
-            "Workflow step '{key}' uses unknown action type '{action_type}' (supported: {})",
-            SUPPORTED_ACTION_TYPES.join(", ")
+    // P-C / OD-10: `control.wait_approval` is REFUSED at validation.
+    // Approvals are not part of the Phase 2 interpreter; a definition
+    // naming it can never be saved, so no instance can ever wait on
+    // an approval the engine cannot resolve.
+    if action_type == CONTROL_WAIT_APPROVAL {
+        return Err(ApiError::validation(format!(
+            "Workflow {where_in} step '{key}' uses '{CONTROL_WAIT_APPROVAL}', which is refused at validation (P-C / OD-10): the Automation Studio Phase 2 interpreter has no approval step; use the ITSM approval actions (itsm.change.requestApproval) instead"
         )));
     }
     let max_attempts = obj
@@ -665,7 +912,52 @@ fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<Step
     let params = obj.get("params").cloned().unwrap_or(json!({}));
     if !params.is_object() {
         return Err(ApiError::validation(format!(
-            "Workflow step '{key}' params must be a JSON object"
+            "Workflow {where_in} step '{key}' params must be a JSON object"
+        )));
+    }
+    // Pinned catalogue action version (Phase 1): a string when
+    // present; the pin is checked against the Rust-owned catalogue
+    // by `validate_action_versions` (save path only — dispatch does
+    // not need it, v1 has one implementation per action). Control
+    // steps never pin a version (they are not catalogue actions).
+    let action_version = match obj.get("actionVersion") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() || s.len() > 32 {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' actionVersion must be 1-32 characters"
+                )));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(ApiError::validation(format!(
+                "Workflow {where_in} step '{key}' actionVersion must be a string"
+            )))
+        }
+    };
+    if is_control_step_type(action_type) {
+        return validate_control_step(
+            obj,
+            where_in,
+            strict_keys,
+            depth,
+            key,
+            action_type,
+            params,
+            max_attempts,
+            action_version,
+        );
+    }
+    if is_never_action_type(action_type) {
+        return Err(ApiError::denied(format!(
+            "Workflow step '{key}' uses action type '{action_type}', which is on the workflow NEVER list (rule workflow.never-list): system:workflow must never approve, verify its own execution, read secrets, or write AAA objects"
+        )));
+    }
+    if !is_supported_action_type(action_type) {
+        return Err(ApiError::unsupported(format!(
+            "Workflow step '{key}' uses unknown action type '{action_type}' (supported: {})",
+            SUPPORTED_ACTION_TYPES.join(", ")
         )));
     }
     // BLOCKER-1 (Automation Studio Phase 1): step params are scanned
@@ -699,38 +991,374 @@ fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<Step
             )));
         }
     }
-    // Pinned catalogue action version (Phase 1): a string when
-    // present; the pin is checked against the Rust-owned catalogue
-    // by `validate_action_versions` (save path only — dispatch does
-    // not need it, v1 has one implementation per action).
-    let action_version = match obj.get("actionVersion") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            if s.trim().is_empty() || s.len() > 32 {
-                return Err(ApiError::validation(format!(
-                    "Workflow {where_in} step '{key}' actionVersion must be 1-32 characters"
-                )));
-            }
-            Some(s.clone())
-        }
-        Some(_) => {
-            return Err(ApiError::validation(format!(
-                "Workflow {where_in} step '{key}' actionVersion must be a string"
-            )))
-        }
-    };
-    Ok(StepDef {
+    Ok(TreeNode {
         key: key.to_string(),
         action_type: action_type.to_string(),
         params,
         max_attempts,
         action_version,
+        condition: None,
+        then_nodes: Vec::new(),
+        else_nodes: Vec::new(),
+        loop_items: None,
+        loop_count: None,
+        loop_body: Vec::new(),
+        branches: Vec::new(),
+        fail_fast: true,
+        var_name: None,
+        var_value: None,
     })
 }
 
+/// Validate a control step (`control.condition` / `control.loop` /
+/// `control.parallel` / `control.set_variable`) and its children.
+/// Children are validated recursively at `depth + 1`; the nesting
+/// cap is enforced here. The control's own value-bearing fields
+/// (condition, loop items, variable value) are secret-scanned;
+/// nested children are scanned by their own recursive calls.
+#[allow(clippy::too_many_arguments)]
+fn validate_control_step(
+    obj: &serde_json::Map<String, Value>,
+    where_in: &str,
+    strict_keys: bool,
+    depth: usize,
+    key: &str,
+    action_type: &str,
+    params: Value,
+    max_attempts: i64,
+    action_version: Option<String>,
+) -> Result<TreeNode, ApiError> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(ApiError::validation(format!(
+            "Workflow {where_in} step '{key}' exceeds the maximum control nesting depth of {MAX_NESTING_DEPTH}"
+        )));
+    }
+    if action_version.is_some() {
+        return Err(ApiError::validation(format!(
+            "Workflow {where_in} step '{key}' ({action_type}) must not pin an actionVersion (control steps are not catalogue actions)"
+        )));
+    }
+    // Secret scan over the control step's VALUE-bearing fields
+    // only (condition values, loop items, variable values) — NOT
+    // the whole step object: the step's own `key` field is literally
+    // named "key", which the secret scanner (correctly) treats as a
+    // secret-named field. Nested children are scanned by their own
+    // recursive `validate_step` calls.
+    match action_type {
+        CONTROL_CONDITION => {
+            if let Some(condition) = obj.get("condition") {
+                crate::secret_scan::scan_json(condition, &format!("{where_in}.{key}.condition"))?;
+            }
+        }
+        CONTROL_LOOP => {
+            if let Some(items) = obj.get("items") {
+                crate::secret_scan::scan_json(items, &format!("{where_in}.{key}.items"))?;
+            }
+        }
+        CONTROL_SET_VARIABLE => {
+            crate::secret_scan::scan_json(&params, &format!("{where_in}.{key}.params"))?;
+        }
+        _ => {}
+    }
+    let mut node = TreeNode {
+        key: key.to_string(),
+        action_type: action_type.to_string(),
+        params,
+        max_attempts,
+        action_version,
+        condition: None,
+        then_nodes: Vec::new(),
+        else_nodes: Vec::new(),
+        loop_items: None,
+        loop_count: None,
+        loop_body: Vec::new(),
+        branches: Vec::new(),
+        fail_fast: true,
+        var_name: None,
+        var_value: None,
+    };
+    match action_type {
+        CONTROL_CONDITION => {
+            let condition = obj.get("condition").cloned().ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.condition) needs a 'condition' object"
+                ))
+            })?;
+            validate_workflow_condition(&condition, &format!("{where_in}.{key}.condition"))?;
+            node.condition = Some(condition);
+            let then_arr = obj
+                .get("then")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.condition) needs a 'then' array of steps"
+                    ))
+                })?;
+            for child in then_arr {
+                node.then_nodes
+                    .push(validate_step(child, where_in, strict_keys, depth + 1)?);
+            }
+            if let Some(else_arr) = obj.get("else") {
+                let else_arr = else_arr.as_array().ok_or_else(|| {
+                    ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.condition) 'else' must be an array of steps"
+                    ))
+                })?;
+                for child in else_arr {
+                    node.else_nodes
+                        .push(validate_step(child, where_in, strict_keys, depth + 1)?);
+                }
+            }
+        }
+        CONTROL_LOOP => {
+            let items = obj.get("items").cloned();
+            let count = obj.get("count").and_then(|v| v.as_i64());
+            match (items.as_ref(), count) {
+                (Some(_), Some(_)) => {
+                    return Err(ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.loop) needs exactly one of 'items' or 'count', not both"
+                    )));
+                }
+                (None, None) => {
+                    return Err(ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.loop) needs exactly one of 'items' (an expression string or literal array) or 'count' (0-{MAX_LOOP_ITERATIONS})"
+                    )));
+                }
+                (Some(Value::Array(arr)), None) => {
+                    if arr.len() as i64 > MAX_LOOP_ITERATIONS {
+                        return Err(ApiError::validation(format!(
+                            "Workflow {where_in} step '{key}' (control.loop) literal items exceed the {MAX_LOOP_ITERATIONS}-iteration cap ({} items)",
+                            arr.len()
+                        )));
+                    }
+                    node.loop_items = items;
+                }
+                (Some(Value::String(_)), None) => {
+                    node.loop_items = items;
+                }
+                (Some(_), None) => {
+                    return Err(ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.loop) 'items' must be an expression string or a literal array"
+                    )));
+                }
+                (None, Some(c)) => {
+                    if !(0..=MAX_LOOP_ITERATIONS).contains(&c) {
+                        return Err(ApiError::validation(format!(
+                            "Workflow {where_in} step '{key}' (control.loop) 'count' must be 0-{MAX_LOOP_ITERATIONS} (got {c})"
+                        )));
+                    }
+                    node.loop_count = Some(c);
+                }
+            }
+            let body_arr = obj.get("body").and_then(|v| v.as_array()).ok_or_else(|| {
+                ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.loop) needs a 'body' array of steps"
+                ))
+            })?;
+            for child in body_arr {
+                node.loop_body
+                    .push(validate_step(child, where_in, strict_keys, depth + 1)?);
+            }
+        }
+        CONTROL_PARALLEL => {
+            let branches_arr = obj
+                .get("branches")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.parallel) needs a 'branches' array of {{key, steps}} objects"
+                    ))
+                })?;
+            if branches_arr.is_empty() {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.parallel) needs at least one branch"
+                )));
+            }
+            if branches_arr.len() > MAX_PARALLEL_BRANCHES {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.parallel) exceeds the {MAX_PARALLEL_BRANCHES}-branch cap ({} branches)",
+                    branches_arr.len()
+                )));
+            }
+            node.fail_fast = obj
+                .get("failFast")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let mut branch_keys: Vec<String> = Vec::new();
+            for branch in branches_arr {
+                let bobj = branch.as_object().ok_or_else(|| {
+                    ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.parallel) each branch must be an object {{key, steps}}"
+                    ))
+                })?;
+                let bkey = bobj
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ApiError::validation(format!(
+                            "Workflow {where_in} step '{key}' (control.parallel) each branch needs a 'key'"
+                        ))
+                    })?;
+                if bkey.trim().is_empty() || bkey.len() > 128 {
+                    return Err(ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.parallel) branch key must be 1-128 characters"
+                    )));
+                }
+                if branch_keys.contains(&bkey.to_string()) {
+                    return Err(ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.parallel) duplicate branch key '{bkey}'"
+                    )));
+                }
+                branch_keys.push(bkey.to_string());
+                let bsteps = bobj
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        ApiError::validation(format!(
+                            "Workflow {where_in} step '{key}' (control.parallel) branch '{bkey}' needs a 'steps' array"
+                        ))
+                    })?;
+                let mut nodes = Vec::new();
+                for child in bsteps {
+                    nodes.push(validate_step(child, where_in, strict_keys, depth + 1)?);
+                }
+                node.branches.push((bkey.to_string(), nodes));
+            }
+        }
+        CONTROL_SET_VARIABLE => {
+            let name = node
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ApiError::validation(format!(
+                        "Workflow {where_in} step '{key}' (control.set_variable) needs 'name' in params"
+                    ))
+                })?;
+            // Accept `vars.<name>` or the bare name; the variable is
+            // always addressed as `vars.<bare>`.
+            let bare = name.strip_prefix("vars.").unwrap_or(name);
+            if bare.is_empty()
+                || !bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || !bare
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+            {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.set_variable) variable name '{name}' must be a valid identifier (optionally prefixed with 'vars.')"
+                )));
+            }
+            if node.params.get("value").is_none() {
+                return Err(ApiError::validation(format!(
+                    "Workflow {where_in} step '{key}' (control.set_variable) needs 'value' in params"
+                )));
+            }
+            node.var_name = Some(bare.to_string());
+            node.var_value = Some(node.params.get("value").cloned().unwrap_or(Value::Null));
+        }
+        _ => unreachable!("is_control_step_type guards this match"),
+    }
+    Ok(node)
+}
+
+/// Validate a `control.condition` condition object. A condition is
+/// either a leaf `{field, op, value}` (value required except for
+/// `exists`), or a compound `{all: [...]}`, `{any: [...]}`, or
+/// `{not: {...}}`. Field paths must name one of the workflow
+/// namespaces: `trigger.*`, `inputs.*`, `vars.*`, `steps.<key>.*`,
+/// `run.*`, `error.*`. Operators are the 9 shared with the event
+/// evaluator (W9 conformance will prove the two evaluators agree).
+fn validate_workflow_condition(cond: &Value, where_in: &str) -> Result<(), ApiError> {
+    const CONDITION_OPS: &[&str] = &["==", "!=", "<", "<=", ">", ">=", "in", "contains", "exists"];
+    let obj = cond.as_object().ok_or_else(|| {
+        ApiError::validation(format!(
+            "Workflow condition at {where_in} must be a JSON object"
+        ))
+    })?;
+    if let Some(all) = obj.get("all") {
+        let arr = all.as_array().ok_or_else(|| {
+            ApiError::validation(format!(
+                "Workflow condition at {where_in} 'all' must be an array of conditions"
+            ))
+        })?;
+        if arr.is_empty() {
+            return Err(ApiError::validation(format!(
+                "Workflow condition at {where_in} 'all' must not be empty"
+            )));
+        }
+        for (i, c) in arr.iter().enumerate() {
+            validate_workflow_condition(c, &format!("{where_in}.all[{i}]"))?;
+        }
+        return Ok(());
+    }
+    if let Some(any) = obj.get("any") {
+        let arr = any.as_array().ok_or_else(|| {
+            ApiError::validation(format!(
+                "Workflow condition at {where_in} 'any' must be an array of conditions"
+            ))
+        })?;
+        if arr.is_empty() {
+            return Err(ApiError::validation(format!(
+                "Workflow condition at {where_in} 'any' must not be empty"
+            )));
+        }
+        for (i, c) in arr.iter().enumerate() {
+            validate_workflow_condition(c, &format!("{where_in}.any[{i}]"))?;
+        }
+        return Ok(());
+    }
+    if let Some(not) = obj.get("not") {
+        validate_workflow_condition(not, &format!("{where_in}.not"))?;
+        return Ok(());
+    }
+    let field = obj.get("field").and_then(|v| v.as_str()).ok_or_else(|| {
+        ApiError::validation(format!(
+            "Workflow condition at {where_in} needs a 'field' (trigger.* / inputs.* / vars.* / steps.<key>.* / run.* / error.*)"
+        ))
+    })?;
+    let first = field.split('.').next().unwrap_or("");
+    if !matches!(
+        first,
+        "trigger" | "inputs" | "vars" | "steps" | "run" | "error"
+    ) {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} field '{field}' must start with one of trigger.* / inputs.* / vars.* / steps.<key>.* / run.* / error.*"
+        )));
+    }
+    let op = obj.get("op").and_then(|v| v.as_str()).ok_or_else(|| {
+        ApiError::validation(format!(
+            "Workflow condition at {where_in} needs an 'op' (one of {})",
+            CONDITION_OPS.join(", ")
+        ))
+    })?;
+    if !CONDITION_OPS.contains(&op) {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} op '{op}' is not supported (one of {})",
+            CONDITION_OPS.join(", ")
+        )));
+    }
+    if op != "exists" && !obj.contains_key("value") {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} op '{op}' needs a 'value'"
+        )));
+    }
+    if op == "in" && !obj.get("value").map(|v| v.is_array()).unwrap_or(false) {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} op 'in' needs an array 'value'"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a `steps_json` value (bare array, or
-/// `{steps: [...], compensation: [...]}`) and return both lists.
-/// Duplicate step keys across steps+compensation are refused.
+/// `{steps: [...], compensation: [...]}`) and return both lists as
+/// definition trees. Duplicate step keys across steps+compensation
+/// — including keys nested inside control children — are refused:
+/// every key in the whole tree must be unique, so
+/// `{{steps.<key>}}` references stay unambiguous. The step cap
+/// counts every node in the tree (control containers included).
 /// `strict_keys` is true only for canonical `molecule-flow/1`
 /// saves: the envelope (format + schemaVersion) is then required,
 /// keys must be strict, and the definition size/step caps apply.
@@ -738,7 +1366,7 @@ fn validate_step(step: &Value, where_in: &str, strict_keys: bool) -> Result<Step
 fn validate_steps(
     steps_json: &Value,
     strict_keys: bool,
-) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+) -> Result<(Vec<TreeNode>, Vec<TreeNode>), ApiError> {
     if steps_json.to_string().len() > MAX_DEFINITION_BYTES {
         return Err(ApiError::validation(format!(
             "Workflow definition exceeds the {MAX_DEFINITION_BYTES}-byte size limit"
@@ -838,47 +1466,62 @@ fn validate_steps(
     let comp_arr = comp_v
         .as_array()
         .ok_or_else(|| ApiError::validation("Workflow 'compensation' must be a JSON array"))?;
-    if steps_arr.len() + comp_arr.len() > MAX_DEFINITION_STEPS {
-        return Err(ApiError::validation(format!(
-            "Workflow definition exceeds the {MAX_DEFINITION_STEPS}-step limit (steps + compensation)"
-        )));
-    }
-    let mut seen: Vec<String> = Vec::new();
     let mut steps = Vec::new();
     for s in steps_arr {
-        let def = validate_step(s, "steps", strict_keys)?;
-        if seen.contains(&def.key) {
-            return Err(ApiError::validation(format!(
-                "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
-                def.key
-            )));
-        }
-        seen.push(def.key.clone());
-        steps.push(def);
+        steps.push(validate_step(s, "steps", strict_keys, 0)?);
     }
     let mut comp = Vec::new();
     for s in comp_arr {
-        let def = validate_step(s, "compensation", strict_keys)?;
-        if seen.contains(&def.key) {
-            return Err(ApiError::validation(format!(
-                "Duplicate workflow step key '{}' (keys must be unique across steps and compensation)",
-                def.key
-            )));
+        comp.push(validate_step(s, "compensation", strict_keys, 0)?);
+    }
+    // Step cap counts every node in the tree (control containers
+    // included), not just top-level steps.
+    let total_nodes: usize = steps
+        .iter()
+        .chain(comp.iter())
+        .map(|n| {
+            let mut keys = Vec::new();
+            n.all_keys(&mut keys);
+            keys.len()
+        })
+        .sum();
+    if total_nodes > MAX_DEFINITION_STEPS {
+        return Err(ApiError::validation(format!(
+            "Workflow definition exceeds the {MAX_DEFINITION_STEPS}-step limit (steps + compensation, including nested control children)"
+        )));
+    }
+    // Global key uniqueness across the whole tree (steps +
+    // compensation, including nested children): a key may appear
+    // exactly once, so `{{steps.<key>}}` references are unambiguous
+    // and a loop body key is never shadowed by another iteration.
+    let mut seen: Vec<String> = Vec::new();
+    for n in steps.iter().chain(comp.iter()) {
+        let mut keys = Vec::new();
+        n.all_keys(&mut keys);
+        for k in keys {
+            if seen.contains(&k) {
+                return Err(ApiError::validation(format!(
+                    "Duplicate workflow step key '{k}' (keys must be unique across steps and compensation, including nested control children)"
+                )));
+            }
+            seen.push(k);
         }
-        seen.push(def.key.clone());
-        comp.push(def);
     }
     // Reference compatibility (D-2): every `{{steps.<key>.output}}`
     // / `{{steps.<key>.item}}` reference must name a step key that
     // exists in this definition. Other namespaces (trigger.*,
     // inputs.*, vars.*, run.*, error.*) are data references that
-    // cannot be checked at save time and are left alone.
-    for s in steps.iter().chain(comp.iter()) {
-        for referenced in step_reference_keys(&s.params) {
+    // cannot be checked at save time and are left alone. Control
+    // nodes are checked over their whole reconstructed JSON, so
+    // references in conditions, loop items, variable values and
+    // nested leaf params are all covered.
+    for n in steps.iter().chain(comp.iter()) {
+        let node_json = n.to_json();
+        for referenced in step_reference_keys(&node_json) {
             if !seen.contains(&referenced) {
                 return Err(ApiError::validation(format!(
                     "Workflow step '{}' references unknown step '{{{{steps.{referenced}.output}}}}' (no step with key '{referenced}' exists in this definition)",
-                    s.key
+                    n.key
                 )));
             }
         }
@@ -972,7 +1615,7 @@ pub(crate) fn rewrite_step_references(
 /// Dispatch-time validation of historical definitions: strict keys
 /// are NOT enforced (grandfathered keys), but NEVER-list,
 /// secret-scan, relay-capability and reference checks still apply.
-fn parse_steps_json(steps_json: &str) -> Result<(Vec<StepDef>, Vec<StepDef>), ApiError> {
+fn parse_steps_json(steps_json: &str) -> Result<(Vec<TreeNode>, Vec<TreeNode>), ApiError> {
     let v: Value = serde_json::from_str(steps_json)
         .map_err(|_| ApiError::validation("Stored workflow steps_json is not valid JSON"))?;
     validate_steps(&v, false)
@@ -980,16 +1623,10 @@ fn parse_steps_json(steps_json: &str) -> Result<(Vec<StepDef>, Vec<StepDef>), Ap
 
 /// One step as the renderer receives it. `actionVersion` is
 /// included only when the step pins one (legacy steps omit it).
-fn step_def_json(s: &StepDef) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("key".to_string(), json!(s.key));
-    obj.insert("type".to_string(), json!(s.action_type));
-    obj.insert("params".to_string(), s.params.clone());
-    obj.insert("maxAttempts".to_string(), json!(s.max_attempts));
-    if let Some(v) = &s.action_version {
-        obj.insert("actionVersion".to_string(), json!(v));
-    }
-    Value::Object(obj)
+/// Control nodes serialise with their children (condition/then/else,
+/// loop items/body, parallel branches, set_variable name/value).
+fn step_def_json(s: &TreeNode) -> Value {
+    s.to_json()
 }
 
 fn definition_json(def: &WorkflowDefinition) -> Value {
@@ -1063,11 +1700,12 @@ fn current_catalogue_version(conn: &Connection) -> Result<i64, ApiError> {
 /// (save path only). A pinned version the catalogue does not list
 /// for that action is refused; a canonical definition whose step
 /// does not pin a version is refused; a legacy step may omit the
-/// pin.
+/// pin. Control steps are skipped: they are interpreter constructs,
+/// not catalogue actions, and never pin a version.
 fn validate_action_versions(
     conn: &Connection,
-    steps: &[StepDef],
-    comp: &[StepDef],
+    steps: &[TreeNode],
+    comp: &[TreeNode],
     canonical: bool,
 ) -> Result<(), ApiError> {
     let catalogue = load_catalogue(conn)?;
@@ -1075,7 +1713,11 @@ fn validate_action_versions(
         .get("actions")
         .and_then(|a| a.as_array())
         .ok_or_else(|| ApiError::unknown("Stored workflow catalogue has no actions array"))?;
-    for s in steps.iter().chain(comp.iter()) {
+    let mut leaves: Vec<StepDef> = Vec::new();
+    for n in steps.iter().chain(comp.iter()) {
+        n.flatten_leaves(&mut leaves);
+    }
+    for s in &leaves {
         let entry = actions
             .iter()
             .find(|a| a.get("type").and_then(|t| t.as_str()) == Some(s.action_type.as_str()));
@@ -1340,6 +1982,7 @@ fn instance_json(inst: &WorkflowInstance) -> Value {
         "authorizedBy": inst.authorized_by,
         "createdAt": inst.created_at, "updatedAt": inst.updated_at,
         "completedAt": inst.completed_at,
+        "interpreterVersion": inst.interpreter_version,
         "state": serde_json::from_str::<Value>(&inst.state_json).unwrap_or(json!({})),
     })
 }
@@ -2340,7 +2983,15 @@ fn fail_instance(engine: &Engine, instance: &WorkflowInstance, error_code: &str,
             Err(_) => return,
         };
     let (_, comp) = parse_steps_json(&def.steps_json).unwrap_or_default();
-    run_compensation(engine, &inst, &comp);
+    // W2 note: compensation runs the flat leaf path (as today). A
+    // compensation tree containing control nodes is flattened to its
+    // leaves in definition order; control-aware compensation
+    // semantics are W5's work.
+    let mut comp_leaves: Vec<StepDef> = Vec::new();
+    for n in &comp {
+        n.flatten_leaves(&mut comp_leaves);
+    }
+    run_compensation(engine, &inst, &comp_leaves);
     let _ = crate::itsm::in_tx(engine, |engine| {
         set_instance_status(engine, &inst, "failed", inst.current_step.as_deref(), true)?;
         emit_instance_event(
@@ -2388,6 +3039,2114 @@ fn complete_instance(engine: &Engine, instance: &WorkflowInstance) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Automation Studio Phase 2 (W2): tree interpreter
+//
+// Definitions containing control steps run through this interpreter.
+// Execution state lives in `workflow_exec_nodes` (one row per node,
+// keyed by node_path), NOT in `workflow_steps`: a loop body key is
+// re-executed once per iteration, so a single row per step key
+// cannot represent per-iteration state. Branch decisions live in
+// `workflow_branch_decisions`, loop iteration state in
+// `workflow_loop_items`, variables in `workflow_variables`, and the
+// immutable start inputs in `workflow_instance_inputs` (D-14).
+// Node paths: `steps.<key>` for a top-level node;
+// `steps.<cond>.then.steps.<key>` / `.else.` for condition children;
+// `steps.<loop>.iterations[<n>].steps.<key>` for loop body children;
+// `steps.<par>.branches.<branch>.steps.<key>` for parallel children.
+// ---------------------------------------------------------------------------
+
+/// One row of `workflow_exec_nodes` (migration v25).
+/// `instance_id` is loaded from the row but never read in Rust
+/// (the caller always knows the instance); it is kept so the struct
+/// mirrors the table.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct ExecNode {
+    id: String,
+    instance_id: String,
+    node_path: String,
+    parent_path: Option<String>,
+    kind: String,
+    action_type: Option<String>,
+    step_key: Option<String>,
+    status: String,
+    attempt: i64,
+    max_attempts: i64,
+    next_attempt_at: Option<String>,
+    idempotency_key: Option<String>,
+    logical_operation_id: Option<String>,
+    locked_by: Option<String>,
+    fence_generation: i64,
+    lease_expires_at: Option<String>,
+    input_ref: Option<String>,
+    output_ref: Option<String>,
+    error_code: Option<String>,
+    next_child_index: Option<i64>,
+    iteration_index: Option<i64>,
+    completed_iterations: Option<i64>,
+    current_item_key: Option<String>,
+    item_count: Option<i64>,
+    empty_input: i64,
+    selected_branch: Option<String>,
+    decision_id: Option<String>,
+    waiting_child_path: Option<String>,
+    reconciliation_verdict: Option<String>,
+    next_reconcile_at: Option<String>,
+    state_version: i64,
+}
+
+const EXEC_NODE_COLS: &str = "id, instance_id, node_path, parent_path, kind, action_type, step_key, status, attempt, max_attempts, next_attempt_at, idempotency_key, logical_operation_id, locked_by, fence_generation, lease_expires_at, input_ref, output_ref, error_code, next_child_index, iteration_index, completed_iterations, current_item_key, item_count, empty_input, selected_branch, decision_id, waiting_child_path, reconciliation_verdict, next_reconcile_at, state_version";
+
+fn exec_node_from_row(r: &rusqlite::Row) -> rusqlite::Result<ExecNode> {
+    Ok(ExecNode {
+        id: r.get(0)?,
+        instance_id: r.get(1)?,
+        node_path: r.get(2)?,
+        parent_path: r.get(3)?,
+        kind: r.get(4)?,
+        action_type: r.get(5)?,
+        step_key: r.get(6)?,
+        status: r.get(7)?,
+        attempt: r.get(8)?,
+        max_attempts: r.get(9)?,
+        next_attempt_at: r.get(10)?,
+        idempotency_key: r.get(11)?,
+        logical_operation_id: r.get(12)?,
+        locked_by: r.get(13)?,
+        fence_generation: r.get(14)?,
+        lease_expires_at: r.get(15)?,
+        input_ref: r.get(16)?,
+        output_ref: r.get(17)?,
+        error_code: r.get(18)?,
+        next_child_index: r.get(19)?,
+        iteration_index: r.get(20)?,
+        completed_iterations: r.get(21)?,
+        current_item_key: r.get(22)?,
+        item_count: r.get(23)?,
+        empty_input: r.get(24)?,
+        selected_branch: r.get(25)?,
+        decision_id: r.get(26)?,
+        waiting_child_path: r.get(27)?,
+        reconciliation_verdict: r.get(28)?,
+        next_reconcile_at: r.get(29)?,
+        state_version: r.get(30)?,
+    })
+}
+
+fn load_exec_node(
+    conn: &Connection,
+    instance_id: &str,
+    node_path: &str,
+) -> Result<Option<ExecNode>, ApiError> {
+    conn.query_row(
+        &format!("SELECT {EXEC_NODE_COLS} FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path = ?2"),
+        params![instance_id, node_path],
+        exec_node_from_row,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+fn load_exec_nodes_for_instance(
+    conn: &Connection,
+    instance_id: &str,
+) -> Result<Vec<ExecNode>, ApiError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {EXEC_NODE_COLS} FROM workflow_exec_nodes WHERE instance_id = ?1 ORDER BY node_path ASC"
+        ))
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id], exec_node_from_row)
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(out)
+}
+
+/// Insert a `pending` node row if none exists for this path, else
+/// return the existing row. `kind` is `leaf` / `condition` / `loop` /
+/// `parallel` / `set_variable` (the control type without the
+/// `control.` prefix, for leaf it is `leaf`).
+#[allow(clippy::too_many_arguments)]
+fn ensure_exec_node(
+    conn: &Connection,
+    instance_id: &str,
+    node_path: &str,
+    parent_path: Option<&str>,
+    kind: &str,
+    action_type: Option<&str>,
+    step_key: Option<&str>,
+    max_attempts: i64,
+) -> Result<ExecNode, ApiError> {
+    if let Some(existing) = load_exec_node(conn, instance_id, node_path)? {
+        return Ok(existing);
+    }
+    let id = format!("wf-node-{}", crypto::new_uuid());
+    let now = now_str();
+    conn.execute(
+        "INSERT INTO workflow_exec_nodes(id, instance_id, node_path, parent_path, kind, action_type, step_key, status, attempt, max_attempts, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9, ?9)",
+        params![id, instance_id, node_path, parent_path, kind, action_type, step_key, max_attempts, now],
+    )
+    .map_err(ApiError::from)?;
+    load_exec_node(conn, instance_id, node_path)?.ok_or_else(|| {
+        ApiError::unknown(format!(
+            "workflow_exec_nodes row for {node_path} vanished after insert"
+        ))
+    })
+}
+
+/// Persist every field of an `ExecNode` (single UPDATE). Callers
+/// load a row, mutate the struct, and save it; `state_version`
+/// increments on every save so a stale writer can be detected.
+fn save_exec_node(conn: &Connection, node: &ExecNode) -> Result<(), ApiError> {
+    let now = now_str();
+    conn.execute(
+        "UPDATE workflow_exec_nodes SET parent_path = ?1, kind = ?2, action_type = ?3, step_key = ?4, status = ?5, attempt = ?6, max_attempts = ?7, next_attempt_at = ?8, idempotency_key = ?9, logical_operation_id = ?10, locked_by = ?11, fence_generation = ?12, lease_expires_at = ?13, input_ref = ?14, output_ref = ?15, error_code = ?16, next_child_index = ?17, iteration_index = ?18, completed_iterations = ?19, current_item_key = ?20, item_count = ?21, empty_input = ?22, selected_branch = ?23, decision_id = ?24, waiting_child_path = ?25, reconciliation_verdict = ?26, next_reconcile_at = ?27, state_version = ?28, updated_at = ?29 WHERE id = ?30",
+        params![
+            node.parent_path,
+            node.kind,
+            node.action_type,
+            node.step_key,
+            node.status,
+            node.attempt,
+            node.max_attempts,
+            node.next_attempt_at,
+            node.idempotency_key,
+            node.logical_operation_id,
+            node.locked_by,
+            node.fence_generation,
+            node.lease_expires_at,
+            node.input_ref,
+            node.output_ref,
+            node.error_code,
+            node.next_child_index,
+            node.iteration_index,
+            node.completed_iterations,
+            node.current_item_key,
+            node.item_count,
+            node.empty_input,
+            node.selected_branch,
+            node.decision_id,
+            node.waiting_child_path,
+            node.reconciliation_verdict,
+            node.next_reconcile_at,
+            node.state_version + 1,
+            now,
+            node.id,
+        ],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// A loop iteration row (`workflow_loop_items`).
+#[derive(Clone, Debug)]
+struct LoopItemRow {
+    iteration_index: i64,
+    item_key: String,
+    status: String,
+}
+
+fn load_loop_items(
+    conn: &Connection,
+    instance_id: &str,
+    loop_path: &str,
+) -> Result<Vec<LoopItemRow>, ApiError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT iteration_index, item_key, status FROM workflow_loop_items WHERE instance_id = ?1 AND loop_path = ?2 ORDER BY iteration_index ASC",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id, loop_path], |r| {
+            Ok(LoopItemRow {
+                iteration_index: r.get(0)?,
+                item_key: r.get(1)?,
+                status: r.get(2)?,
+            })
+        })
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(ApiError::from)?);
+    }
+    Ok(out)
+}
+
+fn ensure_loop_item(
+    conn: &Connection,
+    instance_id: &str,
+    loop_path: &str,
+    iteration_index: i64,
+    item_key: &str,
+) -> Result<(), ApiError> {
+    let id = format!("wf-loopitem-{}", crypto::new_uuid());
+    conn.execute(
+        "INSERT OR IGNORE INTO workflow_loop_items(id, instance_id, loop_path, iteration_index, item_key, status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+        params![id, instance_id, loop_path, iteration_index, item_key],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+fn set_loop_item_status(
+    conn: &Connection,
+    instance_id: &str,
+    loop_path: &str,
+    iteration_index: i64,
+    status: &str,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE workflow_loop_items SET status = ?1 WHERE instance_id = ?2 AND loop_path = ?3 AND iteration_index = ?4",
+        params![status, instance_id, loop_path, iteration_index],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Record a branch decision (`workflow_branch_decisions`). The row
+/// stores the condition, the selected branch, the referenced paths
+/// and a SHA-256 hash of the resolved values — never the values
+/// themselves (Gate 1: decision records store paths + hash).
+fn record_branch_decision(
+    conn: &Connection,
+    instance_id: &str,
+    node_path: &str,
+    condition_json: &Value,
+    selected_branch: &str,
+    referenced_paths: &[String],
+    input_hash: &str,
+) -> Result<String, ApiError> {
+    let id = format!("wf-decision-{}", crypto::new_uuid());
+    let now = now_str();
+    conn.execute(
+        "INSERT INTO workflow_branch_decisions(id, instance_id, node_path, condition_json, selected_branch, referenced_paths_json, input_hash, evaluated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![id, instance_id, node_path, condition_json.to_string(), selected_branch, serde_json::to_string(referenced_paths).unwrap_or_else(|_| "[]".to_string()), input_hash, now],
+    )
+    .map_err(ApiError::from)?;
+    Ok(id)
+}
+
+fn load_branch_decision(
+    conn: &Connection,
+    instance_id: &str,
+    node_path: &str,
+) -> Result<Option<(String, String)>, ApiError> {
+    conn.query_row(
+        "SELECT selected_branch, id FROM workflow_branch_decisions WHERE instance_id = ?1 AND node_path = ?2",
+        params![instance_id, node_path],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Load all workflow variables for an instance (`vars.*`).
+fn load_variables(
+    conn: &Connection,
+    instance_id: &str,
+) -> Result<std::collections::HashMap<String, Value>, ApiError> {
+    let mut stmt = conn
+        .prepare("SELECT name, value_json FROM workflow_variables WHERE instance_id = ?1")
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(ApiError::from)?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows {
+        let (name, value_json) = r.map_err(ApiError::from)?;
+        if let Ok(v) = serde_json::from_str(&value_json) {
+            out.insert(name, v);
+        }
+    }
+    Ok(out)
+}
+
+/// Write a workflow variable (`vars.<name>`). The value is scanned
+/// for secret material before it is stored (a variable must never
+/// be a secret carrier); the row records the setter node path and a
+/// checkpoint sequence. Upsert: re-setting a variable replaces its
+/// value (the latest write wins).
+fn set_variable_row(
+    conn: &Connection,
+    instance_id: &str,
+    name: &str,
+    value: &Value,
+    set_by_node_path: &str,
+) -> Result<(), ApiError> {
+    crate::secret_scan::scan_json(value, &format!("vars.{name}"))?;
+    let value_json = serde_json::to_string(value)
+        .map_err(|_| ApiError::validation("workflow variable value is not serialisable"))?;
+    let value_hash = crypto::sha256_hex(&value_json);
+    let seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(checkpoint_seq), 0) FROM workflow_variables WHERE instance_id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten()
+        .unwrap_or(0);
+    let now = now_str();
+    conn.execute(
+        "INSERT INTO workflow_variables(instance_id, name, value_json, value_hash, set_by_node_path, checkpoint_seq, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(instance_id, name) DO UPDATE SET value_json = excluded.value_json, value_hash = excluded.value_hash, set_by_node_path = excluded.set_by_node_path, checkpoint_seq = excluded.checkpoint_seq, updated_at = excluded.updated_at",
+        params![instance_id, name, value_json, value_hash, set_by_node_path, seq + 1, now],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Write the immutable start-inputs row (`workflow_instance_inputs`,
+/// D-14). Event-triggered starts supply the real trigger event id
+/// and envelope; manual starts store NULL for `trigger_event_id`
+/// and a minimal `{"eventType": "manual"}` envelope descriptor
+/// (hashed for `trigger_envelope_hash`, which is NOT NULL). No
+/// synthetic trigger event id is ever invented. The existing
+/// `workflow_instances.trigger_event_id` column (TEXT NOT NULL from
+/// v16) is supplied by the start path's own contract
+/// (`manual-<uuid>` for manual starts, the real event id for
+/// event-triggered starts) and is NOT altered here.
+#[allow(clippy::too_many_arguments)]
+fn write_instance_inputs(
+    conn: &Connection,
+    instance_id: &str,
+    input: &Value,
+    trigger_event_id: Option<&str>,
+    trigger_envelope: Option<&Value>,
+    definition_id: &str,
+    definition_version: i64,
+    catalogue_version: i64,
+    started_by: &str,
+    authorized_by: Option<&str>,
+    delegation_json: Option<&Value>,
+    chain_depth: i64,
+) -> Result<(), ApiError> {
+    let envelope_json = match trigger_envelope {
+        Some(e) => e.clone(),
+        None => json!({"eventType": "manual"}),
+    };
+    let envelope_str = serde_json::to_string(&envelope_json)
+        .map_err(|_| ApiError::validation("trigger envelope is not serialisable"))?;
+    let envelope_hash = crypto::sha256_hex(&envelope_str);
+    let now = now_str();
+    conn.execute(
+        "INSERT OR IGNORE INTO workflow_instance_inputs(instance_id, input_json, trigger_event_id, trigger_envelope_json, trigger_envelope_hash, trigger_envelope_ref, definition_id, definition_version, catalogue_version, started_by, authorized_by, delegation_json, chain_depth, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            instance_id,
+            input.to_string(),
+            trigger_event_id,
+            envelope_str,
+            envelope_hash,
+            definition_id,
+            definition_version,
+            catalogue_version,
+            started_by,
+            authorized_by,
+            delegation_json.map(|v| v.to_string()),
+            chain_depth,
+            now,
+        ],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Per-advance interpreter context: the instance's input, trigger
+/// event, step outputs, loop/parallel outputs, variables, and the
+/// current loop items. Rebuilt from durable rows at the start of
+/// every advance call, so a resume after a crash sees exactly what
+/// completed before it.
+struct InterpCtx {
+    instance_id: String,
+    definition_id: String,
+    definition_version: i64,
+    input: Value,
+    trigger_event: Value,
+    /// step_key -> output (the leaf detail string, or the structured
+    /// output JSON for a container node). For a key executed in
+    /// several loop iterations, this is the most recent completed
+    /// iteration's output.
+    step_outputs: std::collections::HashMap<String, Value>,
+    /// loop key -> keyed output map (item_key -> iteration output).
+    loop_outputs: std::collections::HashMap<String, Value>,
+    /// parallel key -> keyed output map (branch_key -> branch entry).
+    parallel_outputs: std::collections::HashMap<String, Value>,
+    /// bare variable name -> value (`vars.*`).
+    vars: std::collections::HashMap<String, Value>,
+    /// loop key -> the current iteration's item value
+    /// (`steps.<loopKey>.item`).
+    current_items: std::collections::HashMap<String, Value>,
+    /// Leaves executed in this advance call (bounded by the advance
+    /// guard; W10's 5,000-step cap is enforced against this + the
+    /// instance's total executed count).
+    executed_leaves: i64,
+}
+
+impl InterpCtx {
+    fn new(conn: &Connection, instance: &WorkflowInstance) -> Result<InterpCtx, ApiError> {
+        let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
+        let input = state.get("input").cloned().unwrap_or(json!({}));
+        let trigger_event = state.get("triggerEvent").cloned().unwrap_or(Value::Null);
+        let vars = load_variables(conn, &instance.id)?;
+        // Step outputs from completed node rows. A leaf's output is
+        // its detail string; a container's output is its structured
+        // JSON (loop keyed map / parallel keyed map / condition
+        // branch map). For a key with several completed nodes (loop
+        // iterations), the last one in path order wins.
+        let mut step_outputs: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        let mut loop_outputs: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        let mut parallel_outputs: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        for node in load_exec_nodes_for_instance(conn, &instance.id)? {
+            if node.status != "completed" {
+                continue;
+            }
+            let Some(key) = &node.step_key else { continue };
+            let Some(output_ref) = &node.output_ref else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(output_ref)
+                .unwrap_or_else(|_| Value::String(output_ref.clone()));
+            step_outputs.insert(key.clone(), value.clone());
+            match node.kind.as_str() {
+                "loop" => {
+                    loop_outputs.insert(key.clone(), value);
+                }
+                "parallel" => {
+                    parallel_outputs.insert(key.clone(), value);
+                }
+                _ => {}
+            }
+        }
+        Ok(InterpCtx {
+            instance_id: instance.id.clone(),
+            definition_id: instance.definition_id.clone(),
+            definition_version: instance.definition_version,
+            input,
+            trigger_event,
+            step_outputs,
+            loop_outputs,
+            parallel_outputs,
+            vars,
+            current_items: std::collections::HashMap::new(),
+            executed_leaves: 0,
+        })
+    }
+}
+
+/// JSON equality matching `events::json_eq`: numbers compare by
+/// f64, everything else by value equality.
+fn workflow_json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x
+            .as_f64()
+            .zip(y.as_f64())
+            .map(|(x, y)| x == y)
+            .unwrap_or(false),
+        _ => a == b,
+    }
+}
+
+/// Resolve a dotted field path against a JSON root object. Returns
+/// `None` when any part is missing (distinct from a present null).
+fn resolve_dotted(root: &Value, field: &str) -> Option<Value> {
+    let mut cur = root.clone();
+    for part in field.split('.') {
+        match cur {
+            Value::Object(ref map) => cur = map.get(part)?.clone(),
+            Value::Array(ref items) => {
+                // Numeric index into an array (e.g. `inputs.devices.0`).
+                let idx: usize = part.parse().ok()?;
+                cur = items.get(idx)?.clone();
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Collect the field paths a condition references (for the branch
+/// decision record's `referenced_paths_json`).
+fn condition_referenced_paths(cond: &Value, out: &mut Vec<String>) {
+    let Some(obj) = cond.as_object() else {
+        return;
+    };
+    if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
+        for c in all {
+            condition_referenced_paths(c, out);
+        }
+    }
+    if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
+        for c in any {
+            condition_referenced_paths(c, out);
+        }
+    }
+    if let Some(not) = obj.get("not") {
+        condition_referenced_paths(not, out);
+    }
+    if let Some(field) = obj.get("field").and_then(|v| v.as_str()) {
+        out.push(field.to_string());
+    }
+    if let Some(Value::String(s)) = obj.get("value") {
+        if s.starts_with("{{") && s.ends_with("}}") {
+            out.push(s[2..s.len() - 2].trim().to_string());
+        }
+    }
+}
+
+/// Resolve a workflow field path (`trigger.*` / `inputs.*` /
+/// `vars.*` / `steps.<key>.output` / `steps.<key>.item` / `run.*` /
+/// `error.*`) against the interpreter context. Returns `None` when
+/// the path does not exist.
+fn resolve_workflow_field(ctx: &InterpCtx, field: &str) -> Option<Value> {
+    let (ns, rest) = field.split_once('.').unwrap_or((field, ""));
+    match ns {
+        "trigger" => {
+            if ctx.trigger_event.is_null() {
+                return None;
+            }
+            resolve_dotted(&ctx.trigger_event, rest)
+        }
+        "inputs" => resolve_dotted(&ctx.input, rest),
+        "vars" => {
+            let (name, tail) = rest.split_once('.').unwrap_or((rest, ""));
+            let base = ctx.vars.get(name)?.clone();
+            if tail.is_empty() {
+                Some(base)
+            } else {
+                resolve_dotted(&base, tail)
+            }
+        }
+        "steps" => {
+            let (key, tail) = rest.split_once('.').unwrap_or((rest, ""));
+            match tail {
+                "output" => ctx.step_outputs.get(key).cloned(),
+                "item" => ctx.current_items.get(key).cloned(),
+                _ => None,
+            }
+        }
+        "run" => match rest {
+            "instanceId" => Some(Value::String(ctx.instance_id.clone())),
+            "definitionId" => Some(Value::String(ctx.definition_id.clone())),
+            "definitionVersion" => Some(json!(ctx.definition_version)),
+            _ => None,
+        },
+        "error" => None,
+        _ => None,
+    }
+}
+
+/// Evaluate a `control.condition` condition against the interpreter
+/// context. Same 9 operators as `events::eval_condition`, same
+/// `all`/`any`/`not` compounds. Difference: a field that does not
+/// exist FAILS the evaluation (`CONDITION_EVAL_FAILED`, retryable
+/// false) instead of silently evaluating against null — a condition
+/// over a missing value has no branch to take, and there is no
+/// default branch. `exists` is the exception: it tests presence,
+/// so a missing field is simply "does not exist".
+fn workflow_eval_condition(cond: &Value, ctx: &InterpCtx) -> Result<bool, ApiError> {
+    let cond_failed = |msg: String| ApiError::validation(format!("CONDITION_EVAL_FAILED: {msg}"));
+    let Some(obj) = cond.as_object() else {
+        return Err(cond_failed("condition must be a JSON object".to_string()));
+    };
+    if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
+        for c in all {
+            if !workflow_eval_condition(c, ctx)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
+        for c in any {
+            if workflow_eval_condition(c, ctx)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some(not) = obj.get("not") {
+        return Ok(!workflow_eval_condition(not, ctx)?);
+    }
+    let (Some(field), Some(op)) = (
+        obj.get("field").and_then(|v| v.as_str()),
+        obj.get("op").and_then(|v| v.as_str()),
+    ) else {
+        return Err(cond_failed(
+            "condition needs a 'field' and an 'op'".to_string(),
+        ));
+    };
+    // The expected value: a literal, or a whole-string `{{path}}`
+    // template resolved against the context.
+    let want: Value = match obj.get("value") {
+        Some(Value::String(s)) if s.starts_with("{{") && s.ends_with("}}") => {
+            let path = s[2..s.len() - 2].trim();
+            resolve_workflow_field(ctx, path).ok_or_else(|| {
+                cond_failed(format!(
+                    "condition value template '{path}' does not resolve"
+                ))
+            })?
+        }
+        Some(v) => v.clone(),
+        None => Value::Null,
+    };
+    if op == "exists" {
+        let exists = resolve_workflow_field(ctx, field).is_some();
+        return Ok(if want.as_bool().unwrap_or(true) {
+            exists
+        } else {
+            !exists
+        });
+    }
+    let actual = resolve_workflow_field(ctx, field)
+        .ok_or_else(|| cond_failed(format!("condition field '{field}' does not exist")))?;
+    Ok(match op {
+        "==" => workflow_json_eq(&actual, &want),
+        "!=" => !workflow_json_eq(&actual, &want),
+        "in" => want
+            .as_array()
+            .map(|arr| arr.iter().any(|v| workflow_json_eq(&actual, v)))
+            .unwrap_or(false),
+        "contains" => match (&actual, &want) {
+            (Value::String(h), Value::String(n)) => h.contains(n.as_str()),
+            (Value::Array(items), v) => items.iter().any(|i| workflow_json_eq(i, v)),
+            _ => false,
+        },
+        "<" | "<=" | ">" | ">=" => {
+            let ord = match (&actual, &want) {
+                (Value::Number(a), Value::Number(b)) => a
+                    .as_f64()
+                    .zip(b.as_f64())
+                    .and_then(|(a, b)| a.partial_cmp(&b)),
+                (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+                _ => None,
+            };
+            matches!(
+                (ord, op),
+                (Some(std::cmp::Ordering::Less), "<" | "<=")
+                    | (Some(std::cmp::Ordering::Equal), "<=" | ">=")
+                    | (Some(std::cmp::Ordering::Greater), ">" | ">=")
+            )
+        }
+        _ => false,
+    })
+}
+
+/// Materialise a loop's items into `(item_key, item_value)` pairs.
+/// A `count` loop yields `count` iterations with item keys
+/// `0..count-1` and values equal to the iteration indices. An
+/// `items` literal array yields one iteration per element, with the
+/// item key being the element's string/number form (or the index
+/// when the element is an object/array/bool/null). An `items`
+/// expression string `{{path}}` resolves against the context and
+/// must yield an array. The list is materialised ONCE (keys only
+/// are persisted in `workflow_loop_items`; payloads are never
+/// stored there). The item count is capped at
+/// `MAX_LOOP_ITERATIONS`.
+fn materialise_loop_items(
+    node: &TreeNode,
+    ctx: &InterpCtx,
+) -> Result<Vec<(String, Value)>, ApiError> {
+    if let Some(count) = node.loop_count {
+        if !(0..=MAX_LOOP_ITERATIONS).contains(&count) {
+            return Err(ApiError::validation(format!(
+                "control.loop '{}' count {count} exceeds the {MAX_LOOP_ITERATIONS}-iteration cap",
+                node.key
+            )));
+        }
+        return Ok((0..count).map(|i| (i.to_string(), json!(i))).collect());
+    }
+    let items = node.loop_items.clone().unwrap_or(Value::Null);
+    let arr: Vec<Value> = match &items {
+        Value::Array(a) => a.clone(),
+        Value::String(s) if s.starts_with("{{") && s.ends_with("}}") => {
+            let path = s[2..s.len() - 2].trim();
+            let resolved = resolve_workflow_field(ctx, path).ok_or_else(|| {
+                ApiError::validation(format!(
+                    "control.loop '{}' items expression '{path}' does not resolve",
+                    node.key
+                ))
+            })?;
+            resolved.as_array().cloned().ok_or_else(|| {
+                ApiError::validation(format!(
+                    "control.loop '{}' items expression '{path}' did not resolve to an array",
+                    node.key
+                ))
+            })?
+        }
+        Value::String(s) => {
+            return Err(ApiError::validation(format!(
+                "control.loop '{}' items string '{s}' is not a {{{{...}}}} expression",
+                node.key
+            )));
+        }
+        _ => {
+            return Err(ApiError::validation(format!(
+                "control.loop '{}' needs 'items' as an expression string or a literal array",
+                node.key
+            )));
+        }
+    };
+    if arr.len() as i64 > MAX_LOOP_ITERATIONS {
+        return Err(ApiError::validation(format!(
+            "control.loop '{}' has {} items, exceeding the {MAX_LOOP_ITERATIONS}-iteration cap",
+            node.key,
+            arr.len()
+        )));
+    }
+    let mut seen_keys: Vec<String> = Vec::new();
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (i, item) in arr.into_iter().enumerate() {
+        let base_key = match &item {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => i.to_string(),
+        };
+        // Item keys must be unique per loop (they identify the
+        // iteration); a duplicate falls back to the index.
+        let key = if seen_keys.contains(&base_key) {
+            i.to_string()
+        } else {
+            base_key
+        };
+        seen_keys.push(key.clone());
+        out.push((key, item));
+    }
+    Ok(out)
+}
+
+/// Outcome of advancing one sequence by one unit of work (one
+/// leaf, or one parallel pass). `Progress` means one leaf executed
+/// and more work remains; `Done` means the sequence is fully
+/// complete (and no leaf was executed in this call).
+enum OneOutcome {
+    Done,
+    Progress,
+    Waiting,
+    Paused,
+    Failed { error_code: String, message: String },
+}
+
+/// Build a child node path from a parent path and a segment.
+fn child_node_path(parent_path: &str, segment: &str) -> String {
+    if parent_path.is_empty() {
+        segment.to_string()
+    } else {
+        format!("{parent_path}.{segment}")
+    }
+}
+
+/// Resolve a value's `{{...}}` templates against the interpreter
+/// context (steps/vars/inputs/trigger), after the existing
+/// `resolve_value` (which handles `$input.` and the built-in
+/// placeholders). A whole-string `{{path}}` resolves to the value
+/// itself (type preserved); an embedded template stringifies the
+/// resolved value. An unresolvable path resolves to Null (the
+/// action then fails honestly, as `$input.` does today).
+fn resolve_value_interp(value: &Value, instance: &WorkflowInstance, ctx: &InterpCtx) -> Value {
+    let resolved = resolve_value(value, instance);
+    match &resolved {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("{{")
+                && trimmed.ends_with("}}")
+                && trimmed.matches("{{").count() == 1
+            {
+                let path = trimmed[2..trimmed.len() - 2].trim();
+                if let Some(v) = resolve_workflow_field(ctx, path) {
+                    return v;
+                }
+                return Value::Null;
+            }
+            if s.contains("{{") {
+                let mut out = s.clone();
+                let mut rest = s.as_str();
+                while let Some(start) = rest.find("{{") {
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find("}}") else { break };
+                    let path = after[..end].trim();
+                    let replacement = resolve_workflow_field(ctx, path)
+                        .map(|v| match &v {
+                            Value::String(s) => s.clone(),
+                            other => serde_json::to_string(other).unwrap_or_default(),
+                        })
+                        .unwrap_or_default();
+                    let token = &rest[start..start + 2 + end + 2];
+                    out = out.replacen(token, &replacement, 1);
+                    rest = &rest[start + 2 + end + 2..];
+                }
+                return Value::String(out);
+            }
+            resolved
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| resolve_value_interp(v, instance, ctx))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), resolve_value_interp(v, instance, ctx));
+            }
+            Value::Object(out)
+        }
+        _ => resolved,
+    }
+}
+
+/// Collect the outputs of completed nodes under a path prefix as a
+/// `{step_key: output}` map (used for condition-branch, loop
+/// iteration and parallel-branch outputs).
+fn outputs_under_prefix(
+    conn: &Connection,
+    instance_id: &str,
+    prefix: &str,
+) -> Result<Value, ApiError> {
+    let nodes = load_exec_nodes_for_instance(conn, instance_id)?;
+    let mut map = serde_json::Map::new();
+    for node in nodes {
+        if node.status != "completed" {
+            continue;
+        }
+        if !node.node_path.starts_with(prefix) {
+            continue;
+        }
+        // Only direct descendants' outputs (the prefix itself is the
+        // container; its own output is recorded separately).
+        if node.node_path == prefix {
+            continue;
+        }
+        let Some(key) = &node.step_key else { continue };
+        let Some(output_ref) = &node.output_ref else {
+            continue;
+        };
+        let value: Value =
+            serde_json::from_str(output_ref).unwrap_or_else(|_| Value::String(output_ref.clone()));
+        map.insert(key.clone(), value);
+    }
+    Ok(Value::Object(map))
+}
+
+/// Mark a whole subtree as `skipped` (an untaken condition branch):
+/// create a `skipped` node row for every node in the list (and
+/// their descendants), so the tree shows they were not taken.
+fn mark_subtree_skipped(
+    conn: &Connection,
+    instance_id: &str,
+    nodes: &[TreeNode],
+    parent_path: &str,
+) -> Result<(), ApiError> {
+    for node in nodes {
+        let path = child_node_path(parent_path, &format!("steps.{}", node.key));
+        let kind = if node.is_control() {
+            node.action_type.trim_start_matches("control.").to_string()
+        } else {
+            "leaf".to_string()
+        };
+        let mut row = ensure_exec_node(
+            conn,
+            instance_id,
+            &path,
+            Some(parent_path),
+            &kind,
+            Some(&node.action_type),
+            Some(&node.key),
+            node.max_attempts,
+        )?;
+        if row.status != "skipped" {
+            row.status = "skipped".to_string();
+            save_exec_node(conn, &row)?;
+        }
+        match node.action_type.as_str() {
+            CONTROL_CONDITION => {
+                mark_subtree_skipped(conn, instance_id, &node.then_nodes, &format!("{path}.then"))?;
+                mark_subtree_skipped(conn, instance_id, &node.else_nodes, &format!("{path}.else"))?;
+            }
+            CONTROL_LOOP => {
+                // A skipped loop has no iterations; its body is
+                // skipped once (iteration 0 placeholder path).
+                mark_subtree_skipped(
+                    conn,
+                    instance_id,
+                    &node.loop_body,
+                    &format!("{path}.iterations[0]"),
+                )?;
+            }
+            CONTROL_PARALLEL => {
+                for (bkey, bnodes) in &node.branches {
+                    mark_subtree_skipped(
+                        conn,
+                        instance_id,
+                        bnodes,
+                        &format!("{path}.branches.{bkey}"),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Execute one leaf node (a non-control step) through its node row:
+/// lock (own tx) → execute via `execute_step_action` → record the
+/// outcome (own tx). Mirrors the flat path's lock/execute/record
+/// shape, but the node row (not a `workflow_steps` row) is the
+/// record. Returns `Progress` (completed), `Waiting`, `Paused`
+/// (retryable failure, backoff set — the instance stays running and
+/// a later advance retries), or `Failed`.
+fn exec_leaf_node(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    node: &TreeNode,
+    node_path: &str,
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+    let step = node.to_step_def();
+    let mut row = ensure_exec_node(
+        &engine.conn,
+        &ctx.instance_id,
+        node_path,
+        Some(parent_path),
+        "leaf",
+        Some(&node.action_type),
+        Some(&node.key),
+        node.max_attempts,
+    )?;
+    // A failed row retries only when attempts remain AND the backoff
+    // has elapsed (same rule as the flat path).
+    if row.status == "failed" {
+        if row.attempt >= row.max_attempts {
+            return Ok(OneOutcome::Failed {
+                error_code: row
+                    .error_code
+                    .clone()
+                    .unwrap_or_else(|| "STEP_FAILED".to_string()),
+                message: format!(
+                    "leaf '{}' exhausted its {} attempts",
+                    node.key, row.max_attempts
+                ),
+            });
+        }
+        if let Some(next_at) = &row.next_attempt_at {
+            if let Some(t) = parse_rfc3339(next_at) {
+                if chrono::Utc::now() < t {
+                    return Ok(OneOutcome::Paused);
+                }
+            }
+        }
+    }
+    // --- Lock the node (own transaction) ---
+    let attempt_no = row.attempt + 1;
+    let lease_until = (chrono::Utc::now() + chrono::Duration::seconds(STEP_LEASE_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let idempotency_key = format!("wf-node:{}:{}:{attempt_no}", ctx.instance_id, node_path);
+    // The logical operation id is the per-node identity: the same
+    // node retried keeps the same id (W3's rule, implemented here
+    // for leaves so retries never mint a second identity).
+    let logical_op_id = format!("wf-node:{}:{}", ctx.instance_id, node_path);
+    // Resolve params against the interpreter context (steps/vars/
+    // inputs/trigger templates), then lock.
+    let resolved_params = resolve_value_interp(&step.params, &instance, ctx);
+    let mut resolved_step = step.clone();
+    resolved_step.params = resolved_params.clone();
+    crash_point("before-lock-tx");
+    crate::itsm::in_tx(engine, |engine| {
+        row.status = "running".to_string();
+        row.attempt = attempt_no;
+        row.idempotency_key = Some(idempotency_key.clone());
+        row.logical_operation_id = Some(logical_op_id.clone());
+        row.locked_by = Some(WORKFLOW_ACTOR_ID.to_string());
+        row.lease_expires_at = Some(lease_until.clone());
+        row.error_code = None;
+        row.input_ref = Some(resolved_params.to_string());
+        save_exec_node(&engine.conn, &row)?;
+        set_instance_status(engine, &instance, "running", Some(&node.key), false)?;
+        emit_instance_event(
+            engine,
+            &instance,
+            "molecule.workflow.step_started",
+            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "maxAttempts": node.max_attempts}),
+        )?;
+        Ok(())
+    })?;
+    crash_point("after-lock-before-dispatch");
+    // --- Execute the action (its own transaction) ---
+    let inst_now = load_instance(&engine.conn, &ctx.instance_id)?;
+    let outcome = execute_step_action(engine, &inst_now, &resolved_step);
+    ctx.executed_leaves += 1;
+    match outcome {
+        StepOutcome::Completed { detail } => {
+            crash_point("after-effect-before-outcome-tx");
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "completed".to_string();
+                row.locked_by = None;
+                row.lease_expires_at = None;
+                row.output_ref = Some(detail.clone());
+                save_exec_node(&engine.conn, &row)?;
+                crash_point("mid-outcome-tx");
+                emit_instance_event(
+                    engine,
+                    &inst_now,
+                    "molecule.workflow.step_completed",
+                    json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no}),
+                )?;
+                Ok(())
+            })?;
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.step.completed",
+                &inst_now.id,
+                "success",
+                &format!("step '{}' ({})", node.key, node.action_type),
+            );
+            crash_point("after-outcome-tx");
+            ctx.step_outputs
+                .insert(node.key.clone(), Value::String(detail));
+            Ok(OneOutcome::Progress)
+        }
+        StepOutcome::Waiting { kind, detail } => {
+            // wait.timer / wait.window create an owned timer row in
+            // the SAME transaction as the waiting transition. The
+            // timer purpose names the NODE path (not the step key),
+            // so `process_timers` can complete the right iteration's
+            // node: `timer-node:<node_path>` / `window-open-node:<node_path>`.
+            let timer: Option<(String, String, String)> = if kind == "timer" || kind == "window" {
+                let fire_at = if kind == "window" {
+                    params_fire_at_window(&resolved_params)
+                } else {
+                    params_fire_at_timer(&resolved_params)
+                };
+                let fire_at = fire_at.unwrap_or_else(now_str);
+                let timer_id = format!("wf-timer-{}", crypto::new_uuid());
+                let purpose = if kind == "window" {
+                    format!("window-open-node:{node_path}")
+                } else {
+                    format!("timer-node:{node_path}")
+                };
+                Some((timer_id, fire_at, purpose))
+            } else {
+                None
+            };
+            crate::itsm::in_tx(engine, |engine| {
+                if let Some((timer_id, fire_at, purpose)) = &timer {
+                    engine.conn.execute(
+                        "INSERT INTO workflow_timers(id, instance_id, fire_at, purpose, fired) VALUES (?1, ?2, ?3, ?4, 0)",
+                        params![timer_id, ctx.instance_id, fire_at, purpose],
+                    ).map_err(ApiError::from)?;
+                }
+                row.status = "waiting".to_string();
+                row.locked_by = None;
+                row.lease_expires_at = None;
+                row.output_ref = Some(detail.clone());
+                save_exec_node(&engine.conn, &row)?;
+                set_instance_status(engine, &inst_now, "waiting", Some(&node.key), false)?;
+                emit_instance_event(
+                    engine,
+                    &inst_now,
+                    "molecule.workflow.waiting",
+                    json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "status": "waiting"}),
+                )?;
+                Ok(())
+            })?;
+            Ok(OneOutcome::Waiting)
+        }
+        StepOutcome::Failed {
+            error_code,
+            message,
+            retryable,
+        } => {
+            let attempts_left = attempt_no < node.max_attempts;
+            if retryable && attempts_left {
+                let delay = retry_delay_secs(attempt_no);
+                let next_at = (chrono::Utc::now() + chrono::Duration::seconds(delay))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                crate::itsm::in_tx(engine, |engine| {
+                    row.status = "failed".to_string();
+                    row.next_attempt_at = Some(next_at.clone());
+                    row.locked_by = None;
+                    row.lease_expires_at = None;
+                    row.error_code = Some(error_code.clone());
+                    save_exec_node(&engine.conn, &row)?;
+                    emit_instance_event(
+                        engine,
+                        &inst_now,
+                        "molecule.workflow.step_failed",
+                        json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
+                    )?;
+                    emit_instance_event(
+                        engine,
+                        &inst_now,
+                        "molecule.workflow.step_retried",
+                        json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "maxAttempts": node.max_attempts}),
+                    )?;
+                    Ok(())
+                })?;
+                let _ = engine.audit(
+                    WORKFLOW_ACTOR_ID,
+                    "workflow.step.failed",
+                    &inst_now.id,
+                    "failed",
+                    &format!(
+                        "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                        node.key
+                    ),
+                );
+                return Ok(OneOutcome::Paused);
+            }
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "failed".to_string();
+                row.locked_by = None;
+                row.lease_expires_at = None;
+                row.error_code = Some(error_code.clone());
+                save_exec_node(&engine.conn, &row)?;
+                emit_instance_event(
+                    engine,
+                    &inst_now,
+                    "molecule.workflow.step_failed",
+                    json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt_no, "errorCode": error_code}),
+                )?;
+                Ok(())
+            })?;
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.step.failed",
+                &inst_now.id,
+                "failed",
+                &format!(
+                    "step '{}' attempt {attempt_no}: {error_code}: {message}",
+                    node.key
+                ),
+            );
+            Ok(OneOutcome::Failed {
+                error_code,
+                message,
+            })
+        }
+    }
+}
+
+/// Advance one sequence by one unit of work (one leaf, or one
+/// parallel pass). `parent_path` is the path prefix for this
+/// sequence's nodes ("" for the top level). A child call returning
+/// `Done` means that child is complete AND no leaf was executed in
+/// this call, so the parent keeps walking to the next node; a child
+/// returning `Progress` means one leaf executed and this call stops
+/// here.
+fn advance_sequence_one(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    nodes: &[TreeNode],
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    for node in nodes {
+        let node_path = child_node_path(parent_path, &format!("steps.{}", node.key));
+        // A `state-check` node refuses to advance until a human
+        // checks it (same rule as the flat path). A `waiting` LEAF
+        // stops here (its signal/timer resolves it externally). A
+        // `waiting` CONTAINER resumes: its wait means a child was
+        // waiting, and that child may since have completed (signal /
+        // timer delivery), so the container resets to `running` and
+        // re-checks its children below — if a child is still
+        // waiting, the dispatch returns Waiting again.
+        if let Some(existing) = load_exec_node(&engine.conn, &ctx.instance_id, &node_path)? {
+            match existing.status.as_str() {
+                "completed" | "skipped" => continue,
+                "waiting" => {
+                    if node.is_control() {
+                        let mut row = existing.clone();
+                        row.status = "running".to_string();
+                        row.waiting_child_path = None;
+                        save_exec_node(&engine.conn, &row)?;
+                    } else {
+                        return Ok(OneOutcome::Waiting);
+                    }
+                }
+                "state-check" => {
+                    return Err(ApiError::validation(format!(
+                        "Workflow instance {} node '{node_path}' is in state-check after a restart: check it with workflow.checkStep before any retry (never a blind re-execute)",
+                        ctx.instance_id
+                    )));
+                }
+                "failed" => {
+                    // Retryable-with-backoff is handled inside
+                    // exec_leaf_node (it returns Paused); a failed
+                    // node with no attempts left fails the sequence.
+                    if existing.attempt >= existing.max_attempts {
+                        return Ok(OneOutcome::Failed {
+                            error_code: existing
+                                .error_code
+                                .clone()
+                                .unwrap_or_else(|| "STEP_FAILED".to_string()),
+                            message: format!(
+                                "node '{}' exhausted its {} attempts",
+                                node.key, existing.max_attempts
+                            ),
+                        });
+                    }
+                    if let Some(next_at) = &existing.next_attempt_at {
+                        if let Some(t) = parse_rfc3339(next_at) {
+                            if chrono::Utc::now() < t {
+                                return Ok(OneOutcome::Paused);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Dispatch on the node kind. A container returning `Done`
+        // means it completed without executing a leaf in this call,
+        // so the walk continues to the next node; any other outcome
+        // returns immediately (one leaf executed, or waiting/paused/
+        // failed).
+        let outcome = match node.action_type.as_str() {
+            CONTROL_SET_VARIABLE => exec_set_variable(engine, ctx, node, &node_path, parent_path)?,
+            CONTROL_CONDITION => {
+                advance_condition_node(engine, ctx, node, &node_path, parent_path)?
+            }
+            CONTROL_LOOP => advance_loop_node(engine, ctx, node, &node_path, parent_path)?,
+            CONTROL_PARALLEL => advance_parallel_node(engine, ctx, node, &node_path, parent_path)?,
+            _ => {
+                // Leaf step.
+                exec_leaf_node(engine, ctx, node, &node_path, parent_path)?
+            }
+        };
+        match outcome {
+            OneOutcome::Done => continue,
+            other => return Ok(other),
+        }
+    }
+    Ok(OneOutcome::Done)
+}
+
+/// Advance a sequence to completion (or waiting/paused/failed) by
+/// repeatedly advancing one unit of work. `guard` bounds the leaves
+/// executed in this call (same 100 as the flat path's guard).
+fn advance_sequence(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    nodes: &[TreeNode],
+    parent_path: &str,
+    guard: i64,
+) -> Result<OneOutcome, ApiError> {
+    let mut used = 0;
+    loop {
+        match advance_sequence_one(engine, ctx, nodes, parent_path)? {
+            OneOutcome::Done => return Ok(OneOutcome::Done),
+            OneOutcome::Progress => {
+                used += 1;
+                if used >= guard {
+                    return Ok(OneOutcome::Paused);
+                }
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// Execute a `control.set_variable` node: resolve the value against
+/// the context, store it as `vars.<name>` (secret-scanned), and mark
+/// the node completed with the value as its output.
+fn exec_set_variable(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    node: &TreeNode,
+    node_path: &str,
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+    let name = node.var_name.clone().unwrap_or_default();
+    let raw_value = node.var_value.clone().unwrap_or(Value::Null);
+    let value = resolve_value_interp(&raw_value, &instance, ctx);
+    let mut row = ensure_exec_node(
+        &engine.conn,
+        &ctx.instance_id,
+        node_path,
+        Some(parent_path),
+        "set_variable",
+        Some(CONTROL_SET_VARIABLE),
+        Some(&node.key),
+        node.max_attempts,
+    )?;
+    crate::itsm::in_tx(engine, |engine| {
+        row.status = "running".to_string();
+        row.attempt = 1;
+        row.input_ref = Some(raw_value.to_string());
+        save_exec_node(&engine.conn, &row)?;
+        set_variable_row(&engine.conn, &ctx.instance_id, &name, &value, node_path)?;
+        row.status = "completed".to_string();
+        row.output_ref = Some(value.to_string());
+        save_exec_node(&engine.conn, &row)?;
+        emit_instance_event(
+            engine,
+            &instance,
+            "molecule.workflow.step_completed",
+            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_SET_VARIABLE, "attempt": 1}),
+        )?;
+        Ok(())
+    })?;
+    ctx.vars.insert(name, value.clone());
+    ctx.step_outputs.insert(node.key.clone(), value);
+    ctx.executed_leaves += 1;
+    Ok(OneOutcome::Progress)
+}
+
+/// Advance a `control.condition` node by one unit of work. The
+/// decision is evaluated once and recorded (condition + selected
+/// branch + referenced paths + SHA-256 hash of the resolved values,
+/// never the values); a resume reuses the recorded decision and
+/// never re-evaluates. The untaken branch's nodes are recorded as
+/// `skipped`.
+fn advance_condition_node(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    node: &TreeNode,
+    node_path: &str,
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+    let mut row = ensure_exec_node(
+        &engine.conn,
+        &ctx.instance_id,
+        node_path,
+        Some(parent_path),
+        "condition",
+        Some(CONTROL_CONDITION),
+        Some(&node.key),
+        node.max_attempts,
+    )?;
+    let selected: String = match load_branch_decision(&engine.conn, &ctx.instance_id, node_path)? {
+        Some((branch, _)) => branch,
+        None => {
+            let condition = node.condition.clone().unwrap_or(json!({}));
+            let taken = match workflow_eval_condition(&condition, ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Missing/invalid values: CONDITION_EVAL_FAILED
+                    // (retryable false), no default branch.
+                    crate::itsm::in_tx(engine, |engine| {
+                        row.status = "failed".to_string();
+                        row.error_code = Some("CONDITION_EVAL_FAILED".to_string());
+                        save_exec_node(&engine.conn, &row)?;
+                        emit_instance_event(
+                            engine,
+                            &instance,
+                            "molecule.workflow.step_failed",
+                            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_CONDITION, "attempt": 1, "errorCode": "CONDITION_EVAL_FAILED"}),
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(OneOutcome::Failed {
+                        error_code: "CONDITION_EVAL_FAILED".to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            let branch = if taken { "then" } else { "else" }.to_string();
+            // Record the decision: condition + selected branch +
+            // referenced paths + SHA-256 hash of the resolved values
+            // (never the values themselves).
+            let mut paths: Vec<String> = Vec::new();
+            condition_referenced_paths(&condition, &mut paths);
+            paths.sort();
+            paths.dedup();
+            let mut resolved: Vec<Value> = Vec::new();
+            for p in &paths {
+                resolved.push(resolve_workflow_field(ctx, p).unwrap_or(Value::Null));
+            }
+            let input_hash = crypto::sha256_hex(
+                &serde_json::to_string(&resolved).unwrap_or_else(|_| "[]".to_string()),
+            );
+            let decision_id = record_branch_decision(
+                &engine.conn,
+                &ctx.instance_id,
+                node_path,
+                &condition,
+                &branch,
+                &paths,
+                &input_hash,
+            )?;
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "running".to_string();
+                row.selected_branch = Some(branch.clone());
+                row.decision_id = Some(decision_id);
+                save_exec_node(&engine.conn, &row)?;
+                // The untaken branch is recorded as skipped.
+                let untaken = if branch == "then" {
+                    &node.else_nodes
+                } else {
+                    &node.then_nodes
+                };
+                let untaken_path = format!(
+                    "{node_path}.{}",
+                    if branch == "then" { "else" } else { "then" }
+                );
+                mark_subtree_skipped(&engine.conn, &ctx.instance_id, untaken, &untaken_path)?;
+                Ok(())
+            })?;
+            branch
+        }
+    };
+    let (branch_nodes, branch_path) = if selected == "then" {
+        (&node.then_nodes, format!("{node_path}.then"))
+    } else {
+        (&node.else_nodes, format!("{node_path}.else"))
+    };
+    match advance_sequence_one(engine, ctx, branch_nodes, &branch_path)? {
+        OneOutcome::Done => {
+            // The selected branch is complete: the condition node
+            // completes with the branch's step outputs as its output.
+            let output = outputs_under_prefix(&engine.conn, &ctx.instance_id, &branch_path)?;
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "completed".to_string();
+                row.output_ref = Some(output.to_string());
+                save_exec_node(&engine.conn, &row)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_completed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_CONDITION, "attempt": 1}),
+                )?;
+                Ok(())
+            })?;
+            ctx.step_outputs.insert(node.key.clone(), output);
+            Ok(OneOutcome::Done)
+        }
+        OneOutcome::Progress => Ok(OneOutcome::Progress),
+        OneOutcome::Waiting => {
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "waiting".to_string();
+                row.waiting_child_path = Some(branch_path.clone());
+                save_exec_node(&engine.conn, &row)?;
+                Ok(())
+            })?;
+            Ok(OneOutcome::Waiting)
+        }
+        other => Ok(other),
+    }
+}
+
+/// Advance a `control.loop` node by one unit of work. Items are
+/// materialised once (keys persisted in `workflow_loop_items`,
+/// payloads never stored there); completed iterations are never
+/// re-executed — a resume finds the first non-completed iteration
+/// and continues from it. An empty item list completes immediately
+/// (`completedIterations: 0`, `emptyInput: true`).
+fn advance_loop_node(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    node: &TreeNode,
+    node_path: &str,
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+    let mut row = ensure_exec_node(
+        &engine.conn,
+        &ctx.instance_id,
+        node_path,
+        Some(parent_path),
+        "loop",
+        Some(CONTROL_LOOP),
+        Some(&node.key),
+        node.max_attempts,
+    )?;
+    // Materialise items once (first entry into the loop).
+    let items: Vec<(String, Value)> = if row.item_count.is_none() {
+        let items = materialise_loop_items(node, ctx)?;
+        crate::itsm::in_tx(engine, |engine| {
+            row.status = "running".to_string();
+            row.item_count = Some(items.len() as i64);
+            row.empty_input = if items.is_empty() { 1 } else { 0 };
+            row.completed_iterations = Some(0);
+            row.iteration_index = Some(0);
+            save_exec_node(&engine.conn, &row)?;
+            for (i, (key, _)) in items.iter().enumerate() {
+                ensure_loop_item(&engine.conn, &ctx.instance_id, node_path, i as i64, key)?;
+            }
+            Ok(())
+        })?;
+        items
+    } else {
+        // Resume: rebuild the item list from the persisted keys.
+        // The values are re-materialised (the list is deterministic
+        // from the definition + inputs); only the keys are trusted
+        // from the rows.
+        let fresh = materialise_loop_items(node, ctx)?;
+        let stored = load_loop_items(&engine.conn, &ctx.instance_id, node_path)?;
+        let mut items: Vec<(String, Value)> = Vec::new();
+        for s in &stored {
+            let value = fresh
+                .get(s.iteration_index as usize)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Null);
+            items.push((s.item_key.clone(), value));
+        }
+        items
+    };
+    if items.is_empty() {
+        // Empty input: completes immediately.
+        let output = json!({});
+        crate::itsm::in_tx(engine, |engine| {
+            row.status = "completed".to_string();
+            row.completed_iterations = Some(0);
+            row.output_ref = Some(output.to_string());
+            save_exec_node(&engine.conn, &row)?;
+            emit_instance_event(
+                engine,
+                &instance,
+                "molecule.workflow.step_completed",
+                json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_LOOP, "attempt": 1}),
+            )?;
+            Ok(())
+        })?;
+        ctx.step_outputs.insert(node.key.clone(), output.clone());
+        ctx.loop_outputs.insert(node.key.clone(), output);
+        return Ok(OneOutcome::Done);
+    }
+    // Walk iterations: at most one leaf executes per call. An
+    // iteration whose body returns `Done` consumed no leaf, so the
+    // walk continues to the next iteration in the same call; a body
+    // returning `Progress` stops the call here.
+    loop {
+        let stored = load_loop_items(&engine.conn, &ctx.instance_id, node_path)?;
+        let mut current: Option<usize> = None;
+        for (i, _) in items.iter().enumerate() {
+            let status = stored
+                .get(i)
+                .map(|r| r.status.as_str())
+                .unwrap_or("pending");
+            if status != "completed" {
+                current = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = current else {
+            // All iterations complete: the loop completes with the
+            // keyed output map (item_key -> iteration output).
+            let mut map = serde_json::Map::new();
+            for (i, (key, _)) in items.iter().enumerate() {
+                let iter_path = format!("{node_path}.iterations[{i}]");
+                let output = outputs_under_prefix(&engine.conn, &ctx.instance_id, &iter_path)?;
+                map.insert(key.clone(), output);
+            }
+            let output = Value::Object(map);
+            // Secret-scan the aggregated map before persisting (Gate 4).
+            if let Err(e) =
+                crate::secret_scan::scan_json(&output, &format!("steps.{}.output", node.key))
+            {
+                crate::itsm::in_tx(engine, |engine| {
+                    row.status = "failed".to_string();
+                    row.error_code = Some("OUTPUT_REJECTED".to_string());
+                    save_exec_node(&engine.conn, &row)?;
+                    Ok(())
+                })?;
+                return Ok(OneOutcome::Failed {
+                    error_code: "OUTPUT_REJECTED".to_string(),
+                    message: format!(
+                        "control.loop '{}' output refused by secret scan: {}",
+                        node.key, e
+                    ),
+                });
+            }
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "completed".to_string();
+                row.completed_iterations = Some(items.len() as i64);
+                row.output_ref = Some(output.to_string());
+                save_exec_node(&engine.conn, &row)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_completed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_LOOP, "attempt": 1}),
+                )?;
+                Ok(())
+            })?;
+            ctx.step_outputs.insert(node.key.clone(), output.clone());
+            ctx.loop_outputs.insert(node.key.clone(), output);
+            return Ok(OneOutcome::Done);
+        };
+        let (item_key, item_value) = items[idx].clone();
+        ctx.current_items.insert(node.key.clone(), item_value);
+        let iter_path = format!("{node_path}.iterations[{idx}]");
+        crate::itsm::in_tx(engine, |engine| {
+            row.iteration_index = Some(idx as i64);
+            row.current_item_key = Some(item_key.clone());
+            save_exec_node(&engine.conn, &row)?;
+            Ok(())
+        })?;
+        match advance_sequence_one(engine, ctx, &node.loop_body, &iter_path)? {
+            OneOutcome::Done => {
+                // This iteration's body is complete and no leaf ran
+                // in this call: mark the iteration completed and
+                // keep walking to the next iteration.
+                crate::itsm::in_tx(engine, |engine| {
+                    set_loop_item_status(
+                        &engine.conn,
+                        &ctx.instance_id,
+                        node_path,
+                        idx as i64,
+                        "completed",
+                    )?;
+                    row.completed_iterations = Some((row.completed_iterations.unwrap_or(0)) + 1);
+                    save_exec_node(&engine.conn, &row)?;
+                    Ok(())
+                })?;
+                ctx.current_items.remove(&node.key);
+            }
+            OneOutcome::Progress => return Ok(OneOutcome::Progress),
+            OneOutcome::Waiting => {
+                crate::itsm::in_tx(engine, |engine| {
+                    row.status = "waiting".to_string();
+                    row.waiting_child_path = Some(iter_path.clone());
+                    save_exec_node(&engine.conn, &row)?;
+                    Ok(())
+                })?;
+                return Ok(OneOutcome::Waiting);
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// Advance a `control.parallel` node by one interleaved pass (one
+/// leaf per branch, in branch order), then evaluate the join.
+/// `failFast` (default true): a branch failure cancels all other
+/// pending/waiting branches and the parent fails with
+/// `PARALLEL_BRANCH_FAILED` once the rest are terminal; a branch
+/// that completes after the failure has its output discarded from
+/// the aggregated map (G3-OD-2). `failFast: false`: every branch
+/// runs to a terminal state; the parent completes iff all branches
+/// completed, else fails — but all outputs are retained.
+fn advance_parallel_node(
+    engine: &Engine,
+    ctx: &mut InterpCtx,
+    node: &TreeNode,
+    node_path: &str,
+    parent_path: &str,
+) -> Result<OneOutcome, ApiError> {
+    let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+    let mut row = ensure_exec_node(
+        &engine.conn,
+        &ctx.instance_id,
+        node_path,
+        Some(parent_path),
+        "parallel",
+        Some(CONTROL_PARALLEL),
+        Some(&node.key),
+        node.max_attempts,
+    )?;
+    // Ensure a node row per branch (kind "branch").
+    let mut branch_rows: Vec<(String, ExecNode)> = Vec::new();
+    for (bkey, _) in &node.branches {
+        let bpath = format!("{node_path}.branches.{bkey}");
+        let brow = ensure_exec_node(
+            &engine.conn,
+            &ctx.instance_id,
+            &bpath,
+            Some(node_path),
+            "branch",
+            None,
+            Some(bkey),
+            1,
+        )?;
+        branch_rows.push((bkey.clone(), brow));
+    }
+    if row.status == "pending" {
+        crate::itsm::in_tx(engine, |engine| {
+            row.status = "running".to_string();
+            save_exec_node(&engine.conn, &row)?;
+            Ok(())
+        })?;
+    }
+    // One interleaved pass: one leaf per branch, in branch order.
+    // A branch that already failed (failFast) cancels the rest.
+    let mut any_failed: Option<(String, String)> = None;
+    let mut any_paused = false;
+    let mut any_progress = false;
+    // If a previous pass already failed a branch under failFast,
+    // the cancellation is applied below before this pass runs.
+    let cancelled_by_failfast =
+        row.error_code.as_deref() == Some("PARALLEL_BRANCH_FAILED") && node.fail_fast;
+    for (bkey, bnodes) in &node.branches {
+        let bpath = format!("{node_path}.branches.{bkey}");
+        let brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
+            .ok_or_else(|| ApiError::unknown(format!("parallel branch row {bpath} missing")))?;
+        match brow.status.as_str() {
+            "completed" | "failed" | "cancelled" | "skipped" => {
+                if brow.status == "failed" {
+                    any_failed.get_or_insert((
+                        brow.error_code
+                            .clone()
+                            .unwrap_or_else(|| "STEP_FAILED".to_string()),
+                        bkey.clone(),
+                    ));
+                }
+                continue;
+            }
+            "waiting" => {
+                if cancelled_by_failfast || (node.fail_fast && any_failed.is_some()) {
+                    // A waiting branch under a live cancellation
+                    // request transitions to cancelled.
+                    crate::itsm::in_tx(engine, |engine| {
+                        let mut b = brow.clone();
+                        b.status = "cancelled".to_string();
+                        save_exec_node(&engine.conn, &b)?;
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                // A waiting branch stays waiting (the join re-reads
+                // branch rows below); nothing to do in this pass.
+                continue;
+            }
+            _ => {}
+        }
+        if cancelled_by_failfast || (node.fail_fast && any_failed.is_some()) {
+            // A pending branch under a live cancellation request
+            // transitions directly to cancelled without executing.
+            crate::itsm::in_tx(engine, |engine| {
+                let mut b = brow.clone();
+                b.status = "cancelled".to_string();
+                save_exec_node(&engine.conn, &b)?;
+                Ok(())
+            })?;
+            continue;
+        }
+        match advance_sequence_one(engine, ctx, bnodes, &bpath)? {
+            OneOutcome::Done => {
+                // This branch's steps are all complete.
+                let output = outputs_under_prefix(&engine.conn, &ctx.instance_id, &bpath)?;
+                crate::itsm::in_tx(engine, |engine| {
+                    let mut b = brow.clone();
+                    b.status = "completed".to_string();
+                    b.output_ref = Some(output.to_string());
+                    save_exec_node(&engine.conn, &b)?;
+                    Ok(())
+                })?;
+            }
+            OneOutcome::Progress => {
+                any_progress = true;
+                crate::itsm::in_tx(engine, |engine| {
+                    let mut b = brow.clone();
+                    if b.status == "pending" {
+                        b.status = "running".to_string();
+                        save_exec_node(&engine.conn, &b)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            OneOutcome::Waiting => {
+                crate::itsm::in_tx(engine, |engine| {
+                    let mut b = brow.clone();
+                    b.status = "waiting".to_string();
+                    save_exec_node(&engine.conn, &b)?;
+                    Ok(())
+                })?;
+            }
+            OneOutcome::Paused => {
+                any_paused = true;
+            }
+            OneOutcome::Failed {
+                error_code,
+                message,
+            } => {
+                crate::itsm::in_tx(engine, |engine| {
+                    let mut b = brow.clone();
+                    b.status = "failed".to_string();
+                    b.error_code = Some(error_code.clone());
+                    save_exec_node(&engine.conn, &b)?;
+                    Ok(())
+                })?;
+                any_failed.get_or_insert((error_code.clone(), bkey.clone()));
+                let _ = message;
+                if node.fail_fast {
+                    // failFast: cancel every other non-terminal
+                    // branch now (pending/waiting become cancelled).
+                    for (other_key, _) in &node.branches {
+                        if other_key == bkey {
+                            continue;
+                        }
+                        let opath = format!("{node_path}.branches.{other_key}");
+                        if let Some(mut ob) =
+                            load_exec_node(&engine.conn, &ctx.instance_id, &opath)?
+                        {
+                            if matches!(ob.status.as_str(), "pending" | "waiting" | "running") {
+                                crate::itsm::in_tx(engine, |engine| {
+                                    ob.status = "cancelled".to_string();
+                                    save_exec_node(&engine.conn, &ob)?;
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Evaluate the join from the branch rows.
+    let mut all_terminal = true;
+    let mut any_branch_failed = false;
+    let mut any_branch_waiting = false;
+    let mut any_branch_paused = false;
+    let mut failed_code: Option<String> = None;
+    let mut failed_branch: Option<String> = None;
+    for (bkey, _) in &node.branches {
+        let bpath = format!("{node_path}.branches.{bkey}");
+        let brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
+            .ok_or_else(|| ApiError::unknown(format!("parallel branch row {bpath} missing")))?;
+        match brow.status.as_str() {
+            "completed" | "cancelled" => {}
+            "failed" => {
+                any_branch_failed = true;
+                failed_code.get_or_insert(
+                    brow.error_code
+                        .clone()
+                        .unwrap_or_else(|| "STEP_FAILED".to_string()),
+                );
+                failed_branch.get_or_insert(bkey.clone());
+            }
+            "waiting" => {
+                all_terminal = false;
+                any_branch_waiting = true;
+            }
+            _ => {
+                all_terminal = false;
+            }
+        }
+    }
+    if any_paused && !any_branch_failed {
+        any_branch_paused = true;
+    }
+    // Build the aggregated map (keys sorted alphabetically).
+    // G3-OD-2 discard note: under failFast, a branch that completes
+    // after another branch failed has its output discarded from the
+    // map. W2 is synchronous — a failure cancels every other
+    // non-terminal branch in the same pass, so no branch can
+    // complete after a failure and the discard never triggers here.
+    // The rule is recorded on the branch rows (a late branch keeps
+    // its own output_ref; only the parent map excludes it), and a
+    // future async executor must apply it at the join.
+    let build_map = || -> Result<Value, ApiError> {
+        let mut branches_map = serde_json::Map::new();
+        let mut keys: Vec<&String> = node.branches.iter().map(|(k, _)| k).collect();
+        keys.sort();
+        for bkey in keys {
+            let bpath = format!("{node_path}.branches.{bkey}");
+            let brow = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)?
+                .ok_or_else(|| ApiError::unknown(format!("parallel branch row {bpath} missing")))?;
+            let entry = match brow.status.as_str() {
+                "completed" => {
+                    let output_json = brow.output_ref.clone().unwrap_or_else(|| "{}".to_string());
+                    let hash = crypto::sha256_hex(&output_json);
+                    json!({"status": "completed", "output_ref": format!("sha256:{hash}")})
+                }
+                "failed" => json!({
+                    "status": "failed",
+                    "error_code": brow.error_code.clone().unwrap_or_else(|| "STEP_FAILED".to_string()),
+                }),
+                "cancelled" => json!({"status": "cancelled"}),
+                other => json!({"status": other}),
+            };
+            branches_map.insert(bkey.clone(), entry);
+        }
+        Ok(json!({"executionMode": "interleaved-v1", "branches": branches_map}))
+    };
+    if all_terminal {
+        let output = build_map()?;
+        // Secret-scan the aggregated map before persisting (Gate 4 §4.4).
+        if let Err(e) =
+            crate::secret_scan::scan_json(&output, &format!("steps.{}.output", node.key))
+        {
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "failed".to_string();
+                row.error_code = Some("OUTPUT_REJECTED".to_string());
+                save_exec_node(&engine.conn, &row)?;
+                Ok(())
+            })?;
+            return Ok(OneOutcome::Failed {
+                error_code: "OUTPUT_REJECTED".to_string(),
+                message: format!(
+                    "control.parallel '{}' output refused by secret scan: {}",
+                    node.key, e
+                ),
+            });
+        }
+        if any_branch_failed {
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "failed".to_string();
+                row.error_code = Some("PARALLEL_BRANCH_FAILED".to_string());
+                row.output_ref = Some(output.to_string());
+                save_exec_node(&engine.conn, &row)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_failed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_PARALLEL, "attempt": 1, "errorCode": "PARALLEL_BRANCH_FAILED"}),
+                )?;
+                Ok(())
+            })?;
+            ctx.step_outputs.insert(node.key.clone(), output.clone());
+            ctx.parallel_outputs.insert(node.key.clone(), output);
+            return Ok(OneOutcome::Failed {
+                error_code: "PARALLEL_BRANCH_FAILED".to_string(),
+                message: format!(
+                    "control.parallel '{}' failed: branch '{}' failed ({})",
+                    node.key,
+                    failed_branch.clone().unwrap_or_default(),
+                    failed_code.clone().unwrap_or_default()
+                ),
+            });
+        }
+        crate::itsm::in_tx(engine, |engine| {
+            row.status = "completed".to_string();
+            row.output_ref = Some(output.to_string());
+            save_exec_node(&engine.conn, &row)?;
+            emit_instance_event(
+                engine,
+                &instance,
+                "molecule.workflow.step_completed",
+                json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_PARALLEL, "attempt": 1}),
+            )?;
+            Ok(())
+        })?;
+        ctx.step_outputs.insert(node.key.clone(), output.clone());
+        ctx.parallel_outputs.insert(node.key.clone(), output);
+        return Ok(OneOutcome::Done);
+    }
+    if any_branch_waiting {
+        crate::itsm::in_tx(engine, |engine| {
+            row.status = "waiting".to_string();
+            save_exec_node(&engine.conn, &row)?;
+            Ok(())
+        })?;
+        return Ok(OneOutcome::Waiting);
+    }
+    if any_branch_paused {
+        return Ok(OneOutcome::Paused);
+    }
+    if any_progress {
+        return Ok(OneOutcome::Progress);
+    }
+    // No branch progressed, none waiting, none failed, not all
+    // terminal: a branch is pending but its next leaf could not run
+    // (e.g. an empty branch). Treat an empty branch as complete.
+    let mut made_progress = false;
+    for (bkey, bnodes) in &node.branches {
+        if bnodes.is_empty() {
+            let bpath = format!("{node_path}.branches.{bkey}");
+            if let Some(mut brow) = load_exec_node(&engine.conn, &ctx.instance_id, &bpath)? {
+                if brow.status == "pending" || brow.status == "running" {
+                    crate::itsm::in_tx(engine, |engine| {
+                        brow.status = "completed".to_string();
+                        brow.output_ref = Some("{}".to_string());
+                        save_exec_node(&engine.conn, &brow)?;
+                        Ok(())
+                    })?;
+                    made_progress = true;
+                }
+            }
+        }
+    }
+    if made_progress {
+        return Ok(OneOutcome::Progress);
+    }
+    Ok(OneOutcome::Paused)
+}
+
+/// Advance one instance through the tree interpreter (W2). Runs
+/// the definition tree until it waits, pauses (retry backoff /
+/// advance guard), fails, or completes. The advance guard (100
+/// leaves per call, same as the flat path) pauses gracefully —
+/// returning the instance JSON — instead of erroring, because node
+/// rows make a resume safe. Sets `interpreter_version` (OD-15) on
+/// the instance on first interpreter advance.
+fn advance_instance_interp(
+    engine: &Engine,
+    instance_id: &str,
+    trees: &[TreeNode],
+) -> Result<Value, ApiError> {
+    let instance = load_instance(&engine.conn, instance_id)?;
+    if is_terminal_status(&instance.status) {
+        return Ok(instance_json(&instance));
+    }
+    // OD-15: record the interpreter version on first interpreter advance.
+    if !instance_has_interpreter_version(&engine.conn, instance_id)? {
+        set_instance_interpreter_version(&engine.conn, instance_id, INTERPRETER_VERSION)?;
+    }
+    let mut ctx = InterpCtx::new(&engine.conn, &instance)?;
+    let outcome = advance_sequence(engine, &mut ctx, trees, "", 100)?;
+    let instance = load_instance(&engine.conn, instance_id)?;
+    match outcome {
+        OneOutcome::Done => {
+            complete_instance(engine, &instance);
+            Ok(instance_json(&load_instance(&engine.conn, instance_id)?))
+        }
+        OneOutcome::Waiting => {
+            // The waiting leaf already set the instance status to
+            // `waiting` (in exec_leaf_node / the container's waiting
+            // transition); return the current instance JSON.
+            Ok(instance_json(&load_instance(&engine.conn, instance_id)?))
+        }
+        OneOutcome::Paused => Ok(instance_json(&instance)),
+        OneOutcome::Progress => {
+            // advance_sequence only returns Progress when the guard
+            // is exhausted; treat it as a graceful pause.
+            Ok(instance_json(&instance))
+        }
+        OneOutcome::Failed {
+            error_code,
+            message,
+        } => {
+            fail_instance(engine, &instance, &error_code, &message);
+            Ok(instance_json(&load_instance(&engine.conn, instance_id)?))
+        }
+    }
+}
+
+/// True when the instance row already carries an interpreter
+/// version (OD-15).
+fn instance_has_interpreter_version(
+    conn: &Connection,
+    instance_id: &str,
+) -> Result<bool, ApiError> {
+    let v: Option<Option<String>> = conn
+        .query_row(
+            "SELECT interpreter_version FROM workflow_instances WHERE id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    Ok(matches!(v, Some(Some(_))))
+}
+
+fn set_instance_interpreter_version(
+    conn: &Connection,
+    instance_id: &str,
+    version: &str,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE workflow_instances SET interpreter_version = ?1, updated_at = ?2 WHERE id = ?3",
+        params![version, now_str(), instance_id],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
 /// Advance one instance: run steps in definition order until the
 /// instance waits, fails, or completes. Each step runs as: lock
 /// (own tx: status running + lease + step_started event) → execute
@@ -2414,7 +5173,18 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             &instance.definition_id,
             instance.definition_version,
         )?;
-        let (steps, _) = parse_steps_json(&def.steps_json)?;
+        let (trees, _) = parse_steps_json(&def.steps_json)?;
+        // Automation Studio Phase 2 (W2): definitions containing
+        // control steps run through the tree interpreter (node rows
+        // are authoritative there); flat definitions keep the legacy
+        // flat path unchanged.
+        if trees.iter().any(|n| n.subtree_has_control()) {
+            return advance_instance_interp(engine, instance_id, &trees);
+        }
+        let mut steps: Vec<StepDef> = Vec::new();
+        for n in &trees {
+            n.flatten_leaves(&mut steps);
+        }
         if steps.is_empty() {
             complete_instance(engine, &instance);
             return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
@@ -2952,6 +5722,8 @@ fn start_from_event(
     let correlation = trigger.correlation_id.clone();
     let aggregate_type = trigger.entity_type.clone();
     let aggregate_id = trigger.aggregate_id.clone();
+    let chain_depth = events::causation_chain(&engine.conn, &trigger.event_id).len() as i64;
+    let catalogue_version = current_catalogue_version(&engine.conn).unwrap_or(0);
     crate::itsm::in_tx(engine, |engine| {
         engine
             .conn
@@ -2960,6 +5732,22 @@ fn start_from_event(
                 params![instance_id, definition.id, definition.version, trigger.event_id, correlation, aggregate_type, aggregate_id, state.to_string(), started_by, now],
             )
             .map_err(ApiError::from)?;
+        // D-14: immutable start inputs — event-triggered starts
+        // supply the REAL trigger event id and envelope.
+        write_instance_inputs(
+            &engine.conn,
+            &instance_id,
+            &input,
+            Some(trigger.event_id.as_str()),
+            Some(&trigger_event),
+            &definition.id,
+            definition.version,
+            catalogue_version,
+            started_by,
+            None,
+            None,
+            chain_depth,
+        )?;
         let inst = WorkflowInstance {
             id: instance_id.clone(),
             definition_id: definition.id.clone(),
@@ -2976,6 +5764,7 @@ fn start_from_event(
             created_at: now.clone(),
             updated_at: now.clone(),
             completed_at: None,
+            interpreter_version: None,
         };
         emit_instance_event(
             engine,
@@ -3179,11 +5968,26 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
             continue;
         }
         // The waiting step this timer belongs to: purpose is
-        // "timer:<stepKey>" or "window-open:<stepKey>".
-        let step_key = purpose
+        // "timer:<stepKey>" or "window-open:<stepKey>" (flat path),
+        // or "timer-node:<node_path>" / "window-open-node:<node_path>"
+        // (interpreter path — the node path identifies the exact
+        // loop iteration / parallel branch).
+        let (purpose_kind, purpose_key) = purpose
             .split_once(':')
-            .map(|(_, k)| k.to_string())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
             .unwrap_or_default();
+        let is_node_timer = purpose_kind == "timer-node" || purpose_kind == "window-open-node";
+        let step_key = if is_node_timer {
+            // The step key for the event is the leaf key (the last
+            // `steps.<key>` segment of the node path).
+            purpose_key
+                .rsplit("steps.")
+                .next()
+                .unwrap_or("")
+                .to_string()
+        } else {
+            purpose_key.clone()
+        };
         let fired_now = crate::itsm::in_tx(engine, |engine| {
             engine
                 .conn
@@ -3192,7 +5996,18 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
                     params![timer_id],
                 )
                 .map_err(ApiError::from)?;
-            if !step_key.is_empty() {
+            if is_node_timer {
+                // Interpreter path: complete the waiting node row.
+                // A cancelled branch's timer fires harmlessly (the
+                // node is not waiting, so nothing changes).
+                if let Some(mut node) = load_exec_node(&engine.conn, &instance_id, &purpose_key)? {
+                    if node.status == "waiting" {
+                        node.status = "completed".to_string();
+                        node.output_ref = Some(format!("timer fired at {fire_at}"));
+                        save_exec_node(&engine.conn, &node)?;
+                    }
+                }
+            } else if !step_key.is_empty() {
                 engine
                     .conn
                     .execute(
@@ -3492,6 +6307,14 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
             "Workflow definition '{definition_id}' is disabled (enable it first; a disabled definition never starts)"
         )));
     }
+    // D-14: the `workflow_instances.trigger_event_id` column (TEXT
+    // NOT NULL from v16) is supplied here — a caller-supplied id, or
+    // a minted `manual-<uuid>` idempotency key. The immutable
+    // `workflow_instance_inputs.trigger_event_id` (nullable, v25)
+    // records ONLY a real trigger event id: a caller-supplied one,
+    // or NULL for a minted manual start. No synthetic id is ever
+    // invented for the inputs row.
+    let trigger_event_id_supplied = p_opt_str(params, "triggerEventId").is_some();
     let trigger_event_id = p_opt_str(params, "triggerEventId")
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("manual-{}", crypto::new_uuid()));
@@ -3609,6 +6432,12 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "chainDepth": 0,
     });
     let trigger_event_id_c = trigger_event_id.clone();
+    let inputs_trigger_event_id: Option<&str> = if trigger_event_id_supplied {
+        Some(trigger_event_id.as_str())
+    } else {
+        None
+    };
+    let catalogue_version = current_catalogue_version(&engine.conn).unwrap_or(0);
     crate::itsm::in_tx(engine, |engine| {
         engine
             .conn
@@ -3617,6 +6446,25 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
                 params![instance_id, definition_id, def.version, trigger_event_id_c, correlation, aggregate_type, aggregate_id, state.to_string(), ctx.username, authorized_by, now],
             )
             .map_err(ApiError::from)?;
+        // D-14: immutable start inputs (one row per instance).
+        write_instance_inputs(
+            &engine.conn,
+            &instance_id,
+            &input,
+            inputs_trigger_event_id,
+            None,
+            &definition_id,
+            def.version,
+            catalogue_version,
+            &ctx.username,
+            authorized_by.as_deref(),
+            if delegation_json.is_null() {
+                None
+            } else {
+                Some(&delegation_json)
+            },
+            0,
+        )?;
         let inst = WorkflowInstance {
             id: instance_id.clone(),
             definition_id: definition_id.clone(),
@@ -3633,6 +6481,7 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
             created_at: now.clone(),
             updated_at: now.clone(),
             completed_at: None,
+            interpreter_version: None,
         };
         emit_instance_event(
             engine,
@@ -3657,6 +6506,38 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
     );
     let out = advance_instance(engine, &instance_id)?;
     Ok(out)
+}
+
+/// Find a leaf step's param value in a definition tree, by step
+/// key (searches nested control children too). Returns the param as
+/// a string when present.
+fn find_leaf_param(nodes: &[TreeNode], key: &str, param: &str) -> Option<String> {
+    for node in nodes {
+        if node.key == key && !node.is_control() {
+            return node
+                .params
+                .get(param)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        let children: Vec<&TreeNode> = node
+            .then_nodes
+            .iter()
+            .chain(node.else_nodes.iter())
+            .chain(node.loop_body.iter())
+            .collect();
+        for child in children {
+            if let Some(v) = find_leaf_param(std::slice::from_ref(child), key, param) {
+                return Some(v);
+            }
+        }
+        for (_, bnodes) in &node.branches {
+            if let Some(v) = find_leaf_param(bnodes, key, param) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// `workflow.signal` — Admin/Operator. Delivers a signal to a
@@ -3692,16 +6573,23 @@ pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             instance.status
         )));
     }
-    // Find the waiting wait.signal step with this name.
+    // Find the waiting wait.signal step with this name — the flat
+    // path (a `workflow_steps` row) or the interpreter path (a
+    // `workflow_exec_nodes` row, keyed by node_path so a loop
+    // iteration's wait resolves to the right iteration).
     let def = load_definition_version(
         &engine.conn,
         &instance.definition_id,
         instance.definition_version,
     )?;
-    let (steps, _) = parse_steps_json(&def.steps_json)?;
+    let (trees, _) = parse_steps_json(&def.steps_json)?;
+    let mut flat_leaves: Vec<StepDef> = Vec::new();
+    for n in &trees {
+        n.flatten_leaves(&mut flat_leaves);
+    }
     let rows = steps_of_instance(&engine.conn, &instance_id)?;
     let mut matched: Option<String> = None;
-    for step in &steps {
+    for step in &flat_leaves {
         if step.action_type != "wait.signal" {
             continue;
         }
@@ -3721,11 +6609,40 @@ pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             break;
         }
     }
-    let Some(step_key) = matched else {
+    // Interpreter path: a waiting wait.signal node whose definition
+    // signalName matches.
+    let mut matched_node: Option<(String, String)> = None;
+    if matched.is_none() {
+        for node in load_exec_nodes_for_instance(&engine.conn, &instance_id)? {
+            if node.status != "waiting" {
+                continue;
+            }
+            if node.action_type.as_deref() != Some("wait.signal") {
+                continue;
+            }
+            let Some(key) = &node.step_key else {
+                continue;
+            };
+            let Some(want) = find_leaf_param(&trees, key, "signalName") else {
+                continue;
+            };
+            if want == name {
+                matched_node = Some((node.node_path.clone(), key.clone()));
+                break;
+            }
+        }
+    }
+    if matched.is_none() && matched_node.is_none() {
         return Err(ApiError::validation(format!(
             "Workflow instance {instance_id} has no waiting wait.signal step named '{name}'"
         )));
-    };
+    }
+    let step_key = matched.clone().unwrap_or_else(|| {
+        matched_node
+            .as_ref()
+            .map(|(_, k)| k.clone())
+            .unwrap_or_default()
+    });
     let now = now_str();
     let inst_c = instance.clone();
     crate::itsm::in_tx(engine, |engine| {
@@ -3736,13 +6653,24 @@ pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 params![instance_id, name, payload.to_string(), now],
             )
             .map_err(ApiError::from)?;
-        engine
-            .conn
-            .execute(
-                "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
-                params![format!("signal '{name}' received"), instance_id, step_key],
-            )
-            .map_err(ApiError::from)?;
+        if let Some(step_key) = &matched {
+            engine
+                .conn
+                .execute(
+                    "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
+                    params![format!("signal '{name}' received"), instance_id, step_key],
+                )
+                .map_err(ApiError::from)?;
+        }
+        if let Some((node_path, _)) = &matched_node {
+            let mut node =
+                load_exec_node(&engine.conn, &instance_id, node_path)?.ok_or_else(|| {
+                    ApiError::unknown(format!("waiting signal node {node_path} vanished"))
+                })?;
+            node.status = "completed".to_string();
+            node.output_ref = Some(format!("signal '{name}' received"));
+            save_exec_node(&engine.conn, &node)?;
+        }
         emit_instance_event(
             engine,
             &inst_c,
@@ -3873,6 +6801,91 @@ pub fn describe_instance(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         );
         obj.insert("timers".to_string(), Value::Array(timers));
         obj.insert("signals".to_string(), Value::Array(signals));
+        // Automation Studio Phase 2 (W2): the interpreter's durable
+        // state — exec nodes, branch decisions, variables, and the
+        // immutable start inputs (D-14). The renderer reads these
+        // for display; `workflow_steps` stays the flat history.
+        let exec_nodes = load_exec_nodes_for_instance(&engine.conn, &instance_id)?;
+        obj.insert(
+            "execNodes".to_string(),
+            Value::Array(
+                exec_nodes
+                    .iter()
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "nodePath": n.node_path,
+                            "parentPath": n.parent_path,
+                            "kind": n.kind,
+                            "actionType": n.action_type,
+                            "stepKey": n.step_key,
+                            "status": n.status,
+                            "attempt": n.attempt,
+                            "maxAttempts": n.max_attempts,
+                            "idempotencyKey": n.idempotency_key,
+                            "logicalOperationId": n.logical_operation_id,
+                            "inputRef": n.input_ref,
+                            "outputRef": n.output_ref,
+                            "errorCode": n.error_code,
+                            "nextChildIndex": n.next_child_index,
+                            "iterationIndex": n.iteration_index,
+                            "completedIterations": n.completed_iterations,
+                            "currentItemKey": n.current_item_key,
+                            "itemCount": n.item_count,
+                            "emptyInput": n.empty_input != 0,
+                            "selectedBranch": n.selected_branch,
+                            "decisionId": n.decision_id,
+                            "waitingChildPath": n.waiting_child_path,
+                            "stateVersion": n.state_version,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+        let variables = load_variables(&engine.conn, &instance_id)?;
+        obj.insert("variables".to_string(), json!(variables));
+        let inputs_row = engine
+            .conn
+            .query_row(
+                "SELECT input_json, trigger_event_id, trigger_envelope_hash, definition_id, definition_version, started_by, authorized_by FROM workflow_instance_inputs WHERE instance_id = ?1",
+                params![instance_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        if let Some((
+            input_json,
+            trigger_event_id,
+            envelope_hash,
+            def_id,
+            def_version,
+            started_by,
+            authorized_by,
+        )) = inputs_row
+        {
+            obj.insert(
+                "inputs".to_string(),
+                json!({
+                    "input": serde_json::from_str::<Value>(&input_json).unwrap_or(json!({})),
+                    "triggerEventId": trigger_event_id,
+                    "triggerEnvelopeHash": envelope_hash,
+                    "definitionId": def_id,
+                    "definitionVersion": def_version,
+                    "startedBy": started_by,
+                    "authorizedBy": authorized_by,
+                }),
+            );
+        }
     }
     Ok(out)
 }
@@ -5183,6 +8196,7 @@ mod tests {
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
             completed_at: None,
+            interpreter_version: None,
         };
         let exec = SessionCtx {
             id: "sess-cap-test".to_string(),
@@ -5353,6 +8367,7 @@ mod tests {
                 created_at: now_str(),
                 updated_at: now_str(),
                 completed_at: None,
+                interpreter_version: None,
             };
             emit_instance_event(
                 &f.engine,
