@@ -4489,11 +4489,11 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/1"));
-        assert_eq!(out["catalogueVersion"], json!(1));
+        assert_eq!(out["format"], json!("molecule-catalogue/2"));
+        assert_eq!(out["catalogueVersion"], json!(2));
         assert_eq!(out["actions"].as_array().unwrap().len(), 13);
         assert_eq!(out["neverList"].as_array().unwrap().len(), 13);
-        assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 9);
+        assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 11);
         assert_eq!(
             out["relayCapabilities"],
             json!([
@@ -4536,7 +4536,8 @@ mod tests {
         );
         assert_eq!(out["schemaVersion"], json!(1));
         assert_eq!(out["format"], json!("molecule-flow/1"));
-        assert_eq!(out["catalogueVersion"], json!(1));
+        // New canonical saves pin the current catalogue (v2 after W1).
+        assert_eq!(out["catalogueVersion"], json!(2));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));

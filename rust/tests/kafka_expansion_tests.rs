@@ -1,7 +1,7 @@
 //! Integration tests for the Kafka event catalogue expansion
 //! (2026-12-02): migration v17 registry (349 types at the time;
-//! 424 now with the 58 v18 Relay additions, the 16 v19 Checks additions and the 1 v20
-//! rotation addition), schema
+//! 429 now with the 58 v18 Relay additions, the 16 v19 Checks additions, the 1 v20
+//! rotation addition and the 5 v25 Phase 2 additions), schema
 //! compatibility (unknown type / unsupported version refused),
 //! the 9 wired emissions, the new envelope columns, and idempotent
 //! outbox replay. Each test spawns a fresh engine binary with its own
@@ -161,15 +161,15 @@ impl Drop for Rpc {
 }
 
 #[test]
-fn registry_counts_424_and_v17_drops_absent() {
+fn registry_counts_429_and_v17_drops_absent() {
     let mut rpc = Rpc::new();
     let (admin, _op, _appr, _ro) = rpc.users();
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        424,
-        "registry must seed 424 event types at v1"
+        429,
+        "registry must seed 429 event types at v1"
     );
     // New §4 registrations are present at v1.
     for event_type in [

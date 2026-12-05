@@ -4172,6 +4172,913 @@ INSERT INTO workflow_catalogue(version, catalogue_json, created_at) VALUES (1, '
 }', '2026-12-04T00:00:00Z');
 "#;
 
+pub const MIGRATION_V25_SQL: &str = r#"-- Automation Studio Phase 2 W1 (issue #26): migration v25 (D-1–D-15 agreed, D-14 amended nullable).
+-- 7 new tables; relay_jobs + workflow_instances additions; catalogue v2 seed;
+-- workflow:recover Admin-only grant; 5 new event types (424 -> 429).
+-- workflow_steps untouched (history only); no backfill; new tables start empty.
+-- Additive only; legacy definitions remain readable; old rows never silently rewritten.
+
+-- 1. workflow_exec_nodes (new — the authoritative execution record; doc B §3.2 + Gate 2 §6.1).
+-- D-1: the separate workflow_reconciliation_verdicts table is the verdict history;
+-- the node keeps only the latest verdict (reconciliation_verdict) + next_reconcile_at.
+-- No verdict_history column. D-5: logical_operation_id nullable + partial UNIQUE index
+-- (a pending node exists before its lock mints the id). D-9: doc B normalized
+-- container columns, no container_state_json. D-10: doc B names + step_key.
+-- Status CHECK: the doc B 8 values + Gate 2 'uncertain'.
+CREATE TABLE IF NOT EXISTS workflow_exec_nodes (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    node_path TEXT NOT NULL,
+    parent_path TEXT,
+    kind TEXT NOT NULL,
+    action_type TEXT,
+    step_key TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','running','waiting','completed','failed','skipped','state-check','cancelled','uncertain')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    next_attempt_at TEXT,
+    idempotency_key TEXT UNIQUE,
+    logical_operation_id TEXT,
+    locked_by TEXT,
+    fence_generation INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at TEXT,
+    input_ref TEXT,
+    output_ref TEXT,
+    error_code TEXT,
+    next_child_index INTEGER,
+    iteration_index INTEGER,
+    completed_iterations INTEGER,
+    current_item_key TEXT,
+    item_count INTEGER,
+    empty_input INTEGER NOT NULL DEFAULT 0,
+    selected_branch TEXT,
+    decision_id TEXT,
+    waiting_child_path TEXT,
+    reconciliation_verdict TEXT,
+    next_reconcile_at TEXT,
+    state_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (instance_id, node_path)
+);
+CREATE INDEX IF NOT EXISTS idx_exec_nodes_instance ON workflow_exec_nodes(instance_id, node_path);
+CREATE INDEX IF NOT EXISTS idx_exec_nodes_status ON workflow_exec_nodes(instance_id, status);
+CREATE INDEX IF NOT EXISTS idx_exec_nodes_lease ON workflow_exec_nodes(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_exec_nodes_parent ON workflow_exec_nodes(instance_id, parent_path);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exec_nodes_logical_op ON workflow_exec_nodes(logical_operation_id) WHERE logical_operation_id IS NOT NULL;
+
+-- 2. workflow_branch_decisions (new; doc B §3.3).
+CREATE TABLE IF NOT EXISTS workflow_branch_decisions (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    node_path TEXT NOT NULL,
+    condition_json TEXT NOT NULL,
+    selected_branch TEXT NOT NULL,
+    referenced_paths_json TEXT NOT NULL DEFAULT '[]',
+    input_hash TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    UNIQUE (instance_id, node_path)
+);
+CREATE INDEX IF NOT EXISTS idx_branch_decisions_instance ON workflow_branch_decisions(instance_id);
+
+-- 3. workflow_loop_items (new; doc B §3.4).
+CREATE TABLE IF NOT EXISTS workflow_loop_items (
+    id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    loop_path TEXT NOT NULL,
+    iteration_index INTEGER NOT NULL,
+    item_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    UNIQUE (instance_id, loop_path, iteration_index)
+);
+CREATE INDEX IF NOT EXISTS idx_loop_items_loop ON workflow_loop_items(instance_id, loop_path, iteration_index);
+
+-- 4. workflow_instance_inputs (new — immutable, one row per instance; doc B §3.5).
+-- D-14 (AMENDED, agreed): trigger_event_id is TEXT NULL, not NOT NULL.
+-- Event-triggered starts supply a valid trigger event id; manual starts store NULL.
+-- No synthetic trigger event ids are invented. (The existing
+-- workflow_instances.trigger_event_id column, TEXT NOT NULL from v16, is NOT altered.)
+CREATE TABLE IF NOT EXISTS workflow_instance_inputs (
+    instance_id TEXT PRIMARY KEY,
+    input_json TEXT NOT NULL,
+    trigger_event_id TEXT,
+    trigger_envelope_json TEXT,
+    trigger_envelope_hash TEXT NOT NULL,
+    trigger_envelope_ref TEXT,
+    definition_id TEXT NOT NULL,
+    definition_version INTEGER NOT NULL,
+    catalogue_version INTEGER NOT NULL,
+    started_by TEXT NOT NULL,
+    authorized_by TEXT,
+    delegation_json TEXT,
+    chain_depth INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+-- 5. workflow_trigger_archive (new — content-addressed archive for oversized trigger envelopes; doc B §3.5, R2).
+CREATE TABLE IF NOT EXISTS workflow_trigger_archive (
+    envelope_hash TEXT PRIMARY KEY,
+    envelope_json TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL
+);
+
+-- 6. workflow_variables (new — versioned bindings; doc B §3.6).
+-- D-15: "versioned" = checkpoint_seq on the binding row + the variables_version
+-- counter on workflow_instances (see §9 below); NOT a history table.
+-- PK (instance_id, name) keeps one row per live binding.
+CREATE TABLE IF NOT EXISTS workflow_variables (
+    instance_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    value_hash TEXT NOT NULL,
+    set_by_node_path TEXT NOT NULL,
+    checkpoint_seq INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (instance_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_variables_instance ON workflow_variables(instance_id);
+
+-- 7. workflow_reconciliation_verdicts (new — append-only verdict history; Phase 2 §9 + Gate 2 §3.4).
+-- D-1: this table IS the history (a JSON array cannot be appended to without
+-- rewriting the row); the node row keeps only the latest verdict + next_reconcile_at.
+-- D-6: source AND evidence_source are TWO fields (source = recording operation;
+-- evidence_source = adapter | operator, NB-2). A verdict is never deleted or
+-- rewritten; a wrong verdict is corrected by a new verdict.
+CREATE TABLE IF NOT EXISTS workflow_reconciliation_verdicts (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('external_succeeded','external_failed','external_in_progress','operator_completed','operator_failed','operator_retry')),
+    source TEXT NOT NULL,
+    evidence_source TEXT NOT NULL CHECK (evidence_source IN ('adapter','operator')),
+    decided_by TEXT NOT NULL,
+    evidence_ref TEXT,
+    note TEXT,
+    decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reconciliation_verdicts_node ON workflow_reconciliation_verdicts(node_id, decided_at);
+CREATE INDEX IF NOT EXISTS idx_reconciliation_verdicts_instance ON workflow_reconciliation_verdicts(instance_id);
+
+-- 8. relay_jobs additions (Gate 2 §6.2; D-7, D-8).
+-- D-8: reconciliation_status='uncertain'; relay_jobs.status values are unchanged
+-- (no new 'uncertain' status value — avoids changing concurrency-slot accounting).
+ALTER TABLE relay_jobs ADD COLUMN logical_operation_id TEXT;
+ALTER TABLE relay_jobs ADD COLUMN reconciliation_status TEXT NOT NULL DEFAULT 'none' CHECK (reconciliation_status IN ('none','uncertain','reconciled_succeeded','reconciled_failed'));
+CREATE INDEX IF NOT EXISTS idx_relay_jobs_logical_op ON relay_jobs(logical_operation_id);
+
+-- 9. workflow_instances additions (doc B §3.1; 11 columns).
+-- compensation_phase CHECK: the 8 doc B values (not_started is the initial phase).
+ALTER TABLE workflow_instances ADD COLUMN exec_state_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workflow_instances ADD COLUMN interpreter_version TEXT;
+ALTER TABLE workflow_instances ADD COLUMN engine_build TEXT;
+ALTER TABLE workflow_instances ADD COLUMN snapshot_hash TEXT;
+ALTER TABLE workflow_instances ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workflow_instances ADD COLUMN variables_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workflow_instances ADD COLUMN owner_token TEXT;
+ALTER TABLE workflow_instances ADD COLUMN instance_lease_expires_at TEXT;
+ALTER TABLE workflow_instances ADD COLUMN executed_steps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workflow_instances ADD COLUMN compensation_phase TEXT NOT NULL DEFAULT 'not_started' CHECK (compensation_phase IN ('not_started','pending','running','completed','partial','failed','needs_intervention','abandoned'));
+ALTER TABLE workflow_instances ADD COLUMN compensation_position INTEGER NOT NULL DEFAULT 0;
+
+-- 10. Catalogue v2 seed (Gate 2 §6.3; NB-1 Option B; D-12).
+-- Relay relay.job.submit declares idempotencySupport/reconciliationSupport
+-- "none"/"none"; the other 12 actions carry neither field (absent = "none").
+-- matches/changed operators seeded supported:false; the 9 existing
+-- operator entries are byte-identical. v1 row retained (definitions pin
+-- their catalogue version; upgrades are explicit and validated).
+INSERT INTO workflow_catalogue(version, catalogue_json, created_at) VALUES (2, '{
+  "actions": [
+    {
+      "category": "sla",
+      "description": "Evaluate SLA targets for an entity. Params: entityType and entityId (default to the workflow aggregate). Requires itsm.sla:read.",
+      "displayName": "Evaluate SLA",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "entityId": {
+            "description": "Entity id; defaults to the workflow aggregate id",
+            "type": "string"
+          },
+          "entityType": {
+            "description": "Entity type, e.g. incident",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [
+        "itsm.sla:read"
+      ],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "sla.evaluate",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "notification",
+      "description": "Send notification events to recipients resolved from the triggering event payload. Params: to (recipient references), subjectRef (optional).",
+      "displayName": "Send notification",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "subjectRef": {
+            "description": "Subject reference; defaults to the trigger event id",
+            "type": "string"
+          },
+          "to": {
+            "description": "Recipient references resolved from payload paths",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "notification.send",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "change",
+      "description": "Request approval for a change. Params: changeId (or the workflow change), policyFrom (optional). Requires itsm.change:write.",
+      "displayName": "Request change approval",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          },
+          "policyFrom": {
+            "description": "Approval policy source path",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [
+        "itsm.change:write"
+      ],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "itsm.change.requestApproval",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "change",
+      "description": "Schedule a change. Params: changeId (or the workflow change), plus the schedule fields the change API accepts. Requires itsm.change:write.",
+      "displayName": "Schedule change",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [
+        "itsm.change:write"
+      ],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "itsm.change.schedule",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "change",
+      "description": "Check a change for scheduling conflicts. Params: changeId (or the workflow change). Requires itsm.change:read.",
+      "displayName": "Check change conflicts",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [
+        "itsm.change:read"
+      ],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "itsm.change.checkConflicts",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "change",
+      "description": "Start prechecks for a change under a human delegation. Params: changeId, checks (array of name and required). Requires a live delegation.",
+      "displayName": "Start change precheck",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          },
+          "checks": {
+            "description": "Checks to run",
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": true,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "itsm.change.startPrecheck",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "change",
+      "description": "Complete prechecks for a change under a human delegation. Params: changeId, resultsFrom (optional). Requires a live delegation.",
+      "displayName": "Complete change precheck",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          },
+          "resultsFrom": {
+            "description": "Path to the precheck results",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": true,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "itsm.change.completePrecheck",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "automation",
+      "description": "Render an automation template. UNSUPPORTED: no template renderer exists; steps using it fail with UNSUPPORTED_CAPABILITY.",
+      "displayName": "Render automation",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {},
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": "Not supported \u2014 no template renderer exists. The step refuses with UNSUPPORTED_CAPABILITY rather than rendering nothing.",
+      "supported": false,
+      "type": "automation.render",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "relay",
+      "description": "Submit a real Relay job for a change under a human delegation. Params: capability (required, one of inventory.collect, config.fetch, config.backup, precheck.run), changeId (or the workflow change). Targets come from the change steps at dispatch.",
+      "displayName": "Submit relay job",
+      "idempotencySupport": "none",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "capability": {
+            "description": "Read-only Relay capability (required)",
+            "enum": [
+              "inventory.collect",
+              "config.fetch",
+              "config.backup",
+              "precheck.run"
+            ],
+            "type": "string"
+          },
+          "changeId": {
+            "description": "Change id; defaults to the workflow change",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "reconciliationSupport": "none",
+      "requiredPermissions": [],
+      "requiresDelegation": true,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "relay.job.submit",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "control",
+      "description": "Pause the instance until a named signal is delivered. Params: signalName (required).",
+      "displayName": "Wait for signal",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "signalName": {
+            "description": "Signal name to wait for (required)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "signalName"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "wait.signal",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "control",
+      "description": "Pause the instance on an owned timer until workflow.processTimers fires it. Params: none.",
+      "displayName": "Wait for timer",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {},
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "wait.timer",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "control",
+      "description": "Pause until inside a time window. Params: timezone, notBefore, notAfter (RFC 3339). A missed window fails closed and never executes late.",
+      "displayName": "Wait for window",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "notAfter": {
+            "description": "Window closes at (RFC 3339)",
+            "type": "string"
+          },
+          "notBefore": {
+            "description": "Window opens at (RFC 3339)",
+            "type": "string"
+          },
+          "timezone": {
+            "description": "IANA timezone, e.g. UTC",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": null,
+      "supported": true,
+      "type": "wait.window",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
+      "category": "control",
+      "description": "Hand a task to a human. UNSUPPORTED: no human-task queue exists yet (thin wrapper arrives in Phase 3); steps using it fail with UNSUPPORTED_CAPABILITY.",
+      "displayName": "Human task",
+      "inputSchema": {
+        "additionalProperties": true,
+        "properties": {},
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "detail": {
+            "description": "Human-readable completion detail",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requiredPermissions": [],
+      "requiresDelegation": false,
+      "simulation": {
+        "note": "Simulation arrives in Phase 4; no action simulates in v1.",
+        "supported": false
+      },
+      "supportNote": "Deferred \u2014 no human-task queue exists yet. The step refuses with UNSUPPORTED_CAPABILITY instead of pretending a human was tasked.",
+      "supported": false,
+      "type": "human.task",
+      "version": "1.0.0",
+      "versions": [
+        "1.0.0"
+      ]
+    }
+  ],
+  "catalogueVersion": 2,
+  "controlSteps": [
+    {
+      "description": "Pause the instance until a named signal is delivered (workflow.signal).",
+      "displayName": "Wait for signal",
+      "type": "wait.signal"
+    },
+    {
+      "description": "Pause the instance on an owned timer (workflow.processTimers).",
+      "displayName": "Wait for timer",
+      "type": "wait.timer"
+    },
+    {
+      "description": "Pause until inside a time window; a missed window fails closed and never executes late.",
+      "displayName": "Wait for window",
+      "type": "wait.window"
+    }
+  ],
+  "expressionOperators": [
+    {
+      "description": "JSON equality of the field value and the given value.",
+      "name": "equals",
+      "symbol": "=="
+    },
+    {
+      "description": "JSON inequality of the field value and the given value.",
+      "name": "not_equals",
+      "symbol": "!="
+    },
+    {
+      "description": "The field value (string or array) contains the given value.",
+      "name": "contains",
+      "symbol": "contains"
+    },
+    {
+      "description": "The field value is a member of the given array.",
+      "name": "in",
+      "symbol": "in"
+    },
+    {
+      "description": "The field is present (and not null).",
+      "name": "exists",
+      "symbol": "exists"
+    },
+    {
+      "description": "Numeric comparison: field value is greater than the given value.",
+      "name": "greater_than",
+      "symbol": ">"
+    },
+    {
+      "description": "Numeric comparison: field value is greater than or equal to the given value.",
+      "name": "greater_or_equal",
+      "symbol": ">="
+    },
+    {
+      "description": "Numeric comparison: field value is less than the given value.",
+      "name": "less_than",
+      "symbol": "<"
+    },
+    {
+      "description": "Numeric comparison: field value is less than or equal to the given value.",
+      "name": "less_or_equal",
+      "symbol": "<="
+    },
+    {
+      "description": "Regex, capped at 500 characters, no backtracking exploits",
+      "name": "matches",
+      "supported": false,
+      "symbol": "matches"
+    },
+    {
+      "description": "Compares current value to a stored previous value",
+      "name": "changed",
+      "supported": false,
+      "symbol": "changed"
+    }
+  ],
+  "format": "molecule-catalogue/2",
+  "neverList": [
+    {
+      "reason": "A workflow must never approve a change; approvals are human decisions.",
+      "type": "itsm.change.approve"
+    },
+    {
+      "reason": "A workflow must never decide a change approval; approvals are human decisions.",
+      "type": "itsm.change.decideApproval"
+    },
+    {
+      "reason": "A workflow must never decide an approval; approvals are human decisions.",
+      "type": "itsm.approval.decide"
+    },
+    {
+      "reason": "A workflow must never verify its own execution.",
+      "type": "itsm.change.verify"
+    },
+    {
+      "reason": "A workflow must never record execution of a change.",
+      "type": "itsm.change.recordExecution"
+    },
+    {
+      "reason": "A workflow must never execute a change; execution runs under a human delegation.",
+      "type": "itsm.change.execute"
+    },
+    {
+      "reason": "A workflow must never read secrets.",
+      "type": "aaa.secrets.read"
+    },
+    {
+      "reason": "A workflow must never rotate secrets.",
+      "type": "aaa.secrets.rotate"
+    },
+    {
+      "reason": "A workflow must never read secret material.",
+      "type": "secret.read"
+    },
+    {
+      "reason": "A workflow must never read secret references as an action.",
+      "type": "secret:reference:read"
+    },
+    {
+      "reason": "A workflow must never manage secret references as an action.",
+      "type": "secret:reference:manage"
+    },
+    {
+      "reason": "A workflow must never apply AAA changes.",
+      "type": "aaa.apply:request"
+    },
+    {
+      "reason": "A workflow must never write AAA intents.",
+      "type": "aaa.intent:write"
+    }
+  ],
+  "notes": [
+    "Phase 1 (Automation Studio, issue 26): the catalogue is Rust-owned data seeded in SQLite and served by workflow.catalog.get. The renderer must consume it, never duplicate it.",
+    "Step outputs are not persisted as structured data in v1; outputSchema documents the completion detail text only.",
+    "automation.render and human.task are listed with supported false; they fail with UNSUPPORTED_CAPABILITY at dispatch.",
+    "No action simulates in v1; simulation arrives in Phase 4.",
+    "Phase 2 (Automation Studio, issue 26): per-action idempotencySupport/reconciliationSupport (Gate 2); relay.job.submit declares \"none\"/\"none\" (NB-1 Option B); other actions omit both fields (absent = \"none\"). matches and changed operators are listed with supported false; they are refused at validation until v1.1 (G4-OD-1/G4-OD-3)."
+  ],
+  "relayCapabilities": [
+    "inventory.collect",
+    "config.fetch",
+    "config.backup",
+    "precheck.run"
+  ],
+  "triggerTypes": [
+    {
+      "description": "A registered Molecule event matching the definition trigger.",
+      "supported": true,
+      "type": "event"
+    },
+    {
+      "description": "Explicit workflow.start RPC call.",
+      "supported": true,
+      "type": "manual"
+    },
+    {
+      "note": "Interval schedules arrive in Phase 6; no cron in v1.",
+      "supported": false,
+      "type": "schedule"
+    },
+    {
+      "note": "Webhooks are deferred from v1 (approved decision record).",
+      "supported": false,
+      "type": "webhook"
+    }
+  ]
+}', '2026-12-05T00:00:00Z');
+
+-- 11. workflow:recover permission (Admin role only; Phase 2 §12, OD-17).
+-- D-11: seeded in v25 as inert seed data (no RPC enforces it until W2).
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'workflow:recover');
+
+-- 12. New event types (Phase 2 §10; 5 rows — event_schemas 424 -> 429).
+-- molecule.workflow.step_compensated already exists (Kafka expansion, v17),
+-- so it is NOT re-seeded here. Emission is fail-closed on event_schemas.
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.node.uncertain', 1, 'molecule.workflow.node.uncertain/v1', 'Automation Studio Phase 2 (issue #26): node classified uncertain (Gate 2 §3.2)', '2026-12-05T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.node.reconciled', 1, 'molecule.workflow.node.reconciled/v1', 'Automation Studio Phase 2 (issue #26): reconciliation verdict applied to an uncertain node (Gate 2 §4)', '2026-12-05T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.compensation.started', 1, 'molecule.workflow.compensation.started/v1', 'Automation Studio Phase 2 (issue #26): post-terminal compensation started (Gate 1 doc B §6); distinct from molecule.workflow.compensation_started (v16, underscore)', '2026-12-05T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.compensation.completed', 1, 'molecule.workflow.compensation.completed/v1', 'Automation Studio Phase 2 (issue #26): post-terminal compensation completed (Gate 1 doc B §6); distinct from molecule.workflow.compensation_completed (v16, underscore)', '2026-12-05T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.workflow.recovered', 1, 'molecule.workflow.recovered/v1', 'Automation Studio Phase 2 (issue #26): recovery pass completed, carrying recovery_run_id (Gate 1 doc D §7)', '2026-12-05T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -4289,6 +5196,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 24,
         description: "Automation Studio Phase 1 (issue #26): workflow_definitions gains schema_version INTEGER NOT NULL DEFAULT 0 (0 = legacy, 1 = molecule-flow/1); new workflow_catalogue table (version PK, catalogue_json, created_at) seeded deterministically with catalogue v1 (13 actions, 13 NEVER entries, control steps, trigger types, 9 expression operators, 4 Relay capabilities). v23 stays reserved for issue #9. No new event types, no new permissions.",
         sql: MIGRATION_V24_SQL,
+    },
+    Migration {
+        version: 25,
+        description: "Automation Studio Phase 2 W1 (issue #26, D-1 to D-15 agreed with D-14 amended nullable): migration v25 - 7 new tables (workflow_exec_nodes, workflow_branch_decisions, workflow_loop_items, workflow_instance_inputs, workflow_trigger_archive, workflow_variables, workflow_reconciliation_verdicts); relay_jobs.logical_operation_id + reconciliation_status; 11 workflow_instances additions; catalogue v2 seed (Relay relay.job.submit idempotencySupport/reconciliationSupport none/none; matches/changed operators supported:false); workflow:recover Admin-only grant; 5 new event types (424 -> 429). workflow_steps untouched; no backfill; new tables start empty.",
+        sql: MIGRATION_V25_SQL,
     },
 ];
 
@@ -4498,14 +5410,14 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&24));
-        assert_eq!(latest_version(), 24);
+        assert_eq!(applied.last(), Some(&25));
+        assert_eq!(latest_version(), 25);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 424,
-            "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20)"
+            registry, 429,
+            "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20) + 5 Phase 2 (v25)"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
             let n: i64 = conn
@@ -4595,8 +5507,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&24));
-        assert_eq!(latest_version(), 24);
+        assert_eq!(applied.last(), Some(&25));
+        assert_eq!(latest_version(), 25);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -4670,10 +5582,12 @@ mod tests {
             .unwrap();
         // v16 seeded 20 workflow types; v17 (Kafka expansion) adds 14
         // more (step_skipped, step_timed_out, instance_paused/resumed,
-        // definition_archived/published, version_activated, and others).
+        // definition_archived/published, version_activated, and others);
+        // v25 (Phase 2) adds 5 more (node.uncertain, node.reconciled,
+        // compensation.started/.completed, recovered).
         assert_eq!(
-            n, 34,
-            "expected 34 molecule.workflow.* event types, got {n}"
+            n, 39,
+            "expected 39 molecule.workflow.* event types, got {n}"
         );
         for (role, perm) in [
             ("Admin", "workflow:read"),
@@ -4763,7 +5677,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![16, 17, 18, 19, 20, 21, 22, 24]);
+        assert_eq!(applied, vec![16, 17, 18, 19, 20, 21, 22, 24, 25]);
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
                 r.get(0)
@@ -4772,7 +5686,7 @@ mod tests {
         assert_eq!(status, "active");
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
     }
 
@@ -4796,7 +5710,7 @@ mod tests {
         )
         .unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![15, 16, 17, 18, 19, 20, 21, 22, 24]);
+        assert_eq!(applied, vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25]);
         let (flag, status): (i64, String) = conn
             .query_row(
                 "SELECT must_change_password, status FROM users WHERE username = 'op1'",
@@ -4817,7 +5731,7 @@ mod tests {
         assert_eq!(at, None);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
     }
 
@@ -4827,13 +5741,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
-        assert_eq!(latest_version(), 24);
+        assert_eq!(latest_version(), 25);
         for t in [
             "users",
             "roles",
@@ -5016,7 +5930,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -5070,11 +5984,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         let title: String = conn
             .query_row(
@@ -5104,11 +6018,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         let title: String = conn
             .query_row(
@@ -5146,11 +6060,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
             let cols: Vec<String> = conn
@@ -5203,11 +6117,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         let title: String = conn
             .query_row(
@@ -5259,11 +6173,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         let (schema_id, source, workspace, seq, payload): (
             String,
@@ -5300,8 +6214,8 @@ mod tests {
         // security_event_acknowledged) + 20 Step 14 additions
         // (molecule.workflow.*) + 181 Kafka-expansion additions in v17
         // + 58 Relay additions in v18 + 16 Checks additions in v19
-        // + 1 rotation addition in v20.
-        assert_eq!(registry, 424);
+        // + 1 rotation addition in v20 + 5 Phase 2 additions in v25.
+        assert_eq!(registry, 429);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -5349,11 +6263,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         for t in [
             "search_documents",
@@ -5471,11 +6385,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         for t in [
             "integration_adapters",
@@ -5574,11 +6488,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         for key in [
             "servicenow",
@@ -5672,11 +6586,11 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         // Seeded Step 8 data survives the upgrade untouched.
         let kept: i64 = conn
@@ -5815,8 +6729,8 @@ mod tests {
     fn fresh_db_migrates_to_v15_with_es_and_step12_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        // v23 is reserved for issue #9 (no migration); v24 applies.
-        assert_eq!(applied, (1..=22).chain([24]).collect::<Vec<u32>>());
+        // v23 is reserved for issue #9 (no migration); v24 and v25 apply.
+        assert_eq!(applied, (1..=22).chain([24, 25]).collect::<Vec<u32>>());
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
             .unwrap();
@@ -5893,17 +6807,18 @@ mod tests {
         assert_eq!(first_applied_at, still_applied_at);
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
     }
 
     #[test]
     fn v24_adds_schema_version_and_catalogue() {
-        // Fresh DB: v24 is now the latest migration.
+        // Fresh DB: v25 is now the latest migration; v24's effects are
+        // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&24));
-        assert_eq!(latest_version(), 24);
+        assert_eq!(applied.last(), Some(&25));
+        assert_eq!(latest_version(), 25);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -5917,7 +6832,7 @@ mod tests {
         // Catalogue v1 seeded deterministically.
         let (version, raw, created_at): (i64, String, String) = conn
             .query_row(
-                "SELECT version, catalogue_json, created_at FROM workflow_catalogue ORDER BY version DESC LIMIT 1",
+                "SELECT version, catalogue_json, created_at FROM workflow_catalogue WHERE version = 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -5942,14 +6857,14 @@ mod tests {
     }
 
     #[test]
-    fn v22_db_upgrades_to_v24_preserving_definitions() {
+    fn v22_db_upgrades_to_v25_preserving_definitions() {
         // A carried-over v22 database (the pre-Phase-1 sequence)
-        // upgrades to v24 with all historical definition rows intact.
+        // upgrades to v25 with all historical definition rows intact.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations_with(&mut conn, &MIGRATIONS[..22]).unwrap();
         assert_eq!(applied.last(), Some(&22));
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied, vec![24], "only v24 applies on top of v22");
+        assert_eq!(applied, vec![24, 25], "only v24 and v25 apply on top of v22");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_definitions", [], |r| {
                 r.get(0)
@@ -5967,7 +6882,7 @@ mod tests {
         let cat: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cat, 1, "catalogue v1 seeded by the upgrade");
+        assert_eq!(cat, 2, "catalogue v1 and v2 seeded by the upgrade");
     }
 
     #[test]
@@ -6020,10 +6935,10 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
         assert!(table_exists(&conn, "users").unwrap());
@@ -6049,8 +6964,8 @@ mod tests {
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                25
             ]
         );
     }
@@ -6063,8 +6978,12 @@ mod tests {
         // Here the CREATE + INSERT succeed and a later statement fails.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
+        // Throwaway probe version: always one past the latest real
+        // migration (v25 is real now), so a future migration never
+        // collides with this probe.
+        let probe_version = latest_version() + 1;
         let bad = Migration {
-            version: 25,
+            version: probe_version,
             description: "NB-4 probe: valid statements then a failure",
             sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY); \
                   INSERT INTO nb4_probe VALUES (1); \
@@ -6073,7 +6992,7 @@ mod tests {
         let err = run_migrations_with(&mut conn, &[bad]).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("migration v25") && msg.contains("rolled back"),
+            msg.contains(&format!("migration v{probe_version}")) && msg.contains("rolled back"),
             "unexpected error: {msg}"
         );
         // (a) No partial schema: the valid CREATE + INSERT are gone.
@@ -6081,11 +7000,11 @@ mod tests {
         // (b) No version recorded; earlier versions untouched.
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
-        // (c) Fix the SQL and re-run the FULL list: resumes from v25.
+        // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
         let good = Migration {
-            version: 25,
+            version: probe_version,
             description: "NB-4 probe fixed",
             sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY); \
                   INSERT INTO nb4_probe VALUES (1);",
@@ -6093,7 +7012,7 @@ mod tests {
         let mut list: Vec<Migration> = MIGRATIONS.to_vec();
         list.push(good);
         let applied = run_migrations_with(&mut conn, &list).unwrap();
-        assert_eq!(applied, vec![25]);
+        assert_eq!(applied, vec![probe_version]);
         assert!(table_exists(&conn, "nb4_probe").unwrap());
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM nb4_probe", [], |r| r.get(0))
@@ -6102,16 +7021,16 @@ mod tests {
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
+                probe_version
             ]
         );
         // Success half, for the record-ordering claim: the recorded
         // checksum matches the applied SQL.
         let recorded: String = conn
             .query_row(
-                "SELECT checksum FROM schema_migrations WHERE version = 25",
-                [],
+                "SELECT checksum FROM schema_migrations WHERE version = ?1",
+                params![probe_version],
                 |r| r.get(0),
             )
             .unwrap();
@@ -6137,8 +7056,9 @@ mod tests {
             );",
         )
         .unwrap();
+        let probe_version = latest_version() + 1;
         let m = Migration {
-            version: 25,
+            version: probe_version,
             description: "NB-4 probe: record step fails",
             sql: "CREATE TABLE nb4_record_probe (id INTEGER PRIMARY KEY);",
         };
@@ -6166,8 +7086,9 @@ mod tests {
             );",
         )
         .unwrap();
+        let probe_version = latest_version() + 1;
         let m = Migration {
-            version: 25,
+            version: probe_version,
             description: "NB-4 probe",
             sql: "CREATE TABLE nb4_probe (id INTEGER PRIMARY KEY);",
         };
@@ -6198,7 +7119,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25]
         );
     }
 

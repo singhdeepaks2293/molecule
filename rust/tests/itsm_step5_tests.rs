@@ -307,8 +307,8 @@ fn envelope_and_schema_registry() {
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        424,
-        "registry must seed all 424 event types at v1"
+        429,
+        "registry must seed all 429 event types at v1"
     );
     assert!(schemas
         .iter()

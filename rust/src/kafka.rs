@@ -570,11 +570,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 549, "catalogue must hold 549 entries");
+        assert_eq!(catalogue.len(), 554, "catalogue must hold 554 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 24);
+        assert_eq!(crate::migrations::latest_version(), 25);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -583,13 +583,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 424, "registry must hold 424 types");
+        assert_eq!(registry.len(), 429, "registry must hold 429 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 549, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 554, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -655,10 +655,14 @@ mod tests {
         // Step 17 release (v20): molecule.relay.credential_rotated
         // is emitted, so emitted goes 212 -> 213; not-yet-emitted
         // stays 211; total 423 -> 424.
+        // Phase 2 W1 (v25): 5 new workflow event types registered
+        // (node.uncertain, node.reconciled, compensation.started/
+        // .completed, recovered), all registered_not_yet_emitted, so
+        // not-yet goes 211 -> 216; total 424 -> 429; emitted stays 213.
         assert_eq!(emitted, 213, "213 registered events are emitted");
         assert_eq!(
-            not_yet, 211,
-            "211 registered events are registered, not yet emitted"
+            not_yet, 216,
+            "216 registered events are registered, not yet emitted"
         );
 
         for entry in &catalogue {
