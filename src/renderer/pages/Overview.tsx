@@ -56,20 +56,30 @@ function formatTimestamp(timestamp: string): string {
   return Number.isNaN(date.getTime()) ? timestamp : date.toLocaleString();
 }
 
-function StatCard({
+/**
+ * One reading in the ledger: a label, a mono value, and a sub-line.
+ * Replaces the hero-metric stat cards — one thing at a time, a ruled
+ * ledger of readings, no oversized numbers competing for attention.
+ */
+function ReadingRow({
   label,
   value,
   sub,
+  status,
 }: {
   label: string;
   value: ReactNode;
   sub: string;
+  status?: ReactNode;
 }) {
   return (
-    <div className="stat-card">
-      <p className="stat-label">{label}</p>
-      <p className="stat-value">{value}</p>
-      <p className="stat-sub">{sub}</p>
+    <div className="readings-row">
+      <div>
+        <p className="readings-label">{label}</p>
+        <p className="readings-sub">{sub}</p>
+      </div>
+      <div className="readings-value">{value}</div>
+      {status ? <div className="readings-status">{status}</div> : null}
     </div>
   );
 }
@@ -273,8 +283,16 @@ export function OverviewPage() {
   return (
     <div>
       <PageHeader
+        drawingNo="MOL-OV-001"
         title="AAA Overview"
         description="Operational visibility across Molecule AAA. Values come from the local backend; unavailable services are shown as unavailable, never estimated."
+        meta={
+          backendAvailable ? (
+            <Badge tone="ok">Backend connected</Badge>
+          ) : (
+            <Badge tone="danger">Backend unavailable</Badge>
+          )
+        }
         actions={<Button onClick={() => void load()}>Refresh</Button>}
       />
 
@@ -295,28 +313,32 @@ export function OverviewPage() {
         </Card>
       ) : null}
 
-      <div className="stat-grid">
-        <StatCard
+      <section className="readings" aria-label="Overview readings">
+        <div className="readings-head">
+          <h2 className="readings-title">Readings — AAA overview</h2>
+          <span className="readings-title">Local backend</span>
+        </div>
+        <ReadingRow
           label="Total users"
           value={sectionUnavailable("users") ? unavailable : users.length}
           sub={sectionSub("users", "From the local user list")}
         />
-        <StatCard
+        <ReadingRow
           label="Active users"
           value={sectionUnavailable("users") ? unavailable : activeUsers}
           sub={sectionSub("users", "From the local user list")}
         />
-        <StatCard
+        <ReadingRow
           label="Active sessions"
           value={sectionUnavailable("sessions") ? unavailable : activeSessions}
           sub={sectionSub("sessions", "From the local session list")}
         />
-        <StatCard
+        <ReadingRow
           label="Failed authentication attempts"
           value={sectionUnavailable("audit") ? unavailable : failedAttempts}
           sub={sectionSub("audit", "Failed results in the audit log")}
         />
-        <StatCard
+        <ReadingRow
           label="TACACS+ service status"
           value={
             tacacs ? (
@@ -327,7 +349,7 @@ export function OverviewPage() {
           }
           sub={tacacs ? tacacs.detail : noBackend}
         />
-        <StatCard
+        <ReadingRow
           label="RADIUS service status"
           value={
             radius ? (
@@ -338,17 +360,17 @@ export function OverviewPage() {
           }
           sub={radius ? radius.detail : noBackend}
         />
-        <StatCard
+        <ReadingRow
           label="Pending approvals"
           value={sectionUnavailable("approvals") ? unavailable : pendingApprovals}
           sub={sectionSub("approvals", "Approvals awaiting a decision")}
         />
-        <StatCard
+        <ReadingRow
           label="Recent audit events"
           value={sectionUnavailable("audit") ? unavailable : audit.length}
           sub={sectionSub("audit", "Events recorded in the audit log")}
         />
-      </div>
+      </section>
 
       <div className="overview-grid">
         <Card title="Authentication activity">
@@ -365,8 +387,18 @@ export function OverviewPage() {
                     {formatTimestamp(event.timestamp)}
                   </span>
                   <span>
-                    {event.actor} — {event.action} on {event.resource} ·{" "}
-                    {event.result}
+                    {event.actor} — {event.action} on {event.resource}{" "}
+                    <Badge
+                      tone={
+                        event.result === "success"
+                          ? "ok"
+                          : event.result === "failure"
+                            ? "danger"
+                            : "warning"
+                      }
+                    >
+                      {event.result}
+                    </Badge>
                   </span>
                 </li>
               ))}

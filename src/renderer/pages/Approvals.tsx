@@ -267,7 +267,7 @@ export function ApprovalsPage() {
   });
 
   const columns: Column<PendingApproval>[] = [
-    { key: "change", header: "Change", render: (r) => r.change },
+    { key: "change", header: "Change", className: "col-id", render: (r) => r.change },
     {
       key: "requestedBy",
       header: "Requested by",
@@ -332,8 +332,14 @@ export function ApprovalsPage() {
   return (
     <div>
       <PageHeader
+        drawingNo="MOL-AP-001"
         title="Approvals"
         description="Approval workflow for high-risk changes. Approval is a gate — it never executes a change by itself."
+        meta={
+          <span>
+            {rows.length} in this view
+          </span>
+        }
         actions={
           <Button
             variant="primary"
@@ -377,7 +383,7 @@ export function ApprovalsPage() {
             self-approval. Approval is recorded with the approver, the time,
             and the exact change that was approved.
           </p>
-          <dl className="kv-list">
+          <dl className="kv-list kv-list-stacked">
             <dt>Execution</dt>
             <dd>Separate from approval. An approved change waits for explicit execution.</dd>
             <dt>Verification</dt>

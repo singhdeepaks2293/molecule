@@ -94,7 +94,7 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
         type="search"
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
-        placeholder="Search incidents, changes, problems, knowledge…"
+        placeholder="Search…"
         autoComplete="off"
         aria-label="Search all records"
       />

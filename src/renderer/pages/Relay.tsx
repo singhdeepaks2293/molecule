@@ -511,7 +511,7 @@ export function RelayPage() {
   if (!canRead) {
     return (
       <>
-        <PageHeader
+        <PageHeader drawingNo="MOL-RY-001"
           title="Relay"
           description="Local Relay worker: read-only jobs against lab devices, with evidence and host-key trust."
         />
@@ -623,7 +623,7 @@ export function RelayPage() {
 
   return (
     <>
-      <PageHeader
+      <PageHeader drawingNo="MOL-RY-001"
         title="Relay"
         description="Local Relay worker: read-only jobs against lab devices, with evidence and host-key trust. Step 16 is lab-only — a job naming a production device is refused at creation."
         actions={<Button onClick={() => void load()}>Refresh</Button>}
@@ -1263,7 +1263,7 @@ export function RelayPage() {
                   wordBreak: "break-word",
                   maxHeight: 400,
                   overflow: "auto",
-                  background: "var(--color-surface-muted, #f0f2f5)",
+                  background: "var(--sheet-2)",
                   padding: 12,
                   borderRadius: 6,
                 }}

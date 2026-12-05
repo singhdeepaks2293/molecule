@@ -551,7 +551,7 @@ export function CiDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title={`CI ${number}`} description="CI detail." />
+        <PageHeader drawingNo={number} title={`CI ${number}`} description="CI detail." />
         <ErrorState
           title="You don't have permission to view the CMDB"
           description="Your account does not have the itsm.cmdb:read permission."
@@ -564,7 +564,7 @@ export function CiDetailPage({ number }: { number: string }) {
   if (loading || !ci) {
     return (
       <div>
-        <PageHeader title={`CI ${number}`} description="Loading CI detail…" />
+        <PageHeader drawingNo={number} title={`CI ${number}`} description="Loading CI detail…" />
         {loading ? (
           <>
             <LoadingState label="Loading CI…" />
@@ -590,7 +590,7 @@ export function CiDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`CI ${number}`}
         description={ci.displayName ?? ci.name}
         actions={

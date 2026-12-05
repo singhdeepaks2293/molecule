@@ -477,7 +477,7 @@ export function RolesPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-RL-001"
         title="Roles"
         description="Role templates and the permission matrix enforced by the Rust AAA engine."
         actions={

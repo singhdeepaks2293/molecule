@@ -466,6 +466,7 @@ export function WorkflowInstancesPage() {
     return (
       <>
         <PageHeader
+          drawingNo="MOL-WI-001"
           title="Workflow Instances"
           description="Running, waiting, completed, failed and cancelled workflow instances, with their event timeline."
         />
@@ -492,6 +493,7 @@ export function WorkflowInstancesPage() {
     {
       key: "id",
       header: "Instance",
+      className: "col-id",
       render: (i) => (
         <button type="button" className="link-button" onClick={() => void loadDetail(i.id)}>
           <code>{i.id.slice(0, 8)}…</code>
@@ -503,6 +505,7 @@ export function WorkflowInstancesPage() {
     {
       key: "definition",
       header: "Definition",
+      className: "col-id",
       render: (i) => (
         <>
           <code>{i.definitionId}</code> v{i.definitionVersion}
@@ -517,7 +520,7 @@ export function WorkflowInstancesPage() {
       render: (i) => <Badge tone={statusTone(i.status)}>{instanceStatusLabel(i.status)}</Badge>,
     },
     { key: "currentStep", header: "Current step", render: (i) => i.currentStep ?? "—" },
-    { key: "triggerEvent", header: "Trigger event", render: (i) => <code>{i.triggerEventId}</code> },
+    { key: "triggerEvent", header: "Trigger event", className: "col-id", render: (i) => <code>{i.triggerEventId}</code> },
     { key: "startedBy", header: "Started by", render: (i) => i.startedBy },
     { key: "authorizedBy", header: "Authorized by", render: (i) => i.authorizedBy ?? "—" },
     { key: "createdAt", header: "Created", render: (i) => formatDateTime(i.createdAt), sortable: true, sortValue: (i) => i.createdAt },
@@ -555,11 +558,18 @@ export function WorkflowInstancesPage() {
   return (
     <>
       <PageHeader
+        drawingNo="MOL-WI-001"
         title="Workflow Instances"
         description={
           definitionFilter
             ? `Instances of definition ${definitionFilter}. Running, waiting, completed, failed and cancelled — with the event timeline for each instance.`
             : "Running, waiting, completed, failed and cancelled workflow instances, with the event timeline for each instance."
+        }
+        meta={
+          <span>
+            {instances.length} instance{instances.length === 1 ? "" : "s"}
+            {definitionFilter ? ` · definition ${definitionFilter}` : ""}
+          </span>
         }
         actions={
           <>
@@ -569,7 +579,7 @@ export function WorkflowInstancesPage() {
               </Button>
             ) : null}
             {canManage ? (
-              <Button onClick={() => void doProcessTimers()} disabled={actionBusy}>
+              <Button variant="primary" onClick={() => void doProcessTimers()} disabled={actionBusy}>
                 Process timers
               </Button>
             ) : null}
@@ -760,7 +770,7 @@ export function WorkflowInstancesPage() {
                       {row.status === "state-check" ? (
                         <div
                           style={{
-                            border: "1px solid var(--color-border, #ccc)",
+                            border: "1px solid var(--surface-border)",
                             borderRadius: 6,
                             padding: 8,
                             marginTop: 6,

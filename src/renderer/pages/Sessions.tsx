@@ -331,7 +331,7 @@ export function SessionsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SE-001"
         title="Sessions"
         description="Authenticated sessions. Sessions are issued and revoked by the Rust AAA engine."
         actions={

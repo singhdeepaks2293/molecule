@@ -431,7 +431,7 @@ export function ChangeTemplatesPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CT-001"
         title="Standard change templates"
         description="Pre-approved, low-risk, repeatable procedures. A Standard change instantiates a template; a deviation voids the pre-approval and routes the instance as Normal. There is no edit: duplicating creates a new template (new id, version 1) — in-flight instances keep their pinned template and version."
         actions={

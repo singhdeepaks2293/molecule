@@ -13,6 +13,7 @@ import {
   Skeleton,
 } from "../components/feedback";
 import { Pagination } from "../components/Table";
+import { Icon } from "../components/icons";
 import { getApi } from "../lib/api";
 import { formatDateTime } from "../lib/itsm";
 import {
@@ -186,7 +187,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SR-001"
         title="Search"
         description="Search across incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients, secret references and roles. Results are ranked by relevance and limited to records you are allowed to read."
         actions={
@@ -213,7 +214,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         <p
           className="form-note"
           role="alert"
-          style={{ color: "var(--warning, #9a6b0f)" }}
+          style={{ color: "var(--warning)" }}
         >
           {degradationNotice} — results below are served by SQLite FTS5,
           not by Elasticsearch.
@@ -223,7 +224,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         <p
           className="form-note"
           role="alert"
-          style={{ color: "var(--warning, #9a6b0f)" }}
+          style={{ color: "var(--warning)" }}
         >
           Index is {lag} event{lag === 1 ? "" : "s"} behind — results may be
           slightly stale.
@@ -448,7 +449,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
                   <li key={`${result.recordType}:${result.recordId}`} className="search-result">
                     <div className="search-result-head">
                       <span aria-hidden="true">
-                        {searchRecordTypeIcon(result.recordType)}
+                        <Icon name={searchRecordTypeIcon(result.recordType)} size={16} />
                       </span>{" "}
                       <span className="search-result-type">
                         {searchRecordTypeLabel(result.recordType)}

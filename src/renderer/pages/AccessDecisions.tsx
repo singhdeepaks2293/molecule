@@ -138,7 +138,7 @@ export function AccessDecisionsPage() {
       header: "Decision",
       render: (r) => (
         <Badge tone={r.decision === "allow" ? "ok" : "danger"}>
-          {r.decision === "allow" ? "✓ Allow" : "✕ Deny"}
+          {r.decision === "allow" ? "Allow" : "Deny"}
         </Badge>
       ),
     },
@@ -172,7 +172,7 @@ export function AccessDecisionsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-AD-001"
         title="Access decisions"
         description="Individual allow/deny decisions made by the AAA engine."
       />

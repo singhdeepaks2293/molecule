@@ -509,7 +509,7 @@ export function CustomFieldsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CF-001"
         title="Custom Fields"
         description="Admin-only custom-field definitions for incident records. Definitions are versioned; key and type are immutable once created."
         actions={

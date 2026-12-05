@@ -237,7 +237,7 @@ export function SettingsPage() {
 
   return (
     <div>
-      <PageHeader title="Settings" description="Application and operational settings, instance information, and about Molecule." />
+      <PageHeader drawingNo="MOL-ST-001" title="Settings" description="Application and operational settings, instance information, and about Molecule." />
       <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
         Theme is controlled from the shell, not here. The engine stores
         the instance name, log level, and audit retention; the other

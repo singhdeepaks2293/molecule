@@ -64,6 +64,7 @@ import type {
   SearchResult,
   SearchStatus,
 } from "../../shared/ipc";
+import type { IconName } from "../components/icons";
 
 export const PERM_SEARCH_ADMIN = "search:admin";
 
@@ -112,33 +113,34 @@ export function searchRecordTypeLabel(recordType: string): string {
   }
 }
 
-/** Single text glyphs, never emoji (matches the sidebar icon rule). */
-export function searchRecordTypeIcon(recordType: string): string {
+/** Drawn icon for a search record type (the Blueprint icon system —
+ *  one consistent stroke and weight; never a unicode glyph). */
+export function searchRecordTypeIcon(recordType: string): IconName {
   switch (recordType) {
     case "incident":
-      return "⚑";
+      return "flag";
     case "change":
-      return "⇄";
+      return "swap";
     case "problem":
-      return "◈";
+      return "alert";
     case "request":
-      return "✉";
+      return "mail";
     case "cmdb":
-      return "▦";
+      return "database";
     case "knowledge":
-      return "✎";
+      return "book";
     case "audit":
-      return "☰";
+      return "list";
     case "user":
-      return "◉";
+      return "user";
     case "device":
-      return "⬡";
+      return "server";
     case "secret":
-      return "✦";
+      return "key";
     case "role":
-      return "◆";
+      return "shield";
     default:
-      return "•";
+      return "doc";
   }
 }
 

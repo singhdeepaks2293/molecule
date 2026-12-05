@@ -675,7 +675,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title={`Problem ${number}`} description="Problem detail." />
+        <PageHeader drawingNo={number} title={`Problem ${number}`} description="Problem detail." />
         <ErrorState
           title="You don't have permission to view problems"
           description="Your account does not have the itsm.problem:read permission."
@@ -688,7 +688,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
   if (loading || !problem) {
     return (
       <div>
-        <PageHeader title={`Problem ${number}`} description="Loading problem detail…" />
+        <PageHeader drawingNo={number} title={`Problem ${number}`} description="Loading problem detail…" />
         {loading ? (
           <>
             <LoadingState label="Loading problem…" />
@@ -714,7 +714,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`Problem ${number}`}
         description={problem.title}
         actions={

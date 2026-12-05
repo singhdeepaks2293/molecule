@@ -365,7 +365,7 @@ export function KnowledgePage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-KB-001"
         title="Knowledge"
         description="Reusable, searchable answers and procedures. Articles are versioned and FTS5-indexed; links pin the version they used. An article past its review date is flagged review-overdue, never silently unpublished."
         actions={

@@ -171,7 +171,7 @@ export function RadiusConfigPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-RC-001"
         title="RADIUS configuration"
         description="Service settings for Molecule's RADIUS service, stored by the Rust AAA engine."
         actions={<Button onClick={() => void load()}>Refresh</Button>}

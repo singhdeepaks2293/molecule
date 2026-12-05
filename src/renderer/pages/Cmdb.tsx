@@ -518,7 +518,7 @@ export function CmdbPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CM-001"
         title="CMDB"
         description="The inventory of what exists, what it depends on, and what state it is in. List-first browser (D-04) — the visual relationship graph is deferred until list UX is proven. No discovery, no live probing: recorded state only."
         actions={

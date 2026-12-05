@@ -136,7 +136,7 @@ export function HealthPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-HE-001"
         title="Health"
         description={`Service health for the local Molecule instance${appVersion ? ` (version ${appVersion})` : ""}.`}
         actions={

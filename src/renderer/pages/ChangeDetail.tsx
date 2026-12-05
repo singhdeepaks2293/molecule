@@ -335,7 +335,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title={`Change ${number}`} description="Change detail." />
+        <PageHeader drawingNo={number} title={`Change ${number}`} description="Change detail." />
         <ErrorState
           title="You don't have permission to view changes"
           description="Your account does not have the itsm.change:read permission."
@@ -348,7 +348,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
   if (loading || !change) {
     return (
       <div>
-        <PageHeader title={`Change ${number}`} description="Loading change detail…" />
+        <PageHeader drawingNo={number} title={`Change ${number}`} description="Loading change detail…" />
         {loading ? (
           <>
             <LoadingState label="Loading change…" />
@@ -412,7 +412,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`${ch.number} — ${ch.title}`}
         description={`${changeTypeLabel(ch.changeType)} · ${changeLifecycleLabel(state)} · Risk ${changeRiskLabel(ch.riskLevel)} · ${changeOriginLabel(ch.origin)}`}
         actions={
@@ -2644,7 +2644,7 @@ function CompletePrecheckDialog({
         </p>
       ) : (
         results.map((r, i) => (
-          <div key={r.name} style={{ borderTop: "1px solid var(--hatch-widget-border)", paddingTop: 12, marginTop: 12 }}>
+          <div key={r.name} style={{ borderTop: "1px solid var(--rule)", paddingTop: 12, marginTop: 12 }}>
             <p style={{ margin: "0 0 8px" }}>
               <strong>{r.name}</strong>
               {r.required ? "" : " (optional)"}
@@ -3010,7 +3010,7 @@ function RecordExecutionDialog({
         </p>
       ) : null}
       {rows.map((r, i) => (
-        <div key={r.position ?? `generic-${i}`} style={{ borderTop: "1px solid var(--hatch-widget-border)", paddingTop: 12, marginTop: 12 }}>
+        <div key={r.position ?? `generic-${i}`} style={{ borderTop: "1px solid var(--rule)", paddingTop: 12, marginTop: 12 }}>
           <p style={{ margin: "0 0 8px" }}>
             <strong>
               {r.position !== undefined ? `Step ${r.position}: ` : ""}
@@ -3236,7 +3236,7 @@ function VerifyDialog({
         </p>
       ) : null}
       {checks.map((c, i) => (
-        <div key={i} style={{ borderTop: "1px solid var(--hatch-widget-border)", paddingTop: 12, marginTop: 12 }}>
+        <div key={i} style={{ borderTop: "1px solid var(--rule)", paddingTop: 12, marginTop: 12 }}>
           <TextField
             id={`verify-check-${i}-name`}
             label={`Check ${i + 1} name`}

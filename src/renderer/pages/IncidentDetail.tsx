@@ -283,7 +283,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader
+        <PageHeader drawingNo={number}
           title={`Incident ${number}`}
           description="Incident detail."
         />
@@ -299,7 +299,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
   if (loading || !incident) {
     return (
       <div>
-        <PageHeader
+        <PageHeader drawingNo={number}
           title={`Incident ${number}`}
           description="Loading incident detail…"
         />
@@ -376,7 +376,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`${inc.number} — ${inc.title}`}
         description={`${stateLabel(state)} · Priority ${inc.effectivePriority}${inc.priorityOverride ? " (override)" : ""} · ${inc.category}`}
         actions={

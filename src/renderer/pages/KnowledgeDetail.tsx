@@ -508,7 +508,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title={`Article ${number}`} description="Article detail." />
+        <PageHeader drawingNo={number} title={`Article ${number}`} description="Article detail." />
         <ErrorState
           title="You don't have permission to view knowledge articles"
           description="Your account does not have the itsm.knowledge:read permission."
@@ -521,7 +521,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
   if (loading || !article) {
     return (
       <div>
-        <PageHeader title={`Article ${number}`} description="Loading article…" />
+        <PageHeader drawingNo={number} title={`Article ${number}`} description="Loading article…" />
         {loading ? (
           <>
             <LoadingState label="Loading article…" />
@@ -551,7 +551,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`${article.number} — ${article.revision.title}`}
         description={article.revision.summary}
         actions={

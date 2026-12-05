@@ -529,6 +529,7 @@ export function ChecksPage() {
     return (
       <>
         <PageHeader
+          drawingNo="MOL-CK-001"
           title="Checks"
           description="Check packs, pre-check runs, and TextFSM template coverage."
         />
@@ -551,6 +552,7 @@ export function ChecksPage() {
     {
       key: "command",
       header: "Command",
+      className: "col-id",
       render: (c) => <code>{c.command}</code>,
       sortable: true,
       sortValue: (c) => c.command,
@@ -598,6 +600,7 @@ export function ChecksPage() {
     col.key === "runId"
       ? {
           ...col,
+          className: "col-id",
           render: (r: CheckRun) => (
             <button type="button" className="link-button" onClick={() => void loadRunDetail(r)}>
               <code>{r.runId || r.id || "—"}</code>
@@ -611,6 +614,7 @@ export function ChecksPage() {
     col.key === "name"
       ? {
           ...col,
+          className: "col-id",
           render: (p: CheckPack) => (
             <button type="button" className="link-button" onClick={() => void loadPackDetail(p)}>
               <code>{p.name}</code>
@@ -623,15 +627,22 @@ export function ChecksPage() {
   return (
     <>
       <PageHeader
+        drawingNo="MOL-CK-001"
         title="Checks"
         description="Check packs (pre/post assertions as data), pre-check runs, and TextFSM template coverage. Step 17 — verify.run post-checks are Step 18 and are not offered by this build."
+        meta={
+          <span>
+            {packs.length} pack{packs.length === 1 ? "" : "s"} · {runs.length} run
+            {runs.length === 1 ? "" : "s"}
+          </span>
+        }
         actions={
           <>
             <Button variant="ghost" onClick={() => navigate("/app/textfsm-templates")}>
               TextFSM templates
             </Button>
             <Button onClick={() => void load()}>Refresh</Button>
-            <Button disabled={!canManage} title={canManage ? "Author a new check pack" : "Authoring check packs needs checks:manage."} onClick={() => setEditing({})}>
+            <Button variant="primary" disabled={!canManage} title={canManage ? "Author a new check pack" : "Authoring check packs needs checks:manage."} onClick={() => setEditing({})}>
               New check pack
             </Button>
           </>

@@ -461,7 +461,7 @@ export function OutboxPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-OB-001"
         title="Event Outbox"
         description="The transactional outbox for ITSM events. Every incident mutation writes its event in the same transaction as the record and the audit row."
         actions={

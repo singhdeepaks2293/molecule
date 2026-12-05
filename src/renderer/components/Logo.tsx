@@ -1,6 +1,8 @@
 /**
  * Molecule logo mark: three connected nodes (a minimal network) inside
  * a rounded square. Pure inline SVG — no image assets, no animation.
+ * Drawn as a blueprint line drawing: a paper square, a primary rule,
+ * and primary nodes.
  */
 export function LogoMark({ size = 36 }: { size?: number }) {
   return (
@@ -11,13 +13,22 @@ export function LogoMark({ size = 36 }: { size?: number }) {
       role="img"
       aria-label="Molecule logo"
     >
-      <rect x="2" y="2" width="44" height="44" rx="10" fill="#3686D8" />
-      <g stroke="#FFFFFF" strokeWidth="2.5" fill="none">
+      <rect
+        x="2"
+        y="2"
+        width="44"
+        height="44"
+        rx="10"
+        fill="var(--surface)"
+        stroke="var(--primary)"
+        strokeWidth="2"
+      />
+      <g stroke="var(--primary)" strokeWidth="2.5" fill="none">
         <line x1="16" y1="18" x2="32" y2="18" />
         <line x1="16" y1="18" x2="24" y2="32" />
         <line x1="32" y1="18" x2="24" y2="32" />
       </g>
-      <g fill="#FFFFFF">
+      <g fill="var(--primary)">
         <circle cx="16" cy="18" r="4" />
         <circle cx="32" cy="18" r="4" />
         <circle cx="24" cy="32" r="4" />
@@ -58,7 +69,7 @@ export function TopologyGraphic() {
         <circle cx="90" cy="220" r="6" />
         <circle cx="320" cy="225" r="6" />
       </g>
-      <g fill="#3686D8">
+      <g fill="#93C5FD">
         <circle cx="200" cy="40" r="4" />
         <circle cx="140" cy="150" r="3.5" />
         <circle cx="270" cy="160" r="3.5" />

@@ -1244,7 +1244,7 @@ export function DecisionIntelligencePage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-DI-001"
         title="Decision Intelligence"
         description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype (Step 10, evaluation-only) is reported below; Step 12 adds feedback-driven improvement, model comparison, calibration fitting and the change-risk gate verdict (Admin-only). Nothing here is production-ready inference."
         actions={

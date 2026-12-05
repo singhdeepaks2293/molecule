@@ -322,7 +322,7 @@ export function PendingApprovalsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-PA-001"
         title="Pending approvals"
         description="Changes awaiting an approval decision. This is the ITSM approvals queue — it stays separate from the AAA Approvals screen (different records, different separation-of-duties rules). Self-approval is disabled: the requester cannot approve their own change (R1)."
       />

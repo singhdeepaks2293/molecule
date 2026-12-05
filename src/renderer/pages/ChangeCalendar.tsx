@@ -14,6 +14,7 @@ import {
   LoadingState,
   Skeleton,
 } from "../components/feedback";
+import { Icon } from "../components/icons";
 import {
   getApi,
   hasPermission,
@@ -397,7 +398,7 @@ export function ChangeCalendarPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CC-001"
         title="Change calendar"
         description="Scheduled changes, maintenance windows, blackout and freeze periods, and approval deadlines. The calendar is a view over what the engine reports — it never invents an entry. The engine reports no CAB schedule, so none is shown."
         actions={
@@ -578,13 +579,13 @@ export function ChangeCalendarPage() {
                   <div
                     key={day.toISOString()}
                     style={{
-                      border: "1px solid var(--hatch-widget-border)",
+                      border: "1px solid var(--surface-border)",
                       borderRadius: 6,
                       padding: 6,
                       minHeight: 88,
                       opacity: inMonth ? 1 : 0.45,
                       background: isToday(day)
-                        ? "var(--hatch-widget-surface-muted)"
+                        ? "var(--sheet-2)"
                         : undefined,
                     }}
                   >
@@ -603,7 +604,16 @@ export function ChangeCalendarPage() {
                         }}
                         title={e.title}
                       >
-                        {hasConflict(e) ? "⚠ " : ""}
+                        {hasConflict(e) ? (
+                          <span
+                            className="calendar-conflict"
+                            role="img"
+                            aria-label="Conflict reported by the engine"
+                            title="Conflict reported by the engine"
+                          >
+                            <Icon name="alert" size={12} />
+                          </span>
+                        ) : null}
                         <EntryLink entry={e} />
                       </div>
                     ))}
@@ -618,8 +628,8 @@ export function ChangeCalendarPage() {
             </div>
           )}
           <p className="form-note">
-            Clicking a change entry opens the change. Conflict indicators
-            (⚠) mark entries the engine reports a conflict for; the
+            Clicking a change entry opens the change. The alert marker
+            marks entries the engine reports a conflict for; the
             full conflict list is shown above the grid.
           </p>
         </div>

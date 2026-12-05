@@ -4,6 +4,7 @@ import { Badge, Button } from "../components/primitives";
 import { Dialog, EmptyState } from "../components/feedback";
 import { LogoMark } from "../components/Logo";
 import { GlobalSearchBox } from "../components/GlobalSearchBox";
+import { Icon, NavIcon, type IconName } from "../components/icons";
 import { getApi } from "../lib/api";
 import { navigate } from "../lib/router";
 import type { Theme } from "../lib/theme";
@@ -13,7 +14,8 @@ const COLLAPSED_KEY = "molecule-nav-collapsed";
 interface NavItem {
   path: string;
   label: string;
-  icon: string;
+  /** Drawn SVG icon (icons.tsx) — never a unicode glyph. */
+  icon: IconName;
   /** When set, the item is hidden unless the session holds this
    *  permission (or is in design preview). The target page still
    *  enforces the permission itself for direct-hash access. */
@@ -25,91 +27,91 @@ interface NavSection {
   items: NavItem[];
 }
 
-/** Sidebar navigation (spec §5, UI-04). Icons are single text glyphs,
- *  never emoji. */
+/** Sidebar navigation — the drawing index (spec §5, UI-04).
+ *  Icons are drawn SVG from icons.tsx, one consistent stroke. */
 const NAV_SECTIONS: NavSection[] = [
   {
     title: "Identity & Access",
     items: [
-      { path: "/app/overview", label: "Overview", icon: "▦" },
-      { path: "/app/users", label: "Users", icon: "◉" },
-      { path: "/app/roles", label: "Roles & Permissions", icon: "◆" },
-      { path: "/app/auth-policies", label: "Authentication Policies", icon: "▲" },
-      { path: "/app/sessions", label: "Sessions", icon: "◐" },
-      { path: "/app/mfa", label: "MFA Management", icon: "✦" },
+      { path: "/app/overview", label: "Overview", icon: "grid" },
+      { path: "/app/users", label: "Users", icon: "user" },
+      { path: "/app/roles", label: "Roles & Permissions", icon: "shield" },
+      { path: "/app/auth-policies", label: "Authentication Policies", icon: "doc" },
+      { path: "/app/sessions", label: "Sessions", icon: "clock" },
+      { path: "/app/mfa", label: "MFA Management", icon: "lock" },
     ],
   },
   {
     title: "Device AAA",
     items: [
-      { path: "/app/tacacs", label: "TACACS+ Server", icon: "⬡" },
-      { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "⚙" },
-      { path: "/app/radius", label: "RADIUS Server", icon: "⬢" },
-      { path: "/app/radius-config", label: "RADIUS Configuration", icon: "⚙" },
-      { path: "/app/server-groups", label: "Server Groups", icon: "▣" },
-      { path: "/app/aaa-policies", label: "AAA Policies", icon: "✎" },
-      { path: "/app/clients", label: "Network Device Clients", icon: "◉" },
+      { path: "/app/tacacs", label: "TACACS+ Server", icon: "server" },
+      { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "gear" },
+      { path: "/app/radius", label: "RADIUS Server", icon: "server" },
+      { path: "/app/radius-config", label: "RADIUS Configuration", icon: "gear" },
+      { path: "/app/server-groups", label: "Server Groups", icon: "layers" },
+      { path: "/app/aaa-policies", label: "AAA Policies", icon: "doc" },
+      { path: "/app/clients", label: "Network Device Clients", icon: "monitor" },
     ],
   },
   {
     title: "Accounting & Security",
     items: [
-      { path: "/app/accounting", label: "Accounting", icon: "■" },
-      { path: "/app/audit", label: "Audit Logs", icon: "☰" },
-      { path: "/app/security-events", label: "Security Events", icon: "▲" },
-      { path: "/app/access-decisions", label: "Access Decisions", icon: "◆" },
+      { path: "/app/accounting", label: "Accounting", icon: "list" },
+      { path: "/app/audit", label: "Audit Logs", icon: "list" },
+      { path: "/app/security-events", label: "Security Events", icon: "alert" },
+      { path: "/app/access-decisions", label: "Access Decisions", icon: "checkShield" },
     ],
   },
   {
     title: "Administration",
     items: [
-      { path: "/app/secrets", label: "Secret References", icon: "✦" },
-      { path: "/app/health", label: "Service Health", icon: "●" },
-      { path: "/app/approvals", label: "Approvals", icon: "✓" },
-      { path: "/app/settings", label: "Settings", icon: "⚙" },
+      { path: "/app/secrets", label: "Secret References", icon: "key" },
+      { path: "/app/health", label: "Service Health", icon: "pulse" },
+      { path: "/app/approvals", label: "Approvals", icon: "checkCircle" },
+      { path: "/app/settings", label: "Settings", icon: "gear" },
     ],
   },
   {
     title: "ITSM",
     items: [
-      { path: "/app/incidents", label: "Incidents", icon: "⚑" },
-      { path: "/app/problems", label: "Problems", icon: "◈" },
-      { path: "/app/requests", label: "Requests", icon: "✉" },
-      { path: "/app/catalog", label: "Service Catalog", icon: "▤" },
-      { path: "/app/cmdb", label: "CMDB", icon: "▦" },
-      { path: "/app/knowledge", label: "Knowledge", icon: "✎" },
-      { path: "/app/sla", label: "SLA", icon: "◷" },
-      { path: "/app/changes", label: "Changes", icon: "⇄" },
-      { path: "/app/pending-approvals", label: "Pending Approvals", icon: "☑" },
-      { path: "/app/changes/calendar", label: "Change Calendar", icon: "◷" },
-      { path: "/app/change-templates", label: "Change Templates", icon: "▤" },
-      { path: "/app/custom-fields", label: "Custom Fields", icon: "✎" },
-      { path: "/app/outbox", label: "Event Outbox", icon: "⇪" },
-      { path: "/app/events", label: "Event Stream", icon: "◫" },
-      { path: "/app/eca-rules", label: "Automation Rules", icon: "⚙" },
-      { path: "/app/integrations", label: "Integrations", icon: "⇄" },
+      { path: "/app/incidents", label: "Incidents", icon: "flag" },
+      { path: "/app/problems", label: "Problems", icon: "diamond" },
+      { path: "/app/requests", label: "Requests", icon: "mail" },
+      { path: "/app/catalog", label: "Service Catalog", icon: "grid" },
+      { path: "/app/cmdb", label: "CMDB", icon: "database" },
+      { path: "/app/knowledge", label: "Knowledge", icon: "book" },
+      { path: "/app/sla", label: "SLA", icon: "clock" },
+      { path: "/app/changes", label: "Changes", icon: "swap" },
+      { path: "/app/pending-approvals", label: "Pending Approvals", icon: "clipboard" },
+      { path: "/app/changes/calendar", label: "Change Calendar", icon: "calendar" },
+      { path: "/app/change-templates", label: "Change Templates", icon: "layers" },
+      { path: "/app/custom-fields", label: "Custom Fields", icon: "edit" },
+      { path: "/app/outbox", label: "Event Outbox", icon: "send" },
+      { path: "/app/events", label: "Event Stream", icon: "activity" },
+      { path: "/app/eca-rules", label: "Automation Rules", icon: "bolt" },
+      { path: "/app/integrations", label: "Integrations", icon: "link" },
       {
         path: "/app/workflows",
         label: "Workflows",
-        icon: "⤳",
+        icon: "flow",
         permission: "workflow:read",
       },
       {
         path: "/app/workflow-instances",
         label: "Workflow Instances",
-        icon: "⧉",
+        icon: "play",
         permission: "workflow:read",
       },
       {
         path: "/app/relay",
         label: "Relay",
-        icon: "⇪",
+        icon: "radio",
         permission: "relay:read",
       },
       {
         path: "/app/checks",
         label: "Checks",
-        icon: "◍",
+        icon: "checkCircle",
         permission: "checks:read",
       },
     ],
@@ -117,14 +119,14 @@ const NAV_SECTIONS: NavSection[] = [
   {
     title: "Intelligence & Search",
     items: [
-      { path: "/app/search", label: "Search", icon: "⌕" },
+      { path: "/app/search", label: "Search", icon: "search" },
       {
         path: "/app/search/status",
         label: "Search Index",
-        icon: "▧",
+        icon: "list",
         permission: "search:admin",
       },
-      { path: "/app/intelligence", label: "Decision Intelligence", icon: "✦" },
+      { path: "/app/intelligence", label: "Decision Intelligence", icon: "sparkle" },
     ],
   },
 ];
@@ -205,6 +207,9 @@ export function Shell({
   const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
+  /** At <=640px the global search is a toggle: closed it is a
+   *  44px icon button; open it takes the top bar (audit M-2). */
+  const [searchOpen, setSearchOpen] = useState(false);
   const navRef = useRef<HTMLElement | null>(null);
   /** B-D1: true once the engine reports this user has enrolled MFA.
    *  The banner stays until then (login is deliberately not blocked
@@ -299,7 +304,12 @@ export function Shell({
       <aside className="sidebar" aria-label="Primary navigation">
         <div className="sidebar-brand">
           <LogoMark size={32} />
-          {collapsed ? null : <span className="sidebar-brand-name">Molecule</span>}
+          {collapsed || narrow ? null : (
+            <span>
+              <span className="sidebar-brand-name">Molecule</span>
+              <span className="sidebar-brand-sub">Change orchestrator</span>
+            </span>
+          )}
         </div>
         <nav ref={navRef} onKeyDown={onNavKeyDown} aria-label="Sections">
           {NAV_SECTIONS.map((section) => (
@@ -343,9 +353,11 @@ export function Shell({
                   onClick={() => navigate(item.path)}
                 >
                   <span className="nav-item-icon" aria-hidden="true">
-                    {item.icon}
+                    <NavIcon name={item.icon} />
                   </span>
-                  {collapsed ? null : <span>{item.label}</span>}
+                  {collapsed || narrow ? null : (
+                    <span className="nav-item-label">{item.label}</span>
+                  )}
                 </button>
                 );
               })}
@@ -353,35 +365,48 @@ export function Shell({
           ))}
         </nav>
         <div className="sidebar-footer">
-          {collapsed ? null : <span>Local-first · No cloud required</span>}
+          {collapsed || narrow ? null : <span>Local-first · No cloud required</span>}
         </div>
       </aside>
 
       <div className="shell-main">
-        <header className="topbar">
-          <Button
-            variant="ghost"
+        <header className={`topbar${searchOpen ? " topbar-search-open" : ""}`}>
+          <button
+            type="button"
+            className="hamburger"
             aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
             aria-expanded={!collapsed}
             onClick={toggleCollapsed}
           >
-            ☰
-          </Button>
+            <Icon name="menu" size={20} />
+          </button>
           <span className="topbar-title">{titleForRoute(route)}</span>
+          <button
+            type="button"
+            className="topbar-search-toggle"
+            aria-label={searchOpen ? "Close search" : "Search"}
+            aria-expanded={searchOpen}
+            onClick={() => setSearchOpen((open) => !open)}
+          >
+            <Icon name={searchOpen ? "close" : "search"} size={20} />
+          </button>
           <GlobalSearchBox currentQuery={currentQuery} />
           <span className="topbar-spacer" />
-          <label htmlFor="theme-select">Theme</label>
-          <select
-            id="theme-select"
-            value={theme}
-            onChange={(e) => onThemeChange(e.target.value as Theme)}
-          >
-            <option value="light">Light</option>
-            <option value="dark">Dark</option>
-            <option value="system">System</option>
-          </select>
+          <span className="topbar-theme">
+            <label htmlFor="theme-select">Theme</label>{" "}
+            <select
+              id="theme-select"
+              value={theme}
+              onChange={(e) => onThemeChange(e.target.value as Theme)}
+            >
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+              <option value="system">System</option>
+            </select>
+          </span>
           <Button
             variant="ghost"
+            className="topbar-notifications"
             aria-label="Notifications"
             onClick={() => setShowNotifications(true)}
           >
@@ -393,7 +418,7 @@ export function Shell({
             aria-label={`Account: ${session.displayName}, ${role}`}
             onClick={() => setShowAccount(true)}
           >
-            <span>{session.displayName}</span>
+            <span className="topbar-user-name">{session.displayName}</span>
             {session.preview ? null : <span className="topbar-user-role">({role})</span>}
             {session.preview ? <Badge tone="info">Preview</Badge> : null}
           </button>
@@ -463,6 +488,34 @@ export function Shell({
             <dt>Preview mode</dt>
             <dd>{session.preview ? "Yes — design preview, not authentication" : "No"}</dd>
           </dl>
+          <div className="form-section" style={{ marginTop: 16 }}>
+            <h2>Preferences</h2>
+            <div className="field">
+              <label className="field-label" htmlFor="theme-select-dialog">
+                Theme
+              </label>
+              <select
+                id="theme-select-dialog"
+                className="field-input"
+                value={theme}
+                onChange={(e) => onThemeChange(e.target.value as Theme)}
+              >
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="system">System</option>
+              </select>
+              <p className="field-hint">
+                The theme control also lives in the top bar on wider
+                screens; at narrow widths it is here.
+              </p>
+            </div>
+            <Button variant="ghost" onClick={() => {
+              setShowAccount(false);
+              setShowNotifications(true);
+            }}>
+              View notifications
+            </Button>
+          </div>
         </Dialog>
       ) : null}
     </div>

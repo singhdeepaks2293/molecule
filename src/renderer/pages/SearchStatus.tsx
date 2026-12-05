@@ -469,7 +469,7 @@ export function SearchStatusPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SS-001"
         title="Search Index"
         description="Health of the SQLite FTS5 search index and the Elasticsearch provider (Step 11): provider state, per-type counts, freshness, and the indexed-field mappings. Rebuild, reconciliation and Elasticsearch administration are Admin-only and audited by the engine."
         actions={
@@ -507,7 +507,7 @@ export function SearchStatusPage() {
             <p
               className="form-note"
               role="alert"
-              style={{ color: "var(--warning, #9a6b0f)" }}
+              style={{ color: "var(--warning)" }}
             >
               Index is {status.lag} event{status.lag === 1 ? "" : "s"} behind
               — results may be slightly stale.
@@ -570,7 +570,7 @@ export function SearchStatusPage() {
                 <p
                   className="form-note"
                   role="alert"
-                  style={{ color: "var(--warning, #9a6b0f)" }}
+                  style={{ color: "var(--warning)" }}
                 >
                   {status.degradationNotice} — search is currently served
                   by SQLite FTS5.

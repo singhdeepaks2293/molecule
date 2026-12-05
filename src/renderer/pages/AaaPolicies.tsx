@@ -341,7 +341,7 @@ export function AaaPoliciesPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-AA-001"
         title="AAA policies"
         description="Vendor-neutral authentication, authorization, and accounting policies. Policies describe intent; the Rust engine enforces them."
         actions={

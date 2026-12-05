@@ -413,7 +413,7 @@ export function TextFsmTemplatesPage() {
   if (!canRead) {
     return (
       <>
-        <PageHeader
+        <PageHeader drawingNo="MOL-TF-001"
           title="TextFSM templates"
           description="Turn show-command output into rows. Templates are versioned records in the engine."
         />
@@ -444,7 +444,7 @@ export function TextFsmTemplatesPage() {
 
   return (
     <>
-      <PageHeader
+      <PageHeader drawingNo="MOL-TF-001"
         title="TextFSM templates"
         description="Turn show-command output into fields. Resolution at job time: device override > group override > global override > built-in. Publish is in-app versioned records — no Git file, no merge request."
         actions={
@@ -707,7 +707,7 @@ export function TextFsmTemplatesPage() {
                       wordBreak: "break-word",
                       maxHeight: 220,
                       overflow: "auto",
-                      background: "var(--color-surface-muted, #f0f2f5)",
+                      background: "var(--sheet-2)",
                       padding: 12,
                       borderRadius: 6,
                     }}

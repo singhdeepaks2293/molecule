@@ -316,7 +316,7 @@ export function AuthPoliciesPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-AU-001"
         title="Authentication policies"
         description="Password, account protection, MFA, and session policies."
       />

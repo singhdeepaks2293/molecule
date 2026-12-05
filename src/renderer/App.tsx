@@ -294,7 +294,41 @@ export function App() {
   useEffect(() => {
     if (isShellRoute && !canEnterShell) navigate("/login");
     if (route === "/" || route === "") navigate("/login");
-  }, [route, isShellRoute, canEnterShell]);
+    // L-6: a signed-in user has no business on the auth routes —
+    // send them to Overview instead of showing a login form they
+    // do not need. /change-password is excluded on purpose: the
+    // mid-session password-change flow navigates there while the
+    // session is still valid.
+    if (
+      session !== null &&
+      ["/login", "/first-admin", "/mfa", "/recovery"].includes(route)
+    ) {
+      navigate("/app/overview");
+    }
+  }, [route, isShellRoute, canEnterShell, session]);
+
+  // L-6: /first-admin is only meaningful before setup. Once an admin
+  // exists the engine reports firstAdminRequired=false; send the user
+  // to /login instead of showing a setup form that cannot succeed.
+  // A failed status lookup leaves the page alone (fail safe — the
+  // setup page reports its own errors).
+  useEffect(() => {
+    if (route !== "/first-admin" || session !== null || isDesignPreview) return;
+    let cancelled = false;
+    void getApi()
+      .getStatus()
+      .then((res) => {
+        if (!cancelled && res.ok && !res.data.firstAdminRequired) {
+          navigate("/login");
+        }
+      })
+      .catch(() => {
+        // Fail safe: leave the setup page.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route, session]);
 
   const handleLogin = (s: Session) => {
     if (!s.preview && s.sessionId) {
@@ -339,7 +373,11 @@ export function App() {
         </div>
       ) : null}
       {engineDown && !isDesignPreview ? (
-        <div className="preview-banner" role="alert" style={{ background: "var(--color-danger, #7a1f1a)" }}>
+        <div
+          className="preview-banner"
+          role="alert"
+          style={{ background: "var(--danger-bg)", color: "var(--danger)" }}
+        >
           The AAA engine is unavailable: {engineDown}{" "}
           <button
             type="button"

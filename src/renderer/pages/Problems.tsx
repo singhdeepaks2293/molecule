@@ -369,7 +369,7 @@ export function ProblemsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-PR-001"
         title="Problems"
         description="Underlying causes of one or more incidents. A problem stops incidents recurring — it is not an incident, and resolving it never auto-closes its incidents."
         actions={

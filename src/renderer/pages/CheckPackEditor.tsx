@@ -700,7 +700,7 @@ export function CheckPackEditor({
   if (!canManage) {
     return (
       <>
-        <PageHeader title={isNew ? "New check pack" : "Edit check pack"} />
+        <PageHeader drawingNo="MOL-CE-001" title={isNew ? "New check pack" : "Edit check pack"} />
         <EmptyState
           title="No check authoring permission"
           description="Authoring check pack drafts needs checks:manage (Admin or Operator). Reading packs needs checks:read — the pack list is still readable from the Checks page."
@@ -718,7 +718,7 @@ export function CheckPackEditor({
   if (loadError) {
     return (
       <>
-        <PageHeader title="Edit check pack" />
+        <PageHeader drawingNo="MOL-CE-001" title="Edit check pack" />
         <ErrorState title="Could not load check pack" description={loadError} onRetry={() => void loadPack()} />
         <p style={{ marginTop: 12 }}>
           <Button variant="ghost" onClick={onClose}>
@@ -744,7 +744,7 @@ export function CheckPackEditor({
 
   return (
     <>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CE-001"
         title={isNew ? "New check pack" : `Edit check pack — ${draft.name || packId}`}
         description="Dual editor: form for the common case, YAML for full control. Both save to the same versioned object. Publish is in-app versioned records — no Git file, no merge request."
         actions={

@@ -243,7 +243,7 @@ export function MfaManagementPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-MM-001"
         title="MFA management"
         description="Multi-factor authentication enrollments and policy."
         actions={<Button onClick={() => void load()}>Refresh</Button>}

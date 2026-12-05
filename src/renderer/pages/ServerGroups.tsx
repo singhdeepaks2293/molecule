@@ -373,7 +373,7 @@ export function ServerGroupsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SG-001"
         title="Server groups"
         description="Ordered groups of TACACS+ or RADIUS servers used for failover. Members are tried in the order listed."
         actions={

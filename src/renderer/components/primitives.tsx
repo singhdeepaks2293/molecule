@@ -265,7 +265,7 @@ export function SearchField({
             onClear?.();
           }}
         >
-          ✕
+          Clear
         </button>
       ) : null}
     </div>
@@ -365,22 +365,60 @@ export function Card({
   );
 }
 
-/* ---------- Badge / status (text + icon, never colour alone) ---------- */
+/* ---------- Badge / status (text + mark, never colour alone) ---------- */
+/* The mark is a drawn SVG shape, not a unicode glyph (craft-floor
+ * ban on glyph-as-icon). */
 
 export type BadgeTone = "ok" | "warning" | "danger" | "info" | "muted";
 
-const BADGE_ICON: Record<BadgeTone, string> = {
-  ok: "●",
-  warning: "▲",
-  danger: "■",
-  info: "ℹ",
-  muted: "○",
-};
+function BadgeMark({ tone }: { tone: BadgeTone }) {
+  const common = {
+    width: 10,
+    height: 10,
+    viewBox: "0 0 10 10",
+    "aria-hidden": true,
+    focusable: false,
+  } as const;
+  switch (tone) {
+    case "ok":
+      return (
+        <svg {...common}>
+          <circle cx="5" cy="5" r="4" fill="currentColor" />
+        </svg>
+      );
+    case "warning":
+      return (
+        <svg {...common}>
+          <path d="M5 1.5L9 8.5H1L5 1.5z" fill="currentColor" />
+        </svg>
+      );
+    case "danger":
+      return (
+        <svg {...common}>
+          <rect x="1.5" y="1.5" width="7" height="7" fill="currentColor" />
+        </svg>
+      );
+    case "info":
+      return (
+        <svg {...common}>
+          <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+          <path d="M5 4.4v3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          <circle cx="5" cy="2.6" r="0.7" fill="currentColor" />
+        </svg>
+      );
+    case "muted":
+      return (
+        <svg {...common}>
+          <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+        </svg>
+      );
+  }
+}
 
 export function Badge({ tone, children }: { tone: BadgeTone; children: ReactNode }) {
   return (
     <span className="badge" data-tone={tone}>
-      <span aria-hidden="true">{BADGE_ICON[tone]}</span> {children}
+      <BadgeMark tone={tone} /> {children}
     </span>
   );
 }
@@ -508,24 +546,68 @@ export function ValidationSummary({
   );
 }
 
-/* ---------- Page header ---------- */
+/* ---------- Readings ledger row ---------- */
+/* One reading in a ruled ledger: a label, a value, and a sub-line.
+ * The replacement for the hero-metric stat cards (DESIGN.md): one
+ * thing at a time, no oversized numbers competing for attention.
+ * Shared by the TACACS+/RADIUS dashboards; Overview keeps its own
+ * local copy (a Phase B surface — do not touch it). */
+export function ReadingRow({
+  label,
+  value,
+  sub,
+  status,
+}: {
+  label: string;
+  value: ReactNode;
+  sub: string;
+  status?: ReactNode;
+}) {
+  return (
+    <div className="readings-row">
+      <div>
+        <p className="readings-label">{label}</p>
+        <p className="readings-sub">{sub}</p>
+      </div>
+      <div className="readings-value">{value}</div>
+      {status ? <div className="readings-status">{status}</div> : null}
+    </div>
+  );
+}
+
+/* ---------- Page header — the title block ---------- */
+/* The signature move of the Blueprint world: a ruled frame on every
+ * page carrying the drawing number (mono), the title,
+ * revision/status meta, and the primary action on the right. */
 
 export function PageHeader({
   title,
   description,
   actions,
+  drawingNo,
+  meta,
 }: {
   title: string;
   description?: string;
   actions?: ReactNode;
+  /** Drawing number, e.g. "MOL-OV-001" — mono, small caps. */
+  drawingNo?: string;
+  /** Revision / status line shown beside the actions. */
+  meta?: ReactNode;
 }) {
   return (
     <header className="page-header">
-      <div>
+      <div className="page-header-main">
+        {drawingNo ? <p className="page-drawing-no">{drawingNo}</p> : null}
         <h1 className="page-title">{title}</h1>
         {description ? <p className="page-description">{description}</p> : null}
       </div>
-      {actions ? <div className="page-header-actions">{actions}</div> : null}
+      {meta || actions ? (
+        <div className="page-header-meta">
+          {meta}
+          {actions ? <div className="page-header-actions">{actions}</div> : null}
+        </div>
+      ) : null}
     </header>
   );
 }

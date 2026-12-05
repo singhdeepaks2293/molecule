@@ -81,7 +81,7 @@ function ClauseEditor({
         flexWrap: "wrap",
         gap: 8,
         alignItems: "flex-end",
-        border: "1px solid var(--color-border, #ccc)",
+        border: "1px solid var(--surface-border)",
         borderRadius: 6,
         padding: 8,
         marginTop: 8,
@@ -158,7 +158,7 @@ function ConditionEditor({
   return (
     <div
       style={{
-        border: "1px solid var(--color-border, #ccc)",
+        border: "1px solid var(--surface-border)",
         borderRadius: 6,
         padding: 8,
         marginTop: 8,
@@ -249,8 +249,8 @@ function ConditionView({ raw }: { raw: unknown }) {
         <pre
           className="mono"
           style={{
-            background: "var(--color-surface-muted, #f0f2f5)",
-            border: "1px solid var(--color-border, #ccc)",
+            background: "var(--sheet-2)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 12,
             maxHeight: 300,
@@ -275,8 +275,8 @@ function ConditionView({ raw }: { raw: unknown }) {
         <pre
           className="mono"
           style={{
-            background: "var(--color-surface-muted, #f0f2f5)",
-            border: "1px solid var(--color-border, #ccc)",
+            background: "var(--sheet-2)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 12,
             maxHeight: 300,
@@ -483,8 +483,8 @@ function RuleForm({
         <pre
           className="mono"
           style={{
-            background: "var(--color-surface-muted, #f0f2f5)",
-            border: "1px solid var(--color-border, #ccc)",
+            background: "var(--sheet-2)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 12,
             maxHeight: 200,
@@ -499,7 +499,7 @@ function RuleForm({
       ) : null}
       <ConditionEditor value={condition} onChange={setCondition} depth={0} />
       {conditionError ? (
-        <p className="form-note" role="alert" style={{ color: "var(--color-danger, #B3261E)" }}>
+        <p className="form-note" role="alert" style={{ color: "var(--danger)" }}>
           {conditionError}
         </p>
       ) : null}
@@ -508,8 +508,8 @@ function RuleForm({
         <pre
           className="mono"
           style={{
-            background: "var(--color-surface-muted, #f0f2f5)",
-            border: "1px solid var(--color-border, #ccc)",
+            background: "var(--sheet-2)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 12,
             maxHeight: 300,
@@ -548,7 +548,7 @@ function RuleForm({
         <div
           key={i}
           style={{
-            border: "1px solid var(--color-border, #ccc)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 8,
             marginTop: 8,
@@ -611,7 +611,7 @@ function RuleForm({
         </Button>
       </div>
       {actionsError ? (
-        <p className="form-note" role="alert" style={{ color: "var(--color-danger, #B3261E)" }}>
+        <p className="form-note" role="alert" style={{ color: "var(--danger)" }}>
           {actionsError}
         </p>
       ) : null}
@@ -835,7 +835,7 @@ export function EcaRulesPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-EC-001"
         title="Automation Rules"
         description="Event-condition-action rules: when a matching event arrives and the condition holds, the rule's actions fire. Rules are stored data, never code — the engine validates every condition and action."
         actions={
@@ -955,9 +955,9 @@ export function EcaRulesPage() {
                               className="mono"
                               style={{
                                 background:
-                                  "var(--color-surface-muted, #f0f2f5)",
+                                  "var(--sheet-2)",
                                 border:
-                                  "1px solid var(--color-border, #ccc)",
+                                  "1px solid var(--surface-border)",
                                 borderRadius: 6,
                                 padding: 8,
                                 maxHeight: 200,

@@ -977,6 +977,7 @@ export function ChangesPage() {
     {
       key: "number",
       header: "Number",
+      className: "col-id",
       sortable: true,
       sortValue: (r) => r.number,
       render: (r) => (
@@ -1094,8 +1095,14 @@ export function ChangesPage() {
   return (
     <div>
       <PageHeader
+        drawingNo="MOL-CH-001"
         title="Changes"
         description="Native change records managed by the Molecule ITSM engine. Lifecycle, approval, execution and verification are four separate states — a change is never reduced to a single status. Changes have no assignee: the requester owns the record."
+        meta={
+          <span>
+            {rows.length} change{rows.length === 1 ? "" : "s"}
+          </span>
+        }
         actions={
           <Button
             variant="primary"

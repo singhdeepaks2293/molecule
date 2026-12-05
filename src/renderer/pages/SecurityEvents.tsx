@@ -57,14 +57,6 @@ const SEVERITY_RANK: Record<Severity, number> = {
   critical: 4,
 };
 
-const SEVERITY_MARK: Record<Severity, string> = {
-  informational: "○",
-  low: "●",
-  medium: "◆",
-  high: "▲",
-  critical: "▲",
-};
-
 const SEVERITY_TONE: Record<
   Severity,
   "muted" | "info" | "warning" | "danger"
@@ -209,7 +201,7 @@ export function SecurityEventsPage() {
       sortValue: (r) => SEVERITY_RANK[r.severity],
       render: (r) => (
         <Badge tone={SEVERITY_TONE[r.severity]}>
-          {SEVERITY_MARK[r.severity]} {r.severity}
+          {r.severity}
         </Badge>
       ),
     },
@@ -264,7 +256,7 @@ export function SecurityEventsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SV-001"
         title="Security events"
         description="Authentication failures, lockouts, policy violations, and other security-relevant events."
       />

@@ -226,7 +226,7 @@ export function AccountingPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-AC-001"
         title="Accounting"
         description="Accounting records from Molecule's TACACS+ and RADIUS services."
         actions={

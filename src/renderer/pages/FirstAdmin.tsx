@@ -183,7 +183,7 @@ export function FirstAdminPage({ onDone }: { onDone: () => void }) {
 
       <div className="login-right">
         <div className="login-card">
-          <h1>First administrator setup</h1>
+          <h1 className="login-title">First administrator setup</h1>
           <p className="login-lede">
             Create the administrator account for this instance. Choose a
             strong password and keep the recovery codes somewhere safe.

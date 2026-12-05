@@ -142,7 +142,7 @@ export function CatalogPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-CA-001"
         title="Service catalog"
         description="The menu of requestable things. Each item defines what the requester is asked, what approval it needs, and how it is fulfilled. Editing an item creates a new version; in-flight requests keep the version they started with."
         actions={

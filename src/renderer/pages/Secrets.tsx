@@ -375,7 +375,7 @@ export function SecretsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-SC-001"
         title="Secrets"
         description="References to secrets held by the OS credential store. Secret values are never displayed."
         actions={

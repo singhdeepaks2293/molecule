@@ -51,7 +51,7 @@ export function RecoveryPage({ onDone }: { onDone: () => void }) {
 
       <div className="login-right">
         <div className="login-card">
-          <h1>Account recovery</h1>
+          <h1 className="login-title">Account recovery</h1>
           <p className="login-lede">
             If you forgot your password or are locked out, ask an
             administrator to reset it for you.

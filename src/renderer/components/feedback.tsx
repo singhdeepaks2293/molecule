@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, TextField } from "./primitives";
+import { Icon } from "./icons";
 
 /* ---------- Dialog (modal, focus trap, Esc to close, focus return) ---------- */
 
@@ -89,7 +90,7 @@ export function Dialog({
             aria-label="Close dialog"
             onClick={() => onCloseRef.current()}
           >
-            ✕
+            <Icon name="close" size={16} />
           </button>
         </header>
         <div className="dialog-body">{children}</div>
@@ -217,7 +218,7 @@ export function ToastList({
               aria-label="Dismiss notification"
               onClick={() => onDismiss(t.id)}
             >
-              ✕
+              <Icon name="close" size={16} />
             </button>
           ) : null}
         </div>
@@ -261,7 +262,7 @@ export function EmptyState({
   return (
     <div className="state-block">
       <div className="state-icon" aria-hidden="true">
-        ○
+        <Icon name="doc" size={20} />
       </div>
       <h2>{title}</h2>
       <p>{description}</p>
@@ -287,7 +288,7 @@ export function ErrorState({
   return (
     <div className="state-block" role="alert">
       <div className="state-icon state-icon-danger" aria-hidden="true">
-        ■
+        <Icon name="alert" size={20} />
       </div>
       <h2>{title}</h2>
       <p>{description}</p>

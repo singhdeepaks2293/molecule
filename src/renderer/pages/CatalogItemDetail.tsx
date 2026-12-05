@@ -423,7 +423,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
   if (isNew) {
     return (
       <div>
-        <PageHeader
+        <PageHeader drawingNo="MOL-CA-002"
           title="New catalog item"
           description="Define a requestable thing: what the requester is asked, what approval it needs, and how it is fulfilled."
           actions={
@@ -450,7 +450,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title="Catalog item" description="Catalog item detail." />
+        <PageHeader drawingNo={id} title="Catalog item" description="Catalog item detail." />
         <ErrorState
           title="You don't have permission to view the catalog"
           description="Your account does not have the itsm.catalog:read permission."
@@ -463,7 +463,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
   if (loading || !item) {
     return (
       <div>
-        <PageHeader title="Catalog item" description="Loading catalog item…" />
+        <PageHeader drawingNo={id} title="Catalog item" description="Loading catalog item…" />
         {loading ? (
           <>
             <LoadingState label="Loading catalog item…" />
@@ -487,7 +487,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={id}
         title={item.name}
         description={item.description}
         actions={

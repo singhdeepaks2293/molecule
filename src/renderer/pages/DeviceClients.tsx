@@ -252,7 +252,7 @@ export function DeviceClientsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-DC-001"
         title="Device clients"
         description="Network devices (NAS clients) allowed to send TACACS+ or RADIUS requests to Molecule's protocol services."
         actions={

@@ -379,7 +379,7 @@ function StepsEditor({
         <div
           key={i}
           style={{
-            border: "1px solid var(--color-border, #ccc)",
+            border: "1px solid var(--surface-border)",
             borderRadius: 6,
             padding: 8,
             marginTop: 8,
@@ -693,6 +693,7 @@ export function WorkflowsPage() {
     return (
       <>
         <PageHeader
+          drawingNo="MOL-WF-001"
           title="Workflows"
           description="Versioned, event-triggered multi-step workflows that drive the existing engine operations."
         />
@@ -719,6 +720,7 @@ export function WorkflowsPage() {
     {
       key: "id",
       header: "Id",
+      className: "col-id",
       render: (d) => (
         <button type="button" className="link-button" onClick={() => void loadDetail(d)}>
           <code>{d.id}</code>
@@ -737,6 +739,7 @@ export function WorkflowsPage() {
     {
       key: "trigger",
       header: "Trigger event type",
+      className: "col-id",
       render: (d) => <code>{d.triggerEventType}</code>,
       sortable: true,
       sortValue: (d) => d.triggerEventType,
@@ -749,11 +752,18 @@ export function WorkflowsPage() {
   return (
     <>
       <PageHeader
+        drawingNo="MOL-WF-001"
         title="Workflows"
         description="Versioned, event-triggered multi-step workflows that drive the existing engine operations. Definitions are immutable once instances exist — an update always mints a new version."
+        meta={
+          <span>
+            {definitions.length} definition{definitions.length === 1 ? "" : "s"}
+            {catalogue ? ` · catalogue v${catalogue.catalogueVersion}` : ""}
+          </span>
+        }
         actions={
           canManage ? (
-            <Button onClick={() => setShowCreate(true)}>New definition</Button>
+            <Button variant="primary" onClick={() => setShowCreate(true)}>New definition</Button>
           ) : null
         }
       />

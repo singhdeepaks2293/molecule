@@ -452,7 +452,7 @@ export function IncidentsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-IN-001"
         title="Incidents"
         description="Native incident records managed by the Molecule ITSM engine. Incidents only — changes, problems, requests and CMDB arrive in later steps."
         actions={

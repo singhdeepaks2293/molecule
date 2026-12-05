@@ -541,7 +541,7 @@ export function IntegrationsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-IG-001"
         title="Integrations"
         description="External ITSM adapters, connections, mappings, sync and manual review. The poller is inbound-only; imported records are external-owned read-only mirrors until a direction is declared. Step 8 implements the seven platform adapters (ServiceNow, Helix, Jira, ManageEngine, Ivanti, Freshservice, SolarWinds); SMAX stays gated and the generic REST/OpenAPI adapter remains live. Nothing is verified against a live tenant."
       />
@@ -855,7 +855,7 @@ export function IntegrationsPage() {
                       {profileKey === a.adapterKey && profile ? "Hide profile" : "View profile"}
                     </Button>
                   ) : (
-                    <span style={{ color: "var(--color-muted, #888)" }}>—</span>
+                    <span style={{ color: "var(--ink-muted)" }}>—</span>
                   ),
               },
             ]}
@@ -868,7 +868,7 @@ export function IntegrationsPage() {
             <div style={{ marginTop: 16 }}>
             <Card title={`${profile.name} — adapter profile`}>
               {profile.gated && profile.gateReason && (
-                <p style={{ color: "var(--color-warning, #a60)" }}>
+                <p style={{ color: "var(--warning)" }}>
                   Gated — not implemented: {profile.gateReason}
                 </p>
               )}
@@ -1096,7 +1096,7 @@ export function IntegrationsPage() {
         {mapErrors.length > 0 && (
           <div style={{ marginTop: 12 }}>
             {mapErrors.map((e, i) => (
-              <p key={i} style={{ color: "var(--color-danger, #c00)" }}>
+              <p key={i} style={{ color: "var(--danger)" }}>
                 {e}
               </p>
             ))}

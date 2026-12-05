@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Badge, Button, Card, PageHeader, ServiceStateBadge } from "../components/primitives";
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, PageHeader, ReadingRow, ServiceStateBadge } from "../components/primitives";
 import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
@@ -24,24 +24,6 @@ interface TacacsRequest {
   user: string;
   result: string;
   timestamp: string;
-}
-
-function StatCard({
-  label,
-  value,
-  sub,
-}: {
-  label: string;
-  value: ReactNode;
-  sub: string;
-}) {
-  return (
-    <div className="stat-card">
-      <p className="stat-label">{label}</p>
-      <p className="stat-value">{value}</p>
-      <p className="stat-sub">{sub}</p>
-    </div>
-  );
 }
 
 /**
@@ -174,7 +156,7 @@ export function TacacsDashboardPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-TD-001"
         title="TACACS+"
         description="Molecule's own TACACS+ service: authentication, authorization, and accounting for network devices."
         actions={<Button onClick={() => void load()}>Refresh</Button>}
@@ -265,13 +247,17 @@ export function TacacsDashboardPage() {
             </Card>
           </div>
 
-          <div className="stat-grid">
-            <StatCard label="Accounting records" value={backendAvailable ? accounting.length : unavailable} sub="Recorded by the engine" />
-            <StatCard label="Successful records" value={backendAvailable ? successCount : unavailable} sub="Result: success" />
-            <StatCard label="Failed records" value={backendAvailable ? failedCount : unavailable} sub="Result: failure" />
-            <StatCard label="Denied records" value={backendAvailable ? deniedCount : unavailable} sub="Result: denied" />
-            <StatCard label="Registered clients" value={backendAvailable ? clientCount : unavailable} sub="From the client registry" />
-          </div>
+          <section className="readings" aria-label="TACACS+ readings">
+            <div className="readings-head">
+              <h2 className="readings-title">Readings — TACACS+</h2>
+              <span className="readings-title">Recorded by the engine</span>
+            </div>
+            <ReadingRow label="Accounting records" value={backendAvailable ? accounting.length : unavailable} sub="Recorded by the engine" />
+            <ReadingRow label="Successful records" value={backendAvailable ? successCount : unavailable} sub="Result: success" />
+            <ReadingRow label="Failed records" value={backendAvailable ? failedCount : unavailable} sub="Result: failure" />
+            <ReadingRow label="Denied records" value={backendAvailable ? deniedCount : unavailable} sub="Result: denied" />
+            <ReadingRow label="Registered clients" value={backendAvailable ? clientCount : unavailable} sub="From the client registry" />
+          </section>
 
           <Card title="Recent requests">
             {isDesignPreview ? (

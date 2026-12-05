@@ -258,7 +258,7 @@ export function AuditLogsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-AL-001"
         title="Audit logs"
         description="Append-only record of authentication, authorization, and administrative actions."
         actions={

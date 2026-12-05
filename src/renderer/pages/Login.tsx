@@ -334,7 +334,7 @@ export function LoginPage({
 
       <div className="login-right">
         <div className="login-card">
-          <h1>Sign in to Molecule</h1>
+          <h1 className="login-title">Sign in to Molecule</h1>
           <p className="login-lede">
             Use the administrator or operator account created for this
             instance.

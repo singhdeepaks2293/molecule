@@ -43,8 +43,8 @@ function jsonBlock(value: unknown) {
     <pre
       className="mono"
       style={{
-        background: "var(--hatch-widget-surface-muted, var(--color-surface-muted, #f0f2f5))",
-        border: "1px solid var(--hatch-widget-border, var(--color-border, #ccc))",
+        background: "var(--sheet-2)",
+        border: "1px solid var(--surface-border)",
         borderRadius: 6,
         padding: 12,
         maxHeight: 420,
@@ -250,7 +250,7 @@ export function EventsPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-EV-001"
         title="Event Stream"
         description="Every event the engine has recorded, newest first. Events carry ids, states and codes only — never free-text bodies or secrets."
         actions={

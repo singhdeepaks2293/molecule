@@ -142,7 +142,7 @@ export function ChangePasswordPage({ onLogin }: { onLogin: (s: Session) => void 
       <div className="login-layout">
         <div className="login-right">
           <div className="login-card">
-            <h1>Change password</h1>
+            <h1 className="login-title">Change password</h1>
             <p className="form-error" role="alert">
               There is no password-change session. Please sign in again.
             </p>
@@ -180,7 +180,7 @@ export function ChangePasswordPage({ onLogin }: { onLogin: (s: Session) => void 
 
       <div className="login-right">
         <div className="login-card">
-          <h1>Change password</h1>
+          <h1 className="login-title">Change password</h1>
           {done ? (
             <>
               <p className="form-note" role="status">

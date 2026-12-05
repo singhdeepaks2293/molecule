@@ -141,7 +141,7 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
 
       <div className="login-right">
         <div className="login-card">
-          <h1>Two-factor verification</h1>
+          <h1 className="login-title">Two-factor verification</h1>
           <p className="login-lede">
             Enter the code from your authenticator app, or use a recovery
             code.

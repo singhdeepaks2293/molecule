@@ -159,7 +159,7 @@ export function TacacsConfigPage() {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo="MOL-TC-001"
         title="TACACS+ configuration"
         description="Service settings for Molecule's TACACS+ service, stored by the Rust AAA engine."
         actions={<Button onClick={() => void load()}>Refresh</Button>}

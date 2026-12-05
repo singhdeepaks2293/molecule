@@ -570,7 +570,7 @@ export function RequestDetailPage({ number }: { number: string }) {
   if (!canRead && !isDesignPreview) {
     return (
       <div>
-        <PageHeader title={`Request ${number}`} description="Request detail." />
+        <PageHeader drawingNo={number} title={`Request ${number}`} description="Request detail." />
         <ErrorState
           title="You don't have permission to view requests"
           description="Your account does not have the itsm.request:read permission."
@@ -583,7 +583,7 @@ export function RequestDetailPage({ number }: { number: string }) {
   if (loading || !request) {
     return (
       <div>
-        <PageHeader title={`Request ${number}`} description="Loading request detail…" />
+        <PageHeader drawingNo={number} title={`Request ${number}`} description="Loading request detail…" />
         {loading ? (
           <>
             <LoadingState label="Loading request…" />
@@ -610,7 +610,7 @@ export function RequestDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader
+      <PageHeader drawingNo={number}
         title={`Request ${number}`}
         description={request.title}
         actions={

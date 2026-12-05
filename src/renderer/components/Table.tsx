@@ -10,6 +10,12 @@ export interface Column<T> {
   sortValue?: (row: T) => string | number;
   /** Listed in the column-visibility toggle. Defaults to false. */
   hideable?: boolean;
+  /**
+   * Extra class on the column's <th> and <td>. Use "col-id" for
+   * identifier columns: mono type that never wraps mid-token
+   * (audit L-5).
+   */
+  className?: string;
 }
 
 export interface TableFilter<T> {
@@ -406,6 +412,7 @@ export function DataTable<T>({
                     <th
                       key={col.key}
                       scope="col"
+                      className={col.className}
                       aria-sort={
                         col.sortable
                           ? sortKey === col.key
@@ -419,7 +426,26 @@ export function DataTable<T>({
                       {col.sortable ? (
                         <button type="button" onClick={() => onSort(col)}>
                           {col.header}
-                          {sortKey === col.key ? (sortDir === 1 ? " ▲" : " ▼") : ""}
+                          {sortKey === col.key ? (
+                            <svg
+                              width="10"
+                              height="10"
+                              viewBox="0 0 10 10"
+                              aria-hidden="true"
+                              focusable="false"
+                              style={{
+                                display: "inline-block",
+                                verticalAlign: "middle",
+                                marginLeft: 4,
+                                transform:
+                                  sortDir === 1 ? undefined : "rotate(180deg)",
+                              }}
+                            >
+                              <path d="M5 1.5L9 8H1L5 1.5z" fill="currentColor" />
+                            </svg>
+                          ) : (
+                            ""
+                          )}
                         </button>
                       ) : (
                         col.header
@@ -442,7 +468,7 @@ export function DataTable<T>({
                       </td>
                     ) : null}
                     {visibleColumns.map((col) => (
-                      <td key={col.key}>{col.render(row)}</td>
+                      <td key={col.key} className={col.className}>{col.render(row)}</td>
                     ))}
                   </tr>
                 ))}
