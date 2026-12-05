@@ -36,7 +36,8 @@ pub const MAX_AUDIT_FIELD_CHARS: usize = 1024;
 /// resolved here — resolution happens only inside the authorized
 /// action-execution boundary (Phase 2+). Until resolution exists, a
 /// definition carrying a reference saves fine but dispatch refuses it
-/// fail-closed (see `workflow::validate_steps`).
+/// fail-closed (see `refuse_secret_refs`, called from
+/// `workflow::execute_step_action`).
 pub const SECRET_REF_KEY: &str = "$secretRef";
 
 /// A secret-reference name: 1-128 chars, letters/digits/`_`/`.`/`-`.
@@ -246,6 +247,45 @@ pub fn scan_json(value: &Value, path: &str) -> Result<(), ApiError> {
     }
 }
 
+/// Dispatch-time refusal of secret references (Automation Studio
+/// Phase 2 prerequisite P-B, OD-6). Refuses ANY object that contains
+/// the key `"$secretRef"` — regardless of the value's shape or the
+/// reference name's validity — anywhere in the resolved step params.
+/// This is deliberately the opposite verdict from [`scan_json`]:
+/// `scan_json` returns Ok for exactly the sanctioned reference form
+/// (save time), while dispatch must refuse it until secret
+/// resolution exists (Phase 2+), so the two must never share code.
+/// The check is on the KEY, so Relay's separate `secretRef` (no `$`)
+/// string param is untouched. Errors name the offending FIELD PATH
+/// only, never the reference name or value.
+pub fn refuse_secret_refs(value: &Value, path: &str) -> Result<(), ApiError> {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key(SECRET_REF_KEY) {
+                return Err(ApiError::validation(format!(
+                    "Workflow step params contain a secret reference at '{path}' (secret references are refused at dispatch; no secret resolution exists yet)"
+                )));
+            }
+            for (k, v) in map {
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                refuse_secret_refs(v, &child_path)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                refuse_secret_refs(v, &format!("{path}[{i}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Value-pattern scan of free text (audit reason strings). No key
 /// rule here: prose legitimately contains words like "token" — only
 /// credential-shaped CONTENT is refused.
@@ -372,6 +412,40 @@ mod tests {
         assert!(scan_json(&bad_ref, "").is_err());
         let bad_ref2 = json!({"credential": {"$secretRef": "x", "extra": 1}});
         assert!(scan_json(&bad_ref2, "").is_err());
+    }
+
+    #[test]
+    fn dispatch_refusal_rejects_any_secret_ref_form() {
+        // Nested in arrays/objects, with the path naming the location.
+        let err = refuse_secret_refs(
+            &json!({"config": {"items": [{"credential": {"$secretRef": "db-password"}}]}}),
+            "params",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("params.config.items[0].credential"));
+        assert!(!err.message.contains("db-password"));
+        let err = refuse_secret_refs(
+            &json!({"nested": {"deep": {"$secretRef": "db-password"}}}),
+            "params",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("params.nested.deep"));
+        // Top-level key form: the whole params object is the ref.
+        let err = refuse_secret_refs(&json!({"$secretRef": "db-password"}), "params").unwrap_err();
+        assert!(err.message.contains("'params'"));
+        // Malformed refs are refused too — dispatch refuses ANY
+        // object containing the key, regardless of shape.
+        assert!(refuse_secret_refs(&json!({"credential": {"$secretRef": 123}}), "params").is_err());
+        assert!(refuse_secret_refs(
+            &json!({"credential": {"$secretRef": "db-password", "extra": 1}}),
+            "params"
+        )
+        .is_err());
+        // Clean params pass, including Relay's separate `secretRef`
+        // (no `$`) string param, which this check must not touch.
+        assert!(refuse_secret_refs(&json!({"to": ["alice-admin"]}), "params").is_ok());
+        assert!(refuse_secret_refs(&json!({"secretRef": "some-id"}), "params").is_ok());
+        assert!(refuse_secret_refs(&json!({"a": [1, {"b": "x"}]}), "params").is_ok());
     }
 
     #[test]

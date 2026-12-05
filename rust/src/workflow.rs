@@ -1778,6 +1778,15 @@ fn execute_step_action(
         return failed_from_api(e);
     }
     let params = resolve_step_params(step, instance);
+    // OD-6 (Phase 2 prerequisite P-B): dispatch refuses any step
+    // whose RESOLVED params contain a $secretRef object. Post-
+    // resolution, because $input.<path> substitution and
+    // policyFrom/resultsFrom indirections can inject values from
+    // instance input that a raw-params check would miss. Save time
+    // still allows the sanctioned form (see secret_scan::scan_json).
+    if let Err(e) = crate::secret_scan::refuse_secret_refs(&params, "params") {
+        return failed_from_api(e);
+    }
     let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
     let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
     match step.action_type.as_str() {
@@ -4612,6 +4621,272 @@ mod tests {
             err.message.contains("password"),
             "unexpected error: {}",
             err.message
+        );
+    }
+
+    /// OD-6 (Phase 2 prerequisite P-B): a definition carrying a
+    /// $secretRef saves fine (see the test above) but dispatch
+    /// refuses it fail-closed — the instance fails with
+    /// VALIDATION_FAILED and the secret name is never echoed in the
+    /// instance JSON, the step row, or the audit reason.
+    #[test]
+    fn secret_reference_refused_at_dispatch_without_echo() {
+        let f = Fixture::new();
+        // Save still fine: the same definition as the save test.
+        let out = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-ref-dispatch",
+                "itsm.change.approved",
+                json!({
+                    "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"credential": {"$secretRef": "db-password"}}, "maxAttempts": 3}],
+                    "compensation": [],
+                }),
+            ),
+        );
+        assert_eq!(out["id"], json!("wf-p1-ref-dispatch"));
+        // workflow.start returns Ok even when the instance fails
+        // (failure is recorded via fail_instance inside), so assert
+        // on the returned status and the step rows, not on Err.
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-dispatch", "triggerEventId": "evt-p1-ref-dispatch"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap();
+        let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, "failed");
+        assert_eq!(steps[0].error_code.as_deref(), Some("VALIDATION_FAILED"));
+        // No echo anywhere the failure is recorded.
+        let inst_json = serde_json::to_string(&inst).unwrap();
+        assert!(
+            !inst_json.contains("db-password"),
+            "instance JSON echoed the secret name: {inst_json}"
+        );
+        assert!(
+            steps[0]
+                .output_ref
+                .as_deref()
+                .map(|o| !o.contains("db-password"))
+                .unwrap_or(true),
+            "step output_ref echoed the secret name"
+        );
+        let reasons: Vec<String> = f
+            .engine
+            .conn
+            .prepare(
+                "SELECT reason FROM audit WHERE action = 'workflow.step.failed' AND resource = ?1",
+            )
+            .unwrap()
+            .query_map([inst_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !reasons.is_empty(),
+            "expected a workflow.step.failed audit row"
+        );
+        for reason in &reasons {
+            assert!(
+                !reason.contains("db-password"),
+                "audit reason echoed the secret name: {reason}"
+            );
+        }
+        // ...but the message DOES name the field path.
+        assert!(
+            reasons.iter().any(|r| r.contains("params.credential")),
+            "audit reason must name the field path: {reasons:?}"
+        );
+    }
+
+    /// OD-6: nested and top-level $secretRef forms are refused at
+    /// dispatch too, with the path naming the nested location.
+    #[test]
+    fn secret_reference_nested_forms_refused_at_dispatch() {
+        let f = Fixture::new();
+        for (suffix, params, expected_path) in [
+            (
+                "array",
+                json!({"config": {"items": [{"credential": {"$secretRef": "db-password"}}]}}),
+                "params.config.items[0].credential",
+            ),
+            (
+                "deep",
+                json!({"nested": {"deep": {"$secretRef": "db-password"}}}),
+                "params.nested.deep",
+            ),
+            ("toplevel", json!({"$secretRef": "db-password"}), "params"),
+        ] {
+            let def_id = format!("wf-p1-ref-nested-{suffix}");
+            let _ = f.ok(
+                "workflow.definition.create",
+                def_params(
+                    &def_id,
+                    "itsm.change.approved",
+                    json!({
+                        "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": params, "maxAttempts": 3}],
+                        "compensation": [],
+                    }),
+                ),
+            );
+            let inst = f.ok(
+                "workflow.start",
+                json!({"sessionId": "tok-alice-admin", "definitionId": def_id, "triggerEventId": format!("evt-p1-ref-nested-{suffix}")}),
+            );
+            assert_eq!(
+                inst["status"], "failed",
+                "case {suffix} must fail the instance"
+            );
+            let inst_id = inst["id"].as_str().unwrap();
+            let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
+            assert_eq!(
+                steps[0].error_code.as_deref(),
+                Some("VALIDATION_FAILED"),
+                "case {suffix} must report VALIDATION_FAILED"
+            );
+            let reasons: Vec<String> = f
+                .engine
+                .conn
+                .prepare("SELECT reason FROM audit WHERE action = 'workflow.step.failed' AND resource = ?1")
+                .unwrap()
+                .query_map([inst_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                reasons.iter().any(|r| r.contains(expected_path)),
+                "case {suffix}: audit reason must name '{expected_path}': {reasons:?}"
+            );
+            assert!(
+                !reasons.iter().any(|r| r.contains("db-password")),
+                "case {suffix}: audit reason echoed the secret name"
+            );
+        }
+    }
+
+    /// OD-6: normal params still dispatch — a notification.send with
+    /// literal recipients completes. (sla.evaluate is NOT used as the
+    /// positive control: without a real entity id it fails validation.)
+    #[test]
+    fn normal_params_still_dispatch_after_secret_refusal() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-ref-clean",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-clean", "triggerEventId": "evt-p1-ref-clean"}),
+        );
+        assert_eq!(inst["status"], "completed");
+    }
+
+    /// OD-6: the check is post-resolution — a $secretRef smuggled in
+    /// via workflow.start input through a `$input.<path>` param is
+    /// refused at dispatch. (The instance JSON's stored state echoes
+    /// the operator-supplied input itself, so the no-echo assertion
+    /// here covers only the step row and audit reason, not the
+    /// returned state — pre-existing storage behaviour, out of scope.)
+    #[test]
+    fn secret_reference_injected_via_input_refused_at_dispatch() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-ref-input",
+                "itsm.change.approved",
+                json!({
+                    "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"credential": "$input.credential"}, "maxAttempts": 3}],
+                    "compensation": [],
+                }),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-input", "triggerEventId": "evt-p1-ref-input", "input": {"credential": {"$secretRef": "db-password"}}}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap();
+        let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
+        assert_eq!(steps[0].error_code.as_deref(), Some("VALIDATION_FAILED"));
+        assert!(
+            steps[0]
+                .output_ref
+                .as_deref()
+                .map(|o| !o.contains("db-password"))
+                .unwrap_or(true),
+            "step output_ref echoed the secret name"
+        );
+        let reasons: Vec<String> = f
+            .engine
+            .conn
+            .prepare(
+                "SELECT reason FROM audit WHERE action = 'workflow.step.failed' AND resource = ?1",
+            )
+            .unwrap()
+            .query_map([inst_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            reasons.iter().any(|r| r.contains("params.credential")),
+            "audit reason must name the field path: {reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|r| r.contains("db-password")),
+            "audit reason echoed the secret name"
+        );
+    }
+
+    /// OD-6: compensation runs through the same chokepoint
+    /// (run_compensation -> execute_step_action), so a compensation
+    /// step carrying a $secretRef is refused too and the
+    /// compensation is recorded as partial, never silent.
+    #[test]
+    fn secret_reference_in_compensation_refused_via_same_chokepoint() {
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-p1-ref-comp",
+                "itsm.change.approved",
+                json!({
+                    "steps": [{"key": "evaluate_sla", "type": "sla.evaluate", "params": {"credential": {"$secretRef": "db-password"}}, "maxAttempts": 3}],
+                    "compensation": [{"key": "undo_notify", "type": "notification.send", "params": {"to": ["alice-admin"], "credential": {"$secretRef": "db-password"}}, "maxAttempts": 1}],
+                }),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-comp", "triggerEventId": "evt-p1-ref-comp"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap();
+        let reasons: Vec<String> = f
+            .engine
+            .conn
+            .prepare(
+                "SELECT reason FROM audit WHERE action = 'workflow.compensation' AND resource = ?1",
+            )
+            .unwrap()
+            .query_map([inst_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("compensation partial (1 failed step(s))")),
+            "compensation must be recorded partial with 1 failed step: {reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|r| r.contains("db-password")),
+            "compensation audit reason echoed the secret name"
         );
     }
 
