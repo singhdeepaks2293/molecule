@@ -364,7 +364,7 @@ function startup_recovery(db):
     persist owner_token in settings                 # replaces any previous owner's token
     recover_instances(db, owner_token, trigger="startup")
 
-function maintenance_recovery(db, owner_token):
+function maintenance_recovery(db, owner_token):  # SUPERSEDED NAME (W11): shipped as the workflow recovery pass; events are molecule.workflow.recovered / resumed_after_restart — no maintenance_recovery event or function exists in code
     # NEW. Runs on the Electron-main 60 s tick via workflow.recover, or
     # on demand via the same RPC. Failure is logged + audited, retried
     # next tick; it NEVER aborts the engine and NEVER advances.
@@ -828,7 +828,7 @@ uncertain node.
 | Crash mid-recovery (between per-instance txs) | Each instance's recovery is one tx; a crash leaves some instances recovered and some not. The next startup re-runs recovery; recovered instances are no-ops (idempotence, §3), unrecovered ones are processed. No half-recovered instance exists. |
 | Crash inside one instance's recovery tx | The SAVEPOINT rolls back; the instance is exactly as before recovery. Startup aborts (existing rule) rather than serving a half-recovered store — the operator restarts the engine and recovery runs again. |
 | Repeated restart (restart storm) | Recovery is idempotent (§3); each restart re-scans and finds nothing new. No state accumulates: `uncertainNodes` is deduplicated, `resumed_after_restart` is emitted only when a stale lease is actually found. |
-| Lease expires while the app is open (NEW, R1) | Node `running`, lease live at startup (crash shortly after the lock) → the lease expires while the app is open. Today (verified) nothing would ever notice it: no periodic pass exists. In R1 the maintenance tick catches it within ~60 s of expiry → `state-check` + `molecule.workflow.maintenance_recovery` event (§7). No operator action beyond the normal `checkStep` path. |
+| Lease expires while the app is open (NEW, R1) | Node `running`, lease live at startup (crash shortly after the lock) → the lease expires while the app is open. Today (verified) nothing would ever notice it: no periodic pass exists. In R1 the maintenance tick catches it within ~60 s of expiry → `state-check` + `molecule.workflow.maintenance_recovery` event (§7) [SUPERSEDED NAME — shipped as `molecule.workflow.recovered`, W8]. No operator action beyond the normal `checkStep` path. |
 | Crash mid-compensation (NEW, R1 — see also §4.2) | Instance `running` + exhausted failed step, no compensation record (today's compensation-first order, `workflow.rs:2234-2267`) → limbo. Next recovery completes the failure handling in one tx (`failed` + `compensation_phase='pending'` + `failed` event, §3 step 5) → operator resumes via `workflow.resume_compensation` or abandons via `workflow.abandon_compensation`. Under the R1 failed-first model the same crash leaves the instance already `failed` with durable `compensation.<key>` node rows, and recovery resumes from `compensation_position`. |
 | Crash during maintenance recovery (NEW, R1) | Per-instance txs; some instances recovered, some not. The next tick retries the unrecovered ones; recovered instances are no-ops (idempotence, §3). The tick failure is logged + audited, never aborts the engine. |
 | Long-running action: lease expires, node reclaimed, stale write rejected (NEW, R1) | The 300 s lease bounds the lock, not the call: the call is never killed. If recovery (or another owner) reclaims the node meanwhile, the post-call conditional write returns 0 rows → `STALE_FENCE_REJECTED` (do not retry, do not re-execute; audit; return error). The external effect is uncertain → the node goes to `state-check` + Gate 2 reconciliation (§6). |
@@ -1251,7 +1251,7 @@ misleading duplicate state transitions or falsely imply multiple external
 actions. Each recovery pass mints one `recovery_run_id` (UUID, generated
 at pass start, carried in every audit reason and event payload field for
 that pass — e.g. `recovery_run_id: "<uuid>"` in the
-`resumed_after_restart` / `maintenance_recovery` audit reason). A
+`resumed_after_restart` / `maintenance_recovery` audit reason) [SUPERSEDED — shipped audit/event names are `recovered` / `resumed_after_restart`]. A
 repeated pass over already-recovered rows finds the rows already in their
 post-recovery state and emits nothing (no new event, no new audit row).
 Audit-event deduplication (same `recovery_run_id` + same instance + same
@@ -1272,7 +1272,7 @@ are recorded by the `state-check` status change itself, visible in
 
 **Maintenance passes (NEW, R1)** follow the same rule with a distinct
 event name so a maintenance pass is distinguishable from a startup pass in
-the outbox: one `molecule.workflow.maintenance_recovery` event per
+the outbox: one `molecule.workflow.maintenance_recovery` event per [SUPERSEDED NAME — shipped as `molecule.workflow.recovered`]
 affected instance, with the **same payload shape** as
 `resumed_after_restart` plus a `trigger` field (`"maintenance"` or
 `"on_demand"`; startup passes carry `"startup"`) and `recovery_run_id`,

@@ -1,9 +1,11 @@
 # Molecule — Relay, Inventory Facts, and Checks (Step 17)
 
 > **Scope and provenance — read first.** This file documents the Molecule
-> repository at committed HEAD **`3675af7`** (schema v21), as part of GitHub
-> issue **#14** (schema documentation). Every field below was derived from
-> the committed code at that HEAD. Nothing was invented: where a shape could
+> repository at committed HEAD **`6c2953c`** (schema v28; W11 refresh
+> 2026-12-07 — relay/facts/checks surface unchanged by Phase 2 W1–W10:
+> 38 relay methods, 3 platforms ios-xe/eos/fortios, 9 TextFSM templates,
+> 2 check packs), as part of GitHub issue **#14** (schema documentation).
+> Every field below was derived from the committed code. Nothing was invented: where a shape could
 > not be determined from the code it is listed under [Not documented](#not-documented).
 >
 > **Repo tree read-only for the first draft; refreshed at this HEAD.**

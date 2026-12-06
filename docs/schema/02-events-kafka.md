@@ -1,6 +1,6 @@
 # Molecule — Event System: Envelope, Registry, Kafka, ECA
 
-> Scope: GitHub issue #14 (schema documentation). Repo `~/workspace/molecule`, HEAD `3675af7`.
+> Scope: GitHub issue #14 (schema documentation). Repo `~/workspace/molecule`, HEAD `6c2953c` (schema v28; W11 refresh 2026-12-07).
 > Method: every fact below is derived from the committed code at that HEAD —
 > `rust/src/events.rs` (2,918 lines), `rust/src/kafka.rs` (752 lines),
 > `rust/src/migrations.rs` (5,038 lines), `rust/event_catalogue.json`,
@@ -23,11 +23,19 @@
 > divergence affects anything documented here. All counts below were
 > verified independently (see §2.1) and re-verified at this HEAD.
 >
-> Verified counts at HEAD `3675af7`: **registry 424 event types** (all v1),
-> **catalogue 549 entries** (424 registered + 125 proposed), **20 Kafka topics**
-> for registered events (28 distinct topics named in the catalogue including
-> proposed-only topics), **213 registered events emitted, 211 registered but
-> not yet emitted, 125 proposed (catalogue-only)**.
+> Verified counts at HEAD `6c2953c`: **registry 430 event types** (all v1;
+> +5 in migration v25, +1 in v26), **catalogue 555 entries** (430 registered
+> + 125 proposed), **20 Kafka topics** for registered events (28 distinct
+> topics named in the catalogue including proposed-only topics), **218
+> registered events emitted, 212 registered but not yet emitted, 125
+> proposed (catalogue-only)** (catalogue `emission_status`).
+>
+> **Stale generator warning (W11):** `scripts/generate-event-catalogue.py`
+> still hardcodes 549 entries / 424 registered and will fail its own count
+> assertion against the current registry. `rust/event_catalogue.json` (555)
+> is the current artefact, pinned by the kafka.rs catalogue test. Do not
+> re-run the generator until it is refreshed (recorded in W11; docs-only
+> scope, not fixed here).
 
 ---
 
@@ -268,7 +276,7 @@ Permissions: `events:read` (Admin, Operator, Read-Only, Approver) and
 
 ## 2. The event schema registry
 
-### 2.1 Where the 424 types live, and how the count was verified
+### 2.1 Where the 430 types live, and how the count was verified
 
 The registry is the **`event_schemas`** table, created and seeded by SQL string
 constants in `rust/src/migrations.rs` and applied in order by the `MIGRATIONS`
@@ -281,12 +289,13 @@ All seeds use `INSERT OR IGNORE`, all rows are version 1, `schema_id` is
 except for the one v8 supersession (§1.3).
 
 Independent count (this document): every `INSERT OR IGNORE INTO event_schemas`
-line in the committed `migrations.rs` was extracted and counted — **424 lines,
-424 unique event names, zero duplicates**. Cross-checks that agree:
+line in the committed `migrations.rs` was extracted and counted — **430 lines,
+430 unique event names, zero duplicates** (W11 re-count). Cross-checks that agree:
 `kafka.rs::tests::catalogue_matches_registry_and_topics` asserts the migrated
-in-memory DB holds 424 registry rows; `scripts/generate-event-catalogue.py`
-asserts the same split (168 + 181 + 58 + 16 + 1) and fails otherwise; the
-catalogue JSON holds exactly the same 424 names as `exportable: true` entries.
+in-memory DB holds 430 registry rows and the catalogue holds 555 entries; the
+catalogue JSON holds exactly the same 430 names as `exportable: true` entries.
+(`scripts/generate-event-catalogue.py` no longer agrees — it hardcodes the
+pre-Phase-2 424/549 split; see the header stale-generator warning.)
 
 | Migration constant | Step / date | Rows | What it seeds |
 |---|---|---|---|
@@ -299,7 +308,9 @@ catalogue JSON holds exactly the same 424 names as `exportable: true` entries.
 | `MIGRATION_V18_SQL` | Step 16 (Relay) | 58 | Relay family + its `itsm.cmdb.*` side events (28 are §5 flips, 30 are new) |
 | `MIGRATION_V19_SQL` | Step 17 (Checks) | 16 | `molecule.checks.*` (10) + `molecule.textfsm.*` (6) |
 | `MIGRATION_V20_SQL` | Step 17 release, 2026-12-03 | 1 | `molecule.relay.credential_rotated` |
-| **Total** | | **424** | 141 + 3 + 4 + 20 + 181 + 58 + 16 + 1 |
+| `MIGRATION_V25_SQL` | Phase 2 W1, 2026-12-05 | 5 | `molecule.workflow.node.uncertain`, `.node.reconciled`, `.compensation.started`, `.compensation.completed`, `.recovered` |
+| `MIGRATION_V26_SQL` | Phase 2 W8 | 1 | `molecule.workflow.compensation.unblocked` |
+| **Total** | | **430** | 141 + 3 + 4 + 20 + 181 + 58 + 16 + 1 + 5 + 1 |
 
 The generator's "baseline 168" = V7 141 + V9 3 + V15 4 + V16 20. The catalogue
 doc §18 still says "registry total 168 → 349" and "502 entries" — that was the
@@ -341,7 +352,7 @@ CREATE TABLE IF NOT EXISTS event_schemas (
   optional field still validates (schema compatibility is additive-only)";
   nothing in code versions or migrates a payload shape.
 
-### 2.4 Full list of the 424 registered event types, grouped by domain
+### 2.4 Full list of the 430 registered event types, grouped by domain
 
 Counts per group (registered only):
 
@@ -380,9 +391,9 @@ Counts per group (registered only):
 
 `itsm.incident.assigned`, `itsm.incident.assignment_group_changed`, `itsm.incident.cancelled`, `itsm.incident.category_changed`, `itsm.incident.closed`, `itsm.incident.comment_added`, `itsm.incident.communication_issued`, `itsm.incident.created`, `itsm.incident.customer_impact_ended`, `itsm.incident.customer_impact_started`, `itsm.incident.deleted`, `itsm.incident.diagnosis_recorded`, `itsm.incident.escalated`, `itsm.incident.impact_assessed`, `itsm.incident.investigation_started`, `itsm.incident.linked`, `itsm.incident.major_cleared`, `itsm.incident.major_declared`, `itsm.incident.owner_changed`, `itsm.incident.pending_ended`, `itsm.incident.pending_started`, `itsm.incident.postmortem_completed`, `itsm.incident.postmortem_requested`, `itsm.incident.priority_changed`, `itsm.incident.reopened`, `itsm.incident.resolution_verified`, `itsm.incident.resolved`, `itsm.incident.sla_at_risk`, `itsm.incident.sla_breached`, `itsm.incident.status_changed`, `itsm.incident.updated`, `itsm.incident.urgency_changed`, `itsm.incident.workaround_applied`, `itsm.incident.worklog_added`
 
-### molecule.workflow — 34
+### molecule.workflow — 40
 
-`molecule.workflow.cancelled`, `molecule.workflow.compensation_completed`, `molecule.workflow.compensation_started`, `molecule.workflow.completed`, `molecule.workflow.concurrency_limit_reached`, `molecule.workflow.dead_lettered`, `molecule.workflow.definition_archived`, `molecule.workflow.definition_created`, `molecule.workflow.definition_published`, `molecule.workflow.definition_updated`, `molecule.workflow.definition_validation_failed`, `molecule.workflow.disabled`, `molecule.workflow.enabled`, `molecule.workflow.failed`, `molecule.workflow.instance_paused`, `molecule.workflow.instance_resumed`, `molecule.workflow.instance_timed_out`, `molecule.workflow.manual_intervention_completed`, `molecule.workflow.manual_intervention_required`, `molecule.workflow.resumed_after_restart`, `molecule.workflow.signal_received`, `molecule.workflow.started`, `molecule.workflow.step_compensated`, `molecule.workflow.step_completed`, `molecule.workflow.step_failed`, `molecule.workflow.step_retried`, `molecule.workflow.step_skipped`, `molecule.workflow.step_started`, `molecule.workflow.step_timed_out`, `molecule.workflow.timer_fired`, `molecule.workflow.trigger_matched`, `molecule.workflow.trigger_skipped_duplicate`, `molecule.workflow.version_activated`, `molecule.workflow.waiting`
+`molecule.workflow.cancelled`, `molecule.workflow.compensation_completed`, `molecule.workflow.compensation_started`, `molecule.workflow.completed`, `molecule.workflow.concurrency_limit_reached`, `molecule.workflow.dead_lettered`, `molecule.workflow.definition_archived`, `molecule.workflow.definition_created`, `molecule.workflow.definition_published`, `molecule.workflow.definition_updated`, `molecule.workflow.definition_validation_failed`, `molecule.workflow.disabled`, `molecule.workflow.enabled`, `molecule.workflow.failed`, `molecule.workflow.instance_paused`, `molecule.workflow.instance_resumed`, `molecule.workflow.instance_timed_out`, `molecule.workflow.manual_intervention_completed`, `molecule.workflow.manual_intervention_required`, `molecule.workflow.resumed_after_restart`, `molecule.workflow.signal_received`, `molecule.workflow.started`, `molecule.workflow.step_compensated`, `molecule.workflow.step_completed`, `molecule.workflow.step_failed`, `molecule.workflow.step_retried`, `molecule.workflow.step_skipped`, `molecule.workflow.step_started`, `molecule.workflow.step_timed_out`, `molecule.workflow.timer_fired`, `molecule.workflow.trigger_matched`, `molecule.workflow.trigger_skipped_duplicate`, `molecule.workflow.version_activated`, `molecule.workflow.waiting`, `molecule.workflow.node.uncertain`, `molecule.workflow.node.reconciled`, `molecule.workflow.compensation.started`, `molecule.workflow.compensation.completed`, `molecule.workflow.recovered`, `molecule.workflow.compensation.unblocked`
 
 ### molecule.relay (non-job) — 33
 
@@ -457,11 +468,11 @@ Counts per group (registered only):
 `itsm.customfield.created`, `itsm.customfield.definition_published`, `itsm.customfield.deprecated`, `itsm.customfield.updated`, `itsm.customfield.validation_changed`
 
 
-Emission status of the 424 (from the catalogue, cross-checked by the
-`kafka.rs` test): **213 emitted** (a real emit site exists in `rust/src`),
-**211 registered but not yet emitted**. By family:
+Emission status of the 430 (catalogue `emission_status`, W11): **218 emitted**,
+**212 registered but not yet emitted**. The by-family split below predates
+Phase 2 (213 emitted) and is retained as the pre-W1 baseline:
 
-Emitted (213):
+Emitted (213, pre-Phase-2 baseline):
 
 - `molecule.security`: 25
 - `itsm.change`: 24
@@ -728,12 +739,16 @@ generator.
   (never `connected`) when one is. `health.list` reports the `kafka-producer`
   entry as `not-configured` (unconfigured) or `degraded` (configured, no client).
 
-### 3.3 The catalogue — `rust/event_catalogue.json` (549 entries)
+### 3.3 The catalogue — `rust/event_catalogue.json` (555 entries)
 
-The machine-checkable source. Generated mechanically by
-`scripts/generate-event-catalogue.py` — "no hand-written entries" — and pinned
-by the `kafka.rs` test `catalogue_matches_registry_and_topics`, which fails the
-build on any divergence between catalogue, registry, and `topic_for()`.
+The machine-checkable source, pinned by the `kafka.rs` test
+`catalogue_matches_registry_and_topics`, which fails the build on any
+divergence between catalogue, registry, and `topic_for()`. It was
+originally generated mechanically by `scripts/generate-event-catalogue.py`
+("no hand-written entries"), but that generator is now stale (hardcodes
+549/424; see the header warning) — the six Phase 2 workflow entries
+(v25/v26) were added with the registry, and the test, not the generator,
+is the current guard.
 
 **What one catalogue entry contains** (keys present on every entry; `notes`,
 `gate`, and `canonical_event` only where applicable):
@@ -750,10 +765,10 @@ build on any divergence between catalogue, registry, and `topic_for()`.
 | `payload_allowlist` | Declared payload fields, sorted. Registered: family list + `COMMON_KEYS` from `events.rs`, filtered to the scan-safe subset (no secret-named keys, no free-text keys). Proposed (§5, no engine allow-list): a generic 20-field ids/states/codes/counts list + one aggregate id |
 | `classification` | `restricted` (security / approval / PAM / identity / securityops families) or `internal` (everything else). Registered: 368 internal / 56 restricted; proposed: 89 internal / 36 restricted; total 457 internal / 92 restricted |
 | `retention_class` | `30-day standard (RECOMMENDATION — not approved policy)` for `internal`; `90-day approval/security (RECOMMENDATION — not approved policy)` for `restricted` |
-| `local_only` | `false` on all 549 entries (the test asserts no registered event is `local_only`) |
-| `exportable` | `true` for the 424 registered entries, `false` for the 125 proposed |
+| `local_only` | `false` on all 555 entries (the test asserts no registered event is `local_only`) |
+| `exportable` | `true` for the 430 registered entries, `false` for the 125 proposed |
 | `consumer_use_cases` | Intended consumers by owner (e.g. `audit` + `search-indexer` + `workflow-trigger` + `eca` for incidents; `audit` + `relay-control-plane` for Relay; `audit` alone for custom fields) |
-| `emission_status` | `emitted` (213) / `registered_not_yet_emitted` (211) / `proposed` (125) |
+| `emission_status` | `emitted` (218) / `registered_not_yet_emitted` (212) / `proposed` (125) |
 | `gate` | Proposed entries only: `"awaiting domain state-machine approval"` |
 | `canonical_event` | Only on 5 entries (§2.5) |
 | `notes` | Only on 137 entries (drops/canonical notes, wired/not-wired reasons, supersession) |
@@ -798,10 +813,12 @@ count mismatch):
   use the explicit `WIRED_V*` sets instead, because every `RELAY_*` / `CHECKS_*`
   const definition is itself a string literal and the scan would mark all of them
   emitted. The 9 wired §4 events are listed in `WIRED`.
-- **Count assertions enforced by the script:** §4 = 185, §5 = 153, baseline = 168,
+- **Count assertions enforced by the script (STALE, W11):** §4 = 185, §5 = 153, baseline = 168,
   v17 = 181, v18 = 58, v19 = 16, v20 = 1, §5→v18 flips = 28, `WIRED_V18` = 43,
   `WIRED_V19` = 13, `WIRED_V20` = 1, total entries = 549, unique names = 549.
-- **Outputs:** `rust/event_catalogue.json` (549 entries);
+  These predate migrations v25/v26 (430 registry / 555 catalogue); the script
+  will fail its own assertion if re-run. Recorded in W11, not fixed (docs-only).
+- **Outputs (as generated pre-Phase-2):** `rust/event_catalogue.json` (now 555 entries);
   `/tmp/migration_v17_inserts.sql` (181 INSERT lines); `/tmp/checklist-new-rows.md`;
   `/tmp/proposed-rows.md`; `/tmp/catalogue-stats.json` (counts). The `/tmp` outputs
   are ephemeral by-products, not repo artifacts.
@@ -1144,8 +1161,8 @@ at HEAD; several docs carry stale "NOT IMPLEMENTED" headers with later amendment
 **D1 — Catalogue doc §18 is two steps stale (counts).** The amendment header
 and §18 say: registry 349, 156 emitted / 193 not yet emitted, 17 topics,
 catalogue 502 entries (349 + 153), "registry total 168 → 349". At HEAD the true
-figures are registry **424** (349 + 58 v18 + 16 v19 + 1 v20), **213 emitted / 211
-not yet emitted**, **20 topics**, catalogue **549 entries** (424 + 125 proposed,
+figures are registry **430** (349 + 58 v18 + 16 v19 + 1 v20 + 5 v25 + 1 v26), **218 emitted / 212
+not yet emitted**, **20 topics**, catalogue **555 entries** (430 + 125 proposed,
 §5 now 125 not 153 after the 28 v18 flips). The §18.4 table (baseline 147/21,
 new §4 9/172) is likewise pre-v18. The machine-checkable sources (registry,
 catalogue JSON, `kafka.rs` test, generator) all agree on the new figures; only
@@ -1260,16 +1277,16 @@ catalogue.
 
 ## Not documented
 
-- **Per-event payload field tables for all 424 types.** The full declared-field
+- **Per-event payload field tables for all 430 types.** The full declared-field
   set per type is computable (`allowed_fields()` family + `COMMON_KEYS`, or the
-  catalogue JSON's `payload_allowlist`), but reproducing 424 tables in this
+  catalogue JSON's `payload_allowlist`), but reproducing 430 tables in this
   document would duplicate the JSON. The family lists and the derivation rule
   are in §1.5; the authoritative per-type lists are `rust/event_catalogue.json`
   and `events.schema.get`'s `fields` output.
 - **The `compatibility` free-text values per type.** Each registry row carries a
-  provenance note (e.g. `catalogue §15`, `Step 2 addition`); the full 424-row
+  provenance note (e.g. `catalogue §15`, `Step 2 addition`); the full 430-row
   mapping was not reproduced — it is readable directly from `migrations.rs`.
-- **Individual `notes` / `trigger` strings for all 549 catalogue entries.**
+- **Individual `notes` / `trigger` strings for all 555 catalogue entries.**
   Summarised by family and mechanism in §3.3; the full text is in the JSON and
   in the generator's `V18_TRIGGERS` / `V19_TRIGGERS` / `V20_TRIGGERS` tables.
 - **Whether a `users.delete` method exists** (relevant to D8): the Consumer

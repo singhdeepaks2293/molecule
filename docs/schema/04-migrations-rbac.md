@@ -1,25 +1,25 @@
-# Molecule — Migrations (schema v24) and RBAC permissions
+# Molecule — Migrations (schema v28) and RBAC permissions
 
 Schema reference for GitHub issue #14. Sources, all read at committed state:
 
-- Repo `~/workspace/molecule`, HEAD `3675af7`.
-- Migrations: `rust/src/migrations.rs` (5,194 lines; `MIGRATIONS` list at lines 3369-3476, runner at 3478-3620, per-version SQL consts `MIGRATION_V1_SQL` … `MIGRATION_V21_SQL`).
-- RBAC: `rust/src/engine.rs` (`ALL_PERMISSIONS` line 31, `BUILTIN_ROLES` line 88, `all_permissions_map` line 975, `require_session`/`require_any`, `SessionCtx::has`), `rust/src/handlers.rs` (`dispatch` line 628 and per-method permission gates, `ensure_not_last_active_admin` line 2504), and the per-module `PERM_*` constants in `rust/src/itsm.rs`, `rust/src/workflow.rs`, `rust/src/checks.rs`, `rust/src/relay.rs`, `rust/src/events.rs`, `rust/src/search.rs`, `rust/src/itsm_step7.rs`, `rust/src/itsm_step9.rs`.
+- Repo `~/workspace/molecule`, HEAD `6c2953c` (W11 refresh 2026-12-07).
+- Migrations: `rust/src/migrations.rs` (8,225 lines; `MIGRATIONS` list at line 5915, runner `run_migrations` at line 6095, per-version SQL consts `MIGRATION_V1_SQL` … `MIGRATION_V28_SQL`).
+- RBAC: `rust/src/engine.rs` (`ALL_PERMISSIONS` line 34, `BUILTIN_ROLES` line 102, `all_permissions_map` line 1089, `require_session` line 875), `rust/src/handlers.rs` (`dispatch` line 651 and per-method permission gates, `ensure_not_last_active_admin` line 2471), and the per-module `PERM_*` constants in `rust/src/itsm.rs`, `rust/src/workflow.rs`, `rust/src/checks.rs`, `rust/src/relay.rs`, `rust/src/events.rs`, `rust/src/search.rs`, `rust/src/itsm_step7.rs`, `rust/src/itsm_step9.rs`.
 - Existing docs compared: `docs/itsm/MOLECULE_ITSM_PERMISSION_MATRIX.md` (921 lines), `docs/itsm/MOLECULE_ITSM_SEPARATION_OF_DUTIES.md` (349 lines), `docs/itsm/MOLECULE_ITSM_EVENT_CATALOGUE.md` (for the v17 drop list).
 
-**Read-only note.** The repo tree was treated as read-only while writing this file; no file under `~/workspace/molecule` was modified and no state-changing git command was run. At refresh time the tree is clean at HEAD `3675af7` (the #13/#17/#21 work is committed). Everything below documents the **committed** state at HEAD `3675af7`.
+**Read-only note.** The first draft treated the tree as read-only. The W11 refresh (2026-12-07) documents the **committed** state at HEAD `6c2953c` (schema v28).
 
-**How the counts in this file were verified.** Migration count: 24 entries in the `MIGRATIONS` static (versions 1–22 and 24, strictly increasing; v23 is reserved for issue #9 and has no migration; `run_migrations_with` rejects a non-increasing list). Table count: 121 distinct `CREATE TABLE` statements across `MIGRATION_V1_SQL` … `MIGRATION_V24_SQL` (counted per version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0, v22 0, v24 1 = 121), plus the runner-owned `schema_migrations` table = **122 tables at v24**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: 53 string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:31-86`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v16 20, v17 181, v18 58, v19 16, v15 4, v9 3, v20 1, v21 0, v22 0, v24 0) were verified by counting `INSERT INTO event_schemas` statements in each migration's SQL. Schema version 24 was verified three ways (see 'Schema version: verification').
+**How the counts in this file were verified.** Migration count: **27 entries** in the `MIGRATIONS` static (versions 1–22 and 24–28, strictly increasing; v23 is reserved for issue #9 and has no migration; `run_migrations_with` rejects a non-increasing list). Table count: 129 migration-created tables (121 at v24 — per-version: v1 15, v2 8, v3 12, v4 24, v5 0, v6 0, v7 6, v8 4, v9 11, v10 0, v11 8, v12 2, v13 4, v14 3, v15 0, v16 5, v17 0, v18 10, v19 8, v20 0, v21 0, v22 0, v24 1 — plus v25 7, v26 0, v27 1, v28 0), plus the runner-owned `schema_migrations` table = **130 tables at v28**, plus 1 FTS5 virtual table (`search_documents_fts`, with SQLite-managed shadow tables). Permission count: **54** string literals in `ALL_PERMISSIONS` (`rust/src/engine.rs:34-100`), counted programmatically; the Admin role holds exactly that set. Event-row counts (v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1, v25 5, v26 1; total 430) were verified by counting `INSERT OR IGNORE INTO event_schemas` statements in migrations.rs. Schema version 28 was verified three ways (see 'Schema version: verification').
 
 ---
 
-# Part A — Migrations (schema v24)
+# Part A — Migrations (schema v28)
 
 ## The migration runner
 
-Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struct), `:3228-3329` (`MIGRATIONS`), `:3331-3475` (runner).
+Source: `rust/src/migrations.rs` module docs, `MIGRATIONS` at line 5915, `latest_version()` at line 6054, runner `run_migrations` at line 6095.
 
-- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v22 and v24 in order (v23 is reserved for issue #9 and has no migration); versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
+- **Shape.** One `Migration` = `{ version: u32, description: &'static str, sql: &'static str }`. The `MIGRATIONS` static lists v1–v22 and v24–v28 in order (v23 is reserved for issue #9 and has no migration); versions must be strictly increasing — `run_migrations_with` returns `EngineError::Migration("migrations out of order…")` otherwise.
 - **When it runs.** `Engine::open` (`rust/src/engine.rs:338-339`) calls `crate::migrations::run_migrations(&mut conn)` **before the engine answers any request**, immediately after `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`. A failed migration aborts startup via `?` — the engine never starts on a half-migrated database. Workflow restart recovery and the Relay evidence orphan sweep run *after* migrations.
 - **Tracking.** The runner owns a `schema_migrations` table, created by the runner itself (not by any migration): `version INTEGER PRIMARY KEY, description TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL` (RFC 3339 UTC, via `engine::now_str`). `checksum(m)` is the SHA-256 hex of the migration SQL (`crypto::sha256_hex`). `record_applied` inserts one row per applied version; `applied_versions(conn)` returns applied versions ascending; `latest_version()` returns the max version in `MIGRATIONS` (0 if empty).
 - **One transaction per migration.** Each not-yet-applied migration runs inside a single transaction: its SQL is executed with `execute_batch`, then the `schema_migrations` row is recorded in the same transaction, then commit. If the SQL fails, the transaction is dropped (rolls back), nothing is recorded for that version, and startup aborts with `migration v<N> (<description>): failed, rolled back, startup aborted: <error>`. Re-running after fixing the cause resumes from the failed version.
@@ -30,11 +30,11 @@ Source: `rust/src/migrations.rs:1-35` (module docs), `:39-44` (`Migration` struc
 
 ## Schema version: verification
 
-The schema version is **24**. Verified three independent ways, all from the code (no database was available or needed):
+The schema version is **28**. Verified three independent ways, all from the code:
 
-1. `MIGRATIONS` contains versions 1–22 and 24 and nothing higher (the v24 entry is the last; v23 is reserved for issue #9).
-2. `latest_version()` returns `MIGRATIONS.iter().map(|m| m.version).max()`, and the migration tests assert it: `assert_eq!(latest_version(), 24)`. The `fresh_db_migrates_to_latest` test applies `run_migrations` to an in-memory database and asserts the applied list is exactly `[1, 2, …, 22, 24]` and `applied_versions` returns the same list.
-3. `Engine::open` sets `schema_version = crate::migrations::latest_version()` (engine.rs:339) after a successful `run_migrations`, so a running engine reports 24; `main.rs:134` surfaces `engine.schema_version`. Note the value is the *code's* latest version, not `MAX(version)` read back from `schema_migrations` — the two coincide in practice because startup aborts unless every migration applied, but the field is not a re-read of the ledger.
+1. `MIGRATIONS` contains versions 1–22 and 24–28 and nothing higher (the v28 entry is the last; v23 is reserved for issue #9).
+2. `latest_version()` (migrations.rs:6054) returns `MIGRATIONS.iter().map(|m| m.version).max()` = 28; the fresh-DB migration test applies `run_migrations` to an in-memory database and asserts the applied list is exactly `[1, 2, …, 22, 24, 25, 26, 27, 28]`.
+3. `Engine::open` (engine.rs:370) sets `schema_version = crate::migrations::latest_version()` after a successful `run_migrations`, so a running engine reports 28; `main.rs:134` surfaces `engine.schema_version`. Note the value is the *code's* latest version, not `MAX(version)` read back from `schema_migrations` — the two coincide in practice because startup aborts unless every migration applied, but the field is not a re-read of the ledger.
 
 ---
 
@@ -2300,9 +2300,63 @@ No seed rows. Data migration: `UPDATE intel_use_cases SET thresholds_json = '{"m
 
 ---
 
-## Final schema inventory at v24
 
-Every table in a v24 database: **121 tables created by migrations v1–v22 and v24** (per-version counts in the verification note above) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 122 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists are given in the per-version sections above; this inventory repeats them so the v24 schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
+## Migration v25
+
+> Automation Studio Phase 2 W1 (issue #26, D-1–D-15 agreed, D-14 amended
+> nullable): 7 new tables, `relay_jobs` reconciliation columns, 11
+> `workflow_instances` additions, catalogue v2 seed, `workflow:recover`
+> Admin-only grant, 5 new event types (registry 424 → 429).
+> `workflow_steps` untouched; no backfill; new tables start empty.
+
+**New tables (7):** `workflow_exec_nodes` (interpreter node rows, OD-4),
+`workflow_branch_decisions`, `workflow_loop_items`,
+`workflow_instance_inputs` (immutable instance inputs, OD-13; D-14:
+`trigger_event_id` TEXT NULL for manual starts),
+`workflow_trigger_archive` (content-addressed trigger-envelope overflow,
+used by the W10 64 KiB inline cap), `workflow_variables`
+(immutable-per-write variable history), `workflow_reconciliation_verdicts`
+(incl. `source` and `evidence_source`, NB-2/D-6 — two distinct fields).
+
+**Columns added:** `relay_jobs.logical_operation_id` +
+`reconciliation_status`; 11 `workflow_instances` additions (incl.
+`compensation_phase`, `interpreter_version` OD-15, `snapshot_hash`
+OD-13, `executed_steps` — the column the W10 5,000-step cap counts in).
+
+**Seed:** catalogue v2 (`relay.job.submit`
+`idempotencySupport`/`reconciliationSupport` = `none`/`none`, NB-1
+Option B; `matches`/`changed` operators `supported:false`); 5 event types
+(`molecule.workflow.node.uncertain`, `.node.reconciled`,
+`.compensation.started`, `.compensation.completed`, `.recovered`).
+
+## Migration v26
+
+> Automation Studio Phase 2 W8 (issue #26): one event registration only —
+> `molecule.workflow.compensation.unblocked` v1 (B5 contract matrix §6;
+> emission wired in W8). No table, column, permission, or seed change.
+> Event registry 429 → 430. v23 stays reserved for issue #9.
+
+## Migration v27
+
+> Self-update (issue #35): one new table, `update_operations` (durable
+> staged-update operation record: state, per-stage result JSON, release
+> manifest, failure reason); `update:admin` Admin-only grant. No
+> event-type registration, no seed change. v23 stays reserved for #9.
+
+## Migration v28
+
+> Automation Studio Phase 2 W9 (issue #26, Gate 4): catalogue v3 seed —
+> 7 new v1 expression operators (`not_in`, `missing`, `is_empty`,
+> `is_true`, `is_false`, `starts_with`, `ends_with`; 18 operators total);
+> `matches`/`changed` stay `supported:false`, deferred to v1.1
+> (G4-OD-1/G4-OD-3). Catalogue v2 rows kept (append-only by version).
+> No table, column, event type, or permission. v23 stays reserved for #9.
+
+---
+
+## Final schema inventory at v28
+
+Every table in a v28 database: **129 tables created by migrations v1–v22 and v24–v28** (per-version counts in the verification note above; the v25/v27 additions are listed in their sections above and are not repeated column-by-column in this inventory) **+ `schema_migrations`** (runner-owned, §'The migration runner') **= 130 tables**, plus the FTS5 virtual table `search_documents_fts` (v8; SQLite-managed shadow tables `search_documents_fts_data/_idx/_content/_docsize/_config` are not listed as separate tables). Full column lists for v1–v24 are given in the per-version sections above; this inventory repeats them so the schema can be read in one place. Column types are SQLite types as written in the DDL (`TEXT`, `INTEGER`, `REAL`); Molecule stores JSON in `TEXT` (`*_json` columns), booleans as `INTEGER 0/1`, and timestamps as RFC 3339 `TEXT`. No `FOREIGN KEY` clauses appear in any migration DDL — relationships are by convention (id strings) and enforced in code, not by SQLite (although `Engine::open` enables `PRAGMA foreign_keys=ON`, there are no declared foreign keys for it to enforce).
 
 ### Since v1 — Phase C AAA schema (users, roles, sessions, audit, secrets, 
 
@@ -4238,11 +4292,11 @@ Every table in a v24 database: **121 tables created by migrations v1–v22 and v
 
 ---
 
-# Part B — RBAC permissions (52)
+# Part B — RBAC permissions (54)
 
 ## The permission list
 
-Source of truth: `ALL_PERMISSIONS` in `rust/src/engine.rs:31-86`. Count verified programmatically: **53 string literals, no duplicates** (was 52 before W6 added `workflow:recover`). The list is a flat string set — there is no hierarchy, wildcard, or namespacing rule in code; a permission is granted iff its exact string appears in the caller's role grants. Grouping below (AAA / ITSM / events / workflow / search / integration / intelligence / relay / checks) follows the naming prefixes and the step that introduced each permission; the groups are editorial, not a code construct.
+Source of truth: `ALL_PERMISSIONS` in `rust/src/engine.rs:34-100`. Count verified programmatically: **54 string literals, no duplicates** (52 before W6 added `workflow:recover`; 53 before #35 added `update:admin`). The list is a flat string set — there is no hierarchy, wildcard, or namespacing rule in code; a permission is granted iff its exact string appears in the caller's role grants. Grouping below (AAA / ITSM / events / workflow / search / integration / intelligence / relay / checks) follows the naming prefixes and the step that introduced each permission; the groups are editorial, not a code construct.
 
 | # | Permission | Admin | Operator | Read-Only | Approver | Meaning |
 |---|---|---|---|---|---|---|
@@ -4299,8 +4353,9 @@ Source of truth: `ALL_PERMISSIONS` in `rust/src/engine.rs:31-86`. Count verified
 | 51 | `checks:manage` | ● | ● | — | — | Manage check packs (drafts, `pack.test`, precheck runs vs lab CI). Publish stays Admin-only. |
 | 52 | `checks:publish` | ● | — | — | — | Publish / retire check packs. Admin-only in practice. |
 | 53 | `workflow:recover` | ● | — | — | — | Run the workflow recovery pass on demand (Admin on-demand path). Admin-only. The maintenance tick does not use this permission (per-launch token, actor `system:maintenance`). |
+| 54 | `update:admin` | ● | — | — | — | Staged self-update (`update.*`, issue #35). Admin-only. The Electron-main supervisor does not use this permission (per-launch token, actor `system:update`). |
 
-Role totals (counted from `BUILTIN_ROLES`, engine.rs:88-168): Admin **53** (all — `ALL_PERMISSIONS` by reference), Network Engineer-Operator **27**, Read-Only **15**, Approver **10**. Full per-permission meanings and enforcement sites follow.
+Role totals (counted from `BUILTIN_ROLES`, engine.rs:102): Admin **54** (all — `ALL_PERMISSIONS` by reference), Network Engineer-Operator **27**, Read-Only **15**, Approver **10**. Full per-permission meanings and enforcement sites follow.
 
 ### 1. `aaa.intent:read`
 
@@ -4620,15 +4675,21 @@ Role totals (counted from `BUILTIN_ROLES`, engine.rs:88-168): Admin **53** (all 
 - **Meaning:** Run the workflow recovery pass (`workflow.recover`) on demand. Admin-only. The maintenance tick does not use this permission — it authenticates with the per-launch token (OD-18) as actor `system:maintenance`.
 - **Enforced at:** workflow.rs `PERM_WORKFLOW_RECOVER` (`workflow::recover`). Added in Automation Studio Phase 2 W6.
 
+### 54. `update:admin`
+
+- **Held by:** Admin.
+- **Meaning:** Staged self-update (`update.*` methods, issue #35). Admin-only. The Electron-main update supervisor authenticates with the per-launch maintenance token as actor `system:update`, not with this permission.
+- **Enforced at:** handlers.rs `update.*` dispatch arms / update.rs. Added in #35 (migration v27 grant).
+
 ## Built-in roles
 
-Source: `BUILTIN_ROLES` in `rust/src/engine.rs:88-168` — `(name, permissions, description)` tuples. There are exactly **4 built-in roles**. Custom roles can be created at runtime (`roles.create`, `role:admin`), but built-in roles are engine-owned: their permission sets live in code, not in configuration.
+Source: `BUILTIN_ROLES` in `rust/src/engine.rs:102` — `(name, permissions, description)` tuples. There are exactly **4 built-in roles**. Custom roles can be created at runtime (`roles.create`, `role:admin`), but built-in roles are engine-owned: their permission sets live in code, not in configuration.
 
-### Admin (53 permissions)
+### Admin (54 permissions)
 
 > Full administration of Molecule AAA.
 
-`aaa.intent:read`, `aaa.intent:write`, `aaa.apply:request`, `change:approve`, `device:backup:read`, `audit:read`, `user:admin`, `role:admin`, `secret:reference:read`, `secret:reference:manage`, `session:revoke`, `policy:admin`, `service:admin`, `itsm.incident:read`, `itsm.incident:write`, `itsm.custom-fields:manage`, `itsm.record:delete`, `itsm.change:read`, `itsm.change:write`, `itsm.change:approve`, `itsm.change:execute`, `itsm.change:verify`, `itsm.problem:read`, `itsm.problem:write`, `itsm.request:read`, `itsm.request:write`, `itsm.cmdb:read`, `itsm.cmdb:write`, `itsm.catalog:read`, `itsm.catalog:write`, `itsm.sla:read`, `itsm.sla:manage`, `itsm.knowledge:read`, `itsm.knowledge:write`, `itsm.approval:decide`, `events:read`, `events:manage`, `workflow:read`, `workflow:manage`, `workflow:signal`, `workflow:recover`, `search:admin`, `integration:admin`, `itsm.sync:manage`, `intel:admin`, `relay:read`, `relay:manage`, `relay:submit`, `relay:hostkey_trust`, `relay:evidence_read`, `checks:read`, `checks:manage`, `checks:publish`
+`aaa.intent:read`, `aaa.intent:write`, `aaa.apply:request`, `change:approve`, `device:backup:read`, `audit:read`, `user:admin`, `role:admin`, `secret:reference:read`, `secret:reference:manage`, `session:revoke`, `policy:admin`, `service:admin`, `itsm.incident:read`, `itsm.incident:write`, `itsm.custom-fields:manage`, `itsm.record:delete`, `itsm.change:read`, `itsm.change:write`, `itsm.change:approve`, `itsm.change:execute`, `itsm.change:verify`, `itsm.problem:read`, `itsm.problem:write`, `itsm.request:read`, `itsm.request:write`, `itsm.cmdb:read`, `itsm.cmdb:write`, `itsm.catalog:read`, `itsm.catalog:write`, `itsm.sla:read`, `itsm.sla:manage`, `itsm.knowledge:read`, `itsm.knowledge:write`, `itsm.approval:decide`, `events:read`, `events:manage`, `workflow:read`, `workflow:manage`, `workflow:signal`, `workflow:recover`, `update:admin`, `search:admin`, `integration:admin`, `itsm.sync:manage`, `intel:admin`, `relay:read`, `relay:manage`, `relay:submit`, `relay:hostkey_trust`, `relay:evidence_read`, `checks:read`, `checks:manage`, `checks:publish`
 
 ### Network Engineer-Operator (27 permissions)
 

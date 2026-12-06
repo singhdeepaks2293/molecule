@@ -1,11 +1,10 @@
 # Molecule — Schema Reference (central index)
 
 **Scope:** every schema, JSON contract, YAML config, and intent in the Molecule repo,
-documented from the code at **HEAD `d078154`, schema v22** (GitHub issue #14); migration v24 added for Automation Studio Phase 1 (issue #26).
-**Generated:** 2026-12-03, refreshed 2026-12-04, from committed code only. The
-repo tree is clean at this HEAD (the #13/#17/#21 work is committed); the
-first draft's working-tree divergence (the #13 facts fix in flight) is
-resolved — the facts contract is committed code now.
+documented from the code at **HEAD `6c2953c`, schema v28** (GitHub issue #14;
+Automation Studio Phase 2 W11 refresh, issue #26).
+**Generated:** 2026-12-03, refreshed 2026-12-04 and again 2026-12-07 (W11:
+Phase 2 W1–W10 + #35), from committed code only.
 
 **How to use this file:** this is the index and the consolidated picture. The detail
 lives in the per-area files in this directory. Every count below was verified by
@@ -16,28 +15,28 @@ counting the code, not by copying a doc.
 | File | Area | Contents |
 |---|---|---|
 | `01-json-rpc-methods.md` | JSON-RPC API | Full 430-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
-| `02-events-kafka.md` | Events & Kafka | 22-field envelope, 424-type registry (full list), 20 topics, 549-entry catalogue, outbox/DLQ, ECA |
+| `02-events-kafka.md` | Events & Kafka | 22-field envelope, 430-type registry (full list), 20 topics, 555-entry catalogue, outbox/DLQ, ECA |
 | `03-relay-facts-checks.md` | Relay, facts, checks | 38 relay methods, 19 checks methods, 9 TextFSM templates, 2 check packs, three-layer facts contract (as implemented in #13), fortios platform (v0, EXPERIMENTAL) |
-| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 54 permissions, role grants |
-| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 21 workflow methods, Rust-owned catalogue (Phase 1), reconciliation (Phase 2 W7) |
+| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24–v28 (27 entries; v23 reserved #9), 130 tables at v28, 54 permissions, role grants |
+| `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 21 workflow methods, Rust-owned catalogue v3, Phase 2 interpreter/limits (§15), Gate 1–4 traceability |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 
 ## Verified inventory counts
 
 | Area | Count | How verified |
 |---|---|---|
-| JSON-RPC methods | **430** | Two independent counts at the pre-W7 HEAD: `is_known_method` literals (handlers.rs:196–631) and `dispatch` arms (handlers.rs:633–1358; 398 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`). W7 amendment (2026-12-06): re-counted at the W7 HEAD — **421** distinct names in `is_known_method` (`workflow.` 17 → 21). #35 amendment (2026-12-06): re-counted at the #35 HEAD — **430** distinct names in `is_known_method` (new `update.` namespace, 9 methods). `app.updateRun` is main-process-only, not an engine method. The line spans above predate W7 (full refresh is W11). |
+| JSON-RPC methods | **430** | Re-counted at HEAD `6c2953c` (W11): **430** distinct names in `is_known_method` (handlers.rs:196–649); `dispatch` at handlers.rs:651–1402, incl. 1 grouped arm (handlers.rs:1042–1065) routing 19 methods to `checks::dispatch`. `app.updateRun` is main-process-only, not an engine method. |
 | Method namespaces | **20** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 21, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `update.` 9, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
 | Event envelope fields | **22** | events.rs; all v1, `schema_id = <type>/v1` |
-| Event registry types | **424** | 424 `INSERT INTO event_schemas` lines, 424 unique names, 0 duplicates. Split: v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1. 213 emitted / 211 registered-not-yet-emitted |
+| Event registry types | **430** | 430 `INSERT OR IGNORE INTO event_schemas` lines in migrations.rs, 430 unique names, 0 duplicates. Split: v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1, v25 5, v26 1. 218 emitted / 212 registered-not-yet-emitted (catalogue `emission_status`) |
 | Kafka topics | **20** | For registered events (28 distinct topics named in the catalogue incl. 8 proposed-only). `topic_for()` returns `None` for all §5 families |
-| Catalogue entries | **549** | 424 registered (`exportable: true`) + 125 proposed (`exportable: false`) |
+| Catalogue entries | **555** | 430 registered (`exportable: true`) + 125 proposed (`exportable: false`) in `rust/event_catalogue.json`; pinned by kafka.rs test `catalogue_matches_registry_and_topics`. NOTE: `scripts/generate-event-catalogue.py` is stale (hardcodes 549/424) — do not re-run it until it is refreshed; recorded in W11, not fixed (docs-only scope) |
 | Relay methods | **38** | health 1, job 4, group 7, node 5, hostkey 3, evidence 4, endpoint 5, device 7, platform 2 |
 | Checks methods | **19** | `checks.pack.*` 7, `checks.precheck.run` + `checks.run.*` 2, `textfsm.template.*` 8, `textfsm.coverage` 1 |
 | TextFSM templates (built-in) | **9** | ios-xe: show_version, show_inventory, show_ip_interface_brief, passwords; eos: show_version, show_inventory, show_ip_interface_brief; fortios (v21): get_system_status, get_system_interface; + 2 seeded packs (`pack_password-encryption`, 4 pre + 3 post checks; `pack_fortios-device-health`, 5 pre + 2 post checks) |
-| Migrations | **27 entries** (v1–v22 + v24–v27; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static; `latest_version()` = 27; fresh-DB test applies exactly [1…22, 24…27]. #35 amendment (2026-12-06): v25–v26 (W8, workflow events) and v27 (#35, `update_operations` + `update:admin` grant) added; the per-migration detail in `04-migrations-rbac.md` is W11's work. |
-| Tables at v24 | **122** | 121 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`). (Table count at v27 not re-counted — W11.) |
-| RBAC permissions | **54** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 54 literals. #35 amendment (2026-12-06): `update:admin` added (Admin-only); the prior count of 52 in this row was already stale (the file row said 53). |
+| Migrations | **27 entries** (v1–v22 + v24–v28; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static (migrations.rs:5915); `latest_version()` = 28; fresh-DB test applies exactly [1…22, 24…28]. v25 Phase 2 W1, v26 W8, v27 #35, v28 W9 — per-migration detail in `04-migrations-rbac.md` |
+| Tables at v28 | **130** | 129 migration-created tables (121 at v24 + 7 in v25 + 1 in v27; v26/v28 create none) + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) with SQLite shadow tables |
+| RBAC permissions | **54** | `ALL_PERMISSIONS` (engine.rs:34–100), exactly 54 literals (incl. `workflow:recover` W6 and `update:admin` #35, both Admin-only). |
 | Built-in roles | Admin **54** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
 | Seed workflows | **9** | Migration v16, all v1, enabled; see `05-workflow.md` for verbatim definitions |
 | Workflow RPC methods | **21** | handlers.rs dispatch (17 pre-W7 + `workflow.reconcile`, `workflow.resume_compensation`, `workflow.releaseRelaySlot`, `workflow.abandon_compensation`) |
@@ -51,7 +50,7 @@ counting the code, not by copying a doc.
 stdio NDJSON transport. Success: `{"apiVersion":"1","ok":true,"data":…}`.
 Handler errors are `ok:false` (not JSON-RPC errors); true JSON-RPC errors
 (−32700/−32600/−32601/−32602) are transport-level only. 16 `ErrorCode`s in
-`rust/src/error.rs`. Auth: `Engine::require_session` (engine.rs:761) — pending
+`rust/src/error.rs`. Auth: `Engine::require_session` (engine.rs:875) — pending
 sessions rejected, `must_change_password` gate, idle/expiry, denial recording.
 Unknown methods are rejected; see `01-json-rpc-methods.md`.
 
@@ -165,16 +164,14 @@ Read-Only **15**, Approver 10, Admin 52. `04` was correct; `01` is now
 fixed (including the Operator enumeration, which now lists all 27 grants
 with `device:backup:read` added).
 
-**C-2 — Stale totals in README and docs.** README "358 total" (lines
-2003/2070) is a historical Step 14 count; current is 430 (README line 12 says
-415 — the 2026-12-03 Step 17 status line, not yet refreshed; Phase 2 W7 adds
-4 workflow methods to the 417 verified at the pre-W7 HEAD; #35 adds 9
-`update.*` methods to the 421 verified at the W7 HEAD). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
-figures are 424/549/20/213. Step 15 ground truth (358 methods,
+**C-2 — Stale totals in README and docs.** README "358 total" is a historical
+Step 14 count; current is 430 methods (README status line refreshed in W11:
+schema v28). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
+figures are 430/555/20/218. Step 15 ground truth (358 methods,
 `relay.job.submit` refuses) is stale at HEAD.
 
 **C-3 — Permission matrix doc is a dated Step 1 note, framed as current.**
-§0 "engine enforces exactly 13 permissions" (now 52); it omits 11
+§0 "engine enforces exactly 13 permissions" (now 54); it omits 11
 permissions (`workflow:*`, `relay:*`, `checks:*`); it lists `ml:configure`,
 which exists nowhere in `rust/src/` (real permission is `intel:admin`); it
 marks Operator/`itsm.sync:manage` as OPEN-5 though the code grants it; it
@@ -280,7 +277,7 @@ Items no per-area file could document from the code (see the per-area
   `integration.*`, 35 `aaa.*`, and the users/roles/sessions/audit/policies/
   settings methods (inventory only — full shapes would be a second pass of
   similar size).
-- Per-type payload tables for all 424 event types; per-type `compatibility`
+- Per-type payload tables for all 430 event types; per-type `compatibility`
   notes; individual catalogue `notes`/`trigger` strings.
 - JSON blob contents (`rules_json`, `trigger_json`, `steps_json`,
   `parameters_json`, …) except where a seed is quoted verbatim.
@@ -332,6 +329,6 @@ Items no per-area file could document from the code (see the per-area
 - **Check packs / TextFSM templates:** versioned (pack versions, template
   versions); 9 built-in v1 templates seeded (7 in v19, 2 fortios in v21);
   2 seeded packs v1 (password-encryption v19, fortios-device-health v21).
-- **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22). Definition schema versions (Phase 1, migration v24): `schema_version` 0 = legacy, 1 = canonical `molecule-flow/1` (strict keys, pinned `actionVersion`, secret-scanned params); the Rust-owned catalogue lives in `workflow_catalogue` (v1).
+- **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22). Definition schema versions (Phase 1, migration v24): `schema_version` 0 = legacy, 1 = canonical `molecule-flow/1` (strict keys, pinned `actionVersion`, secret-scanned params); the Rust-owned catalogue lives in `workflow_catalogue` (v1 Phase 1, v2 seeded v25, **v3 seeded v28** — 18 expression operators, `matches`/`changed` still `supported:false`).
 - **Search mappings:** versioned (`search_mappings` v1 seeds in v8).
 - **API:** `apiVersion: "1"` on every response; no per-method versioning.

@@ -686,7 +686,7 @@ on a signal/timer/window). No other instance status is written by
 workflow.rs. `completed_at` is set only on a terminal transition
 (`set_instance_status(..., completed = true)`).
 
-### 7.3 Step statuses and the advance loop (`advance_instance`, lines 1722–1994)
+### 7.3 Step statuses and the advance loop (`advance_instance`, workflow.rs:7335; interpreter `advance_instance_interp`, :7242)
 
 Step-row statuses written by the engine: `pending` (inserted),
 `running` (locked, with `locked_by = "system:workflow"`,
@@ -810,7 +810,7 @@ event/ECA starts; `start_instance` for RPC starts):
 - `authorized_by` (instance column) mirrors the delegation executor
   when a delegation was supplied at RPC start; otherwise `NULL`.
 
-### 7.6 Restart recovery (`restart_recovery`, lines 2039–2151)
+### 7.6 Restart recovery (`restart_recovery`, workflow.rs:8115)
 
 Called from `Engine::open` after migrations and after the engine
 instance id is known; a recovery failure aborts startup ("a
@@ -988,7 +988,7 @@ all required; `expiresAt` must parse as RFC 3339 and not be in the
 past). There is no separate delegate/rotate method and no
 `delegation_granted` event.
 
-### 8.2 Dispatch-time validation (`validate_delegation`, lines 795–881)
+### 8.2 Dispatch-time validation (`validate_delegation`, workflow.rs:2726)
 
 Called at dispatch time by `itsm.change.startPrecheck`,
 `itsm.change.completePrecheck`, and `relay.job.submit` (precheck
@@ -1247,11 +1247,12 @@ Step 14 doc §7 table misprints this trigger as
 `itsm.change.ci_conflict_detected`; the seed says `itsm.cmdb.…` —
 see Discrepancies.)
 
-## 10. RPC methods — `workflow.*` (17 methods)
+## 10. RPC methods — `workflow.*` (21 methods)
 
-Dispatch in `rust/src/handlers.rs`: 17 names in `is_known_method`
-with dispatch arms in the Step 14 block plus `workflow.catalog.get`
-(Phase 1) and `workflow.recover` (Phase 2 W6). `workflow.start` / `.signal` / `.cancel` / `.describe`
+Dispatch in `rust/src/handlers.rs`: 21 names in `is_known_method`
+(Step 14 block plus `workflow.catalog.get` Phase 1, `workflow.recover`
+Phase 2 W6, and `workflow.reconcile` / `workflow.resume_compensation` /
+`workflow.releaseRelaySlot` / `workflow.abandon_compensation` Phase 2 W7). `workflow.start` / `.signal` / `.cancel` / `.describe`
 run through the synchronous `WorkflowEngine` trait
 (`WorkflowService::new(engine)`); the definition/instance admin
 methods are free functions in workflow.rs. Every method requires a
@@ -1283,11 +1284,15 @@ refusals are `PERMISSION_DENIED`, not `UNSUPPORTED_CAPABILITY`.
 | 14 | `workflow.processTimers` | `workflow:manage` | `limit?` (default 100, clamp 1–1000) | `{"fired": [<timer ids>], "firedCount": <n>}` (§7.4). Audit `workflow.processTimers` with the count. |
 | 15 | `workflow.checkStep` | `workflow:manage` | `instanceId`, `stepKey`, `outcome` (`completed` \| `failed` \| `retry` — only these three), `note?` (≤ 500 chars) | Instance JSON after resolving the check (and advancing, except the `failed` outcome, which fails the instance and returns it). Refuses terminal instances and steps not in `state-check`. Audit `workflow.step.check`. |
 | 16 | `workflow.recover` | `workflow:recover` (Admin on-demand path) — or the per-launch maintenance token (no session; actor `system:maintenance`) | `maintenanceToken?` (64-hex; when present it must match the token held by the engine, else `PERMISSION_DENIED` — the token is checked first and never falls through to a session) | `{"recovered": <bool>, "recoveredCount": <n>, "actor": <"system:maintenance" \| admin user id>}` — the W4 restart-recovery pass (per-instance savepoints, live-owned instances skipped, limbo → failed with phase `pending`, no compensation run, `needs_intervention` left fenced). Idempotent: a second pass is a no-op. Audit `workflow.recover` (pass-level row, actor = caller). |
+| 17 | `workflow.reconcile` | `workflow:manage` | `instanceId`, `stepKey`/node path, verdict fields (Gate 2 §3.4) | Instance JSON after recording the reconciliation verdict (§7.8). |
+| 18 | `workflow.resume_compensation` | `workflow:manage` | `instanceId` | Instance JSON; resumes a compensation phase waiting on resolution (B5). |
+| 19 | `workflow.releaseRelaySlot` | `workflow:manage` | relay job / slot identifiers (G2-OD-4) | Releases a Relay slot held while a node was `uncertain`. |
+| 20 | `workflow.abandon_compensation` | `workflow:manage` | `instanceId`, reason | Instance JSON; operator abandonment of a compensation phase (audited). |
 
 Additional notes:
 
 - `health.list` gains a `workflow-engine` entry
-  (`workflow::health_entry`, handlers.rs line 652–665):
+  (`workflow::health_entry`, workflow.rs:10791):
   `{"service": "workflow-engine", "state": "running", "detail":
   "Workflow engine (Step 14): <total> instances (<running> running,
   <waiting> waiting). Consumer 'workflow' delivers triggers from the
@@ -1346,7 +1351,7 @@ Additional notes:
   (creation order); a gap pauses delivery per the existing consumer
   contract (workflow.rs `apply_event` doc comment).
 
-### 11.2 Chain guard (`guard_chain`, lines 2152–2204)
+### 11.2 Chain guard (`guard_chain`, workflow.rs:8416)
 
 - `events::causation_chain(conn, trigger_event_id)` returns the
   event itself, then each `causation_id` hop, oldest last, bounded
@@ -1368,7 +1373,7 @@ Additional notes:
   records it (audit `workflow.trigger.skipped` / ECA rule run) and
   never retries it.
 
-### 11.3 Idempotent start from an event (`start_from_event`, lines 2205–2315)
+### 11.3 Idempotent start from an event (`start_from_event`, workflow.rs:8469)
 
 Shared by the outbox consumer and ECA `workflow.start`. Returns
 `(instance_id, duplicate: bool)`.
@@ -1715,6 +1720,52 @@ and the raw type string (labels). When the catalogue has not
 loaded, the action-type picker falls back to free text and the
 engine remains authoritative at save time. The renderer never
 authorizes or validates execution. No graph editor.
+
+
+## 15. Automation Studio Phase 2 — interpreter, limits, Gate 1–4 traceability (issue #26, W1–W10; W11 refresh)
+
+Phase 2 is implemented in `rust/src/workflow.rs` (interpreter, limits,
+recovery, reconciliation) on schema v25–v28. W12 (Gate 5 verification)
+is still to run; nothing below claims Gate 5 has passed.
+
+| Work item | What landed | Implementing code |
+|---|---|---|
+| W1 migration v25 | 7 tables, catalogue v2, `workflow:recover` grant, 5 event types | `MIGRATION_V25_SQL` (migrations.rs) |
+| W2 interpreter | `control.condition/loop/parallel/set_variable`, waits; `control.wait_approval` refused at validation (OD-10) | `advance_instance_interp` (workflow.rs:7242), `advance_instance` (:7335) |
+| W3 retries/idempotency | `maxAttempts` default 3 max 10, same `logical_operation_id`, non-idempotent dispatch refusal | workflow.rs retry/dispatch paths; `relay_jobs.logical_operation_id` (v25) |
+| W4 resume/leases | checkpoint resume, one tx per transition, owner-token + `owner_generation` fencing | workflow.rs advance/recovery paths |
+| W5 compensation | failed-first ordering, `compensation_phase`, waiting compensation refused | workflow.rs compensation paths |
+| W6 maintenance | 60 s tick → `workflow.recover`, per-launch fd-3 token, actor `system:maintenance`, classify/quarantine only | `read_maintenance_token` (main.rs:75), `workflow::recover` |
+| W7 RPCs | `workflow.recover/reconcile/resume_compensation/releaseRelaySlot/abandon_compensation` (21 workflow methods total) | handlers.rs dispatch; workflow.rs |
+| W8 events | `node.uncertain`, `node.reconciled`, `compensation.started/.completed/.unblocked`, `recovered` (registry 430) | migrations v25/v26; workflow.rs emission |
+| W9 expressions | catalogue v3, 18 operators, shared conformance fixture; `matches`/`changed` deferred v1.1 | `workflow_eval_condition` (workflow.rs:5277), `events::eval_condition` (events.rs:2093) |
+| W10 limits | 5,000 executed-steps cap (`EXECUTED_STEP_LIMIT_EXCEEDED`, compensation exempt from the check), OD-13 payload caps (input 64 KiB, delegation 16 KiB, envelope 64 KiB inline + archive, variable 4 KiB / total 64 KiB), output detail 4,000 chars truncate-then-secret-scan (`OUTPUT_REJECTED`) | workflow.rs limit checks; `executed_steps` column (v25) |
+
+**Gate traceability.** Gate 1 (state/recovery): node rows + leases +
+recovery in workflow.rs (`restart_recovery`, maintenance tick above);
+the Gate 1 doc D name `maintenance_recovery` was **not** implemented —
+the shipped events are `molecule.workflow.recovered` (maintenance /
+on-demand) and `molecule.workflow.resumed_after_restart` (startup).
+Gate 2 (idempotency/reconciliation): `logical_operation_id`, verdicts
+table, `workflow.reconcile`/`checkStep` resolution. Gate 3 (parallel):
+interleaved branches, 8-branch cap, `failFast` default true, waiting
+branches exempt from the advance guard (G3-OD-3). Gate 4
+(secrets/expressions): `$secretRef` refused in branch conditions/loop
+items, dispatch-time resolution only for bound consumers, conformance
+fixture over the shared operators (W9).
+
+**Honest gaps (recorded, not fixed in W11).** (1) The OD-13 derived
+snapshot was never adopted: `snapshot_hash` is unwritten and
+`state_json` is the legacy start-state record, so the 128 KiB snapshot
+assert is **deferred** (W10) — growth is bounded by the payload caps.
+(2) The W7 unregistered defect stands: a crash between the leaf-lock tx
+and the outcome tx can leave a `running` compensation node with an
+expired lease on a `failed` instance, with no operator resolution path.
+(3) `state_json.triggerEvent` holds the full envelope unbounded (the
+archive rule bounds only the inputs row). (4) Pre-W10 instances have
+`executed_steps = 0` (no backfill; the cap counts from deployment).
+(5) Gate 1 formal approval (#28) remains the owner's separate action;
+implementation proceeded under the three-reviewer agreement.
 
 ## Discrepancies
 
