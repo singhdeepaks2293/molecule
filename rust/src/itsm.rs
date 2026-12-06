@@ -613,6 +613,14 @@ pub(crate) fn enqueue_event_for_actor_with_envelope(
     idempotency_key: Option<&str>,
     data_classification: Option<&str>,
 ) -> Result<String, ApiError> {
+    // Docker adapter #35 (D6): outbox emission is an ordinary
+    // persistent write; refused while gated at the persistence
+    // helper so no internal caller can bypass dispatch.
+    if crate::docker_gate::thread_gate_active() {
+        return Err(ApiError::maintenance_mode(
+            "Event emission refused while the engine is gated for a self-update",
+        ));
+    }
     // Registry lookup, fail-closed: an event type with no v1 row in
     // `event_schemas` is refused. (Pre-v7 databases cannot reach this
     // code — Engine::open runs migrations first.)

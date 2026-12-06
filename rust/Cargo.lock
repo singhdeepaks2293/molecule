@@ -998,6 +998,7 @@ dependencies = [
  "libc",
  "rand",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

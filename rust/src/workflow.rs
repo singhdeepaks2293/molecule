@@ -7341,6 +7341,13 @@ fn set_instance_interpreter_version(
 ///   `running` with a stale lease — restart recovery marks it
 ///   `state-check`, never re-executes it blindly.
 fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiError> {
+    // Docker adapter #35 (D6): workflow advance is refused while
+    // gated at the entry point, not only at RPC dispatch.
+    if engine.is_gated() {
+        return Err(crate::error::ApiError::maintenance_mode(
+            "Workflow execution is refused while the engine is gated for a self-update",
+        ));
+    }
     // W4 (OD-14): establish this process's ownership before
     // touching the instance — renewal first (same token, live
     // lease), then claim (lapsed or absent lease). An instance

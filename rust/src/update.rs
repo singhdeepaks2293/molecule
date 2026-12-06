@@ -1066,20 +1066,41 @@ pub fn health_report(
                         ),
                     ),
                 },
-                Err(_) => (
-                    false,
-                    format!(
-                        "no release manifest at {} (expected commit {})",
-                        manifest_path.display(),
-                        expected
+                Err(_) => match std::env::var("MOLECULE_COMMIT") {
+                    Ok(commit) if commit == expected => (
+                        true,
+                        format!("no release manifest; MOLECULE_COMMIT {commit} matches expected"),
                     ),
+                    _ => (
+                        false,
+                        format!(
+                            "no release manifest at {} and MOLECULE_COMMIT does not match expected commit {}",
+                            manifest_path.display(),
+                            expected
+                        ),
+                    ),
+                },
+            }
+        }
+        (Some(expected), None) => {
+            // Docker adapter #35 (D9 item 5): MOLECULE_COMMIT env
+            // is the version layer when no release-manifest file
+            // is present (container images cannot carry one).
+            match std::env::var("MOLECULE_COMMIT") {
+                Ok(commit) if commit == expected => (
+                    true,
+                    format!("MOLECULE_COMMIT {commit} matches expected (app {})", crate::engine::APP_VERSION),
+                ),
+                Ok(commit) if !commit.is_empty() => (
+                    false,
+                    format!("MOLECULE_COMMIT {commit} does not match expected {expected}"),
+                ),
+                _ => (
+                    false,
+                    format!("expected commit {expected} but no release manifest or MOLECULE_COMMIT to check it against"),
                 ),
             }
         }
-        (Some(expected), None) => (
-            false,
-            format!("expected commit {expected} but no release directory to check it against"),
-        ),
         (None, _) => (
             true,
             format!(
@@ -1142,6 +1163,34 @@ pub fn health_report(
         true,
         "verified by the caller: this RPC succeeded over the engine channel".to_string(),
     );
+    // 8. Gate (Docker adapter #35): consistent gated or
+    // triple-consistent ungated passes; inconsistent evidence,
+    // an ephemeral gated DEK, or an unbindable RPC socket fails
+    // with the cause (approval/maintenance unavailable, D9 3a).
+    if engine.is_docker_mode() {
+        let gate = engine.gate_state();
+        let mut ok = matches!(
+            gate.decision,
+            crate::docker_gate::GateDecision::Normal
+                | crate::docker_gate::GateDecision::Fresh
+                | crate::docker_gate::GateDecision::GatedConsistent
+        );
+        let mut detail = format!(
+            "deployment {} decision {}: {}",
+            gate.deployment_mode,
+            gate.decision.as_str(),
+            gate.reasons.join("; ")
+        );
+        if engine.dek_ephemeral_gated {
+            ok = false;
+            detail.push_str("; DEK missing while gated (ephemeral key, nothing created)");
+        }
+        if let Some(socket_error) = &gate.socket_error {
+            ok = false;
+            detail.push_str(&format!("; RPC socket unavailable: {socket_error}"));
+        }
+        push(&mut layers, &mut passed, "gate", ok, detail);
+    }
 
     HealthReport {
         passed,
@@ -1182,6 +1231,12 @@ fn db_integrity(engine: &Engine) -> (bool, String) {
 /// W4 ownership layer: this process's owner token is the persisted
 /// owner, and the count of instances it currently owns.
 fn ownership_layer(engine: &Engine) -> (bool, String) {
+    if engine.is_gated() {
+        return (
+            true,
+            "ownership claim deferred while gated (candidate claims no workflow ownership until ungated)".to_string(),
+        );
+    }
     let persisted: Result<Option<String>, rusqlite::Error> = engine
         .conn
         .query_row(
@@ -1222,6 +1277,12 @@ fn ownership_layer(engine: &Engine) -> (bool, String) {
 /// engine got past it). Reports instance/node counts so the
 /// supervisor can see what recovery left behind.
 fn recovery_layer(engine: &Engine) -> (bool, String) {
+    if engine.is_gated() {
+        return (
+            true,
+            "restart recovery deferred while gated (runs on ungating / normal startup)".to_string(),
+        );
+    }
     let counts = |sql: &str| -> i64 { engine.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let running = counts("SELECT COUNT(*) FROM workflow_instances WHERE status = 'running'");
     let waiting = counts("SELECT COUNT(*) FROM workflow_instances WHERE status = 'waiting'");
@@ -1276,6 +1337,11 @@ impl RollbackDecision {
 /// version the candidate engine reports (from `update.health`);
 /// `max_rollback_schema` is the manifest's `max_rollback_schema`
 /// (the newest schema the previous release can open).
+/// Rollback rule version (journaled with CLI/RPC decisions; a
+/// manifest declaring a rule version the helper does not
+/// implement decides `recovery`, never a guessed evaluation).
+pub const ROLLBACK_RULE_VERSION: u32 = 1;
+
 pub fn rollback_decision(
     candidate_schema: u32,
     max_rollback_schema: u32,
@@ -1375,6 +1441,13 @@ pub fn require_update_auth(
     params: &Value,
     method: &str,
 ) -> Result<(String, &'static str), ApiError> {
+    // Docker adapter #35 (D2): signed maintenance envelope. A
+    // present-but-invalid envelope never falls through to the
+    // token/session paths (fail closed, same rule as the token).
+    if params.get("maintenanceAuth").is_some() {
+        return verify_signed_maintenance(engine, params, method)
+            .map(|()| (UPDATE_ACTOR_ID.to_string(), "signed"));
+    }
     if params.get("maintenanceToken").is_some() {
         let presented = params
             .get("maintenanceToken")
@@ -1391,19 +1464,220 @@ pub fn require_update_auth(
                 return Ok((UPDATE_ACTOR_ID.to_string(), "token"));
             }
             _ => {
-                let _ = engine.audit(
-                    UPDATE_ACTOR_ID,
-                    method,
-                    method,
-                    "denied",
-                    "invalid maintenance token",
-                );
+                if engine.is_gated() {
+                    engine.note_denied_write();
+                } else {
+                    let _ = engine.audit(
+                        UPDATE_ACTOR_ID,
+                        method,
+                        method,
+                        "denied",
+                        "invalid maintenance token",
+                    );
+                }
                 return Err(ApiError::denied("Invalid maintenance token"));
             }
         }
     }
     let ctx = engine.require_session(params, method, Some(PERM_UPDATE_ADMIN))?;
     Ok((ctx.username, "session"))
+}
+
+/// Signed maintenance envelope verification (D2, correction 9).
+///
+/// Envelope: `maintenanceAuth {alg, operationId, method, sequence,
+/// expectedState, expiresAt, payloadHash, signature}` (hex).
+/// `payloadHash` is SHA-256 of the canonical JSON of params
+/// excluding `maintenanceAuth` (same canonical rules as the
+/// attestation — Qwen observation 1); the signature covers
+/// `method\noperationId\nsequence\nexpectedState\nexpiresAt\npayloadHash`.
+/// Expiry at most 120 s out. Replay protection is durable: the
+/// last consumed sequence per operation
+/// (`update_signed_seq:<operationId>`) is persisted BEFORE the
+/// method's effect (this function runs at handler entry) and any
+/// sequence <= last consumed, wrong operation, or expected-state
+/// mismatch is refused without consuming. A handler that then
+/// fails validation has still consumed its sequence — the sidecar
+/// retries with the next sequence; idempotent no-op cases
+/// (set_stage to current stage, begin_maintenance already gated
+/// for the same operation) succeed under a fresh sequence.
+fn verify_signed_maintenance(
+    engine: &Engine,
+    params: &Value,
+    method: &str,
+) -> Result<(), ApiError> {
+    let deny = |engine: &Engine, reason: &str| -> ApiError {
+        if engine.is_gated() {
+            engine.note_denied_write();
+        } else {
+            let _ = engine.audit(UPDATE_ACTOR_ID, method, method, "denied", reason);
+        }
+        ApiError::denied(format!("Signed maintenance auth refused: {reason}"))
+    };
+    let env = params
+        .get("maintenanceAuth")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| deny(engine, "maintenanceAuth is not an object"))?;
+    let env_str = |key: &str| -> Result<String, ApiError> {
+        env.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| deny(engine, &format!("maintenanceAuth.{key} missing")))
+    };
+    if env_str("alg")? != "ed25519" {
+        return Err(deny(engine, "maintenanceAuth.alg is not ed25519"));
+    }
+    if env_str("method")? != method {
+        return Err(deny(
+            engine,
+            "maintenanceAuth.method does not match the RPC method",
+        ));
+    }
+    // operationId may be null only for read methods with no
+    // operation yet (status/health/check/rollback_decision).
+    let operation_id: Option<String> = match env.get("operationId") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => return Err(deny(engine, "maintenanceAuth.operationId missing")),
+    };
+    if let Some(param_op) = params.get("operationId").and_then(|v| v.as_str()) {
+        if operation_id.as_deref() != Some(param_op) {
+            return Err(deny(
+                engine,
+                "maintenanceAuth.operationId does not match params.operationId",
+            ));
+        }
+    }
+    // Signed proof never creates an operation: check/prepare are
+    // Admin-session methods (approval witnessing is separate, D2).
+    if matches!(method, "update.check" | "update.prepare") {
+        return Err(deny(
+            engine,
+            "signed maintenance auth is not accepted for update.check/update.prepare",
+        ));
+    }
+    if operation_id.is_none()
+        && !matches!(
+            method,
+            "update.status" | "update.health" | "update.rollback_decision"
+        )
+    {
+        return Err(deny(engine, "maintenanceAuth.operationId is required"));
+    }
+    let sequence = env
+        .get("sequence")
+        .and_then(|v| v.as_i64())
+        .filter(|s| *s >= 1)
+        .ok_or_else(|| deny(engine, "maintenanceAuth.sequence is not a positive integer"))?;
+    let expected_state = env_str("expectedState")?;
+    // expiresAt: RFC 3339 string (canonical signing form) or unix
+    // seconds integer; the signing string uses its textual form.
+    let (expires_text, expires_unix) = match env.get("expiresAt") {
+        Some(Value::String(s)) => {
+            let parsed = chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|_| deny(engine, "maintenanceAuth.expiresAt is not RFC 3339"))?;
+            (s.clone(), parsed.timestamp())
+        }
+        Some(Value::Number(n)) => {
+            let unix = n
+                .as_i64()
+                .ok_or_else(|| deny(engine, "maintenanceAuth.expiresAt is not an integer"))?;
+            (unix.to_string(), unix)
+        }
+        _ => return Err(deny(engine, "maintenanceAuth.expiresAt missing")),
+    };
+    let now_unix = chrono::Utc::now().timestamp();
+    if expires_unix <= now_unix {
+        return Err(deny(engine, "maintenanceAuth envelope expired"));
+    }
+    if expires_unix - now_unix > 120 {
+        return Err(deny(
+            engine,
+            "maintenanceAuth expiry is more than 120 seconds out",
+        ));
+    }
+    let payload_hash = env_str("payloadHash")?;
+    if !crate::docker_gate::is_lower_hex(&payload_hash, 64) {
+        return Err(deny(
+            engine,
+            "maintenanceAuth.payloadHash is not lowercase hex SHA-256",
+        ));
+    }
+    let mut unsigned_params = params.clone();
+    if let Some(obj) = unsigned_params.as_object_mut() {
+        obj.remove("maintenanceAuth");
+    }
+    let canonical = crate::docker_gate::canonical_json(&unsigned_params)
+        .map_err(|e| deny(engine, &format!("params are not canonicalizable: {e}")))?;
+    let computed_hash = crate::docker_gate::sha256_hex_bytes(canonical.as_bytes());
+    if computed_hash != payload_hash {
+        return Err(deny(
+            engine,
+            "maintenanceAuth.payloadHash does not match the received arguments",
+        ));
+    }
+    let signature_hex = env_str("signature")?;
+    if !crate::docker_gate::is_lower_hex(&signature_hex, 128) {
+        return Err(deny(
+            engine,
+            "maintenanceAuth.signature is not lowercase hex Ed25519",
+        ));
+    }
+    let gate = engine.gate_state();
+    let public_key = gate
+        .public_key
+        .ok_or_else(|| deny(engine, "no update public key is loaded (control volume)"))?;
+    let signing_string = format!(
+        "{method}\n{}\n{sequence}\n{expected_state}\n{expires_text}\n{payload_hash}",
+        operation_id.as_deref().unwrap_or("")
+    );
+    let signature =
+        crate::docker_gate::hex_decode(&signature_hex, true).map_err(|e| deny(engine, &e))?;
+    if !crate::docker_gate::ed25519_verify(&public_key, signing_string.as_bytes(), &signature) {
+        return Err(deny(
+            engine,
+            "maintenanceAuth signature verification failed",
+        ));
+    }
+    // Expected-state binding against the operation's current
+    // state ("none" when the operation does not exist yet —
+    // reconstruction after backup restore, or no operation).
+    let current_state = match &operation_id {
+        Some(id) => match get_operation(&engine.conn, id) {
+            Ok(op) => op.state,
+            Err(_) => "none".to_string(),
+        },
+        None => match get_latest_operation(&engine.conn)? {
+            Some(op) => op.state,
+            None => "none".to_string(),
+        },
+    };
+    if expected_state != current_state {
+        return Err(deny(
+            engine,
+            &format!(
+                "maintenanceAuth.expectedState '{expected_state}' does not match current state '{current_state}'"
+            ),
+        ));
+    }
+    // Durable replay protection: persist before the method effect.
+    let seq_key = format!(
+        "update_signed_seq:{}",
+        operation_id.as_deref().unwrap_or("none")
+    );
+    let last_consumed: i64 = Engine::get_setting(&engine.conn, &seq_key)
+        .map_err(ApiError::from)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if sequence <= last_consumed {
+        return Err(deny(
+            engine,
+            &format!("maintenanceAuth.sequence {sequence} already consumed (last {last_consumed})"),
+        ));
+    }
+    Engine::set_setting(&engine.conn, &seq_key, &sequence.to_string()).map_err(ApiError::from)?;
+    Ok(())
 }
 
 fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
@@ -1451,6 +1725,11 @@ fn candidate_version(repo_dir: &Path, candidate: &str) -> Result<String, ApiErro
 /// UI can show "couldn't check" instead of failing the page.
 pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.check")?;
+    if engine.is_gated() {
+        return Err(ApiError::maintenance_mode(
+            "update.check is refused while the engine is gated for a self-update",
+        ));
+    }
     let repo_dir = match resolve_repo_dir(p_opt_str(params, "repoDir")) {
         Ok(d) => d,
         Err(e) => {
@@ -1514,6 +1793,11 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 /// release.
 pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.prepare")?;
+    if engine.is_gated() {
+        return Err(ApiError::maintenance_mode(
+            "update.prepare is refused while the engine is gated for a self-update",
+        ));
+    }
     let repo_dir = resolve_repo_dir(p_opt_str(params, "repoDir"))?;
     let tag = p_opt_str(params, "tag");
     if let Some(t) = tag {
@@ -1684,18 +1968,26 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 
 /// `update.status` — the latest operation, or one by id. Read-only.
 pub fn status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let (actor, _) = require_update_auth(engine, params, "update.status")?;
+    let (actor, proof) = require_update_auth(engine, params, "update.status")?;
+    let _ = (actor, proof);
+    let gate = engine.gate_state();
+    let info = json!({
+        "deploymentMode": gate.deployment_mode,
+        "commit": std::env::var("MOLECULE_COMMIT").ok().filter(|v| !v.is_empty()),
+        "publicKeyFingerprint": gate.public_key_fingerprint,
+        "gate": gate.status_json(engine.denied_write_count()),
+        "maintenance": engine.is_maintenance_mode(),
+        "schemaVersion": engine.schema_version,
+        "instanceId": engine.instance_id,
+    });
     let op = match p_opt_str(params, "operationId") {
-        Some(id) => get_operation(&engine.conn, id)?,
-        None => match get_latest_operation(&engine.conn)? {
-            Some(op) => op,
-            None => {
-                return Ok(json!({ "operation": Value::Null }));
-            }
-        },
+        Some(id) => Some(get_operation(&engine.conn, id)?),
+        None => get_latest_operation(&engine.conn)?,
     };
-    let _ = actor;
-    Ok(json!({ "operation": operation_json(&op) }))
+    match op {
+        Some(op) => Ok(json!({ "operation": operation_json(&op), "deployment": info })),
+        None => Ok(json!({ "operation": Value::Null, "deployment": info })),
+    }
 }
 
 /// `update.set_stage` — the supervisor records a stage transition
@@ -1706,7 +1998,14 @@ pub fn set_stage(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.set_stage")?;
     let operation_id = p_str(params, "operationId")?;
     let stage = p_str(params, "stage")?;
-    let op = transition_operation(&engine.conn, operation_id, stage, None)?;
+    // Idempotent signed replay (D2): set_stage to the current
+    // stage is a no-op success.
+    let current = get_operation(&engine.conn, operation_id)?;
+    let op = if current.state == stage {
+        current
+    } else {
+        transition_operation(&engine.conn, operation_id, stage, None)?
+    };
     if let Some(result) = params.get("result") {
         // Map the stage to its result column where one exists.
         let result_stage = match stage {
@@ -1736,9 +2035,37 @@ pub fn set_stage(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 /// workflow executions (`MAINTENANCE_MODE`) until the update is
 /// promoted, rolled back, or cancelled.
 pub fn begin_maintenance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let (actor, _) = require_update_auth(engine, params, "update.begin_maintenance")?;
+    let (actor, proof) = require_update_auth(engine, params, "update.begin_maintenance")?;
     let operation_id = p_str(params, "operationId")?;
-    let op = transition_operation(&engine.conn, operation_id, "maintenance", None)?;
+    // Docker adapter #35 (D4 step 5/D6 set transition): in
+    // docker-web mode the durable gate file must already be set
+    // by the sidecar before maintenance is acknowledged. Electron
+    // mode is unchanged (no gate file).
+    if engine.is_docker_mode() {
+        engine.recheck_gate();
+        let gate = engine.gate_state();
+        if gate.gate_present != Some(true) {
+            return Err(ApiError::denied(
+                "update.begin_maintenance refused: durable gate file is not set in the control volume",
+            ));
+        }
+        if let Some(gate_op) = &gate.gate_operation_id {
+            if gate_op != operation_id {
+                return Err(ApiError::denied(format!(
+                    "update.begin_maintenance refused: gate file names operation '{gate_op}', not '{operation_id}'"
+                )));
+            }
+        }
+    }
+    // Idempotent signed replay (D2): already gated/in maintenance
+    // for the same operation is a no-op success.
+    let current = get_operation(&engine.conn, operation_id)?;
+    let op = if current.state == "maintenance" && engine.is_maintenance_mode() {
+        current
+    } else {
+        transition_operation(&engine.conn, operation_id, "maintenance", None)?
+    };
+    let _ = proof;
     engine.set_maintenance_mode(true);
     let _ = engine.audit(
         &actor,
@@ -1838,6 +2165,10 @@ pub fn health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "layers": report.layers,
         "schemaVersion": report.schema_version,
         "appVersion": report.app_version,
+        "commit": std::env::var("MOLECULE_COMMIT").ok().filter(|v| !v.is_empty()),
+        "deploymentMode": engine.gate_state().deployment_mode,
+        "gated": engine.is_gated(),
+        "gate": engine.gate_state().status_json(engine.denied_write_count()),
     }))
 }
 
@@ -1872,6 +2203,7 @@ pub fn rollback_decision_rpc(engine: &Engine, params: &Value) -> Result<Value, A
     let _ = actor;
     Ok(json!({
         "decision": decision.as_str(),
+        "ruleVersion": ROLLBACK_RULE_VERSION,
         "candidateSchema": candidate_schema,
         "maxRollbackSchema": max_rollback_schema,
         "candidateAcceptedWrites": candidate_accepted_writes,
@@ -1905,7 +2237,13 @@ pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError
         });
         set_operation_result(&engine.conn, operation_id, "activation", &result)?;
     }
-    engine.set_maintenance_mode(false);
+    // Docker adapter #35 (D6): recording the outcome does NOT
+    // ungate in docker-web mode — the gate file + attestation B
+    // govern maintenance exit (dispatch recheck). Electron mode
+    // leaves maintenance here, unchanged.
+    if !engine.is_docker_mode() {
+        engine.set_maintenance_mode(false);
+    }
     let _ = engine.audit(
         &actor,
         "update.record_outcome",
@@ -1919,6 +2257,379 @@ pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError
         ),
     );
     Ok(json!({ "operation": operation_json(&op) }))
+}
+
+// ---------------------------------------------------------------------------
+// Docker adapter #35 (D6 item 8 / D9 item 7) — atomic audit
+// reconstruction after backup restore. Signed proof only. One
+// BEGIN IMMEDIATE transaction: operation record + every
+// reconstructed audit row (chain extended from the restored DB's
+// current head inside the same transaction) + idempotency record
+// + final operation state commit or roll back together. The
+// existing audit hash implementation is reused; chain
+// verification passes before and after or nothing commits and
+// the gate stays set.
+// ---------------------------------------------------------------------------
+
+pub fn reconstruct(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    if params.get("maintenanceAuth").is_none() {
+        return Err(ApiError::denied(
+            "update.reconstruct requires the signed maintenance envelope",
+        ));
+    }
+    let (actor, proof) = require_update_auth(engine, params, "update.reconstruct")?;
+    if proof != "signed" {
+        return Err(ApiError::denied("update.reconstruct requires signed proof"));
+    }
+    let operation_id = p_str(params, "operationId")?.to_string();
+    let journal_hash = params
+        .get("journalHash")
+        .or_else(|| params.get("journalRangeHash"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ApiError::validation("Missing parameter: journalHash"))?
+        .to_string();
+    let final_state = params
+        .get("finalState")
+        .or_else(|| params.get("outcome"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("rolled_back")
+        .to_string();
+    if !is_terminal_state(&final_state) {
+        return Err(ApiError::validation(format!(
+            "reconstruction finalState '{final_state}' is not terminal"
+        )));
+    }
+    let entries = params
+        .get("auditEntries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if entries.len() > 1000 {
+        return Err(ApiError::validation(
+            "reconstruction auditEntries exceeds 1000 rows",
+        ));
+    }
+    // Validate + secret-scan every row BEFORE the transaction opens.
+    struct ReconRow {
+        actor: String,
+        action: String,
+        resource: String,
+        result: String,
+        reason: String,
+        timestamp: String,
+    }
+    let mut rows: Vec<ReconRow> = Vec::new();
+    for entry in &entries {
+        let field = |key: &str, default: &str| -> String {
+            entry
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(default)
+                .to_string()
+        };
+        let mut reason = field("reason", "");
+        if !reason.contains("reconstructed-from-journal") {
+            reason = if reason.is_empty() {
+                "reconstructed-from-journal".to_string()
+            } else {
+                format!("[reconstructed-from-journal] {reason}")
+            };
+        }
+        let row = ReconRow {
+            actor: field("actor", UPDATE_ACTOR_ID),
+            action: field("action", "update.reconstruct"),
+            resource: field("resource", &operation_id),
+            result: field("result", "success"),
+            reason,
+            timestamp: field("timestamp", &now_str()),
+        };
+        if chrono::DateTime::parse_from_rfc3339(&row.timestamp).is_err() {
+            return Err(ApiError::validation(
+                "reconstruction audit timestamp is not RFC 3339",
+            ));
+        }
+        crate::secret_scan::validate_audit_content(
+            &row.actor,
+            &row.action,
+            &row.resource,
+            &row.result,
+            &row.reason,
+        )?;
+        rows.push(row);
+    }
+    // Chain must verify on the restored DB before reconstruction.
+    let (valid, _checked, first_bad) = engine.verify_audit_chain().map_err(ApiError::from)?;
+    if !valid {
+        return Err(ApiError::denied(format!(
+            "audit chain verification failed on the restored database (first bad row {:?}); reconstruction refused, gate stays set",
+            first_bad
+        )));
+    }
+    let idempotency_key = format!("update_recon:{operation_id}");
+    if let Some(existing) =
+        Engine::get_setting(&engine.conn, &idempotency_key).map_err(ApiError::from)?
+    {
+        if existing == journal_hash {
+            let op = get_operation(&engine.conn, &operation_id).ok();
+            return Ok(json!({
+                "reconstructed": false,
+                "alreadyApplied": true,
+                "operation": op.as_ref().map(operation_json),
+                "auditRowsAppended": 0,
+            }));
+        }
+        return Err(ApiError::denied(
+            "reconstruction idempotency record exists for a different journal range; refusing",
+        ));
+    }
+    let op_params = params
+        .get("operation")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let op_str = |key: &str| -> Option<String> {
+        op_params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+            .or_else(|| {
+                params
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string())
+            })
+    };
+    let backup_hash = op_str("backupHash").or_else(|| op_str("restoredBackupHash"));
+    let failure_reason = op_str("failureReason").or_else(|| {
+        backup_hash
+            .as_ref()
+            .map(|h| format!("reconstructed from journal; restored backup {h}"))
+    });
+
+    let conn = &engine.conn;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(ApiError::from)?;
+    let tx_result = (|| -> Result<usize, ApiError> {
+        // Operation record: create or advance to the final state.
+        let existing_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM update_operations WHERE operation_id = ?1",
+                params![operation_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        let now = now_str();
+        match existing_state {
+            None => {
+                conn.execute(
+                    "INSERT INTO update_operations(operation_id, state, requested_by, requested_at, remote_url, branch, previous_commit, candidate_commit, tag, verification_result, build_result, preflight_result, migration_result, handover_result, health_result, activation_result, failure_reason, manifest_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, NULL, NULL, NULL, ?10, ?11, NULL, ?4, ?4)",
+                    params![
+                        operation_id,
+                        final_state,
+                        op_str("requestedBy").unwrap_or_else(|| UPDATE_ACTOR_ID.to_string()),
+                        op_str("requestedAt").unwrap_or_else(|| now.clone()),
+                        op_str("remoteUrl").unwrap_or_else(canonical_remote),
+                        op_str("branch").unwrap_or_else(|| CANONICAL_BRANCH.to_string()),
+                        op_str("previousCommit"),
+                        op_str("candidateCommit"),
+                        op_str("tag"),
+                        serde_json::to_string(&json!({
+                            "outcome": final_state,
+                            "reconstructedFromJournal": true,
+                            "backupHash": backup_hash,
+                            "journalHash": journal_hash,
+                        }))
+                        .map_err(ApiError::from)?,
+                        failure_reason,
+                    ],
+                )
+                .map_err(ApiError::from)?;
+            }
+            Some(state) if is_terminal_state(&state) && state != final_state => {
+                return Err(ApiError::denied(format!(
+                    "operation '{operation_id}' is already terminal in state '{state}'; reconstruction to '{final_state}' refused"
+                )));
+            }
+            Some(_) => {
+                conn.execute(
+                    "UPDATE update_operations SET state = ?1, failure_reason = COALESCE(?2, failure_reason), updated_at = ?3 WHERE operation_id = ?4",
+                    params![final_state, failure_reason, now, operation_id],
+                )
+                .map_err(ApiError::from)?;
+            }
+        }
+        // Audit rows: chain extended from the current head inside
+        // this same transaction.
+        let mut prev_hash: String = conn
+            .query_row(
+                "SELECT hash FROM audit ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(ApiError::from)?
+            .unwrap_or_else(|| "GENESIS".to_string());
+        for row in &rows {
+            let hash = Engine::audit_hash(
+                &row.actor,
+                &row.action,
+                &row.resource,
+                &row.timestamp,
+                &row.result,
+                &row.reason,
+                &prev_hash,
+            );
+            conn.execute(
+                "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    crypto::new_uuid(),
+                    row.actor,
+                    row.action,
+                    row.resource,
+                    row.timestamp,
+                    row.result,
+                    row.reason,
+                    prev_hash,
+                    hash,
+                ],
+            )
+            .map_err(ApiError::from)?;
+            prev_hash = hash;
+        }
+        // Idempotency record inside the same transaction.
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)",
+            params![idempotency_key, journal_hash],
+        )
+        .map_err(ApiError::from)?;
+        // Chain verification inside the transaction, before commit.
+        let (valid, _checked, _bad) = engine.verify_audit_chain().map_err(ApiError::from)?;
+        if !valid {
+            return Err(ApiError::denied(
+                "audit chain verification failed during reconstruction; rolled back",
+            ));
+        }
+        Ok(rows.len())
+    })();
+    match tx_result {
+        Ok(appended) => {
+            conn.execute_batch("COMMIT").map_err(ApiError::from)?;
+            let (valid, checked, _bad) = engine.verify_audit_chain().map_err(ApiError::from)?;
+            if !valid {
+                return Err(ApiError::denied(
+                    "audit chain verification failed after reconstruction commit; gate stays set, recovery required",
+                ));
+            }
+            let _ = engine.audit(
+                &actor,
+                "update.reconstruct",
+                &operation_id,
+                "success",
+                &format!(
+                    "reconstructed {appended} audit row(s) from journal (proof signed); chain verified ({checked} rows)"
+                ),
+            );
+            let op = get_operation(&engine.conn, &operation_id)?;
+            Ok(json!({
+                "reconstructed": true,
+                "alreadyApplied": false,
+                "operation": operation_json(&op),
+                "auditRowsAppended": appended,
+            }))
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Docker adapter #35 (D9 item 4) — CLI helper modes. Executed in
+// production only by the trusted helper image; the same modes in
+// the candidate binary do not make candidate code a trusted
+// executor.
+// ---------------------------------------------------------------------------
+
+/// `--backup-db <src> <dst>`: SQLite Online Backup API from a
+/// read-only source, fsync file + directory, JSON result with
+/// hash/size/schema. Refuses to overwrite an existing destination.
+pub fn backup_db_cli(src: &Path, dst: &Path) -> Result<Value, String> {
+    if dst.exists() {
+        return Err(format!(
+            "backup destination {} already exists; refusing to overwrite",
+            dst.display()
+        ));
+    }
+    let src_conn = crate::docker_gate::open_readonly(src)?;
+    let mut dst_conn = rusqlite::Connection::open(dst)
+        .map_err(|e| format!("cannot create backup {}: {e}", dst.display()))?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+            .map_err(|e| format!("backup init failed: {e}"))?;
+        backup
+            .run_to_completion(100, std::time::Duration::from_millis(10), None)
+            .map_err(|e| format!("backup failed: {e}"))?;
+    }
+    drop(dst_conn);
+    drop(src_conn);
+    // fsync the file and its directory.
+    let file = std::fs::File::open(dst).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    if let Some(parent) = dst.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+    }
+    let bytes = std::fs::read(dst).map_err(|e| e.to_string())?;
+    let schema = db_schema_version_cli(dst)?;
+    Ok(json!({
+        "ok": true,
+        "path": dst.display().to_string(),
+        "sha256": crate::docker_gate::sha256_hex_bytes(&bytes),
+        "sizeBytes": bytes.len(),
+        "schemaVersion": schema,
+    }))
+}
+
+/// `--db-schema-version <path>`: read-only MAX(version).
+pub fn db_schema_version_cli(path: &Path) -> Result<i64, String> {
+    let conn = crate::docker_gate::open_readonly(path)?;
+    let ev = crate::docker_gate::db_evidence_from_conn(&conn);
+    if let Some(err) = ev.error {
+        return Err(err);
+    }
+    Ok(ev.schema_version.unwrap_or(0))
+}
+
+/// `--db-operation-evidence <path>`: helper-readonly evidence for
+/// the sidecar's attestation (latest operation, schema, instance).
+pub fn db_operation_evidence_cli(path: &Path) -> Result<Value, String> {
+    let conn = crate::docker_gate::open_readonly(path)?;
+    let ev = crate::docker_gate::db_evidence_from_conn(&conn);
+    if let Some(err) = ev.error {
+        return Err(err);
+    }
+    let state = ev.latest_state_or_none().to_string();
+    Ok(json!({
+        "operationId": ev.latest_operation_id,
+        "operationState": state,
+        "operationTerminal": state == "none" || is_terminal_state(&state),
+        "schemaVersion": ev.schema_version.unwrap_or(0),
+        "instanceId": ev.instance_id,
+        "source": "helper-readonly",
+        "observedAt": now_str(),
+    }))
 }
 
 // ---------------------------------------------------------------------------

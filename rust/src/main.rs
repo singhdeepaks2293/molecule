@@ -10,6 +10,7 @@
 
 mod checks;
 mod crypto;
+mod docker_gate;
 mod elasticsearch;
 mod engine;
 mod error;
@@ -33,7 +34,8 @@ mod workflow;
 
 use std::{
     io::{BufWriter, Read, Write},
-    path::PathBuf,
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -116,7 +118,14 @@ fn api_fail(code: &str, message: &str) -> Value {
     json!({"apiVersion": crate::engine::API_VERSION, "ok": false, "error": {"code": code, "message": message}})
 }
 
-fn handle_line(engine: &engine::Engine, line: &str) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Stdio,
+    AppSocket,
+    InternalSocket,
+}
+
+fn handle_line(engine: &engine::Engine, line: &str, channel: Channel) -> Value {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => return jsonrpc_error(&Value::Null, -32700, "Parse error"),
@@ -128,6 +137,18 @@ fn handle_line(engine: &engine::Engine, line: &str) -> Value {
     if !handlers::is_known_method(method) {
         return jsonrpc_error(&id, -32601, &format!("Method not found: {method}"));
     }
+    // Docker adapter #35 (D2/D9 item 3a): the internal RPC socket
+    // is an allowlist only — auth.me, app.ping, update.* — never a
+    // general RPC back door.
+    if channel == Channel::InternalSocket
+        && !(method == "auth.me" || method == "app.ping" || method.starts_with("update."))
+    {
+        return jsonrpc_error(
+            &id,
+            -32601,
+            &format!("Method not allowed on the internal RPC channel: {method}"),
+        );
+    }
     let params = req
         .get("params")
         .cloned()
@@ -137,7 +158,16 @@ fn handle_line(engine: &engine::Engine, line: &str) -> Value {
     }
     info!(method = method, "rpc request");
     match handlers::dispatch(engine, method, &params) {
-        Ok(data) => jsonrpc_result(&id, api_ok(data)),
+        Ok(data) => {
+            let mut result = api_ok(data);
+            // Approval nonce echo also at envelope level so the
+            // sidecar can bind the response without unwrapping
+            // the v1 ApiResult envelope (data carries it too).
+            if let Some(nonce) = params.get("_approvalNonce") {
+                result["approvalNonce"] = nonce.clone();
+            }
+            jsonrpc_result(&id, result)
+        }
         Err(e) => {
             let code_str =
                 serde_json::to_string(&e.code).unwrap_or_else(|_| "\"UNKNOWN\"".to_string());
@@ -246,37 +276,206 @@ fn vault_key_cli(args: &[String]) -> Option<i32> {
     }
 }
 
-fn main() {
-    // Self-update #35 (Q3/Q6): `--verify-db <path>` verifies a
-    // SQLite backup file (open read-only, integrity + foreign-key
-    // checks) and exits — the supervisor uses it to verify the
-    // pre-migration backup before the new engine is allowed to
-    // migrate, and to confirm a backup is restorable before a
-    // schema-aware rollback restores it. Runs before the engine
-    // opens (no DB, no stdio channel); stdout carries exactly one
-    // line (`ok` or `fail: <reason>`) so the supervisor can parse
-    // it, and the exit code is 0 / 1.
-    {
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(code) = vault_key_cli(&args) {
-            std::process::exit(code);
-        }
-        if let Some(pos) = args.iter().position(|a| a == "--verify-db") {
-            let Some(path) = args.get(pos + 1) else {
-                eprintln!("molecule-engine: --verify-db requires a path");
-                std::process::exit(2);
-            };
-            match crate::update::verify_db_file(std::path::Path::new(path)) {
-                (true, _) => {
-                    println!("ok");
-                    std::process::exit(0);
-                }
-                (false, detail) => {
-                    println!("fail: {detail}");
-                    std::process::exit(1);
-                }
+/// CLI helper modes (Docker adapter #35, D9 item 4). Each prints
+/// exactly one line to stdout and exits; none opens the engine.
+/// `--verify-db` is unchanged (`ok` / `fail: <reason>`); the new
+/// modes print one JSON object.
+fn run_cli_mode(args: &[String]) -> Option<i32> {
+    let arg_value = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|pos| args.get(pos + 1).filter(|v| !v.starts_with("--")).cloned())
+    };
+    let flag_value = |name: &str| -> Option<String> {
+        // --name value | --name=value
+        for (i, a) in args.iter().enumerate() {
+            if a == name {
+                return args.get(i + 1).cloned();
+            }
+            if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+                return Some(v.to_string());
             }
         }
+        None
+    };
+    if let Some(pos) = args.iter().position(|a| a == "--verify-db") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("molecule-engine: --verify-db requires a path");
+            return Some(2);
+        };
+        return Some(match crate::update::verify_db_file(Path::new(path)) {
+            (true, _) => {
+                println!("ok");
+                0
+            }
+            (false, detail) => {
+                println!("fail: {detail}");
+                1
+            }
+        });
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--backup-db") {
+        let (Some(src), Some(dst)) = (args.get(pos + 1), args.get(pos + 2)) else {
+            eprintln!("molecule-engine: --backup-db requires <src> <dst>");
+            return Some(2);
+        };
+        return Some(
+            match crate::update::backup_db_cli(Path::new(src), Path::new(dst)) {
+                Ok(v) => {
+                    println!("{v}");
+                    0
+                }
+                Err(e) => {
+                    println!("{}", json!({"ok": false, "error": e}));
+                    1
+                }
+            },
+        );
+    }
+    if let Some(path) = arg_value("--db-schema-version") {
+        return Some(
+            match crate::update::db_schema_version_cli(Path::new(&path)) {
+                Ok(v) => {
+                    println!("{}", json!({"ok": true, "schemaVersion": v}));
+                    0
+                }
+                Err(e) => {
+                    println!("{}", json!({"ok": false, "error": e}));
+                    1
+                }
+            },
+        );
+    }
+    if let Some(path) = arg_value("--db-operation-evidence") {
+        return Some(
+            match crate::update::db_operation_evidence_cli(Path::new(&path)) {
+                Ok(v) => {
+                    println!("{v}");
+                    0
+                }
+                Err(e) => {
+                    println!("{}", json!({"ok": false, "error": e}));
+                    1
+                }
+            },
+        );
+    }
+    if args.iter().any(|a| a == "--rollback-decision") {
+        let parse_u32 = |name: &str| flag_value(name).and_then(|v| v.parse::<u32>().ok());
+        let parse_bool = |name: &str| -> Option<bool> {
+            match flag_value(name).as_deref() {
+                Some("true") | Some("1") | Some("yes") => Some(true),
+                Some("false") | Some("0") | Some("no") => Some(false),
+                _ => None,
+            }
+        };
+        let inputs = (
+            parse_u32("--candidate-schema"),
+            parse_u32("--max-rollback-schema"),
+            parse_bool("--candidate-accepted-writes"),
+            parse_bool("--migration-failed"),
+            parse_bool("--verified-backup-available"),
+        );
+        let (
+            Some(candidate_schema),
+            Some(max_rollback_schema),
+            Some(accepted),
+            Some(migration_failed),
+            Some(backup),
+        ) = inputs
+        else {
+            eprintln!(
+                "molecule-engine: --rollback-decision requires --candidate-schema N --max-rollback-schema N --candidate-accepted-writes BOOL --migration-failed BOOL --verified-backup-available BOOL"
+            );
+            return Some(2);
+        };
+        // A declared rule version this helper does not implement
+        // decides recovery, never a guessed evaluation (D4 step 11).
+        let declared_rule = parse_u32("--rule-version");
+        let decision = if declared_rule
+            .map(|v| v != crate::update::ROLLBACK_RULE_VERSION)
+            .unwrap_or(false)
+        {
+            crate::update::RollbackDecision::Recovery
+        } else {
+            crate::update::rollback_decision(
+                candidate_schema,
+                max_rollback_schema,
+                accepted,
+                migration_failed,
+                backup,
+            )
+        };
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "decision": decision.as_str(),
+                "ruleVersion": crate::update::ROLLBACK_RULE_VERSION,
+                "candidateSchema": candidate_schema,
+                "maxRollbackSchema": max_rollback_schema,
+                "candidateAcceptedWrites": accepted,
+                "migrationFailed": migration_failed,
+                "verifiedBackupAvailable": backup,
+            })
+        );
+        return Some(0);
+    }
+    None
+}
+
+/// Bind a Unix RPC socket (mode 0660). A stale socket file is
+/// removed; a non-socket file at the path is refused, never
+/// unlinked. Parent directory must exist in docker-web mode (the
+/// entrypoint owns it); outside Docker it is created for tests.
+fn bind_rpc_socket(path: &Path, docker: bool) -> Result<UnixListener, String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            if docker {
+                return Err(format!(
+                    "socket directory {} does not exist",
+                    parent.display()
+                ));
+            }
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("cannot remove stale socket {}: {e}", path.display()))?;
+        } else {
+            return Err(format!(
+                "{} exists and is not a socket; refusing to replace it",
+                path.display()
+            ));
+        }
+    }
+    let listener =
+        UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| format!("cannot chmod {} 0660: {e}", path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot set {} nonblocking: {e}", path.display()))?;
+    Ok(listener)
+}
+
+struct SocketClient {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    channel: Channel,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = vault_key_cli(&args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = run_cli_mode(&args) {
+        std::process::exit(code);
     }
 
     tracing_subscriber::fmt()
@@ -322,72 +521,218 @@ fn main() {
         warn!("secret store degraded: {}", engine.secret_store_detail);
     }
 
+    // Docker adapter #35 (D9 item 3a): internal + app RPC Unix
+    // sockets join the single-threaded poll loop (no second
+    // thread, dispatch serialised exactly as stdio). In
+    // docker-web mode both socket paths are mandatory; absent or
+    // unbindable fails closed for update purposes (approval /
+    // maintenance unavailable, health reports the cause) while
+    // the engine keeps serving under the gate decision.
+    let docker = engine.is_docker_mode();
+    let mut listeners: Vec<(UnixListener, PathBuf, Channel)> = Vec::new();
+    let mut socket_errors: Vec<String> = Vec::new();
+    for (env_name, channel) in [
+        ("MOLECULE_INTERNAL_RPC_SOCKET", Channel::InternalSocket),
+        ("MOLECULE_APP_RPC_SOCKET", Channel::AppSocket),
+    ] {
+        match std::env::var(env_name) {
+            Ok(path) if !path.trim().is_empty() => {
+                let path = PathBuf::from(path);
+                match bind_rpc_socket(&path, docker) {
+                    Ok(listener) => {
+                        info!(socket = %path.display(), channel = ?channel, "rpc socket listening");
+                        listeners.push((listener, path, channel));
+                    }
+                    Err(e) => socket_errors.push(format!("{env_name}: {e}")),
+                }
+            }
+            _ => {
+                if docker {
+                    socket_errors.push(format!("{env_name} is not configured"));
+                }
+            }
+        }
+    }
+    if !socket_errors.is_empty() {
+        let cause = socket_errors.join("; ");
+        warn!("rpc socket unavailable: {cause}");
+        engine.set_socket_error(Some(cause));
+    }
+    let sockets_configured = !listeners.is_empty() || docker;
+
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
-
-    // Blocking stdin with a poll loop so SIGTERM/SIGINT (which set the
-    // SHUTDOWN flag) is honoured promptly instead of only on the next
-    // line of input, and stdin EOF shuts the engine down cleanly.
+    let mut stdin_open = true;
     let mut pending: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
+    let mut clients: Vec<SocketClient> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    // Poll loop: stdin + listener fds + client fds. SIGTERM/SIGINT
+    // set SHUTDOWN. Stdin EOF shuts down only when no sockets are
+    // configured (Electron stdio); with sockets the engine serves
+    // until signalled (the entrypoint supervises it).
+    'serve: loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             info!("shutdown requested (signal)");
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+        use std::os::unix::io::AsRawFd;
+        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        if stdin_open {
+            pfds.push(libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let listener_base = pfds.len();
+        for (listener, _, _) in &listeners {
+            pfds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let client_base = pfds.len();
+        for client in &clients {
+            pfds.push(libc::pollfd {
+                fd: client.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if pfds.is_empty() {
+            break;
+        }
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            warn!("stdin poll failed: {err}");
+            warn!("poll failed: {err}");
             break;
         }
         if ready == 0 {
-            continue; // timeout: re-check the shutdown flag
-        }
-        if pfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
-            if pfd.revents & libc::POLLERR != 0 {
-                break;
-            }
             continue;
         }
-        match input.read(&mut chunk) {
-            Ok(0) => {
-                info!("stdin EOF, shutting down");
-                break;
-            }
-            Ok(n) => {
-                pending.extend_from_slice(&chunk[..n]);
-                while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-                    let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line_bytes);
-                    let line = line.trim_end_matches(['\r', '\n']);
-                    if line.trim().is_empty() {
-                        continue;
+        // Stdin.
+        if stdin_open && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match input.read(&mut chunk) {
+                Ok(0) => {
+                    stdin_open = false;
+                    if !sockets_configured {
+                        info!("stdin EOF, shutting down");
+                        break 'serve;
                     }
-                    let response = handle_line(&engine, line);
-                    let text = serde_json::to_string(&response)
-                        .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string());
-                    if writeln!(out, "{text}").is_err() || out.flush().is_err() {
+                    info!("stdin EOF; continuing on RPC sockets");
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+                        let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let line = line.trim_end_matches(['\r', '\n']);
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let response = handle_line(&engine, line, Channel::Stdio);
+                        let text = serde_json::to_string(&response).unwrap_or_else(|_| {
+                            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string()
+                        });
+                        if writeln!(out, "{text}").is_err() || out.flush().is_err() {
+                            stdin_open = false;
+                            if !sockets_configured {
+                                break 'serve;
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("stdin read failed: {e}");
+                    stdin_open = false;
+                    if !sockets_configured {
+                        break 'serve;
+                    }
+                }
+            }
+        }
+        // Accept new socket clients.
+        for (i, (listener, _, channel)) in listeners.iter().enumerate() {
+            if pfds[listener_base + i].revents & libc::POLLIN == 0 {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        clients.push(SocketClient {
+                            stream,
+                            buffer: Vec::new(),
+                            channel: *channel,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        warn!("rpc socket accept failed: {e}");
                         break;
                     }
                 }
             }
-            Err(e) => {
-                warn!("stdin read failed: {e}");
-                break;
+        }
+        // Serve socket clients (indices from the poll snapshot;
+        // clients accepted above are served next iteration).
+        let polled_clients = pfds.len() - client_base;
+        let mut dead: Vec<usize> = Vec::new();
+        for i in 0..polled_clients {
+            if pfds[client_base + i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
             }
+            let channel = clients[i].channel;
+            match clients[i].stream.read(&mut chunk) {
+                Ok(0) => dead.push(i),
+                Ok(n) => {
+                    clients[i].buffer.extend_from_slice(&chunk[..n]);
+                    if clients[i].buffer.len() > 16 * 1024 * 1024 {
+                        dead.push(i);
+                        continue;
+                    }
+                    let mut responses: Vec<String> = Vec::new();
+                    while let Some(pos) = clients[i].buffer.iter().position(|b| *b == b'\n') {
+                        let line_bytes: Vec<u8> = clients[i].buffer.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let line = line.trim_end_matches(['\r', '\n']);
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let response = handle_line(&engine, line, channel);
+                        responses.push(serde_json::to_string(&response).unwrap_or_else(|_| {
+                            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string()
+                        }));
+                    }
+                    for text in responses {
+                        if writeln!(clients[i].stream, "{text}").is_err() {
+                            dead.push(i);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => dead.push(i),
+            }
+        }
+        dead.sort_unstable();
+        dead.dedup();
+        for i in dead.into_iter().rev() {
+            clients.remove(i);
         }
     }
     let _ = out.flush();
+    // Remove socket files we bound (clean shutdown).
+    for (_, path, _) in &listeners {
+        let _ = std::fs::remove_file(path);
+    }
     info!("molecule-engine stopped");
 }

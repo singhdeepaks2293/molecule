@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
 };
@@ -353,6 +353,25 @@ pub struct Engine {
     pub relay: Mutex<crate::relay::RelaySupervisor>,
     /// Vault Phase 1 (issue #36) runtime state.
     pub vault: crate::vault::Vault,
+    /// Docker adapter #35 (D6/D9): durable-gate state from the
+    /// read-only startup inspection, refreshed on every dispatch
+    /// (`recheck_gate`). In Electron mode this is `NotDocker` and
+    /// never gates.
+    pub gate: Mutex<crate::docker_gate::GateState>,
+    /// Ordinary writes denied by the strict gate: counted in
+    /// memory and surfaced via `update.status`, never a DB audit
+    /// row while gated (D6 write-path inventory).
+    pub denied_writes: AtomicU64,
+    /// Gate-aware startup deferral (D6): seeding / instance id /
+    /// owner token / restart recovery / sweeps were deferred at
+    /// open because the engine started gated; the deferred pass
+    /// runs once when the gate clears triple-consistently.
+    pub startup_deferred: AtomicBool,
+    /// True when the engine started gated with no DEK material and
+    /// is running on an ephemeral in-memory key (never persisted):
+    /// health fails, encrypted secrets are unreadable, nothing was
+    /// created while gated.
+    pub dek_ephemeral_gated: bool,
     dummy_hash: String,
 }
 
@@ -374,6 +393,15 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 
 impl Engine {
     pub fn open(data_dir: &Path) -> Result<Self, EngineError> {
+        // Docker adapter #35 (D9 item 1): read-only gate inspection
+        // BEFORE any ordinary DB write. In docker-web mode the
+        // control configuration is mandatory; missing/unreadable/
+        // inconsistent evidence fails closed gated, never ordinary
+        // ungated startup. Electron mode never gates here.
+        let gate = crate::docker_gate::inspect_startup(data_dir);
+        let gated = gate.is_gated();
+        let docker = gate.is_docker();
+        crate::docker_gate::set_thread_gate(gated);
         std::fs::create_dir_all(data_dir).map_err(EngineError::Io)?;
         // P-D (NB-3): read the test-only crash-point env var once,
         // before restart recovery runs (K8 fires during recovery).
@@ -388,10 +416,9 @@ impl Engine {
         let db_path = data_dir.join("molecule.db");
         let mut conn = Connection::open(&db_path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        // Versioned schema migrations (rust/src/migrations.rs). A failed
-        // migration aborts startup via `?` — the engine never starts on a
-        // half-migrated database. Pre-migration Phase C databases adopt v1
-        // without re-running its DDL (see the v1 baseline rule there).
+        // Migrations are the update operation itself and run even
+        // while gated (D6); every other startup write below is
+        // deferred until ungated.
         let migrations_applied = crate::migrations::run_migrations(&mut conn)?;
         let schema_version = crate::migrations::latest_version();
         #[cfg(unix)]
@@ -401,7 +428,83 @@ impl Engine {
                 .map_err(EngineError::Io)?;
         }
 
-        // Seed built-in roles (idempotent).
+        // Instance id: persisted once when ungated. While gated the
+        // persisted/marker identity is used read-only; a missing
+        // identity is never minted into the DB while gated.
+        let instance_id = match Self::get_setting(&conn, "instance_id")? {
+            Some(v) => v,
+            None if gated => gate
+                .marker
+                .as_ref()
+                .map(|m| m.deployment_id.clone())
+                .unwrap_or_else(|| format!("gated-unknown-{}", crypto::new_uuid())),
+            None => {
+                let id = crypto::new_uuid();
+                Self::set_setting(&conn, "instance_id", &id)?;
+                id
+            }
+        };
+
+        // Owner token minted fresh at every open; persisted only
+        // when ungated (a gated candidate claims no ownership).
+        let owner_token = crypto::new_uuid();
+        if !gated {
+            Self::seed_builtin_roles(&conn)?;
+            Self::set_setting(&conn, "owner_token", &owner_token)?;
+            // Restart recovery + sweeps: deferred entirely while
+            // gated; workflows resume only after ungating (D6).
+            crate::workflow::restart_recovery(&conn, &instance_id, &owner_token, "startup")
+                .map_err(EngineError::Api)?;
+        }
+
+        // DEK: read-only while gated — never create key material
+        // while gated (ephemeral in-memory key + health failure
+        // instead). Docker mode uses the data-volume key file only.
+        let (dek, secret_store, secret_store_detail, dek_ephemeral_gated) =
+            Self::load_dek(data_dir, gated, docker)?;
+
+        let dummy_hash = crypto::hash_password("molecule-dummy-unknown-user-password")?;
+
+        if !gated {
+            crate::relay::orphan_sweep(&conn, data_dir);
+            crate::relay::prune_stale_local_node_row(&conn);
+        }
+
+        let engine = Self {
+            conn,
+            dek,
+            secret_store,
+            secret_store_detail,
+            data_dir: data_dir.to_path_buf(),
+            instance_id,
+            owner_token,
+            maintenance_token: None,
+            maintenance_mode: AtomicBool::new(
+                gated
+                    || std::env::var("MOLECULE_START_MAINTENANCE")
+                        .map(|v| v == "1")
+                        .unwrap_or(false),
+            ),
+            schema_version,
+            migrations_applied,
+            relay: Mutex::new(crate::relay::RelaySupervisor::new()),
+            gate: Mutex::new(gate),
+            denied_writes: AtomicU64::new(0),
+            startup_deferred: AtomicBool::new(gated),
+            dek_ephemeral_gated,
+            vault: crate::vault::placeholder(),
+            dummy_hash,
+        };
+        // Vault startup reconciliation (writes: re-wrap, audit
+        // replay) runs before serving when ungated; while gated it
+        // is deferred to run_deferred_startup on ungating (D6).
+        if !gated {
+            crate::vault::startup(&engine);
+        }
+        Ok(engine)
+    }
+
+    fn seed_builtin_roles(conn: &Connection) -> Result<(), EngineError> {
         for (name, perms, desc) in BUILTIN_ROLES {
             conn.execute(
                 "INSERT OR IGNORE INTO roles(name, display_name, builtin, description) VALUES (?1, ?2, 1, ?3)",
@@ -414,92 +517,109 @@ impl Engine {
                 )?;
             }
         }
+        Ok(())
+    }
 
-        // Instance id, persisted once.
-        let instance_id = match Self::get_setting(&conn, "instance_id")? {
-            Some(v) => v,
-            None => {
-                let id = crypto::new_uuid();
-                Self::set_setting(&conn, "instance_id", &id)?;
-                id
+    /// Docker adapter #35: whether the strict write gate is on.
+    pub fn is_gated(&self) -> bool {
+        self.gate.lock().map(|g| g.is_gated()).unwrap_or(true)
+    }
+
+    pub fn is_docker_mode(&self) -> bool {
+        self.gate.lock().map(|g| g.is_docker()).unwrap_or(false)
+    }
+
+    pub fn gate_state(&self) -> crate::docker_gate::GateState {
+        self.gate
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    pub fn note_denied_write(&self) {
+        self.denied_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn denied_write_count(&self) -> u64 {
+        self.denied_writes.load(Ordering::SeqCst)
+    }
+
+    /// Record an RPC-socket bind failure (approval/maintenance
+    /// unavailable; health reports the cause, D9 item 3a).
+    pub fn set_socket_error(&self, error: Option<String>) {
+        if let Ok(mut gate) = self.gate.lock() {
+            gate.socket_error = error;
+        }
+    }
+
+    /// Gate-state recheck on dispatch (D9 items 1–2). Transitions
+    /// into gated set maintenance mode; transitions out of gated
+    /// (only on terminal triple consistency, enforced inside
+    /// `docker_gate::recheck`) clear it and run the deferred
+    /// startup pass exactly once. Ordinary-serving unclean
+    /// shutdown self-heals here/at startup: a normal adopted
+    /// deployment that crashes restarts triple-consistent ungated
+    /// and the deferred pass (restart recovery) runs then — no
+    /// gate is ever invented by a crash (Qwen observation 2).
+    pub fn recheck_gate(&self) {
+        let previous = self.gate_state();
+        if !previous.is_docker() {
+            return;
+        }
+        let db = crate::docker_gate::db_evidence_from_conn(&self.conn);
+        let next = crate::docker_gate::recheck(&previous, &self.data_dir, db);
+        let was_gated = previous.is_gated();
+        let now_gated = next.is_gated();
+        if let Ok(mut gate) = self.gate.lock() {
+            *gate = next;
+        }
+        crate::docker_gate::set_thread_gate(now_gated);
+        if now_gated && !was_gated {
+            self.set_maintenance_mode(true);
+            self.startup_deferred.store(true, Ordering::SeqCst);
+        }
+        if was_gated && !now_gated {
+            if std::env::var("MOLECULE_START_MAINTENANCE")
+                .map(|v| v != "1")
+                .unwrap_or(true)
+            {
+                self.set_maintenance_mode(false);
             }
-        };
+            if self.startup_deferred.swap(false, Ordering::SeqCst) {
+                if let Err(e) = self.run_deferred_startup() {
+                    // Deferred startup failed: fail closed gated
+                    // again rather than serve half-recovered.
+                    self.startup_deferred.store(true, Ordering::SeqCst);
+                    self.set_maintenance_mode(true);
+                    crate::docker_gate::set_thread_gate(true);
+                    if let Ok(mut gate) = self.gate.lock() {
+                        gate.decision = crate::docker_gate::GateDecision::GatedInconsistent;
+                        gate.reasons.push(format!(
+                            "deferred startup pass failed after ungating: {e}; re-gated fail-closed"
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
-        // Automation Studio Phase 2 W4 (OD-14, Gate 1 doc D §6.1):
-        // mint this process's owner token fresh at every open, before
-        // restart recovery runs (recovery claims instances with it).
-        // Persisted to settings, replacing any previous owner's
-        // token; the in-memory value is what fencing uses. A crashed
-        // process's token is abandoned; its leases expire after at
-        // most 300 s and the next recovery reclaims them.
-        let owner_token = crypto::new_uuid();
-        Self::set_setting(&conn, "owner_token", &owner_token)?;
-
-        // Step 14 restart recovery: non-terminal workflow instances
-        // resume after a restart — stale step leases expire, the
-        // per-instance recovery event is emitted
-        // (`resumed_after_restart` for this startup pass;
-        // maintenance / on-demand passes emit
-        // `molecule.workflow.recovered` — W8, Gate 1 doc D §7), and
-        // uncertain steps are marked for state-check
-        // before any retry (never a blind re-execute). Runs after
-        // migrations (the workflow tables exist) and after the
-        // instance id is known (recovery events carry it). A
-        // recovery failure aborts startup: a half-recovered
-        // workflow store must not serve requests.
-        crate::workflow::restart_recovery(&conn, &instance_id, &owner_token, "startup")
-            .map_err(EngineError::Api)?;
-
-        // Data-encryption key: OS credential store first, key-file fallback.
-        let (dek, secret_store, secret_store_detail) = Self::load_dek(data_dir)?;
-
-        // Dummy Argon2 hash so unknown-user logins cost the same as a
-        // wrong-password login (no account-enumeration timing leak).
-        let dummy_hash = crypto::hash_password("molecule-dummy-unknown-user-password")?;
-
-        // Step 16: evidence orphan sweep (best-effort, never aborts
-        // startup): files under the evidence dir with no row, older
-        // than 24 h, are deleted and audited as a count.
-        crate::relay::orphan_sweep(&conn, data_dir);
-
-        // Issue #21: prune a stale local-worker `relays` row left by
-        // a previous engine process (best-effort, never aborts
-        // startup) — the worker is a child of the engine process,
-        // so a surviving row can only describe a dead launch.
-        crate::relay::prune_stale_local_node_row(&conn);
-
-        let engine = Self {
-            conn,
-            dek,
-            secret_store,
-            secret_store_detail,
-            data_dir: data_dir.to_path_buf(),
-            instance_id,
-            owner_token,
-            // W6 (OD-18): no token until `main` reads fd 3 (or the
-            // engine was started without it — manual launch, tests).
-            maintenance_token: None,
-            // Self-update (issue #35, Q2): a candidate engine is
-            // spawned in maintenance mode by the supervisor
-            // (`MOLECULE_START_MAINTENANCE=1`) so it cannot accept
-            // new work until it is promoted; a normal launch starts
-            // with maintenance mode off.
-            maintenance_mode: AtomicBool::new(
-                std::env::var("MOLECULE_START_MAINTENANCE")
-                    .map(|v| v == "1")
-                    .unwrap_or(false),
-            ),
-            schema_version,
-            migrations_applied,
-            relay: Mutex::new(crate::relay::RelaySupervisor::new()),
-            vault: crate::vault::placeholder(),
-            dummy_hash,
-        };
-        // Vault startup reconciliation runs before any request is
-        // served: KEK loading, reservation reconciliation, envelope
-        // migration, binding migration, audit replay/reconciliation.
-        crate::vault::startup(&engine);
-        Ok(engine)
+    fn run_deferred_startup(&self) -> Result<(), EngineError> {
+        Self::seed_builtin_roles(&self.conn)?;
+        if Self::get_setting(&self.conn, "instance_id")?.is_none() {
+            Self::set_setting(&self.conn, "instance_id", &self.instance_id)?;
+        }
+        Self::set_setting(&self.conn, "owner_token", &self.owner_token)?;
+        crate::workflow::restart_recovery(
+            &self.conn,
+            &self.instance_id,
+            &self.owner_token,
+            "startup",
+        )
+        .map_err(EngineError::Api)?;
+        crate::relay::orphan_sweep(&self.conn, &self.data_dir);
+        crate::relay::prune_stale_local_node_row(&self.conn);
+        crate::vault::startup(self);
+        Ok(())
     }
 
     /// Self-update (issue #35, Q2): enter or leave maintenance
@@ -538,32 +658,44 @@ impl Engine {
     /// (there is no DEK rotation / escrow — D-17, known limitation).
     /// A valid key file whose mode drifted from 0600 is repaired in
     /// place and the repair is reported in the health detail.
+    #[allow(clippy::type_complexity)]
     fn load_dek(
         data_dir: &Path,
-    ) -> Result<(Zeroizing<[u8; 32]>, SecretStoreState, String), EngineError> {
+        gated: bool,
+        docker: bool,
+    ) -> Result<(Zeroizing<[u8; 32]>, SecretStoreState, String, bool), EngineError> {
         let key_file = data_dir.join("dek.key");
-        // 1. Try the OS credential store.
-        if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
-            if let Ok(stored) = entry.get_password() {
-                match data_encoding::HEXLOWER.decode(stored.trim().as_bytes()) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        return Ok((
-                            Zeroizing::new(key),
-                            SecretStoreState::Running,
-                            "Data-encryption key held in the OS credential store.".to_string(),
-                        ));
-                    }
-                    _ => {
-                        return Err(EngineError::Crypto(
+        // Docker mode: the DEK lives in the data volume only; the
+        // OS credential store is never consulted or written (it
+        // would not survive container recreation and is not part
+        // of the deployment's durable state).
+        // 1. Try the OS credential store (Electron mode only).
+        if !docker {
+            if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
+                if let Ok(stored) = entry.get_password() {
+                    match data_encoding::HEXLOWER.decode(stored.trim().as_bytes()) {
+                        Ok(bytes) if bytes.len() == 32 => {
+                            let mut key = [0u8; 32];
+                            key.copy_from_slice(&bytes);
+                            return Ok((
+                                Zeroizing::new(key),
+                                SecretStoreState::Running,
+                                "Data-encryption key held in the OS credential store.".to_string(),
+                                false,
+                            ));
+                        }
+                        _ => {
+                            return Err(EngineError::Crypto(
                             "Stored data-encryption key in the OS credential store is corrupt (not 32-byte hex). Refusing to mint a replacement key: re-keying would destroy access to all encrypted secrets. Restore the keyring entry 'molecule / data-encryption-key' from backup, or delete it only if you accept losing encrypted secrets.".to_string(),
                         ));
+                        }
                     }
                 }
             }
         }
-        // 2. Existing key file (created by an earlier fallback run).
+        // 2. Existing key file (created by an earlier fallback run,
+        // or the Docker data-volume key). Read-only while gated:
+        // a drifted mode is reported, not repaired, while gated.
         if key_file.exists() {
             let hex = std::fs::read_to_string(&key_file).map_err(|e| {
                 EngineError::Crypto(format!(
@@ -591,7 +723,8 @@ impl Engine {
             {
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(meta) = std::fs::metadata(&key_file) {
-                    if meta.permissions().mode() & 0o777 != 0o600
+                    if !gated
+                        && meta.permissions().mode() & 0o777 != 0o600
                         && std::fs::set_permissions(
                             &key_file,
                             std::fs::Permissions::from_mode(0o600),
@@ -606,28 +739,44 @@ impl Engine {
                 Zeroizing::new(key),
                 SecretStoreState::DegradedFallback,
                 detail,
+                false,
             ));
         }
-        // 3. Fresh key: try to store it in the OS credential store first.
+        // 3. No key material exists. While gated, creating a DEK
+        // is forbidden (D6): run on an ephemeral in-memory key so
+        // status/health can report the cause; nothing persists.
+        if gated {
+            let ephemeral: [u8; 32] = rand::rng().random();
+            return Ok((
+                Zeroizing::new(ephemeral),
+                SecretStoreState::DegradedFallback,
+                "No data-encryption key exists and the engine is gated for a self-update: refusing to create key material while gated. Encrypted secrets are unreadable until the gate clears and a key is provisioned.".to_string(),
+                true,
+            ));
+        }
+        // Fresh key: OS credential store first (Electron only).
         let fresh: [u8; 32] = rand::rng().random();
         let hex = data_encoding::HEXLOWER.encode(&fresh);
-        if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
-            if entry.set_password(&hex).is_ok() {
-                // Verify it round-trips before trusting it.
-                if entry
-                    .get_password()
-                    .map(|v| v.trim() == hex)
-                    .unwrap_or(false)
-                {
-                    return Ok((
-                        Zeroizing::new(fresh),
-                        SecretStoreState::Running,
-                        "Data-encryption key held in the OS credential store.".to_string(),
-                    ));
+        if !docker {
+            if let Ok(entry) = keyring::Entry::new("molecule", "data-encryption-key") {
+                if entry.set_password(&hex).is_ok() {
+                    // Verify it round-trips before trusting it.
+                    if entry
+                        .get_password()
+                        .map(|v| v.trim() == hex)
+                        .unwrap_or(false)
+                    {
+                        return Ok((
+                            Zeroizing::new(fresh),
+                            SecretStoreState::Running,
+                            "Data-encryption key held in the OS credential store.".to_string(),
+                            false,
+                        ));
+                    }
                 }
             }
         }
-        // 4. Fallback: key file, 0600.
+        // 4. Key file, 0600 (Docker data volume / Electron fallback).
         std::fs::write(&key_file, &hex).map_err(EngineError::Io)?;
         #[cfg(unix)]
         {
@@ -638,7 +787,8 @@ impl Engine {
         Ok((
             Zeroizing::new(fresh),
             SecretStoreState::DegradedFallback,
-            "OS credential store unavailable (no libsecret/dbus secret service on this host); data-encryption key held in a 0600 key file under the data directory.".to_string(),
+            "Data-encryption key held in a 0600 key file under the data directory.".to_string(),
+            false,
         ))
     }
 
@@ -656,6 +806,16 @@ impl Engine {
     }
 
     pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), EngineError> {
+        // Docker adapter #35 (D6): persistence-helper write gate.
+        // While gated only update-class keys (signed sequence,
+        // reconstruction idempotency) may be written.
+        if crate::docker_gate::thread_gate_active()
+            && !crate::docker_gate::setting_allowed_while_gated(key)
+        {
+            return Err(EngineError::Api(ApiError::maintenance_mode(format!(
+                "Settings write '{key}' refused while the engine is gated for a self-update"
+            ))));
+        }
         conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -676,6 +836,22 @@ impl Engine {
 
     // ----- audit (append-only, SHA-256 hash chain) -----
 
+    /// The one audit hash algorithm (reused by reconstruction,
+    /// D9 item 7 — no second implementation).
+    pub fn audit_hash(
+        actor: &str,
+        action: &str,
+        resource: &str,
+        timestamp: &str,
+        result: &str,
+        reason: &str,
+        prev_hash: &str,
+    ) -> String {
+        crypto::sha256_hex(&format!(
+            "{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}"
+        ))
+    }
+
     pub fn audit(
         &self,
         actor: &str,
@@ -684,6 +860,16 @@ impl Engine {
         result: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
+        // Docker adapter #35 (D6): while gated, only
+        // `system:update` update/recovery audit rows may be
+        // written. Denied ordinary audit is counted in memory,
+        // never a DB row.
+        if self.is_gated() && actor != crate::update::UPDATE_ACTOR_ID {
+            self.note_denied_write();
+            return Err(EngineError::Api(ApiError::maintenance_mode(
+                "Audit write refused while the engine is gated for a self-update",
+            )));
+        }
         // BLOCKER-2 (Automation Studio Phase 1): fail-closed validation
         // boundary. Hash-chained rows must never carry credentials and
         // must never be rewritten, so unsafe content is REJECTED here,
@@ -702,9 +888,9 @@ impl Engine {
             .optional()?
             .unwrap_or_else(|| "GENESIS".to_string());
         let timestamp = now_str();
-        let canonical =
-            format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
-        let hash = crypto::sha256_hex(&canonical);
+        let hash = Self::audit_hash(
+            actor, action, resource, &timestamp, result, reason, &prev_hash,
+        );
         self.conn.execute(
             "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![crypto::new_uuid(), actor, action, resource, timestamp, result, reason, prev_hash, hash],
@@ -737,9 +923,10 @@ impl Engine {
             if prev_hash != prev {
                 return Ok((false, checked, Some(id)));
             }
-            let canonical =
-                format!("{actor}|{action}|{resource}|{timestamp}|{result}|{reason}|{prev_hash}");
-            if crypto::sha256_hex(&canonical) != hash {
+            if Self::audit_hash(
+                &actor, &action, &resource, &timestamp, &result, &reason, &prev_hash,
+            ) != hash
+            {
                 return Ok((false, checked, Some(id)));
             }
             prev = hash;
@@ -950,24 +1137,31 @@ impl Engine {
         let now_dt = now();
         if let Some(exp) = parse_time(&expires_at) {
             if now_dt > exp {
-                let _ = self.revoke_session_by_id(&id);
+                if !self.is_gated() {
+                    let _ = self.revoke_session_by_id(&id);
+                }
                 return Err(ApiError::new(ErrorCode::SessionExpired, "Session expired"));
             }
         }
         if let Some(last) = parse_time(&last_activity) {
             if now_dt - last > Duration::minutes(policy.session_idle_minutes) {
-                let _ = self.revoke_session_by_id(&id);
+                if !self.is_gated() {
+                    let _ = self.revoke_session_by_id(&id);
+                }
                 return Err(ApiError::new(
                     ErrorCode::SessionExpired,
                     "Session expired due to inactivity",
                 ));
             }
         }
-        // Refresh activity.
-        let _ = self.conn.execute(
-            "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
-            params![now_str(), id],
-        );
+        // Refresh activity — suppressed while gated (D6: reads,
+        // including auth.me, execute without the touch).
+        if !self.is_gated() {
+            let _ = self.conn.execute(
+                "UPDATE sessions SET last_activity_at = ?1 WHERE id = ?2",
+                params![now_str(), id],
+            );
+        }
         let user = self
             .get_user(&username)
             .map_err(ApiError::from)?
@@ -1034,6 +1228,11 @@ impl Engine {
     }
 
     fn record_denial(&self, actor: &str, resource: &str, reason: &str) {
+        if self.is_gated() {
+            // Denied while gated: counted in memory, no DB row.
+            self.note_denied_write();
+            return;
+        }
         let _ = self.conn.execute(
             "INSERT INTO access_decisions(id, actor, resource, decision, reason, timestamp) VALUES (?1, ?2, ?3, 'denied', ?4, ?5)",
             params![crypto::new_uuid(), actor, resource, reason, now_str()],

@@ -193,490 +193,494 @@ fn default_service_config(service: &str) -> Value {
     }
 }
 
+/// Every known RPC method. The Docker-adapter write gate
+/// (`crate::docker_gate`) classifies each of these explicitly;
+/// a completeness test fails if one is unclassified (D9 item 2).
+pub const KNOWN_METHODS: &[&str] = &[
+    "app.ping",
+    "app.getStatus",
+    "health.list",
+    "auth.setupFirstAdmin",
+    "auth.login",
+    "auth.mfaChallenge",
+    "auth.logout",
+    "auth.changePassword",
+    "auth.setupMfa",
+    "auth.verifyMfaSetup",
+    "auth.regenerateRecoveryCodes",
+    "auth.me",
+    "auth.adminResetPassword",
+    "auth.adminResetMfa",
+    "users.list",
+    "users.create",
+    "users.update",
+    "users.delete",
+    "users.suspend",
+    "users.reactivate",
+    "users.revokeSessions",
+    "roles.list",
+    "roles.create",
+    "roles.update",
+    "roles.delete",
+    "sessions.list",
+    "sessions.revoke",
+    "sessions.revokeAll",
+    "audit.list",
+    "audit.verifyChain",
+    "policies.getAuth",
+    "policies.setAuth",
+    "aaa.policies.list",
+    "aaa.policies.create",
+    "aaa.policies.update",
+    "aaa.approvals.list",
+    "aaa.approvals.request",
+    "aaa.approvals.approve",
+    "aaa.approvals.reject",
+    "aaa.tacacs.getConfig",
+    "aaa.tacacs.setConfig",
+    "aaa.tacacs.listClients",
+    "aaa.tacacs.addClient",
+    "aaa.tacacs.updateClient",
+    "aaa.tacacs.disableClient",
+    "aaa.tacacs.rotateClientSecret",
+    "aaa.tacacs.listAccounting",
+    "aaa.radius.getConfig",
+    "aaa.radius.setConfig",
+    "aaa.radius.listClients",
+    "aaa.radius.addClient",
+    "aaa.radius.updateClient",
+    "aaa.radius.disableClient",
+    "aaa.radius.rotateClientSecret",
+    "aaa.radius.listAccounting",
+    "aaa.groups.list",
+    "aaa.groups.create",
+    "aaa.groups.update",
+    "aaa.groups.delete",
+    "aaa.accounting.list",
+    "aaa.accessDecisions.list",
+    "aaa.securityEvents.list",
+    "aaa.securityEvents.acknowledge",
+    "aaa.secrets.list",
+    "aaa.secrets.create",
+    "aaa.secrets.rotate",
+    "aaa.secrets.delete",
+    "settings.get",
+    "settings.set",
+    "itsm.incident.list",
+    "itsm.incident.get",
+    "itsm.incident.create",
+    "itsm.incident.update",
+    "itsm.incident.transition",
+    "itsm.incident.assign",
+    "itsm.incident.escalate",
+    "itsm.incident.resolve",
+    "itsm.incident.close",
+    "itsm.incident.reopen",
+    "itsm.incident.cancel",
+    "itsm.incident.declareMajor",
+    "itsm.incident.clearMajor",
+    "itsm.incident.addComment",
+    "itsm.incident.addWorkNote",
+    "itsm.incident.addWatcher",
+    "itsm.incident.removeWatcher",
+    "itsm.incident.addAttachment",
+    "itsm.incident.listActivities",
+    "itsm.incident.listAttachments",
+    "itsm.incident.addLink",
+    "itsm.incident.removeLink",
+    "itsm.incident.setCustomFieldValue",
+    "itsm.incident.delete",
+    "itsm.customField.listDefinitions",
+    "itsm.customField.createDefinition",
+    "itsm.customField.updateDefinition",
+    "itsm.customField.deprecateDefinition",
+    "itsm.customField.migrateValues",
+    "itsm.outbox.status",
+    "itsm.outbox.list",
+    "itsm.outbox.dispatch",
+    "itsm.outbox.retry",
+    "itsm.outbox.discard",
+    "itsm.outbox.replay",
+    "events.list",
+    "events.get",
+    "events.schema.list",
+    "events.schema.get",
+    "events.dlq.list",
+    "events.rules.list",
+    "events.rules.get",
+    "events.rules.create",
+    "events.rules.update",
+    "events.rules.enable",
+    "events.rules.disable",
+    "events.rules.test",
+    "events.kafka.status",
+    "events.kafka.configure",
+    "workflow.definition.create",
+    "workflow.definition.update",
+    "workflow.definition.list",
+    "workflow.definition.get",
+    "workflow.definition.enable",
+    "workflow.definition.disable",
+    "workflow.catalog.get",
+    "workflow.start",
+    "workflow.signal",
+    "workflow.cancel",
+    "workflow.describe",
+    "workflow.getInstance",
+    "workflow.listInstances",
+    "workflow.advance",
+    "workflow.processTimers",
+    "workflow.checkStep",
+    "workflow.recover",
+    "workflow.reconcile",
+    "workflow.resume_compensation",
+    "workflow.releaseRelaySlot",
+    "workflow.abandon_compensation",
+    "update.check",
+    "update.prepare",
+    "update.status",
+    "update.set_stage",
+    "update.begin_maintenance",
+    "update.handover",
+    "update.health",
+    "update.rollback_decision",
+    "update.record_outcome",
+    "update.reconstruct",
+    "search.query",
+    "search.status",
+    "search.reindex",
+    "search.reconcile",
+    "search.mappings.list",
+    "search.mappings.update",
+    "search.elasticsearch.configure",
+    "search.elasticsearch.getConfig",
+    "search.elasticsearch.disable",
+    "search.elasticsearch.probe",
+    "search.elasticsearch.rebuild",
+    "search.elasticsearch.reconcile",
+    "itsm.change.list",
+    "itsm.change.get",
+    "itsm.change.create",
+    "itsm.change.createFromIncident",
+    "itsm.change.update",
+    "itsm.change.transition",
+    "itsm.change.requestApproval",
+    "itsm.change.decideApproval",
+    "itsm.change.revokeApproval",
+    "itsm.change.schedule",
+    "itsm.change.checkConflicts",
+    "itsm.change.startPrecheck",
+    "itsm.change.completePrecheck",
+    "itsm.change.recordBackup",
+    "itsm.change.dryRun",
+    "itsm.change.execute",
+    "itsm.change.recordExecution",
+    "itsm.change.rollback",
+    "itsm.change.verify",
+    "itsm.change.close",
+    "itsm.change.cancel",
+    "itsm.change.addComment",
+    "itsm.change.addWorkNote",
+    "itsm.change.addLink",
+    "itsm.change.removeLink",
+    "itsm.change.addAttachment",
+    "itsm.change.listAttachments",
+    "itsm.change.setCustomFieldValue",
+    "itsm.change.listActivities",
+    "itsm.change.listCalendar",
+    "itsm.change.addCalendarEntry",
+    "itsm.change.createTemplate",
+    "itsm.change.listTemplates",
+    "itsm.change.getTemplate",
+    "itsm.change.deactivateTemplate",
+    "itsm.change.delete",
+    "itsm.approval.list",
+    "itsm.approval.get",
+    "itsm.approval.decide",
+    "itsm.approval.revoke",
+    "itsm.problem.list",
+    "itsm.problem.get",
+    "itsm.problem.create",
+    "itsm.problem.createFromIncidents",
+    "itsm.problem.update",
+    "itsm.problem.transition",
+    "itsm.problem.resolve",
+    "itsm.problem.close",
+    "itsm.problem.reopen",
+    "itsm.problem.cancel",
+    "itsm.problem.assign",
+    "itsm.problem.recordRootCause",
+    "itsm.problem.markKnownError",
+    "itsm.problem.addWorkaround",
+    "itsm.problem.linkIncident",
+    "itsm.problem.unlinkIncident",
+    "itsm.problem.recurrence",
+    "itsm.problem.addActionItem",
+    "itsm.problem.updateActionItem",
+    "itsm.problem.addEvidence",
+    "itsm.problem.linkChange",
+    "itsm.problem.addComment",
+    "itsm.problem.listActivities",
+    "itsm.problem.delete",
+    "itsm.problem.createKnowledgeDraft",
+    "itsm.request.list",
+    "itsm.request.get",
+    "itsm.request.create",
+    "itsm.request.transition",
+    "itsm.request.triage",
+    "itsm.request.requestApproval",
+    "itsm.request.decideApproval",
+    "itsm.request.startFulfilment",
+    "itsm.request.updateTask",
+    "itsm.request.fulfil",
+    "itsm.request.close",
+    "itsm.request.reopen",
+    "itsm.request.cancel",
+    "itsm.request.addComment",
+    "itsm.request.addAttachment",
+    "itsm.request.listAttachments",
+    "itsm.request.listActivities",
+    "itsm.request.delete",
+    "itsm.request.createChange",
+    "itsm.catalog.list",
+    "itsm.catalog.get",
+    "itsm.catalog.listCategories",
+    "itsm.catalog.create",
+    "itsm.catalog.update",
+    "itsm.catalog.deactivate",
+    "itsm.catalog.activate",
+    "itsm.catalog.order",
+    "itsm.cmdb.listClasses",
+    "itsm.cmdb.getClass",
+    "itsm.cmdb.createClass",
+    "itsm.cmdb.listCis",
+    "itsm.cmdb.getCi",
+    "itsm.cmdb.createCi",
+    "itsm.cmdb.updateCi",
+    "itsm.cmdb.transitionCi",
+    "itsm.cmdb.deleteCi",
+    "itsm.cmdb.addRelationship",
+    "itsm.cmdb.removeRelationship",
+    "itsm.cmdb.listRelationships",
+    "itsm.cmdb.topology",
+    "itsm.cmdb.blastRadius",
+    "itsm.cmdb.findDuplicates",
+    "itsm.cmdb.mergeCis",
+    "itsm.cmdb.reconcileCandidate",
+    "itsm.cmdb.listReconConflicts",
+    "itsm.cmdb.resolveReconConflict",
+    "itsm.cmdb.setCustomFieldValue",
+    "itsm.sla.listPolicies",
+    "itsm.sla.getPolicy",
+    "itsm.sla.createPolicy",
+    "itsm.sla.updatePolicy",
+    "itsm.sla.deactivatePolicy",
+    "itsm.sla.listCalendars",
+    "itsm.sla.getCalendar",
+    "itsm.sla.createCalendar",
+    "itsm.sla.updateCalendar",
+    "itsm.sla.evaluate",
+    "itsm.sla.pause",
+    "itsm.sla.resume",
+    "itsm.sla.listEvaluations",
+    "itsm.knowledge.list",
+    "itsm.knowledge.get",
+    "itsm.knowledge.create",
+    "itsm.knowledge.update",
+    "itsm.knowledge.submitForReview",
+    "itsm.knowledge.publish",
+    "itsm.knowledge.requestApproval",
+    "itsm.knowledge.archive",
+    "itsm.knowledge.expire",
+    "itsm.knowledge.addFeedback",
+    "itsm.knowledge.linkRecord",
+    "itsm.knowledge.listRevisions",
+    "itsm.knowledge.delete",
+    "integration.adapters.list",
+    "integration.adapter.profile",
+    "integration.adapter.defaultMapping",
+    "integration.instance.create",
+    "integration.instance.list",
+    "integration.instance.get",
+    "integration.instance.update",
+    "integration.instance.delete",
+    "integration.instance.testConnection",
+    "integration.capabilities.list",
+    "integration.capabilities.discover",
+    "integration.mapping.create",
+    "integration.mapping.list",
+    "integration.mapping.get",
+    "integration.mapping.activate",
+    "integration.mapping.validate",
+    "integration.sync.run",
+    "integration.sync.listRuns",
+    "integration.sync.getRun",
+    "integration.review.list",
+    "integration.review.resolve",
+    "integration.correlation.list",
+    "integration.correlation.link",
+    "integration.snapshot.get",
+    "integration.generic.importOpenApi",
+    "integration.generic.listDefinitions",
+    "integration.generic.getDefinition",
+    "integration.generic.testConnection",
+    "integration.generic.dryRun",
+    "integration.health.list",
+    "intel.status",
+    "intel.provider.list",
+    "intel.provider.health",
+    "intel.features.extract",
+    "intel.decision.request",
+    "intel.decision.list",
+    "intel.decision.get",
+    "intel.feedback.record",
+    "intel.feedback.list",
+    "intel.model.list",
+    "intel.model.get",
+    "intel.model.register",
+    "intel.model.approve",
+    "intel.model.activate",
+    "intel.model.deprecate",
+    "intel.model.quarantine",
+    "intel.model.rollback",
+    "intel.dataset.create",
+    "intel.dataset.list",
+    "intel.dataset.get",
+    "intel.dataset.addRow",
+    "intel.dataset.quarantine",
+    "intel.dataset.unquarantine",
+    "intel.evaluation.run",
+    "intel.evaluation.list",
+    "intel.evaluation.get",
+    "intel.prototype.status",
+    "intel.prototype.checkpoint.register",
+    "intel.prototype.checkpoint.list",
+    "intel.prototype.checkpoint.get",
+    "intel.prototype.run",
+    "intel.prototype.run.list",
+    "intel.prototype.run.get",
+    "intel.usecase.thresholds.get",
+    "intel.usecase.thresholds.set",
+    "intel.feedback.summary",
+    "intel.compare.run",
+    "intel.compare.list",
+    "intel.compare.get",
+    "intel.calibration.fit",
+    "intel.calibration.list",
+    "intel.calibration.get",
+    "intel.changerisk.gate",
+    "intel.changerisk.gate.list",
+    "intel.changerisk.gate.get",
+    "relay.health",
+    "relay.job.submit",
+    "relay.job.get",
+    "relay.job.list",
+    "relay.job.cancel",
+    "relay.group.create",
+    "relay.group.list",
+    "relay.group.get",
+    "relay.group.addMember",
+    "relay.group.removeMember",
+    "relay.group.suspend",
+    "relay.group.revoke",
+    "relay.node.register",
+    "relay.node.list",
+    "relay.node.get",
+    "relay.node.suspend",
+    "relay.node.revoke",
+    "relay.hostkey.trust",
+    "relay.hostkey.list",
+    "relay.hostkey.rotate",
+    "relay.evidence.list",
+    "relay.evidence.get",
+    "relay.evidence.getChunk",
+    "relay.evidence.delete",
+    "relay.endpoint.create",
+    "relay.endpoint.list",
+    "relay.endpoint.get",
+    "relay.endpoint.update",
+    "relay.endpoint.retire",
+    "relay.device.setPlatformFacts",
+    "relay.device.getPlatformFacts",
+    "relay.device.setCredential",
+    "relay.device.listCredentials",
+    "relay.device.revokeCredential",
+    "relay.device.rotateCredential",
+    "relay.device.compareBaseline",
+    "relay.platform.listCapabilities",
+    "relay.platform.setCapability",
+    "checks.pack.create",
+    "checks.pack.get",
+    "checks.pack.list",
+    "checks.pack.update",
+    "checks.pack.publish",
+    "checks.pack.retire",
+    "checks.pack.test",
+    "checks.precheck.run",
+    "checks.run.get",
+    "checks.run.list",
+    "textfsm.template.create",
+    "textfsm.template.get",
+    "textfsm.template.list",
+    "textfsm.template.update",
+    "textfsm.template.publish",
+    "textfsm.template.retire",
+    "textfsm.template.validate",
+    "textfsm.template.testParse",
+    "textfsm.coverage",
+    "vault.status",
+    "vault.secrets.list",
+    "vault.secrets.create",
+    "vault.secrets.rotate",
+    "vault.secrets.revoke",
+    "vault.secrets.unrevoke",
+    "vault.secrets.delete",
+    "vault.bindings.list",
+    "vault.bindings.bind",
+    "vault.bindings.unbind",
+    "vault.testSecret",
+    "vault.kek.rotate",
+    "vault.kek.abortRotation",
+    "vault.degraded.acknowledge",
+    "vault.degraded.revokeAcknowledgement",
+    "vault.promote",
+    "vault.audit.list",
+    "vault.audit.openAttempts",
+    "vault.audit.recover",
+    "vault.migration.status",
+    "vault.migration.run",
+    "vault.migration.reset",
+    "vault.destruction.cleanup",
+    "vault.restore.reconcile",
+    "vault.checkpoint",
+    "vault.reservation.reserve",
+    "vault.config.set",
+    "vault.leases.list",
+];
+
 pub fn is_known_method(method: &str) -> bool {
-    matches!(
-        method,
-        "app.ping"
-            | "app.getStatus"
-            | "health.list"
-            | "auth.setupFirstAdmin"
-            | "auth.login"
-            | "auth.mfaChallenge"
-            | "auth.logout"
-            | "auth.changePassword"
-            | "auth.setupMfa"
-            | "auth.verifyMfaSetup"
-            | "auth.regenerateRecoveryCodes"
-            | "auth.me"
-            | "auth.adminResetPassword"
-            | "auth.adminResetMfa"
-            | "users.list"
-            | "users.create"
-            | "users.update"
-            | "users.delete"
-            | "users.suspend"
-            | "users.reactivate"
-            | "users.revokeSessions"
-            | "roles.list"
-            | "roles.create"
-            | "roles.update"
-            | "roles.delete"
-            | "sessions.list"
-            | "sessions.revoke"
-            | "sessions.revokeAll"
-            | "audit.list"
-            | "audit.verifyChain"
-            | "policies.getAuth"
-            | "policies.setAuth"
-            | "aaa.policies.list"
-            | "aaa.policies.create"
-            | "aaa.policies.update"
-            | "aaa.approvals.list"
-            | "aaa.approvals.request"
-            | "aaa.approvals.approve"
-            | "aaa.approvals.reject"
-            | "aaa.tacacs.getConfig"
-            | "aaa.tacacs.setConfig"
-            | "aaa.tacacs.listClients"
-            | "aaa.tacacs.addClient"
-            | "aaa.tacacs.updateClient"
-            | "aaa.tacacs.disableClient"
-            | "aaa.tacacs.rotateClientSecret"
-            | "aaa.tacacs.listAccounting"
-            | "aaa.radius.getConfig"
-            | "aaa.radius.setConfig"
-            | "aaa.radius.listClients"
-            | "aaa.radius.addClient"
-            | "aaa.radius.updateClient"
-            | "aaa.radius.disableClient"
-            | "aaa.radius.rotateClientSecret"
-            | "aaa.radius.listAccounting"
-            | "aaa.groups.list"
-            | "aaa.groups.create"
-            | "aaa.groups.update"
-            | "aaa.groups.delete"
-            | "aaa.accounting.list"
-            | "aaa.accessDecisions.list"
-            | "aaa.securityEvents.list"
-            | "aaa.securityEvents.acknowledge"
-            | "aaa.secrets.list"
-            | "aaa.secrets.create"
-            | "aaa.secrets.rotate"
-            | "aaa.secrets.delete"
-            | "vault.status"
-            | "vault.secrets.list"
-            | "vault.secrets.create"
-            | "vault.secrets.rotate"
-            | "vault.secrets.revoke"
-            | "vault.secrets.unrevoke"
-            | "vault.secrets.delete"
-            | "vault.bindings.list"
-            | "vault.bindings.bind"
-            | "vault.bindings.unbind"
-            | "vault.testSecret"
-            | "vault.kek.rotate"
-            | "vault.kek.abortRotation"
-            | "vault.degraded.acknowledge"
-            | "vault.degraded.revokeAcknowledgement"
-            | "vault.promote"
-            | "vault.audit.list"
-            | "vault.audit.openAttempts"
-            | "vault.audit.recover"
-            | "vault.migration.status"
-            | "vault.migration.run"
-            | "vault.migration.reset"
-            | "vault.destruction.cleanup"
-            | "vault.restore.reconcile"
-            | "vault.checkpoint"
-            | "vault.reservation.reserve"
-            | "vault.config.set"
-            | "vault.leases.list"
-            | "settings.get"
-            | "settings.set"
-            | "itsm.incident.list"
-            | "itsm.incident.get"
-            | "itsm.incident.create"
-            | "itsm.incident.update"
-            | "itsm.incident.transition"
-            | "itsm.incident.assign"
-            | "itsm.incident.escalate"
-            | "itsm.incident.resolve"
-            | "itsm.incident.close"
-            | "itsm.incident.reopen"
-            | "itsm.incident.cancel"
-            | "itsm.incident.declareMajor"
-            | "itsm.incident.clearMajor"
-            | "itsm.incident.addComment"
-            | "itsm.incident.addWorkNote"
-            | "itsm.incident.addWatcher"
-            | "itsm.incident.removeWatcher"
-            | "itsm.incident.addAttachment"
-            | "itsm.incident.listActivities"
-            | "itsm.incident.listAttachments"
-            | "itsm.incident.addLink"
-            | "itsm.incident.removeLink"
-            | "itsm.incident.setCustomFieldValue"
-            | "itsm.incident.delete"
-            | "itsm.customField.listDefinitions"
-            | "itsm.customField.createDefinition"
-            | "itsm.customField.updateDefinition"
-            | "itsm.customField.deprecateDefinition"
-            | "itsm.customField.migrateValues"
-            | "itsm.outbox.status"
-            | "itsm.outbox.list"
-            | "itsm.outbox.dispatch"
-            | "itsm.outbox.retry"
-            | "itsm.outbox.discard"
-            | "itsm.outbox.replay"
-            | "events.list"
-            | "events.get"
-            | "events.schema.list"
-            | "events.schema.get"
-            | "events.dlq.list"
-            | "events.rules.list"
-            | "events.rules.get"
-            | "events.rules.create"
-            | "events.rules.update"
-            | "events.rules.enable"
-            | "events.rules.disable"
-            | "events.rules.test"
-            | "events.kafka.status"
-            | "events.kafka.configure"
-            // ----- ITSM Step 14: workflow foundation -----
-            | "workflow.definition.create"
-            | "workflow.definition.update"
-            | "workflow.definition.list"
-            | "workflow.definition.get"
-            | "workflow.definition.enable"
-            | "workflow.definition.disable"
-            // ----- Automation Studio Phase 1 (issue #26): Rust-owned catalogue -----
-            | "workflow.catalog.get"
-            | "workflow.start"
-            | "workflow.signal"
-            | "workflow.cancel"
-            | "workflow.describe"
-            | "workflow.getInstance"
-            | "workflow.listInstances"
-            | "workflow.advance"
-            | "workflow.processTimers"
-            | "workflow.checkStep"
-            // Automation Studio Phase 2 W6 (OD-11/OD-16/OD-17):
-            // maintenance tick + Admin on-demand recovery.
-            | "workflow.recover"
-            // Automation Studio Phase 2 W7 (G2-OD-2/G2-OD-4/G2-OD-5,
-            // OD-12): reconciliation + compensation resume +
-            // Relay-slot release + compensation abandon.
-            | "workflow.reconcile"
-            | "workflow.resume_compensation"
-            | "workflow.releaseRelaySlot"
-            | "workflow.abandon_compensation"
-            // Self-update #35: staged self-update with exclusive
-            // engine handover and rollback (Admin-only, Q7).
-            | "update.check"
-            | "update.prepare"
-            | "update.status"
-            | "update.set_stage"
-            | "update.begin_maintenance"
-            | "update.handover"
-            | "update.health"
-            | "update.rollback_decision"
-            | "update.record_outcome"
-            | "search.query"
-            | "search.status"
-            | "search.reindex"
-            | "search.reconcile"
-            | "search.mappings.list"
-            | "search.mappings.update"
-            | "search.elasticsearch.configure"
-            | "search.elasticsearch.getConfig"
-            | "search.elasticsearch.disable"
-            | "search.elasticsearch.probe"
-            | "search.elasticsearch.rebuild"
-            | "search.elasticsearch.reconcile"
-            | "itsm.change.list"
-            | "itsm.change.get"
-            | "itsm.change.create"
-            | "itsm.change.createFromIncident"
-            | "itsm.change.update"
-            | "itsm.change.transition"
-            | "itsm.change.requestApproval"
-            | "itsm.change.decideApproval"
-            | "itsm.change.revokeApproval"
-            | "itsm.change.schedule"
-            | "itsm.change.checkConflicts"
-            | "itsm.change.startPrecheck"
-            | "itsm.change.completePrecheck"
-            | "itsm.change.recordBackup"
-            | "itsm.change.dryRun"
-            | "itsm.change.execute"
-            | "itsm.change.recordExecution"
-            | "itsm.change.rollback"
-            | "itsm.change.verify"
-            | "itsm.change.close"
-            | "itsm.change.cancel"
-            | "itsm.change.addComment"
-            | "itsm.change.addWorkNote"
-            | "itsm.change.addLink"
-            | "itsm.change.removeLink"
-            | "itsm.change.addAttachment"
-            | "itsm.change.listAttachments"
-            | "itsm.change.setCustomFieldValue"
-            | "itsm.change.listActivities"
-            | "itsm.change.listCalendar"
-            | "itsm.change.addCalendarEntry"
-            | "itsm.change.createTemplate"
-            | "itsm.change.listTemplates"
-            | "itsm.change.getTemplate"
-            | "itsm.change.deactivateTemplate"
-            | "itsm.change.delete"
-            // ----- ITSM Step 4: problems, requests, CMDB, catalog, SLA,
-            // knowledge (rust/src/itsm_step4.rs) -----
-            | "itsm.approval.list"
-            | "itsm.approval.get"
-            | "itsm.approval.decide"
-            | "itsm.approval.revoke"
-            | "itsm.problem.list"
-            | "itsm.problem.get"
-            | "itsm.problem.create"
-            | "itsm.problem.createFromIncidents"
-            | "itsm.problem.update"
-            | "itsm.problem.transition"
-            | "itsm.problem.resolve"
-            | "itsm.problem.close"
-            | "itsm.problem.reopen"
-            | "itsm.problem.cancel"
-            | "itsm.problem.assign"
-            | "itsm.problem.recordRootCause"
-            | "itsm.problem.markKnownError"
-            | "itsm.problem.addWorkaround"
-            | "itsm.problem.linkIncident"
-            | "itsm.problem.unlinkIncident"
-            | "itsm.problem.recurrence"
-            | "itsm.problem.addActionItem"
-            | "itsm.problem.updateActionItem"
-            | "itsm.problem.addEvidence"
-            | "itsm.problem.linkChange"
-            | "itsm.problem.addComment"
-            | "itsm.problem.listActivities"
-            | "itsm.problem.delete"
-            | "itsm.problem.createKnowledgeDraft"
-            | "itsm.request.list"
-            | "itsm.request.get"
-            | "itsm.request.create"
-            | "itsm.request.transition"
-            | "itsm.request.triage"
-            | "itsm.request.requestApproval"
-            | "itsm.request.decideApproval"
-            | "itsm.request.startFulfilment"
-            | "itsm.request.updateTask"
-            | "itsm.request.fulfil"
-            | "itsm.request.close"
-            | "itsm.request.reopen"
-            | "itsm.request.cancel"
-            | "itsm.request.addComment"
-            | "itsm.request.addAttachment"
-            | "itsm.request.listAttachments"
-            | "itsm.request.listActivities"
-            | "itsm.request.delete"
-            | "itsm.request.createChange"
-            | "itsm.catalog.list"
-            | "itsm.catalog.get"
-            | "itsm.catalog.listCategories"
-            | "itsm.catalog.create"
-            | "itsm.catalog.update"
-            | "itsm.catalog.deactivate"
-            | "itsm.catalog.activate"
-            | "itsm.catalog.order"
-            | "itsm.cmdb.listClasses"
-            | "itsm.cmdb.getClass"
-            | "itsm.cmdb.createClass"
-            | "itsm.cmdb.listCis"
-            | "itsm.cmdb.getCi"
-            | "itsm.cmdb.createCi"
-            | "itsm.cmdb.updateCi"
-            | "itsm.cmdb.transitionCi"
-            | "itsm.cmdb.deleteCi"
-            | "itsm.cmdb.addRelationship"
-            | "itsm.cmdb.removeRelationship"
-            | "itsm.cmdb.listRelationships"
-            | "itsm.cmdb.topology"
-            | "itsm.cmdb.blastRadius"
-            | "itsm.cmdb.findDuplicates"
-            | "itsm.cmdb.mergeCis"
-            | "itsm.cmdb.reconcileCandidate"
-            | "itsm.cmdb.listReconConflicts"
-            | "itsm.cmdb.resolveReconConflict"
-            | "itsm.cmdb.setCustomFieldValue"
-            | "itsm.sla.listPolicies"
-            | "itsm.sla.getPolicy"
-            | "itsm.sla.createPolicy"
-            | "itsm.sla.updatePolicy"
-            | "itsm.sla.deactivatePolicy"
-            | "itsm.sla.listCalendars"
-            | "itsm.sla.getCalendar"
-            | "itsm.sla.createCalendar"
-            | "itsm.sla.updateCalendar"
-            | "itsm.sla.evaluate"
-            | "itsm.sla.pause"
-            | "itsm.sla.resume"
-            | "itsm.sla.listEvaluations"
-            | "itsm.knowledge.list"
-            | "itsm.knowledge.get"
-            | "itsm.knowledge.create"
-            | "itsm.knowledge.update"
-            | "itsm.knowledge.submitForReview"
-            | "itsm.knowledge.publish"
-            | "itsm.knowledge.requestApproval"
-            | "itsm.knowledge.archive"
-            | "itsm.knowledge.expire"
-            | "itsm.knowledge.addFeedback"
-            | "itsm.knowledge.linkRecord"
-            | "itsm.knowledge.listRevisions"
-            | "itsm.knowledge.delete"
-            | "integration.adapters.list"
-            | "integration.adapter.profile"
-            | "integration.adapter.defaultMapping"
-            | "integration.instance.create"
-            | "integration.instance.list"
-            | "integration.instance.get"
-            | "integration.instance.update"
-            | "integration.instance.delete"
-            | "integration.instance.testConnection"
-            | "integration.capabilities.list"
-            | "integration.capabilities.discover"
-            | "integration.mapping.create"
-            | "integration.mapping.list"
-            | "integration.mapping.get"
-            | "integration.mapping.activate"
-            | "integration.mapping.validate"
-            | "integration.sync.run"
-            | "integration.sync.listRuns"
-            | "integration.sync.getRun"
-            | "integration.review.list"
-            | "integration.review.resolve"
-            | "integration.correlation.list"
-            | "integration.correlation.link"
-            | "integration.snapshot.get"
-            | "integration.generic.importOpenApi"
-            | "integration.generic.listDefinitions"
-            | "integration.generic.getDefinition"
-            | "integration.generic.testConnection"
-            | "integration.generic.dryRun"
-            | "integration.health.list"
-            // ----- ITSM Step 9: intelligence foundation
-            // (rust/src/itsm_step9.rs) -----
-            | "intel.status"
-            | "intel.provider.list"
-            | "intel.provider.health"
-            | "intel.features.extract"
-            | "intel.decision.request"
-            | "intel.decision.list"
-            | "intel.decision.get"
-            | "intel.feedback.record"
-            | "intel.feedback.list"
-            | "intel.model.list"
-            | "intel.model.get"
-            | "intel.model.register"
-            | "intel.model.approve"
-            | "intel.model.activate"
-            | "intel.model.deprecate"
-            | "intel.model.quarantine"
-            | "intel.model.rollback"
-            | "intel.dataset.create"
-            | "intel.dataset.list"
-            | "intel.dataset.get"
-            | "intel.dataset.addRow"
-            | "intel.dataset.quarantine"
-            | "intel.dataset.unquarantine"
-            | "intel.evaluation.run"
-            | "intel.evaluation.list"
-            | "intel.evaluation.get"
-            // ----- ITSM Step 10: Laya prototype (evaluation-only)
-            // (rust/src/itsm_step10.rs) -----
-            | "intel.prototype.status"
-            | "intel.prototype.checkpoint.register"
-            | "intel.prototype.checkpoint.list"
-            | "intel.prototype.checkpoint.get"
-            | "intel.prototype.run"
-            | "intel.prototype.run.list"
-            | "intel.prototype.run.get"
-            // ----- ITSM Step 12: advanced intelligence
-            // (rust/src/itsm_step12.rs) -----
-            | "intel.usecase.thresholds.get"
-            | "intel.usecase.thresholds.set"
-            | "intel.feedback.summary"
-            | "intel.compare.run"
-            | "intel.compare.list"
-            | "intel.compare.get"
-            | "intel.calibration.fit"
-            | "intel.calibration.list"
-            | "intel.calibration.get"
-            | "intel.changerisk.gate"
-            | "intel.changerisk.gate.list"
-            | "intel.changerisk.gate.get"
-            // ----- ITSM Step 16: local Relay (migration v18) -----
-            | "relay.health"
-            | "relay.job.submit"
-            | "relay.job.get"
-            | "relay.job.list"
-            | "relay.job.cancel"
-            | "relay.group.create"
-            | "relay.group.list"
-            | "relay.group.get"
-            | "relay.group.addMember"
-            | "relay.group.removeMember"
-            | "relay.group.suspend"
-            | "relay.group.revoke"
-            | "relay.node.register"
-            | "relay.node.list"
-            | "relay.node.get"
-            | "relay.node.suspend"
-            | "relay.node.revoke"
-            | "relay.hostkey.trust"
-            | "relay.hostkey.list"
-            | "relay.hostkey.rotate"
-            | "relay.evidence.list"
-            | "relay.evidence.get"
-            | "relay.evidence.getChunk"
-            | "relay.evidence.delete"
-            | "relay.endpoint.create"
-            | "relay.endpoint.list"
-            | "relay.endpoint.get"
-            | "relay.endpoint.update"
-            | "relay.endpoint.retire"
-            | "relay.device.setPlatformFacts"
-            | "relay.device.getPlatformFacts"
-            | "relay.device.setCredential"
-            | "relay.device.listCredentials"
-            | "relay.device.revokeCredential"
-            | "relay.device.rotateCredential"
-            | "relay.device.compareBaseline"
-            | "relay.platform.listCapabilities"
-            | "relay.platform.setCapability"
-            // ----- ITSM Step 17: pre/post check packs + TextFSM templates (migration v19) -----
-            | "checks.pack.create"
-            | "checks.pack.get"
-            | "checks.pack.list"
-            | "checks.pack.update"
-            | "checks.pack.publish"
-            | "checks.pack.retire"
-            | "checks.pack.test"
-            | "checks.precheck.run"
-            | "checks.run.get"
-            | "checks.run.list"
-            | "textfsm.template.create"
-            | "textfsm.template.get"
-            | "textfsm.template.list"
-            | "textfsm.template.update"
-            | "textfsm.template.publish"
-            | "textfsm.template.retire"
-            | "textfsm.template.validate"
-            | "textfsm.template.testParse"
-            | "textfsm.coverage"
-    )
+    KNOWN_METHODS.contains(&method)
 }
 
 pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, ApiError> {
+    // Docker adapter #35 (D6/D9): recheck the durable gate on every
+    // dispatch, then enforce the strict write gate. While gated,
+    // only classified read-only methods and `update.*` (own auth)
+    // execute; ordinary writes and unclassified methods fail
+    // closed, are counted in memory, and create no DB audit row.
+    engine.recheck_gate();
+    if engine.is_gated() {
+        match crate::docker_gate::classify_method(method) {
+            Some(crate::docker_gate::MethodClass::Read)
+            | Some(crate::docker_gate::MethodClass::Update) => {}
+            _ => {
+                engine.note_denied_write();
+                return Err(ApiError::maintenance_mode(format!(
+                    "The engine is gated for a self-update (durable gate set); '{method}' is refused until the update completes and the gate is cleared by the updater"
+                )));
+            }
+        }
+    }
     if method.starts_with("vault.") {
         return crate::vault::dispatch(engine, method, params);
     }
@@ -1131,6 +1135,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "update.health" => crate::update::health(engine, params),
         "update.rollback_decision" => crate::update::rollback_decision_rpc(engine, params),
         "update.record_outcome" => crate::update::record_outcome(engine, params),
+        "update.reconstruct" => crate::update::reconstruct(engine, params),
 
         // ----- ITSM Step 6: global search (SQLite FTS5) -----
         "search.query" => crate::search::search_query(engine, params),
@@ -2253,7 +2258,7 @@ fn auth_me(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .iter()
         .any(|r| user.roles.contains(r))
         && !user.mfa_enabled;
-    Ok(json!({
+    let mut out = json!({
         "username": user.username,
         "displayName": user.display_name,
         "roles": user.roles,
@@ -2261,7 +2266,15 @@ fn auth_me(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "mfaEnabled": user.mfa_enabled,
         "mfaSetupRequired": mfa_setup_required,
         "status": user.status,
-    }))
+    });
+    // Docker adapter #35 (D2): the sidecar's approval verification
+    // carries a fresh nonce over the internal RPC socket; echoing
+    // it binds this response to that request.
+    if let Some(nonce) = params.get("_approvalNonce") {
+        out["approvalNonce"] = nonce.clone();
+        out["_approvalNonce"] = nonce.clone();
+    }
+    Ok(out)
 }
 
 /// Step 13: admin password reset — the secure recovery flow for a

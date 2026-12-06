@@ -6377,6 +6377,192 @@ pub fn applied_versions(conn: &Connection) -> Result<Vec<u32>, EngineError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Docker adapter #35 (D9 item 6): migration allowed-operations
+// invariant. The runner validates each migration BEFORE its
+// transaction begins against an explicit allowed set; anything
+// unrecognised or non-transactional is rejected by default.
+// Validation parses statements (comments and string/quoted
+// literals are stripped safely, so formatting cannot smuggle a
+// construct past it), never substrings.
+//
+// Allowed kinds — exactly the kinds v1–v28 actually use, verified
+// by inspection of every migration's statements:
+//   CREATE TABLE / CREATE INDEX / CREATE UNIQUE INDEX /
+//   CREATE VIRTUAL TABLE, ALTER TABLE .. ADD [COLUMN],
+//   INSERT [OR conflict-clause] INTO, UPDATE [OR conflict-clause].
+// Explicit additions beyond the plan's named set: CREATE UNIQUE
+// INDEX (used by v17/v19 partial-unique indexes; same transactional
+// kind as CREATE INDEX) and the OR conflict clauses on
+// INSERT/UPDATE (INSERT OR IGNORE is the seed idiom throughout).
+// Deliberately NOT allowed: DELETE, DROP, REPLACE (deletes on
+// conflict), CREATE TRIGGER/VIEW, PRAGMA, VACUUM, ATTACH/DETACH,
+// explicit transaction control, WITH/CTE-prefixed writes, SELECT.
+// A future kind joins only by explicit addition here with
+// reviewer-visible justification.
+// ---------------------------------------------------------------------------
+
+/// Split migration SQL into statements, stripping `--`/`/* */`
+/// comments and replacing string/quoted-identifier literals with
+/// placeholders so their contents can neither hide a statement
+/// boundary nor fake a keyword.
+fn split_statements(sql: &str) -> Result<Vec<String>, String> {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        match (b, next) {
+            (b'-', Some(b'-')) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                current.push(' ');
+            }
+            (b'/', Some(b'*')) => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unterminated block comment in migration SQL".to_string());
+                }
+                current.push(' ');
+            }
+            (b'\'', _) => {
+                // String literal; '' is an escaped quote.
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("unterminated string literal in migration SQL".to_string());
+                }
+                current.push_str("''");
+            }
+            (b'"', _) | (b'`', _) => {
+                let quote = b;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("unterminated quoted identifier in migration SQL".to_string());
+                }
+                current.push_str("\"ident\"");
+            }
+            (b'[', _) => {
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err("unterminated [identifier] in migration SQL".to_string());
+                }
+                i += 1;
+                current.push_str("\"ident\"");
+            }
+            (b';', _) => {
+                out.push(std::mem::take(&mut current));
+                i += 1;
+            }
+            _ => {
+                // Copy one UTF-8 scalar.
+                let rest = &sql[i..];
+                let c = rest.chars().next().unwrap_or(' ');
+                current.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+fn statement_words(stmt: &str) -> Vec<String> {
+    stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .collect()
+}
+
+/// Validate one migration's SQL against the allowed-operations
+/// set. Kind-level validation only: syntax errors inside an
+/// allowed kind still fail (and roll back) in the transaction.
+pub fn validate_migration_sql(sql: &str) -> Result<(), String> {
+    for stmt in split_statements(sql)? {
+        let words = statement_words(&stmt);
+        if words.is_empty() {
+            continue;
+        }
+        let w = |i: usize| words.get(i).map(|s| s.as_str()).unwrap_or("");
+        let allowed = match w(0) {
+            "CREATE" => match w(1) {
+                "TABLE" | "INDEX" | "VIRTUAL" => w(1) != "VIRTUAL" || w(2) == "TABLE",
+                // Explicit addition: CREATE UNIQUE INDEX (v17/v19).
+                "UNIQUE" => w(2) == "INDEX",
+                _ => false,
+            },
+            "ALTER" => {
+                // ALTER TABLE <name> ADD [COLUMN] ...
+                w(1) == "TABLE" && w(3) == "ADD"
+            }
+            "INSERT" => {
+                w(1) == "INTO"
+                    || (w(1) == "OR"
+                        && matches!(w(2), "IGNORE" | "ABORT" | "FAIL" | "ROLLBACK")
+                        && w(3) == "INTO")
+            }
+            "UPDATE" => {
+                // UPDATE [OR conflict] <table> SET ...
+                let set_at = if w(1) == "OR" { 4 } else { 2 };
+                words.get(set_at).map(|s| s.as_str()) == Some("SET")
+                    && (w(1) != "OR" || matches!(w(2), "IGNORE" | "ABORT" | "FAIL" | "ROLLBACK"))
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!(
+                "statement kind '{} {}' is not in the migration allowed-operations set",
+                w(0),
+                w(1)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Apply [`MIGRATIONS`] to `conn`. Returns the versions newly applied by
 /// this run (empty when the database was already up to date). Any failure
 /// aborts with an error and leaves the database un-changed for the failed
@@ -6445,6 +6631,14 @@ pub fn run_migrations_with(
                 )));
             }
             None => {
+                // D9 item 6: reject disallowed operations before
+                // this migration's transaction begins.
+                validate_migration_sql(m.sql).map_err(|e| {
+                    EngineError::Migration(format!(
+                        "migration v{} ({}): rejected before applying: {e}",
+                        m.version, m.description
+                    ))
+                })?;
                 let tx = conn.transaction().map_err(|e| {
                     EngineError::Migration(format!(
                         "migration v{} ({}): could not start transaction: {e}",
@@ -8516,5 +8710,69 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(!table_exists(&conn, "schema_migrations").unwrap());
+    }
+    #[test]
+    fn allowed_operations_validator_accepts_all_real_migrations() {
+        for m in MIGRATIONS {
+            validate_migration_sql(m.sql)
+                .unwrap_or_else(|e| panic!("migration v{} rejected: {e}", m.version));
+        }
+    }
+
+    #[test]
+    fn allowed_operations_validator_rejects_bypasses() {
+        for bad in [
+            "DROP TABLE users;",
+            "DELETE FROM users;",
+            "CREATE TABLE t (id INTEGER); DROP TABLE users;",
+            "-- harmless comment\nDELETE FROM users;",
+            "/* CREATE TABLE x (id INTEGER); */ VACUUM;",
+            "PRAGMA journal_mode=DELETE;",
+            "ATTACH DATABASE 'x.db' AS x;",
+            "BEGIN; CREATE TABLE t (id INTEGER); COMMIT;",
+            "CREATE TRIGGER trg AFTER INSERT ON users BEGIN SELECT 1; END;",
+            "CREATE VIEW v AS SELECT * FROM users;",
+            "ALTER TABLE users DROP COLUMN username;",
+            "ALTER TABLE users RENAME TO people;",
+            "REPLACE INTO users VALUES ('x');",
+            "WITH x AS (SELECT 1) DELETE FROM users;",
+            "INSERT INTO t VALUES ('; DROP TABLE users; --'); DELETE FROM users;",
+            "SELECT * FROM users;",
+        ] {
+            assert!(validate_migration_sql(bad).is_err(), "should reject: {bad}");
+        }
+        for good in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT DEFAULT '; DROP TABLE x;');",
+            "CREATE UNIQUE INDEX IF NOT EXISTS i ON t(a) WHERE a = 'x;y';",
+            "CREATE VIRTUAL TABLE fts USING fts5(body);",
+            "ALTER TABLE t ADD COLUMN c TEXT;",
+            "ALTER TABLE t ADD c TEXT;",
+            "INSERT OR IGNORE INTO t VALUES (1, '-- not a comment');",
+            "UPDATE OR IGNORE t SET a = '/*x*/' WHERE id = 1;",
+            "-- comment with DELETE FROM users;\nCREATE INDEX i ON t(a);",
+        ] {
+            assert!(
+                validate_migration_sql(good).is_ok(),
+                "should accept: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn disallowed_migration_rejected_before_transaction() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let bad = Migration {
+            version: latest_version() + 1,
+            description: "disallowed probe",
+            sql: "CREATE TABLE probe_ok (id INTEGER); DELETE FROM users;",
+        };
+        let err = run_migrations_with(&mut conn, &[bad]).unwrap_err();
+        assert!(
+            err.to_string().contains("rejected before applying"),
+            "{err}"
+        );
+        // Nothing applied: not even the allowed first statement.
+        assert!(!table_exists(&conn, "probe_ok").unwrap());
     }
 }
