@@ -126,19 +126,19 @@ RUN set -eux; \
 RUN set -eux; \
   mkdir -p /app/licenses; \
   lic=""; \
-  for f in /app/relay-venv/lib/python3.13/site-packages/paramiko-*.dist-info/LICENSE*; do \
+  for f in /app/relay-venv/lib/python3.13/site-packages/paramiko-*.dist-info/LICENSE* /app/relay-venv/lib/python3.13/site-packages/paramiko-*.dist-info/licenses/LICENSE*; do \
     if [ -f "$f" ]; then lic="$f"; break; fi; \
   done; \
   test -n "$lic"; \
   cp "$lic" /app/licenses/paramiko-LICENSE; \
   grep -qi "GNU LESSER GENERAL PUBLIC LICENSE" /app/licenses/paramiko-LICENSE; \
   lic=""; \
-  for f in /app/relay-venv/lib/python3.13/site-packages/scp-*.dist-info/LICENSE*; do \
+  for f in /app/relay-venv/lib/python3.13/site-packages/scp-*.dist-info/LICENSE* /app/relay-venv/lib/python3.13/site-packages/scp-*.dist-info/licenses/LICENSE*; do \
     if [ -f "$f" ]; then lic="$f"; break; fi; \
   done; \
   test -n "$lic"; \
   cp "$lic" /app/licenses/scp-LICENSE; \
-  grep -qi "GNU LESSER GENERAL PUBLIC LICENSE" /app/licenses/scp-LICENSE; \
+  grep -qi "Lesser General Public" /app/licenses/scp-LICENSE; \
   ls -l /app/licenses/
 
 # ---------------------------------------------------------------------------
