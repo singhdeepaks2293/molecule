@@ -867,7 +867,112 @@ above, `workflow_steps` order by `rowid`), `"timers"` (array of
 `"signals"` (array of `{"id", "name", "payload", "consumed",
 "createdAt"}`, all signals for the instance, ordered by id —
 **not** only unconsumed ones, despite the docstring saying
-"unconsumed signals").
+"unconsumed signals"). Phase 2 W7 adds `"execNodes"` (the §7.3
+interpreter nodes, each now carrying `reconciliationVerdict`,
+`nextReconcileAt`, `reconciliationRequired`, and `verdicts` — see
+§7.8) and `"variables"` / `"inputs"` (W2).
+
+### 7.8 Reconciliation (Phase 2 W7 — Gate 2 §3.4/§4, contract matrix §5/§6, Gate 1 §8 rule 2b)
+
+An `uncertain` exec node (classified by restart recovery, §7.6,
+when a relay dispatch reached the adapter and its effect is
+unknown) is resolved only by a **reconciliation verdict** — never
+by re-execution, never by the engine assuming the effect did or
+did not happen. The verdict vocabulary is Gate 2 §3.4's six:
+`external_succeeded` / `external_failed` /
+`external_in_progress` (adapter-sourced, `evidence_source:
+adapter`) and `operator_completed` / `operator_failed` /
+`operator_retry` (operator-attested, `evidence_source:
+operator`). `source` (the recording operation:
+`auto-reconciler` | `workflow.reconcile` |
+`workflow.checkStep`) and `evidence_source` are two distinct
+fields (NB-2). Each verdict is an append-only row in
+`workflow_reconciliation_verdicts` (v25) — a wrong verdict is
+corrected by a new verdict, never rewritten — and the node row
+keeps only the latest `reconciliation_verdict` +
+`next_reconcile_at`.
+
+- **`workflow.reconcile`** (`workflow:manage`, G2-OD-2/G2-OD-5):
+  `{sessionId, instanceId, nodePath, verdict, evidenceRef?,
+  note?}`. Accepts only `uncertain` exec nodes (`state-check`
+  nodes go through `workflow.checkStep`). `external_*` verdicts
+  REQUIRE `evidenceRef` (an outcome ref for `external_succeeded`,
+  an error code for `external_failed` — "anything less is not
+  evidence"; an "unknown operation id" answer records NO verdict,
+  R-5). `operator_retry` on a non-idempotent action requires a
+  non-empty `note` (4C attestation). One tx (OD-19): verdict row +
+  node transition + Relay-slot release + compensation unblock +
+  `molecule.workflow.node.reconciled` event + audit. After a
+  resolving verdict on a non-terminal instance the instance
+  advances; a terminal instance is never reopened.
+- **`workflow.resume_compensation`** (`workflow:manage`, OD-12):
+  `{sessionId, instanceId}`. Re-invokes W5's `run_compensation`
+  (node rows authoritative; `compensation_position` a hint).
+  `pending` → `running` then the driver; `running` → the driver
+  re-runs (re-entrant). `needs_intervention` (or a `running`
+  phase with an uncertain compensation node) →
+  `COMPENSATION_BLOCKED_NEEDS_INTERVENTION`. Terminal phases and
+  non-`failed` instances → `COMPENSATION_NOT_RESUMABLE`.
+- **`workflow.releaseRelaySlot`** (`workflow:manage`, G2-OD-4):
+  `{instanceId, stepKey, reason}`. Frees a Relay concurrency slot
+  held by an `uncertain` `relay.job.submit` node WITHOUT resolving
+  it: the job leaves the active-status set (`status =
+  'released'`, `reconciliation_status = 'uncertain'`); the node
+  stays `uncertain` and still requires reconciliation. Audited
+  with actor + job + reason + the explicit acknowledgement that
+  the external operation may still be running. A later resolution
+  still records `reconciliation_status = reconciled_*` on the
+  released job row (its `status` stays `released`).
+- **`workflow.abandon_compensation`** (`workflow:manage`, Gate 1
+  I-12; W5 handoff addition): the escape hatch for a stalled
+  compensation run. `running`/`pending`/`needs_intervention` →
+  `abandoned` (terminal, audited); node rows are left as they are.
+- **`workflow.checkStep` exec-node path** (Gate 2 §4.2): an
+  `uncertain`/`state-check` exec node for the step key resolves
+  via the same verdict machinery (outcome `completed` →
+  `operator_completed`, `failed` → `operator_failed`, `retry` →
+  `operator_retry`); several matching nodes → refused as
+  ambiguous (resolve by node path via `workflow.reconcile`); no
+  match → the flat path (§7.6) unchanged.
+- **Terminal rules (Gate 1 §8 rule 2b):** on a `failed` instance
+  with phase `needs_intervention`, or a `cancelled` instance,
+  only `completed`/`failed` verdicts are permitted — `retry` and
+  `external_in_progress` are refused, and the instance is never
+  advanced. A verdict for a node on an instance whose
+  compensation phase is already terminal
+  (`completed`/`partial`/`failed`/`abandoned`) is a late
+  reconciliation — refused with
+  `LATE_RECONCILIATION_REFUSED_TERMINAL`, audited, no verdict row
+  written (contract matrix §6 step 7).
+- **Unblock (contract matrix §6 steps 4–5):** after a resolution,
+  a `failed` instance whose phase is `needs_intervention` (or
+  `running` with an uncertain compensation node) moves to
+  `pending` — for the operator to resume — once NO unresolved
+  node remains (any exec node or flat step `uncertain` /
+  `state-check`), in the same tx as the verdict, audited as
+  `workflow.compensation.unblocked`. **Deviation (W7):** the
+  contract also names a `molecule.workflow.compensation.unblocked`
+  event for this transition, but that event type has NO v1 row in
+  `event_schemas` (emission is fail-closed) and no W7 migration
+  registers it — the audit row is the durable record until a
+  future migration registers the event (W8 or W11 to own it).
+- **`reconciliation_required` (contract matrix §5 R-7):** a
+  DERIVED flag in `describe`, never a stored status — an
+  `uncertain` node whose last successful reconciliation query
+  (`next_reconcile_at`, else `updated_at`) is more than the 1 h
+  backoff cap in the past. `external_in_progress` advances
+  `next_reconcile_at` by the fixed 300 s backoff step (Gate 2
+  §4.1: 60 s → 5 min → 1 h range; no backoff-counter column
+  exists). Resolution releases the Relay slot in the same tx
+  (contract matrix §8.4); a retry or an in-progress verdict
+  keeps it.
+- **B5 step 5:** a compensation step classified `uncertain` /
+  `state-check` moves the phase `running` →
+  `needs_intervention` (audited) — compensation pauses until the
+  node resolves. (Near-unreachable live: only W4 recovery
+  classifies uncertain, and it skips failed instances; the guard
+  makes the phase machine truthful if a compensation node ever
+  becomes uncertain.)
 
 ## 8. Delegated execution authorization (fail-closed)
 

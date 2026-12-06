@@ -54,6 +54,30 @@ pub enum ErrorCode {
     /// step key, is preserved.)
     #[serde(rename = "WAITING_COMPENSATION_PROHIBITED")]
     WaitingCompensationProhibited,
+    /// Automation Studio Phase 2 W7 (contract matrix §6 step 7):
+    /// a reconciliation verdict arrived for a node on an instance
+    /// whose compensation phase is already terminal
+    /// (`completed` / `partial` / `failed` / `abandoned`). The
+    /// verdict is refused, audited, and never changes the terminal
+    /// outcome — a terminal instance is never reopened.
+    #[serde(rename = "LATE_RECONCILIATION_REFUSED_TERMINAL")]
+    LateReconciliationRefusedTerminal,
+    /// Automation Studio Phase 2 W7 (OD-12 / B5): resume or
+    /// re-run of compensation is refused while unresolved
+    /// (`uncertain` / `state-check`) nodes remain — the phase is
+    /// `needs_intervention`, or a `running` phase still has an
+    /// uncertain compensation node. Resolve the nodes first
+    /// (`workflow.reconcile` / `workflow.checkStep`); the phase
+    /// moves to `pending` when the last one resolves.
+    #[serde(rename = "COMPENSATION_BLOCKED_NEEDS_INTERVENTION")]
+    CompensationBlockedNeedsIntervention,
+    /// Automation Studio Phase 2 W7 (OD-12): compensation cannot
+    /// be resumed from this phase — the phase is already terminal
+    /// (`completed` / `partial` / `failed` / `abandoned`), there is
+    /// no compensation list (`not_started`), or the instance is not
+    /// `failed`.
+    #[serde(rename = "COMPENSATION_NOT_RESUMABLE")]
+    CompensationNotResumable,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -86,6 +110,18 @@ impl ApiError {
 
     pub fn waiting_compensation_prohibited(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::WaitingCompensationProhibited, message)
+    }
+
+    pub fn late_reconciliation_refused_terminal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::LateReconciliationRefusedTerminal, message)
+    }
+
+    pub fn compensation_blocked_needs_intervention(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CompensationBlockedNeedsIntervention, message)
+    }
+
+    pub fn compensation_not_resumable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CompensationNotResumable, message)
     }
 
     pub fn unsupported(message: impl Into<String>) -> Self {

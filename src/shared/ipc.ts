@@ -51,6 +51,9 @@ export type ErrorCode =
   | "CONFLICT"
   | "STALE_FENCE_REJECTED"
   | "WAITING_COMPENSATION_PROHIBITED"
+  | "LATE_RECONCILIATION_REFUSED_TERMINAL"
+  | "COMPENSATION_BLOCKED_NEEDS_INTERVENTION"
+  | "COMPENSATION_NOT_RESUMABLE"
   | "UNKNOWN";
 
 export interface ApiError {
@@ -994,7 +997,10 @@ export type MoleculeMethod =
   // recovery pass: `workflow:recover` (Admin only) on the Admin
   // on-demand path; the maintenance tick authenticates with the
   // per-launch token instead of a session (actor
-  // `system:maintenance`).
+  // `system:maintenance`). `workflow.reconcile` /
+  // `workflow.resume_compensation` / `workflow.releaseRelaySlot` /
+  // `workflow.abandon_compensation` (Automation Studio Phase 2 W7)
+  // are `workflow:manage`.
   | "workflow.definition.create"
   | "workflow.definition.update"
   | "workflow.definition.list"
@@ -1012,6 +1018,10 @@ export type MoleculeMethod =
   | "workflow.processTimers"
   | "workflow.checkStep"
   | "workflow.recover"
+  | "workflow.reconcile"
+  | "workflow.resume_compensation"
+  | "workflow.releaseRelaySlot"
+  | "workflow.abandon_compensation"
   // ITSM Step 16 — local Relay (migration v18). 37 methods,
   // additive under apiVersion "1". Permissions per the migration
   // v18 grants (authoritative; Relay Design §6.2 as built):

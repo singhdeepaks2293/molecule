@@ -335,6 +335,13 @@ pub fn is_known_method(method: &str) -> bool {
             // Automation Studio Phase 2 W6 (OD-11/OD-16/OD-17):
             // maintenance tick + Admin on-demand recovery.
             | "workflow.recover"
+            // Automation Studio Phase 2 W7 (G2-OD-2/G2-OD-4/G2-OD-5,
+            // OD-12): reconciliation + compensation resume +
+            // Relay-slot release + compensation abandon.
+            | "workflow.reconcile"
+            | "workflow.resume_compensation"
+            | "workflow.releaseRelaySlot"
+            | "workflow.abandon_compensation"
             | "search.query"
             | "search.status"
             | "search.reindex"
@@ -1056,6 +1063,17 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         // inside `workflow::recover` — the tick path is verified
         // before any permission check.
         "workflow.recover" => crate::workflow::recover(engine, params),
+
+        // Automation Studio Phase 2 W7: reconciliation of
+        // `uncertain` nodes (G2-OD-2/G2-OD-5), resuming a stranded
+        // post-terminal compensation phase (OD-12), releasing a
+        // Relay concurrency slot held by an `uncertain` job
+        // (G2-OD-4), and abandoning a stalled compensation run.
+        // Auth (`workflow:manage`) is enforced inside each handler.
+        "workflow.reconcile" => crate::workflow::reconcile(engine, params),
+        "workflow.resume_compensation" => crate::workflow::resume_compensation(engine, params),
+        "workflow.releaseRelaySlot" => crate::workflow::release_relay_slot(engine, params),
+        "workflow.abandon_compensation" => crate::workflow::abandon_compensation(engine, params),
 
         // ----- ITSM Step 6: global search (SQLite FTS5) -----
         "search.query" => crate::search::search_query(engine, params),

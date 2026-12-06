@@ -3526,6 +3526,465 @@ fn update_compensation_position(engine: &Engine, instance_id: &str, position: i6
     );
 }
 
+// ---------------------------------------------------------------------------
+// Automation Studio Phase 2 (W7): reconciliation + compensation resume
+// + Relay-slot release + compensation abandon (Gate 2 §3.4/§4,
+// contract matrix §5/§6, G2-OD-2/G2-OD-4/G2-OD-5, OD-12).
+//
+// The verdict vocabulary is Gate 2 §3.4's six:
+// `external_succeeded` / `external_failed` / `external_in_progress`
+// (adapter-sourced, `evidence_source: adapter`) and
+// `operator_completed` / `operator_failed` / `operator_retry`
+// (operator-attested, `evidence_source: operator`). Each verdict is
+// an append-only row in `workflow_reconciliation_verdicts` (v25) —
+// a wrong verdict is corrected by a new verdict, never rewritten —
+// and the node row keeps only the latest verdict
+// (`reconciliation_verdict`) + `next_reconcile_at`.
+// ---------------------------------------------------------------------------
+
+/// The reconciliation backoff step (Gate 2 §4.1: 60 s → 5 min →
+/// capped at 1 h). No backoff counter column exists on the node, so
+/// each `external_in_progress` verdict advances
+/// `next_reconcile_at` by this fixed middle step; the cap below
+/// bounds the escalation, not the step.
+const RECONCILE_BACKOFF_SECS: i64 = 300;
+
+/// The backoff cap (Gate 2 §4.1 / contract matrix §5 R-7): an
+/// `uncertain` node with no successful reconciliation query for
+/// this long is `reconciliation_required` (derived in
+/// `workflow.describe`, never a stored status — neither the node
+/// CHECK nor `relay_jobs.reconciliation_status` has such a value).
+const RECONCILIATION_REQUIRED_CAP_SECS: i64 = 3600;
+
+/// Compensation phases that are terminal: a verdict for a node on
+/// such an instance is a late reconciliation and is refused
+/// (`LATE_RECONCILIATION_REFUSED_TERMINAL`, contract matrix §6
+/// step 7).
+fn is_terminal_compensation_phase(phase: &str) -> bool {
+    matches!(phase, "completed" | "partial" | "failed" | "abandoned")
+}
+
+/// Does this instance have ANY unresolved node — an exec node
+/// (`uncertain` / `state-check`, forward or compensation) or a
+/// flat step (`uncertain` / `state-check`)? The unblock check after
+/// a resolution (B5 §6 steps 4–5): the phase moves to `pending`
+/// only when none remain. (Contrast `has_unresolved_forward_nodes`,
+/// which is the fail-path trigger and excludes compensation
+/// state-check nodes.)
+fn has_unresolved_nodes(conn: &Connection, instance_id: &str) -> Result<bool, ApiError> {
+    let nodes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND status IN ('uncertain', 'state-check')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    if nodes > 0 {
+        return Ok(true);
+    }
+    let steps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_steps WHERE instance_id = ?1 AND status IN ('uncertain', 'state-check')",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(steps > 0)
+}
+
+/// The R-7 derived flag (contract matrix §5): an `uncertain` node
+/// whose last successful reconciliation query (or, when never
+/// queried, whose classification) is more than the 1 h backoff cap
+/// in the past. `next_reconcile_at` is the last query + backoff, so
+/// it is the reference when set; otherwise the node's `updated_at`
+/// (set at classification by recovery) is. Surfaced in
+/// `workflow.describe`; never stored.
+fn node_is_reconciliation_required(node: &ExecNode) -> bool {
+    if node.status != "uncertain" {
+        return false;
+    }
+    let reference = node
+        .next_reconcile_at
+        .as_deref()
+        .unwrap_or(node.updated_at.as_str());
+    let Some(t) = parse_rfc3339(reference) else {
+        return false;
+    };
+    let cap_ago = chrono::Utc::now() - chrono::Duration::seconds(RECONCILIATION_REQUIRED_CAP_SECS);
+    t < cap_ago
+}
+
+/// Append one verdict row (the history is append-only; the caller
+/// updates the node's `reconciliation_verdict` in the same tx).
+#[allow(clippy::too_many_arguments)]
+fn record_verdict(
+    conn: &Connection,
+    node: &ExecNode,
+    instance_id: &str,
+    verdict: &str,
+    source: &str,
+    evidence_source: &str,
+    decided_by: &str,
+    evidence_ref: &str,
+    note: &str,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "INSERT INTO workflow_reconciliation_verdicts(id, node_id, instance_id, verdict, source, evidence_source, decided_by, evidence_ref, note, decided_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            format!("verdict-{}", crate::crypto::new_uuid()),
+            node.id,
+            instance_id,
+            verdict,
+            source,
+            evidence_source,
+            decided_by,
+            if evidence_ref.is_empty() { None } else { Some(evidence_ref) },
+            if note.is_empty() { None } else { Some(note) },
+            now_str(),
+        ],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// The Relay concurrency slot for a resolved node (contract matrix
+/// §8.4: resolution releases the slot automatically in the same
+/// transaction as the verdict). The slot is held by the job row's
+/// membership in the active-status set, so releasing it means
+/// moving the job out of that set: `status = 'closed'` (the outcome
+/// is now known) + `reconciliation_status` =
+/// `reconciled_succeeded` / `reconciled_failed` + `finished_at`.
+/// A job whose slot was already freed early by
+/// `workflow.releaseRelaySlot` (`status = 'released'`) keeps that
+/// status — the early release is history, not erased — but its
+/// `reconciliation_status` and `finished_at` are still recorded:
+/// the outcome is now known, and leaving `reconciliation_status`
+/// at `uncertain` would be stale. A job with no row (a non-Relay
+/// node, or a Relay node whose dispatch never created one) holds
+/// no slot — nothing to release. Returns true when a job row was
+/// updated.
+fn release_relay_slot_for_node(
+    conn: &Connection,
+    node: &ExecNode,
+    reconciled_status: &str,
+) -> Result<bool, ApiError> {
+    let Some(logical_id) = &node.logical_operation_id else {
+        return Ok(false);
+    };
+    let rows = conn
+        .execute(
+            "UPDATE relay_jobs SET status = CASE WHEN status = 'released' THEN 'released' ELSE 'closed' END, reconciliation_status = ?1, finished_at = ?2, updated_at = ?2 WHERE logical_operation_id = ?3 AND status IN ('created','validated','dispatched','acknowledged','running','evaluated','released')",
+            params![reconciled_status, now_str(), logical_id],
+        )
+        .map_err(ApiError::from)?;
+    Ok(rows == 1)
+}
+
+/// The B5 unblock (contract matrix §6 steps 4–5): after a node
+/// resolves, a `failed` instance whose phase is
+/// `needs_intervention` (or `running` with an uncertain
+/// compensation node) moves to `pending` — for the operator to
+/// resume via `workflow.resume_compensation` — once NO unresolved
+/// node remains. Runs inside the caller's tx (verdict + phase +
+/// audit are one tx, OD-19). The `molecule.workflow.
+/// compensation.unblocked` event the contract names is NOT emitted
+/// here: the event type has no v1 row in `event_schemas`
+/// (emission is fail-closed) and no W7 migration registers it —
+/// see the W7 report; the audit row is the durable record of the
+/// unblock until a future migration registers the event.
+/// Returns true when the phase moved.
+fn maybe_unblock_compensation(
+    conn: &Connection,
+    instance: &WorkflowInstance,
+    actor: &str,
+    resolved_node_path: &str,
+) -> Result<bool, ApiError> {
+    if instance.status != "failed"
+        || !matches!(
+            instance.compensation_phase.as_str(),
+            "needs_intervention" | "running"
+        )
+    {
+        return Ok(false);
+    }
+    if has_unresolved_nodes(conn, &instance.id)? {
+        return Ok(false);
+    }
+    let rows = conn
+        .execute(
+            "UPDATE workflow_instances SET compensation_phase = 'pending', updated_at = ?1 WHERE id = ?2 AND compensation_phase IN ('needs_intervention','running')",
+            params![now_str(), instance.id],
+        )
+        .map_err(ApiError::from)?;
+    if rows != 1 {
+        return Ok(false);
+    }
+    audit_row(
+        conn,
+        actor,
+        "workflow.compensation.unblocked",
+        &instance.id,
+        "success",
+        &format!(
+            "compensation unblocked: node '{resolved_node_path}' resolved and no unresolved node remains — phase '{}' -> 'pending' (resume via workflow.resume_compensation)",
+            instance.compensation_phase
+        ),
+    )?;
+    Ok(true)
+}
+
+/// The B5 step 5 companion (contract matrix §6): a compensation
+/// step classified `uncertain` / `state-check` pauses compensation
+/// — the phase moves `running` → `needs_intervention` (audit in
+/// the same tx). Best-effort: a failed check leaves the phase
+/// alone (the abort is already audited by the caller).
+fn maybe_mark_compensation_needs_intervention(engine: &Engine, instance: &WorkflowInstance) {
+    if instance.status != "failed" || instance.compensation_phase != "running" {
+        return;
+    }
+    let unresolved: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%' AND status IN ('uncertain', 'state-check')",
+            params![instance.id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if unresolved == 0 {
+        return;
+    }
+    let _ = crate::itsm::in_tx(engine, |engine| {
+        let rows = engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET compensation_phase = 'needs_intervention', updated_at = ?1 WHERE id = ?2 AND compensation_phase = 'running'",
+                params![now_str(), instance.id],
+            )
+            .map_err(ApiError::from)?;
+        if rows == 1 {
+            audit_row(
+                &engine.conn,
+                WORKFLOW_ACTOR_ID,
+                "workflow.compensation",
+                &instance.id,
+                "failed",
+                &format!("compensation paused: {unresolved} compensation node(s) uncertain/state-check — phase 'running' -> 'needs_intervention' (resolve via workflow.reconcile / workflow.checkStep, then resume)"),
+            )?;
+        }
+        Ok(())
+    });
+}
+
+/// What applying a verdict did to the node (the caller advances a
+/// non-terminal instance only on `Resolved`).
+enum VerdictApplication {
+    /// The node moved to `completed` / `failed` / `pending`
+    /// (retry): the uncertainty is resolved.
+    Resolved { node_status: String },
+    /// `external_in_progress`: the node stays `uncertain`; the
+    /// verdict is recorded and `next_reconcile_at` advanced.
+    StillUncertain,
+}
+
+/// Apply one reconciliation verdict to an `uncertain` (or, via
+/// `workflow.checkStep`, `state-check`) exec node. The verdict row,
+/// node transition, Relay-slot release, compensation unblock,
+/// outbox event and audit row happen in ONE tx (OD-19). The write is
+/// conditional on the node still carrying the status the caller
+/// loaded (the node holds no lock while uncertain, so the OD-14
+/// lock fence does not apply — the guard is instance ownership,
+/// established by the caller, plus this still-uncertain/
+/// still-state-check status, the same pattern as the W4 pre-lock
+/// refinement and the timer-fire path).
+///
+/// The caller supplies `source` (`workflow.reconcile` /
+/// `workflow.checkStep`) and `audit_action` (`workflow.reconcile` /
+/// `workflow.step.check`); the verdict's `evidence_source` is
+/// `adapter` for `external_*` verdicts and `operator` for
+/// `operator_*` verdicts (NB-2). `detail` is the output-ref text
+/// for an operator `completed` verdict (the caller's wording).
+#[allow(clippy::too_many_arguments)]
+fn apply_node_verdict(
+    engine: &Engine,
+    actor: &str,
+    instance: &WorkflowInstance,
+    node: &ExecNode,
+    verdict: &str,
+    evidence_source: &str,
+    source: &str,
+    audit_action: &str,
+    evidence_ref: &str,
+    note: &str,
+    detail: &str,
+) -> Result<VerdictApplication, ApiError> {
+    let old_status = node.status.clone();
+    let mut new_node = node.clone();
+    // The transition per Gate 2 §3.4 (verdict → node status).
+    let (new_status, event) = match verdict {
+        "external_succeeded" => {
+            new_node.status = "completed".to_string();
+            new_node.output_ref = Some(evidence_ref.to_string());
+            new_node.error_code = None;
+            ("completed", true)
+        }
+        "external_failed" => {
+            new_node.status = "failed".to_string();
+            new_node.error_code = Some(evidence_ref.to_string());
+            new_node.output_ref = None;
+            ("failed", true)
+        }
+        "external_in_progress" => {
+            // The node stays `uncertain`; the verdict is recorded
+            // and the next query is scheduled. The Gate 2 §4.1
+            // lease extension is the instance-ownership renewal
+            // the caller established plus this `next_reconcile_at`
+            // advancement — no node lock is taken (the node holds
+            // none while uncertain), and nothing is re-dispatched.
+            new_node.status = "uncertain".to_string();
+            new_node.next_reconcile_at = Some(
+                (chrono::Utc::now() + chrono::Duration::seconds(RECONCILE_BACKOFF_SECS))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+            ("uncertain", false)
+        }
+        "operator_completed" => {
+            new_node.status = "completed".to_string();
+            new_node.output_ref = Some(detail.to_string());
+            new_node.error_code = None;
+            ("completed", true)
+        }
+        "operator_failed" => {
+            new_node.status = "failed".to_string();
+            new_node.error_code = Some("OPERATOR_FAILED".to_string());
+            new_node.output_ref = None;
+            ("failed", true)
+        }
+        "operator_retry" => {
+            // Same logical operation id (W3): the retry is the
+            // same operation, re-dispatched — the adapter dedups
+            // on it. The attempt counter resets; the old Relay job
+            // still holds the slot (the retry IS that operation).
+            new_node.status = "pending".to_string();
+            new_node.attempt = 0;
+            new_node.next_attempt_at = None;
+            new_node.error_code = None;
+            new_node.output_ref = None;
+            ("pending", true)
+        }
+        _ => {
+            return Err(ApiError::validation(format!(
+                "unknown reconciliation verdict '{verdict}'"
+            )))
+        }
+    };
+    new_node.reconciliation_verdict = Some(verdict.to_string());
+    if verdict != "external_in_progress" {
+        new_node.next_reconcile_at = None;
+    }
+    new_node.locked_by = None;
+    new_node.lease_expires_at = None;
+    let node_id = new_node.id.clone();
+    let node_path = new_node.node_path.clone();
+    let instance_id = instance.id.clone();
+    let def_id = instance.definition_id.clone();
+    let def_version = instance.definition_version;
+    let verdict_owned = verdict.to_string();
+    let evidence_source_owned = evidence_source.to_string();
+    let source_owned = source.to_string();
+    let evidence_ref_owned = evidence_ref.to_string();
+    let note_owned = note.to_string();
+    let actor_owned = actor.to_string();
+    let audit_action_owned = audit_action.to_string();
+    crate::itsm::in_tx(engine, |engine| {
+        // Status-guarded node write (0 rows = the node changed
+        // under this call — re-read and try again).
+        let rows = engine
+            .conn
+            .execute(
+                "UPDATE workflow_exec_nodes SET status = ?1, attempt = ?2, next_attempt_at = ?3, output_ref = ?4, error_code = ?5, reconciliation_verdict = ?6, next_reconcile_at = ?7, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?8 WHERE id = ?9 AND status = ?10",
+                params![
+                    new_node.status,
+                    new_node.attempt,
+                    new_node.next_attempt_at,
+                    new_node.output_ref,
+                    new_node.error_code,
+                    new_node.reconciliation_verdict,
+                    new_node.next_reconcile_at,
+                    now_str(),
+                    node_id,
+                    old_status,
+                ],
+            )
+            .map_err(ApiError::from)?;
+        if rows != 1 {
+            return Err(ApiError::validation(format!(
+                "Node '{node_path}' is no longer '{old_status}'; it changed while this reconciliation was running — re-read the instance and try again"
+            )));
+        }
+        record_verdict(
+            &engine.conn,
+            &new_node,
+            &instance_id,
+            &verdict_owned,
+            &source_owned,
+            &evidence_source_owned,
+            &actor_owned,
+            &evidence_ref_owned,
+            &note_owned,
+        )?;
+        // Resolution releases the Relay slot in the same tx
+        // (contract matrix §8.4); a retry or an in-progress
+        // verdict keeps it (the operation is the same one, or
+        // still running).
+        if matches!(
+            verdict_owned.as_str(),
+            "external_succeeded" | "operator_completed"
+        ) {
+            release_relay_slot_for_node(&engine.conn, &new_node, "reconciled_succeeded")?;
+        } else if matches!(
+            verdict_owned.as_str(),
+            "external_failed" | "operator_failed"
+        ) {
+            release_relay_slot_for_node(&engine.conn, &new_node, "reconciled_failed")?;
+        }
+        if event {
+            emit_instance_event(
+                engine,
+                instance,
+                "molecule.workflow.node.reconciled",
+                json!({"instanceId": instance_id, "definitionId": def_id, "definitionVersion": def_version, "nodePath": node_path, "verdict": verdict_owned, "evidenceSource": evidence_source_owned}),
+            )?;
+        }
+        audit_row(
+            &engine.conn,
+            &actor_owned,
+            &audit_action_owned,
+            &instance_id,
+            "success",
+            &format!(
+                "node '{node_path}' reconciled: {verdict_owned} (evidence: {evidence_source_owned}){note}",
+                note = if note_owned.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({note_owned})")
+                }
+            ),
+        )?;
+        // B5 §6 steps 4–5: the last unresolved node resolving
+        // unblocks compensation (`needs_intervention` /
+        // `running` → `pending`).
+        maybe_unblock_compensation(&engine.conn, instance, &actor_owned, &node_path)?;
+        Ok(())
+    })?;
+    if event {
+        Ok(VerdictApplication::Resolved {
+            node_status: new_status.to_string(),
+        })
+    } else {
+        Ok(VerdictApplication::StillUncertain)
+    }
+}
+
 /// Run compensation steps after an instance fails (W5, OD-12).
 /// Compensation is a durable post-terminal phase: the instance is
 /// already `failed` when this runs (fail_instance sets
@@ -3703,6 +4162,15 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNo
                     )?;
                     Ok(())
                 });
+                // W7 (contract matrix §6 step 5): a compensation
+                // step classified `uncertain` (or `state-check`)
+                // moves the phase `running` → `needs_intervention`
+                // — compensation pauses until the node resolves
+                // (the resolve path returns the phase to `pending`
+                // when the last unresolved node clears). A pass
+                // that aborted for any other reason leaves the
+                // phase `running`.
+                maybe_mark_compensation_needs_intervention(engine, &inst);
                 return;
             }
         }
@@ -3893,9 +4361,15 @@ struct ExecNode {
     reconciliation_verdict: Option<String>,
     next_reconcile_at: Option<String>,
     state_version: i64,
+    // W7 (R-7): when the node was last classified/updated — the
+    // reference for the derived `reconciliation_required` flag (an
+    // `uncertain` node with no successful reconciliation query for
+    // the 1 h backoff cap). Read from the row; never written by
+    // `save_exec_node` (the SQL sets `updated_at = now` itself).
+    updated_at: String,
 }
 
-const EXEC_NODE_COLS: &str = "id, instance_id, node_path, parent_path, kind, action_type, step_key, status, attempt, max_attempts, next_attempt_at, idempotency_key, logical_operation_id, locked_by, fence_generation, lease_expires_at, input_ref, output_ref, error_code, next_child_index, iteration_index, completed_iterations, current_item_key, item_count, empty_input, selected_branch, decision_id, waiting_child_path, reconciliation_verdict, next_reconcile_at, state_version";
+const EXEC_NODE_COLS: &str = "id, instance_id, node_path, parent_path, kind, action_type, step_key, status, attempt, max_attempts, next_attempt_at, idempotency_key, logical_operation_id, locked_by, fence_generation, lease_expires_at, input_ref, output_ref, error_code, next_child_index, iteration_index, completed_iterations, current_item_key, item_count, empty_input, selected_branch, decision_id, waiting_child_path, reconciliation_verdict, next_reconcile_at, state_version, updated_at";
 
 fn exec_node_from_row(r: &rusqlite::Row) -> rusqlite::Result<ExecNode> {
     Ok(ExecNode {
@@ -3930,6 +4404,7 @@ fn exec_node_from_row(r: &rusqlite::Row) -> rusqlite::Result<ExecNode> {
         reconciliation_verdict: r.get(28)?,
         next_reconcile_at: r.get(29)?,
         state_version: r.get(30)?,
+        updated_at: r.get(31)?,
     })
 }
 
@@ -7679,6 +8154,550 @@ pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Automation Studio Phase 2 (W7): new RPCs
+// ---------------------------------------------------------------------------
+
+/// `workflow.reconcile` — `workflow:manage` (G2-OD-2/G2-OD-5).
+/// Applies one reconciliation verdict (Gate 2 §3.4's six) to an
+/// `uncertain` exec node. The operator supplies the verdict +
+/// evidence: for `external_*` verdicts the adapter's confirmation
+/// (an outcome reference for `external_succeeded`, an error code
+/// for `external_failed` — `evidenceRef` is REQUIRED, "anything
+/// less is not evidence", contract matrix §5); for `operator_*`
+/// verdicts the operator's attestation (a `note`; required as
+/// attestation for `operator_retry` on a non-idempotent action,
+/// the 4C rule, mirroring `checkStep`).
+///
+/// Guards, in order: the node must exist and be `uncertain`
+/// (`state-check` nodes go through `workflow.checkStep`); a verdict
+/// for a node on an instance whose compensation phase is already
+/// terminal is a late reconciliation and is refused
+/// (`LATE_RECONCILIATION_REFUSED_TERMINAL`, audited, contract
+/// matrix §6 step 7); on a terminal instance (`failed` with phase
+/// `needs_intervention`, or `cancelled`) only `completed`/`failed`
+/// verdicts are permitted — `retry` and `external_in_progress`
+/// are refused (Gate 1 §8 rule 2b). The verdict + transition +
+/// slot release + unblock + event + audit are one tx (OD-19, via
+/// `apply_node_verdict`). After a resolving verdict on a
+/// non-terminal instance the instance advances; a terminal
+/// instance is never reopened.
+pub fn reconcile(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "workflow.reconcile", Some(PERM_WORKFLOW_MANAGE))?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let node_path = p_str(params, "nodePath")?.to_string();
+    let verdict = p_str(params, "verdict")?.to_string();
+    if !matches!(
+        verdict.as_str(),
+        "external_succeeded"
+            | "external_failed"
+            | "external_in_progress"
+            | "operator_completed"
+            | "operator_failed"
+            | "operator_retry"
+    ) {
+        return Err(ApiError::validation(
+            "workflow.reconcile verdict must be one of external_succeeded, external_failed, external_in_progress, operator_completed, operator_failed, operator_retry (Gate 2 §3.4)",
+        ));
+    }
+    let evidence_ref = p_opt_str(params, "evidenceRef").unwrap_or("").to_string();
+    if evidence_ref.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.reconcile evidenceRef must be <= 500 characters",
+        ));
+    }
+    let note = p_opt_str(params, "note").unwrap_or("").to_string();
+    if note.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.reconcile note must be <= 500 characters",
+        ));
+    }
+    // Free text (evidence ref / note) is secret-scanned before
+    // persistence — the verdict row and the audit row are
+    // hash-chained records that must never carry credentials
+    // (Gate 4 §1.3; the audit path scans again at write).
+    crate::secret_scan::scan_text(&evidence_ref).map_err(|_| {
+        ApiError::validation(
+            "workflow.reconcile evidenceRef refused: suspected secret content (fail-closed)",
+        )
+    })?;
+    crate::secret_scan::scan_text(&note).map_err(|_| {
+        ApiError::validation(
+            "workflow.reconcile note refused: suspected secret content (fail-closed)",
+        )
+    })?;
+    // An adapter-sourced verdict without adapter evidence is not
+    // a verdict: "anything less is not evidence" (contract matrix
+    // §5). In particular an "unknown operation id" answer records
+    // NO verdict — the node stays `uncertain` and only the
+    // operator (`checkStep`) resolves it (R-5).
+    if verdict.starts_with("external_") && evidence_ref.trim().is_empty() {
+        return Err(ApiError::validation(format!(
+            "workflow.reconcile verdict '{verdict}' requires evidenceRef: an adapter-sourced verdict must carry the adapter's outcome reference (external_succeeded) or error code (external_failed) — an unknown operation id is not evidence, and the node stays uncertain (R-5)"
+        )));
+    }
+    // The instance must exist before ownership is established
+    // (establish_instance_ownership alone would report a missing
+    // instance as INSTANCE_LEASED).
+    load_instance(&engine.conn, &instance_id)?;
+    // W4 (OD-14): reconcile writes establish ownership first.
+    establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    let node = load_exec_node(&engine.conn, &instance_id, &node_path)?.ok_or_else(|| {
+        ApiError::unknown(format!(
+            "No node '{node_path}' on workflow instance {instance_id}"
+        ))
+    })?;
+    if node.status != "uncertain" {
+        return Err(ApiError::validation(format!(
+            "Node '{node_path}' is '{}', not uncertain — workflow.reconcile resolves uncertain nodes only (a state-check node goes through workflow.checkStep)",
+            node.status
+        )));
+    }
+    // Late reconciliation (contract matrix §6 step 7): the
+    // compensation phase is already terminal — refuse, audit the
+    // refusal (actor + node + verdict + reason), never change the
+    // terminal outcome. The audit row is the record; no verdict
+    // row is written (a refused verdict is not a verdict).
+    if instance.status == "failed" && is_terminal_compensation_phase(&instance.compensation_phase) {
+        let _ = engine.audit(
+            &ctx.username,
+            "workflow.reconcile",
+            &instance_id,
+            "failed",
+            &format!(
+                "late reconciliation refused: node '{node_path}' verdict '{verdict}' on an instance whose compensation phase is already '{}' (terminal) — the terminal outcome is never changed; start a new instance if remediation is needed",
+                instance.compensation_phase
+            ),
+        );
+        return Err(ApiError::late_reconciliation_refused_terminal(format!(
+            "Late reconciliation refused: node '{node_path}' is on an instance whose compensation phase is already '{}' (terminal) — a terminal instance is never reopened (contract matrix §6 step 7)",
+            instance.compensation_phase
+        )));
+    }
+    let terminal_instance = is_terminal_status(&instance.status);
+    // Gate 1 §8 rule 2b: on a terminal instance only
+    // `completed` / `failed` verdicts are permitted.
+    if terminal_instance && matches!(verdict.as_str(), "operator_retry" | "external_in_progress") {
+        return Err(ApiError::validation(format!(
+            "workflow.reconcile verdict '{verdict}' is refused on a terminal instance ('{}'): only completed/failed verdicts are permitted after terminal — a retry would re-execute a step on a failed/cancelled instance (Gate 1 §8 rule 2b)",
+            instance.status
+        )));
+    }
+    // 4C attestation (mirrors checkStep): retrying a
+    // non-idempotent action is a fresh execution of an effect that
+    // may already have landed, so the operator must attest — a
+    // non-empty note stating the effect did not occur or is safe
+    // to repeat.
+    if verdict == "operator_retry" && note.trim().is_empty() {
+        let catalogue = load_catalogue(&engine.conn)?;
+        if let Some(action_type) = &node.action_type {
+            if action_is_external_non_idempotent(&catalogue, action_type) {
+                return Err(ApiError::validation(format!(
+                    "workflow.reconcile operator_retry of node '{node_path}' ({action_type}) requires operator attestation: the action declares idempotencySupport 'none', so a manual retry may repeat an effect that already landed — pass a non-empty note attesting the effect did not occur or is safe to repeat (Gate 2 §4.2, 4C qualification)"
+                )));
+            }
+        }
+    }
+    let evidence_source = if verdict.starts_with("external_") {
+        "adapter"
+    } else {
+        "operator"
+    };
+    let detail = format!("reconcile: operator confirmed completed ({note})");
+    let applied = apply_node_verdict(
+        engine,
+        &ctx.username,
+        &instance,
+        &node,
+        &verdict,
+        evidence_source,
+        "workflow.reconcile",
+        "workflow.reconcile",
+        &evidence_ref,
+        &note,
+        &detail,
+    )?;
+    // A resolving verdict on a live instance resumes it (the
+    // interpreter continues past the resolved node, or fails the
+    // instance if the node resolved to `failed`). A terminal
+    // instance is never advanced; an in-progress verdict leaves
+    // the node uncertain, so there is nothing to advance.
+    if !terminal_instance {
+        if let VerdictApplication::Resolved { .. } = applied {
+            let out = advance_instance(engine, &instance_id)?;
+            return Ok(out);
+        }
+    }
+    Ok(json!({
+        "instanceId": instance_id,
+        "nodePath": node_path,
+        "nodeStatus": match applied {
+            VerdictApplication::Resolved { ref node_status } => node_status.clone(),
+            VerdictApplication::StillUncertain => "uncertain".to_string(),
+        },
+        "verdict": verdict,
+        "evidenceSource": evidence_source,
+        "compensationPhase": load_instance(&engine.conn, &instance_id)?.compensation_phase,
+        "instanceStatus": load_instance(&engine.conn, &instance_id)?.status,
+    }))
+}
+
+/// `workflow.resume_compensation` — `workflow:manage` (OD-12).
+/// Resumes a stranded post-terminal compensation phase by
+/// re-invoking W5's `run_compensation` (node rows under
+/// `compensation.<key>` are authoritative;
+/// `compensation_position` is a hint only — completed compensation
+/// steps are never re-run).
+///
+/// Phases: `pending` → `running` (in a tx with audit) then the
+/// driver runs; `running` → the driver re-runs (re-entrant resume
+/// after a stall or crash); `needs_intervention` → refused
+/// (`COMPENSATION_BLOCKED_NEEDS_INTERVENTION` — resolve the
+/// uncertain nodes first; the resolve path moves the phase to
+/// `pending`); a `running` phase with an uncertain compensation
+/// node is refused the same way; terminal phases
+/// (`completed` / `partial` / `failed` / `abandoned`),
+/// `not_started`, and non-`failed` instances → refused
+/// (`COMPENSATION_NOT_RESUMABLE`). Never re-runs compensation for
+/// a terminal phase.
+pub fn resume_compensation(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "workflow.resume_compensation",
+        Some(PERM_WORKFLOW_MANAGE),
+    )?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    load_instance(&engine.conn, &instance_id)?;
+    establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    if instance.status != "failed" {
+        return Err(ApiError::compensation_not_resumable(format!(
+            "workflow.resume_compensation refuses instance {instance_id}: status is '{}', not 'failed' — compensation only runs after a failure",
+            instance.status
+        )));
+    }
+    // The definition must load + parse before the phase moves:
+    // a definition that cannot be read cannot compensate, and
+    // the phase must not be left `running` with no way forward.
+    let comp = match load_definition_version(
+        &engine.conn,
+        &instance.definition_id,
+        instance.definition_version,
+    ) {
+        Ok(d) => match parse_steps_json(&d.steps_json) {
+            Ok((_, c)) => c,
+            Err(e) => {
+                return Err(ApiError::validation(format!(
+                    "workflow.resume_compensation refuses instance {instance_id}: definition '{}' version {} cannot be parsed ({e}) — compensation is unavailable (DEFINITION_UNAVAILABLE)",
+                    instance.definition_id, instance.definition_version
+                )))
+            }
+        },
+        Err(e) => {
+            return Err(ApiError::validation(format!(
+                "workflow.resume_compensation refuses instance {instance_id}: definition '{}' version {} cannot be loaded ({e}) — compensation is unavailable (DEFINITION_UNAVAILABLE)",
+                instance.definition_id, instance.definition_version
+            )))
+        }
+    };
+    match instance.compensation_phase.as_str() {
+        "needs_intervention" => {
+            return Err(ApiError::compensation_blocked_needs_intervention(format!(
+                "workflow.resume_compensation refuses instance {instance_id}: compensation_phase is 'needs_intervention' — unresolved uncertain/state-check node(s) remain; resolve them via workflow.reconcile / workflow.checkStep first (the phase moves to 'pending' when the last one resolves)"
+            )));
+        }
+        "running" => {
+            // A `running` phase with an uncertain compensation
+            // node is blocked the same way (B5 §6 step 5): the
+            // node must resolve first — re-invoking the driver
+            // would only abort on it again.
+            let unresolved_comp: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND node_path LIKE 'compensation.%' AND status IN ('uncertain', 'state-check')",
+                    params![instance_id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if unresolved_comp > 0 {
+                return Err(ApiError::compensation_blocked_needs_intervention(format!(
+                    "workflow.resume_compensation refuses instance {instance_id}: {unresolved_comp} compensation node(s) still uncertain/state-check — resolve them via workflow.reconcile / workflow.checkStep first (the phase moves to 'pending' when the last one resolves)"
+                )));
+            }
+        }
+        "pending" => {
+            // Move `pending` → `running` in a tx with audit, then
+            // run the driver below (it requires phase `running`).
+            crate::itsm::in_tx(engine, |engine| {
+                let rows = engine
+                    .conn
+                    .execute(
+                        "UPDATE workflow_instances SET compensation_phase = 'running', updated_at = ?1 WHERE id = ?2 AND compensation_phase = 'pending'",
+                        params![now_str(), instance_id],
+                    )
+                    .map_err(ApiError::from)?;
+                if rows != 1 {
+                    return Err(ApiError::validation(format!(
+                        "Instance {instance_id} is no longer compensation-pending; it changed while this resume was running — re-read the instance and try again"
+                    )));
+                }
+                audit_row(
+                    &engine.conn,
+                    &ctx.username,
+                    "workflow.compensation.resume",
+                    &instance_id,
+                    "success",
+                    "compensation resumed by operator: phase 'pending' -> 'running'",
+                )?;
+                Ok(())
+            })?;
+        }
+        other => {
+            return Err(ApiError::compensation_not_resumable(format!(
+                "workflow.resume_compensation refuses instance {instance_id}: compensation_phase is '{other}' — nothing to resume (terminal phases and 'not_started' never re-run)"
+            )));
+        }
+    }
+    // Re-invoke the W5 driver (re-entrant; completed steps are
+    // never re-run — the rows are authoritative). It runs
+    // synchronously to Done / Failed / stall / abort, so the
+    // returned instance JSON shows the post-run phase.
+    let inst = load_instance(&engine.conn, &instance_id)?;
+    run_compensation(engine, &inst, &comp);
+    Ok(instance_json(&load_instance(&engine.conn, &instance_id)?))
+}
+
+/// `workflow.releaseRelaySlot` — `workflow:manage` (G2-OD-4,
+/// contract matrix §8.4). Releases a Relay concurrency slot held
+/// by an `uncertain` job WITHOUT resolving the node: the slot is
+/// the job row's membership in the active-status set (5 jobs per
+/// group), so releasing it moves the job out of that set
+/// (`status = 'released'`, `reconciliation_status = 'uncertain'`
+/// — the outcome is still unknown). The node stays `uncertain`
+/// and still requires reconciliation; the release never authorizes
+/// a retry and never changes the outcome taxonomy.
+///
+/// The release is audited with actor, job, group, step, reason,
+/// and the explicit acknowledgement that the external operation may
+/// still be running. The `reason` (≤ 500 chars, required,
+/// secret-scanned) is that acknowledgement. A slot already free
+/// (job closed / released / resolved) is refused — there is
+/// nothing to release.
+pub fn release_relay_slot(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "workflow.releaseRelaySlot",
+        Some(PERM_WORKFLOW_MANAGE),
+    )?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let step_key = p_str(params, "stepKey")?.to_string();
+    let reason = p_str(params, "reason")?.to_string();
+    if reason.trim().is_empty() {
+        return Err(ApiError::validation(
+            "workflow.releaseRelaySlot reason is required: releasing a slot while the external operation may still be running needs an explicit, recorded reason (≤ 500 characters)",
+        ));
+    }
+    if reason.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.releaseRelaySlot reason must be <= 500 characters",
+        ));
+    }
+    crate::secret_scan::scan_text(&reason).map_err(|_| {
+        ApiError::validation(
+            "workflow.releaseRelaySlot reason refused: suspected secret content (fail-closed)",
+        )
+    })?;
+    load_instance(&engine.conn, &instance_id)?;
+    establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
+    // The uncertain Relay node for this step key. A step key can
+    // repeat across loop iterations / parallel branches, so an
+    // ambiguous key is refused — the operator resolves by node
+    // path via `workflow.reconcile` instead.
+    let mut stmt = engine
+        .conn
+        .prepare(
+            "SELECT id, node_path, logical_operation_id FROM workflow_exec_nodes WHERE instance_id = ?1 AND step_key = ?2 AND status = 'uncertain' AND action_type = 'relay.job.submit'",
+        )
+        .map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![instance_id, step_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut nodes: Vec<(String, String, Option<String>)> = Vec::new();
+    for r in rows {
+        nodes.push(r.map_err(ApiError::from)?);
+    }
+    drop(stmt);
+    if nodes.is_empty() {
+        return Err(ApiError::validation(format!(
+            "workflow.releaseRelaySlot refuses instance {instance_id} step '{step_key}': no uncertain relay.job.submit node for that step — a slot is held only while its job is uncertain (G2-OD-4)"
+        )));
+    }
+    if nodes.len() > 1 {
+        return Err(ApiError::validation(format!(
+            "workflow.releaseRelaySlot refuses instance {instance_id} step '{step_key}': {} uncertain relay nodes share that step key (loop iterations / parallel branches) — release by node path via workflow.reconcile instead",
+            nodes.len()
+        )));
+    }
+    let (_node_id, node_path, logical_id) = nodes.into_iter().next().unwrap();
+    let Some(logical_id) = logical_id else {
+        return Err(ApiError::validation(format!(
+            "workflow.releaseRelaySlot refuses node '{node_path}': it carries no logical_operation_id, so no Relay job holds a slot for it"
+        )));
+    };
+    let job: Option<(String, String, String, String)> = engine
+        .conn
+        .query_row(
+            "SELECT id, group_id, status, reconciliation_status FROM relay_jobs WHERE logical_operation_id = ?1",
+            params![logical_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let Some((job_id, group_id, job_status, _job_recon)) = job else {
+        return Err(ApiError::validation(format!(
+            "workflow.releaseRelaySlot refuses node '{node_path}': no Relay job exists for logical operation '{logical_id}' — no slot is held"
+        )));
+    };
+    if !matches!(
+        job_status.as_str(),
+        "created" | "validated" | "dispatched" | "acknowledged" | "running" | "evaluated"
+    ) {
+        return Err(ApiError::validation(format!(
+            "workflow.releaseRelaySlot refuses job {job_id}: its status is already '{job_status}' — the slot is already free (resolution releases it; a release is a no-op)"
+        )));
+    }
+    // One tx: the job leaves the active set + the audit row
+    // (OD-19). The node is untouched — it stays `uncertain`.
+    crate::itsm::in_tx(engine, |engine| {
+        let rows = engine
+            .conn
+            .execute(
+                "UPDATE relay_jobs SET status = 'released', reconciliation_status = 'uncertain', updated_at = ?1 WHERE id = ?2 AND status IN ('created','validated','dispatched','acknowledged','running','evaluated')",
+                params![now_str(), job_id],
+            )
+            .map_err(ApiError::from)?;
+        if rows != 1 {
+            return Err(ApiError::validation(format!(
+                "Relay job {job_id} changed while this release was running — re-read the instance and try again"
+            )));
+        }
+        audit_row(
+            &engine.conn,
+            &ctx.username,
+            "workflow.relay_slot.release",
+            &instance_id,
+            "success",
+            &format!("Relay slot released by operator: job {job_id} (group {group_id}, node '{node_path}') status -> 'released' — the external operation may still be running; the node stays 'uncertain' and still requires reconciliation ({reason})"),
+        )?;
+        Ok(())
+    })?;
+    Ok(json!({
+        "instanceId": instance_id,
+        "stepKey": step_key,
+        "nodePath": node_path,
+        "jobId": job_id,
+        "groupId": group_id,
+        "released": true,
+        "nodeStillUncertain": true,
+    }))
+}
+
+/// `workflow.abandon_compensation` — `workflow:manage` (Gate 1
+/// I-12; W5 handoff). The operator escape hatch for a
+/// compensation run that cannot proceed: phase `running` stalled
+/// (the W5 progress guard stopped it — a node keeps failing
+/// without exhausting, e.g. a pre-lock refusal), or `pending` /
+/// `needs_intervention` the operator chooses not to resume.
+/// Sets the phase to `abandoned` (terminal — it never runs again)
+/// in a tx with audit. The compensation node rows are left as
+/// they are (the durable record of what ran and what did not);
+/// abandoning never claims the compensating steps ran, and never
+/// reopens the instance. A terminal phase is refused — there is
+/// nothing to abandon.
+pub fn abandon_compensation(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(
+        params,
+        "workflow.abandon_compensation",
+        Some(PERM_WORKFLOW_MANAGE),
+    )?;
+    let instance_id = p_str(params, "instanceId")?.to_string();
+    let reason = p_opt_str(params, "reason").unwrap_or("").to_string();
+    if reason.len() > 500 {
+        return Err(ApiError::validation(
+            "workflow.abandon_compensation reason must be <= 500 characters",
+        ));
+    }
+    crate::secret_scan::scan_text(&reason).map_err(|_| {
+        ApiError::validation(
+            "workflow.abandon_compensation reason refused: suspected secret content (fail-closed)",
+        )
+    })?;
+    load_instance(&engine.conn, &instance_id)?;
+    establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
+    let instance = load_instance(&engine.conn, &instance_id)?;
+    if instance.status != "failed" {
+        return Err(ApiError::compensation_not_resumable(format!(
+            "workflow.abandon_compensation refuses instance {instance_id}: status is '{}', not 'failed' — only a failed instance's compensation can be abandoned",
+            instance.status
+        )));
+    }
+    if !matches!(
+        instance.compensation_phase.as_str(),
+        "running" | "pending" | "needs_intervention"
+    ) {
+        return Err(ApiError::compensation_not_resumable(format!(
+            "workflow.abandon_compensation refuses instance {instance_id}: compensation_phase is '{}' — only a running, pending, or needs_intervention compensation can be abandoned (terminal phases never re-run and need no abandoning)",
+            instance.compensation_phase
+        )));
+    }
+    let from_phase = instance.compensation_phase.clone();
+    crate::itsm::in_tx(engine, |engine| {
+        let rows = engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET compensation_phase = 'abandoned', updated_at = ?1 WHERE id = ?2 AND compensation_phase IN ('running','pending','needs_intervention')",
+                params![now_str(), instance_id],
+            )
+            .map_err(ApiError::from)?;
+        if rows != 1 {
+            return Err(ApiError::validation(format!(
+                "Instance {instance_id} compensation phase changed while this abandon was running — re-read the instance and try again"
+            )));
+        }
+        audit_row(
+            &engine.conn,
+            &ctx.username,
+            "workflow.compensation.abandon",
+            &instance_id,
+            "success",
+            &format!(
+                "compensation abandoned by operator: phase '{from_phase}' -> 'abandoned' — the compensation run will never resume; completed steps stay completed, unrun steps stay unrun (no rollback is claimed){reason}",
+                reason = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                }
+            ),
+        )?;
+        Ok(())
+    })?;
+    Ok(instance_json(&load_instance(&engine.conn, &instance_id)?))
+}
+
 pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx =
         engine.require_session(params, "workflow.processTimers", Some(PERM_WORKFLOW_MANAGE))?;
@@ -8581,6 +9600,40 @@ pub fn describe_instance(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         // immutable start inputs (D-14). The renderer reads these
         // for display; `workflow_steps` stays the flat history.
         let exec_nodes = load_exec_nodes_for_instance(&engine.conn, &instance_id)?;
+        // W7 (Gate 2 §3.4 / contract matrix §5 R-7): each node's
+        // append-only verdict history + its latest verdict, its
+        // next scheduled reconciliation query, and the derived
+        // `reconciliationRequired` flag (uncertain for longer than
+        // the 1 h backoff cap — a derived flag, never stored).
+        let mut verdict_rows = engine
+            .conn
+            .prepare(
+                "SELECT node_id, verdict, source, evidence_source, decided_by, evidence_ref, note, decided_at FROM workflow_reconciliation_verdicts WHERE instance_id = ?1 ORDER BY decided_at ASC",
+            )
+            .map_err(ApiError::from)?;
+        let verdicts_iter = verdict_rows
+            .query_map(params![instance_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    json!({
+                        "verdict": r.get::<_, String>(1)?,
+                        "source": r.get::<_, String>(2)?,
+                        "evidenceSource": r.get::<_, String>(3)?,
+                        "decidedBy": r.get::<_, String>(4)?,
+                        "evidenceRef": r.get::<_, Option<String>>(5)?,
+                        "note": r.get::<_, Option<String>>(6)?,
+                        "decidedAt": r.get::<_, String>(7)?,
+                    }),
+                ))
+            })
+            .map_err(ApiError::from)?;
+        let mut verdicts_by_node: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        for r in verdicts_iter {
+            let (node_id, verdict) = r.map_err(ApiError::from)?;
+            verdicts_by_node.entry(node_id).or_default().push(verdict);
+        }
+        drop(verdict_rows);
         obj.insert(
             "execNodes".to_string(),
             Value::Array(
@@ -8612,6 +9665,10 @@ pub fn describe_instance(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                             "decisionId": n.decision_id,
                             "waitingChildPath": n.waiting_child_path,
                             "stateVersion": n.state_version,
+                            "reconciliationVerdict": n.reconciliation_verdict,
+                            "nextReconcileAt": n.next_reconcile_at,
+                            "reconciliationRequired": node_is_reconciliation_required(n),
+                            "verdicts": verdicts_by_node.get(&n.id).cloned().unwrap_or_default(),
                         })
                     })
                     .collect(),
@@ -8750,6 +9807,122 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     // node write. An instance owned by another live process is
     // not checked here (INSTANCE_LEASED).
     establish_instance_ownership(&engine.conn, &instance_id, &engine.owner_token)?;
+    // W7 (Gate 2 §4.2): the exec-node path runs BEFORE the flat
+    // path. An `uncertain` / `state-check` exec node for this step
+    // key resolves via the shared `apply_node_verdict` (verdict
+    // `operator_*`, evidence source `operator`, source
+    // `workflow.checkStep`) — the same verdict machinery as
+    // `workflow.reconcile`, so a wrong check is corrected by a new
+    // verdict, not a rewrite. A step key that matches several
+    // uncertain exec nodes (loop iterations / parallel branches) is
+    // ambiguous — resolve by node path via `workflow.reconcile`.
+    // No match falls through to the flat path unchanged.
+    let exec_nodes = load_exec_nodes_for_instance(&engine.conn, &instance_id)?;
+    let matching: Vec<&ExecNode> = exec_nodes
+        .iter()
+        .filter(|n| {
+            n.step_key.as_deref() == Some(step_key.as_str())
+                && matches!(n.status.as_str(), "uncertain" | "state-check")
+        })
+        .collect();
+    if matching.len() > 1 {
+        return Err(ApiError::validation(format!(
+            "workflow.checkStep refuses step '{step_key}': {} uncertain/state-check exec nodes share that step key (loop iterations / parallel branches) — resolve by node path via workflow.reconcile instead",
+            matching.len()
+        )));
+    }
+    if let Some(node) = matching.into_iter().next() {
+        // Gate 1 §8 rule 2b + contract matrix §6 step 7 (the same
+        // terminal rules as `workflow.reconcile`): a terminal
+        // compensation phase refuses the check outright (late
+        // reconciliation); a terminal instance (`failed` with a
+        // live phase, or `cancelled`) allows only
+        // `completed` / `failed` — never a retry, never an advance.
+        if instance.status == "failed"
+            && is_terminal_compensation_phase(&instance.compensation_phase)
+        {
+            let _ = engine.audit(
+                &ctx.username,
+                "workflow.step.check",
+                &instance_id,
+                "failed",
+                &format!(
+                    "late state-check refused: node '{}' outcome '{outcome}' on an instance whose compensation phase is already '{}' (terminal) — the terminal outcome is never changed; start a new instance if remediation is needed",
+                    node.node_path, instance.compensation_phase
+                ),
+            );
+            return Err(ApiError::late_reconciliation_refused_terminal(format!(
+                "Late reconciliation refused: node '{}' is on an instance whose compensation phase is already '{}' (terminal) — a terminal instance is never reopened (contract matrix §6 step 7)",
+                node.node_path, instance.compensation_phase
+            )));
+        }
+        let terminal_instance = is_terminal_status(&instance.status);
+        if terminal_instance && instance.status == "completed" {
+            return Err(ApiError::validation(format!(
+                "Workflow instance {instance_id} is 'completed' (terminal) — its outcome is closed; a state-check cannot change it"
+            )));
+        }
+        if terminal_instance && outcome == "retry" {
+            return Err(ApiError::validation(format!(
+                "workflow.checkStep retry is refused on a terminal instance ('{}'): only completed/failed outcomes are permitted after terminal — a retry would re-execute a step on a failed/cancelled instance (Gate 1 §8 rule 2b)",
+                instance.status
+            )));
+        }
+        // 4C attestation (Gate 2 §4.2): the node's action type is
+        // known directly here (no definition lookup, unlike the
+        // flat path). A retry of a non-idempotent action needs the
+        // operator's attestation in the note.
+        if outcome == "retry" {
+            if let Some(action_type) = &node.action_type {
+                let catalogue = load_catalogue(&engine.conn)?;
+                if action_is_external_non_idempotent(&catalogue, action_type)
+                    && note.trim().is_empty()
+                {
+                    return Err(ApiError::validation(format!(
+                        "workflow.checkStep retry of step '{step_key}' ({action_type}) requires operator attestation: the action declares idempotencySupport 'none', so a manual retry may repeat an effect that already landed — pass a non-empty note attesting the effect did not occur or is safe to repeat (Gate 2 §4.2, 4C qualification)"
+                    )));
+                }
+            }
+        }
+        let verdict = match outcome.as_str() {
+            "completed" => "operator_completed",
+            "failed" => "operator_failed",
+            _ => "operator_retry",
+        };
+        let detail = format!("state-check: operator confirmed completed ({note})");
+        apply_node_verdict(
+            engine,
+            &ctx.username,
+            &instance,
+            node,
+            verdict,
+            "operator",
+            "workflow.checkStep",
+            "workflow.step.check",
+            "",
+            &note,
+            &detail,
+        )?;
+        if terminal_instance {
+            // Already terminal: the verdict is recorded, the node
+            // resolves, the slot releases, the phase unblocks —
+            // but the instance is never reopened and never
+            // advanced (rule 2b).
+            return Ok(instance_json(&load_instance(&engine.conn, &instance_id)?));
+        }
+        if outcome == "failed" {
+            // Mirrors the flat path: a failed state-check fails
+            // the instance (compensation follows).
+            fail_instance(
+                engine,
+                &instance,
+                "STATE_CHECK_FAILED",
+                &format!("operator state-check: step '{step_key}' did not complete ({note})"),
+            );
+            return Ok(instance_json(&load_instance(&engine.conn, &instance_id)?));
+        }
+        return advance_instance(engine, &instance_id);
+    }
     if is_terminal_status(&instance.status) {
         return Err(ApiError::validation(format!(
             "Workflow instance {instance_id} is '{}' (terminal)",
@@ -8778,9 +9951,8 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     // that may already have landed, so it requires the operator's
     // explicit attestation — a non-empty note stating the effect did
     // not occur or is safe to repeat. The note is audited with the
-    // operator's identity below. (Exec-node checkStep resolution is
-    // W7's work; this rule applies to the flat-path checkStep that
-    // exists today.)
+    // operator's identity below. (The exec-node path above applies
+    // the same rule using the node's own action type — W7.)
     if outcome == "retry" {
         let def = load_definition_version(
             &engine.conn,

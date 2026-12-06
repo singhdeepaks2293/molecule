@@ -574,6 +574,14 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "stepCount",
         "failedSteps",
         "outcome",
+        // Automation Studio Phase 2 W7 (issue #26): the
+        // reconciliation verdict on
+        // `molecule.workflow.node.reconciled` — the node path, the
+        // verdict (one of Gate 2 §3.4's six), and whether the
+        // evidence came from the adapter or an operator (NB-2).
+        "nodePath",
+        "verdict",
+        "evidenceSource",
         "authorizedBy",
         "executorId",
         "changeId",
