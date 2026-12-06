@@ -1,0 +1,229 @@
+// Unit tests for adoption pure functions (plan D10). Always run:
+//   node --test tests/docker-updater/adopt-lib.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  adoptionTags, canonicalPathCheck, classifyDataInventory,
+  classifyEvidence, dekFormatCheck, detectExistingAdoption,
+  ownershipPlan, peerCredAssessment, renderedConfigMirror,
+  sentinelAssessment, transformCompose, unifiedDiff, verifyInventory,
+} from "../../scripts/adopt/lib.mjs";
+
+const COMMIT = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const IMAGE_ID = "sha256:" + "c".repeat(64);
+
+test("evidence tier 1: label agrees with independent source", () => {
+  const r = classifyEvidence({
+    labelRevision: COMMIT, independentRevision: COMMIT,
+    declaredCommit: COMMIT, commitOnCanonicalMain: null, imageId: IMAGE_ID,
+  });
+  assert.equal(r.tier, 1);
+  assert.equal(r.baselineUnverified, false);
+  assert.equal(r.anchorCommit, COMMIT);
+});
+
+test("evidence: disagreeing sources stop adoption", () => {
+  const r = classifyEvidence({
+    labelRevision: COMMIT, independentRevision: OTHER,
+    declaredCommit: COMMIT, commitOnCanonicalMain: true, imageId: IMAGE_ID,
+  });
+  assert.equal(r.tier, null);
+  assert.match(r.refusals.join(" "), /disagrees/);
+});
+
+test("evidence tier 2: fresh build from declared commit on main", () => {
+  const r = classifyEvidence({
+    declaredCommit: COMMIT, commitOnCanonicalMain: true,
+    imageId: IMAGE_ID, freshBuildFromDeclared: true,
+  });
+  assert.equal(r.tier, 2);
+  assert.equal(r.baselineUnverified, false);
+});
+
+test("evidence tier 3 requires explicit attestation and flags baseline", () => {
+  const refused = classifyEvidence({
+    declaredCommit: COMMIT, commitOnCanonicalMain: true, imageId: IMAGE_ID,
+  });
+  assert.equal(refused.tier, null);
+  const r = classifyEvidence({
+    declaredCommit: COMMIT, commitOnCanonicalMain: true,
+    imageId: IMAGE_ID, tier3Attested: true,
+  });
+  assert.equal(r.tier, 3);
+  assert.equal(r.baselineUnverified, true);
+});
+
+test("evidence below tier 3: not on main / unchecked / no exact image id", () => {
+  for (const input of [
+    { declaredCommit: COMMIT, commitOnCanonicalMain: false, imageId: IMAGE_ID, tier3Attested: true },
+    { declaredCommit: COMMIT, commitOnCanonicalMain: null, imageId: IMAGE_ID, tier3Attested: true },
+    { declaredCommit: COMMIT, commitOnCanonicalMain: true, imageId: "molecule-web:latest", tier3Attested: true },
+    { declaredCommit: "not-a-commit", commitOnCanonicalMain: true, imageId: IMAGE_ID, tier3Attested: true },
+    { imageId: IMAGE_ID },
+  ]) {
+    assert.equal(classifyEvidence(input).tier, null, JSON.stringify(input));
+  }
+});
+
+test("adoption tags are commit12 + current + previous", () => {
+  assert.deepEqual(adoptionTags(COMMIT), [
+    `molecule-web:${COMMIT.slice(0, 12)}`,
+    "molecule-web:current",
+    "molecule-web:previous",
+  ]);
+});
+
+test("re-adoption evidence refuses fresh adoption", () => {
+  assert.equal(detectExistingAdoption({}).refuseFresh, false);
+  for (const key of ["marker", "journal", "keys", "gate", "attestation"]) {
+    const r = detectExistingAdoption({ [key]: true });
+    assert.equal(r.refuseFresh, true, key);
+    assert.match(r.message, /re-adoption\/recovery/);
+  }
+});
+
+test("canonical path check refuses symlink components and relative paths", () => {
+  const fakeLstat = (p) => ({ isSymbolicLink: () => p === "/srv/link" });
+  assert.equal(canonicalPathCheck("/srv/molecule", fakeLstat).ok, true);
+  assert.equal(canonicalPathCheck("/srv/link/molecule", fakeLstat).ok, false);
+  assert.equal(canonicalPathCheck("relative/path", fakeLstat).ok, false);
+});
+
+test("rendered config mirror compares hashes", () => {
+  assert.equal(renderedConfigMirror("a: 1\n", "a: 1\n").match, true);
+  assert.equal(renderedConfigMirror("a: 1\n", "a: 2\n").match, false);
+  assert.equal(renderedConfigMirror("", "").match, false);
+});
+
+test("sentinel: non-empty or wrong filesystem refuses preflight", () => {
+  const good = sentinelAssessment({ exists: true, isDirectory: true, entryCount: 0, device: 10, daemonDevice: 10 });
+  assert.equal(good.diskPreflightAvailable, true);
+  const nonEmpty = sentinelAssessment({ exists: true, isDirectory: true, entryCount: 2, device: 10, daemonDevice: 10 });
+  assert.equal(nonEmpty.ok, false);
+  const wrongFs = sentinelAssessment({ exists: true, isDirectory: true, entryCount: 0, device: 11, daemonDevice: 10 });
+  assert.equal(wrongFs.diskPreflightAvailable, false);
+  const unknown = sentinelAssessment({ exists: true, isDirectory: true, entryCount: 0, device: 10, daemonDevice: null });
+  assert.equal(unknown.diskPreflightAvailable, false);
+  assert.match(unknown.note, /unavailable/);
+});
+
+test("ownership plan chowns known files only, reports unknown", () => {
+  const plan = ownershipPlan([
+    { path: "molecule.db", type: "file" },
+    { path: "dek.key", type: "file" },
+    { path: "evidence/x.bin", type: "file" },
+    { path: "mystery.txt", type: "file" },
+  ]);
+  assert.deepEqual(plan.chown.map((c) => c.path).sort(), ["dek.key", "molecule.db"]);
+  assert.deepEqual(plan.reportUnknown, ["mystery.txt"]);
+  assert.equal(plan.refuseApply, true);
+  const clean = ownershipPlan([{ path: "molecule.db-wal", type: "file" }]);
+  assert.equal(clean.refuseApply, false);
+});
+
+test("inventory classification separates known and unknown", () => {
+  const { known, unknown } = classifyDataInventory([
+    { path: "molecule.db", type: "file" },
+    { path: "random", type: "dir" },
+  ]);
+  assert.equal(known.length, 1);
+  assert.equal(unknown.length, 1);
+});
+
+test("backup inventory verification is its own claim", () => {
+  const manifest = [
+    { path: "molecule.db", size: 10, sha256: "a".repeat(64) },
+    { path: "dek.key", size: 65, sha256: "b".repeat(64) },
+  ];
+  assert.equal(verifyInventory(manifest, manifest).ok, true);
+  const missingDek = verifyInventory([manifest[0]], manifest);
+  assert.equal(missingDek.ok, false);
+  assert.equal(missingDek.dekPresent, false);
+  const tampered = verifyInventory(
+    [{ ...manifest[0], sha256: "c".repeat(64) }, manifest[1]], manifest);
+  assert.equal(tampered.ok, false);
+});
+
+test("dek format check", () => {
+  assert.equal(dekFormatCheck("ab".repeat(32)).ok, true);
+  assert.equal(dekFormatCheck("xyz").ok, false);
+});
+
+const ORIGINAL_COMPOSE = `services:
+  molecule-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: molecule-web:2026-12-01
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - molecule-data:/app/data
+    environment:
+      MOLECULE_DATA_DIR: "/app/data"
+
+volumes:
+  molecule-data:
+`;
+
+test("compose transform adds updater service, mounts, env, network", () => {
+  const r = transformCompose(ORIGINAL_COMPOSE, {
+    projectDir: "/srv/molecule", sentinelDir: "/var/lib/docker/sentinel",
+  });
+  assert.equal(r.alreadyApplied, false);
+  assert.deepEqual(r.warnings, []);
+  for (const needle of [
+    "image: ${MOLECULE_IMAGE:-molecule-web:current}",
+    "MOLECULE_DEPLOYMENT_MODE",
+    "molecule-updater-control:/control:ro",
+    "molecule-updater:",
+    'profiles: ["updater"]',
+    "/var/run/docker.sock:/var/run/docker.sock",
+    "/srv/molecule:/srv/molecule",
+    "/var/lib/docker/sentinel:/sentinel:ro",
+    "molecule-internal:",
+    "internal: true",
+  ]) {
+    assert.ok(r.text.includes(needle), needle);
+  }
+  // Socket appears exactly once: on the sidecar, never the app.
+  assert.equal(r.text.split("/var/run/docker.sock").length - 1, 2); // src:dst of one mount
+  const appSection = r.text.split("molecule-updater:")[0];
+  assert.ok(!appSection.includes("docker.sock"));
+});
+
+test("compose transform refuses already-adopted file", () => {
+  const once = transformCompose(ORIGINAL_COMPOSE, {
+    projectDir: "/srv/molecule", sentinelDir: "/var/lib/docker/sentinel",
+  });
+  const twice = transformCompose(once.text, {
+    projectDir: "/srv/molecule", sentinelDir: "/var/lib/docker/sentinel",
+  });
+  assert.equal(twice.alreadyApplied, true);
+  assert.equal(twice.text, once.text);
+});
+
+test("unified diff shows additions and removals", () => {
+  const diff = unifiedDiff("a\nb\n", "a\nc\n");
+  assert.match(diff, /-b/);
+  assert.match(diff, /\+c/);
+});
+
+test("peer-cred assessment: unproven is failure, never substitution", () => {
+  const good = peerCredAssessment({
+    peerUid: 10002, socketGid: 10003, socketMode: 0o660,
+    webCanConnect: false, webCanTraverse: false, fakeListenerUid: 10001,
+  });
+  assert.equal(good.ok, true);
+  const unproven = peerCredAssessment({
+    peerUid: null, socketGid: 10003, socketMode: 0o660,
+    webCanConnect: false, webCanTraverse: false, fakeListenerUid: 10001,
+  });
+  assert.equal(unproven.ok, false);
+  const webCan = peerCredAssessment({
+    peerUid: 10002, socketGid: 10003, socketMode: 0o660,
+    webCanConnect: true, webCanTraverse: false, fakeListenerUid: 10001,
+  });
+  assert.equal(webCan.ok, false);
+});

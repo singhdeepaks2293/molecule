@@ -1,33 +1,213 @@
-# Molecule — Docker web serving (browser access)
+# Molecule — Docker web serving (browser access) + updater sidecar
 #
 # One command serves the whole app in a browser:
 #   docker compose -f docker-compose.web.yml up --build
 # then open http://localhost:8080
 #
-# One container serves the built frontend over HTTP and proxies
-# JSON-RPC to the real Rust engine (scripts/web-server.mjs). The
-# Electron app is untouched — this is an additional browser path, not
-# a replacement. Data persists in the named molecule-data volume, so
-# the first-admin account survives container restarts; reset it with
+# The app container's root PID 1 entrypoint (scripts/entrypoint.mjs)
+# spawns the Rust engine as UID 10002 and the web-server as UID
+# 10001 (plan D2/D9-3a); browser RPC reaches the engine over an app
+# Unix socket, and the engine's internal RPC socket in /rpc is
+# reachable only by the engine and the updater sidecar
+# (molecule-rpc group 10003) — never by the web-server. Data
+# persists in the named molecule-data volume, so the first-admin
+# account survives container restarts; reset it with
 # `docker compose -f docker-compose.web.yml down -v`.
 #
 # Loopback-only by design (D-18): the port is mapped to 127.0.0.1 on
 # the host, never 0.0.0.0. The server binds 0.0.0.0 inside the
-# container only so Docker port mapping works.
+# container only so Docker port mapping works. An operator port
+# override belongs in docker-compose.override.yml (operator-owned;
+# the updater never edits it).
+#
+# Self-update (Docker adapter #35, plan D1/D10) is opt-in: the
+# molecule-updater sidecar runs only under the `updater` profile
+#   docker compose -f docker-compose.web.yml --profile updater up -d
+# and only after the D10 adoption procedure. Without it, check/
+# prepare still work and "Update now" shows the structured
+# unavailable reason; the manual path (git pull + compose up
+# --build, operator-run) remains.
 services:
   molecule-web:
     build:
       context: .
       dockerfile: Dockerfile.web
-    image: molecule-web:2026-12-01
-    init: true
+      args:
+        # Baked as OCI revision label + MOLECULE_COMMIT env. The
+        # updater passes the exact candidate hash when it builds a
+        # candidate image; a plain local build leaves it empty
+        # (shown as unknown, never guessed).
+        MOLECULE_COMMIT: "${MOLECULE_COMMIT:-}"
+    # The updater retags molecule-web:current / :previous and writes
+    # MOLECULE_IMAGE to the project .env to select the release; the
+    # default is the current alias.
+    image: "${MOLECULE_IMAGE:-molecule-web:current}"
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"
-    volumes:
-      - molecule-data:/app/data
     environment:
       MOLECULE_DATA_DIR: "/app/data"
       MOLECULE_WEB_PORT: "8080"
+      MOLECULE_DEPLOYMENT_MODE: "docker-web"
+      MOLECULE_REPO_DIR: "/repo"
+      MOLECULE_CONTROL_DIR: "/control"
+      MOLECULE_APP_RPC_SOCKET: "/run/molecule-app/app.sock"
+      MOLECULE_INTERNAL_RPC_SOCKET: "/rpc/engine.sock"
+      MOLECULE_UPDATER_URL: "http://molecule-updater:8791"
+      # Written by the updater (managed .env key) for gated
+      # candidate starts; empty in ordinary operation.
+      MOLECULE_START_MAINTENANCE: "${MOLECULE_START_MAINTENANCE:-}"
+    volumes:
+      - molecule-data:/app/data
+      # Engine check/prepare checkout (operational input only, D3);
+      # shared read-write with the sidecar.
+      - molecule-repo:/repo
+      # Ed25519 public key + gate file + adoption marker +
+      # attestation. READ-ONLY here: the app cannot replace the key
+      # it verifies against or delete the gate that constrains it.
+      - molecule-updater-control:/control:ro
+      # Internal RPC socket volume. Only the engine (listen, UID
+      # 10002) and the sidecar (connect, molecule-rpc group) can use
+      # it; the web-server UID cannot traverse the 0710 directory.
+      - molecule-updater-rpc:/rpc
+    # Root entrypoint drops to per-child UIDs via setpriv
+    # (no_new_privs, empty capability sets). The entrypoint itself
+    # keeps only the four capabilities it needs; children inherit
+    # none of them.
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, KILL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/molecule
+      - /run/molecule-app
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    networks:
+      - default
+      - molecule-internal
 
+  # Updater sidecar (plan D1): the Docker supervisor. Opt-in via
+  # profile; no published ports; internal network only.
+  #
+  # WARNING — Docker socket is root-equivalent on the host: anything
+  # that can call the Docker API can start a privileged container
+  # mounting / and own the host. Mounting it here does not make that
+  # go away; it confines it to the smallest, least-exposed component
+  # (no published port, no data-volume write access, read-only root
+  # filesystem, cap_drop ALL). The app container never sees the
+  # socket. A compromise of this sidecar is a host compromise — that
+  # is the operator's explicit opt-in (profile + socket mount).
+  molecule-updater:
+    profiles: ["updater"]
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+      args:
+        # Operator-supplied checksums for the pinned Docker/Compose
+        # CLIs; build fails closed without them (adoption runbook).
+        DOCKER_CLI_SHA256: "${DOCKER_CLI_SHA256:-}"
+        COMPOSE_CLI_SHA256: "${COMPOSE_CLI_SHA256:-}"
+    image: molecule-updater:current
+    restart: unless-stopped
+    # Non-root: UID/GID 10003 (molecule-rpc, so it can connect to the
+    # engine's internal socket). Socket access needs the host docker
+    # group's GID — set DOCKER_SOCKET_GID from `getent group docker`
+    # on the host during adoption; 999 is only a common default and
+    # adoption verifies it live rather than trusting it.
+    user: "10003:10003"
+    group_add:
+      - "${DOCKER_SOCKET_GID:-999}"
+    environment:
+      MOLECULE_UPDATER_HTTP_PORT: "8791"
+      MOLECULE_ENGINE_RPC_SOCKET: "/rpc/engine.sock"
+      MOLECULE_REPO_DIR: "/repo"
+      MOLECULE_UPDATER_CONTROL_DIR: "/control"
+      MOLECULE_UPDATER_KEYS_DIR: "/keys"
+      MOLECULE_UPDATER_JOURNAL_DIR: "/journal"
+      MOLECULE_UPDATER_BACKUPS_DIR: "/backups"
+      MOLECULE_UPDATER_BUILD_DIR: "/build"
+      MOLECULE_UPDATER_DATA_DIR: "/data"
+      MOLECULE_APP_HEALTH_URL: "http://molecule-web:8080/health"
+      MOLECULE_ENGINE_UID: "10002"
+      MOLECULE_HELPER_IMAGE_ID: "${MOLECULE_HELPER_IMAGE_ID:-}"
+      # Project directory, bind-mounted at its canonicalized host
+      # absolute path (path mirroring, plan D1 Q-1): adoption sets
+      # MOLECULE_PROJECT_DIR in .env to that path and proves
+      # host-rendered vs sidecar-rendered `docker compose config`
+      # hashes match. The ./:/project default is a placeholder that
+      # adoption refuses as unmirrored.
+      MOLECULE_PROJECT_DIR: "${MOLECULE_PROJECT_DIR:-/project}"
+      # Empty host directory on the Docker data-root filesystem,
+      # mounted read-only for statvfs free-space measurement only.
+      MOLECULE_DAEMON_SENTINEL_DIR: "/daemon-sentinel"
+    volumes:
+      # Root-equivalent — see the warning above. Sidecar only.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Ed25519 PRIVATE key (0600) + snapshot-encryption key.
+      # Sidecar-only; no candidate/helper container ever mounts it.
+      - molecule-updater-keys:/keys
+      # Append-only journal, adoption record, Compose snapshots,
+      # approval records. Sidecar-only.
+      - molecule-updater-journal:/journal
+      # DB backup artifacts. Sidecar + trusted-helper one-offs only.
+      - molecule-updater-backups:/backups
+      # Public key + gate + marker + attestation: RW here, RO in app.
+      - molecule-updater-control:/control
+      # Fresh canonical clone per run; wiped per run.
+      - molecule-updater-build:/build
+      # Shared engine check/prepare checkout.
+      - molecule-repo:/repo
+      # Internal RPC socket volume (connect as molecule-rpc).
+      - molecule-updater-rpc:/rpc
+      # Live data, READ-ONLY in the sidecar (backup/schema reads via
+      # trusted-helper one-offs; the only RW data mount besides the
+      # app is the short-lived restore one-off).
+      - molecule-data:/data:ro
+      # Project directory at its mirrored host path (see env note).
+      # The sidecar writes only the two managed .env keys.
+      - "${MOLECULE_PROJECT_DIR:-.}:${MOLECULE_PROJECT_DIR:-/project}"
+      # Daemon-filesystem sentinel (empty dir, statvfs only).
+      - "${MOLECULE_SENTINEL_DIR:-./.molecule-sentinel}:/daemon-sentinel:ro"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    networks:
+      - molecule-internal
+      # Egress only for the sidecar's fresh canonical git clone
+      # (D3); no published ports. The internal endpoint remains
+      # reachable only via molecule-internal from the app. This is
+      # a necessary deviation from a purely internal placement:
+      # clone+build provenance requires reaching github.com.
+      - molecule-updater-egress
+
+networks:
+  molecule-updater-egress:
+  # App <-> sidecar only. Internal: no egress, no published ports;
+  # the sidecar's run-request endpoint is reachable only from the
+  # app container on this network.
+  molecule-internal:
+    internal: true
+
+# Volume names are project-prefixed by Compose (e.g.
+# <project>_molecule-data); the plan's names are the logical names
+# below. molecule-data keeps its pre-adapter name so existing
+# deployments keep their data across adoption.
 volumes:
   molecule-data:
+  molecule-repo:
+  molecule-updater-keys:
+  molecule-updater-journal:
+  molecule-updater-backups:
+  molecule-updater-control:
+  molecule-updater-build:
+  molecule-updater-rpc:

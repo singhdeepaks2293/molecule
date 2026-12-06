@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -10,7 +10,13 @@ import {
   ValidationSummary,
 } from "../components/primitives";
 import { ConfirmDialog, ErrorState, LoadingState } from "../components/feedback";
-import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import {
+  getApi,
+  hasPermission,
+  isDesignPreview,
+  type DockerUpdateRunResult,
+  type UpdaterStatus,
+} from "../lib/api";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -138,15 +144,45 @@ function settingsFromForms(
  * On-demand only: the Admin presses "Check for updates"
  * (`update.check`); when an update is available the candidate is
  * prepared (`update.prepare`) so the classification + restart
- * requirements show before anything is applied; "Update now" runs
- * the supervisor (`app.updateRun`, reusing the prepared operation)
- * — it clones + builds the candidate in `staged`, hands the engine
- * over, restarts it, health-checks it, and promotes or rolls back.
- * There is no background auto-check and no push notification. The
- * supervisor's end-to-end flow is not verified in this build (it
- * needs a live Fedora host run); `update.check` / `update.prepare`
- * / `update.status` are the safe on-demand entry points.
+ * requirements show before anything is applied; "Update now"
+ * confirms the exact candidate hash.
+ *
+ * Docker/web mode (adapter #35, plan D8): confirming sends the
+ * sidecar-witnessed approval + run request (`app.updateRun`,
+ * intercepted by the web-server) and returns immediately; this
+ * panel then polls `update.status` through the stages, showing
+ * "restarting — reconnecting" while the container swaps and the
+ * provisional-promotion state as its own step, instead of erroring.
+ * Availability is probed on load (`app.updaterStatus`): with the
+ * sidecar down, check/prepare still work and "Update now" is
+ * disabled with the specific reason. Electron mode keeps the
+ * blocking supervisor run and its terminal outcome.
  */
+
+const TERMINAL_STATES = new Set(["promoted", "rolled_back", "recovery", "failed", "cancelled"]);
+
+const STAGE_LABELS: Record<string, string> = {
+  fetching: "Fetching candidate",
+  verifying: "Verifying provenance",
+  building: "Building candidate image",
+  preflight: "Preflight checks",
+  maintenance: "Maintenance — draining and handing over",
+  migrating: "Migrating database",
+  validating: "Validating candidate health",
+  provisional: "Candidate healthy — restarting to finish",
+  rolling_back: "Rolling back",
+  promoted: "Promoted — running the new release",
+  rolled_back: "Rolled back to the previous release",
+  recovery: "Recovery — manual intervention required",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+function stageLabel(state: string | null | undefined): string {
+  if (!state) return "—";
+  return STAGE_LABELS[state] ?? state;
+}
+
 function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const { notify } = useToast();
   const [lastOp, setLastOp] = useState<UpdateOperation | null>(null);
@@ -154,26 +190,74 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const [manifest, setManifest] = useState<ReleaseManifest | null>(null);
   const [preparedOpId, setPreparedOpId] = useState<string | null>(null);
   const [runResult, setRunResult] = useState<UpdateRunResult | null>(null);
+  const [dockerRun, setDockerRun] = useState<DockerUpdateRunResult | null>(null);
+  const [updater, setUpdater] = useState<UpdaterStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [needsReconfirm, setNeedsReconfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const runningRef = useRef(false);
+  runningRef.current = running;
 
   /** Backend-driven permission: the engine enforces `update:admin`
    *  for every `update.*` method and for `app.updateRun`. */
   const canUpdate = !isDesignPreview && hasPermission("update:admin");
+  // Web mode with the sidecar unreachable: disable only the run,
+  // with the reason. NOT_WEB_MODE (Electron) never disables it.
+  const updaterUnavailable =
+    updater !== null && !updater.available && updater.code === "UPDATER_UNAVAILABLE";
+  const approval = dockerRun?.approval ?? updater?.approval ?? null;
+  const approvalExpired =
+    approval?.expiresAt !== undefined && Date.parse(approval.expiresAt) <= Date.now();
+  const currentCommit =
+    updater?.currentCommit ?? check?.currentCommit ?? lastOp?.previousCommit ?? null;
+  const liveStage = updater?.stage ?? updater?.state ?? lastOp?.state ?? null;
+  const provisional =
+    liveStage === "provisional" || updater?.provisional === true;
 
-  const loadStatus = useCallback(() => {
-    getApi()
-      .updateStatus()
-      .then((res) => {
-        if (res.ok) setLastOp(res.data.operation);
-      })
-      .catch(() => undefined);
-  }, []);
+  const loadStatus = useCallback(async () => {
+    const [statusRes, updaterRes] = await Promise.allSettled([
+      getApi().updateStatus(),
+      getApi().updaterStatus(),
+    ]);
+    let reachable = false;
+    if (statusRes.status === "fulfilled" && statusRes.value.ok) {
+      reachable = true;
+      const op = statusRes.value.data.operation;
+      setLastOp(op);
+      if (op && TERMINAL_STATES.has(op.state)) {
+        if (runningRef.current) {
+          setRunning(false);
+          if (op.state === "promoted") notify("success", "Update promoted — running the new release.");
+          else if (op.state === "rolled_back")
+            notify("error", "The candidate failed health and was rolled back to the previous release.");
+          else if (op.state === "recovery")
+            notify("error", "Manual recovery is required — the deployment remains gated.");
+        }
+      } else if (op && !TERMINAL_STATES.has(op.state) && op.state !== "verifying") {
+        // A run is in flight (possibly started before this page load).
+        setRunning(true);
+      }
+    }
+    if (updaterRes.status === "fulfilled" && updaterRes.value.ok) {
+      setUpdater(updaterRes.value.data);
+    }
+    // During the container swap the API is briefly unreachable:
+    // that is an expected stage, not an error.
+    setReconnecting(runningRef.current && !reachable);
+  }, [notify]);
 
   useEffect(() => {
-    loadStatus();
+    void loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => void loadStatus(), 3000);
+    return () => clearInterval(timer);
+  }, [running, loadStatus]);
 
   const handleCheck = async () => {
     setChecking(true);
@@ -182,6 +266,8 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     setManifest(null);
     setPreparedOpId(null);
     setRunResult(null);
+    setDockerRun(null);
+    setNeedsReconfirm(false);
     const res = await getApi().updateCheck();
     if (!res.ok) {
       setError(res.error.message);
@@ -204,21 +290,50 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
       }
     }
     setChecking(false);
+    void loadStatus();
   };
 
   const handleUpdateNow = async () => {
     setUpdating(true);
     setError(null);
     setRunResult(null);
-    const res = await getApi().updateRun(preparedOpId ? { operationId: preparedOpId } : {});
+    setDockerRun(null);
+    const res = await getApi().updateRun({
+      ...(preparedOpId ? { operationId: preparedOpId } : {}),
+      ...(manifest ? { candidateCommit: manifest.commit } : {}),
+    });
+    setUpdating(false);
     if (!res.ok) {
       setError(res.error.message);
-      setUpdating(false);
+      setNeedsReconfirm(true);
       return;
     }
+    if ("accepted" in res.data) {
+      // Docker/web: asynchronous acceptance; poll the operation.
+      setDockerRun(res.data);
+      if (res.data.accepted) {
+        setNeedsReconfirm(false);
+        setRunning(true);
+        notify(
+          "success",
+          res.data.alreadyRunning
+            ? "That update is already running — showing its live stage."
+            : "Update accepted — approval recorded; the updater is running it.",
+        );
+        void loadStatus();
+      } else {
+        // Refused/unavailable/expired approval: retrying always
+        // means re-confirming — approval is single-use and is
+        // never silently re-issued.
+        setNeedsReconfirm(true);
+        setError(res.data.reason ?? "The updater refused the run request.");
+        void loadStatus();
+      }
+      return;
+    }
+    // Electron: blocking terminal outcome.
     setRunResult(res.data);
     setLastOp(res.data.operation);
-    setUpdating(false);
     if (res.data.outcome === "promoted") {
       notify("success", "Update installed — the app is restarting from the new release.");
     } else if (res.data.outcome === "rolled_back") {
@@ -243,11 +358,13 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     <div>
       <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
         Self-update fetches the latest code from the Molecule GitHub
-        repository (main branch only), rebuilds it in an isolated
-        `staged` release, hands the engine over, and promotes it only
+        repository (main branch only), builds the exact candidate,
+        hands the engine over under maintenance, and promotes it only
         after health checks pass — or rolls back. There is no
         background auto-check: press “Check for updates” when you
-        want to look. Signed releases are not verified in Phase 1.
+        want to look. Signed releases are not verified yet; provenance
+        and your approval of the exact commit below are the trust
+        decision.
       </p>
       {!canUpdate && (
         <p className="form-note">
@@ -256,24 +373,55 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             : "Only an Admin (update:admin) can check for or run updates."}
         </p>
       )}
+      {updater?.baselineUnverified && (
+        <p className="form-note" role="alert">
+          <strong>baseline-unverified:</strong> this deployment was adopted
+          from a declared commit whose provenance could not be proven
+          (adoption Tier 3). Fast-forward checks anchor on that declared
+          commit; verify the full declared → candidate range below
+          before approving.
+        </p>
+      )}
+      {updaterUnavailable && (
+        <p className="form-note" role="alert">
+          Updates cannot run right now: {updater?.reason ?? "the Docker updater sidecar is not running."}{" "}
+          Checking and preparing still work; the manual path
+          (`git pull` + `docker compose up --build`) remains available.
+        </p>
+      )}
       <dl className="kv-list">
         <dt>Current version</dt>
         <dd className="mono">{appVersion ?? "—"}</dd>
         <dt>Current commit</dt>
-        <dd className="mono">{lastOp?.previousCommit ?? check?.currentCommit ?? "—"}</dd>
+        <dd className="mono" style={{ wordBreak: "break-all" }}>{currentCommit ?? "—"}</dd>
+        <dt>Trusted updater key</dt>
+        <dd className="mono" style={{ wordBreak: "break-all" }}>
+          {updater?.publicKeyFingerprint ?? "— (not adopted / sidecar unavailable)"}
+        </dd>
+        {approval && (
+          <>
+            <dt>Approval</dt>
+            <dd>
+              Approved by {approval.approvedBy ?? approval.approver ?? "an Admin"}
+              {approval.expiresAt ? ` · expires ${approval.expiresAt}` : ""}
+              {approvalExpired ? " · EXPIRED — re-confirm to approve again" : ""}
+              {approval.consumed ? " · consumed" : ""}
+            </dd>
+          </>
+        )}
       </dl>
       <div className="login-actions" style={{ marginTop: 12 }}>
-        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || checking || updating} onClick={() => void handleCheck()}>
+        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || checking || updating || running} onClick={() => void handleCheck()}>
           Check for updates
         </Button>
-        <Button variant="ghost" type="button" disabled={checking || updating} onClick={loadStatus}>
+        <Button variant="ghost" type="button" disabled={checking || updating} onClick={() => void loadStatus()}>
           Refresh status
         </Button>
       </div>
-      {error && <ErrorState title="Update check failed" description={error} onRetry={() => void handleCheck()} />}
+      {error && <ErrorState title="Update failed" description={error} onRetry={() => void handleCheck()} />}
       {check && check.checked && !check.available && (
         <p className="form-note" style={{ marginTop: 12 }}>
-          You are up to date{check.currentCommit ? ` (commit ${check.currentCommit.slice(0, 12)})` : ""}.
+          You are up to date{check.currentCommit ? ` (commit ${check.currentCommit})` : ""}.
         </p>
       )}
       {check && !check.checked && (
@@ -281,11 +429,42 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           Couldn’t check for updates{check.reason ? `: ${check.reason}` : "."} Try again.
         </p>
       )}
+      {(running || reconnecting) && (
+        <Card title="Update running">
+          <dl className="kv-list">
+            <dt>Stage</dt>
+            <dd>
+              {reconnecting
+                ? "Restarting — reconnecting…"
+                : provisional
+                  ? "Candidate healthy — restarting to finish"
+                  : stageLabel(liveStage)}
+            </dd>
+            <dt>Operation</dt>
+            <dd className="mono">{lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
+          </dl>
+          <p className="form-note">
+            The container restarts twice during an update (candidate
+            start, then final promotion), so this page will briefly
+            lose contact each time and reconnect on its own. Ordinary
+            writes are refused while the deployment is gated for the
+            update.
+          </p>
+        </Card>
+      )}
       {check?.available && manifest && (
         <Card title="Update available" >
           <dl className="kv-list">
             <dt>Candidate commit</dt>
-            <dd className="mono">{manifest.commit.slice(0, 12)} ({manifest.version})</dd>
+            <dd className="mono" style={{ wordBreak: "break-all", fontWeight: 600 }}>
+              {manifest.commit}
+            </dd>
+            <dt>Previous commit</dt>
+            <dd className="mono" style={{ wordBreak: "break-all" }}>
+              {manifest.previousCommit || currentCommit || "—"}
+            </dd>
+            <dt>Version</dt>
+            <dd className="mono">{manifest.version}</dd>
             <dt>Changed components</dt>
             <dd className="mono">{manifest.components.join(", ") || "none"}</dd>
             <dt>Restart required</dt>
@@ -293,14 +472,47 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             <dt>Longer startup</dt>
             <dd>{manifest.longStartup ? "Yes (120 s health deadline)" : "No (60 s health deadline)"}</dd>
           </dl>
+          <p className="form-note">
+            This manifest comes from the local checkout; execution
+            re-verifies the candidate independently before anything
+            runs. Verify the full candidate hash above against the
+            canonical repository before confirming.
+          </p>
+          <p className="form-note" role="alert">
+            <strong>
+              Approving installs this code as Molecule itself, with full
+              access to your data including encryption keys. Only
+              approve a commit you trust.
+            </strong>
+          </p>
+          {needsReconfirm && (
+            <p className="form-note">
+              The previous attempt did not run (refused, expired, or
+              the updater was unreachable). Approval is single-use and
+              expires after 30 minutes, so retrying requires
+              re-confirming this exact candidate — it is never
+              re-approved silently.
+            </p>
+          )}
           <div className="login-actions" style={{ marginTop: 12 }}>
-            <Button variant="primary" type="button" loading={updating} disabled={!canUpdate || updating} onClick={() => void handleUpdateNow()}>
-              Update now
+            <Button
+              variant="primary"
+              type="button"
+              loading={updating}
+              disabled={!canUpdate || updating || running || updaterUnavailable}
+              onClick={() => void handleUpdateNow()}
+            >
+              {needsReconfirm ? "Re-confirm and retry update" : "Update now"}
             </Button>
           </div>
+          {updaterUnavailable && (
+            <p className="form-note">
+              “Update now” is disabled: {updater?.reason}
+            </p>
+          )}
           <p className="form-note">
-            The app will enter maintenance mode (new workflow executions
-            are refused while it drains), hand the engine over, and
+            Molecule will enter maintenance mode (ordinary writes are
+            refused while it drains), hand the engine over, and
             restart from the new release. If the new release fails
             health, it rolls back to the previous release.
           </p>
@@ -311,7 +523,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           <dl className="kv-list">
             <dt>Outcome</dt>
             <dd>
-              <Badge tone={runResult.outcome === "promoted" ? "ok" : runResult.outcome === "rolled_back" ? "muted" : "muted"}>
+              <Badge tone={runResult.outcome === "promoted" ? "ok" : "muted"}>
                 {runResult.outcome}
               </Badge>
             </dd>
@@ -325,18 +537,20 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           <dl className="kv-list">
             <dt>State</dt>
             <dd>
-              <Badge tone={lastOp.state === "promoted" ? "ok" : lastOp.state === "failed" ? "muted" : "muted"}>
-                {lastOp.state}
+              <Badge tone={lastOp.state === "promoted" ? "ok" : "muted"}>
+                {stageLabel(lastOp.state)}
               </Badge>
             </dd>
+            <dt>Operation</dt>
+            <dd className="mono">{lastOp.operationId}</dd>
             <dt>Requested by</dt>
             <dd className="mono">{lastOp.requestedBy}</dd>
             <dt>Requested at</dt>
             <dd className="mono">{lastOp.requestedAt}</dd>
             <dt>Previous commit</dt>
-            <dd className="mono">{lastOp.previousCommit?.slice(0, 12) ?? "—"}</dd>
+            <dd className="mono" style={{ wordBreak: "break-all" }}>{lastOp.previousCommit ?? "—"}</dd>
             <dt>Candidate commit</dt>
-            <dd className="mono">{lastOp.candidateCommit?.slice(0, 12) ?? "—"}</dd>
+            <dd className="mono" style={{ wordBreak: "break-all" }}>{lastOp.candidateCommit ?? "—"}</dd>
             {lastOp.failureReason && (
               <>
                 <dt>Failure reason</dt>
@@ -344,7 +558,24 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
               </>
             )}
           </dl>
+          {lastOp.state === "recovery" && (
+            <p className="form-note" role="alert">
+              <strong>Manual intervention is required.</strong> The
+              database is intact, but the deployment remains gated —
+              ordinary writes are refused — until an operator resolves
+              the recovery state. Do not delete the gate or control
+              volume; follow the documented recovery procedure.
+            </p>
+          )}
         </Card>
+      )}
+      {updater?.gated && (!lastOp || TERMINAL_STATES.has(lastOp.state)) && !running && (
+        <p className="form-note" role="alert">
+          The deployment is gated but no update operation is running.
+          That is an operator error state: ordinary writes stay refused
+          until the gate is reconciled through the documented recovery
+          procedure — never by deleting the gate file.
+        </p>
       )}
     </div>
   );

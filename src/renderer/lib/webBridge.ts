@@ -535,3 +535,74 @@ export function createWebBridge(): MoleculeApi {
   }
   return api as unknown as MoleculeApi;
 }
+
+// ---------------------------------------------------------------------------
+// Docker adapter #35 — updater sidecar probe (plan D2/D8).
+//
+// `app.updaterStatus` is intercepted by scripts/web-server.mjs (auth.me
+// verified, then sidecar GET /status forwarded); it is deliberately NOT
+// a MoleculeApi method — the Electron bridge has no sidecar, and adding
+// it there would fake a capability. The renderer API layer
+// (lib/api.ts) exposes it only on the web path and returns a structured
+// NOT_WEB_MODE unavailable on Electron.
+// ---------------------------------------------------------------------------
+
+/** Sidecar-witnessed Admin approval (single-use, 30-minute expiry). */
+export interface UpdaterApproval {
+  approvedBy?: string;
+  approver?: string;
+  expiresAt?: string;
+  operationId?: string;
+  candidateCommit?: string;
+  consumed?: boolean;
+  [key: string]: unknown;
+}
+
+/** `app.updaterStatus` result (web-server interception of sidecar /status). */
+export interface UpdaterStatus {
+  available: boolean;
+  unavailable?: boolean;
+  code?: string;
+  reason?: string;
+  /** Deployed commit from the image (MOLECULE_COMMIT), if baked in. */
+  currentCommit?: string | null;
+  /** Trusted Ed25519 public-key fingerprint, when adopted. */
+  publicKeyFingerprint?: string | null;
+  /** D10 Tier 3: permanent flag when provenance is unproven. */
+  baselineUnverified?: boolean;
+  approval?: UpdaterApproval | null;
+  /** Live stage/state while a run is executing, when reported. */
+  stage?: string;
+  state?: string;
+  operationId?: string;
+  gated?: boolean;
+  [key: string]: unknown;
+}
+
+/**
+ * `app.updateRun` result in Docker/web mode: acceptance is immediate
+ * and asynchronous (the UI polls update.status), unlike the Electron
+ * supervisor's blocking terminal outcome.
+ */
+export interface DockerUpdateRunResult {
+  accepted: boolean;
+  alreadyRunning?: boolean;
+  unavailable?: boolean;
+  code?: string;
+  reason?: string;
+  operationId?: string;
+  candidateCommit?: string;
+  approval?: UpdaterApproval | null;
+  stage?: string;
+  state?: string;
+}
+
+/** Probe updater availability. Web path only; session injected by api.ts. */
+export function invokeUpdaterStatus(
+  sessionId: string,
+): Promise<ApiResult<UpdaterStatus>> {
+  return invokeWeb<UpdaterStatus>(
+    "app.updaterStatus" as MoleculeMethod,
+    { sessionId },
+  );
+}

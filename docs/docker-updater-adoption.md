@@ -1,0 +1,223 @@
+# Docker updater — operator adoption runbook (issue #35, Phase 2)
+
+Adoption is a one-time, operator-present procedure (plan D10). It must
+not silently change the running deployment: the only planned
+interruption is one app recreate to add mounts/environment, taken
+explicitly. Until that recreate, the running deployment is
+byte-identical to before adoption.
+
+Tooling: `scripts/adopt/adopt.mjs` (Node stdlib, argv-only Docker /
+Compose / git invocations). Pure logic lives in `scripts/adopt/lib.mjs`
+and is unit-tested in `tests/docker-updater/`.
+
+## What adoption installs
+
+- `molecule-updater` sidecar service under the `updater` Compose
+  profile: no published ports, internal network only, read-only
+  rootfs, `cap_drop: [ALL]`, `no-new-privileges`, non-root
+  (10003:10003). It is the **only** component with the Docker socket
+  mounted.
+- Volumes split by security domain (plan D1): signing keys, journal,
+  backups, build checkout (sidecar-only); control (sidecar RW, app
+  RO); repo (shared); rpc (engine listen / sidecar connect, web UID
+  cannot traverse); data (app RW, sidecar RO).
+- The trusted helper image, built into the sidecar image as
+  `/opt/helper.tar`, loaded via the Docker API at adoption and pinned
+  by exact image ID in the adoption record/journal and
+  `MOLECULE_HELPER_IMAGE_ID`. Candidate-image containers are never
+  created as one-offs.
+- Ed25519 signing keypair (private key only in the keys volume,
+  public key + adoption marker + first signed attestation in the
+  control volume), an encrypted key bundle handed to you before
+  adoption completes, and the initial Compose definition snapshot in
+  the journal.
+
+## Security residual, stated plainly
+
+Docker socket access is **root-equivalent on the host**. Mounting it
+into the sidecar confines it to the smallest, least-exposed component;
+it does not make the risk go away. A compromise of the sidecar is a
+host compromise. The app container — which parses workflow
+definitions, device output and browser input — never sees the socket,
+the keys, the journal, or any credential that can act as
+`system:update`.
+
+After Admin approval, candidate code runs as the application with
+full data-volume access including `molecule.db` and `dek.key`
+(plan D1, B-01 Option A). Provenance checks and the prominent
+candidate hash authorize *that exact commit*; they do not sandbox it.
+A compromised canonical repository or an approved-but-malicious
+commit can compromise all Molecule data. Signed releases are the
+recorded follow-up.
+
+## Prerequisites
+
+1. Docker Engine + Compose v2 on the host, socket at
+   `/var/run/docker.sock`. Rootless Docker / Podman are **not
+   promised** — supported only where integration tests prove the
+   required behaviour; otherwise the adapter is honestly unavailable.
+2. The project directory path must be canonical: absolute, no symlink
+   components, bind-mountable at the identical path inside the
+   sidecar (path mirroring). Adoption refuses otherwise.
+3. An empty sentinel directory **on the Docker data-root filesystem**
+   (operator-created), mounted read-only for `statvfs` free-space
+   measurement only. Example: `sudo mkdir /var/lib/docker/molecule-sentinel`.
+   Where daemon-filesystem residence cannot be shown (Docker Desktop,
+   remote daemon), adoption records disk preflight as unavailable and
+   updates refuse at preflight rather than measuring the wrong
+   filesystem.
+4. A full data-volume backup, taken by you before the recreate and
+   verified (step 6 below).
+5. Build the sidecar image with **pinned CLI checksums**. The Docker
+   and Compose CLIs are version-pinned in `Dockerfile.updater` and
+   downloaded from the official release locations; the build fails
+   closed without operator-supplied SHA-256 build args, because a
+   checksum copied from memory is not a verification. Obtain them
+   from the official Docker static release directory
+   (`docker-<version>.tgz.sha256`) and the Compose release
+   `checksums.txt`, then:
+
+   ```sh
+   DOCKER_CLI_SHA256=<from official release> \
+   COMPOSE_CLI_SHA256=<from official release> \
+   docker compose -f docker-compose.web.yml --profile updater build molecule-updater
+   ```
+
+   `ALLOW_UNVERIFIED_CLI_DOWNLOAD=1` exists only as an explicit
+   weakening; adoption records the CLI versions actually present.
+   Base images are tag-pinned, not digest-pinned (recorded follow-up:
+   digest-pin on the operator host where digests can be verified).
+
+## Evidence tiers (step 1 — record the deployed truth)
+
+- **Tier 1 (verified):** image label
+  `org.opencontainers.image.revision` present and agreeing with an
+  independent source (server clone `HEAD`, build record).
+- **Tier 2 (trusted baseline, preferred):** a fresh image is built
+  from the operator-declared commit (must exist on canonical `main`)
+  and redeployed in the planned recreate; verified by construction.
+  Pass `--fresh-build`.
+- **Tier 3 (unverified baseline):** exact image ID + declared commit
+  on canonical `main` + your explicit attestation
+  (`--attest-unverified-baseline`). The adoption record and UI carry a
+  permanent `baseline-unverified` flag; the first update's confirm
+  screen shows the full declared→candidate range with the flag.
+
+Below Tier 3 — sources disagree, commit not on canonical main, no
+exact image ID — adoption stops. A declared commit is never silently
+promoted to verified provenance.
+
+## Procedure
+
+```sh
+# 0. Dry run: evidence, existing-adoption check, sentinel, path checks.
+node scripts/adopt/adopt.mjs plan \
+  --project-dir /path/to/project \
+  --commit <deployed-commit> \
+  --sentinel-dir /var/lib/docker/molecule-sentinel
+
+# 1. Review the Compose diff (printed, not applied).
+node scripts/adopt/adopt.mjs compose-diff \
+  --project-dir /path/to/project \
+  --sentinel-dir /var/lib/docker/molecule-sentinel
+
+# 2. Full backup of the data volume, then verify it (two claims:
+#    database integrity AND full-volume inventory + dek correspondence).
+node scripts/adopt/adopt.mjs backup-verify --backup-dir /path/to/backup
+
+# 3. Adopt (asks before each mutating step; --yes to pre-confirm).
+node scripts/adopt/adopt.mjs adopt \
+  --project-dir /path/to/project \
+  --commit <deployed-commit> \
+  --sentinel-dir /var/lib/docker/molecule-sentinel \
+  --backup-dir /path/to/backup \
+  --apply --apply-env \
+  --record-out /path/to/adoption-record.json \
+  --bundle-out /path/to/key-bundle.json
+
+# 4. The one planned recreate + acceptance verification.
+node scripts/adopt/adopt.mjs adopt ... --recreate
+#    or manually:
+docker compose -f docker-compose.web.yml --profile updater up -d
+node scripts/adopt/adopt.mjs verify \
+  --project-dir /path/to/project \
+  --record /path/to/adoption-record.json \
+  --health-url http://127.0.0.1:<port>/health
+```
+
+What `adopt` does, in D10 order:
+
+1. Records deployed truth (tier above), exact image/container IDs,
+   Compose project and directory. Refuses if any adoption evidence
+   already exists (marker/journal/keys/gate/attestation) — that is
+   re-adoption/recovery, never fresh adoption.
+2. Tags the running image `molecule-web:<commit12>`, `current` and
+   `previous`, all verified against the exact image ID. No container
+   is recreated by tagging.
+3. Seeds the repo volume: canonical clone checked out at the deployed
+   commit, clean tree verified.
+4. Loads the trusted helper from `/opt/helper.tar` via the Docker API
+   and pins its exact ID. Generates the keypair, marker, journal
+   genesis, encrypted key bundle and first signed attestation
+   (`attestationSeq` 1, gate absent) inside a one-off updater
+   container mounting only keys/control/journal, using the sidecar
+   library (`scripts/updater/lib/*`). It re-reads and verifies its own
+   marker + attestation against the journal chain before completing.
+   **Store the bundle offline and the passphrase separately**
+   (password manager / vault) — never together, never in the project
+   directory, `.env`, or journal. The passphrase is shown once and
+   written nowhere.
+5. Compose edits: printed as a diff; written only with `--apply`
+   (backup kept alongside). Your port override belongs in
+   `docker-compose.override.yml` (operator-owned; never edited).
+   Operator `.env` keys (`MOLECULE_HELPER_IMAGE_ID`,
+   `MOLECULE_PROJECT_DIR`, `MOLECULE_SENTINEL_DIR`,
+   `DOCKER_SOCKET_GID`) are written only with `--apply-env`. The
+   sidecar itself writes only its two managed keys
+   (`MOLECULE_IMAGE`, `MOLECULE_START_MAINTENANCE`). No update secret
+   is added anywhere.
+6. Backup verification (above). `--verify-db` alone is never claimed
+   to verify the whole volume. Note: if the engine exposes no
+   key-load CLI, `dek.key` correspondence to the backed-up database
+   is format-checked only and reported as such — a recorded gap, not
+   a silent pass.
+7. Path-mirroring proof: host-rendered vs sidecar-rendered
+   `docker compose config` hashes must match, or adoption fails
+   closed before any recreate.
+8. One planned recreate (`--recreate`), then `verify`: containers
+   running, mount inventory exact (app has no socket/keys/journal,
+   control RO), sidecar publishes no ports, marker/attestation
+   present, gate absent, fingerprint matches the record, helper ID
+   exact, sentinel `statvfs` readable, and the **mandatory live
+   UID/GID mapping verification** — `SO_PEERCRED` peer UID 10002,
+   socket GID/mode 0660/`molecule-rpc`, web UID cannot
+   connect/traverse/read db/dek, wrong-UID fake listener rejected.
+   Any failure = adapter unavailable, never configured-UID
+   substitution. This privilege-boundary test is adoption acceptance,
+   not deferred.
+
+Ownership: the app entrypoint chowns only known paths (rpc dir,
+data dir, `molecule.db{,-wal,-shm}`, `dek.key`). Run
+`adopt.mjs ownership --project-dir ...` to enumerate the data volume:
+known files are listed for chown, unknown files are reported and
+never recursed into silently.
+
+## Unavailable states (honest, never degraded)
+
+The adapter is unavailable — check/prepare still work, "Update now"
+disabled with the reason shown, manual path remains — when: the
+socket is absent or fails startup checks; the sidecar is not running;
+sentinel/project bind mounts cannot be established; UID/GID mapping
+cannot be proven live; the helper image ID does not match the
+adoption record; or disk preflight cannot measure the daemon
+filesystem. The adapter never degrades into a weaker in-container
+mechanism. Manual path: `git pull` + `docker compose up --build`,
+operator-run.
+
+## After adoption
+
+- Confirm the commit shown in Settings → Updates equals the deployed
+  commit, data and first-admin intact, port binding unchanged.
+- Run the rollback drills (docs/docker-updater-recovery.md) before
+  unattended use.
+- Keep the key bundle + passphrase stored separately, offline.

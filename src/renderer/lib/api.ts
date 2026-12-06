@@ -277,7 +277,14 @@ import {
   normalizeSearchResponse,
   normalizeSearchStatus,
 } from "./search";
-import { createWebBridge } from "./webBridge";
+import {
+  createWebBridge,
+  invokeUpdaterStatus,
+  type DockerUpdateRunResult,
+  type UpdaterStatus,
+} from "./webBridge";
+
+export type { DockerUpdateRunResult, UpdaterApproval, UpdaterStatus } from "./webBridge";
 
 export const isDesignPreview: boolean =
   import.meta.env.VITE_DESIGN_PREVIEW === "1";
@@ -375,12 +382,23 @@ export interface RendererApi {
   updatePrepare(req?: { tag?: string }): Promise<ApiResult<UpdatePrepareResult>>;
   updateStatus(req?: { operationId?: string }): Promise<ApiResult<{ operation: UpdateOperation | null }>>;
   updateHealth(req?: { operationId?: string }): Promise<ApiResult<UpdateHealthResult>>;
-  /** The supervisor run (drives the whole update). Long-running —
-   *  it returns only when the update is promoted, rolled back, or
-   *  has failed. On promotion the app relaunches from the new
-   *  release. Pass `operationId` to reuse an operation already
-   *  prepared (to show the classification first). */
-  updateRun(req?: { tag?: string; operationId?: string }): Promise<ApiResult<UpdateRunResult>>;
+  /** The supervisor run. Electron: long-running, returns only at the
+   *  terminal outcome. Docker/web (adapter #35): returns immediately
+   *  with acceptance (witnessed approval + run request forwarded to
+   *  the updater sidecar) or a structured unavailable/refused
+   *  result; the UI polls `updateStatus`. Pass `operationId` +
+   *  `candidateCommit` from the prepared operation so approval binds
+   *  to exactly the candidate the Admin confirmed. */
+  updateRun(req?: {
+    tag?: string;
+    operationId?: string;
+    candidateCommit?: string;
+  }): Promise<ApiResult<UpdateRunResult | DockerUpdateRunResult>>;
+  /** Docker adapter #35 availability probe (`app.updaterStatus`,
+   *  web-server intercepted). On Electron returns a structured
+   *  NOT_WEB_MODE unavailable — the desktop supervisor needs no
+   *  sidecar and must not be disabled by this probe. */
+  updaterStatus(): Promise<ApiResult<UpdaterStatus>>;
   login(req: { username: string; password: string }): Promise<ApiResult<LoginResponse>>;
   mfaChallenge(req: Omit<MfaChallengeRequest, "sessionId"> & { sessionId?: string }): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
@@ -1510,7 +1528,7 @@ function step5Fn<K extends keyof Step5Bridge>(
   return typeof fn === "function" ? (fn as Step5Bridge[K]) : null;
 }
 
-function buildApi(bridge: MoleculeApi | null): RendererApi {
+function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi {
   const authed = <T>(
     previewValue: T,
     call: (sessionId: string) => Promise<ApiResult<T>>,
@@ -1559,6 +1577,34 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       authed(
         { outcome: "failed", operation: null as unknown as UpdateOperation, detail: "No session." },
         (s) => bridge!.updateRun({ sessionId: s, ...req }),
+      ),
+    updaterStatus: () =>
+      authed<UpdaterStatus>(
+        {
+          available: false,
+          unavailable: true,
+          code: "UPDATER_UNAVAILABLE",
+          reason: "No session.",
+          currentCommit: null,
+          publicKeyFingerprint: null,
+          baselineUnverified: false,
+          approval: null,
+        },
+        (s) =>
+          isWebBridge
+            ? invokeUpdaterStatus(s)
+            : Promise.resolve(
+                ok<UpdaterStatus>({
+                  available: false,
+                  unavailable: true,
+                  code: "NOT_WEB_MODE",
+                  reason: "Desktop mode: the built-in supervisor runs updates; no Docker updater sidecar is involved.",
+                  currentCommit: null,
+                  publicKeyFingerprint: null,
+                  baselineUnverified: false,
+                  approval: null,
+                }),
+              ),
       ),
     login: (req) =>
       bridge
@@ -4059,5 +4105,5 @@ export function getApi(): RendererApi {
     return buildApi(window.molecule);
   }
   if (isDesignPreview) return buildApi(null);
-  return buildApi(createWebBridge());
+  return buildApi(createWebBridge(), true);
 }

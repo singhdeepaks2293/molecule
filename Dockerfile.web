@@ -19,6 +19,19 @@
 #
 # Data persists in the molecule-data volume (docker-compose.web.yml);
 # without it, first-admin setup would repeat on every container start.
+#
+# Docker adapter #35 (plan D2/D9-3a): the container entrypoint is a
+# minimal root PID 1 (scripts/entrypoint.mjs) that prepares known
+# paths only, then spawns the engine as molecule-engine (UID 10002,
+# group molecule-rpc 10003) and the web-server as molecule-web
+# (UID 10001, no supplementary groups) via setpriv (no_new_privs,
+# empty capability sets) and supervises them. Browser RPC reaches
+# the engine over the app Unix socket; the internal RPC socket in
+# /rpc is reachable only by the engine and the updater sidecar
+# (molecule-rpc group) — the web UID cannot traverse its 0710
+# directory. Application files stay root-owned, read-only to both
+# children. The sidecar (Dockerfile.updater, `updater` profile) is
+# the only component with the Docker socket; this image never has it.
 
 # ---------------------------------------------------------------------------
 # Relay Python runtime (Step 16, Docker-first — Packaging doc §5,
@@ -151,7 +164,7 @@ FROM node:24-bookworm
 # (Same apt list as Dockerfile — the image still builds the full
 # Electron app, even though nothing here opens a window.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git \
+    ca-certificates curl git util-linux \
     build-essential pkg-config libssl-dev \
     libsecret-1-dev libdbus-1-dev \
     libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
@@ -198,11 +211,59 @@ COPY --from=relay-runtime /app/licenses /app/licenses
 RUN cargo build --release --manifest-path rust/Cargo.toml \
   && npm run build
 
+# Deployed-commit identity (plan D3/D8/D10): the updater builds the
+# candidate image with --build-arg MOLECULE_COMMIT=<full candidate
+# hash>; it is baked as the OCI revision label (adoption Tier 1
+# evidence) and the env the engine health version layer and the
+# Updates panel read. Empty for a plain local build — shown as
+# unknown, never guessed.
+ARG MOLECULE_COMMIT=""
+LABEL org.opencontainers.image.revision="${MOLECULE_COMMIT}"
+ENV MOLECULE_COMMIT="${MOLECULE_COMMIT}"
+
+# Dedicated identities (plan D2): web 10001, engine 10002, rpc group
+# 10003 (engine + updater sidecar only). Fixed numeric IDs — the
+# sidecar's SO_PEERCRED check and volume ownership depend on them.
+RUN groupadd --gid 10001 molecule-web \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin molecule-web \
+ && groupadd --gid 10002 molecule-engine \
+ && useradd --uid 10002 --gid 10002 --no-create-home --shell /usr/sbin/nologin molecule-engine \
+ && groupadd --gid 10003 molecule-rpc \
+ && usermod --append --groups molecule-rpc molecule-engine
+
+# Known directories (the entrypoint re-asserts owner/mode at start;
+# named volumes overlay /app/data, /rpc, /repo, /control):
+#   /app/data  engine 0700        /rpc     engine:molecule-rpc 2710 (setgid)
+#   /repo      engine:molecule-rpc 2770
+#   /control   root-owned, mounted read-only by compose (sidecar-written)
+#   /run/molecule*  entrypoint runtime + app socket (tmpfs in compose)
+RUN mkdir -p /app/data /rpc /repo /control /run/molecule /run/molecule-app \
+ && chown 10002:10002 /app/data && chmod 0700 /app/data \
+ && chown 10002:10003 /rpc && chmod 2710 /rpc \
+ && chown 10002:10003 /repo && chmod 2770 /repo \
+ && chown 10002:10001 /run/molecule-app && chmod 2710 /run/molecule-app \
+ && chmod 0755 /run/molecule \
+ && chmod 0755 scripts/entrypoint.mjs scripts/web-server.mjs
+
 # Web serving: the engine's data lives in /app/data (named volume in
 # docker-compose.web.yml). The server binds 0.0.0.0:8080 inside the
 # container; the compose file maps it to 127.0.0.1 on the host only.
 ENV MOLECULE_DATA_DIR=/app/data
 ENV MOLECULE_WEB_PORT=8080
+# Docker-adapter deployment contract (plan D2/D9/D10): explicit
+# deployment mode (gate mandatory), app + internal RPC sockets,
+# repo/control paths, and the sidecar's internal endpoint. The
+# updater URL resolves only on the internal Compose network; with
+# the `updater` profile off it simply does not resolve and the
+# Updates panel shows the structured unavailable reason.
+ENV MOLECULE_DEPLOYMENT_MODE=docker-web
+ENV MOLECULE_APP_RPC_SOCKET=/run/molecule-app/app.sock
+ENV MOLECULE_INTERNAL_RPC_SOCKET=/rpc/engine.sock
+ENV MOLECULE_RPC_DIR=/rpc
+ENV MOLECULE_REPO_DIR=/repo
+ENV MOLECULE_CONTROL_DIR=/control
+ENV MOLECULE_RUNTIME_DIR=/run/molecule
+ENV MOLECULE_UPDATER_URL=http://molecule-updater:8791
 # Relay worker: the engine spawns the worker from this venv, exactly
 # as on the desktop (stdio, HMAC per-launch key) — no new container,
 # no new port, no new network surface.
@@ -210,4 +271,16 @@ ENV MOLECULE_RELAY_PYTHON=/app/relay-venv/bin/python
 ENV MOLECULE_RELAY_DIR=/app/relay
 EXPOSE 8080
 
-CMD ["node", "scripts/web-server.mjs"]
+# Real health: /health does an app.ping over the app socket and
+# returns 503 when the engine is down, so a web process with a dead
+# engine (or a crash-looping child the entrypoint gave up on) is
+# honestly unhealthy.
+HEALTHCHECK --interval=15s --timeout=6s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.MOLECULE_WEB_PORT||8080)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+# Root PID 1 entrypoint: prepares known paths, drops privileges per
+# child via setpriv, supervises/restarts, forwards signals. It has
+# no network listener and never touches the gate/control volume.
+# Compose drops all capabilities except SETUID/SETGID/CHOWN/KILL;
+# children inherit none of them (setpriv bounding-set drop).
+ENTRYPOINT ["node", "scripts/entrypoint.mjs"]

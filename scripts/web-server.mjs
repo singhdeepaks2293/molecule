@@ -2,35 +2,69 @@
  * Molecule web server — Docker browser access.
  *
  * One process serves the built Electron renderer (dist/renderer) over
- * HTTP and proxies JSON-RPC to the real Rust engine
- * (dist/engine/molecule-engine), which it spawns as a stdio child.
- * The browser path is an addition alongside the Electron app: the
- * Electron app is untouched, and the engine remains the sole
- * authority — this server adds no auth of its own, never strips or
- * forges session ids, and returns the engine's responses verbatim.
+ * HTTP and proxies JSON-RPC to the real Rust engine. The engine
+ * remains the sole authority — this server adds no auth of its own,
+ * never strips or forges session ids, and returns the engine's
+ * responses verbatim, with exactly two intercepted methods (below).
+ *
+ * Two engine transports:
+ *  - Docker mode (MOLECULE_DEPLOYMENT_MODE=docker-web, or
+ *    MOLECULE_APP_RPC_SOCKET set): the entrypoint (scripts/
+ *    entrypoint.mjs, root PID 1) spawns the engine as UID 10002 and
+ *    this server as UID 10001; browser RPC reaches the engine over
+ *    the app Unix socket (NDJSON JSON-RPC, one persistent
+ *    connection, responses matched by id). This server never spawns
+ *    the engine in Docker mode and has no access to the internal
+ *    RPC socket (/rpc, molecule-rpc group) the updater sidecar uses
+ *    for approval verification and signed maintenance RPCs (plan D2).
+ *  - Dev mode (no socket configured): spawns the engine as a stdio
+ *    child, as before, for local non-Docker runs.
+ *
+ * Intercepted methods (never forwarded to the engine; the engine
+ * keeps returning Method not found for them):
+ *  - app.updateRun — Docker adapter #35 run bridge (plan D2),
+ *    mirroring the Electron bridge: verify the caller's session
+ *    holds `update:admin` via engine auth.me, forward the witnessed
+ *    approval {operationId, candidateCommit, sessionToken} to the
+ *    updater sidecar, then the run request {operationId} only.
+ *    Returns immediately (accepted / alreadyRunning / structured
+ *    unavailable); the UI polls update.status. The session token is
+ *    forwarded once for the sidecar's own auth.me verification over
+ *    the internal channel; it is never stored or logged here.
+ *  - app.updaterStatus — availability probe: auth.me-verified, then
+ *    forwards the sidecar's GET /status (current commit, public-key
+ *    fingerprint, baseline-unverified flag, approval state, stage).
+ *    Sidecar unreachable → structured unavailable with the reason,
+ *    never a raw Method-not-found.
  *
  * Same-origin only: the frontend and POST /api/rpc share one origin,
- * no CORS headers are ever sent, and nothing here is cross-origin.
- * Request bodies and engine responses are never logged (they may
- * contain passwords); only the RPC method name and the HTTP status
- * are logged, matching what the engine itself logs.
+ * no CORS headers are ever sent. Request bodies and engine
+ * responses are never logged (they may contain passwords/tokens);
+ * only the RPC method name and outcome are logged.
  *
  * Env:
- *   MOLECULE_DATA_DIR  engine data dir (default: /app/data when /app
- *                      exists, otherwise <repo>/.molecule-web-data)
- *   MOLECULE_WEB_PORT  listen port (default 8080; bound 0.0.0.0 so
- *                      Docker port mapping works — the compose file
- *                      maps it to 127.0.0.1 on the host only)
+ *   MOLECULE_APP_RPC_SOCKET  engine app socket (Docker mode)
+ *   MOLECULE_UPDATER_URL     updater sidecar base URL, internal
+ *                            network only (e.g. http://molecule-updater:8791)
+ *   MOLECULE_COMMIT          deployed commit baked into the image
+ *   MOLECULE_DATA_DIR        dev-mode engine data dir
+ *   MOLECULE_WEB_PORT        listen port (default 8080; bound 0.0.0.0
+ *                            so Docker port mapping works — compose
+ *                            maps it to 127.0.0.1 on the host only)
  *
  * Endpoints:
  *   GET  /            built index.html (+ static files under /assets/ etc.)
- *   GET  /health      {"ok": true, "engine": "up"|"down"} from a real app.ping
+ *   GET  /health      real app.ping via the engine transport;
+ *                     200 {"ok":true,"engine":"up"} or
+ *                     503 {"ok":false,"engine":"down"}
  *   POST /api/rpc     JSON-RPC 2.0 forwarded to the engine, verbatim
+ *                     (except the two intercepted methods above)
  *
  * Node stdlib only — zero new dependencies.
  */
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { existsSync, mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
@@ -39,12 +73,21 @@ import readline from "node:readline";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const ENGINE = join(REPO_ROOT, "dist", "engine", "molecule-engine");
-const RENDERER_ROOT = join(REPO_ROOT, "dist", "renderer");
+const RENDERER_ROOT = process.env.MOLECULE_RENDERER_ROOT ?? join(REPO_ROOT, "dist", "renderer");
 
 const PORT = Number(process.env.MOLECULE_WEB_PORT ?? "8080");
+const APP_SOCKET = process.env.MOLECULE_APP_RPC_SOCKET || null;
+const DOCKER_MODE = process.env.MOLECULE_DEPLOYMENT_MODE === "docker-web" || APP_SOCKET !== null;
+const UPDATER_URL = (process.env.MOLECULE_UPDATER_URL ?? "").replace(/\/+$/, "");
+const DEPLOYED_COMMIT = process.env.MOLECULE_COMMIT || null;
 const RPC_TIMEOUT_MS = 20_000;
 const HEALTH_TIMEOUT_MS = 5_000;
+const CONNECT_TIMEOUT_MS = 3_000;
+const SIDECAR_TIMEOUT_MS = 15_000;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+
+const UPDATER_UNAVAILABLE_REASON =
+  "Docker updater sidecar is not running — enable the `updater` Compose profile.";
 
 function dataDir() {
   if (process.env.MOLECULE_DATA_DIR) return process.env.MOLECULE_DATA_DIR;
@@ -53,24 +96,30 @@ function dataDir() {
 }
 
 const DATA_DIR = dataDir();
-mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 
-if (!existsSync(ENGINE)) {
-  console.error(`molecule-web: engine binary not found at ${ENGINE} — run "npm run build" first.`);
-  process.exit(1);
-}
 if (!existsSync(join(RENDERER_ROOT, "index.html"))) {
   console.error(`molecule-web: built renderer not found at ${RENDERER_ROOT} — run "npm run build" first.`);
   process.exit(1);
 }
+if (DOCKER_MODE && !APP_SOCKET) {
+  console.error("molecule-web: MOLECULE_DEPLOYMENT_MODE=docker-web requires MOLECULE_APP_RPC_SOCKET.");
+  process.exit(1);
+}
+if (!DOCKER_MODE) {
+  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  if (!existsSync(ENGINE)) {
+    console.error(`molecule-web: engine binary not found at ${ENGINE} — run "npm run build" first.`);
+    process.exit(1);
+  }
+}
 
 // ---------------------------------------------------------------- engine
+//
+// One pending-request map shared by both transports. Ids are ours;
+// the browser's id is restored on the response by the caller.
 
-/** The engine child, or null once it has exited. */
-let engine = null;
-let engineDown = false;
 let nextId = 1;
-/** id -> { resolve, timer } for requests awaiting an engine reply. */
+/** id -> { resolve, reject, timer } */
 const pending = new Map();
 
 function failPending(reason) {
@@ -81,54 +130,37 @@ function failPending(reason) {
   }
 }
 
-function startEngine() {
-  engineDown = false;
-  engine = spawn(ENGINE, [], {
-    env: { ...process.env, MOLECULE_DATA_DIR: DATA_DIR },
-    stdio: ["pipe", "pipe", "inherit"], // engine logs go to our stderr
-  });
-
-  const lines = readline.createInterface({ input: engine.stdout });
-  lines.on("line", (line) => {
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      // Engine stdout is the NDJSON protocol channel; a non-JSON line
-      // is a protocol violation. Never log the line itself.
-      console.error("molecule-web: engine sent a non-JSON stdout line; ignoring.");
-      return;
-    }
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      clearTimeout(entry.timer);
-      entry.resolve(msg);
-    }
-  });
-
-  engine.on("exit", (code, signal) => {
-    console.error(`molecule-web: engine exited (code=${code} signal=${signal}); marking engine down.`);
-    engine = null;
-    engineDown = true;
-    failPending("Engine unavailable");
-  });
-  engine.on("error", (err) => {
-    console.error(`molecule-web: engine spawn failed: ${err.message}`);
-    engine = null;
-    engineDown = true;
-    failPending("Engine unavailable");
-  });
+function handleEngineLine(line) {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    // Engine stdout/socket is the NDJSON protocol channel; a
+    // non-JSON line is a protocol violation. Never log the line.
+    console.error("molecule-web: engine sent a non-JSON line; ignoring.");
+    return;
+  }
+  if (msg.id !== undefined && pending.has(msg.id)) {
+    const entry = pending.get(msg.id);
+    pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    entry.resolve(msg);
+  }
 }
 
+/** Send one NDJSON line over the active transport. Throws if down. */
+let sendLine = null;
+
 /**
- * One JSON-RPC call to the engine. Resolves with the engine's response
- * object, verbatim. Rejects when the engine is down or the call times
- * out — the caller turns that into a 502, never the engine's stderr.
+ * One JSON-RPC call to the engine. Resolves with the engine's
+ * response object verbatim (our id). Rejects when the engine is
+ * unreachable or the call times out — the caller turns that into a
+ * 502, never the engine's stderr.
  */
-function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+async function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  if (DOCKER_MODE) await ensureSocketConnected(timeoutMs);
   return new Promise((resolve, reject) => {
-    if (!engine || engineDown) {
+    if (!sendLine) {
       reject(new Error("Engine unavailable"));
       return;
     }
@@ -139,12 +171,310 @@ function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
     }, timeoutMs);
     pending.set(id, { resolve, reject, timer });
     try {
-      engine.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} })}\n`);
+      sendLine(`${JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} })}\n`);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
       reject(err);
     }
+  });
+}
+
+// ---- dev transport: stdio child (non-Docker only) ----
+
+let engineChild = null;
+
+function startEngineChild() {
+  engineChild = spawn(ENGINE, [], {
+    env: { ...process.env, MOLECULE_DATA_DIR: DATA_DIR },
+    stdio: ["pipe", "pipe", "inherit"], // engine logs go to our stderr
+  });
+  const lines = readline.createInterface({ input: engineChild.stdout });
+  lines.on("line", handleEngineLine);
+  sendLine = (line) => engineChild.stdin.write(line);
+  const onDown = (what) => {
+    console.error(`molecule-web: engine ${what}; marking engine down.`);
+    engineChild = null;
+    sendLine = null;
+    failPending("Engine unavailable");
+  };
+  engineChild.on("exit", (code, signal) => onDown(`exited (code=${code} signal=${signal})`));
+  engineChild.on("error", (err) => onDown(`spawn failed: ${err.message}`));
+}
+
+// ---- Docker transport: app Unix socket, reconnecting ----
+
+let socket = null;
+let socketConnecting = null;
+
+function ensureSocketConnected(timeoutMs) {
+  if (socket && !socket.destroyed) return Promise.resolve();
+  if (socketConnecting) return socketConnecting;
+  socketConnecting = new Promise((resolve, reject) => {
+    const candidate = connect(APP_SOCKET);
+    const timer = setTimeout(() => {
+      candidate.destroy();
+      reject(new Error("Engine unavailable"));
+    }, Math.min(CONNECT_TIMEOUT_MS, timeoutMs));
+    candidate.once("connect", () => {
+      clearTimeout(timer);
+      socket = candidate;
+      const lines = readline.createInterface({ input: candidate });
+      lines.on("line", handleEngineLine);
+      sendLine = (line) => candidate.write(line);
+      resolve();
+    });
+    candidate.once("error", () => {
+      clearTimeout(timer);
+      reject(new Error("Engine unavailable"));
+    });
+    candidate.once("close", () => {
+      if (socket === candidate) {
+        socket = null;
+        sendLine = null;
+        failPending("Engine unavailable");
+      }
+    });
+  }).finally(() => {
+    socketConnecting = null;
+  });
+  return socketConnecting;
+}
+
+// ------------------------------------------------------- updater sidecar
+
+/** ApiResult envelope helpers, matching the engine/bridge shape. */
+function apiOk(data) {
+  return { ok: true, data };
+}
+function apiFail(code, message) {
+  return { ok: false, error: { code, message } };
+}
+
+/**
+ * Verify the caller's session holds update:admin via engine
+ * auth.me, exactly as the Electron bridge does. Returns the
+ * username, or null when refused. The session token itself is
+ * never logged.
+ */
+async function verifyUpdateAdmin(sessionId) {
+  if (!sessionId) return null;
+  let me;
+  try {
+    me = await engineCall("auth.me", { sessionId });
+  } catch {
+    return null;
+  }
+  const data = me?.result?.ok === true ? me.result.data : null;
+  if (!data || typeof data !== "object") return null;
+  const permissions = data.permissions;
+  if (!Array.isArray(permissions) || !permissions.includes("update:admin")) return null;
+  return typeof data.username === "string" ? data.username : "";
+}
+
+/**
+ * One sidecar HTTP call. Returns { status, body } or null when the
+ * sidecar is unreachable (not running / profile disabled / network
+ * error / timeout) — the caller renders structured unavailable.
+ */
+async function sidecarCall(method, path, payload) {
+  if (!UPDATER_URL) return null;
+  let res;
+  try {
+    res = await fetch(`${UPDATER_URL}${path}`, {
+      method,
+      headers: payload ? { "content-type": "application/json" } : undefined,
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(SIDECAR_TIMEOUT_MS),
+    });
+  } catch {
+    return null;
+  }
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    body = null;
+  }
+  return { status: res.status, body };
+}
+
+function sidecarReason(body, fallback) {
+  if (body && typeof body === "object") {
+    if (typeof body.reason === "string" && body.reason) return body.reason;
+    if (typeof body.message === "string" && body.message) return body.message;
+    if (typeof body.error?.message === "string" && body.error.message) return body.error.message;
+    if (typeof body.error === "string" && body.error) return body.error;
+  }
+  return fallback;
+}
+
+function unavailableData(extra = {}) {
+  return {
+    available: false,
+    unavailable: true,
+    code: "UPDATER_UNAVAILABLE",
+    reason: UPDATER_UNAVAILABLE_REASON,
+    currentCommit: DEPLOYED_COMMIT,
+    publicKeyFingerprint: null,
+    baselineUnverified: false,
+    approval: null,
+    ...extra,
+  };
+}
+
+/**
+ * app.updaterStatus — availability probe for the Updates panel.
+ * Auth required (update:admin); forwards sidecar GET /status and
+ * merges the deployed commit from the image env so a fresh
+ * deployment shows truthfully even before any operation exists.
+ */
+async function handleUpdaterStatus(params) {
+  const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+  const username = await verifyUpdateAdmin(sessionId);
+  if (username === null) {
+    return apiFail("PERMISSION_DENIED", "Only an Admin (update:admin) can view updater status.");
+  }
+  const res = await sidecarCall("GET", "/status");
+  if (!res || res.status >= 500 || !res.body || typeof res.body !== "object") {
+    return apiOk(unavailableData());
+  }
+  if (res.status >= 400) {
+    return apiOk(
+      unavailableData({
+        code: typeof res.body.code === "string" ? res.body.code : "UPDATER_UNAVAILABLE",
+        reason: sidecarReason(res.body, UPDATER_UNAVAILABLE_REASON),
+      }),
+    );
+  }
+  if (res.body.adopted === false) {
+    return apiOk(
+      unavailableData({
+        reason:
+          "Docker updater sidecar is running but this deployment has not been adopted yet — " +
+          "complete the adoption procedure before running updates.",
+        publicKeyFingerprint: res.body.publicKeyFingerprint ?? null,
+      }),
+    );
+  }
+  return apiOk({
+    available: true,
+    unavailable: false,
+    currentCommit: DEPLOYED_COMMIT,
+    publicKeyFingerprint: null,
+    baselineUnverified: false,
+    approval: null,
+    ...res.body,
+    // Normalised aliases for the panel (sidecar field names kept too).
+    gated: res.body.gated ?? res.body.gatePresent ?? false,
+    operationId: res.body.operationId ?? res.body.runningOperationId ?? null,
+    // The image-baked commit is deployment truth; a sidecar value
+    // only fills in when the image carries none.
+    ...(DEPLOYED_COMMIT ? { currentCommit: DEPLOYED_COMMIT } : {}),
+  });
+}
+
+/**
+ * app.updateRun — witnessed approval + run request (plan D2).
+ * Approval is forwarded first with the Admin's session token (the
+ * sidecar verifies it itself via auth.me over the internal socket
+ * and journals a signed, single-use, 30-minute approval bound to
+ * operation + candidate); only then is {operationId} sent to run.
+ * An expired/consumed/refused approval is surfaced as-is — never
+ * silently re-approved.
+ */
+async function handleUpdateRun(params) {
+  const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+  const operationId = typeof params.operationId === "string" ? params.operationId : "";
+  let candidateCommit = typeof params.candidateCommit === "string" ? params.candidateCommit : "";
+  const username = await verifyUpdateAdmin(sessionId);
+  if (username === null) {
+    return apiFail("PERMISSION_DENIED", "Only an Admin (update:admin) can run a self-update.");
+  }
+  if (!operationId) {
+    return apiFail(
+      "VALIDATION_ERROR",
+      "Check for updates and prepare a candidate before running an update.",
+    );
+  }
+  if (!candidateCommit) {
+    // The UI normally passes the prepared candidate; fall back to
+    // the operation row (engine enforces update:admin on status).
+    try {
+      const status = await engineCall("update.status", { sessionId, operationId });
+      const op = status?.result?.ok === true ? status.result.data?.operation : null;
+      if (op && typeof op.candidateCommit === "string") candidateCommit = op.candidateCommit;
+    } catch {
+      // handled below as missing candidate
+    }
+  }
+  if (!candidateCommit) {
+    return apiFail(
+      "VALIDATION_ERROR",
+      "The prepared candidate commit could not be determined; check for updates again.",
+    );
+  }
+
+  const approvalRes = await sidecarCall("POST", "/approval", {
+    operationId,
+    candidateCommit,
+    sessionToken: sessionId,
+  });
+  if (!approvalRes) {
+    return apiOk({ accepted: false, ...unavailableData() });
+  }
+  if (approvalRes.status >= 400) {
+    return apiOk({
+      accepted: false,
+      unavailable: approvalRes.status >= 500,
+      code:
+        typeof approvalRes.body?.code === "string" ? approvalRes.body.code : "APPROVAL_REFUSED",
+      reason: sidecarReason(
+        approvalRes.body,
+        "The updater refused the approval; re-confirm the update to try again.",
+      ),
+      operationId,
+      candidateCommit,
+    });
+  }
+  const approval =
+    approvalRes.body && typeof approvalRes.body === "object"
+      ? (approvalRes.body.approval ?? approvalRes.body)
+      : null;
+
+  const runRes = await sidecarCall("POST", "/run", { operationId });
+  if (!runRes) {
+    return apiOk({
+      accepted: false,
+      ...unavailableData(),
+      reason:
+        "Approval was recorded but the updater sidecar became unreachable before the run " +
+        "request; re-confirm to retry — an expired or consumed approval is never reused silently.",
+      approval,
+      operationId,
+      candidateCommit,
+    });
+  }
+  if (runRes.status >= 400) {
+    return apiOk({
+      accepted: false,
+      unavailable: runRes.status >= 500,
+      code: typeof runRes.body?.code === "string" ? runRes.body.code : "RUN_REFUSED",
+      reason: sidecarReason(runRes.body, "The updater refused the run request."),
+      approval,
+      operationId,
+      candidateCommit,
+    });
+  }
+  const run = runRes.body && typeof runRes.body === "object" ? runRes.body : {};
+  return apiOk({
+    accepted: run.accepted !== false,
+    alreadyRunning: run.alreadyRunning === true,
+    operationId,
+    candidateCommit,
+    approval,
+    ...(typeof run.stage === "string" ? { stage: run.stage } : {}),
+    ...(typeof run.state === "string" ? { state: run.state } : {}),
   });
 }
 
@@ -193,14 +523,10 @@ async function serveStatic(req, res, urlPath) {
   }
   if (rel !== "" && existsSync(candidate) && (await serveFile(res, candidate))) return;
   if (rel !== "" && extname(rel) !== "") {
-    // A missing file with an extension (e.g. /assets/app.js) is a
-    // 404 — serving index.html as JavaScript would only confuse the
-    // browser. The SPA fallback is for extension-less app routes.
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { code: "NOT_FOUND", message: "File not found." } }));
     return;
   }
-  // Unknown app route (not /api/*): the SPA entry point.
   await serveFile(res, join(RENDERER_ROOT, "index.html"));
 }
 
@@ -249,8 +575,11 @@ const server = createServer(async (req, res) => {
       } catch {
         engineState = "down";
       }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, engine: engineState }));
+      // 503 when the engine is down so the Docker HEALTHCHECK (and
+      // the sidecar's health layer) fails honestly instead of
+      // reporting a web process with no engine as healthy.
+      res.writeHead(engineState === "up" ? 200 : 503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: engineState === "up", engine: engineState }));
       return;
     }
 
@@ -281,11 +610,29 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify(jsonRpcError(id, -32602, "Invalid params: params must be an object")));
         return;
       }
+      // Intercepted update methods: handled here, never forwarded
+      // to the engine (plan D2). Result is the ApiResult envelope,
+      // same shape the Electron bridge returns.
+      if (body.method === "app.updateRun" || body.method === "app.updaterStatus") {
+        const result =
+          body.method === "app.updateRun"
+            ? await handleUpdateRun(params)
+            : await handleUpdaterStatus(params);
+        const outcome = result.ok
+          ? result.data?.accepted === false || result.data?.unavailable
+            ? (result.data.code ?? "unavailable")
+            : "ok"
+          : result.error.code;
+        console.log(`POST /api/rpc ${body.method} -> 200 (${outcome})`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        return;
+      }
       try {
         const response = await engineCall(body.method, params);
         console.log(`POST /api/rpc ${body.method} -> 200`);
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(response));
+        res.end(JSON.stringify({ ...response, id }));
       } catch (err) {
         console.log(`POST /api/rpc ${body.method} -> 502 (${err.message})`);
         res.writeHead(502, { "content-type": "application/json" });
@@ -325,21 +672,23 @@ async function shutdown(signal) {
   console.log(`molecule-web: ${signal} received, shutting down.`);
   server.close();
   failPending("Server shutting down");
-  if (engine) {
-    // stdin EOF is the engine's clean shutdown path.
+  if (socket) socket.destroy();
+  if (engineChild) {
+    // Dev mode only: stdin EOF is the engine's clean shutdown path.
+    const child = engineChild;
     try {
-      engine.stdin.end();
+      child.stdin.end();
     } catch {
       // already gone
     }
     const exited = await Promise.race([
-      new Promise((resolve) => engine?.on("exit", () => resolve(true))),
+      new Promise((resolve) => child.once("exit", () => resolve(true))),
       new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
     ]);
-    if (!exited && engine) {
-      engine.kill("SIGTERM");
+    if (!exited) {
+      child.kill("SIGTERM");
       await new Promise((resolve) => setTimeout(resolve, 2000));
-      if (engine) engine.kill("SIGKILL");
+      child.kill("SIGKILL");
     }
   }
   process.exit(0);
@@ -348,7 +697,10 @@ async function shutdown(signal) {
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
-startEngine();
+if (!DOCKER_MODE) startEngineChild();
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`molecule-web: listening on 0.0.0.0:${PORT} (data dir ${DATA_DIR})`);
+  console.log(
+    `molecule-web: listening on 0.0.0.0:${PORT} ` +
+      (DOCKER_MODE ? `(engine socket ${APP_SOCKET})` : `(dev stdio engine, data dir ${DATA_DIR})`),
+  );
 });
