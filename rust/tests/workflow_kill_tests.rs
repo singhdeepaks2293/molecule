@@ -1384,8 +1384,8 @@ fn kill_mid_compensation_never_reruns() {
     // `compensation_resume_skips_completed_steps` (it re-invokes
     // the compensation run with a completed comp-1 row seeded);
     // what is proven here is the whole-run shape: one
-    // compensation_started, comp step 1's effect only, no
-    // compensation_completed, and the instance failed + running
+    // compensation.started, comp step 1's effect only, no
+    // compensation.completed, and the instance failed + running
     // (not limbo-completed to pending, as in W4).
     let mut rpc = Rpc::new_with_extra_env(
         vec![(
@@ -1471,12 +1471,12 @@ fn kill_mid_compensation_never_reruns() {
             "comp step 2 must have no node row yet at the kill"
         );
         assert_eq!(
-            instance_outbox_count(&db, &id, "molecule.workflow.compensation_started"),
+            instance_outbox_count(&db, &id, "molecule.workflow.compensation.started"),
             1,
             "compensation must have started exactly once"
         );
         assert_eq!(
-            instance_outbox_count(&db, &id, "molecule.workflow.compensation_completed"),
+            instance_outbox_count(&db, &id, "molecule.workflow.compensation.completed"),
             0,
             "compensation must not have completed before the kill"
         );
@@ -1523,7 +1523,7 @@ fn kill_mid_compensation_never_reruns() {
         "recovery must not change the compensation phase (no limbo completion for an already-failed instance)"
     );
     assert_eq!(
-        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation_started"),
+        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation.started"),
         1,
         "recovery must not start compensation a second time"
     );
@@ -1543,7 +1543,7 @@ fn kill_mid_compensation_never_reruns() {
     rpc.restart();
     let db = rpc.db();
     assert_eq!(
-        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation_started"),
+        instance_outbox_count(&db, &instance_id, "molecule.workflow.compensation.started"),
         1,
         "a second recovery must not re-run compensation either"
     );

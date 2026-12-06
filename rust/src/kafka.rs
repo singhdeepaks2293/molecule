@@ -570,11 +570,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 554, "catalogue must hold 554 entries");
+        assert_eq!(catalogue.len(), 555, "catalogue must hold 555 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 25);
+        assert_eq!(crate::migrations::latest_version(), 26);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -583,13 +583,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 429, "registry must hold 429 types");
+        assert_eq!(registry.len(), 430, "registry must hold 430 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 554, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 555, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -659,10 +659,22 @@ mod tests {
         // (node.uncertain, node.reconciled, compensation.started/
         // .completed, recovered), all registered_not_yet_emitted, so
         // not-yet goes 211 -> 216; total 424 -> 429; emitted stays 213.
-        assert_eq!(emitted, 213, "213 registered events are emitted");
+        // Phase 2 W8 (v26): compensation.unblocked registered (+1
+        // registered, +1 catalogue entry) and the Phase 2 dotted
+        // events become real — node.uncertain, node.reconciled,
+        // compensation.started/.completed, recovered, and
+        // step_compensated (emitted since W5, catalogue stale until
+        // now) flip to emitted (+6 emitted), while the Step 14
+        // underscore compensation_started/completed stop being
+        // emitted (the dotted names replace them on the
+        // compensation path — the W1 near-collision, resolved) and
+        // flip to registered_not_yet_emitted (+2 not-yet). Emitted
+        // 213 -> 218, not-yet 216 -> 212, total 429 -> 430
+        // registered / 554 -> 555 catalogue.
+        assert_eq!(emitted, 218, "218 registered events are emitted");
         assert_eq!(
-            not_yet, 216,
-            "216 registered events are registered, not yet emitted"
+            not_yet, 212,
+            "212 registered events are registered, not yet emitted"
         );
 
         for entry in &catalogue {

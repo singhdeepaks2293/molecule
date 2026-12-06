@@ -16038,7 +16038,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "emitted"
+    "emission_status": "registered_not_yet_emitted"
   },
   {
     "event": "molecule.workflow.compensation_started",
@@ -16121,7 +16121,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "emitted"
+    "emission_status": "registered_not_yet_emitted"
   },
   {
     "event": "molecule.workflow.completed",
@@ -33991,7 +33991,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
   },
   {
     "event": "molecule.workflow.manual_intervention_required",
@@ -48483,7 +48483,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
   },
   {
     "event": "molecule.workflow.node.reconciled",
@@ -48522,7 +48522,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
   },
   {
     "event": "molecule.workflow.compensation.started",
@@ -48554,7 +48554,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
   },
   {
     "event": "molecule.workflow.compensation.completed",
@@ -48587,7 +48587,7 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
   },
   {
     "event": "molecule.workflow.recovered",
@@ -48620,6 +48620,37 @@
       "audit",
       "workflow-engine"
     ],
-    "emission_status": "registered_not_yet_emitted"
+    "emission_status": "emitted"
+  },
+  {
+    "event": "molecule.workflow.compensation.unblocked",
+    "owner": "Workflow engine",
+    "aggregate": "instance",
+    "topic": "molecule.workflow.events.v1",
+    "partition_key": "workflow_instance_id",
+    "schema_id": "molecule.workflow.compensation.unblocked/v1",
+    "trigger": "Automation Studio Phase 2 (issue #26): emitted when the last unresolved node resolves and a failed instance compensation phase moves needs_intervention/running -> pending (contract matrix \u00a76 steps 4\u20135; W7 deviation, registered in v26, emitted in W8).",
+    "payload_allowlist": [
+      "aggregateId",
+      "aggregateType",
+      "at",
+      "compensationPhase",
+      "definitionId",
+      "definitionVersion",
+      "id",
+      "instanceId",
+      "nodePath",
+      "reason",
+      "version"
+    ],
+    "classification": "internal",
+    "retention_class": "30-day standard (RECOMMENDATION \u2014 not approved policy)",
+    "local_only": false,
+    "exportable": true,
+    "consumer_use_cases": [
+      "audit",
+      "workflow-engine"
+    ],
+    "emission_status": "emitted"
   }
 ]

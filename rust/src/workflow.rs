@@ -66,11 +66,14 @@
 //!   simulated relay module is deleted; no simulated success
 //!   exists anywhere, in production or in tests.
 //! * Restart recovery: on engine startup, non-terminal instances
-//!   are scanned, stale step leases expire, `resumed_after_restart`
-//!   is emitted per affected instance, and uncertain steps are
-//!   marked `state-check` — they must be explicitly checked
-//!   (`workflow.checkStep`) before any retry. NEVER a blind
-//!   re-execute.
+//!   are scanned, stale step leases expire, the per-instance
+//!   recovery event is emitted (`resumed_after_restart` for a
+//!   startup pass, `molecule.workflow.recovered` for a maintenance
+//!   / on-demand pass — W8, Gate 1 doc D §7), nodes classified
+//!   `uncertain` emit `molecule.workflow.node.uncertain` (W8), and
+//!   uncertain steps are marked `state-check` — they must be
+//!   explicitly checked (`workflow.checkStep`) before any retry.
+//!   NEVER a blind re-execute.
 //! * `wait.window` reuses the existing calendar/DST machinery: no
 //!   second time model. Windows are UTC instants with a named IANA
 //!   timezone validated by the existing `valid_timezone` helper
@@ -2082,16 +2085,21 @@ fn lease_is_live(lease_expires_at: &Option<String>) -> bool {
 /// terminal outcome — completed or failed. Control containers get
 /// none (their completion is visible via step_completed/step_failed);
 /// skipped nodes get none. Registered in v17, never emitted before
-/// W5.
+/// W5. W8: the payload carries `nodePath` (the durable exec-node
+/// path, `compensation.<key>`) alongside `stepKey`, so a consumer can
+/// address the compensated step the same way `node.reconciled`
+/// addresses a node — the caller passes the row's `node_path`
+/// (authoritative; the TreeNode itself carries only the key).
 fn emit_step_compensated(
     engine: &Engine,
     inst_now: &WorkflowInstance,
     node: &TreeNode,
+    node_path: &str,
     attempt: i64,
     status: &str,
     error_code: Option<&str>,
 ) -> Result<(), ApiError> {
-    let mut payload = json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": attempt, "status": status});
+    let mut payload = json!({"instanceId": inst_now.id, "definitionId": inst_now.definition_id, "definitionVersion": inst_now.definition_version, "stepKey": node.key, "nodePath": node_path, "actionType": node.action_type, "attempt": attempt, "status": status});
     if let Some(code) = error_code {
         payload["errorCode"] = json!(code);
     }
@@ -2158,11 +2166,13 @@ fn record_leaf_node_failed(
         )?;
         // W5: in compensation mode a failed compensation leaf also
         // emits step_compensated in the same tx as the outcome.
+        // W8: the row's node_path is the compensated step's address.
         if compensation {
             emit_step_compensated(
                 engine,
                 inst_now,
                 node,
+                &row.node_path,
                 attempt_no,
                 "failed",
                 Some(error_code),
@@ -3686,12 +3696,12 @@ fn release_relay_slot_for_node(
 /// compensation node) moves to `pending` — for the operator to
 /// resume via `workflow.resume_compensation` — once NO unresolved
 /// node remains. Runs inside the caller's tx (verdict + phase +
-/// audit are one tx, OD-19). The `molecule.workflow.
-/// compensation.unblocked` event the contract names is NOT emitted
-/// here: the event type has no v1 row in `event_schemas`
-/// (emission is fail-closed) and no W7 migration registers it —
-/// see the W7 report; the audit row is the durable record of the
-/// unblock until a future migration registers the event.
+/// event + audit are one tx, OD-19). W8: the
+/// `molecule.workflow.compensation.unblocked` event IS emitted here
+/// now — migration v26 registers the type (the W7 deviation), and
+/// the emission carries the resolved node's path + the new phase
+/// (`pending`). A refused emission (payload/registry) fails the
+/// verdict tx visibly (OD-19 fail-closed), never silently.
 /// Returns true when the phase moved.
 fn maybe_unblock_compensation(
     conn: &Connection,
@@ -3729,6 +3739,17 @@ fn maybe_unblock_compensation(
             "compensation unblocked: node '{resolved_node_path}' resolved and no unresolved node remains — phase '{}' -> 'pending' (resume via workflow.resume_compensation)",
             instance.compensation_phase
         ),
+    )?;
+    // W8: the B5 unblock event (registered in v26) — same tx as the
+    // phase move + audit (OD-19). Payload: the resolved node's path
+    // (the node whose resolution unblocked the run) + the new phase.
+    emit_workflow_event(
+        conn,
+        &instance.id,
+        "molecule.workflow.compensation.unblocked",
+        instance.correlation_id.as_deref(),
+        Some(&instance.trigger_event_id),
+        json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "nodePath": resolved_node_path, "compensationPhase": "pending"}),
     )?;
     Ok(true)
 }
@@ -4015,11 +4036,19 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNo
     if inst.status != "failed" || inst.compensation_phase != "running" {
         return;
     }
-    // Emit compensation_started once per instance (own tx) — the K7
+    // Emit compensation.started once per instance (own tx) — the K7
     // kill test asserts on its count. A resume after a crash does
     // NOT re-emit it (compensation node rows already exist): the
     // event marks that compensation began for this instance, not
-    // each run attempt.
+    // each run attempt. W8: the Phase 2 dotted name
+    // (`molecule.workflow.compensation.started`, registered in v25)
+    // replaces the Step 14 underscore name
+    // (`molecule.workflow.compensation_started`, v16) on this path —
+    // the two names denote one occurrence, and emitting both would
+    // keep the W1 near-collision live; the underscore type stays
+    // registered for historical outbox rows but is no longer emitted
+    // (see the catalogue status flip + the W8 report). The payload
+    // carries compensationPhase ("running") per the catalogue.
     let comp_rows_exist = load_exec_nodes_for_instance(&engine.conn, &inst.id)
         .map(|nodes| {
             nodes
@@ -4032,8 +4061,8 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNo
             emit_instance_event(
                 engine,
                 &inst,
-                "molecule.workflow.compensation_started",
-                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepCount": comp.len()}),
+                "molecule.workflow.compensation.started",
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepCount": comp.len(), "compensationPhase": "running"}),
             )?;
             Ok(())
         });
@@ -4099,8 +4128,8 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNo
                     emit_instance_event(
                         engine,
                         &inst,
-                        "molecule.workflow.compensation_completed",
-                        json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed}),
+                        "molecule.workflow.compensation.completed",
+                        json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "outcome": outcome_str, "failedSteps": failed, "compensationPhase": outcome_str}),
                     )?;
                     audit_row(
                         &engine.conn,
@@ -4181,7 +4210,8 @@ fn run_compensation(engine: &Engine, instance: &WorkflowInstance, comp: &[TreeNo
 ///   sets status=failed + compensation_phase + emits the failed event
 ///   + audit (OD-19); compensation then runs as a durable
 ///     post-terminal phase — it never runs before the instance is marked
-///     failed. The `failed` event now precedes `compensation_completed`:
+///     failed. The `failed` event now precedes
+///     `compensation.completed` (W8: the dotted Phase 2 name):
 ///     consumers must check `compensation_phase` after `failed`.
 ///
 /// Phase outcomes:
@@ -5459,8 +5489,18 @@ fn exec_leaf_node(
                 )?;
                 // W5: in compensation mode a completed compensation
                 // leaf also emits step_compensated in the same tx.
+                // W8: the row's node_path is the compensated step's
+                // address.
                 if ctx.compensation {
-                    emit_step_compensated(engine, &inst_now, node, attempt_no, "completed", None)?;
+                    emit_step_compensated(
+                        engine,
+                        &inst_now,
+                        node,
+                        &row.node_path,
+                        attempt_no,
+                        "completed",
+                        None,
+                    )?;
                 }
                 audit_row(
                     &engine.conn,
@@ -5865,8 +5905,17 @@ fn exec_set_variable(
         )?;
         // W5: in compensation mode a completed set_variable also
         // emits step_compensated in the same tx.
+        // W8: the row's node_path is the compensated step's address.
         if ctx.compensation {
-            emit_step_compensated(engine, &instance, node, 1, "completed", None)?;
+            emit_step_compensated(
+                engine,
+                &instance,
+                node,
+                &row.node_path,
+                1,
+                "completed",
+                None,
+            )?;
         }
         Ok(())
     });
@@ -5894,6 +5943,7 @@ fn exec_set_variable(
                     engine,
                     &instance,
                     node,
+                    &row.node_path,
                     1,
                     "failed",
                     Some("SET_VARIABLE_FAILED"),
@@ -7395,12 +7445,25 @@ fn audit_stale_fence_rejection(engine: &Engine, instance_id: &str, err: &ApiErro
 // Restart recovery (runs at engine startup)
 // ---------------------------------------------------------------------------
 
-/// Scan non-terminal instances, expire stale step leases, emit
-/// `resumed_after_restart` per affected instance, and mark
-/// uncertain steps `state-check` — they must be explicitly checked
+/// Scan non-terminal instances, expire stale step leases, emit the
+/// per-instance recovery event, and mark uncertain steps
+/// `state-check` — they must be explicitly checked
 /// (`workflow.checkStep`) before any retry. NEVER a blind
 /// re-execute. Returns the resumed instance ids. Idempotent: a
 /// second run finds no stale leases and emits nothing.
+///
+/// `trigger` names the pass kind (Gate 1 doc D §7) — `"startup"`
+/// (engine start), `"maintenance"` (the 60 s tick), or `"on_demand"`
+/// (Admin `workflow.recover`). The per-instance recovery event is
+/// named by pass kind: a startup pass emits
+/// `molecule.workflow.resumed_after_restart`; a maintenance /
+/// on-demand pass emits `molecule.workflow.recovered` (the Phase 2
+/// name, registered in v25, for doc D's maintenance-pass event —
+/// so a tick's recovery is distinguishable from a startup's in the
+/// outbox; the W6 naming note). Both carry the pass's
+/// `recovery_run_id` + `trigger`. A node classified `uncertain`
+/// here also emits `molecule.workflow.node.uncertain` in the same
+/// per-instance tx (OD-19).
 /// Limbo detection (recovery doc §3 step 5): an instance still
 /// `running`/`waiting` whose only remaining work is a terminally
 /// failed step/node — the crash window between the failed-node write
@@ -7496,18 +7559,30 @@ fn limbo_failure(
 ///      (`uncertainNodes` for `uncertain` nodes, `stateCheckNodes`
 ///      for `state-check` nodes — kept separate so W7 reconciliation
 ///      finds exactly the `uncertain` ones; flat steps keep
-///      `uncertainSteps`), and `molecule.workflow.resumed_after_restart`
-///      is emitted with the counts. State + event + audit are one tx
-///      (OD-19).
+///      `uncertainSteps`), each node classified `uncertain` emits
+///      `molecule.workflow.node.uncertain` (W8), and the
+///      per-instance recovery event is emitted with the counts
+///      (`resumed_after_restart` for a startup pass,
+///      `molecule.workflow.recovered` for a maintenance / on-demand
+///      pass — W8, Gate 1 doc D §7). State + events + audit are one
+///      tx (OD-19).
 ///
 /// `uncertain` nodes are created here but can only be resolved by
-/// Gate 2 reconciliation / `workflow.checkStep` once W7 extends it
-/// (W4 does not resolve them).
+/// Gate 2 reconciliation / `workflow.checkStep` (W7).
 pub fn restart_recovery(
     conn: &Connection,
     instance_id: &str,
     owner_token: &str,
+    trigger: &str,
 ) -> Result<Vec<String>, ApiError> {
+    // W8: the pass kind is caller-supplied and fail-closed — an
+    // unknown trigger is a programming error, never silently
+    // treated as a startup pass (the event name depends on it).
+    if !matches!(trigger, "startup" | "maintenance" | "on_demand") {
+        return Err(ApiError::validation(format!(
+            "restart_recovery trigger must be 'startup', 'maintenance', or 'on_demand', got '{trigger}'"
+        )));
+    }
     let now = now_str();
     // W4: one run id per recovery pass, included in audit reasons
     // (recovery doc §7) so a pass's rows can be traced together.
@@ -7648,6 +7723,22 @@ pub fn restart_recovery(
                 .map_err(ApiError::from)?;
                 if uncertain {
                     uncertain_nodes.push(node.node_path.clone());
+                    // W8: the classification itself is an event
+                    // (Gate 2 §3.2; registered in v25) — one
+                    // `node.uncertain` per node classified uncertain,
+                    // in the same per-instance tx as the status
+                    // write (OD-19). Payload: the node path + the
+                    // classification; the reason is a fixed string
+                    // (no ids in free text — doc D §7 names node
+                    // paths and error codes only).
+                    let _ = emit_workflow_event(
+                        conn,
+                        &inst.id,
+                        "molecule.workflow.node.uncertain",
+                        inst.correlation_id.as_deref(),
+                        Some(&inst.trigger_event_id),
+                        json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "nodePath": node.node_path, "status": "uncertain", "reason": "stale lease expired: relay dispatch reached the adapter; effect unknown (Gate 2 §3.2)"}),
+                    )?;
                 } else {
                     state_check_nodes.push(node.node_path.clone());
                 }
@@ -7706,21 +7797,44 @@ pub fn restart_recovery(
                 params![new_state, now, inst.id],
             )
             .map_err(ApiError::from)?;
+            // W8: the per-instance recovery event, named by pass
+            // kind (Gate 1 doc D §7) — a startup pass emits
+            // `resumed_after_restart`; a maintenance / on-demand
+            // pass emits `molecule.workflow.recovered` (the Phase 2
+            // name, registered in v25, for doc D's maintenance-pass
+            // event). Both carry the pass's `recovery_run_id` +
+            // `trigger` (doc D §7 requires the run id in the
+            // payload — the W4 emission omitted it).
+            let recovery_event_type = if trigger == "startup" {
+                "molecule.workflow.resumed_after_restart"
+            } else {
+                "molecule.workflow.recovered"
+            };
             let _ = emit_workflow_event(
                 conn,
                 &inst.id,
-                "molecule.workflow.resumed_after_restart",
+                recovery_event_type,
                 inst.correlation_id.as_deref(),
                 Some(&inst.trigger_event_id),
-                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "expiredLeases": stale_steps.len() + stale_nodes.len(), "uncertainStepCount": stale_steps.len(), "uncertainNodes": uncertain_nodes, "uncertainNodeCount": uncertain_nodes.len(), "stateCheckNodes": state_check_nodes, "stateCheckNodeCount": state_check_nodes.len()}),
+                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "expiredLeases": stale_steps.len() + stale_nodes.len(), "uncertainStepCount": stale_steps.len(), "uncertainNodes": uncertain_nodes, "uncertainNodeCount": uncertain_nodes.len(), "stateCheckNodes": state_check_nodes, "stateCheckNodeCount": state_check_nodes.len(), "recoveryRunId": run_id, "trigger": trigger}),
             )?;
+            // W8: the audit action + reason name the pass kind — a
+            // maintenance pass is not a restart.
+            let (audit_action, audit_summary) = if trigger == "startup" {
+                (
+                    "workflow.instance.resumed_after_restart",
+                    "resumed after restart",
+                )
+            } else {
+                ("workflow.instance.recovered", "recovered")
+            };
             audit_row(
                 conn,
                 WORKFLOW_ACTOR_ID,
-                "workflow.instance.resumed_after_restart",
+                audit_action,
                 &inst.id,
                 "success",
-                &format!("[recovery {run_id}] resumed after restart: {} stale lease(s) expired — {} exec node(s) quarantined ({} uncertain, {} state-check), {} flat step(s) marked state-check", stale_steps.len() + stale_nodes.len(), stale_nodes.len(), uncertain_nodes.len(), state_check_nodes.len(), stale_steps.len()),
+                &format!("[recovery {run_id}] {audit_summary}: {} stale lease(s) expired — {} exec node(s) quarantined ({} uncertain, {} state-check), {} flat step(s) marked state-check", stale_steps.len() + stale_nodes.len(), stale_nodes.len(), uncertain_nodes.len(), state_check_nodes.len(), stale_steps.len()),
             )?;
             Ok(true)
         })();
@@ -8099,7 +8213,13 @@ pub fn start_from_eca(engine: &Engine, action: &Value, row: &OutboxRow) -> (bool
 /// row records who invoked the pass (the per-instance rows inside
 /// `restart_recovery` carry `system:workflow`).
 pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let actor = if params.get("maintenanceToken").is_some() {
+    // W8: the pass kind follows the caller — the maintenance tick
+    // ("maintenance") or an Admin on-demand call ("on_demand") — so
+    // the per-instance recovery event is named by pass kind (Gate 1
+    // doc D §7): maintenance / on-demand passes emit
+    // `molecule.workflow.recovered`, never `resumed_after_restart`
+    // (the W6 naming note).
+    let (actor, trigger) = if params.get("maintenanceToken").is_some() {
         // Token attempt: the key being present means the caller is
         // authenticating as the maintenance tick, not as a user. A
         // malformed or non-matching token is denied outright — it
@@ -8116,7 +8236,7 @@ pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             .map_err(|_| ApiError::denied("Invalid maintenance token"))?;
         match &engine.maintenance_token {
             Some(held) if crate::crypto::ct_eq_32(held, &presented_arr) => {
-                MAINTENANCE_ACTOR_ID.to_string()
+                (MAINTENANCE_ACTOR_ID.to_string(), "maintenance")
             }
             _ => {
                 // Failed privileged access attempt: record it in the
@@ -8135,9 +8255,14 @@ pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         // Admin on-demand path (OD-17).
         let ctx =
             engine.require_session(params, "workflow.recover", Some(PERM_WORKFLOW_RECOVER))?;
-        ctx.username
+        (ctx.username, "on_demand")
     };
-    let resumed = restart_recovery(&engine.conn, &engine.instance_id, &engine.owner_token)?;
+    let resumed = restart_recovery(
+        &engine.conn,
+        &engine.instance_id,
+        &engine.owner_token,
+        trigger,
+    )?;
     engine
         .audit(
             &actor,
@@ -11278,8 +11403,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let steps = steps_of_instance(&f.engine.conn, &inst_id).unwrap();
         let stuck = steps.iter().find(|s| s.step_key == "w").unwrap();
@@ -11297,8 +11427,13 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         // A second recovery run is a no-op (idempotent).
-        let resumed2 =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed2 = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert!(resumed2.is_empty());
         // advance refuses while a step is in state-check (never a
         // blind re-execute).
@@ -11480,8 +11615,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, "engine-2-token").unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            "engine-2-token",
+            "startup",
+        )
+        .unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let node_now = load_exec_node(&f.engine.conn, &inst_id, leaf_path)
             .unwrap()
@@ -11538,8 +11678,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let node = load_exec_node(&f.engine.conn, &inst_id, relay_path)
             .unwrap()
@@ -11558,8 +11703,13 @@ mod tests {
         let v: Value = serde_json::from_str(&state).unwrap();
         assert_eq!(v["uncertainNodes"], json!([relay_path]));
         // A second recovery run is a no-op.
-        let resumed2 =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed2 = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert!(resumed2.is_empty());
         // Advance refuses while the node is uncertain — but only
         // once the interpreter actually reaches it: the wait ahead
@@ -11643,8 +11793,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let (status, phase): (String, String) = f
             .engine
@@ -11667,8 +11822,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1, "exactly one failed event (the limbo one)");
-        let resumed2 =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed2 = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert!(resumed2.is_empty(), "a second recovery must be a no-op");
     }
 
@@ -11705,8 +11865,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert!(
             resumed.is_empty(),
             "a live lease held by another engine must skip recovery"
@@ -11729,8 +11894,13 @@ mod tests {
                 sqlparams![inst_id],
             )
             .unwrap();
-        let resumed =
-            restart_recovery(&f.engine.conn, &f.engine.instance_id, &f.engine.owner_token).unwrap();
+        let resumed = restart_recovery(
+            &f.engine.conn,
+            &f.engine.instance_id,
+            &f.engine.owner_token,
+            "startup",
+        )
+        .unwrap();
         assert_eq!(resumed, vec![inst_id.clone()]);
         let status: String = f
             .engine
@@ -12622,7 +12792,7 @@ mod tests {
             "only comp-2's notification may be sent in the resume"
         );
         // The run finished: phase completed, position past the end,
-        // and compensation_started was NOT re-emitted (it marks
+        // and compensation.started was NOT re-emitted (it marks
         // that compensation began for this instance, once).
         let inst = load_instance(&f.engine.conn, &inst_id).unwrap();
         assert_eq!(inst.compensation_phase, "completed");
@@ -12631,17 +12801,17 @@ mod tests {
             .engine
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_started'",
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation.started'",
                 sqlparams![inst_id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(started, 0, "a resume does not re-emit compensation_started");
+        assert_eq!(started, 0, "a resume does not re-emit compensation.started");
         let completed: i64 = f
             .engine
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_completed'",
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation.completed'",
                 sqlparams![inst_id],
                 |r| r.get(0),
             )
@@ -12700,7 +12870,7 @@ mod tests {
         assert_eq!(inst.status, "failed");
         assert_eq!(inst.compensation_phase, "needs_intervention");
         // No compensation ran: no compensation node rows, no
-        // compensation_started event, no notification sent.
+        // compensation.started event, no notification sent.
         let comp_rows: i64 = f
             .engine
             .conn
@@ -12715,7 +12885,7 @@ mod tests {
             .engine
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation_started'",
+                "SELECT COUNT(*) FROM itsm_outbox WHERE entity_id = ?1 AND event_type = 'molecule.workflow.compensation.started'",
                 sqlparams![inst_id],
                 |r| r.get(0),
             )

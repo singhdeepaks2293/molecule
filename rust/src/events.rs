@@ -548,6 +548,13 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "errorCode",
         "triggerEventId",
         "triggerEventType",
+        // Automation Studio Phase 2 W8 (issue #26): the recovery
+        // pass kind (Gate 1 doc D §7) — "startup" | "maintenance" |
+        // "on_demand" — on the per-instance recovery events
+        // (`molecule.workflow.resumed_after_restart` for startup
+        // passes, `molecule.workflow.recovered` for maintenance /
+        // on-demand passes). A closed 3-value enum, never free text.
+        "trigger",
         "signalName",
         "timerId",
         "purpose",
@@ -555,10 +562,11 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "uncertainStepCount",
         // Automation Studio Phase 2 W4 (issue #26): restart
         // recovery's exec-node quarantine — `uncertain` vs
-        // `state-check` node paths and counts on
-        // `molecule.workflow.resumed_after_restart`, and the limbo
-        // marker + run id on the recovery-completed
-        // `molecule.workflow.failed`.
+        // `state-check` node paths and counts on the per-instance
+        // recovery event (`resumed_after_restart` for startup
+        // passes, `recovered` for maintenance / on-demand passes —
+        // W8), and the limbo marker + run id on the
+        // recovery-completed `molecule.workflow.failed`.
         "uncertainNodes",
         "uncertainNodeCount",
         "stateCheckNodes",

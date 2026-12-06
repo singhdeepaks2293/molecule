@@ -337,18 +337,18 @@ fn w5_compensation_runs_after_failure_failed_first() {
     let instance_id = started["id"].as_str().unwrap().to_string();
     let desc = rpc.describe(&admin, &instance_id);
     // Failed-first ordering: the failed event precedes
-    // compensation_completed in the outbox (one tx marks the
+    // compensation.completed in the outbox (one tx marks the
     // instance failed, THEN compensation runs).
     let failed_row = outbox_rowid(&rpc.db(), &instance_id, "molecule.workflow.failed").unwrap();
     let comp_done_row = outbox_rowid(
         &rpc.db(),
         &instance_id,
-        "molecule.workflow.compensation_completed",
+        "molecule.workflow.compensation.completed",
     )
     .unwrap();
     assert!(
         failed_row < comp_done_row,
-        "the failed event must precede compensation_completed (failed-first, OD-12): {failed_row} vs {comp_done_row}"
+        "the failed event must precede compensation.completed (failed-first, OD-12): {failed_row} vs {comp_done_row}"
     );
     // The failed event carries the phase AT EMISSION TIME —
     // `running` (compensation has not run yet when the failed event
@@ -372,7 +372,7 @@ fn w5_compensation_runs_after_failure_failed_first() {
         assert_eq!(node["kind"], "leaf");
     }
     // One step_compensated per compensation leaf, one
-    // compensation_started, one compensation_completed, and both
+    // compensation.started, one compensation.completed, and both
     // notifications sent.
     assert_eq!(
         outbox_count(
@@ -387,7 +387,7 @@ fn w5_compensation_runs_after_failure_failed_first() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_started"
+            "molecule.workflow.compensation.started"
         ),
         1
     );
@@ -395,15 +395,38 @@ fn w5_compensation_runs_after_failure_failed_first() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         ),
         1
+    );
+    // W8: the Step 14 underscore names are retired from emission —
+    // the dotted names above are the only compensation bracketing
+    // events (the W1 near-collision, resolved: one occurrence, one
+    // name). The underscore types stay registered for historical
+    // outbox rows but must never appear for a new run.
+    assert_eq!(
+        outbox_count(
+            &rpc.db(),
+            &instance_id,
+            "molecule.workflow.compensation_started"
+        ),
+        0,
+        "no underscore compensation_started for a new run (W8)"
+    );
+    assert_eq!(
+        outbox_count(
+            &rpc.db(),
+            &instance_id,
+            "molecule.workflow.compensation_completed"
+        ),
+        0,
+        "no underscore compensation_completed for a new run (W8)"
     );
     assert_eq!(
         outbox_payload(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         )["outcome"],
         "completed"
     );
@@ -411,7 +434,7 @@ fn w5_compensation_runs_after_failure_failed_first() {
         outbox_payload(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         )["failedSteps"],
         0
     );
@@ -459,7 +482,7 @@ fn w5_compensation_partial_when_step_fails() {
         outbox_payload(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         )["outcome"],
         "partial"
     );
@@ -467,7 +490,7 @@ fn w5_compensation_partial_when_step_fails() {
         outbox_payload(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         )["failedSteps"],
         1,
         "failedSteps counts failed compensation node rows"
@@ -510,7 +533,7 @@ fn w5_compensation_empty_list_phase_not_started() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_started"
+            "molecule.workflow.compensation.started"
         ),
         0
     );
@@ -518,7 +541,7 @@ fn w5_compensation_empty_list_phase_not_started() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_completed"
+            "molecule.workflow.compensation.completed"
         ),
         0
     );
@@ -597,7 +620,7 @@ fn w5_uncertain_at_failure_needs_intervention() {
         "an uncertain forward node at failure means compensation waits"
     );
     // No compensation ran: no compensation node rows, no
-    // compensation_started, no notification sent.
+    // compensation.started, no notification sent.
     let comp_rows: i64 = rpc
         .db()
         .query_row(
@@ -611,7 +634,7 @@ fn w5_uncertain_at_failure_needs_intervention() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_started"
+            "molecule.workflow.compensation.started"
         ),
         0
     );
@@ -913,7 +936,7 @@ fn w5_parallel_uncertain_branch_needs_intervention() {
         outbox_count(
             &rpc.db(),
             &instance_id,
-            "molecule.workflow.compensation_started"
+            "molecule.workflow.compensation.started"
         ),
         0
     );

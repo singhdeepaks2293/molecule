@@ -523,7 +523,7 @@ fn w7_r3_reconcile_external_succeeded_resolves_and_releases_slot() {
     assert_eq!(
         audit_count(&rpc.db(), &instance_id, "workflow.compensation.unblocked"),
         1,
-        "the unblock is audited (the compensation.unblocked event has no v1 registration — see the W7 report)"
+        "the unblock is audited (the compensation.unblocked event is emitted too — registered in v26, W8)"
     );
     // The unblocked compensation now resumes and runs to completion.
     let resumed = rpc.ok(

@@ -416,6 +416,19 @@ fn outbox_count(db: &Connection, instance_id: &str, event_type: &str) -> i64 {
     .unwrap()
 }
 
+/// The payload of the first outbox row for an event type (W8: used
+/// to assert the recovery event's trigger + recovery_run_id).
+fn outbox_payload(db: &Connection, instance_id: &str, event_type: &str) -> Value {
+    let s: String = db
+        .query_row(
+            "SELECT payload_json FROM itsm_outbox WHERE entity_id = ?1 AND event_type = ?2 ORDER BY rowid ASC LIMIT 1",
+            params![instance_id, event_type],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&s).unwrap()
+}
+
 fn notify(key: &str) -> Value {
     json!({"key": key, "type": "notification.send", "params": {"to": ["op1"], "title": "w6", "body": "w6"}})
 }
@@ -484,14 +497,35 @@ fn w6_maintenance_tick_recovers_via_token() {
         step_status, "state-check",
         "the stale step is classified, not blindly re-executed"
     );
+    // W8: the tick is a maintenance pass, so its per-instance
+    // recovery event is `molecule.workflow.recovered` (Gate 1 doc D
+    // §7), not `resumed_after_restart` — the W6 naming note. The
+    // payload carries the pass's recovery_run_id + trigger.
+    assert_eq!(
+        outbox_count(&rpc.db(), &instance_id, "molecule.workflow.recovered"),
+        1,
+        "one recovery event for the instance"
+    );
     assert_eq!(
         outbox_count(
             &rpc.db(),
             &instance_id,
             "molecule.workflow.resumed_after_restart"
         ),
-        1,
-        "one recovery event for the instance"
+        0,
+        "a maintenance pass never emits the startup event (W8)"
+    );
+    assert_eq!(
+        outbox_payload(&rpc.db(), &instance_id, "molecule.workflow.recovered")["trigger"],
+        "maintenance",
+        "the recovered event names the pass kind"
+    );
+    assert!(
+        !outbox_payload(&rpc.db(), &instance_id, "molecule.workflow.recovered")["recoveryRunId"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "the recovered event carries the pass recovery_run_id"
     );
     // A wrong token is denied (PERMISSION_DENIED) and never falls
     // through to a session.
@@ -516,11 +550,7 @@ fn w6_maintenance_tick_recovers_via_token() {
     );
     assert_eq!(res["recoveredCount"], 0, "a second pass is a no-op");
     assert_eq!(
-        outbox_count(
-            &rpc.db(),
-            &instance_id,
-            "molecule.workflow.resumed_after_restart"
-        ),
+        outbox_count(&rpc.db(), &instance_id, "molecule.workflow.recovered"),
         1,
         "the second pass emits no further recovery event"
     );
@@ -756,22 +786,25 @@ fn w6_recover_skips_live_leased_instance() {
         .unwrap();
     assert_eq!(step_status, "state-check");
     assert_eq!(
-        outbox_count(
-            &rpc.db(),
-            &instance_id,
-            "molecule.workflow.resumed_after_restart"
-        ),
-        1
+        outbox_count(&rpc.db(), &instance_id, "molecule.workflow.recovered"),
+        1,
+        "the tick's recovery pass emits recovered (W8)"
     );
-    // A further pass is a no-op.
-    let res = rpc.ok("workflow.recover", json!({"sessionId": admin}));
-    assert_eq!(res["recoveredCount"], 0, "a further pass is a no-op");
     assert_eq!(
         outbox_count(
             &rpc.db(),
             &instance_id,
             "molecule.workflow.resumed_after_restart"
         ),
-        1
+        0,
+        "the tick never emits the startup event (W8)"
+    );
+    // A further pass is a no-op.
+    let res = rpc.ok("workflow.recover", json!({"sessionId": admin}));
+    assert_eq!(res["recoveredCount"], 0, "a further pass is a no-op");
+    assert_eq!(
+        outbox_count(&rpc.db(), &instance_id, "molecule.workflow.recovered"),
+        1,
+        "the further pass emits no further recovery event"
     );
 }

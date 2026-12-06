@@ -409,15 +409,18 @@ impl Engine {
         Self::set_setting(&conn, "owner_token", &owner_token)?;
 
         // Step 14 restart recovery: non-terminal workflow instances
-        // resume after a restart — stale step leases expire,
-        // `workflow.resumed_after_restart` is emitted per affected
-        // instance, and uncertain steps are marked for state-check
+        // resume after a restart — stale step leases expire, the
+        // per-instance recovery event is emitted
+        // (`resumed_after_restart` for this startup pass;
+        // maintenance / on-demand passes emit
+        // `molecule.workflow.recovered` — W8, Gate 1 doc D §7), and
+        // uncertain steps are marked for state-check
         // before any retry (never a blind re-execute). Runs after
         // migrations (the workflow tables exist) and after the
         // instance id is known (recovery events carry it). A
         // recovery failure aborts startup: a half-recovered
         // workflow store must not serve requests.
-        crate::workflow::restart_recovery(&conn, &instance_id, &owner_token)
+        crate::workflow::restart_recovery(&conn, &instance_id, &owner_token, "startup")
             .map_err(EngineError::Api)?;
 
         // Data-encryption key: OS credential store first, key-file fallback.
