@@ -898,6 +898,34 @@ const CANONICAL_SCHEMA_VERSION: i64 = 1;
 const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 /// Step-count cap (D-7): 500 steps (steps + compensation combined).
 const MAX_DEFINITION_STEPS: usize = 500;
+/// W10 (plan §6): max executed leaf steps per instance (action
+/// leaves + `control.set_variable`; container completions are
+/// bookkeeping and do not count). Enforced at runtime against the
+/// persisted `workflow_instances.executed_steps` counter (v25),
+/// incremented inside each leaf completion tx and checked before
+/// each leaf execution. Compensation is exempt from the check (a
+/// capped instance must still compensate) but still increments.
+const MAX_EXECUTED_STEPS_PER_INSTANCE: i64 = 5000;
+/// W10 (OD-13): instance input cap, serialized-JSON bytes. Refused
+/// at start (manual and event-triggered), never truncated.
+const MAX_INSTANCE_INPUT_BYTES: usize = 64 * 1024;
+/// W10 (OD-13): trigger envelope inline cap, serialized-JSON
+/// bytes. An oversized envelope goes to `workflow_trigger_archive`
+/// (content-addressed by hash); the inputs row stores only the
+/// hash + ref.
+const MAX_TRIGGER_ENVELOPE_BYTES: usize = 64 * 1024;
+/// W10 (OD-13): delegation cap, serialized-JSON bytes. Refused at
+/// start, never truncated.
+const MAX_DELEGATION_BYTES: usize = 16 * 1024;
+/// W10 (OD-13): single variable value cap, serialized-JSON bytes.
+const MAX_VARIABLE_VALUE_BYTES: usize = 4 * 1024;
+/// W10 (OD-13): variables total cap per instance, serialized-JSON
+/// bytes across all live bindings.
+const MAX_VARIABLES_TOTAL_BYTES: usize = 64 * 1024;
+/// W10 (OD-13): output detail cap in chars. A leaf detail longer
+/// than this is truncated before it is persisted (and before the
+/// Gate 4 secret scan — truncate first, then scan).
+const MAX_OUTPUT_DETAIL_CHARS: usize = 4000;
 
 /// Validate one step declaration. NEVER-list types are refused with
 /// the rule named; unknown types are refused as unsupported.
@@ -3925,7 +3953,10 @@ fn apply_node_verdict(
     let (new_status, event) = match verdict {
         "external_succeeded" => {
             new_node.status = "completed".to_string();
-            new_node.output_ref = Some(evidence_ref.to_string());
+            // W10 (OD-13): output detail cap at the output_ref
+            // write (evidence_ref is secret-scanned at the RPC
+            // boundary before it reaches here).
+            new_node.output_ref = Some(truncate_output_detail(evidence_ref));
             new_node.error_code = None;
             ("completed", true)
         }
@@ -3951,7 +3982,10 @@ fn apply_node_verdict(
         }
         "operator_completed" => {
             new_node.status = "completed".to_string();
-            new_node.output_ref = Some(detail.to_string());
+            // W10 (OD-13): output detail cap at the output_ref
+            // write (the operator note is secret-scanned at the
+            // RPC boundary before it reaches here).
+            new_node.output_ref = Some(truncate_output_detail(detail));
             new_node.error_code = None;
             ("completed", true)
         }
@@ -4022,6 +4056,15 @@ fn apply_node_verdict(
             return Err(ApiError::validation(format!(
                 "Node '{node_path}' is no longer '{old_status}'; it changed while this reconciliation was running — re-read the instance and try again"
             )));
+        }
+        // W10: a verdict that completes the leaf counts toward
+        // the executed-step counter (inside the same tx; the
+        // status guard above makes the transition exactly-once).
+        if matches!(
+            verdict_owned.as_str(),
+            "external_succeeded" | "operator_completed"
+        ) {
+            increment_executed_steps(&engine.conn, &instance_id)?;
         }
         record_verdict(
             &engine.conn,
@@ -4753,11 +4796,112 @@ fn load_variables(
     Ok(out)
 }
 
+/// W10: the persisted executed-leaf counter for an instance
+/// (`workflow_instances.executed_steps`, v25). Incremented inside
+/// each leaf completion tx; read at advance start (interpreter)
+/// or before each step (legacy flat path) for the 5,000-step cap.
+fn persisted_executed_steps(conn: &Connection, instance_id: &str) -> Result<i64, ApiError> {
+    conn.query_row(
+        "SELECT executed_steps FROM workflow_instances WHERE id = ?1",
+        params![instance_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::unknown(format!("Workflow instance not found: {instance_id}")))
+}
+
+/// W10: increment the persisted executed-leaf counter. Called
+/// inside the leaf completion tx so a crash rolls the increment
+/// back with the completion (the counter never counts a leaf
+/// whose completion did not commit, and never misses one that
+/// did).
+fn increment_executed_steps(conn: &Connection, instance_id: &str) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE workflow_instances SET executed_steps = executed_steps + 1, updated_at = ?1 WHERE id = ?2",
+        params![now_str(), instance_id],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// W10 (OD-13): truncate an output detail to the 4,000-char cap.
+/// Chars, not bytes — the cap is a character cap.
+fn truncate_output_detail(detail: &str) -> String {
+    if detail.chars().count() <= MAX_OUTPUT_DETAIL_CHARS {
+        detail.to_string()
+    } else {
+        detail.chars().take(MAX_OUTPUT_DETAIL_CHARS).collect()
+    }
+}
+
+/// W10 (OD-13 + Gate 4 §1.3): prepare a leaf detail for
+/// persistence — truncate to 4,000 chars FIRST, then secret-scan
+/// the truncated text. A secret-shaped detail is refused
+/// (`OUTPUT_REJECTED` at the call site; the value is never
+/// persisted), never truncated into safety. Returns the detail
+/// to persist, or the refusal message (field path only, never
+/// the value).
+fn prepare_output_detail(detail: &str, step_key: &str) -> Result<String, String> {
+    let truncated = truncate_output_detail(detail);
+    crate::secret_scan::scan_text(&truncated).map_err(|_| {
+        format!(
+            "step '{step_key}' output refused by secret scan (steps.{step_key}.output): secret-shaped output is never persisted"
+        )
+    })?;
+    Ok(truncated)
+}
+
+/// W10 (OD-13): check the variable caps for a pending write —
+/// single value ≤ 4 KiB and scope total ≤ 64 KiB, both in
+/// serialized-JSON bytes. Re-setting an existing name replaces
+/// its old value in the total. `Ok(None)` = within caps;
+/// `Ok(Some(message))` = refused, message names the limit and
+/// the value; `Err` = the check itself failed (DB error — never
+/// reported as a limit refusal).
+fn check_variable_caps(
+    conn: &Connection,
+    instance_id: &str,
+    name: &str,
+    value_json_len: usize,
+) -> Result<Option<String>, ApiError> {
+    if value_json_len > MAX_VARIABLE_VALUE_BYTES {
+        return Ok(Some(format!(
+            "variable '{name}' value is {value_json_len} bytes, exceeding the {MAX_VARIABLE_VALUE_BYTES}-byte (4 KiB) variable value limit"
+        )));
+    }
+    let total: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) FROM workflow_variables WHERE instance_id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    let replaced: i64 = conn
+        .query_row(
+            "SELECT COALESCE(LENGTH(CAST(value_json AS BLOB)), 0) FROM workflow_variables WHERE instance_id = ?1 AND name = ?2",
+            params![instance_id, name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten()
+        .unwrap_or(0);
+    let new_total = total - replaced + value_json_len as i64;
+    if new_total > MAX_VARIABLES_TOTAL_BYTES as i64 {
+        return Ok(Some(format!(
+            "setting variable '{name}' would take the instance's variables to {new_total} bytes, exceeding the {MAX_VARIABLES_TOTAL_BYTES}-byte (64 KiB) variables total limit"
+        )));
+    }
+    Ok(None)
+}
+
 /// Write a workflow variable (`vars.<name>`). The value is scanned
 /// for secret material before it is stored (a variable must never
 /// be a secret carrier); the row records the setter node path and a
 /// checkpoint sequence. Upsert: re-setting a variable replaces its
-/// value (the latest write wins).
+/// value (the latest write wins). W10 (OD-13): the value and the
+/// scope total are size-capped before the scan and the write.
 fn set_variable_row(
     conn: &Connection,
     instance_id: &str,
@@ -4765,9 +4909,14 @@ fn set_variable_row(
     value: &Value,
     set_by_node_path: &str,
 ) -> Result<(), ApiError> {
-    crate::secret_scan::scan_json(value, &format!("vars.{name}"))?;
     let value_json = serde_json::to_string(value)
         .map_err(|_| ApiError::validation("workflow variable value is not serialisable"))?;
+    // W10 (OD-13): size caps before the scan and the write — an
+    // oversized value is refused, never truncated.
+    if let Some(message) = check_variable_caps(conn, instance_id, name, value_json.len())? {
+        return Err(ApiError::validation(message));
+    }
+    crate::secret_scan::scan_json(value, &format!("vars.{name}"))?;
     let value_hash = crypto::sha256_hex(&value_json);
     let seq: i64 = conn
         .query_row(
@@ -4798,6 +4947,13 @@ fn set_variable_row(
 /// v16) is supplied by the start path's own contract
 /// (`manual-<uuid>` for manual starts, the real event id for
 /// event-triggered starts) and is NOT altered here.
+///
+/// W10 (OD-13 payload caps, enforced here — the single choke point
+/// for both start paths): input > 64 KiB and delegation > 16 KiB
+/// refuse the start with the limit named (never truncated); a
+/// trigger envelope > 64 KiB is archived content-addressed in
+/// `workflow_trigger_archive` (same tx as the instance creation)
+/// and the inputs row stores only its hash + ref.
 #[allow(clippy::too_many_arguments)]
 fn write_instance_inputs(
     conn: &Connection,
@@ -4813,6 +4969,23 @@ fn write_instance_inputs(
     delegation_json: Option<&Value>,
     chain_depth: i64,
 ) -> Result<(), ApiError> {
+    // W10 (OD-13): input and delegation caps refuse the start.
+    let input_str = input.to_string();
+    if input_str.len() > MAX_INSTANCE_INPUT_BYTES {
+        return Err(ApiError::validation(format!(
+            "workflow instance input is {} bytes, exceeding the {MAX_INSTANCE_INPUT_BYTES}-byte (64 KiB) input limit",
+            input_str.len()
+        )));
+    }
+    let delegation_str = delegation_json.map(|v| v.to_string());
+    if let Some(d) = &delegation_str {
+        if d.len() > MAX_DELEGATION_BYTES {
+            return Err(ApiError::validation(format!(
+                "workflow delegation is {} bytes, exceeding the {MAX_DELEGATION_BYTES}-byte (16 KiB) delegation limit",
+                d.len()
+            )));
+        }
+    }
     let envelope_json = match trigger_envelope {
         Some(e) => e.clone(),
         None => json!({"eventType": "manual"}),
@@ -4821,20 +4994,37 @@ fn write_instance_inputs(
         .map_err(|_| ApiError::validation("trigger envelope is not serialisable"))?;
     let envelope_hash = crypto::sha256_hex(&envelope_str);
     let now = now_str();
+    // W10 (OD-13): an oversized envelope is archived
+    // content-addressed (same tx as the instance creation — the
+    // caller wraps this in `in_tx`); the inputs row then stores
+    // only the hash + ref, never a truncated envelope.
+    let (envelope_inline, envelope_ref): (Option<&str>, Option<&str>) = if envelope_str.len()
+        > MAX_TRIGGER_ENVELOPE_BYTES
+    {
+        conn.execute(
+                "INSERT OR IGNORE INTO workflow_trigger_archive(envelope_hash, envelope_json, first_seen_at) VALUES (?1, ?2, ?3)",
+                params![envelope_hash, envelope_str, now],
+            )
+            .map_err(ApiError::from)?;
+        (None, Some(envelope_hash.as_str()))
+    } else {
+        (Some(envelope_str.as_str()), None)
+    };
     conn.execute(
-        "INSERT OR IGNORE INTO workflow_instance_inputs(instance_id, input_json, trigger_event_id, trigger_envelope_json, trigger_envelope_hash, trigger_envelope_ref, definition_id, definition_version, catalogue_version, started_by, authorized_by, delegation_json, chain_depth, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT OR IGNORE INTO workflow_instance_inputs(instance_id, input_json, trigger_event_id, trigger_envelope_json, trigger_envelope_hash, trigger_envelope_ref, definition_id, definition_version, catalogue_version, started_by, authorized_by, delegation_json, chain_depth, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             instance_id,
-            input.to_string(),
+            input_str,
             trigger_event_id,
-            envelope_str,
+            envelope_inline,
             envelope_hash,
+            envelope_ref,
             definition_id,
             definition_version,
             catalogue_version,
             started_by,
             authorized_by,
-            delegation_json.map(|v| v.to_string()),
+            delegation_str,
             chain_depth,
             now,
         ],
@@ -4869,9 +5059,17 @@ struct InterpCtx {
     /// (`steps.<loopKey>.item`).
     current_items: std::collections::HashMap<String, Value>,
     /// Leaves executed in this advance call (bounded by the advance
-    /// guard; W10's 5,000-step cap is enforced against this + the
-    /// instance's total executed count).
+    /// guard). W10's 5,000-step cap is enforced against
+    /// `executed_steps_base + executed_leaves` before each leaf
+    /// execution.
     executed_leaves: i64,
+    /// W10: the persisted executed-leaf counter
+    /// (`workflow_instances.executed_steps`) as of this advance
+    /// call's start. Snapshotted once: completions in this call
+    /// increment both the persisted counter (in their outcome tx)
+    /// and `executed_leaves`, so the cap check adds the two
+    /// without double-counting.
+    executed_steps_base: i64,
     /// Automation Studio Phase 2 (W5, OD-12/OD-20): true when this
     /// context walks the compensation tree (node paths under
     /// `compensation.<key>`), false for the forward run. In
@@ -4920,6 +5118,7 @@ impl InterpCtx {
                 _ => {}
             }
         }
+        let executed_steps_base = persisted_executed_steps(conn, &instance.id)?;
         Ok(InterpCtx {
             instance_id: instance.id.clone(),
             definition_id: instance.definition_id.clone(),
@@ -4932,6 +5131,7 @@ impl InterpCtx {
             vars,
             current_items: std::collections::HashMap::new(),
             executed_leaves: 0,
+            executed_steps_base,
             compensation: false,
         })
     }
@@ -5474,6 +5674,28 @@ fn mark_subtree_skipped(
     Ok(())
 }
 
+/// W10: the 5,000-executed-steps-per-instance cap check, run
+/// before each leaf execution in the forward run. Compensation is
+/// exempt — a capped instance must still be able to compensate
+/// (the instance is already terminal; blocking compensation
+/// leaves would leave it uncompensated). Returns the terminal
+/// failure outcome when the cap is reached.
+fn executed_step_cap_failure(ctx: &InterpCtx, step_key: &str) -> Option<OneOutcome> {
+    if ctx.compensation {
+        return None;
+    }
+    let total = ctx.executed_steps_base + ctx.executed_leaves;
+    if total >= MAX_EXECUTED_STEPS_PER_INSTANCE {
+        return Some(OneOutcome::Failed {
+            error_code: "EXECUTED_STEP_LIMIT_EXCEEDED".to_string(),
+            message: format!(
+                "instance has executed {total} steps, reaching the {MAX_EXECUTED_STEPS_PER_INSTANCE}-executed-steps-per-instance limit; refusing to execute step '{step_key}'"
+            ),
+        });
+    }
+    None
+}
+
 /// Execute one leaf node (a non-control step) through its node row:
 /// lock (own tx) → execute via `execute_step_action` → record the
 /// outcome (own tx). Mirrors the flat path's lock/execute/record
@@ -5522,6 +5744,13 @@ fn exec_leaf_node(
                 }
             }
         }
+    }
+    // W10: the 5,000-executed-steps cap is checked before the
+    // leaf executes (before the lock tx — a refused leaf takes
+    // no lock and consumes no attempt). The instance fails
+    // durably via the OneOutcome::Failed → fail_instance path.
+    if let Some(failure) = executed_step_cap_failure(ctx, &node.key) {
+        return Ok(failure);
     }
     // --- Lock the node (own transaction) ---
     let attempt_no = row.attempt + 1;
@@ -5627,6 +5856,32 @@ fn exec_leaf_node(
         row.logical_operation_id.as_deref(),
     );
     ctx.executed_leaves += 1;
+    // W10 (OD-13 + Gate 4 §1.3): the leaf detail is truncated to
+    // 4,000 chars, then secret-scanned, before it is persisted or
+    // exposed to downstream templates — persisted and in-memory
+    // values agree across advance boundaries. A secret-shaped
+    // detail fails the node terminally (OUTPUT_REJECTED, mirroring
+    // the loop/parallel aggregated-output pattern); the value is
+    // never persisted.
+    let outcome = match outcome {
+        StepOutcome::Completed { detail } => match prepare_output_detail(&detail, &node.key) {
+            Ok(detail) => StepOutcome::Completed { detail },
+            Err(message) => StepOutcome::Failed {
+                error_code: "OUTPUT_REJECTED".to_string(),
+                message,
+                retryable: false,
+            },
+        },
+        StepOutcome::Waiting { kind, detail } => match prepare_output_detail(&detail, &node.key) {
+            Ok(detail) => StepOutcome::Waiting { kind, detail },
+            Err(message) => StepOutcome::Failed {
+                error_code: "OUTPUT_REJECTED".to_string(),
+                message,
+                retryable: false,
+            },
+        },
+        failed => failed,
+    };
     match outcome {
         StepOutcome::Completed { detail } => {
             crash_point("after-effect-before-outcome-tx");
@@ -5642,6 +5897,10 @@ fn exec_leaf_node(
                 row.lease_expires_at = None;
                 row.output_ref = Some(detail.clone());
                 save_exec_node_fenced(&engine.conn, &row, &engine.owner_token)?;
+                // W10: the executed-leaf counter increments inside
+                // the completion tx (a fence rejection or crash
+                // rolls it back with the completion).
+                increment_executed_steps(&engine.conn, &ctx.instance_id)?;
                 crash_point("mid-outcome-tx");
                 emit_instance_event(
                     engine,
@@ -6040,6 +6299,30 @@ fn exec_set_variable(
     let name = node.var_name.clone().unwrap_or_default();
     let raw_value = node.var_value.clone().unwrap_or(Value::Null);
     let value = resolve_value_interp(&raw_value, &instance, ctx);
+    // W10: the 5,000-executed-steps cap applies to set_variable
+    // leaves too (checked before execution, as for action leaves).
+    if let Some(failure) = executed_step_cap_failure(ctx, &node.key) {
+        return Ok(failure);
+    }
+    // W10 (OD-13): the variable caps are pre-checked in the
+    // forward run so a breach fails the instance durably
+    // (VARIABLE_LIMIT_EXCEEDED via fail_instance) instead of
+    // propagating an RPC error that would leave the instance
+    // stuck running, re-failing every advance. In compensation
+    // mode the tx runs and the existing record-and-continue error
+    // path handles the refusal (set_variable_row re-checks as
+    // defence in depth either way).
+    if !ctx.compensation {
+        let value_len = value.to_string().len();
+        if let Some(message) =
+            check_variable_caps(&engine.conn, &ctx.instance_id, &name, value_len)?
+        {
+            return Ok(OneOutcome::Failed {
+                error_code: "VARIABLE_LIMIT_EXCEEDED".to_string(),
+                message,
+            });
+        }
+    }
     let mut row = ensure_exec_node(
         &engine.conn,
         &ctx.instance_id,
@@ -6059,6 +6342,9 @@ fn exec_set_variable(
         row.status = "completed".to_string();
         row.output_ref = Some(value.to_string());
         save_exec_node(&engine.conn, &row)?;
+        // W10: set_variable completions count toward the
+        // 5,000-executed-steps cap (increment inside the tx).
+        increment_executed_steps(&engine.conn, &ctx.instance_id)?;
         emit_instance_event(
             engine,
             &instance,
@@ -7154,6 +7440,23 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             complete_instance(engine, &instance);
             return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
         };
+        // W10: the 5,000-executed-steps cap, checked before the
+        // step executes. The flat path has no in-memory counter —
+        // each iteration's outcome tx commits before the next, so
+        // the persisted counter is always current here.
+        let executed = persisted_executed_steps(&engine.conn, instance_id)?;
+        if executed >= MAX_EXECUTED_STEPS_PER_INSTANCE {
+            fail_instance(
+                engine,
+                &instance,
+                "EXECUTED_STEP_LIMIT_EXCEEDED",
+                &format!(
+                    "instance has executed {executed} steps, reaching the {MAX_EXECUTED_STEPS_PER_INSTANCE}-executed-steps-per-instance limit; refusing to execute step '{}'",
+                    step.key
+                ),
+            );
+            return Ok(instance_json(&load_instance(&engine.conn, instance_id)?));
+        }
         // --- Lock the step (own transaction) ---
         let step_row_id = match next_row {
             Some(r) => r.id.clone(),
@@ -7257,6 +7560,32 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
         // existing engine operation) ---
         let inst_now = load_instance(&engine.conn, instance_id)?;
         let outcome = execute_step_action(engine, &inst_now, step, None);
+        // W10 (OD-13 + Gate 4 §1.3): truncate the detail to 4,000
+        // chars, then secret-scan, before persistence — as in the
+        // interpreter path. A secret-shaped detail becomes a
+        // terminal OUTPUT_REJECTED failure below; the value is
+        // never persisted.
+        let outcome = match outcome {
+            StepOutcome::Completed { detail } => match prepare_output_detail(&detail, &step.key) {
+                Ok(detail) => StepOutcome::Completed { detail },
+                Err(message) => StepOutcome::Failed {
+                    error_code: "OUTPUT_REJECTED".to_string(),
+                    message,
+                    retryable: false,
+                },
+            },
+            StepOutcome::Waiting { kind, detail } => {
+                match prepare_output_detail(&detail, &step.key) {
+                    Ok(detail) => StepOutcome::Waiting { kind, detail },
+                    Err(message) => StepOutcome::Failed {
+                        error_code: "OUTPUT_REJECTED".to_string(),
+                        message,
+                        retryable: false,
+                    },
+                }
+            }
+            failed => failed,
+        };
         // --- Record the outcome (own transaction) ---
         match outcome {
             StepOutcome::Completed { detail } => {
@@ -7271,6 +7600,10 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                             params![detail, step_row_id],
                         )
                         .map_err(ApiError::from)?;
+                    // W10: the executed-step counter increments
+                    // inside the completion tx, as in the
+                    // interpreter path.
+                    increment_executed_steps(&engine.conn, instance_id)?;
                     // P-D (NB-3) K5: crash point INSIDE the outcome
                     // tx, after the node-row UPDATE, before the
                     // outbox-event insert (R-4: the tx must roll
@@ -9126,19 +9459,27 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
                             .conn
                             .execute(
                                 "UPDATE workflow_exec_nodes SET status = 'completed', output_ref = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
-                                params![format!("timer fired at {fire_at}"), now_str(), node.id],
+                                params![truncate_output_detail(&format!("timer fired at {fire_at}")), now_str(), node.id],
                             )
                             .map_err(ApiError::from)?;
+                        // W10: the completed leaf counts toward
+                        // the executed-step counter.
+                        increment_executed_steps(&engine.conn, &instance_id)?;
                     }
                 }
             } else if !step_key.is_empty() {
-                engine
+                let rows = engine
                     .conn
                     .execute(
                         "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
-                        params![format!("timer fired at {fire_at}"), instance_id, step_key],
+                        params![truncate_output_detail(&format!("timer fired at {fire_at}")), instance_id, step_key],
                     )
                     .map_err(ApiError::from)?;
+                // W10: count the completion only when a waiting
+                // step actually transitioned.
+                if rows == 1 {
+                    increment_executed_steps(&engine.conn, &instance_id)?;
+                }
             }
             emit_instance_event(
                 engine,
@@ -9793,14 +10134,21 @@ pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 params![instance_id, name, payload.to_string(), now],
             )
             .map_err(ApiError::from)?;
+        // W10 (OD-13): output detail cap at the output_ref write;
+        // the completed leaf counts toward the executed-step
+        // counter (exactly once — flat and node matches are
+        // mutually exclusive).
+        let signal_detail = truncate_output_detail(&format!("signal '{name}' received"));
+        let mut completed_leaf = false;
         if let Some(step_key) = &matched {
-            engine
+            let rows = engine
                 .conn
                 .execute(
                     "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE instance_id = ?2 AND step_key = ?3 AND status = 'waiting'",
-                    params![format!("signal '{name}' received"), instance_id, step_key],
+                    params![signal_detail, instance_id, step_key],
                 )
                 .map_err(ApiError::from)?;
+            completed_leaf = rows == 1;
         }
         if let Some((node_path, _)) = &matched_node {
             let mut node =
@@ -9808,8 +10156,12 @@ pub fn signal_instance(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                     ApiError::unknown(format!("waiting signal node {node_path} vanished"))
                 })?;
             node.status = "completed".to_string();
-            node.output_ref = Some(format!("signal '{name}' received"));
+            node.output_ref = Some(signal_detail);
             save_exec_node(&engine.conn, &node)?;
+            completed_leaf = true;
+        }
+        if completed_leaf {
+            increment_executed_steps(&engine.conn, &instance_id)?;
         }
         emit_instance_event(
             engine,
@@ -10333,7 +10685,7 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                     .conn
                     .execute(
                         "UPDATE workflow_steps SET status = 'completed', output_ref = ?1 WHERE id = ?2 AND status = 'state-check'",
-                        params![format!("state-check: operator confirmed completed ({note})"), row.id],
+                        params![truncate_output_detail(&format!("state-check: operator confirmed completed ({note})")), row.id],
                     )
                     .map_err(ApiError::from)?;
                 if rows != 1 {
@@ -10341,6 +10693,9 @@ pub fn check_step(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                         "Step '{step_key}' is no longer state-check; it changed while this check was running — re-read the instance and try again"
                     )));
                 }
+                // W10: the completed leaf counts toward the
+                // executed-step counter.
+                increment_executed_steps(&engine.conn, &instance_id)?;
                 emit_instance_event(
                     engine,
                     &instance,
@@ -13223,6 +13578,7 @@ mod tests {
             vars: std::collections::HashMap::new(),
             current_items: std::collections::HashMap::new(),
             executed_leaves: 0,
+            executed_steps_base: 0,
             compensation: false,
         }
     }
@@ -13699,6 +14055,678 @@ mod tests {
                 entry["supported"],
                 json!(false),
                 "deferred operator {sym} must be listed supported:false"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // W10 (Limits): plan §6 + OD-13 payload caps.
+    // -----------------------------------------------------------------
+
+    fn w10_set_var_step(key: &str, name: &str, value: Value) -> Value {
+        json!({"key": key, "type": "control.set_variable",
+               "params": {"name": name, "value": value}})
+    }
+
+    fn w10_executed_steps(f: &Fixture, inst_id: &str) -> i64 {
+        persisted_executed_steps(&f.engine.conn, inst_id).unwrap()
+    }
+
+    fn w10_failed_event_count(f: &Fixture, error_code: &str) -> i64 {
+        f.engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE event_type = 'molecule.workflow.failed' AND payload_json LIKE ?1",
+                sqlparams![format!("%{error_code}%")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn w10_executed_step_cap_stops_instance_compensation_still_runs() {
+        // The 5,000-executed-steps cap: real completions increment
+        // the persisted counter; at the cap the next leaf is
+        // refused and the instance fails durably with the limit
+        // recorded — and compensation still runs (exempt from the
+        // check, still counted).
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-cap",
+                "itsm.incident.created",
+                json!({
+                    "steps": [
+                        {"key": "loop1", "type": "control.loop", "count": 1000,
+                         "body": [w10_set_var_step("n", "n", json!(1))]}
+                    ],
+                    "compensation": [w10_set_var_step("undo", "undone", json!(true))],
+                }),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-cap", "input": {}, "triggerEventId": "evt-w10-cap-1"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        assert_eq!(inst["status"], "running", "start advance is guard-bounded");
+        // Real completions incremented the persisted counter, and
+        // it agrees with the completed leaf rows.
+        let completed_before: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND kind = 'set_variable' AND status = 'completed' AND node_path LIKE 'steps.%'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            completed_before > 0,
+            "some iterations completed in the start advance"
+        );
+        assert_eq!(
+            w10_executed_steps(&f, &inst_id),
+            completed_before,
+            "persisted counter tracks real completions"
+        );
+        // Seed the durable counter to one below the cap (the state
+        // a long-running instance would be in), then advance: one
+        // more leaf completes, the next is refused.
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET executed_steps = 4999 WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let out = f.ok(
+            "workflow.advance",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id}),
+        );
+        assert_eq!(out["status"], "failed");
+        assert_eq!(
+            w10_failed_event_count(&f, "EXECUTED_STEP_LIMIT_EXCEEDED"),
+            1
+        );
+        let completed_after: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_exec_nodes WHERE instance_id = ?1 AND kind = 'set_variable' AND status = 'completed' AND node_path LIKE 'steps.%'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            completed_after,
+            completed_before + 1,
+            "exactly one more leaf executed before the cap refused the next"
+        );
+        // Compensation ran despite the counter being at the cap,
+        // and its completion incremented the counter past it
+        // (4999 + 1 forward + 1 compensation = 5001).
+        let undone: Option<String> = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT value_json FROM workflow_variables WHERE instance_id = ?1 AND name = 'undone'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(undone.as_deref(), Some("true"), "compensation still ran");
+        assert_eq!(w10_executed_steps(&f, &inst_id), 5001);
+    }
+
+    #[test]
+    fn w10_executed_step_cap_legacy_flat_path() {
+        // The cap also binds the legacy flat path (no control
+        // steps): a signal completes the waiting leaf (counted),
+        // then the next step is refused at the cap.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-flat",
+                "itsm.incident.created",
+                json!([
+                    {"key": "w", "type": "wait.signal", "params": {"signalName": "go"}, "maxAttempts": 1},
+                    {"key": "n1", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1},
+                    {"key": "n2", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-flat", "input": {}, "triggerEventId": "evt-w10-flat-1"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        assert_eq!(inst["status"], "waiting");
+        assert_eq!(
+            w10_executed_steps(&f, &inst_id),
+            0,
+            "a waiting leaf has not completed"
+        );
+        f.engine
+            .conn
+            .execute(
+                "UPDATE workflow_instances SET executed_steps = 4999 WHERE id = ?1",
+                sqlparams![inst_id],
+            )
+            .unwrap();
+        let out = f.ok(
+            "workflow.signal",
+            json!({"sessionId": "tok-alice-admin", "instanceId": inst_id, "name": "go", "payload": {}}),
+        );
+        assert_eq!(out["status"], "failed");
+        assert_eq!(
+            w10_failed_event_count(&f, "EXECUTED_STEP_LIMIT_EXCEEDED"),
+            1
+        );
+        assert_eq!(
+            w10_executed_steps(&f, &inst_id),
+            5000,
+            "the signal completion was the 5,000th executed step"
+        );
+        let n1_completed: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_steps WHERE instance_id = ?1 AND step_key = 'n1' AND status = 'completed'",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n1_completed, 0, "the refused step never executed");
+    }
+
+    #[test]
+    fn w10_input_cap_refuses_oversize_start() {
+        // OD-13: input ≤ 64 KiB serialized. At the cap accepted;
+        // one byte over refused at start, no instance created.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-input",
+                "itsm.incident.created",
+                json!([w10_set_var_step("a", "a", json!(1))]),
+            ),
+        );
+        // {"pad":"..."} serializes to 10 + pad bytes.
+        let at_cap = "x".repeat(MAX_INSTANCE_INPUT_BYTES - 10);
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-input",
+                   "input": {"pad": at_cap}, "triggerEventId": "evt-w10-input-1"}),
+        );
+        assert_eq!(inst["status"], "completed");
+        let over_cap = "x".repeat(MAX_INSTANCE_INPUT_BYTES - 9);
+        let err = f
+            .call(
+                "workflow.start",
+                json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-input",
+                       "input": {"pad": over_cap}, "triggerEventId": "evt-w10-input-2"}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("64 KiB"),
+            "refusal names the limit: {}",
+            err.message
+        );
+        let instances: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_instances WHERE definition_id = 'wf-w10-input'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instances, 1, "the refused start created no instance");
+    }
+
+    #[test]
+    fn w10_envelope_overflow_archived_delegation_capped() {
+        // OD-13 at the write_instance_inputs choke point: an
+        // oversized trigger envelope is archived content-addressed
+        // (inputs row keeps hash + ref, never a truncated copy);
+        // delegation > 16 KiB refuses; at-cap values pass.
+        let f = Fixture::new();
+        let big_envelope = json!({"pad": "x".repeat(70_000)});
+        let big_str = big_envelope.to_string();
+        assert!(big_str.len() > MAX_TRIGGER_ENVELOPE_BYTES);
+        write_instance_inputs(
+            &f.engine.conn,
+            "wf-inst-w10-env-1",
+            &json!({}),
+            Some("evt-w10-env-1"),
+            Some(&big_envelope),
+            "wf-def-x",
+            1,
+            1,
+            "alice-admin",
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let hash = crypto::sha256_hex(&big_str);
+        let (inline, reference): (Option<String>, Option<String>) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT trigger_envelope_json, trigger_envelope_ref FROM workflow_instance_inputs WHERE instance_id = 'wf-inst-w10-env-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(inline.is_none(), "oversized envelope is not stored inline");
+        assert_eq!(reference.as_deref(), Some(hash.as_str()));
+        let archived: String = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT envelope_json FROM workflow_trigger_archive WHERE envelope_hash = ?1",
+                sqlparams![hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, big_str, "archive holds the full envelope");
+        // A small envelope stays inline with no archive row.
+        let small_envelope = json!({"eventType": "itsm.incident.created"});
+        write_instance_inputs(
+            &f.engine.conn,
+            "wf-inst-w10-env-2",
+            &json!({}),
+            Some("evt-w10-env-2"),
+            Some(&small_envelope),
+            "wf-def-x",
+            1,
+            1,
+            "alice-admin",
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let (inline, reference): (Option<String>, Option<String>) = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT trigger_envelope_json, trigger_envelope_ref FROM workflow_instance_inputs WHERE instance_id = 'wf-inst-w10-env-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inline.as_deref(), Some(small_envelope.to_string().as_str()));
+        assert!(reference.is_none());
+        // Delegation: over the cap refused, at the cap accepted.
+        let over = json!({"pad": "x".repeat(MAX_DELEGATION_BYTES - 9)});
+        let err = write_instance_inputs(
+            &f.engine.conn,
+            "wf-inst-w10-env-3",
+            &json!({}),
+            None,
+            None,
+            "wf-def-x",
+            1,
+            1,
+            "alice-admin",
+            None,
+            Some(&over),
+            0,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("16 KiB"), "{}", err.message);
+        let at_cap = json!({"pad": "x".repeat(MAX_DELEGATION_BYTES - 10)});
+        write_instance_inputs(
+            &f.engine.conn,
+            "wf-inst-w10-env-4",
+            &json!({}),
+            None,
+            None,
+            "wf-def-x",
+            1,
+            1,
+            "alice-admin",
+            None,
+            Some(&at_cap),
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn w10_variable_value_cap() {
+        // OD-13: a single variable value ≤ 4 KiB serialized. At
+        // the cap stored; one byte over fails the instance
+        // durably and stores nothing.
+        let f = Fixture::new();
+        // A string value serializes with quotes: len + 2.
+        let at_cap = "x".repeat(MAX_VARIABLE_VALUE_BYTES - 2);
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-var-ok",
+                "itsm.incident.created",
+                json!([w10_set_var_step("s", "big", json!(at_cap))]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-var-ok", "input": {}, "triggerEventId": "evt-w10-var-1"}),
+        );
+        assert_eq!(inst["status"], "completed");
+        let stored_len: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT LENGTH(CAST(value_json AS BLOB)) FROM workflow_variables WHERE name = 'big'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_len, MAX_VARIABLE_VALUE_BYTES as i64);
+        let over_cap = "x".repeat(MAX_VARIABLE_VALUE_BYTES - 1);
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-var-over",
+                "itsm.incident.created",
+                json!([w10_set_var_step("s", "big2", json!(over_cap))]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-var-over", "input": {}, "triggerEventId": "evt-w10-var-2"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        assert_eq!(w10_failed_event_count(&f, "VARIABLE_LIMIT_EXCEEDED"), 1);
+        let stored: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_variables WHERE name = 'big2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0, "the oversized value was never stored");
+    }
+
+    #[test]
+    fn w10_variables_total_cap() {
+        // OD-13: variables total ≤ 64 KiB per instance. Sixteen
+        // 4 KiB values exactly fill it; the seventeenth is refused
+        // and the instance fails durably.
+        let f = Fixture::new();
+        let value = "x".repeat(MAX_VARIABLE_VALUE_BYTES - 2);
+        let steps: Vec<Value> = (0..17)
+            .map(|i| w10_set_var_step(&format!("s{i}"), &format!("v{i}"), json!(value)))
+            .collect();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params("wf-w10-vars-total", "itsm.incident.created", json!(steps)),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-vars-total", "input": {}, "triggerEventId": "evt-w10-vars-1"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        assert_eq!(inst["status"], "failed");
+        assert_eq!(w10_failed_event_count(&f, "VARIABLE_LIMIT_EXCEEDED"), 1);
+        let stored: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_variables WHERE instance_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 16, "exactly the at-cap variables were stored");
+        assert_eq!(w10_executed_steps(&f, &inst_id), 16);
+    }
+
+    #[test]
+    fn w10_output_detail_truncated_and_secret_rejected() {
+        // OD-13 + Gate 4: a leaf detail is truncated to 4,000
+        // chars before persistence; a secret-shaped detail is
+        // refused (OUTPUT_REJECTED) and never persisted or emitted.
+        let f = Fixture::new();
+        let steps = json!([
+            w10_set_var_step("a", "a", json!(1)),
+            {"key": "w", "type": "wait.signal", "params": {"signalName": "{{inputs.sig}}"}, "maxAttempts": 1}
+        ]);
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params("wf-w10-output", "itsm.incident.created", steps),
+        );
+        // Truncation: detail "waiting for signal '<5000 x>'" is
+        // 5,022 chars; the persisted output_ref is 4,000.
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-output",
+                   "input": {"sig": "x".repeat(5000)}, "triggerEventId": "evt-w10-out-1"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        assert_eq!(inst["status"], "waiting");
+        let row = load_exec_node(&f.engine.conn, &inst_id, "steps.w")
+            .unwrap()
+            .expect("wait node row");
+        let output = row.output_ref.expect("waiting detail persisted");
+        assert_eq!(output.chars().count(), MAX_OUTPUT_DETAIL_CHARS);
+        assert_eq!(
+            w10_executed_steps(&f, &inst_id),
+            1,
+            "only the set_variable completed"
+        );
+        // Secret-shaped detail: refused terminally, value nowhere
+        // in the node output or the event stream.
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-output",
+                   "input": {"sig": "AKIAIOSFODNN7EXAMPLE"}, "triggerEventId": "evt-w10-out-2"}),
+        );
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        assert_eq!(inst["status"], "failed");
+        let row = load_exec_node(&f.engine.conn, &inst_id, "steps.w")
+            .unwrap()
+            .expect("wait node row");
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_code.as_deref(), Some("OUTPUT_REJECTED"));
+        assert!(
+            row.output_ref.is_none(),
+            "secret-shaped output never persisted"
+        );
+        let leaked: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE payload_json LIKE '%AKIAIOSFODNN7EXAMPLE%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "the secret never reached an event payload");
+    }
+
+    #[test]
+    fn w10_definition_step_count_cap() {
+        // Plan §6: 500 definition steps. At the cap accepted, one
+        // over refused at validation.
+        let f = Fixture::new();
+        let steps = |n: usize| -> Value {
+            json!((0..n)
+                .map(|i| w10_set_var_step(&format!("s{i}"), "n", json!(1)))
+                .collect::<Vec<_>>())
+        };
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params("wf-w10-steps-500", "itsm.incident.created", steps(500)),
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-w10-steps-501", "itsm.incident.created", steps(501)),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("500"), "{}", err.message);
+    }
+
+    #[test]
+    fn w10_definition_nesting_depth_cap() {
+        // Plan §6: nesting depth 12. The cap counts step levels
+        // (top-level steps are level 1): eleven nested conditions
+        // around a leaf put the leaf at level 12 and are accepted;
+        // twelve nested conditions put it at level 13 and are
+        // refused at validation.
+        fn nest(depth: usize) -> Value {
+            let then = if depth == 1 {
+                json!([w10_set_var_step("leaf", "n", json!(1))])
+            } else {
+                json!([nest(depth - 1)])
+            };
+            json!({"key": format!("c{depth}"), "type": "control.condition",
+                   "condition": {"field": "inputs.ok", "op": "==", "value": true},
+                   "then": then, "else": []})
+        }
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-depth-ok",
+                "itsm.incident.created",
+                json!([nest(11)]),
+            ),
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w10-depth-over",
+                    "itsm.incident.created",
+                    json!([nest(12)]),
+                ),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("depth"), "{}", err.message);
+    }
+
+    #[test]
+    fn w10_definition_loop_and_branch_caps() {
+        // Plan §6: 1,000 loop iterations (count and literal
+        // items), 8 parallel branches per node.
+        let f = Fixture::new();
+        let loop_step = |extra: Value| -> Value {
+            let mut step = json!({"key": "loop1", "type": "control.loop",
+                                  "body": [w10_set_var_step("n", "n", json!(1))]});
+            step.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!([step])
+        };
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-loop-1000",
+                "itsm.incident.created",
+                loop_step(json!({"count": 1000})),
+            ),
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w10-loop-1001",
+                    "itsm.incident.created",
+                    loop_step(json!({"count": 1001})),
+                ),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("1000"), "{}", err.message);
+        let items = |n: usize| json!({"items": (0..n).map(|i| json!(i)).collect::<Vec<_>>()});
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w10-items-1000",
+                "itsm.incident.created",
+                loop_step(items(1000)),
+            ),
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params(
+                    "wf-w10-items-1001",
+                    "itsm.incident.created",
+                    loop_step(items(1001)),
+                ),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("1000"), "{}", err.message);
+        let parallel = |n: usize| -> Value {
+            json!([{"key": "par", "type": "control.parallel",
+                    "branches": (0..n).map(|i| json!({"key": format!("b{i}"),
+                        "steps": [w10_set_var_step(&format!("s{i}"), "n", json!(1))]})).collect::<Vec<_>>()}])
+        };
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params("wf-w10-branches-8", "itsm.incident.created", parallel(8)),
+        );
+        let err = f
+            .call(
+                "workflow.definition.create",
+                def_params("wf-w10-branches-9", "itsm.incident.created", parallel(9)),
+            )
+            .unwrap_err();
+        assert!(err.message.contains('8'), "{}", err.message);
+    }
+
+    #[test]
+    fn w10_definition_size_and_attempts_caps() {
+        // Plan §6: 256 KiB definition (measured on the serialized
+        // steps value at validate_steps); maxAttempts 1..=10.
+        let sized = |total: usize| -> Value {
+            let probe = json!([w10_set_var_step("s", "big", json!(""))]);
+            let base = probe.to_string().len();
+            json!([w10_set_var_step(
+                "s",
+                "big",
+                json!("x".repeat(total - base))
+            )])
+        };
+        assert_eq!(
+            sized(MAX_DEFINITION_BYTES).to_string().len(),
+            MAX_DEFINITION_BYTES
+        );
+        validate_steps(&sized(MAX_DEFINITION_BYTES), false).unwrap();
+        let err = validate_steps(&sized(MAX_DEFINITION_BYTES + 1), false).unwrap_err();
+        assert!(err.message.contains("size limit"), "{}", err.message);
+        let f = Fixture::new();
+        let notify = |attempts: i64| -> Value {
+            json!([{"key": "n", "type": "notification.send",
+                    "params": {"to": ["alice-admin"]}, "maxAttempts": attempts}])
+        };
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params("wf-w10-attempts-10", "itsm.incident.created", notify(10)),
+        );
+        for (id, attempts) in [("wf-w10-attempts-11", 11), ("wf-w10-attempts-0", 0)] {
+            let err = f
+                .call(
+                    "workflow.definition.create",
+                    def_params(id, "itsm.incident.created", notify(attempts)),
+                )
+                .unwrap_err();
+            assert!(
+                err.message.contains("maxAttempts") || err.message.contains("attempt"),
+                "{attempts}: {}",
+                err.message
             );
         }
     }
