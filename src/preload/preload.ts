@@ -218,11 +218,17 @@ import type {
   SetTacacsConfigRequest,
   TacacsConfig,
   UpdateAaaPolicyRequest,
+  UpdateCheckResult,
   UpdateClientRequest,
   UpdateCustomFieldRequest,
   UpdateGroupRequest,
+  UpdateHealthResult,
   UpdateIncidentRequest,
+  UpdateOperation,
+  UpdatePrepareResult,
+  UpdateRollbackDecisionResult,
   UpdateRoleRequest,
+  UpdateRunResult,
   UpdateUserRequest,
   UserSummary,
   VerifyMfaSetupRequest,
@@ -250,6 +256,27 @@ function invoke<T>(
 const api: MoleculeApi = {
   getStatus: () => invoke<AppStatus>("app.getStatus"),
   restartEngine: () => invoke<null>("app.restartEngine"),
+  // Self-update #35 (Admin-only; the engine enforces `update:admin`).
+  updateCheck: (req: { sessionId: string; repoDir?: string }) =>
+    invoke<UpdateCheckResult>("update.check", { ...req }),
+  updatePrepare: (req: { sessionId: string; repoDir?: string; tag?: string }) =>
+    invoke<UpdatePrepareResult>("update.prepare", { ...req }),
+  updateStatus: (req: { sessionId: string; operationId?: string }) =>
+    invoke<{ operation: UpdateOperation | null }>("update.status", { ...req }),
+  updateSetStage: (req: { sessionId: string; operationId: string; stage: string; result?: unknown }) =>
+    invoke<{ operation: UpdateOperation }>("update.set_stage", { ...req }),
+  updateBeginMaintenance: (req: { sessionId: string; operationId: string }) =>
+    invoke<{ operation: UpdateOperation; maintenance: boolean }>("update.begin_maintenance", { ...req }),
+  updateHandover: (req: { sessionId: string; operationId: string }) =>
+    invoke<{ released: boolean; runningNodes: number; releasedInstances: number; reason?: string }>("update.handover", { ...req }),
+  updateHealth: (req: { sessionId: string; operationId?: string; expectedCommit?: string; expectedSchema?: number; repoDir?: string }) =>
+    invoke<UpdateHealthResult>("update.health", { ...req }),
+  updateRollbackDecision: (req: { sessionId: string; candidateSchema: number; maxRollbackSchema: number; candidateAcceptedWrites?: boolean; migrationFailed?: boolean; verifiedBackupAvailable?: boolean }) =>
+    invoke<UpdateRollbackDecisionResult>("update.rollback_decision", { ...req }),
+  updateRecordOutcome: (req: { sessionId: string; operationId: string; outcome: string; failureReason?: string }) =>
+    invoke<{ operation: UpdateOperation }>("update.record_outcome", { ...req }),
+  updateRun: (req: { sessionId: string; tag?: string; operationId?: string }) =>
+    invoke<UpdateRunResult>("app.updateRun", { ...req }),
   login: (req: LoginRequest) =>
     invoke<LoginResponse>("auth.login", { ...req }),
   mfaChallenge: (req: MfaChallengeRequest) =>

@@ -574,7 +574,7 @@ mod tests {
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 26);
+        assert_eq!(crate::migrations::latest_version(), 27);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();

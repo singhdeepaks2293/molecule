@@ -9214,6 +9214,17 @@ pub fn disable_definition(engine: &Engine, params: &Value) -> Result<Value, ApiE
 /// time AND re-validated at every delegated dispatch.
 pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "workflow.start", Some(PERM_WORKFLOW_MANAGE))?;
+    // Self-update #35 (Q2): while the engine is in maintenance
+    // mode (an update is being handed over) no NEW workflow
+    // execution may start — the update must drain cleanly, never
+    // terminate a workflow mid-operation. Resume / advance of
+    // already-running instances is unaffected (they drain
+    // naturally); only new starts are refused.
+    if engine.is_maintenance_mode() {
+        return Err(crate::error::ApiError::maintenance_mode(
+            "The engine is in maintenance mode (a self-update is in progress) — new workflow executions are refused until the update is promoted, rolled back, or cancelled",
+        ));
+    }
     let definition_id = p_str(params, "definitionId")?.to_string();
     let def = load_definition_latest(&engine.conn, &definition_id)?;
     if !def.enabled {

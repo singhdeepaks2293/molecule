@@ -342,6 +342,17 @@ pub fn is_known_method(method: &str) -> bool {
             | "workflow.resume_compensation"
             | "workflow.releaseRelaySlot"
             | "workflow.abandon_compensation"
+            // Self-update #35: staged self-update with exclusive
+            // engine handover and rollback (Admin-only, Q7).
+            | "update.check"
+            | "update.prepare"
+            | "update.status"
+            | "update.set_stage"
+            | "update.begin_maintenance"
+            | "update.handover"
+            | "update.health"
+            | "update.rollback_decision"
+            | "update.record_outcome"
             | "search.query"
             | "search.status"
             | "search.reindex"
@@ -1074,6 +1085,20 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         "workflow.resume_compensation" => crate::workflow::resume_compensation(engine, params),
         "workflow.releaseRelaySlot" => crate::workflow::release_relay_slot(engine, params),
         "workflow.abandon_compensation" => crate::workflow::abandon_compensation(engine, params),
+
+        // Self-update #35: staged self-update with exclusive
+        // engine handover and rollback. Auth (Admin `update:admin`
+        // or the per-launch maintenance token) is enforced inside
+        // each handler — like `workflow.recover`.
+        "update.check" => crate::update::check(engine, params),
+        "update.prepare" => crate::update::prepare(engine, params),
+        "update.status" => crate::update::status(engine, params),
+        "update.set_stage" => crate::update::set_stage(engine, params),
+        "update.begin_maintenance" => crate::update::begin_maintenance(engine, params),
+        "update.handover" => crate::update::handover(engine, params),
+        "update.health" => crate::update::health(engine, params),
+        "update.rollback_decision" => crate::update::rollback_decision_rpc(engine, params),
+        "update.record_outcome" => crate::update::record_outcome(engine, params),
 
         // ----- ITSM Step 6: global search (SQLite FTS5) -----
         "search.query" => crate::search::search_query(engine, params),

@@ -21,11 +21,19 @@ import {
   useUnsavedChanges,
   type UseFormResult,
 } from "../lib/forms";
-import type { AppSettings, AppStatus } from "../../shared/ipc";
+import type {
+  AppSettings,
+  AppStatus,
+  ReleaseManifest,
+  UpdateCheckResult,
+  UpdateOperation,
+  UpdateRunResult,
+} from "../../shared/ipc";
 
 const TABS = [
   { id: "application", label: "Application" },
   { id: "operational", label: "Operational" },
+  { id: "updates", label: "Updates" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
@@ -72,11 +80,16 @@ const TAB_FIELDS: Record<TabId, FieldConfig[]> = {
     { key: "healthCheckIntervalSeconds", label: "Health check interval (seconds)", hint: "How often service health is re-checked.", kind: "text", placeholder: "30" },
     { key: "sessionWarningMinutes", label: "Session expiry warning (minutes)", hint: "Warn before a session expires, this many minutes ahead.", kind: "text", placeholder: "5" },
   ],
+  // The Updates tab has no settings form fields (see TAB_INITIAL).
+  updates: [],
 };
 
 const TAB_INITIAL: Record<TabId, Record<string, string>> = {
   application: { instanceName: "Molecule", language: "en", startupScreen: "overview", confirmDestructive: "always" },
   operational: { logLevel: "info", auditRetentionDays: "365", healthCheckIntervalSeconds: "30", sessionWarningMinutes: "5" },
+  // The Updates tab has no settings form fields; it renders its own
+  // panel (self-update #35) instead of the form.
+  updates: {},
 };
 
 const TAB_VALIDATORS: Record<TabId, Record<string, ReturnType<typeof wholeNumber>>> = {
@@ -86,6 +99,7 @@ const TAB_VALIDATORS: Record<TabId, Record<string, ReturnType<typeof wholeNumber
     healthCheckIntervalSeconds: wholeNumber("Health check interval"),
     sessionWarningMinutes: wholeNumber("Session expiry warning"),
   },
+  updates: {},
 };
 
 function useSettingsTabForm(
@@ -117,6 +131,223 @@ function settingsFromForms(
     auditRetentionDays: Number(operational.auditRetentionDays) || 365,
     logLevel: operational.logLevel || "info",
   };
+}
+
+/**
+ * Self-update #35 — the Updates tab (Admin-only, `update:admin`).
+ * On-demand only: the Admin presses "Check for updates"
+ * (`update.check`); when an update is available the candidate is
+ * prepared (`update.prepare`) so the classification + restart
+ * requirements show before anything is applied; "Update now" runs
+ * the supervisor (`app.updateRun`, reusing the prepared operation)
+ * — it clones + builds the candidate in `staged`, hands the engine
+ * over, restarts it, health-checks it, and promotes or rolls back.
+ * There is no background auto-check and no push notification. The
+ * supervisor's end-to-end flow is not verified in this build (it
+ * needs a live Fedora host run); `update.check` / `update.prepare`
+ * / `update.status` are the safe on-demand entry points.
+ */
+function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
+  const { notify } = useToast();
+  const [lastOp, setLastOp] = useState<UpdateOperation | null>(null);
+  const [check, setCheck] = useState<UpdateCheckResult | null>(null);
+  const [manifest, setManifest] = useState<ReleaseManifest | null>(null);
+  const [preparedOpId, setPreparedOpId] = useState<string | null>(null);
+  const [runResult, setRunResult] = useState<UpdateRunResult | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  /** Backend-driven permission: the engine enforces `update:admin`
+   *  for every `update.*` method and for `app.updateRun`. */
+  const canUpdate = !isDesignPreview && hasPermission("update:admin");
+
+  const loadStatus = useCallback(() => {
+    getApi()
+      .updateStatus()
+      .then((res) => {
+        if (res.ok) setLastOp(res.data.operation);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
+
+  const handleCheck = async () => {
+    setChecking(true);
+    setError(null);
+    setCheck(null);
+    setManifest(null);
+    setPreparedOpId(null);
+    setRunResult(null);
+    const res = await getApi().updateCheck();
+    if (!res.ok) {
+      setError(res.error.message);
+      setChecking(false);
+      return;
+    }
+    setCheck(res.data);
+    if (res.data.available) {
+      // Prepare the candidate so the classification + restart
+      // requirements show before the user confirms the update.
+      const prep = await getApi().updatePrepare();
+      if (!prep.ok) {
+        setError(prep.error.message);
+      } else if (prep.data.available) {
+        setManifest(prep.data.manifest);
+        setPreparedOpId(prep.data.operation.operationId);
+        setLastOp(prep.data.operation);
+      } else {
+        setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
+      }
+    }
+    setChecking(false);
+  };
+
+  const handleUpdateNow = async () => {
+    setUpdating(true);
+    setError(null);
+    setRunResult(null);
+    const res = await getApi().updateRun(preparedOpId ? { operationId: preparedOpId } : {});
+    if (!res.ok) {
+      setError(res.error.message);
+      setUpdating(false);
+      return;
+    }
+    setRunResult(res.data);
+    setLastOp(res.data.operation);
+    setUpdating(false);
+    if (res.data.outcome === "promoted") {
+      notify("success", "Update installed — the app is restarting from the new release.");
+    } else if (res.data.outcome === "rolled_back") {
+      notify("error", "The candidate failed health and was rolled back to the previous release.");
+    } else if (res.data.outcome === "recovery") {
+      notify("error", "The update could not be rolled back safely — manual recovery is required.");
+    }
+  };
+
+  const restartSummary = manifest
+    ? [
+        manifest.engineRestart ? "Engine restart" : null,
+        manifest.electronRestart ? "Full app restart" : null,
+        manifest.rendererReload ? "Renderer reload" : null,
+        manifest.migrationRequired ? "Database migration" : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "No restart"
+    : null;
+
+  return (
+    <div>
+      <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
+        Self-update fetches the latest code from the Molecule GitHub
+        repository (main branch only), rebuilds it in an isolated
+        `staged` release, hands the engine over, and promotes it only
+        after health checks pass — or rolls back. There is no
+        background auto-check: press “Check for updates” when you
+        want to look. Signed releases are not verified in Phase 1.
+      </p>
+      {!canUpdate && (
+        <p className="form-note">
+          {isDesignPreview
+            ? "Self-update is unavailable in design preview mode (no backend)."
+            : "Only an Admin (update:admin) can check for or run updates."}
+        </p>
+      )}
+      <dl className="kv-list">
+        <dt>Current version</dt>
+        <dd className="mono">{appVersion ?? "—"}</dd>
+        <dt>Current commit</dt>
+        <dd className="mono">{lastOp?.previousCommit ?? check?.currentCommit ?? "—"}</dd>
+      </dl>
+      <div className="login-actions" style={{ marginTop: 12 }}>
+        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || checking || updating} onClick={() => void handleCheck()}>
+          Check for updates
+        </Button>
+        <Button variant="ghost" type="button" disabled={checking || updating} onClick={loadStatus}>
+          Refresh status
+        </Button>
+      </div>
+      {error && <ErrorState title="Update check failed" description={error} onRetry={() => void handleCheck()} />}
+      {check && check.checked && !check.available && (
+        <p className="form-note" style={{ marginTop: 12 }}>
+          You are up to date{check.currentCommit ? ` (commit ${check.currentCommit.slice(0, 12)})` : ""}.
+        </p>
+      )}
+      {check && !check.checked && (
+        <p className="form-note" style={{ marginTop: 12 }}>
+          Couldn’t check for updates{check.reason ? `: ${check.reason}` : "."} Try again.
+        </p>
+      )}
+      {check?.available && manifest && (
+        <Card title="Update available" >
+          <dl className="kv-list">
+            <dt>Candidate commit</dt>
+            <dd className="mono">{manifest.commit.slice(0, 12)} ({manifest.version})</dd>
+            <dt>Changed components</dt>
+            <dd className="mono">{manifest.components.join(", ") || "none"}</dd>
+            <dt>Restart required</dt>
+            <dd>{restartSummary}</dd>
+            <dt>Longer startup</dt>
+            <dd>{manifest.longStartup ? "Yes (120 s health deadline)" : "No (60 s health deadline)"}</dd>
+          </dl>
+          <div className="login-actions" style={{ marginTop: 12 }}>
+            <Button variant="primary" type="button" loading={updating} disabled={!canUpdate || updating} onClick={() => void handleUpdateNow()}>
+              Update now
+            </Button>
+          </div>
+          <p className="form-note">
+            The app will enter maintenance mode (new workflow executions
+            are refused while it drains), hand the engine over, and
+            restart from the new release. If the new release fails
+            health, it rolls back to the previous release.
+          </p>
+        </Card>
+      )}
+      {runResult && (
+        <Card title="Last update run">
+          <dl className="kv-list">
+            <dt>Outcome</dt>
+            <dd>
+              <Badge tone={runResult.outcome === "promoted" ? "ok" : runResult.outcome === "rolled_back" ? "muted" : "muted"}>
+                {runResult.outcome}
+              </Badge>
+            </dd>
+            <dt>Detail</dt>
+            <dd>{runResult.detail ?? "—"}</dd>
+          </dl>
+        </Card>
+      )}
+      {lastOp && (
+        <Card title="Last update operation">
+          <dl className="kv-list">
+            <dt>State</dt>
+            <dd>
+              <Badge tone={lastOp.state === "promoted" ? "ok" : lastOp.state === "failed" ? "muted" : "muted"}>
+                {lastOp.state}
+              </Badge>
+            </dd>
+            <dt>Requested by</dt>
+            <dd className="mono">{lastOp.requestedBy}</dd>
+            <dt>Requested at</dt>
+            <dd className="mono">{lastOp.requestedAt}</dd>
+            <dt>Previous commit</dt>
+            <dd className="mono">{lastOp.previousCommit?.slice(0, 12) ?? "—"}</dd>
+            <dt>Candidate commit</dt>
+            <dd className="mono">{lastOp.candidateCommit?.slice(0, 12) ?? "—"}</dd>
+            {lastOp.failureReason && (
+              <>
+                <dt>Failure reason</dt>
+                <dd>{lastOp.failureReason}</dd>
+              </>
+            )}
+          </dl>
+        </Card>
+      )}
+    </div>
+  );
 }
 
 export function SettingsPage() {
@@ -170,6 +401,9 @@ export function SettingsPage() {
 
   const applicationForm = useSettingsTabForm("application", () => void saveSettings());
   const operationalForm = useSettingsTabForm("operational", () => void saveSettings());
+  // The Updates tab has no settings form; its panel renders instead
+  // of a form, but the tab machinery expects a form per tab.
+  const updatesForm = useSettingsTabForm("updates", () => undefined);
 
   // Seed the engine-stored fields from the loaded settings. A-D3:
   // re-baseline to the seeded values (same fix as AuthPolicies), so
@@ -192,6 +426,7 @@ export function SettingsPage() {
   const forms: Record<TabId, UseFormResult<Record<string, string>>> = {
     application: applicationForm,
     operational: operationalForm,
+    updates: updatesForm,
   };
   const form = forms[active];
 
@@ -245,10 +480,15 @@ export function SettingsPage() {
         and are not sent when saving.
       </p>
       <Tabs tabs={[...TABS]} active={active} onChange={(id) => requestTab(id as TabId)} />
-      <Card title={TABS.find((t) => t.id === active)?.label}>
-        <form onSubmit={form.handleSubmit} noValidate>
-          <ValidationSummary errors={form.errorList} />
-          {TAB_FIELDS[active].map(renderField)}
+      {active === "updates" ? (
+        <Card title="Updates">
+          <UpdatesPanel appVersion={status?.appVersion ?? null} />
+        </Card>
+      ) : (
+        <Card title={TABS.find((t) => t.id === active)?.label}>
+          <form onSubmit={form.handleSubmit} noValidate>
+            <ValidationSummary errors={form.errorList} />
+            {TAB_FIELDS[active].map(renderField)}
           <div className="login-actions">
             <Button
               variant="primary"
@@ -268,8 +508,9 @@ export function SettingsPage() {
               Reset changes
             </Button>
           </div>
-        </form>
-      </Card>
+          </form>
+        </Card>
+      )}
 
       <div className="card-grid" style={{ marginTop: 20 }}>
         <Card title="Instance info">

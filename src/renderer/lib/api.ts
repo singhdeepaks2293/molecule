@@ -201,11 +201,16 @@ import {
   type TransitionIncidentRequest,
   type UpdateAaaPolicyRequest,
   type UpdateChangeRequest,
+  type UpdateCheckResult,
   type UpdateClientRequest,
   type UpdateCustomFieldRequest,
   type UpdateGroupRequest,
+  type UpdateHealthResult,
   type UpdateIncidentRequest,
+  type UpdateOperation,
+  type UpdatePrepareResult,
   type UpdateRoleRequest,
+  type UpdateRunResult,
   type UpdateUserRequest,
   type UserSummary,
   type VerifyChangeRequest,
@@ -365,6 +370,17 @@ function noteSessionExpired<T>(res: ApiResult<T>): ApiResult<T> {
 export interface RendererApi {
   getStatus(): Promise<ApiResult<AppStatus>>;
   restartEngine(): Promise<ApiResult<null>>;
+  // Self-update #35 (Admin-only; the engine enforces `update:admin`).
+  updateCheck(): Promise<ApiResult<UpdateCheckResult>>;
+  updatePrepare(req?: { tag?: string }): Promise<ApiResult<UpdatePrepareResult>>;
+  updateStatus(req?: { operationId?: string }): Promise<ApiResult<{ operation: UpdateOperation | null }>>;
+  updateHealth(req?: { operationId?: string }): Promise<ApiResult<UpdateHealthResult>>;
+  /** The supervisor run (drives the whole update). Long-running —
+   *  it returns only when the update is promoted, rolled back, or
+   *  has failed. On promotion the app relaunches from the new
+   *  release. Pass `operationId` to reuse an operation already
+   *  prepared (to show the classification first). */
+  updateRun(req?: { tag?: string; operationId?: string }): Promise<ApiResult<UpdateRunResult>>;
   login(req: { username: string; password: string }): Promise<ApiResult<LoginResponse>>;
   mfaChallenge(req: Omit<MfaChallengeRequest, "sessionId"> & { sessionId?: string }): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
@@ -1509,6 +1525,28 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       bridge
         ? bridge.restartEngine().then(noteSessionExpired)
         : Promise.resolve(fail("AUTH_SERVICE_UNAVAILABLE", UNAVAILABLE)),
+    // Self-update #35 (Admin-only; the engine enforces `update:admin`).
+    updateCheck: () =>
+      authed({ checked: false, available: false, reason: "No session." }, (s) =>
+        bridge!.updateCheck({ sessionId: s }),
+      ),
+    updatePrepare: (req) =>
+      authed(
+        { available: false, operation: null as unknown as UpdateOperation, currentCommit: "", candidateCommit: "" },
+        (s) => bridge!.updatePrepare({ sessionId: s, ...req }),
+      ),
+    updateStatus: (req) =>
+      authed({ operation: null }, (s) => bridge!.updateStatus({ sessionId: s, ...req })),
+    updateHealth: (req) =>
+      authed(
+        { passed: false, layers: [], schemaVersion: 0, appVersion: "" },
+        (s) => bridge!.updateHealth({ sessionId: s, ...req }),
+      ),
+    updateRun: (req) =>
+      authed(
+        { outcome: "failed", operation: null as unknown as UpdateOperation, detail: "No session." },
+        (s) => bridge!.updateRun({ sessionId: s, ...req }),
+      ),
     login: (req) =>
       bridge
         ? bridge.login(req).then(noteSessionExpired)

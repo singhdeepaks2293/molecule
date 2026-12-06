@@ -78,6 +78,15 @@ pub enum ErrorCode {
     /// `failed`.
     #[serde(rename = "COMPENSATION_NOT_RESUMABLE")]
     CompensationNotResumable,
+    /// Self-update (issue #35, Q2): the engine is in maintenance
+    /// mode for a staged update — it is not accepting new workflow
+    /// executions (or any other work that could create a new
+    /// ownership claim) until the update is promoted, rolled back,
+    /// or cancelled. Existing (resumable) work is unaffected; only
+    /// NEW starts are refused, so a client that sees this retries
+    /// after the update instead of losing the request silently.
+    #[serde(rename = "MAINTENANCE_MODE")]
+    MaintenanceMode,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -122,6 +131,10 @@ impl ApiError {
 
     pub fn compensation_not_resumable(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::CompensationNotResumable, message)
+    }
+
+    pub fn maintenance_mode(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MaintenanceMode, message)
     }
 
     pub fn unsupported(message: impl Into<String>) -> Self {

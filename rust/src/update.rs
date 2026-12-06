@@ -1,0 +1,2330 @@
+//! Self-update (issue #35): staged self-update with exclusive
+//! engine handover and rollback — NOT true blue-green.
+//!
+//! The design (agreed by Muse, Qwen, ChatGPT under the owner's CEO
+//! instruction, `mol-update-button-design-agreement.md`) renames the
+//! objective: prepare and validate a replacement before making it
+//! active, but two engines never serve simultaneously against one
+//! SQLite database. The trade-off is a short maintenance window,
+//! not guaranteed zero downtime.
+//!
+//! The engine owns the durable, verifiable core:
+//! - the release manifest + component-aware restart classification
+//!   (Q5);
+//! - the durable update operation record (Q7 audit, recoverable
+//!   across process crashes);
+//! - fetch + verification against the fixed canonical remote
+//!   (Q7: fast-forward, clean tree, tag pinning);
+//! - maintenance mode + explicit W4 ownership handover (Q2);
+//! - layered health checks (Q6) and the schema-aware rollback
+//!   decision (Q6);
+//! - SQLite backup verification (Q3).
+//!
+//! The Electron main process (`src/main/update-supervisor.ts`) is
+//! the supervisor: it clones the candidate into a versioned
+//! `staged` release directory, builds it, drives the handover
+//! (maintenance → drain → release → stop old engine), backs the
+//! SQLite file up and verifies the backup, starts the new engine,
+//! polls `update.health`, and promotes or rolls back. The engine
+//! never restarts itself and never touches the release directories.
+//!
+//! Open-item choices (Qwen's list, settled here):
+//! - Fetch mechanism: **`git clone` into a fresh `staged`
+//!   directory** (not `git pull` in place, not a release tarball).
+//!   The running checkout is never touched; the candidate is a
+//!   clean tree at exactly the verified commit; tag pinning is a
+//!   natural `git clone --branch <tag>`.
+//! - Rebuild steps (in `staged`, in order): `npm ci` → `npm run
+//!   build` (tsc + vite + copy-engine) → `cargo build --release`.
+//!   Any step failing aborts the update at the build stage and the
+//!   candidate is discarded; the old engine is untouched.
+//! - Rollback: versioned release dirs (`current` / `previous` /
+//!   `staged`) + a verified pre-migration SQLite backup + the
+//!   schema-aware rollback decision (`update.rollback_decision`).
+//!   Rollback = stop the candidate, swap the release dirs back to
+//!   `previous`, restart the previous engine, health-check. The
+//!   backup is restored ONLY when the candidate never accepted
+//!   writes and the previous release cannot open the migrated
+//!   schema; it is NEVER restored after the candidate accepted
+//!   real workflow writes (that enters `recovery` instead).
+//! - Notification: on-demand. An Admin opens Settings → Updates
+//!   and presses "Check for updates" (`update.check`); when an
+//!   update is available the page shows the candidate commit, the
+//!   component classification and the restart requirements, and an
+//!   "Update now" button (`update.prepare` → supervisor run).
+//!   There is no background auto-check timer (no surprise network
+//!   fetch) and no push notification.
+//! - Testing: Rust unit tests for the pure logic (classification,
+//!   manifest, rollback decision, state machine, git verification
+//!   against temp repos, backup verification) + stdio integration
+//!   tests (`rust/tests/update_tests.rs`) for the RPCs. The
+//!   supervisor is typechecked + built (`npm run typecheck`,
+//!   `npm run build`); its end-to-end flow (clone → build →
+//!   handover → restart → health → promote) needs a live Fedora
+//!   host run and is NOT claimed as verified here.
+//!
+//! What this module deliberately does NOT do (design scope):
+//! - No Docker Compose adapter (Phase 2, separate adapter).
+//! - No new event types: the update is a control-plane operation,
+//!   audited through the audit hash chain + the durable
+//!   `update_operations` row, not the workflow event stream.
+//! - No signed-release verification (Phase 1): the owner accepts
+//!   the residual risk of updating from the public branch. The
+//!   updater records provenance (remote, branch, commits, tag)
+//!   and NEVER claims cryptographic verification it does not
+//!   perform.
+//! - No reverse proxy and no second engine owner: the supervisor
+//!   confirms the old engine process has exited before the new
+//!   engine starts (non-negotiable 1).
+
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{
+    crypto,
+    engine::{now_str, Engine},
+    error::ApiError,
+};
+
+/// The only repository the updater ever fetches from (Q7). Any
+/// other remote is rejected.
+pub const CANONICAL_REMOTE_URL: &str = "https://github.com/singhdeepaks2293/molecule.git";
+/// The same remote without the `.git` suffix (accepted as equal).
+pub const CANONICAL_REMOTE_URL_BARE: &str = "https://github.com/singhdeepaks2293/molecule";
+/// The only branch the updater ever fetches (Q7).
+pub const CANONICAL_BRANCH: &str = "main";
+
+/// Test-only override for the canonical remote (mirrors the
+/// `MOLECULE_TEST_CRASH_POINT` pattern): when
+/// `MOLECULE_TEST_UPDATE_REMOTE` is set, `verify_remote` accepts
+/// that URL instead of the canonical one, so the full prepare flow
+/// can be tested offline against a local bare repo. NEVER set in
+/// production — the updater must only ever fetch from the canonical
+/// remote, and the supervisor never sets this variable. An attacker
+/// who can set the engine's environment can already run arbitrary
+/// code; this override changes nothing about the production
+/// default (canonical remote when unset).
+fn canonical_remote() -> String {
+    if let Ok(v) = std::env::var("MOLECULE_TEST_UPDATE_REMOTE") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    CANONICAL_REMOTE_URL.to_string()
+}
+/// Timeout for a single `git` invocation (fetch / ls-remote /
+/// rev-parse). The updater never waits on the network forever.
+pub const GIT_TIMEOUT_SECS: u64 = 120;
+/// The permission that gates every `update.*` method (Q7,
+/// Admin-only; no other built-in role lists it).
+pub const PERM_UPDATE_ADMIN: &str = "update:admin";
+/// Actor recorded for supervisor (maintenance-token) calls.
+pub const UPDATE_ACTOR_ID: &str = "system:update";
+
+// ---------------------------------------------------------------------------
+// Q5 — Release manifest + component-aware restart classification
+// ---------------------------------------------------------------------------
+
+/// A component a changed file belongs to (Q5). The classification
+/// is conservative: anything unrecognised is `Unknown`, and
+/// `Unknown` forces a full restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Component {
+    Docs,
+    Tests,
+    Renderer,
+    Engine,
+    EngineDeps,
+    ElectronMain,
+    Preload,
+    Migrations,
+    SharedContracts,
+    BuildConfig,
+    Unknown,
+}
+
+impl Component {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Component::Docs => "docs",
+            Component::Tests => "tests",
+            Component::Renderer => "renderer",
+            Component::Engine => "engine",
+            Component::EngineDeps => "engine_deps",
+            Component::ElectronMain => "electron_main",
+            Component::Preload => "preload",
+            Component::Migrations => "migrations",
+            Component::SharedContracts => "shared_contracts",
+            Component::BuildConfig => "build_config",
+            Component::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a release requires, derived from its changed components
+/// (Q5). Conservative: unknown/unclassified changes force a full
+/// restart (engine + Electron).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartRequirements {
+    pub engine_restart: bool,
+    pub electron_restart: bool,
+    pub renderer_reload: bool,
+    pub migration_required: bool,
+    /// True only when every change is docs/tests (no restart at all).
+    pub no_restart: bool,
+}
+
+impl Default for RestartRequirements {
+    fn default() -> Self {
+        Self {
+            engine_restart: false,
+            electron_restart: false,
+            renderer_reload: false,
+            migration_required: false,
+            no_restart: true,
+        }
+    }
+}
+
+/// The release manifest (Q5): what a candidate release is, what
+/// changed, what must be built, and what must restart. Written by
+/// the supervisor into the staged release directory as
+/// `release-manifest.json` and stored on the update operation row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseManifest {
+    /// App version (from the candidate's `package.json`).
+    pub version: String,
+    /// Candidate commit (the verified fast-forward descendant).
+    pub commit: String,
+    /// Commit the update starts from.
+    pub previous_commit: String,
+    /// Changed components, sorted, de-duplicated.
+    pub components: Vec<String>,
+    /// Build targets the candidate needs: subset of `npm`, `cargo`.
+    pub build_targets: Vec<String>,
+    /// The Rust engine must restart (engine / deps / migrations /
+    /// shared contracts / build config).
+    pub engine_restart: bool,
+    /// Electron (main + preload) must restart (full app restart).
+    pub electron_restart: bool,
+    /// The renderer can reload instead of restarting the app.
+    pub renderer_reload: bool,
+    /// The candidate carries a DB migration (engine restart +
+    /// migration on startup).
+    pub migration_required: bool,
+    /// Oldest schema version the candidate can open. The candidate
+    /// migrates forward from the schema it starts on, so this is
+    /// the pre-update schema version.
+    pub min_compatible_schema: u32,
+    /// Newest schema version the PREVIOUS release can open. If the
+    /// candidate migrates the DB beyond this, the previous release
+    /// cannot open the migrated DB and rollback needs the verified
+    /// backup (or recovery). Set to the pre-update schema version.
+    pub max_rollback_schema: u32,
+    /// The release declares longer migration/startup work, so the
+    /// supervisor uses the 120 s health deadline instead of 60 s.
+    /// Set when the candidate carries a migration (Q6).
+    pub long_startup: bool,
+}
+
+/// Classify one changed path into a component (Q5). The map is a
+/// conservative path-to-component table; anything unrecognised is
+/// `Unknown` (full restart).
+pub fn classify_path(path: &str) -> Component {
+    // Migrations first: they live under rust/src/ but are their own
+    // component (engine restart + migration). Both the Rust
+    // migration module and any SQL migration files.
+    if path == "rust/src/migrations.rs"
+        || path.starts_with("rust/src/migrations/")
+        || path.starts_with("rust/migrations/")
+    {
+        return Component::Migrations;
+    }
+    if path.starts_with("docs/") || path == "README.md" || path.ends_with(".md") {
+        return Component::Docs;
+    }
+    if path.starts_with("rust/tests/")
+        || path.starts_with("tests/")
+        || path.contains("/tests/")
+        || path.ends_with("_test.rs")
+        || path.ends_with("_tests.rs")
+    {
+        return Component::Tests;
+    }
+    if path.starts_with("src/renderer/") {
+        return Component::Renderer;
+    }
+    if path.starts_with("src/main/") {
+        return Component::ElectronMain;
+    }
+    if path.starts_with("src/preload/") {
+        return Component::Preload;
+    }
+    if path.starts_with("src/shared/") {
+        return Component::SharedContracts;
+    }
+    if path == "Cargo.toml"
+        || path.ends_with("/Cargo.toml")
+        || path == "Cargo.lock"
+        || path.ends_with("/Cargo.lock")
+    {
+        return Component::EngineDeps;
+    }
+    if path.starts_with("rust/src/") || path.starts_with("rust/") {
+        return Component::Engine;
+    }
+    if path == "package.json"
+        || path == "package-lock.json"
+        || path == "vite.config.ts"
+        || path == "tsconfig.json"
+        || path == "tsconfig.node.json"
+        || path == "Dockerfile"
+        || path == "Dockerfile.web"
+        || path == "docker-compose.yml"
+        || path == "docker-compose.web.yml"
+    {
+        return Component::BuildConfig;
+    }
+    Component::Unknown
+}
+
+/// Classify a set of changed paths into components + restart
+/// requirements (Q5). Empty input (no changes) is `no_restart`.
+pub fn classify_changed_paths(paths: &[String]) -> (Vec<Component>, RestartRequirements) {
+    let mut components: Vec<Component> = Vec::new();
+    for p in paths {
+        let c = classify_path(p);
+        if !components.contains(&c) {
+            components.push(c);
+        }
+    }
+    components.sort_by_key(|c| c.as_str());
+    let mut req = RestartRequirements::default();
+    if paths.is_empty() {
+        return (components, req);
+    }
+    // Docs/tests only → no restart. Any other component clears it.
+    let only_docs_tests = components
+        .iter()
+        .all(|c| matches!(c, Component::Docs | Component::Tests));
+    if only_docs_tests {
+        return (components, req);
+    }
+    req.no_restart = false;
+    for c in &components {
+        match c {
+            Component::Docs | Component::Tests => {}
+            Component::Renderer => {
+                req.renderer_reload = true;
+            }
+            Component::Engine | Component::EngineDeps => {
+                req.engine_restart = true;
+            }
+            Component::ElectronMain | Component::Preload => {
+                req.electron_restart = true;
+            }
+            Component::Migrations => {
+                req.engine_restart = true;
+                req.migration_required = true;
+            }
+            Component::SharedContracts | Component::BuildConfig => {
+                // Shared contracts and build config affect both
+                // sides (and the renderer, which loads them).
+                req.engine_restart = true;
+                req.electron_restart = true;
+                req.renderer_reload = true;
+            }
+            Component::Unknown => {
+                // Unknown is conservative: a full restart, and
+                // assume a migration may be involved (longer
+                // startup timeout + verified backup) rather than
+                // risk a schema the previous release cannot open.
+                req.engine_restart = true;
+                req.electron_restart = true;
+                req.renderer_reload = true;
+                req.migration_required = true;
+            }
+        }
+    }
+    // A renderer-only change reloads the renderer; it never needs
+    // an engine or Electron restart on its own. (The loop above
+    // only sets renderer_reload for Renderer, so this is already
+    // the case — the check documents the invariant.)
+    (components, req)
+}
+
+/// Build targets a candidate needs, from its components (Q5).
+pub fn build_targets_for(components: &[Component]) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let needs_npm = components.iter().any(|c| {
+        matches!(
+            c,
+            Component::Renderer
+                | Component::ElectronMain
+                | Component::Preload
+                | Component::SharedContracts
+                | Component::BuildConfig
+        )
+    });
+    let needs_cargo = components.iter().any(|c| {
+        matches!(
+            c,
+            Component::Engine | Component::EngineDeps | Component::Migrations
+        )
+    });
+    if needs_npm {
+        targets.push("npm".to_string());
+    }
+    if needs_cargo {
+        targets.push("cargo".to_string());
+    }
+    targets
+}
+
+// ---------------------------------------------------------------------------
+// Update operation — durable state machine (Q7 audit)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle stages (agreed lifecycle, §"Staged self-update
+/// lifecycle"). The operation row records the stage the update has
+/// reached; the supervisor advances it as stages complete, so a
+/// crash leaves an honest, recoverable record.
+pub const UPDATE_STATES: &[&str] = &[
+    "requested",
+    "fetching",
+    "verifying",
+    "building",
+    "preflight",
+    "maintenance",
+    "migrating",
+    "validating",
+    "promoted",
+    "rolling_back",
+    "rolled_back",
+    "recovery",
+    "failed",
+    "cancelled",
+];
+
+/// Terminal states: the operation is over and the state never moves
+/// again (a terminal instance is never reopened — same rule as the
+/// workflow compensation phases).
+pub fn is_terminal_state(state: &str) -> bool {
+    matches!(
+        state,
+        "promoted" | "rolled_back" | "recovery" | "failed" | "cancelled"
+    )
+}
+
+/// Allowed transitions. Forward through the lifecycle, or to a
+/// terminal state from any non-terminal state (fail/cancel at any
+/// point). A candidate that fails migration or health rolls back:
+/// `migrating` / `validating` → `rolling_back` is an explicit
+/// allowed transition (it is not the +1 step, and `promoted` is
+/// terminal so the rollback cannot go through it). No transition
+/// out of a terminal state, and no skipping backwards.
+pub fn can_transition(from: &str, to: &str) -> bool {
+    if is_terminal_state(from) {
+        return false;
+    }
+    if is_terminal_state(to) {
+        return true;
+    }
+    if to == "rolling_back" && matches!(from, "migrating" | "validating") {
+        return true;
+    }
+    let order = |s: &str| UPDATE_STATES.iter().position(|x| *x == s);
+    match (order(from), order(to)) {
+        (Some(f), Some(t)) => t == f + 1,
+        _ => false,
+    }
+}
+
+/// One row of `update_operations` (migration v27).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateOperation {
+    pub operation_id: String,
+    pub state: String,
+    pub requested_by: String,
+    pub requested_at: String,
+    pub remote_url: String,
+    pub branch: String,
+    pub previous_commit: Option<String>,
+    pub candidate_commit: Option<String>,
+    pub tag: Option<String>,
+    pub verification_result: Option<Value>,
+    pub build_result: Option<Value>,
+    pub preflight_result: Option<Value>,
+    pub migration_result: Option<Value>,
+    pub handover_result: Option<Value>,
+    pub health_result: Option<Value>,
+    pub activation_result: Option<Value>,
+    pub failure_reason: Option<String>,
+    pub manifest: Option<ReleaseManifest>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn parse_opt_json(s: Option<String>) -> Option<Value> {
+    s.and_then(|v| serde_json::from_str(&v).ok())
+}
+
+fn row_to_operation(row: &rusqlite::Row) -> rusqlite::Result<UpdateOperation> {
+    let manifest_json: Option<String> = row.get(17)?;
+    Ok(UpdateOperation {
+        operation_id: row.get(0)?,
+        state: row.get(1)?,
+        requested_by: row.get(2)?,
+        requested_at: row.get(3)?,
+        remote_url: row.get(4)?,
+        branch: row.get(5)?,
+        previous_commit: row.get(6)?,
+        candidate_commit: row.get(7)?,
+        tag: row.get(8)?,
+        verification_result: parse_opt_json(row.get(9)?),
+        build_result: parse_opt_json(row.get(10)?),
+        preflight_result: parse_opt_json(row.get(11)?),
+        migration_result: parse_opt_json(row.get(12)?),
+        handover_result: parse_opt_json(row.get(13)?),
+        health_result: parse_opt_json(row.get(14)?),
+        activation_result: parse_opt_json(row.get(15)?),
+        failure_reason: row.get(16)?,
+        manifest: manifest_json.and_then(|v| serde_json::from_str(&v).ok()),
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
+    })
+}
+
+const OPERATION_COLS: &str = "operation_id, state, requested_by, requested_at, remote_url, branch, previous_commit, candidate_commit, tag, verification_result, build_result, preflight_result, migration_result, handover_result, health_result, activation_result, failure_reason, manifest_json, created_at, updated_at";
+
+/// Create an operation row in state `requested`. Returns the id.
+pub fn create_operation(
+    conn: &rusqlite::Connection,
+    requested_by: &str,
+    remote_url: &str,
+    branch: &str,
+    tag: Option<&str>,
+) -> Result<String, ApiError> {
+    let id = crypto::new_uuid();
+    let now = now_str();
+    conn.execute(
+        "INSERT INTO update_operations(operation_id, state, requested_by, requested_at, remote_url, branch, previous_commit, candidate_commit, tag, verification_result, build_result, preflight_result, migration_result, handover_result, health_result, activation_result, failure_reason, manifest_json, created_at, updated_at) VALUES (?1, 'requested', ?2, ?3, ?4, ?5, NULL, NULL, ?6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?3, ?3)",
+        params![id, requested_by, now, remote_url, branch, tag],
+    )
+    .map_err(ApiError::from)?;
+    Ok(id)
+}
+
+/// Load an operation by id.
+pub fn get_operation(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+) -> Result<UpdateOperation, ApiError> {
+    conn.query_row(
+        &format!("SELECT {OPERATION_COLS} FROM update_operations WHERE operation_id = ?1"),
+        params![operation_id],
+        row_to_operation,
+    )
+    .optional()
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::validation(format!("Unknown update operation '{operation_id}'")))
+}
+
+/// The most recent operation, if any.
+pub fn get_latest_operation(
+    conn: &rusqlite::Connection,
+) -> Result<Option<UpdateOperation>, ApiError> {
+    conn.query_row(
+        &format!("SELECT {OPERATION_COLS} FROM update_operations ORDER BY created_at DESC, rowid DESC LIMIT 1"),
+        [],
+        row_to_operation,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Move an operation to a new state, enforcing the state machine.
+/// Also refreshes `updated_at`. Returns the updated row.
+pub fn transition_operation(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+    to_state: &str,
+    failure_reason: Option<&str>,
+) -> Result<UpdateOperation, ApiError> {
+    if !UPDATE_STATES.contains(&to_state) {
+        return Err(ApiError::validation(format!(
+            "Unknown update state '{to_state}'"
+        )));
+    }
+    let current = get_operation(conn, operation_id)?;
+    if !can_transition(&current.state, to_state) {
+        return Err(ApiError::validation(format!(
+            "Update operation '{}' cannot move from '{}' to '{}'",
+            operation_id, current.state, to_state
+        )));
+    }
+    let now = now_str();
+    conn.execute(
+        "UPDATE update_operations SET state = ?1, failure_reason = COALESCE(?2, failure_reason), updated_at = ?3 WHERE operation_id = ?4",
+        params![to_state, failure_reason, now, operation_id],
+    )
+    .map_err(ApiError::from)?;
+    get_operation(conn, operation_id)
+}
+
+/// Record a per-stage result JSON on an operation (`verification`,
+/// `build`, `migration`, `handover`, `health`, `activation`).
+pub fn set_operation_result(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+    stage: &str,
+    result: &Value,
+) -> Result<(), ApiError> {
+    let col = match stage {
+        "verification" => "verification_result",
+        "build" => "build_result",
+        "preflight" => "preflight_result",
+        "migration" => "migration_result",
+        "handover" => "handover_result",
+        "health" => "health_result",
+        "activation" => "activation_result",
+        _ => {
+            return Err(ApiError::validation(format!(
+                "Unknown update result stage '{stage}'"
+            )))
+        }
+    };
+    let now = now_str();
+    conn.execute(
+        &format!(
+            "UPDATE update_operations SET {col} = ?1, updated_at = ?2 WHERE operation_id = ?3"
+        ),
+        params![
+            serde_json::to_string(result).map_err(ApiError::from)?,
+            now,
+            operation_id
+        ],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// Store the release manifest + commits on an operation.
+pub fn set_operation_manifest(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+    manifest: &ReleaseManifest,
+) -> Result<(), ApiError> {
+    let now = now_str();
+    conn.execute(
+        "UPDATE update_operations SET manifest_json = ?1, previous_commit = ?2, candidate_commit = ?3, updated_at = ?4 WHERE operation_id = ?5",
+        params![
+            serde_json::to_string(manifest).map_err(ApiError::from)?,
+            manifest.previous_commit,
+            manifest.commit,
+            now,
+            operation_id
+        ],
+    )
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// JSON shape of an operation for RPC responses (the manifest is
+/// inlined; the per-stage results are inlined as parsed JSON).
+pub fn operation_json(op: &UpdateOperation) -> Value {
+    json!({
+        "operationId": op.operation_id,
+        "state": op.state,
+        "requestedBy": op.requested_by,
+        "requestedAt": op.requested_at,
+        "remoteUrl": op.remote_url,
+        "branch": op.branch,
+        "previousCommit": op.previous_commit,
+        "candidateCommit": op.candidate_commit,
+        "tag": op.tag,
+        "verificationResult": op.verification_result,
+        "buildResult": op.build_result,
+        "preflightResult": op.preflight_result,
+        "migrationResult": op.migration_result,
+        "handoverResult": op.handover_result,
+        "healthResult": op.health_result,
+        "activationResult": op.activation_result,
+        "failureReason": op.failure_reason,
+        "manifest": op.manifest,
+        "createdAt": op.created_at,
+        "updatedAt": op.updated_at,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Git — fetch + verification against the fixed canonical remote (Q7)
+// ---------------------------------------------------------------------------
+
+/// Run `git` with the given args in `repo_dir`, with a timeout.
+/// Returns stdout on success. On failure the error carries the
+/// exit status + stderr (never a secret — git is never given a
+/// credential here; the remote is public and the fetch is anonymous).
+/// A timeout kills the child and reports it as such.
+pub fn run_git(repo_dir: &Path, args: &[&str], timeout_secs: u64) -> Result<String, ApiError> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child: Child = cmd
+        .spawn()
+        .map_err(|e| ApiError::unknown(format!("Failed to run git {}: {e}", args.join(" "))))?;
+    // Drain stdout/stderr on reader threads so a large output can
+    // never wedge the child on a full pipe while we poll for exit.
+    let mut out_reader = child.stdout.take();
+    let mut err_reader = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = out_reader.as_mut() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = err_reader.as_mut() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out_handle.join().unwrap_or_default();
+                let err = err_handle.join().unwrap_or_default();
+                if status.success() {
+                    return Ok(String::from_utf8_lossy(&out).trim_end().to_string());
+                }
+                let detail = String::from_utf8_lossy(&err).trim().to_string();
+                return Err(ApiError::unknown(format!(
+                    "git {} failed (exit {}): {}",
+                    args.join(" "),
+                    status.code().unwrap_or(-1),
+                    if detail.is_empty() {
+                        "no detail".to_string()
+                    } else {
+                        detail
+                    }
+                )));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(ApiError::unknown(format!(
+                        "git {} timed out after {timeout_secs}s",
+                        args.join(" ")
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(ApiError::unknown(format!(
+                    "Failed to wait for git {}: {e}",
+                    args.join(" ")
+                )));
+            }
+        }
+    }
+}
+
+/// Resolve the repository directory for an update operation, in
+/// order: explicit `repoDir` param, `MOLECULE_REPO_DIR` env, walk
+/// up from the current working directory looking for a `.git`
+/// directory. The supervisor passes the explicit release dir; a
+/// manual launch resolves from its cwd (the checkout).
+pub fn resolve_repo_dir(explicit: Option<&str>) -> Result<PathBuf, ApiError> {
+    if let Some(dir) = explicit.filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(dir);
+        if p.join(".git").exists() {
+            return Ok(p);
+        }
+        return Err(ApiError::validation(format!(
+            "'{dir}' is not a git checkout (no .git directory)"
+        )));
+    }
+    if let Ok(dir) = std::env::var("MOLECULE_REPO_DIR") {
+        if !dir.is_empty() {
+            let p = PathBuf::from(&dir);
+            if p.join(".git").exists() {
+                return Ok(p);
+            }
+        }
+    }
+    let mut dir = std::env::current_dir()
+        .map_err(|e| ApiError::unknown(format!("Cannot determine the working directory: {e}")))?;
+    loop {
+        if dir.join(".git").exists() {
+            return Ok(dir);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    Err(ApiError::validation(
+        "No git checkout found: pass repoDir, set MOLECULE_REPO_DIR, or run from inside the Molecule checkout",
+    ))
+}
+
+/// Verify the `origin` remote is exactly the canonical remote
+/// (Q7). Returns the remote URL. Any other remote — including a
+/// redirect, a fork, or a user-supplied URL — is rejected.
+pub fn verify_remote(repo_dir: &Path) -> Result<String, ApiError> {
+    let url = run_git(repo_dir, &["remote", "get-url", "origin"], GIT_TIMEOUT_SECS)?;
+    let url = url.trim();
+    let canonical = canonical_remote();
+    if url == canonical || url == CANONICAL_REMOTE_URL || url == CANONICAL_REMOTE_URL_BARE {
+        Ok(url.to_string())
+    } else {
+        Err(ApiError::denied(format!(
+            "Refusing to update from non-canonical remote '{url}': only {CANONICAL_REMOTE_URL} is allowed"
+        )))
+    }
+}
+
+/// The current HEAD commit of the checkout.
+pub fn current_commit(repo_dir: &Path) -> Result<String, ApiError> {
+    let out = run_git(repo_dir, &["rev-parse", "HEAD"], GIT_TIMEOUT_SECS)?;
+    Ok(out.trim().to_string())
+}
+
+/// The candidate commit on the canonical remote, without touching
+/// local state (`ls-remote` only). Used by the lightweight
+/// `update.check`.
+pub fn ls_remote_candidate(repo_dir: &Path) -> Result<String, ApiError> {
+    let out = run_git(
+        repo_dir,
+        &[
+            "ls-remote",
+            "origin",
+            &format!("refs/heads/{CANONICAL_BRANCH}"),
+        ],
+        GIT_TIMEOUT_SECS,
+    )?;
+    let first = out.split_whitespace().next().unwrap_or("");
+    if first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(first.to_string())
+    } else {
+        Err(ApiError::unknown(
+            "The canonical remote did not return a commit for main",
+        ))
+    }
+}
+
+/// Fetch `origin/main` (updating remote-tracking refs only — the
+/// working tree is never touched) and return the candidate commit.
+pub fn fetch_candidate(repo_dir: &Path) -> Result<String, ApiError> {
+    run_git(
+        repo_dir,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-progress",
+            "origin",
+            CANONICAL_BRANCH,
+        ],
+        GIT_TIMEOUT_SECS,
+    )?;
+    let out = run_git(
+        repo_dir,
+        &["rev-parse", &format!("origin/{CANONICAL_BRANCH}")],
+        GIT_TIMEOUT_SECS,
+    )?;
+    Ok(out.trim().to_string())
+}
+
+/// Whether the working tree is clean. An update is refused on a
+/// dirty tree (Q7) unless a separately designed safe preservation
+/// process exists — none does in Phase 1.
+pub fn is_clean_tree(repo_dir: &Path) -> Result<bool, ApiError> {
+    let out = run_git(repo_dir, &["status", "--porcelain"], GIT_TIMEOUT_SECS)?;
+    Ok(out.trim().is_empty())
+}
+
+/// Whether `from` is an ancestor of `to` (fast-forward check, Q7).
+/// A non-descendant candidate means history was rewritten or
+/// force-pushed, and the update is refused.
+pub fn is_fast_forward(repo_dir: &Path, from: &str, to: &str) -> Result<bool, ApiError> {
+    let mut cmd = Command::new("git");
+    cmd.args(["merge-base", "--is-ancestor", from, to])
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = cmd
+        .status()
+        .map_err(|e| ApiError::unknown(format!("Failed to run git merge-base: {e}")))?;
+    Ok(status.success())
+}
+
+/// Paths changed between two commits (for the Q5 classification).
+pub fn changed_paths(repo_dir: &Path, from: &str, to: &str) -> Result<Vec<String>, ApiError> {
+    let out = run_git(
+        repo_dir,
+        &["diff", "--name-only", from, to],
+        GIT_TIMEOUT_SECS,
+    )?;
+    Ok(out
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+/// A tag is a plain name (no path traversal, no shell characters).
+/// The updater passes tags as argv, never through a shell, but the
+/// format is validated anyway so a crafted tag cannot smuggle a
+/// refspec.
+pub fn validate_tag(tag: &str) -> Result<(), ApiError> {
+    if tag.is_empty() || tag.len() > 128 {
+        return Err(ApiError::validation("Tag must be 1-128 characters"));
+    }
+    // Plain names only: no `/` (no hierarchical/path-like tags),
+    // no `..`, no leading `-` or `.`, no trailing `.lock` (git
+    // ref-format rules). The tag is interpolated into git arguments
+    // (`fetch origin tag <tag>`, `rev-parse <tag>^{commit}`) and
+    // into `git clone --branch <tag>` — a plain name keeps it a
+    // single argument and a single ref, never a path.
+    if !tag
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        || tag.starts_with('-')
+        || tag.starts_with('.')
+        || tag.ends_with(".lock")
+        || tag.contains("..")
+    {
+        return Err(ApiError::validation(format!(
+            "Tag '{tag}' is not a plain tag name"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a tag to its commit (tag pinning, Q7). Fails when the
+/// tag does not exist.
+pub fn resolve_tag(repo_dir: &Path, tag: &str) -> Result<String, ApiError> {
+    validate_tag(tag)?;
+    let out = run_git(
+        repo_dir,
+        &["rev-parse", &format!("{tag}^{{commit}}")],
+        GIT_TIMEOUT_SECS,
+    )?;
+    Ok(out.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Q6 — Layered health checks + schema-aware rollback decision
+// ---------------------------------------------------------------------------
+
+/// One health layer (Q6). The layers run in order: process →
+/// protocol → version → DB → ownership → recovery → application.
+/// A successful process launch is NOT a successful update — every
+/// layer must pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthLayer {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// The layered health report (Q6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthReport {
+    pub passed: bool,
+    pub layers: Vec<HealthLayer>,
+    pub schema_version: u32,
+    pub app_version: String,
+}
+
+/// Verify a SQLite file's integrity (Q3): open it read-only and
+/// run `PRAGMA integrity_check` (+ `foreign_key_check`). Returns
+/// `(ok, detail)`. Used by the supervisor's `--verify-db` step
+/// after it copies the pre-migration backup, and by unit tests.
+pub fn verify_db_file(path: &Path) -> (bool, String) {
+    let uri = format!("file:{}?mode=ro", path.display());
+    let conn = match rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    ) {
+        Ok(c) => c,
+        Err(e) => return (false, format!("Cannot open {}: {e}", path.display())),
+    };
+    let integrity: Result<String, _> = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0));
+    match integrity {
+        Ok(v) if v == "ok" => {}
+        Ok(v) => return (false, format!("integrity_check failed: {v}")),
+        Err(e) => return (false, format!("integrity_check error: {e}")),
+    }
+    let fk: Result<i64, _> =
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        });
+    match fk {
+        Ok(0) => (
+            true,
+            "integrity_check ok, foreign_key_check clean".to_string(),
+        ),
+        Ok(n) => (false, format!("foreign_key_check found {n} violation(s)")),
+        Err(e) => (false, format!("foreign_key_check error: {e}")),
+    }
+}
+
+/// The layered health check (Q6). `expected_commit` / `expected_schema`
+/// come from the release manifest (the supervisor passes them); when
+/// absent, the version / DB layers report the live values without
+/// comparing. The `application` layer is verified by the caller:
+/// this RPC succeeding over the stdio channel IS the evidence that
+/// Electron main can communicate with the engine — the layer records
+/// that explicitly instead of pretending the engine checked it.
+pub fn health_report(
+    engine: &Engine,
+    repo_dir: Option<&Path>,
+    expected_commit: Option<&str>,
+    expected_schema: Option<u32>,
+) -> HealthReport {
+    let mut layers: Vec<HealthLayer> = Vec::new();
+    let mut passed = true;
+    let push = |layers: &mut Vec<HealthLayer>,
+                passed_all: &mut bool,
+                name: &str,
+                ok: bool,
+                detail: String| {
+        if !ok {
+            *passed_all = false;
+        }
+        layers.push(HealthLayer {
+            name: name.to_string(),
+            passed: ok,
+            detail,
+        });
+    };
+
+    // 1. Process alive: this RPC is being answered by the process.
+    push(
+        &mut layers,
+        &mut passed,
+        "process",
+        true,
+        format!("engine process alive (pid {})", std::process::id()),
+    );
+    // 2. Protocol / RPC handshake: the NDJSON JSON-RPC call decoded
+    // and dispatched.
+    push(
+        &mut layers,
+        &mut passed,
+        "protocol",
+        true,
+        "JSON-RPC handshake ok (update.health answered)".to_string(),
+    );
+    // 3. Version: expected release + API version.
+    let (version_ok, version_detail) = match (expected_commit, repo_dir) {
+        (Some(expected), Some(dir)) => {
+            let manifest_path = dir.join("release-manifest.json");
+            match std::fs::read_to_string(&manifest_path) {
+                Ok(text) => match serde_json::from_str::<ReleaseManifest>(&text) {
+                    Ok(m) if m.commit == expected => (
+                        true,
+                        format!(
+                            "release manifest commit {} matches expected (app {})",
+                            m.commit,
+                            crate::engine::APP_VERSION
+                        ),
+                    ),
+                    Ok(m) => (
+                        false,
+                        format!(
+                            "release manifest commit {} does not match expected {}",
+                            m.commit, expected
+                        ),
+                    ),
+                    Err(e) => (
+                        false,
+                        format!(
+                            "release manifest at {} is unreadable: {e}",
+                            manifest_path.display()
+                        ),
+                    ),
+                },
+                Err(_) => (
+                    false,
+                    format!(
+                        "no release manifest at {} (expected commit {})",
+                        manifest_path.display(),
+                        expected
+                    ),
+                ),
+            }
+        }
+        (Some(expected), None) => (
+            false,
+            format!("expected commit {expected} but no release directory to check it against"),
+        ),
+        (None, _) => (
+            true,
+            format!(
+                "app version {} (no expected commit supplied, version not compared)",
+                crate::engine::APP_VERSION
+            ),
+        ),
+    };
+    push(
+        &mut layers,
+        &mut passed,
+        "version",
+        version_ok,
+        version_detail,
+    );
+    // 4. DB: migration completed (schema version matches expected)
+    // + integrity. A read-only smoke check only — never a workflow
+    // execution (side effects, complicates rollback).
+    let (db_ok, db_detail) = match expected_schema {
+        Some(expected) if expected != engine.schema_version => (
+            false,
+            format!(
+                "schema version {} does not match expected {} (migration incomplete or wrong release)",
+                engine.schema_version, expected
+            ),
+        ),
+        Some(expected) => {
+            let (ok, detail) = db_integrity(engine);
+            (
+                ok,
+                format!("schema version {expected} matches; {detail}"),
+            )
+        }
+        None => {
+            let (ok, detail) = db_integrity(engine);
+            (
+                ok,
+                format!("schema version {}; {detail}", engine.schema_version),
+            )
+        }
+    };
+    push(&mut layers, &mut passed, "db", db_ok, db_detail);
+    // 5. Ownership: W4 ownership acquired (this process's token is
+    // the persisted owner) + how many instances it owns.
+    let (own_ok, own_detail) = ownership_layer(engine);
+    push(&mut layers, &mut passed, "ownership", own_ok, own_detail);
+    // 6. Recovery: startup recovery ran (Engine::open aborts on a
+    // recovery failure, so a running engine completed it). Counts
+    // are informational — `uncertain` / `state-check` nodes await
+    // operator resolution (W7) and are not a fatal error.
+    let (rec_ok, rec_detail) = recovery_layer(engine);
+    push(&mut layers, &mut passed, "recovery", rec_ok, rec_detail);
+    // 7. Application: Electron main + renderer can communicate
+    // with the engine. The engine cannot check this itself; the
+    // evidence is the supervisor's successful RPC call.
+    push(
+        &mut layers,
+        &mut passed,
+        "application",
+        true,
+        "verified by the caller: this RPC succeeded over the engine channel".to_string(),
+    );
+
+    HealthReport {
+        passed,
+        layers,
+        schema_version: engine.schema_version,
+        app_version: crate::engine::APP_VERSION.to_string(),
+    }
+}
+
+/// Read-only DB smoke check for the health `db` layer.
+fn db_integrity(engine: &Engine) -> (bool, String) {
+    let integrity: Result<String, rusqlite::Error> =
+        engine
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0));
+    match integrity {
+        Ok(v) if v == "ok" => {
+            let fk: Result<i64, rusqlite::Error> =
+                engine
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                        r.get(0)
+                    });
+            match fk {
+                Ok(0) => (
+                    true,
+                    "integrity_check ok, foreign_key_check clean".to_string(),
+                ),
+                Ok(n) => (false, format!("foreign_key_check found {n} violation(s)")),
+                Err(e) => (false, format!("foreign_key_check error: {e}")),
+            }
+        }
+        Ok(v) => (false, format!("integrity_check failed: {v}")),
+        Err(e) => (false, format!("integrity_check error: {e}")),
+    }
+}
+
+/// W4 ownership layer: this process's owner token is the persisted
+/// owner, and the count of instances it currently owns.
+fn ownership_layer(engine: &Engine) -> (bool, String) {
+    let persisted: Result<Option<String>, rusqlite::Error> = engine
+        .conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'owner_token'",
+            [],
+            |r| r.get(0),
+        )
+        .optional();
+    match persisted {
+        Ok(Some(v)) if v == engine.owner_token => {
+            let owned: Result<i64, rusqlite::Error> = engine.conn.query_row(
+                "SELECT COUNT(*) FROM workflow_instances WHERE owner_token = ?1",
+                params![engine.owner_token],
+                |r| r.get(0),
+            );
+            match owned {
+                Ok(n) => (
+                    true,
+                    format!("W4 ownership acquired (owner generation current; {n} instance(s) owned by this process)"),
+                ),
+                Err(e) => (false, format!("ownership count failed: {e}")),
+            }
+        }
+        Ok(Some(_)) => (
+            false,
+            "persisted owner_token does not match this process (another engine owns the database)"
+                .to_string(),
+        ),
+        Ok(None) => (
+            false,
+            "no persisted owner_token (ownership never established)".to_string(),
+        ),
+        Err(e) => (false, format!("ownership read failed: {e}")),
+    }
+}
+
+/// Restart-recovery layer: startup recovery completed (a running
+/// engine got past it). Reports instance/node counts so the
+/// supervisor can see what recovery left behind.
+fn recovery_layer(engine: &Engine) -> (bool, String) {
+    let counts = |sql: &str| -> i64 { engine.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+    let running = counts("SELECT COUNT(*) FROM workflow_instances WHERE status = 'running'");
+    let waiting = counts("SELECT COUNT(*) FROM workflow_instances WHERE status = 'waiting'");
+    let uncertain = counts("SELECT COUNT(*) FROM workflow_exec_nodes WHERE status = 'uncertain'");
+    let state_check =
+        counts("SELECT COUNT(*) FROM workflow_exec_nodes WHERE status = 'state-check'");
+    (
+        true,
+        format!(
+            "startup recovery completed (running {running}, waiting {waiting}, uncertain {uncertain}, state-check {state_check} — uncertain/state-check await operator resolution, not a fatal error)"
+        ),
+    )
+}
+
+/// The schema-aware rollback decision (Q6). Pure function, unit
+/// tested. Never claims rollback is safe just because the old
+/// binary still exists (non-negotiable 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackDecision {
+    /// The candidate never migrated (or its migration rolled back)
+    /// and never accepted writes: stop it, restart the previous
+    /// release on the untouched database.
+    RestartPrevious,
+    /// The candidate migrated beyond what the previous release can
+    /// open, but never accepted writes, and a verified pre-migration
+    /// backup exists: restore the backup, then restart the previous
+    /// release.
+    RestoreBackupThenRestartPrevious,
+    /// Do NOT roll back: the candidate accepted real workflow writes
+    /// (restoring the backup would discard legitimate work), or the
+    /// previous release cannot open the migrated schema and no
+    /// verified backup exists. Keep the DB intact and enter an
+    /// explicit recovery state — never force an incompatible
+    /// downgrade.
+    Recovery,
+}
+
+impl RollbackDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RollbackDecision::RestartPrevious => "restart_previous",
+            RollbackDecision::RestoreBackupThenRestartPrevious => {
+                "restore_backup_then_restart_previous"
+            }
+            RollbackDecision::Recovery => "recovery",
+        }
+    }
+}
+
+/// Decide the rollback path (Q6). `candidate_schema` is the schema
+/// version the candidate engine reports (from `update.health`);
+/// `max_rollback_schema` is the manifest's `max_rollback_schema`
+/// (the newest schema the previous release can open).
+pub fn rollback_decision(
+    candidate_schema: u32,
+    max_rollback_schema: u32,
+    candidate_accepted_writes: bool,
+    migration_failed: bool,
+    verified_backup_available: bool,
+) -> RollbackDecision {
+    // Non-negotiable: never restore a backup after the candidate
+    // accepted real workflow writes — that would discard legitimate
+    // work. Enter recovery instead.
+    if candidate_accepted_writes {
+        return RollbackDecision::Recovery;
+    }
+    // Migration failed and its transaction rolled back: the DB is
+    // at the pre-migration schema, which the previous release can
+    // open. No backup restore needed.
+    if migration_failed {
+        return RollbackDecision::RestartPrevious;
+    }
+    // The previous release can open the schema the candidate left
+    // behind: restart it directly.
+    if candidate_schema <= max_rollback_schema {
+        return RollbackDecision::RestartPrevious;
+    }
+    // The candidate migrated beyond the previous release. A verified
+    // backup is the only safe way back.
+    if verified_backup_available {
+        return RollbackDecision::RestoreBackupThenRestartPrevious;
+    }
+    // No verified backup and the previous release cannot open the
+    // migrated schema: keep the DB intact, require recovery.
+    RollbackDecision::Recovery
+}
+
+// ---------------------------------------------------------------------------
+// Q2 — Explicit cooperative handover: drain + release W4 ownership
+// ---------------------------------------------------------------------------
+
+/// Count exec nodes that are actively executing (`running`) on
+/// non-terminal instances. A non-zero count means the update must
+/// wait (drain) — never silently terminate a workflow
+/// mid-operation. `waiting` nodes (timer/signal) are durable
+/// resumable checkpoints and do NOT block the drain.
+pub fn running_nodes_count(engine: &Engine) -> Result<usize, ApiError> {
+    let n: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_exec_nodes n JOIN workflow_instances i ON i.id = n.instance_id WHERE n.status = 'running' AND i.status NOT IN ('succeeded', 'failed', 'cancelled')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(n as usize)
+}
+
+/// Explicitly release this engine's W4 ownership (Q2): expire the
+/// instance leases this process holds, so the new engine's claim
+/// (W4, lease lapsed → claim, generation bump) succeeds
+/// immediately instead of waiting up to the 300 s lease TTL.
+/// Only instances owned by THIS process's token are released, and
+/// only while the engine is in maintenance mode (the drain must
+/// have happened first). Returns the number of instances released.
+/// The owner_token is kept (audit trail); only the lease expiry is
+/// moved into the past. The generation is NOT bumped on release —
+/// only a claim bumps it.
+pub fn release_ownership(engine: &Engine) -> Result<usize, ApiError> {
+    if !engine.is_maintenance_mode() {
+        return Err(ApiError::validation(
+            "Cannot release ownership outside maintenance mode (call update.begin_maintenance first)",
+        ));
+    }
+    let past = (chrono::Utc::now() - chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = now_str();
+    let released = engine
+        .conn
+        .execute(
+            "UPDATE workflow_instances SET instance_lease_expires_at = ?1 WHERE owner_token = ?2 AND instance_lease_expires_at >= ?3",
+            params![past, engine.owner_token, now],
+        )
+        .map_err(ApiError::from)?;
+    Ok(released)
+}
+
+// ---------------------------------------------------------------------------
+// Auth — Admin session or the supervisor's per-launch token (Q7)
+// ---------------------------------------------------------------------------
+
+/// Authenticate an `update.*` call. The per-launch maintenance
+/// token (presented by the Electron-main supervisor, which holds
+/// it) is checked FIRST and fail-closed: a present-but-invalid
+/// token never falls through to the session path (same rule as
+/// `workflow.recover`, W6). Otherwise an Admin session with
+/// `update:admin` is required. Returns (actor, auth kind).
+pub fn require_update_auth(
+    engine: &Engine,
+    params: &Value,
+    method: &str,
+) -> Result<(String, &'static str), ApiError> {
+    if params.get("maintenanceToken").is_some() {
+        let presented = params
+            .get("maintenanceToken")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ApiError::denied("Invalid maintenance token"))?;
+        let presented_bytes = data_encoding::HEXLOWER
+            .decode(presented.trim().as_bytes())
+            .map_err(|_| ApiError::denied("Invalid maintenance token"))?;
+        let presented_arr: [u8; 32] = presented_bytes
+            .try_into()
+            .map_err(|_| ApiError::denied("Invalid maintenance token"))?;
+        match &engine.maintenance_token {
+            Some(held) if crate::crypto::ct_eq_32(held, &presented_arr) => {
+                return Ok((UPDATE_ACTOR_ID.to_string(), "token"));
+            }
+            _ => {
+                let _ = engine.audit(
+                    UPDATE_ACTOR_ID,
+                    method,
+                    method,
+                    "denied",
+                    "invalid maintenance token",
+                );
+                return Err(ApiError::denied("Invalid maintenance token"));
+            }
+        }
+    }
+    let ctx = engine.require_session(params, method, Some(PERM_UPDATE_ADMIN))?;
+    Ok((ctx.username, "session"))
+}
+
+fn p_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::validation(format!("Missing or empty parameter: {key}")))
+}
+
+fn p_opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(|v| v.as_str())
+}
+
+fn p_opt_bool(params: &Value, key: &str) -> Option<bool> {
+    params.get(key).and_then(|v| v.as_bool())
+}
+
+// ---------------------------------------------------------------------------
+// RPC handlers — `update.*` (all Admin-only, Q7)
+// ---------------------------------------------------------------------------
+
+/// Read the candidate's `package.json` version without checking
+/// it out (`git show <commit>:package.json`).
+fn candidate_version(repo_dir: &Path, candidate: &str) -> Result<String, ApiError> {
+    let out = run_git(
+        repo_dir,
+        &["show", &format!("{candidate}:package.json")],
+        GIT_TIMEOUT_SECS,
+    )?;
+    let v: Value = serde_json::from_str(&out)
+        .map_err(|_| ApiError::unknown("The candidate's package.json is not valid JSON"))?;
+    v.get("version")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ApiError::unknown("The candidate's package.json has no version"))
+}
+
+/// `update.check` — lightweight availability check (notification
+/// mechanism, open item 4). `git ls-remote` only: no local state
+/// changes, no operation row. Returns `{checked, available,
+/// currentCommit, candidateCommit, reason?}`. A remote that cannot
+/// be reached is a `{checked: false}` answer, not an error, so the
+/// UI can show "couldn't check" instead of failing the page.
+pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.check")?;
+    let repo_dir = match resolve_repo_dir(p_opt_str(params, "repoDir")) {
+        Ok(d) => d,
+        Err(e) => {
+            return Ok(json!({
+                "checked": false,
+                "available": false,
+                "reason": e.message,
+            }));
+        }
+    };
+    if let Err(e) = verify_remote(&repo_dir) {
+        return Ok(json!({
+            "checked": false,
+            "available": false,
+            "reason": e.message,
+        }));
+    }
+    let current = match current_commit(&repo_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(json!({
+                "checked": false,
+                "available": false,
+                "reason": e.message,
+            }));
+        }
+    };
+    let candidate = match ls_remote_candidate(&repo_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(json!({
+                "checked": false,
+                "available": false,
+                "currentCommit": current,
+                "reason": e.message,
+            }));
+        }
+    };
+    let _ = engine.audit(
+        &actor,
+        "update.check",
+        "update.check",
+        "success",
+        &format!("checked for updates: current {current}, candidate {candidate}"),
+    );
+    Ok(json!({
+        "checked": true,
+        "available": candidate != current,
+        "currentCommit": current,
+        "candidateCommit": candidate,
+    }))
+}
+
+/// `update.prepare` — fetch + verify + classify a candidate and
+/// record the operation (Q7). Creates the operation row, then runs
+/// fetch → verify → classify, transitioning the row as it goes.
+/// On failure the row is left in `failed` with the reason (the
+/// attempt is auditable, never silent). Returns the operation +
+/// the release manifest. Does NOT build the candidate (the
+/// supervisor builds in `staged`) and does NOT touch the running
+/// release.
+pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.prepare")?;
+    let repo_dir = resolve_repo_dir(p_opt_str(params, "repoDir"))?;
+    let tag = p_opt_str(params, "tag");
+    if let Some(t) = tag {
+        validate_tag(t)?;
+    }
+    // The operation is created first so every attempt is durable
+    // and recoverable, even one that fails at fetch.
+    let operation_id = create_operation(
+        &engine.conn,
+        &actor,
+        &canonical_remote(),
+        CANONICAL_BRANCH,
+        tag,
+    )?;
+    let fail_op = |conn: &rusqlite::Connection, id: &str, reason: &str| {
+        let _ = transition_operation(conn, id, "failed", Some(reason));
+    };
+    // fetching: verify the remote, then fetch the candidate.
+    transition_operation(&engine.conn, &operation_id, "fetching", None)?;
+    let remote_url = match verify_remote(&repo_dir) {
+        Ok(u) => u,
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    };
+    let current = match current_commit(&repo_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    };
+    let candidate = if let Some(t) = tag {
+        // Tag pinning (Q7): fetch the tag, then resolve it.
+        if let Err(e) = run_git(
+            &repo_dir,
+            &["fetch", "--quiet", "--no-progress", "origin", "tag", t],
+            GIT_TIMEOUT_SECS,
+        ) {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+        match resolve_tag(&repo_dir, t) {
+            Ok(c) => c,
+            Err(e) => {
+                fail_op(&engine.conn, &operation_id, &e.message);
+                return Err(e);
+            }
+        }
+    } else {
+        match fetch_candidate(&repo_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                fail_op(&engine.conn, &operation_id, &e.message);
+                return Err(e);
+            }
+        }
+    };
+    if candidate == current {
+        // No update: the operation is a no-op. Record it as
+        // cancelled (nothing to do) rather than leaving a dangling
+        // `fetching` row.
+        let _ = transition_operation(
+            &engine.conn,
+            &operation_id,
+            "cancelled",
+            Some("already up to date"),
+        );
+        return Ok(json!({
+            "available": false,
+            "currentCommit": current,
+            "candidateCommit": candidate,
+            "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
+        }));
+    }
+    // verifying: fast-forward + clean tree + classification.
+    transition_operation(&engine.conn, &operation_id, "verifying", None)?;
+    let verification = json!({
+        "remoteUrl": remote_url,
+        "branch": CANONICAL_BRANCH,
+        "previousCommit": current,
+        "candidateCommit": candidate,
+        "tag": tag,
+    });
+    match is_fast_forward(&repo_dir, &current, &candidate) {
+        Ok(true) => {}
+        Ok(false) => {
+            let reason = format!(
+                "Candidate {candidate} is not a fast-forward descendant of {current} (history rewritten or force-pushed) — refusing"
+            );
+            set_operation_result(&engine.conn, &operation_id, "verification", &verification)?;
+            fail_op(&engine.conn, &operation_id, &reason);
+            return Err(ApiError::denied(reason));
+        }
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    }
+    match is_clean_tree(&repo_dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            let reason = "Working tree has uncommitted changes — refusing to update (no safe preservation process exists in Phase 1)".to_string();
+            set_operation_result(&engine.conn, &operation_id, "verification", &verification)?;
+            fail_op(&engine.conn, &operation_id, &reason);
+            return Err(ApiError::denied(reason));
+        }
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    }
+    let paths = match changed_paths(&repo_dir, &current, &candidate) {
+        Ok(p) => p,
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    };
+    let (components, req) = classify_changed_paths(&paths);
+    let version = match candidate_version(&repo_dir, &candidate) {
+        Ok(v) => v,
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
+        }
+    };
+    let manifest = ReleaseManifest {
+        version,
+        commit: candidate.clone(),
+        previous_commit: current.clone(),
+        components: components.iter().map(|c| c.as_str().to_string()).collect(),
+        build_targets: build_targets_for(&components),
+        engine_restart: req.engine_restart,
+        electron_restart: req.electron_restart,
+        renderer_reload: req.renderer_reload,
+        migration_required: req.migration_required,
+        // The candidate migrates forward from the schema it starts
+        // on, so the pre-update schema is both the oldest the
+        // candidate can open and the newest the previous release
+        // can open. A candidate migration beyond this makes the
+        // previous release unable to open the DB (rollback decision).
+        min_compatible_schema: engine.schema_version,
+        max_rollback_schema: engine.schema_version,
+        // A migration implies potentially longer startup (Q6).
+        long_startup: req.migration_required,
+    };
+    set_operation_result(&engine.conn, &operation_id, "verification", &verification)?;
+    set_operation_manifest(&engine.conn, &operation_id, &manifest)?;
+    let _ = engine.audit(
+        &actor,
+        "update.prepare",
+        &operation_id,
+        "success",
+        &format!(
+            "prepared update {} -> {} (tag {:?}, components {:?}, engine_restart {}, electron_restart {}, migration {})",
+            current, candidate, tag, manifest.components, manifest.engine_restart, manifest.electron_restart, manifest.migration_required
+        ),
+    );
+    Ok(json!({
+        "available": true,
+        "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
+        "manifest": manifest,
+        "changedPaths": paths,
+    }))
+}
+
+/// `update.status` — the latest operation, or one by id. Read-only.
+pub fn status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.status")?;
+    let op = match p_opt_str(params, "operationId") {
+        Some(id) => get_operation(&engine.conn, id)?,
+        None => match get_latest_operation(&engine.conn)? {
+            Some(op) => op,
+            None => {
+                return Ok(json!({ "operation": Value::Null }));
+            }
+        },
+    };
+    let _ = actor;
+    Ok(json!({ "operation": operation_json(&op) }))
+}
+
+/// `update.set_stage` — the supervisor records a stage transition
+/// (building / preflight / migrating / rolling_back) as it
+/// executes it, with an optional per-stage result JSON. The state
+/// machine is enforced: no skipping, no leaving a terminal state.
+pub fn set_stage(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.set_stage")?;
+    let operation_id = p_str(params, "operationId")?;
+    let stage = p_str(params, "stage")?;
+    let op = transition_operation(&engine.conn, operation_id, stage, None)?;
+    if let Some(result) = params.get("result") {
+        // Map the stage to its result column where one exists.
+        let result_stage = match stage {
+            "building" => Some("build"),
+            "preflight" => Some("preflight"),
+            "migrating" => Some("migration"),
+            "rolling_back" => Some("activation"),
+            _ => None,
+        };
+        if let Some(rs) = result_stage {
+            set_operation_result(&engine.conn, operation_id, rs, result)?;
+        }
+    }
+    let _ = engine.audit(
+        &actor,
+        "update.set_stage",
+        operation_id,
+        "success",
+        &format!("update stage -> {stage}"),
+    );
+    Ok(json!({ "operation": operation_json(&op) }))
+}
+
+/// `update.begin_maintenance` — enter maintenance mode (Q2). The
+/// operation must be in `preflight` (the supervisor has built and
+/// preflighted the candidate). From here the engine refuses NEW
+/// workflow executions (`MAINTENANCE_MODE`) until the update is
+/// promoted, rolled back, or cancelled.
+pub fn begin_maintenance(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.begin_maintenance")?;
+    let operation_id = p_str(params, "operationId")?;
+    let op = transition_operation(&engine.conn, operation_id, "maintenance", None)?;
+    engine.set_maintenance_mode(true);
+    let _ = engine.audit(
+        &actor,
+        "update.begin_maintenance",
+        operation_id,
+        "success",
+        "engine entered maintenance mode (new workflow executions refused)",
+    );
+    Ok(json!({
+        "operation": operation_json(&op),
+        "maintenance": true,
+    }))
+}
+
+/// `update.handover` — drain + release W4 ownership (Q2). Returns
+/// `{released, runningNodes, releasedInstances}`. When workflows
+/// are still actively executing (`runningNodes > 0`) the handover
+/// is NOT performed — the supervisor waits and retries, and defers
+/// the update if the drain never completes. The state stays
+/// `maintenance`; the supervisor stops the engine process after a
+/// successful release and confirms the exit before starting the
+/// new engine.
+pub fn handover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.handover")?;
+    let operation_id = p_str(params, "operationId")?;
+    let op = get_operation(&engine.conn, operation_id)?;
+    if op.state != "maintenance" {
+        return Err(ApiError::validation(format!(
+            "Update operation '{}' is in state '{}', not 'maintenance' (call update.begin_maintenance first)",
+            operation_id, op.state
+        )));
+    }
+    let running = running_nodes_count(engine)?;
+    if running > 0 {
+        return Ok(json!({
+            "released": false,
+            "runningNodes": running,
+            "releasedInstances": 0,
+            "reason": format!("{running} workflow node(s) still actively executing — drain first, never terminate mid-operation"),
+        }));
+    }
+    let released = release_ownership(engine)?;
+    let result = json!({
+        "released": true,
+        "runningNodes": 0,
+        "releasedInstances": released,
+    });
+    set_operation_result(&engine.conn, operation_id, "handover", &result)?;
+    let _ = engine.audit(
+        &actor,
+        "update.handover",
+        operation_id,
+        "success",
+        &format!("W4 ownership released ({released} instance lease(s) expired)"),
+    );
+    Ok(json!({
+        "released": true,
+        "runningNodes": 0,
+        "releasedInstances": released,
+    }))
+}
+
+/// `update.health` — the layered health report (Q6). When an
+/// operation id is given and the operation is in `migrating`, the
+/// call moves it to `validating` (the new engine is being
+/// validated); later polls only refresh the recorded result.
+pub fn health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.health")?;
+    let repo_dir = resolve_repo_dir(p_opt_str(params, "repoDir")).ok();
+    let expected_commit = p_opt_str(params, "expectedCommit");
+    let expected_schema = params
+        .get("expectedSchema")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let report = health_report(
+        engine,
+        repo_dir.as_deref(),
+        expected_commit,
+        expected_schema,
+    );
+    if let Some(operation_id) = p_opt_str(params, "operationId") {
+        if let Ok(op) = get_operation(&engine.conn, operation_id) {
+            if op.state == "migrating" {
+                let _ = transition_operation(&engine.conn, operation_id, "validating", None);
+            }
+            let _ = set_operation_result(
+                &engine.conn,
+                operation_id,
+                "health",
+                &serde_json::to_value(&report).unwrap_or(json!({})),
+            );
+        }
+    }
+    let _ = actor;
+    Ok(json!({
+        "passed": report.passed,
+        "layers": report.layers,
+        "schemaVersion": report.schema_version,
+        "appVersion": report.app_version,
+    }))
+}
+
+/// `update.rollback_decision` — the schema-aware rollback decision
+/// (Q6). Pure: no state change. The supervisor calls it when the
+/// candidate fails health, with the candidate's schema (from
+/// `update.health`), the manifest's `max_rollback_schema`, and
+/// whether the candidate accepted writes / the migration failed /
+/// a verified backup exists.
+pub fn rollback_decision_rpc(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.rollback_decision")?;
+    let candidate_schema = params
+        .get("candidateSchema")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ApiError::validation("Missing or invalid parameter: candidateSchema"))?
+        as u32;
+    let max_rollback_schema = params
+        .get("maxRollbackSchema")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ApiError::validation("Missing or invalid parameter: maxRollbackSchema"))?
+        as u32;
+    let candidate_accepted_writes = p_opt_bool(params, "candidateAcceptedWrites").unwrap_or(false);
+    let migration_failed = p_opt_bool(params, "migrationFailed").unwrap_or(false);
+    let verified_backup_available = p_opt_bool(params, "verifiedBackupAvailable").unwrap_or(false);
+    let decision = rollback_decision(
+        candidate_schema,
+        max_rollback_schema,
+        candidate_accepted_writes,
+        migration_failed,
+        verified_backup_available,
+    );
+    let _ = actor;
+    Ok(json!({
+        "decision": decision.as_str(),
+        "candidateSchema": candidate_schema,
+        "maxRollbackSchema": max_rollback_schema,
+        "candidateAcceptedWrites": candidate_accepted_writes,
+        "migrationFailed": migration_failed,
+        "verifiedBackupAvailable": verified_backup_available,
+    }))
+}
+
+/// `update.record_outcome` — record the terminal outcome (Q7) and
+/// leave maintenance mode. `outcome` is one of `promoted`,
+/// `rolled_back`, `recovery`, `failed`, `cancelled`. The state
+/// machine is enforced. On `promoted` / `rolled_back` the
+/// activation result is recorded; on `recovery` / `failed` the
+/// failure reason is recorded (never claim rollback is safe just
+/// because the old binary exists — the reason says why).
+pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let (actor, _) = require_update_auth(engine, params, "update.record_outcome")?;
+    let operation_id = p_str(params, "operationId")?;
+    let outcome = p_str(params, "outcome")?;
+    if !is_terminal_state(outcome) {
+        return Err(ApiError::validation(format!(
+            "Outcome '{outcome}' is not a terminal update state (promoted / rolled_back / recovery / failed / cancelled)"
+        )));
+    }
+    let failure_reason = p_opt_str(params, "failureReason");
+    let op = transition_operation(&engine.conn, operation_id, outcome, failure_reason)?;
+    if matches!(outcome, "promoted" | "rolled_back") {
+        let result = json!({
+            "outcome": outcome,
+            "failureReason": failure_reason,
+        });
+        set_operation_result(&engine.conn, operation_id, "activation", &result)?;
+    }
+    engine.set_maintenance_mode(false);
+    let _ = engine.audit(
+        &actor,
+        "update.record_outcome",
+        operation_id,
+        "success",
+        &format!(
+            "update outcome: {outcome}{}",
+            failure_reason
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        ),
+    );
+    Ok(json!({ "operation": operation_json(&op) }))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir() -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let d =
+            std::env::temp_dir().join(format!("molecule-update-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git must be available for update tests");
+        assert!(
+            out.status.success(),
+            "git {} failed in {}: {}",
+            args.join(" "),
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// A temp repo with one commit on `main` (plus a package.json).
+    fn init_repo() -> std::path::PathBuf {
+        let d = temp_dir();
+        git(&d, &["init", "-b", "main"]);
+        git(&d, &["config", "user.email", "test@example.com"]);
+        git(&d, &["config", "user.name", "Update Test"]);
+        std::fs::write(
+            d.join("package.json"),
+            "{\"name\":\"molecule\",\"version\":\"0.1.0\"}",
+        )
+        .unwrap();
+        git(&d, &["add", "."]);
+        git(&d, &["commit", "-m", "initial"]);
+        d
+    }
+
+    #[test]
+    fn classify_path_docs_tests_renderer_engine_migrations_unknown() {
+        assert_eq!(classify_path("README.md"), Component::Docs);
+        assert_eq!(
+            classify_path("docs/schema/01-json-rpc-methods.md"),
+            Component::Docs
+        );
+        assert_eq!(classify_path("rust/tests/foo_tests.rs"), Component::Tests);
+        assert_eq!(classify_path("rust/src/engine.rs"), Component::Engine);
+        assert_eq!(
+            classify_path("rust/src/migrations.rs"),
+            Component::Migrations
+        );
+        assert_eq!(
+            classify_path("rust/migrations/001.sql"),
+            Component::Migrations
+        );
+        assert_eq!(
+            classify_path("src/renderer/pages/Settings.tsx"),
+            Component::Renderer
+        );
+        assert_eq!(classify_path("src/main/bridge.ts"), Component::ElectronMain);
+        assert_eq!(classify_path("src/preload/preload.ts"), Component::Preload);
+        assert_eq!(
+            classify_path("src/shared/ipc.ts"),
+            Component::SharedContracts
+        );
+        assert_eq!(classify_path("Cargo.toml"), Component::EngineDeps);
+        assert_eq!(classify_path("rust/Cargo.lock"), Component::EngineDeps);
+        assert_eq!(classify_path("package.json"), Component::BuildConfig);
+        assert_eq!(classify_path("vite.config.ts"), Component::BuildConfig);
+        assert_eq!(classify_path("random/file.txt"), Component::Unknown);
+        assert_eq!(classify_path(""), Component::Unknown);
+    }
+
+    #[test]
+    fn classify_changed_paths_docs_and_tests_need_no_restart() {
+        let (components, req) =
+            classify_changed_paths(&["README.md".to_string(), "rust/tests/x.rs".to_string()]);
+        assert!(components.contains(&Component::Docs));
+        assert!(components.contains(&Component::Tests));
+        assert!(!req.engine_restart);
+        assert!(!req.electron_restart);
+        assert!(!req.renderer_reload);
+        assert!(!req.migration_required);
+    }
+
+    #[test]
+    fn classify_changed_paths_engine_needs_engine_restart() {
+        let (components, req) = classify_changed_paths(&["rust/src/engine.rs".to_string()]);
+        assert!(components.contains(&Component::Engine));
+        assert!(req.engine_restart);
+        assert!(!req.electron_restart);
+        assert!(!req.migration_required);
+    }
+
+    #[test]
+    fn classify_changed_paths_migrations_need_engine_restart_and_migration() {
+        let (components, req) = classify_changed_paths(&["rust/src/migrations.rs".to_string()]);
+        assert!(components.contains(&Component::Migrations));
+        assert!(req.engine_restart);
+        assert!(req.migration_required);
+    }
+
+    #[test]
+    fn classify_changed_paths_unknown_is_conservative_full_restart() {
+        let (components, req) = classify_changed_paths(&["some/new/file.bin".to_string()]);
+        assert!(components.contains(&Component::Unknown));
+        assert!(req.engine_restart);
+        assert!(req.electron_restart);
+        assert!(req.renderer_reload);
+        assert!(req.migration_required);
+    }
+
+    #[test]
+    fn classify_changed_paths_renderer_only_needs_reload() {
+        let (components, req) =
+            classify_changed_paths(&["src/renderer/pages/Settings.tsx".to_string()]);
+        assert!(components.contains(&Component::Renderer));
+        assert!(!req.engine_restart);
+        assert!(!req.electron_restart);
+        assert!(req.renderer_reload);
+    }
+
+    #[test]
+    fn classify_changed_paths_mixed_engine_and_renderer() {
+        let (components, req) = classify_changed_paths(&[
+            "rust/src/engine.rs".to_string(),
+            "src/renderer/pages/Settings.tsx".to_string(),
+        ]);
+        assert!(components.contains(&Component::Engine));
+        assert!(components.contains(&Component::Renderer));
+        assert!(req.engine_restart);
+        assert!(req.renderer_reload);
+    }
+
+    #[test]
+    fn classify_changed_paths_empty_is_no_restart() {
+        let (components, req) = classify_changed_paths(&[]);
+        assert!(components.is_empty());
+        assert!(!req.engine_restart);
+        assert!(!req.electron_restart);
+        assert!(!req.renderer_reload);
+        assert!(!req.migration_required);
+    }
+
+    #[test]
+    fn build_targets_cover_engine_and_renderer() {
+        let (components, _) = classify_changed_paths(&["rust/src/engine.rs".to_string()]);
+        let targets = build_targets_for(&components);
+        assert_eq!(targets, vec!["cargo".to_string()]);
+        let (components, _) = classify_changed_paths(&["src/renderer/App.tsx".to_string()]);
+        let targets = build_targets_for(&components);
+        assert_eq!(targets, vec!["npm".to_string()]);
+        let (components, _) = classify_changed_paths(&[
+            "rust/src/engine.rs".to_string(),
+            "src/renderer/App.tsx".to_string(),
+        ]);
+        let targets = build_targets_for(&components);
+        assert_eq!(targets, vec!["npm".to_string(), "cargo".to_string()]);
+        let (components, _) = classify_changed_paths(&["README.md".to_string()]);
+        assert!(build_targets_for(&components).is_empty());
+    }
+
+    #[test]
+    fn can_transition_forward_only_and_terminal_blocked() {
+        assert!(can_transition("requested", "fetching"));
+        assert!(can_transition("fetching", "verifying"));
+        assert!(can_transition("verifying", "building"));
+        assert!(can_transition("building", "preflight"));
+        assert!(can_transition("preflight", "maintenance"));
+        assert!(can_transition("maintenance", "migrating"));
+        assert!(can_transition("migrating", "validating"));
+        assert!(can_transition("validating", "promoted"));
+        assert!(can_transition("validating", "rolling_back"));
+        assert!(can_transition("rolling_back", "rolled_back"));
+        // Terminal targets from any non-terminal state.
+        assert!(can_transition("fetching", "failed"));
+        assert!(can_transition("maintenance", "cancelled"));
+        assert!(can_transition("validating", "recovery"));
+        // No skipping, no leaving a terminal state, no self-loops.
+        assert!(!can_transition("requested", "verifying"));
+        assert!(!can_transition("promoted", "failed"));
+        assert!(!can_transition("failed", "requested"));
+        assert!(!can_transition("validating", "validating"));
+        assert!(!can_transition("bogus", "fetching"));
+        assert!(!can_transition("requested", "bogus"));
+    }
+
+    #[test]
+    fn is_terminal_state_covers_all_terminal_stages() {
+        for s in ["promoted", "rolled_back", "recovery", "failed", "cancelled"] {
+            assert!(is_terminal_state(s), "{s} should be terminal");
+        }
+        for s in [
+            "requested",
+            "fetching",
+            "verifying",
+            "building",
+            "preflight",
+            "maintenance",
+            "migrating",
+            "validating",
+            "rolling_back",
+        ] {
+            assert!(!is_terminal_state(s), "{s} should not be terminal");
+        }
+    }
+
+    #[test]
+    fn rollback_decision_accepted_writes_means_recovery() {
+        assert_eq!(
+            rollback_decision(27, 26, true, false, true),
+            RollbackDecision::Recovery
+        );
+        // Even a migration failure cannot restore a backup once
+        // the candidate accepted real writes.
+        assert_eq!(
+            rollback_decision(27, 26, true, true, true),
+            RollbackDecision::Recovery
+        );
+    }
+
+    #[test]
+    fn rollback_decision_migration_failure_restarts_previous() {
+        assert_eq!(
+            rollback_decision(27, 26, false, true, false),
+            RollbackDecision::RestartPrevious
+        );
+    }
+
+    #[test]
+    fn rollback_decision_compatible_schema_restarts_previous() {
+        // Candidate schema <= max the previous release can open.
+        assert_eq!(
+            rollback_decision(26, 26, false, false, false),
+            RollbackDecision::RestartPrevious
+        );
+        assert_eq!(
+            rollback_decision(25, 26, false, false, false),
+            RollbackDecision::RestartPrevious
+        );
+    }
+
+    #[test]
+    fn rollback_decision_incompatible_schema_needs_verified_backup() {
+        assert_eq!(
+            rollback_decision(27, 26, false, false, true),
+            RollbackDecision::RestoreBackupThenRestartPrevious
+        );
+        // No verified backup -> recovery (never claim a rollback
+        // is safe just because the old binary exists).
+        assert_eq!(
+            rollback_decision(27, 26, false, false, false),
+            RollbackDecision::Recovery
+        );
+    }
+
+    #[test]
+    fn validate_tag_accepts_plain_names_and_rejects_tricks() {
+        assert!(validate_tag("v1.2.3").is_ok());
+        assert!(validate_tag("release-2026-12").is_ok());
+        for bad in [
+            "", "../x", "a b", "a/b", "a:b", "a?b", "a*b", "a[b", "a\\b", "-x", ".x", "a..b",
+            "a.lock",
+        ] {
+            assert!(validate_tag(bad).is_err(), "'{bad}' should be rejected");
+        }
+    }
+
+    #[test]
+    fn verify_db_file_accepts_valid_and_rejects_missing_and_corrupt() {
+        // Valid: create a real SQLite file.
+        let d = temp_dir();
+        let path = d.join("test.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO t (v) VALUES ('hello')", [])
+                .unwrap();
+        }
+        assert!(verify_db_file(&path).0);
+        // Missing file.
+        assert!(!verify_db_file(&d.join("nope.db")).0);
+        // Corrupt: not a SQLite file.
+        let corrupt = d.join("corrupt.db");
+        std::fs::write(&corrupt, b"this is not a sqlite database at all").unwrap();
+        assert!(!verify_db_file(&corrupt).0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_helpers_current_commit_clean_tree_fast_forward_and_changed_paths() {
+        let repo = init_repo();
+        let head = current_commit(&repo).unwrap();
+        assert_eq!(head.len(), 40);
+        assert!(is_clean_tree(&repo).unwrap());
+        // A second commit on main: fast-forward from head.
+        let _ = std::fs::create_dir_all(repo.join("rust"));
+        std::fs::write(repo.join("rust").join("x.rs"), "fn main() {}").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "second"]);
+        let head2 = current_commit(&repo).unwrap();
+        assert_ne!(head, head2);
+        assert!(is_fast_forward(&repo, &head, &head2).unwrap());
+        assert!(!is_fast_forward(&repo, &head2, &head).unwrap());
+        let paths = changed_paths(&repo, &head, &head2).unwrap();
+        assert!(paths.contains(&"rust/x.rs".to_string()));
+        // Dirty tree.
+        std::fs::write(repo.join("package.json"), "{\"version\":\"9.9.9\"}").unwrap();
+        assert!(!is_clean_tree(&repo).unwrap());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn git_helpers_resolve_tag_and_reject_non_canonical_remote() {
+        let repo = init_repo();
+        let head = current_commit(&repo).unwrap();
+        git(&repo, &["tag", "v1.2.3"]);
+        assert_eq!(resolve_tag(&repo, "v1.2.3").unwrap(), head);
+        assert!(resolve_tag(&repo, "nope").is_err());
+        // A non-canonical remote is rejected.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/other/fork.git",
+            ],
+        );
+        assert!(verify_remote(&repo).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn git_helpers_fetch_and_ls_remote_from_local_bare_origin() {
+        // A local bare repo as `origin` (offline): the fetch +
+        // ls-remote path works end to end.
+        let src = init_repo();
+        let bare = temp_dir().join("origin.git");
+        git(
+            &src,
+            &[
+                "clone",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let clone = temp_dir().join("clone");
+        git(
+            &src,
+            &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+        git(&clone, &["config", "user.email", "test@example.com"]);
+        git(&clone, &["config", "user.name", "Update Test"]);
+        let current = current_commit(&clone).unwrap();
+        // Advance the bare origin: commit on the source, push.
+        // (`init_repo` never added an origin, so point the source
+        // at the bare repo first.)
+        git(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(src.join("README.md"), "# New\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-m", "advance origin"]);
+        git(&src, &["push", "origin", "main"]);
+        let candidate = ls_remote_candidate(&clone).unwrap();
+        assert_ne!(candidate, current);
+        let fetched = fetch_candidate(&clone).unwrap();
+        assert_eq!(fetched, candidate);
+        assert!(is_fast_forward(&clone, &current, &candidate).unwrap());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn candidate_version_reads_from_git_show() {
+        let repo = init_repo();
+        let head = current_commit(&repo).unwrap();
+        assert_eq!(candidate_version(&repo, &head).unwrap(), "0.1.0");
+        // A commit without a package.json fails.
+        let empty = temp_dir();
+        git(&empty, &["init", "-b", "main"]);
+        git(&empty, &["config", "user.email", "test@example.com"]);
+        git(&empty, &["config", "user.name", "Update Test"]);
+        git(&empty, &["commit", "--allow-empty", "-m", "empty"]);
+        let head2 = current_commit(&empty).unwrap();
+        assert!(candidate_version(&empty, &head2).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+}

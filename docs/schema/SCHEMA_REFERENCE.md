@@ -15,10 +15,10 @@ counting the code, not by copying a doc.
 
 | File | Area | Contents |
 |---|---|---|
-| `01-json-rpc-methods.md` | JSON-RPC API | Full 421-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
+| `01-json-rpc-methods.md` | JSON-RPC API | Full 430-method inventory, envelope, auth model, detailed shapes for auth/relay/workflow/events/search |
 | `02-events-kafka.md` | Events & Kafka | 22-field envelope, 424-type registry (full list), 20 topics, 549-entry catalogue, outbox/DLQ, ECA |
 | `03-relay-facts-checks.md` | Relay, facts, checks | 38 relay methods, 19 checks methods, 9 TextFSM templates, 2 check packs, three-layer facts contract (as implemented in #13), fortios platform (v0, EXPERIMENTAL) |
-| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 53 permissions, role grants |
+| `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24, 122 tables at v24, 54 permissions, role grants |
 | `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 21 workflow methods, Rust-owned catalogue (Phase 1), reconciliation (Phase 2 W7) |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 
@@ -26,8 +26,8 @@ counting the code, not by copying a doc.
 
 | Area | Count | How verified |
 |---|---|---|
-| JSON-RPC methods | **421** | Two independent counts at the pre-W7 HEAD: `is_known_method` literals (handlers.rs:196–631) and `dispatch` arms (handlers.rs:633–1358; 398 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`). W7 amendment (2026-12-06): re-counted at the W7 HEAD — **421** distinct names in `is_known_method` (`workflow.` 17 → 21). The line spans above predate W7 (full refresh is W11). |
-| Method namespaces | **19** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 21, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
+| JSON-RPC methods | **430** | Two independent counts at the pre-W7 HEAD: `is_known_method` literals (handlers.rs:196–631) and `dispatch` arms (handlers.rs:633–1358; 398 single arms + 1 grouped arm routing 19 methods to `checks::dispatch`). W7 amendment (2026-12-06): re-counted at the W7 HEAD — **421** distinct names in `is_known_method` (`workflow.` 17 → 21). #35 amendment (2026-12-06): re-counted at the #35 HEAD — **430** distinct names in `is_known_method` (new `update.` namespace, 9 methods). `app.updateRun` is main-process-only, not an engine method. The line spans above predate W7 (full refresh is W11). |
+| Method namespaces | **20** | `itsm.` 173, `intel.` 45, `relay.` 38, `aaa.` 35, `integration.` 30, `workflow.` 21, `events.` 14, `search.` 12, `auth.` 11, `checks.` 10, `textfsm.` 9, `users.` 7, `update.` 9, `roles.` 4, `sessions.` 3, `app.` 2, `audit.` 2, `policies.` 2, `settings.` 2, `health.` 1. No `kafka.*`, `admin.*`, or `molecule.*` method namespace exists |
 | Event envelope fields | **22** | events.rs; all v1, `schema_id = <type>/v1` |
 | Event registry types | **424** | 424 `INSERT INTO event_schemas` lines, 424 unique names, 0 duplicates. Split: v7 141, v9 3, v15 4, v16 20, v17 181, v18 58, v19 16, v20 1. 213 emitted / 211 registered-not-yet-emitted |
 | Kafka topics | **20** | For registered events (28 distinct topics named in the catalogue incl. 8 proposed-only). `topic_for()` returns `None` for all §5 families |
@@ -35,10 +35,10 @@ counting the code, not by copying a doc.
 | Relay methods | **38** | health 1, job 4, group 7, node 5, hostkey 3, evidence 4, endpoint 5, device 7, platform 2 |
 | Checks methods | **19** | `checks.pack.*` 7, `checks.precheck.run` + `checks.run.*` 2, `textfsm.template.*` 8, `textfsm.coverage` 1 |
 | TextFSM templates (built-in) | **9** | ios-xe: show_version, show_inventory, show_ip_interface_brief, passwords; eos: show_version, show_inventory, show_ip_interface_brief; fortios (v21): get_system_status, get_system_interface; + 2 seeded packs (`pack_password-encryption`, 4 pre + 3 post checks; `pack_fortios-device-health`, 5 pre + 2 post checks) |
-| Migrations | **24 entries** (v1–v22 + v24; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static; `latest_version()` = 24; fresh-DB test applies exactly [1…22, 24] |
-| Tables at v24 | **122** | 121 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`) |
-| RBAC permissions | **52** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 52 literals |
-| Built-in roles | Admin **53** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
+| Migrations | **27 entries** (v1–v22 + v24–v27; v23 reserved for issue #9, no v23 migration) | `MIGRATIONS` static; `latest_version()` = 27; fresh-DB test applies exactly [1…22, 24…27]. #35 amendment (2026-12-06): v25–v26 (W8, workflow events) and v27 (#35, `update_operations` + `update:admin` grant) added; the per-migration detail in `04-migrations-rbac.md` is W11's work. |
+| Tables at v24 | **122** | 121 `CREATE TABLE`s + runner-owned `schema_migrations`, + 1 FTS5 virtual table (`search_documents_fts`). (Table count at v27 not re-counted — W11.) |
+| RBAC permissions | **54** | `ALL_PERMISSIONS` (engine.rs:31–86), exactly 54 literals. #35 amendment (2026-12-06): `update:admin` added (Admin-only); the prior count of 52 in this row was already stale (the file row said 53). |
+| Built-in roles | Admin **54** (all, by reference) / Operator **27** / Read-Only **15** / Approver **10** | Counted from `BUILTIN_ROLES` (see Discrepancies C-1: `01-*.md` says 29/16 — wrong) |
 | Seed workflows | **9** | Migration v16, all v1, enabled; see `05-workflow.md` for verbatim definitions |
 | Workflow RPC methods | **21** | handlers.rs dispatch (17 pre-W7 + `workflow.reconcile`, `workflow.resume_compensation`, `workflow.releaseRelaySlot`, `workflow.abandon_compensation`) |
 | Config files | **22** | 20 strict config files + 2 config docs, + 20 script/harness files |
@@ -166,9 +166,10 @@ fixed (including the Operator enumeration, which now lists all 27 grants
 with `device:backup:read` added).
 
 **C-2 — Stale totals in README and docs.** README "358 total" (lines
-2003/2070) is a historical Step 14 count; current is 421 (README line 12 says
+2003/2070) is a historical Step 14 count; current is 430 (README line 12 says
 415 — the 2026-12-03 Step 17 status line, not yet refreshed; Phase 2 W7 adds
-4 workflow methods to the 417 verified at the pre-W7 HEAD). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
+4 workflow methods to the 417 verified at the pre-W7 HEAD; #35 adds 9
+`update.*` methods to the 421 verified at the W7 HEAD). Event catalogue doc §18 says 349/502/17 topics/156 emitted; true
 figures are 424/549/20/213. Step 15 ground truth (358 methods,
 `relay.job.submit` refuses) is stale at HEAD.
 

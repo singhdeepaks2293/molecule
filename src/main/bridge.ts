@@ -42,6 +42,7 @@ import {
   type UserSummary,
 } from "../shared/ipc";
 import { RotatingLog } from "./log-rotation";
+import { releaseDirs, runUpdate } from "./update-supervisor";
 
 export const INSTANCE_ID = `local-${randomUUID().slice(0, 8)}`;
 export const APP_VERSION = "0.2.0-phase-c";
@@ -146,6 +147,13 @@ let heartbeatInFlight = false;
  */
 let maintenanceToken: Buffer | null = null;
 
+/** The current per-launch maintenance token (hex) for the
+ *  self-update supervisor's engine RPCs (actor `system:update`).
+ *  Never logged, persisted, or returned to the renderer. */
+export function getMaintenanceTokenHex(): string | null {
+  return maintenanceToken ? maintenanceToken.toString("hex") : null;
+}
+
 function startHeartbeat(): void {
   stopHeartbeat();
   heartbeatTimer = setInterval(() => {
@@ -204,7 +212,7 @@ function maintenanceLogLine(line: string): void {
   engineLogLine(`[maintenance] ${line}`);
 }
 
-function startMaintenanceTick(): void {
+export function startMaintenanceTick(): void {
   stopMaintenanceTick();
   maintenanceTimer = setInterval(() => {
     if (maintenanceInFlight || engineState.status !== "ready" || !child || !maintenanceToken) return;
@@ -225,7 +233,7 @@ function startMaintenanceTick(): void {
   maintenanceTimer.unref?.();
 }
 
-function stopMaintenanceTick(): void {
+export function stopMaintenanceTick(): void {
   if (maintenanceTimer !== null) {
     clearInterval(maintenanceTimer);
     maintenanceTimer = null;
@@ -286,6 +294,19 @@ function setState(status: EngineState["status"], detail: string): void {
 function resolveEnginePath(): string | null {
   const override = process.env.MOLECULE_ENGINE_PATH;
   if (override && existsSync(override)) return override;
+  // Self-update #35 (Q6): after a self-update promotes a release,
+  // the active release lives in `<dataDir>/releases/current` — its
+  // engine binary wins over the repo/packaged one, so the next
+  // start runs the promoted release. (On the first update there is
+  // no `current` yet and the repo/packaged binary is used.)
+  const currentEngine = path.join(
+    releaseDirs(dataDir()).current,
+    "rust",
+    "target",
+    "release",
+    "molecule-engine",
+  );
+  if (existsSync(currentEngine)) return currentEngine;
   const candidates = [
     // Production: copied next to the built main process (dist/engine/).
     path.join(__dirname, "..", "engine", "molecule-engine"),
@@ -300,7 +321,7 @@ function resolveEnginePath(): string | null {
   return null;
 }
 
-function dataDir(): string {
+export function dataDir(): string {
   return (
     process.env.MOLECULE_DATA_DIR || app.getPath("userData")
   );
@@ -364,7 +385,7 @@ function handleEngineLine(line: string): void {
   call.resolve(ok(result ?? null));
 }
 
-function spawnEngine(): ChildProcessWithoutNullStreams | null {
+function spawnEngine(extraEnv: Record<string, string> = {}): ChildProcessWithoutNullStreams | null {
   const binary = resolveEnginePath();
   if (!binary) {
     setState("missing", ENGINE_MISSING_MESSAGE);
@@ -380,6 +401,11 @@ function spawnEngine(): ChildProcessWithoutNullStreams | null {
     env: {
       ...process.env,
       MOLECULE_DATA_DIR: dataDir(),
+      // Self-update #35 (Q2): the supervisor passes
+      // `MOLECULE_START_MAINTENANCE=1` when it spawns a candidate
+      // (or rollback-restarted) engine that must not accept work
+      // until it is promoted.
+      ...extraEnv,
     },
   });
   // Hand the token to the child over fd 3, then close the write end
@@ -461,12 +487,12 @@ async function handleCrash(detail: string): Promise<void> {
 }
 
 /** Start the engine (no-op in design preview, where no engine exists). */
-export async function startEngine(): Promise<boolean> {
+export async function startEngine(extraEnv: Record<string, string> = {}): Promise<boolean> {
   if (DESIGN_PREVIEW) return false;
   if (child) return engineState.status === "ready";
   if (engineState.status === "starting") return false;
   setState("starting", "Starting the AAA engine…");
-  child = spawnEngine();
+  child = spawnEngine(extraEnv);
   if (!child) return false;
   // Health check: app.ping within the 5 s startup budget.
   const ping = await callEngineRaw("app.ping", undefined, ENGINE_START_TIMEOUT_MS);
@@ -570,6 +596,26 @@ async function callEngine(
     return fail("AUTH_SERVICE_UNAVAILABLE", engineState.detail);
   }
   return callEngineRaw(method, params, REQUEST_TIMEOUT_MS);
+}
+
+/** Self-update #35: the supervisor's RPC channel. Unlike
+ *  `callEngine` it does not require the engine state to be
+ *  `ready` — the supervisor manages the lifecycle explicitly
+ *  (it calls `update.prepare` on the old engine, `update.health`
+ *  on the new engine while it is starting, and
+ *  `update.record_outcome` on whichever engine is current). It
+ *  still requires a live child process; with none, it fails
+ *  honestly instead of hanging. */
+export async function callEngineDirect(
+  method: string,
+  params: Record<string, unknown> | undefined,
+  timeoutMs: number,
+): Promise<ApiResult<unknown>> {
+  if (DESIGN_PREVIEW) return previewResult(method);
+  if (!child) {
+    return fail("AUTH_SERVICE_UNAVAILABLE", engineState.detail);
+  }
+  return callEngineRaw(method, params, timeoutMs);
 }
 
 /** Honest stub answers for design-preview mode only: no engine is
@@ -809,6 +855,50 @@ export async function handleMethod(
       return getStatus();
     case "app.restartEngine":
       return restartEngine();
+    case "app.updateRun": {
+      // Self-update #35 (Q7): the supervisor run. Admin-only —
+      // verify the caller's session holds `update:admin` before
+      // starting (the engine RPCs the supervisor drives enforce
+      // it again, via the per-launch maintenance token). The
+      // supervisor itself is not verified end to end here (its
+      // clone → build → handover → restart → health → promote flow
+      // needs a live Fedora host run); `update.check` /
+      // `update.prepare` / `update.status` are the safe on-demand
+      // entry points and work without starting a run.
+      if (DESIGN_PREVIEW) {
+        return fail(
+          "AUTH_SERVICE_UNAVAILABLE",
+          "Self-update is unavailable in design preview mode (no backend).",
+        );
+      }
+      const sessionId = typeof params?.sessionId === "string" ? params.sessionId : "";
+      if (!sessionId) {
+        return fail("PERMISSION_DENIED", "A signed-in Admin session is required to run a self-update.");
+      }
+      const me = await callEngine("auth.me", { sessionId });
+      if (!me.ok || !me.data || typeof me.data !== "object") {
+        return fail("PERMISSION_DENIED", "A signed-in Admin session is required to run a self-update.");
+      }
+      const permissions = (me.data as { permissions?: unknown }).permissions;
+      if (!Array.isArray(permissions) || !permissions.includes("update:admin")) {
+        return fail("PERMISSION_DENIED", "Only an Admin (update:admin) can run a self-update.");
+      }
+      return runUpdate(
+        {
+          getMaintenanceTokenHex,
+          stopMaintenanceTick,
+          startMaintenanceTick,
+          stopEngine,
+          startEngine,
+          callEngineDirect,
+          dataDir,
+        },
+        {
+          tag: typeof params?.tag === "string" ? params.tag : undefined,
+          operationId: typeof params?.operationId === "string" ? params.operationId : undefined,
+        },
+      );
+    }
     case "policies.getAuth": {
       if (DESIGN_PREVIEW) return previewResult(method);
       const res = await callEngine(method, params);

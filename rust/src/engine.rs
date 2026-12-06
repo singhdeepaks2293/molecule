@@ -8,7 +8,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -75,6 +78,12 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     // permission — it authenticates with the per-launch token
     // (OD-18) as actor `system:maintenance`.
     "workflow:recover",
+    // Self-update (issue #35, Q7): `update.*` — Admin only (Admin
+    // holds ALL_PERMISSIONS; no other built-in role lists it). The
+    // Electron-main update supervisor authenticates with the
+    // per-launch maintenance token instead of a session (same
+    // pattern as the W6 tick), as actor `system:update`.
+    "update:admin",
     "search:admin",
     "integration:admin",
     "itsm.sync:manage",
@@ -311,6 +320,18 @@ pub struct Engine {
     /// can call `workflow.recover`. Set once by `main` via
     /// `set_maintenance_token`, before the request loop starts.
     pub maintenance_token: Option<Zeroizing<[u8; 32]>>,
+    /// Self-update (issue #35, Q2): maintenance mode. While set,
+    /// the engine refuses NEW workflow executions (`workflow.start`
+    /// → `MAINTENANCE_MODE`) and any other work that could create
+    /// a new ownership claim, so the update supervisor can drain
+    /// and hand ownership over. Existing (resumable) work is
+    /// unaffected. Set by `update.begin_maintenance` (or at startup
+    /// via `MOLECULE_START_MAINTENANCE=1`, which the supervisor
+    /// passes when it spawns a candidate engine that must not
+    /// accept work until it is promoted); cleared by
+    /// `update.record_outcome`. Process-lifetime only — a restart
+    /// clears it unless the supervisor passes the env var again.
+    pub maintenance_mode: AtomicBool,
     /// Highest schema-migration version applied to this database.
     pub schema_version: u32,
     /// Versions newly applied by this startup's migration run (empty on a
@@ -452,11 +473,33 @@ impl Engine {
             // W6 (OD-18): no token until `main` reads fd 3 (or the
             // engine was started without it — manual launch, tests).
             maintenance_token: None,
+            // Self-update (issue #35, Q2): a candidate engine is
+            // spawned in maintenance mode by the supervisor
+            // (`MOLECULE_START_MAINTENANCE=1`) so it cannot accept
+            // new work until it is promoted; a normal launch starts
+            // with maintenance mode off.
+            maintenance_mode: AtomicBool::new(
+                std::env::var("MOLECULE_START_MAINTENANCE")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
+            ),
             schema_version,
             migrations_applied,
             relay: Mutex::new(crate::relay::RelaySupervisor::new()),
             dummy_hash,
         })
+    }
+
+    /// Self-update (issue #35, Q2): enter or leave maintenance
+    /// mode. Called by `update.begin_maintenance` /
+    /// `update.record_outcome`. Process-lifetime only.
+    pub fn set_maintenance_mode(&self, on: bool) {
+        self.maintenance_mode.store(on, Ordering::SeqCst);
+    }
+
+    /// Self-update (issue #35, Q2): whether maintenance mode is on.
+    pub fn is_maintenance_mode(&self) -> bool {
+        self.maintenance_mode.load(Ordering::SeqCst)
     }
 
     /// Set the per-launch maintenance token (Automation Studio

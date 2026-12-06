@@ -27,6 +27,7 @@ mod migrations;
 mod relay;
 mod search;
 mod secret_scan;
+mod update;
 mod workflow;
 
 use std::{
@@ -146,6 +147,35 @@ fn handle_line(engine: &engine::Engine, line: &str) -> Value {
 }
 
 fn main() {
+    // Self-update #35 (Q3/Q6): `--verify-db <path>` verifies a
+    // SQLite backup file (open read-only, integrity + foreign-key
+    // checks) and exits — the supervisor uses it to verify the
+    // pre-migration backup before the new engine is allowed to
+    // migrate, and to confirm a backup is restorable before a
+    // schema-aware rollback restores it. Runs before the engine
+    // opens (no DB, no stdio channel); stdout carries exactly one
+    // line (`ok` or `fail: <reason>`) so the supervisor can parse
+    // it, and the exit code is 0 / 1.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--verify-db") {
+            let Some(path) = args.get(pos + 1) else {
+                eprintln!("molecule-engine: --verify-db requires a path");
+                std::process::exit(2);
+            };
+            match crate::update::verify_db_file(std::path::Path::new(path)) {
+                (true, _) => {
+                    println!("ok");
+                    std::process::exit(0);
+                }
+                (false, detail) => {
+                    println!("fail: {detail}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(std::env::var("MOLECULE_LOG").unwrap_or_else(|_| "info".to_string()))

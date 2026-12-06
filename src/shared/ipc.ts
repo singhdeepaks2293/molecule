@@ -54,6 +54,10 @@ export type ErrorCode =
   | "LATE_RECONCILIATION_REFUSED_TERMINAL"
   | "COMPENSATION_BLOCKED_NEEDS_INTERVENTION"
   | "COMPENSATION_NOT_RESUMABLE"
+  /** The engine is in maintenance mode (a self-update is in
+   *  progress) and refuses NEW workflow executions until the update
+   *  is promoted, rolled back, or cancelled (#35). */
+  | "MAINTENANCE_MODE"
   | "UNKNOWN";
 
 export interface ApiError {
@@ -1022,6 +1026,25 @@ export type MoleculeMethod =
   | "workflow.resume_compensation"
   | "workflow.releaseRelaySlot"
   | "workflow.abandon_compensation"
+  // Self-update #35 — staged self-update with exclusive engine
+  // handover and rollback. All `update.*` methods are Admin-only
+  // (`update:admin`); the supervisor also calls them with the
+  // per-launch maintenance token (actor `system:update`).
+  // `app.updateRun` is the Electron-main supervisor entry point:
+  // it drives the whole update (prepare → build in `staged` →
+  // handover → restart → health → promote/rollback) and is only
+  // callable from the main process's own IPC handler, never
+  // directly from the renderer.
+  | "update.check"
+  | "update.prepare"
+  | "update.status"
+  | "update.set_stage"
+  | "update.begin_maintenance"
+  | "update.handover"
+  | "update.health"
+  | "update.rollback_decision"
+  | "update.record_outcome"
+  | "app.updateRun"
   // ITSM Step 16 — local Relay (migration v18). 37 methods,
   // additive under apiVersion "1". Permissions per the migration
   // v18 grants (authoritative; Relay Design §6.2 as built):
@@ -1097,6 +1120,114 @@ export type MoleculeMethod =
   | "textfsm.template.testParse"
   | "textfsm.coverage";
 
+// ---------------------------------------------------------------------------
+// Self-update #35 — staged self-update with exclusive engine handover
+// and rollback (rust/src/update.rs). All `update.*` methods are
+// Admin-only (`update:admin`); the supervisor also calls them with
+// the per-launch maintenance token (actor `system:update`).
+// ---------------------------------------------------------------------------
+
+/** `update.check` — lightweight availability check (on-demand
+ *  only; no background auto-check). `checked: false` means the
+ *  remote could not be reached (the UI shows "couldn't check"). */
+export interface UpdateCheckResult {
+  checked: boolean;
+  available: boolean;
+  currentCommit?: string;
+  candidateCommit?: string;
+  reason?: string;
+}
+
+/** The release manifest (Q5): component-aware restart
+ *  classification for a candidate. Docs/tests = no restart,
+ *  engine = engine restart, unknown = conservative full restart. */
+export interface ReleaseManifest {
+  version: string;
+  commit: string;
+  previousCommit: string;
+  components: string[];
+  buildTargets: string[];
+  engineRestart: boolean;
+  electronRestart: boolean;
+  rendererReload: boolean;
+  migrationRequired: boolean;
+  minCompatibleSchema: number;
+  maxRollbackSchema: number;
+  longStartup: boolean;
+}
+
+/** One row of `update_operations` (migration v27), as returned by
+ *  `update.status` / `update.prepare` / `update.set_stage` /
+ *  `update.begin_maintenance` / `update.record_outcome`. */
+export interface UpdateOperation {
+  operationId: string;
+  state: string;
+  requestedBy: string;
+  requestedAt: string;
+  remoteUrl: string;
+  branch: string;
+  previousCommit: string | null;
+  candidateCommit: string | null;
+  tag: string | null;
+  verificationResult: unknown;
+  buildResult: unknown;
+  preflightResult: unknown;
+  migrationResult: unknown;
+  handoverResult: unknown;
+  healthResult: unknown;
+  activationResult: unknown;
+  failureReason: string | null;
+  manifest: ReleaseManifest | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `update.prepare` — when an update is available the manifest +
+ *  changed paths are returned; when already up to date the
+ *  current/candidate commits are returned instead. */
+export type UpdatePrepareResult =
+  | { available: true; operation: UpdateOperation; manifest: ReleaseManifest; changedPaths: string[] }
+  | { available: false; operation: UpdateOperation; currentCommit: string; candidateCommit: string };
+
+/** One layer of the `update.health` report (Q6). */
+export interface UpdateHealthLayer {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+/** `update.health` — the layered health report (process →
+ *  protocol → version → DB → ownership → recovery → application). */
+export interface UpdateHealthResult {
+  passed: boolean;
+  layers: UpdateHealthLayer[];
+  schemaVersion: number;
+  appVersion: string;
+}
+
+/** The schema-aware rollback decision (Q6). */
+export type RollbackDecision =
+  | "restart_previous"
+  | "restore_backup_then_restart_previous"
+  | "recovery";
+
+/** `update.rollback_decision` — the pure decision + its inputs. */
+export interface UpdateRollbackDecisionResult {
+  decision: RollbackDecision;
+  candidateSchema: number;
+  maxRollbackSchema: number;
+  candidateAcceptedWrites: boolean;
+  migrationFailed: boolean;
+  verifiedBackupAvailable: boolean;
+}
+
+/** `app.updateRun` — the supervisor run's terminal outcome. */
+export interface UpdateRunResult {
+  outcome: "promoted" | "rolled_back" | "recovery" | "failed" | "cancelled";
+  operation: UpdateOperation;
+  detail?: string;
+}
+
 /** Raw bridge contract (preload ↔ main). Methods that need a session
  *  take it explicitly in the request object; the renderer-side wrapper
  *  in `src/renderer/lib/api.ts` injects the in-memory session id so
@@ -1104,6 +1235,22 @@ export type MoleculeMethod =
 export interface MoleculeApi {
   getStatus(): Promise<ApiResult<AppStatus>>;
   restartEngine(): Promise<ApiResult<null>>;
+  // Self-update #35 (Admin-only; the engine enforces `update:admin`).
+  updateCheck(req: { sessionId: string; repoDir?: string }): Promise<ApiResult<UpdateCheckResult>>;
+  updatePrepare(req: { sessionId: string; repoDir?: string; tag?: string }): Promise<ApiResult<UpdatePrepareResult>>;
+  updateStatus(req: { sessionId: string; operationId?: string }): Promise<ApiResult<{ operation: UpdateOperation | null }>>;
+  updateSetStage(req: { sessionId: string; operationId: string; stage: string; result?: unknown }): Promise<ApiResult<{ operation: UpdateOperation }>>;
+  updateBeginMaintenance(req: { sessionId: string; operationId: string }): Promise<ApiResult<{ operation: UpdateOperation; maintenance: boolean }>>;
+  updateHandover(req: { sessionId: string; operationId: string }): Promise<ApiResult<{ released: boolean; runningNodes: number; releasedInstances: number; reason?: string }>>;
+  updateHealth(req: { sessionId: string; operationId?: string; expectedCommit?: string; expectedSchema?: number; repoDir?: string }): Promise<ApiResult<UpdateHealthResult>>;
+  updateRollbackDecision(req: { sessionId: string; candidateSchema: number; maxRollbackSchema: number; candidateAcceptedWrites?: boolean; migrationFailed?: boolean; verifiedBackupAvailable?: boolean }): Promise<ApiResult<UpdateRollbackDecisionResult>>;
+  updateRecordOutcome(req: { sessionId: string; operationId: string; outcome: string; failureReason?: string }): Promise<ApiResult<{ operation: UpdateOperation }>>;
+  /** The supervisor run (main process only): drives the whole
+   *  update (prepare → build in `staged` → handover → restart →
+   *  health → promote/rollback). Pass `operationId` to reuse an
+   *  operation the renderer already prepared (to show the
+   *  classification); otherwise the supervisor prepares fresh. */
+  updateRun(req: { sessionId: string; tag?: string; operationId?: string }): Promise<ApiResult<UpdateRunResult>>;
   login(req: LoginRequest): Promise<ApiResult<LoginResponse>>;
   mfaChallenge(req: MfaChallengeRequest): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
