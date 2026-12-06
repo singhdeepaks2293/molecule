@@ -1,0 +1,72 @@
+# Molecule trusted helper image (issue #35 Phase 2, plan D1 correction 3)
+#
+# Minimal operator-installed image for one-off containers: backup,
+# schema read, rollback decision, restore, verify. It is built from
+# this repo's engine CLI modes at sidecar build time, bundled into the
+# sidecar image as /opt/helper.tar (see Dockerfile.updater), loaded by
+# the sidecar/adoption via the Docker API, and pinned by exact image
+# ID in the journal. Candidate-image containers are NEVER created as
+# one-offs; this helper is the only one-off executor, so candidate
+# code never touches live data before it starts as the gated app.
+#
+# This standalone Dockerfile exists for inspection/testing. The
+# authoritative helper is the tar bundled in Dockerfile.updater —
+# adoption records the ID returned when that tar is loaded, whatever
+# this file would build today.
+#
+# Usage contract (enforced by the sidecar, documented here):
+#   network_mode: none, read_only rootfs, cap_drop: [ALL],
+#   no-new-privileges, no published ports, removed after use,
+#   narrow mounts only (data RO except restore RW; backups own-file
+#   RW for backup, RO for restore; never keys/journal/control/socket).
+#   docker run --rm --network none --read-only --cap-drop ALL \
+#     --security-opt no-new-privileges \
+#     -v molecule-data:/data:ro -v molecule-updater-backups:/backups \
+#     <helper-image-id> --backup-db /data/molecule.db /backups/backup-<op>.db
+#   Restore overrides the entrypoint:
+#     --entrypoint node <helper-image-id> /opt/molecule-helper/restore.mjs \
+#       --backup /backups/backup-<op>.db --data-dir /data \
+#       --expected-sha256 <journal hash>
+#
+# Non-root: runs as the engine UID (10002) in group molecule-rpc
+# (10003), so files it writes (backup artifacts, restored DB) are
+# engine-owned by construction. It cannot chown; a data volume not
+# writable by 10002 fails honestly (adoption migrates ownership).
+
+# --- Engine build -----------------------------------------------------------
+FROM rust:1-bookworm AS engine-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libssl-dev libsecret-1-dev libdbus-1-dev \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY rust ./rust
+RUN cargo build --release --locked --manifest-path rust/Cargo.toml \
+  && cp rust/target/release/molecule-engine /usr/local/bin/molecule-engine
+
+# --- Helper runtime ---------------------------------------------------------
+FROM node:24-bookworm-slim AS helper
+ARG MOLECULE_COMMIT=""
+LABEL org.opencontainers.image.title="molecule-helper" \
+      org.opencontainers.image.revision="${MOLECULE_COMMIT}" \
+      molecule.role="trusted-helper"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates sqlite3 libsecret-1-0 libdbus-1-3 \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd -g 10003 molecule-rpc \
+  && useradd -u 10002 -g 10003 -M -s /usr/sbin/nologin molecule-engine \
+  && mkdir -p /opt/molecule-helper /data /backups \
+  && chown 10002:10003 /data /backups
+COPY --from=engine-build /usr/local/bin/molecule-engine /usr/local/bin/molecule-engine
+COPY scripts/adopt/helper-restore.mjs /opt/molecule-helper/restore.mjs
+# Sidecar contract path for the restore one-off (scripts/updater/restore.mjs).
+COPY scripts/updater/restore.mjs /opt/updater/restore.mjs
+COPY scripts/updater/backup-fallback.mjs /opt/updater/backup-fallback.mjs
+# Fail the build if the engine binary cannot load its libraries here.
+RUN set -eu; \
+  if ldd /usr/local/bin/molecule-engine | grep -q "not found"; then \
+    ldd /usr/local/bin/molecule-engine; echo "missing shared libraries" >&2; exit 1; \
+  fi; \
+  sqlite3 --version; node --version
+USER 10002:10003
+WORKDIR /opt/molecule-helper
+ENTRYPOINT ["/usr/local/bin/molecule-engine"]

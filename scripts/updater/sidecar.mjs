@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+// Molecule updater sidecar (issue #35 Phase 2, plan D1-D6).
+// Node stdlib only. Internal-network HTTP endpoint only; no published
+// port. The only component with the Docker socket mounted.
+//
+// Endpoints (internal network):
+//   POST /approval {operationId, candidateCommit, sessionToken}
+//   POST /run {operationId}            idempotent acceptance
+//   GET  /status
+//   POST /operator/reconcile-clear {acknowledge, operationId, operationState}
+//   POST /operator/acknowledge-breach {imageId}
+//   POST /operator/adopt {...}         adoption primitives (D10 agent drives)
+//   POST /operator/rotate-keys {}
+//   POST /operator/recover-bundle {bundleText, passphrase}
+// Adoption functions are also exported from lib/adoption.mjs.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadConfig, journalFile, sequenceFile } from './lib/config.mjs';
+import { Journal, JournalError } from './lib/journal.mjs';
+import { KeyMaterial } from './lib/keybundle.mjs';
+import { GateManager, MARKER_FILE } from './lib/attestation.mjs';
+import { DockerClient } from './lib/docker.mjs';
+import { ComposeDriver } from './lib/compose.mjs';
+import { EngineRpc, SequenceStore } from './lib/engine-rpc.mjs';
+import { ApprovalStore } from './lib/approval.mjs';
+import { Retention } from './lib/retention.mjs';
+import { UpdateOrchestrator } from './lib/orchestrator.mjs';
+import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle } from './lib/adoption.mjs';
+import { reconcileDecision } from './lib/reconcile.mjs';
+import { nowISO } from './lib/canonical.mjs';
+
+export function buildSidecar(cfg, overrides = {}) {
+  const journal = overrides.journal || new Journal(journalFile(cfg));
+  let journalError = null;
+  try { journal.load(); } catch (e) { journalError = e; }
+  const adoption = readAdoption(cfg);
+  const marker = readMarker(cfg.controlDir);
+  const keys = overrides.keys ||
+    (KeyMaterial.existsIn(cfg.keysDir) ? KeyMaterial.loadFrom(cfg.keysDir) : null);
+  const identity = adoption ? {
+    deploymentId: adoption.deploymentId,
+    adoptionRecordHash: adoption.adoptionRecordHash,
+    controlVolumeId: adoption.controlVolumeId,
+  } : null;
+  const docker = overrides.docker || new DockerClient({ socketPath: cfg.dockerSocket });
+  const compose = overrides.compose || new ComposeDriver({
+    projectName: cfg.projectName, projectDirectory: cfg.projectDirectory,
+    composeFiles: cfg.composeFiles, envFiles: cfg.envFiles,
+    profiles: cfg.profiles, dockerBin: cfg.dockerBin, service: cfg.service,
+  });
+  const engine = overrides.engine || new EngineRpc({
+    socketPath: cfg.rpcSocket, expectedUid: cfg.expectedEngineUid, keys,
+    sequenceStore: new SequenceStore(sequenceFile(cfg)),
+    pythonBin: cfg.pythonBin, env: cfg.env,
+  });
+  const gate = (keys && identity) ? new GateManager({
+    journal, keys, controlDir: cfg.controlDir, identity,
+  }) : null;
+  const approvals = keys ? new ApprovalStore({ journal, keys }) : null;
+  const retention = new Retention({ journal, docker });
+  const orchestrator = (gate && approvals) ? new UpdateOrchestrator({
+    cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
+    identity, adoption,
+  }) : null;
+  return {
+    cfg, journal, journalError, adoption, marker, keys, identity,
+    docker, compose, engine, gate, approvals, retention, orchestrator,
+    reconciled: false, needsOperator: false, reconcileReport: null,
+  };
+}
+
+// Startup reconciliation (D6): verify journal chain, compare
+// attestation against journal/deployment, reconcile gate transitions
+// on journal proof only, verify retained images, surface dangling
+// intents. No new runs until reconciled to terminal/gated state.
+// Load the bundled trusted-helper tar via the Docker API when no
+// exact helper ID is pinned yet; verify against /opt/helper.json.
+export async function ensureHelperImage(sc) {
+  if (sc.cfg.helperImageId) {
+    const img = await sc.docker.inspectImage(sc.cfg.helperImageId).catch(() => null);
+    if (img) return sc.cfg.helperImageId;
+  }
+  if (!fs.existsSync(sc.cfg.helperTar)) return null;
+  const meta = fs.existsSync(sc.cfg.helperMeta)
+    ? JSON.parse(fs.readFileSync(sc.cfg.helperMeta, 'utf8')) : null;
+  await sc.docker.loadImageTar(fs.readFileSync(sc.cfg.helperTar));
+  const expected = meta?.imageId || null;
+  if (expected) {
+    const img = await sc.docker.inspectImage(expected);
+    if (!img) throw new Error(`loaded helper image ${expected} not found after load; refusing`);
+    sc.cfg.helperImageId = expected;
+  } else if (meta?.repoTag) {
+    sc.cfg.helperImageId = await sc.docker.imageIdOf(meta.repoTag);
+  }
+  if (sc.cfg.helperImageId && !sc.journalError) {
+    sc.journal.observation('helper-image-loaded', { helperImageId: sc.cfg.helperImageId });
+  }
+  return sc.cfg.helperImageId;
+}
+
+export async function reconcileOnStartup(sc) {
+  const report = { at: nowISO(), steps: [] };
+  const done = (needsOperator) => {
+    sc.reconciled = true;
+    sc.needsOperator = needsOperator;
+    sc.reconcileReport = report;
+    if (sc.orchestrator) {
+      sc.orchestrator.reconciled = true;
+      sc.orchestrator.needsOperator = needsOperator;
+      sc.orchestrator.reconcileReport = report;
+    }
+    return report;
+  };
+  if (sc.journalError) {
+    // Journal unavailable/chain-broken: set the gate if we can write
+    // the control volume; never rewrite journal/attestation to match
+    // an unverified state; operator reconciliation required.
+    report.steps.push({ step: 'journal-verify', ok: false, error: sc.journalError.message });
+    try {
+      if (sc.gate && !sc.gate.gatePresent()) sc.gate.writeGateFile(null, 'recovery-journal-unavailable');
+      report.steps.push({ step: 'gate-set', ok: true });
+    } catch (e) {
+      report.steps.push({ step: 'gate-set', ok: false, error: e.message });
+    }
+    return done(true);
+  }
+  report.steps.push({ step: 'journal-verify', ok: true, ...sc.journal.stats() });
+  if (sc.journal.byteSize > sc.cfg.journalWarnBytes) {
+    sc.journal.observation('journal-size-warning', {
+      byteSize: sc.journal.byteSize, records: sc.journal.seq,
+      verifiedMs: sc.journal.verifiedMs, warnBytes: sc.cfg.journalWarnBytes,
+    });
+    report.steps.push({ step: 'journal-size-warning', byteSize: sc.journal.byteSize });
+  }
+  if (!sc.adoption || !sc.keys || !sc.gate) {
+    report.steps.push({ step: 'adoption', ok: false, error: 'not adopted (no adoption record/keys); updates unavailable' });
+    return done(false);
+  }
+  // Marker/identity comparison duties.
+  if (!sc.marker || sc.marker.deploymentId !== sc.identity.deploymentId ||
+      sc.marker.adoptionRecordHash !== sc.identity.adoptionRecordHash ||
+      sc.marker.controlVolumeId !== sc.identity.controlVolumeId ||
+      sc.marker.publicKeyFingerprint !== sc.keys.fingerprint) {
+    report.steps.push({ step: 'marker-compare', ok: false, error: 'marker disagrees with adoption record/keys' });
+    const decision = reconcileDecision({ journalOk: true, attestationAgrees: false });
+    report.decision = decision;
+    await sc.gate.enterRecovery(null, 'marker/identity mismatch at startup',
+      () => sc.orchestrator.dbEvidence(null)).catch(() => {});
+    return done(true);
+  }
+  report.steps.push({ step: 'marker-compare', ok: true });
+
+  const dangling = sc.journal.danglingIntents();
+  if (dangling.length) {
+    report.steps.push({ step: 'dangling-intents', count: dangling.length,
+      actions: dangling.map((d) => ({ seq: d.seq, action: d.action, operationId: d.operationId })) });
+    for (const d of dangling) {
+      sc.journal.observation('dangling-intent-observed', {
+        operationId: d.operationId, intentSeq: d.seq, action: d.action,
+        note: 'reconcile by inspection; not assumed done or not done',
+      });
+    }
+  }
+
+  // Attestation vs journal head positions (D6 comparison duties):
+  // head == bound seq (issuance record pending) or bound+1 where the
+  // head record is this attestation's issuance record.
+  let att = null;
+  try { att = sc.gate.readAttestation(); } catch (e) {
+    report.steps.push({ step: 'attestation-read', ok: false, error: e.message });
+  }
+  if (att) {
+    const head = sc.journal.head();
+    const issuance = sc.journal.last((r) => r.kind === 'attestation-issued' &&
+      r.attestationSeq === att.attestationSeq);
+    const headOk = head.seq === att.journalSeq ||
+      (issuance && head.seq === att.journalSeq + 1 && issuance.seq === head.seq) ||
+      (issuance && head.seq > att.journalSeq + 1);
+    report.steps.push({ step: 'attestation-journal-compare', ok: !!headOk,
+      attestationSeq: att.attestationSeq, boundJournalSeq: att.journalSeq, headSeq: head.seq });
+    if (head.seq < att.journalSeq) {
+      await sc.gate.enterRecovery(att.operationId,
+        'journal head behind attestation bound sequence (rolled-back journal?)',
+        () => sc.orchestrator.dbEvidence(att.operationId)).catch(() => {});
+      return done(true);
+    }
+  }
+
+  // First boot after adoption: no attestation was ever issued
+  // (journal proof), gate absent, marker verified above. Issue the
+  // initial attestation on fresh DB evidence. Later attestation
+  // loss is NOT masked by this path (issuance records would exist).
+  if (!att && !sc.gate.gatePresent() &&
+      sc.journal.find((r) => r.kind === 'attestation-issued').length === 0) {
+    try {
+      const ev = await sc.orchestrator.dbEvidence(null);
+      const issued = sc.gate.issue({
+        operationId: ev.operationId, operationState: ev.operationState,
+        operationTerminal: ev.operationTerminal, dbOperationEvidence: ev,
+        gateState: 'absent',
+      });
+      report.steps.push({ step: 'initial-attestation', ok: true, attestationSeq: issued.attestationSeq });
+      att = issued;
+    } catch (e) {
+      report.steps.push({ step: 'initial-attestation', ok: false, error: e.message });
+    }
+  }
+
+  const gateResult = await sc.gate.reconcileGate({
+    dbEvidenceProvider: () => sc.orchestrator.dbEvidence(att?.operationId ?? null),
+  });
+  report.steps.push({ step: 'gate-reconcile', ...gateResult, attestation: undefined });
+  let needsOperator = !!gateResult.requiresOperator;
+
+  const breaches = await sc.retention.verifyRetained().catch((e) => {
+    report.steps.push({ step: 'retention-verify', ok: false, error: e.message });
+    return [];
+  });
+  if (breaches.length) {
+    await sc.retention.journalBreaches(breaches);
+    report.steps.push({ step: 'retention-breaches', breaches });
+    if (breaches.some((b) => b.consequence === 'gated-recovery')) needsOperator = true;
+    if (breaches.some((b) => b.consequence === 'breach-ack-required' &&
+        !sc.retention.breachAcknowledged(b.imageId))) needsOperator = true;
+  }
+  sc.journal.observation('reconciliation-complete', { needsOperator });
+  report.needsOperator = needsOperator;
+  return done(needsOperator);
+}
+
+export function statusReport(sc) {
+  return {
+    adopted: !!sc.adoption,
+    reconciled: sc.reconciled,
+    needsOperator: sc.needsOperator,
+    runningOperationId: sc.orchestrator?.runningOperationId ?? null,
+    lastResult: sc.orchestrator?.lastResult ?? null,
+    gatePresent: sc.gate ? sc.gate.gatePresent() : null,
+    publicKeyFingerprint: sc.keys?.fingerprint ?? null,
+    helperImageId: sc.cfg.helperImageId,
+    baselineUnverified: sc.adoption?.baselineUnverified ?? sc.adoption?.tier === 3,
+    currentCommit: sc.adoption?.deployedCommit ?? null,
+    stage: sc.orchestrator?.stage ?? null,
+    approval: sc.approvals?.latest?.() ?? null,
+    journal: sc.journalError ? { error: sc.journalError.message } : sc.journal.stats(),
+    reconcileReport: sc.reconcileReport,
+  };
+}
+
+export function createHttpServer(sc) {
+  const send = (res, code, obj) => {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  };
+  const readBody = (req) => new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 1024 * 1024) req.destroy(); });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch (e) { reject(new Error('invalid JSON body')); }
+    });
+    req.on('error', reject);
+  });
+
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://internal');
+      if (req.method === 'GET' && url.pathname === '/status') {
+        return send(res, 200, statusReport(sc));
+      }
+      if (req.method !== 'POST') return send(res, 404, { error: 'not found' });
+      const body = await readBody(req);
+      switch (url.pathname) {
+        case '/approval': {
+          if (!sc.approvals) return send(res, 503, { error: 'not adopted' });
+          const { operationId, candidateCommit, sessionToken } = body;
+          if (!operationId || !candidateCommit || !sessionToken) {
+            return send(res, 400, { error: 'operationId, candidateCommit, sessionToken required' });
+          }
+          const rec = await sc.approvals.witness({
+            operationId, candidateCommit, sessionToken, engine: sc.engine,
+          });
+          // Never echo the session token; approval record only.
+          return send(res, 200, { approved: true, approvalId: rec.approvalId,
+            operationId, candidateCommit, approver: rec.approver, expiresAt: rec.expiresAt });
+        }
+        case '/run': {
+          if (!sc.orchestrator) return send(res, 503, { error: 'not adopted' });
+          if (!body.operationId) return send(res, 400, { error: 'operationId required' });
+          try {
+            const result = await sc.orchestrator.acceptRun(body.operationId);
+            return send(res, 202, result);
+          } catch (e) {
+            return send(res, e.terminalState ? 409 : 400,
+              { accepted: false, error: e.message, terminalState: e.terminalState || null });
+          }
+        }
+        case '/operator/reconcile-clear': {
+          if (!sc.gate) return send(res, 503, { error: 'not adopted' });
+          const result = await sc.gate.operatorReconcileClear({
+            acknowledge: body.acknowledge === true,
+            operationId: body.operationId,
+            operationState: body.operationState,
+            dbEvidenceProvider: () => sc.orchestrator.dbEvidence(body.operationId),
+          });
+          sc.needsOperator = false;
+          if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+          return send(res, 200, { cleared: true, attestationSeq: result.attestationB.attestationSeq });
+        }
+        case '/operator/acknowledge-breach': {
+          if (!body.imageId) return send(res, 400, { error: 'imageId required' });
+          sc.journal.append('operator-acknowledge', {
+            action: 'retention-breach', imageId: body.imageId,
+          });
+          return send(res, 200, { acknowledged: true, imageId: body.imageId });
+        }
+        case '/operator/adopt': {
+          // Adoption primitives; host-side steps belong to the
+          // adoption flow (D10). Returns bundle + passphrase ONCE.
+          const result = createAdoption({
+            cfg: sc.cfg, journal: sc.journal,
+            deploymentId: body.deploymentId,
+            deployedImageId: body.deployedImageId,
+            deployedCommit: body.deployedCommit,
+            helperImageId: body.helperImageId,
+            composeContext: body.composeContext || sc.compose.contextRecord(),
+            passphrase: body.passphrase || null,
+          });
+          return send(res, 200, {
+            adopted: true, publicKeyFingerprint: result.keys.fingerprint,
+            adoptionRecordHash: result.record.adoptionRecordHash,
+            bundleText: result.bundleText, passphrase: result.passphrase,
+            note: 'store bundle and passphrase separately, offline; shown once',
+          });
+        }
+        case '/operator/rotate-keys': {
+          const result = rotateKeys({
+            cfg: sc.cfg, journal: sc.journal, adoption: sc.adoption,
+            operationInFlight: !!sc.orchestrator?.runningOperationId,
+            gateSet: sc.gate ? sc.gate.gatePresent() : false,
+            passphrase: body.passphrase || null,
+          });
+          return send(res, 200, {
+            rotated: true, publicKeyFingerprint: result.keys.fingerprint,
+            bundleText: result.bundleText, passphrase: result.passphrase,
+            note: 'recreate app container so the engine loads the new public key',
+          });
+        }
+        case '/operator/recover-bundle': {
+          const result = recoverFromBundle({
+            cfg: sc.cfg, journal: sc.journal,
+            bundleText: body.bundleText, passphrase: body.passphrase,
+            expectedFingerprint: body.expectedFingerprint || null,
+          });
+          return send(res, 200, { recovered: true, publicKeyFingerprint: result.keys.fingerprint });
+        }
+        default:
+          return send(res, 404, { error: 'not found' });
+      }
+    } catch (e) {
+      return send(res, 500, { error: e.message });
+    }
+  });
+}
+
+export async function main(env = process.env) {
+  const cfg = loadConfig(env);
+  for (const dir of [cfg.keysDir, cfg.journalDir, cfg.backupsDir, cfg.controlDir, cfg.buildDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const sc = buildSidecar(cfg);
+  await ensureHelperImage(sc).catch((e) =>
+    console.error(JSON.stringify({ msg: 'helper image load failed', error: e.message })));
+  const report = await reconcileOnStartup(sc);
+  console.log(JSON.stringify({ msg: 'updater reconciliation', needsOperator: sc.needsOperator, report }));
+  const server = createHttpServer(sc);
+  await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));
+  console.log(JSON.stringify({ msg: 'updater listening (internal only)', host: cfg.httpHost, port: cfg.httpPort }));
+  return { sc, server };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((e) => {
+    console.error(JSON.stringify({ msg: 'updater fatal', error: e.message }));
+    process.exit(1);
+  });
+}

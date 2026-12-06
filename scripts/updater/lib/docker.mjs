@@ -1,0 +1,228 @@
+// Docker Engine API client over the Unix socket (plan D1/D3/D5).
+// Inspection + trusted-helper one-offs only: app-container lifecycle
+// is Compose's job (compose.mjs), candidate-image one-offs do not
+// exist. Every one-off spec is audited before creation: exact helper
+// image ID, network none, read-only rootfs, cap_drop ALL,
+// no-new-privileges, no published ports, no socket/keys/journal mounts.
+import http from 'node:http';
+
+export class DockerError extends Error {
+  constructor(message, status = null) { super(message); this.status = status; }
+}
+
+export const FORBIDDEN_ONEOFF_MOUNTS = [
+  '/var/run/docker.sock', '/keys', '/journal', '/control', '/build', '/rpc',
+];
+
+export function auditHelperSpec(spec, { helperImageId }) {
+  const problems = [];
+  if (!helperImageId || spec.Image !== helperImageId) {
+    problems.push(`one-off image must be the exact pinned helper image ID (${helperImageId}), got ${spec.Image}`);
+  }
+  const host = spec.HostConfig || {};
+  if (host.NetworkMode !== 'none') problems.push('one-off network must be none');
+  if (host.ReadonlyRootfs !== true) problems.push('one-off rootfs must be read-only');
+  if (!(host.CapDrop || []).includes('ALL')) problems.push('one-off must cap_drop ALL');
+  if (!(host.SecurityOpt || []).includes('no-new-privileges:true')) {
+    problems.push('one-off must set no-new-privileges');
+  }
+  if (host.PortBindings && Object.keys(host.PortBindings).length) {
+    problems.push('one-off must publish no ports');
+  }
+  if (host.Privileged) problems.push('one-off must not be privileged');
+  for (const mount of host.Mounts || []) {
+    const src = mount.Source || '';
+    const dst = mount.Target || '';
+    for (const bad of FORBIDDEN_ONEOFF_MOUNTS) {
+      if (src === bad || dst === bad || src.endsWith(bad)) {
+        problems.push(`one-off must not mount ${bad}`);
+      }
+    }
+    if (/docker\.sock/.test(src)) problems.push('one-off must not mount the Docker socket');
+  }
+  for (const bind of host.Binds || []) {
+    if (/docker\.sock/.test(bind)) problems.push('one-off must not bind the Docker socket');
+  }
+  if (problems.length) throw new DockerError('helper one-off audit failed: ' + problems.join('; '));
+  return true;
+}
+
+export function helperSpec({ helperImageId, cmd, mounts = [], labels = {}, env = [], entrypoint = null }) {
+  return {
+    Image: helperImageId,
+    ...(entrypoint ? { Entrypoint: entrypoint } : {}),
+    Cmd: cmd,
+    Env: env,
+    Labels: { 'molecule.update.managed': 'true', 'molecule.update.helper': 'true', ...labels },
+    HostConfig: {
+      NetworkMode: 'none',
+      ReadonlyRootfs: true,
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      Mounts: mounts,
+      Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
+    },
+  };
+}
+
+export class DockerClient {
+  constructor({ socketPath = '/var/run/docker.sock', timeoutMs = 30000, transport = null } = {}) {
+    this.socketPath = socketPath;
+    this.timeoutMs = timeoutMs;
+    this.transport = transport; // injectable for tests: async (method, path, body) => {status, json, text}
+  }
+
+  async request(method, apiPath, body = null) {
+    if (this.transport) {
+      const r = await this.transport(method, apiPath, body);
+      if (r.status >= 400) throw new DockerError(`Docker API ${method} ${apiPath} -> ${r.status}: ${r.text || ''}`, r.status);
+      return r.json ?? null;
+    }
+    return new Promise((resolve, reject) => {
+      const payload = body === null ? null : JSON.stringify(body);
+      const req = http.request({
+        socketPath: this.socketPath, path: apiPath, method,
+        headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
+        timeout: this.timeoutMs,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode >= 400) {
+            reject(new DockerError(`Docker API ${method} ${apiPath} -> ${res.statusCode}: ${text.slice(0, 500)}`, res.statusCode));
+            return;
+          }
+          if (!text) { resolve(null); return; }
+          try { resolve(JSON.parse(text)); } catch { resolve(text); }
+        });
+      });
+      req.on('timeout', () => req.destroy(new DockerError(`Docker API ${method} ${apiPath} timed out`)));
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  ping() { return this.request('GET', '/_ping'); }
+  // Load the bundled trusted-helper image tar (POST /images/load).
+  async loadImageTar(tarBuffer) {
+    if (this.transport) {
+      const r = await this.transport('POST', '/images/load', tarBuffer);
+      if (r.status >= 400) throw new DockerError(`image load -> ${r.status}`, r.status);
+      return r.json ?? r.text;
+    }
+    return new Promise((resolve, reject) => {
+      const req = http.request({
+        socketPath: this.socketPath, path: '/images/load', method: 'POST',
+        headers: { 'Content-Type': 'application/x-tar', 'Content-Length': tarBuffer.length },
+        timeout: 300000,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode >= 400) reject(new DockerError(`image load -> ${res.statusCode}: ${text.slice(0, 500)}`, res.statusCode));
+          else resolve(text);
+        });
+      });
+      req.on('error', reject);
+      req.write(tarBuffer);
+      req.end();
+    });
+  }
+  version() { return this.request('GET', '/version'); }
+  info() { return this.request('GET', '/info'); }
+  systemDf() { return this.request('GET', '/system/df'); } // usage metadata only, never free space
+
+  async inspectImage(ref) {
+    try { return await this.request('GET', `/images/${encodeURIComponent(ref)}/json`); }
+    catch (e) { if (e.status === 404) return null; throw e; }
+  }
+  async imageIdOf(ref) {
+    const img = await this.inspectImage(ref);
+    return img ? img.Id : null;
+  }
+  // Tag -> exact ID verification (D5): a moved tag is drift.
+  async verifyTagResolvesTo(ref, expectedId) {
+    const id = await this.imageIdOf(ref);
+    if (id !== expectedId) {
+      throw new DockerError(`image reference ${ref} resolves to ${id}, expected exact ID ${expectedId} (tag drift)`);
+    }
+    return id;
+  }
+  tagImage(id, repo, tag) {
+    return this.request('POST', `/images/${encodeURIComponent(id)}/tag?repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`);
+  }
+  deleteImage(id) { // exact ID only, never by tag/broad membership
+    return this.request('DELETE', `/images/${encodeURIComponent(id)}?force=false&noprune=false`);
+  }
+
+  inspectContainer(id) { return this.request('GET', `/containers/${encodeURIComponent(id)}/json`); }
+  listContainers({ all = true, filters = null } = {}) {
+    const q = new URLSearchParams({ all: String(all) });
+    if (filters) q.set('filters', JSON.stringify(filters));
+    return this.request('GET', `/containers/json?${q}`);
+  }
+  async findAppContainer(projectName, service = 'molecule-web') {
+    const list = await this.listContainers({
+      filters: { label: [`com.docker.compose.project=${projectName}`, `com.docker.compose.service=${service}`] },
+    });
+    if (!list || list.length === 0) return null;
+    if (list.length > 1) throw new DockerError(`multiple app containers for ${projectName}/${service}`);
+    return this.inspectContainer(list[0].Id);
+  }
+  // Assert no other container mounts the data volume read-write.
+  async assertSoleDataWriter(dataVolumeName, allowedContainerId = null) {
+    const list = await this.listContainers({ all: false });
+    const writers = [];
+    for (const c of list || []) {
+      const mounts = c.Mounts || [];
+      if (mounts.some((m) => m.Name === dataVolumeName && m.RW)) writers.push(c.Id);
+    }
+    const others = writers.filter((id) => id !== allowedContainerId);
+    if (others.length) {
+      throw new DockerError(`data volume ${dataVolumeName} also mounted RW by container(s) ${others.join(',')}`);
+    }
+    return writers;
+  }
+
+  async createHelperOneOff(spec, { helperImageId, name = null }) {
+    auditHelperSpec(spec, { helperImageId });
+    const q = name ? `?name=${encodeURIComponent(name)}` : '';
+    const created = await this.request('POST', `/containers/create${q}`, spec);
+    return created.Id;
+  }
+  startContainer(id) { return this.request('POST', `/containers/${encodeURIComponent(id)}/start`); }
+  async waitContainer(id, timeoutMs = 600000) {
+    const prev = this.timeoutMs;
+    this.timeoutMs = timeoutMs + 5000;
+    try { return await this.request('POST', `/containers/${encodeURIComponent(id)}/wait`); }
+    finally { this.timeoutMs = prev; }
+  }
+  async containerLogs(id) {
+    const raw = await this.request('GET', `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1`);
+    return typeof raw === 'string' ? raw : '';
+  }
+  removeContainer(id) { return this.request('DELETE', `/containers/${encodeURIComponent(id)}?force=true&v=false`); }
+  stopContainer(id, graceSec = 30) {
+    return this.request('POST', `/containers/${encodeURIComponent(id)}/stop?t=${graceSec}`);
+  }
+  killContainer(id) { return this.request('POST', `/containers/${encodeURIComponent(id)}/kill`); }
+
+  // Run a trusted-helper one-off to completion; caller journals
+  // intent/outcome around this with the exact container ID via onCreated.
+  async runHelper({ helperImageId, cmd, mounts = [], labels = {}, env = [], name = null, onCreated = null, timeoutMs = 600000, entrypoint = null }) {
+    const spec = helperSpec({ helperImageId, cmd, mounts, labels, env, entrypoint });
+    const id = await this.createHelperOneOff(spec, { helperImageId, name });
+    if (onCreated) await onCreated(id, spec);
+    try {
+      await this.startContainer(id);
+      const wait = await this.waitContainer(id, timeoutMs);
+      const logs = await this.containerLogs(id).catch(() => '');
+      return { containerId: id, exitCode: wait?.StatusCode ?? null, logs };
+    } finally {
+      await this.removeContainer(id).catch(() => {});
+    }
+  }
+}

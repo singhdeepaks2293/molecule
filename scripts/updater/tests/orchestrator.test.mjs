@@ -1,0 +1,315 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { Journal } from '../lib/journal.mjs';
+import { KeyMaterial } from '../lib/keybundle.mjs';
+import { GateManager } from '../lib/attestation.mjs';
+import { ApprovalStore } from '../lib/approval.mjs';
+import { Retention, commitTag } from '../lib/retention.mjs';
+import { UpdateOrchestrator } from '../lib/orchestrator.mjs';
+import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
+import { parseManaged } from '../lib/envfile.mjs';
+
+const DEPLOYED = 'a'.repeat(40);
+const CANDIDATE = 'c'.repeat(40);
+const DEPLOYED_ID = 'sha256:' + '1'.repeat(64);
+const CANDIDATE_ID = 'sha256:' + '2'.repeat(64);
+const HELPER_ID = 'sha256:' + '3'.repeat(64);
+
+class FakeDocker {
+  constructor(envPath) {
+    this.envPath = envPath;
+    this.images = new Map([
+      [DEPLOYED_ID, { Id: DEPLOYED_ID, Size: 1000, Config: { Labels: { 'org.opencontainers.image.revision': DEPLOYED } } }],
+      [HELPER_ID, { Id: HELPER_ID, Size: 100, Config: { Labels: {} } }],
+    ]);
+    this.tags = new Map([[commitTag(DEPLOYED), DEPLOYED_ID]]);
+    this.helperRuns = [];
+    this.running = true;
+    this.backupsDir = null;
+  }
+  async inspectImage(ref) {
+    const id = this.tags.get(ref) || ref;
+    return this.images.get(id) || null;
+  }
+  async imageIdOf(ref) { const img = await this.inspectImage(ref); return img?.Id ?? null; }
+  async verifyTagResolvesTo(ref, expected) {
+    const id = await this.imageIdOf(ref);
+    if (id !== expected) throw new Error(`${ref} resolves to ${id}, expected ${expected}`);
+    return id;
+  }
+  async tagImage(id, repo, tag) {
+    if (!this.images.has(id)) throw new Error(`no such image ${id}`);
+    this.tags.set(`${repo}:${tag}`, id);
+  }
+  async deleteImage(id) {
+    if (!this.images.delete(id)) { const e = new Error('not found'); e.status = 404; throw e; }
+  }
+  async findAppContainer() {
+    const managed = parseManaged(fs.readFileSync(this.envPath, 'utf8'));
+    const imageId = this.tags.get(managed.MOLECULE_IMAGE) || DEPLOYED_ID;
+    return { Id: 'app-container', Image: imageId, State: { Running: this.running, Status: this.running ? 'running' : 'exited' } };
+  }
+  async assertSoleDataWriter() { return []; }
+  async runHelper({ helperImageId, cmd, mounts, labels, onCreated }) {
+    const spec = helperSpec({ helperImageId, cmd, mounts, labels });
+    auditHelperSpec(spec, { helperImageId }); // real audit on every fake run
+    this.helperRuns.push({ cmd, mounts, image: helperImageId });
+    if (onCreated) await onCreated('helper-' + this.helperRuns.length, spec);
+    const joined = cmd.join(' ');
+    if (joined.includes('--backup-db')) {
+      const name = cmd[cmd.length - 1].split('/').pop();
+      const file = path.join(this.backupsDir, name);
+      execFileSync('sqlite3', [file,
+        'CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES (28);']);
+      return { containerId: 'h', exitCode: 0, logs: '' };
+    }
+    if (joined.includes('--db-schema-version')) {
+      return { containerId: 'h', exitCode: 0, logs: JSON.stringify({ schemaVersion: 29 }) };
+    }
+    if (joined.includes('--rollback-decision')) {
+      const flag = (n) => cmd[cmd.indexOf(n) + 1];
+      const candSchema = flag('--candidate-schema');
+      const maxRollback = flag('--max-rollback-schema');
+      const accepted = flag('--candidate-accepted-writes') === 'true' ? '1' : '0';
+      const migFailed = flag('--migration-failed') === 'true' ? '1' : '0';
+      const backupAvail = flag('--verified-backup-available') === 'true' ? '1' : '0';
+      let decision = 'recovery';
+      if (accepted === '1') decision = 'recovery';
+      else if (migFailed === '1') decision = 'restart_previous';
+      else if (Number(candSchema) <= Number(maxRollback)) decision = 'restart_previous';
+      else if (backupAvail === '1') decision = 'restore_backup_then_restart_previous';
+      return { containerId: 'h', exitCode: 0, logs: JSON.stringify({ decision, ruleVersion: 1 }) };
+    }
+    if (joined.includes('restore.mjs')) return { containerId: 'h', exitCode: 0, logs: '{"ok":true}' };
+    return { containerId: 'h', exitCode: 0, logs: '' };
+  }
+}
+
+class FakeCompose {
+  constructor(docker) { this.docker = docker; this.calls = []; }
+  async renderConfig() {
+    return 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n';
+  }
+  contextRecord() { return { projectName: 'mol', projectDirectory: '/proj' }; }
+  async stopService() { this.calls.push('stop'); this.docker.running = false; }
+  async upService() { this.calls.push('up'); this.docker.running = true; }
+  async buildCandidate({ candidateCommit }) {
+    this.calls.push('build');
+    this.docker.images.set(CANDIDATE_ID, {
+      Id: CANDIDATE_ID, Size: 1100,
+      Config: { Labels: { 'org.opencontainers.image.revision': candidateCommit } },
+    });
+    this.docker.tags.set(commitTag(candidateCommit), CANDIDATE_ID);
+    return { tag: commitTag(candidateCommit), outputTail: '' };
+  }
+}
+
+class FakeEngine {
+  constructor({ healthFailsForCandidate = false } = {}) {
+    this.state = 'verifying';
+    this.healthFailsForCandidate = healthFailsForCandidate;
+    this.outcome = null;
+    this.manifest = {
+      version: '1.1.0', commit: CANDIDATE, previousCommit: DEPLOYED,
+      components: ['engine'], buildTargets: ['cargo'], engineRestart: true,
+      electronRestart: false, rendererReload: false, migrationRequired: true,
+      minCompatibleSchema: 28, maxRollbackSchema: 28, longStartup: false,
+    };
+  }
+  op() {
+    return {
+      operationId: 'op1', state: this.state, candidateCommit: CANDIDATE,
+      previousCommit: DEPLOYED, manifest: this.manifest, tag: null,
+    };
+  }
+  async authMe() { return { username: 'admin', permissions: ['update:admin'] }; }
+  async status() { return { operation: this.op(), schemaVersion: 28 }; }
+  async setStage(opId, stage) { this.state = stage; return { operation: this.op() }; }
+  async beginMaintenance() { this.state = 'maintenance'; return {}; }
+  async handover() { return { drained: true }; }
+  async health(opId, expectedCommit) {
+    if (this.state === 'migrating') this.state = 'validating';
+    if (expectedCommit === CANDIDATE && this.healthFailsForCandidate) {
+      return { passed: false, schemaVersion: 29, layers: [] };
+    }
+    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? 29 : 28, layers: [] };
+  }
+  async recordOutcome(opId, outcome) {
+    this.state = outcome; this.outcome = outcome;
+    return { operation: this.op() };
+  }
+  async signedCall(method) { return { ok: true, method }; }
+}
+
+function setup({ healthFailsForCandidate = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-orch-'));
+  const projectDirectory = path.join(dir, 'proj');
+  for (const d of ['keys', 'journal', 'backups', 'control', 'build', 'repo', 'sentinel', 'proj']) {
+    fs.mkdirSync(path.join(dir, d), { recursive: true });
+  }
+  const envPath = path.join(projectDirectory, '.env');
+  fs.writeFileSync(envPath, `OPERATOR_SECRET=keep-me\nMOLECULE_IMAGE=${commitTag(DEPLOYED)}\n`);
+  const composeFile = path.join(projectDirectory, 'docker-compose.yml');
+  fs.writeFileSync(composeFile,
+    'services:\n  molecule-web:\n    image: ${MOLECULE_IMAGE:-molecule-web:current}\n');
+  const cfg = {
+    production: false, keysDir: path.join(dir, 'keys'),
+    journalDir: path.join(dir, 'journal'), backupsDir: path.join(dir, 'backups'),
+    controlDir: path.join(dir, 'control'), buildDir: path.join(dir, 'build'),
+    repoDir: path.join(dir, 'repo'), projectDirectory,
+    sentinelDir: path.join(dir, 'sentinel'), dataDir: path.join(dir, 'data'),
+    dataVolumeName: 'molecule-data', backupsVolumeName: 'molecule-updater-backups',
+    projectName: 'mol', composeFiles: [composeFile], envFiles: [], profiles: ['updater'],
+    service: 'molecule-web', helperImageId: HELPER_ID, expectedEngineUid: 10002,
+    buildTimeoutMs: 60000, drainTimeoutMs: 5000, pollMs: 1,
+    layerCacheFactor: 2, headroomBytes: 1024, sqliteBin: 'sqlite3',
+    appHealthUrl: 'http://unused/health', env: {},
+  };
+  const journal = new Journal(path.join(cfg.journalDir, 'journal.jsonl')).load();
+  const keys = KeyMaterial.generate();
+  const identity = {
+    deploymentId: 'instance-1', adoptionRecordHash: 'a'.repeat(64), controlVolumeId: 'uuid-1',
+  };
+  const adoption = { deployedCommit: DEPLOYED, deployedImageId: DEPLOYED_ID, ...identity };
+  const docker = new FakeDocker(envPath);
+  docker.backupsDir = cfg.backupsDir;
+  const compose = new FakeCompose(docker);
+  const engine = new FakeEngine({ healthFailsForCandidate });
+  const gate = new GateManager({ journal, keys, controlDir: cfg.controlDir, identity });
+  const approvals = new ApprovalStore({ journal, keys });
+  const retention = new Retention({ journal, docker });
+  const orchestrator = new UpdateOrchestrator({
+    cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
+    identity, adoption,
+    sleep: async () => {},
+    statfsFn: () => ({ bavail: 10 ** 9, bsize: 4096 }),
+    fetchHealth: async () => true,
+    provenanceFn: async () => ({ remoteUrl: 'canonical', head: CANDIDATE, clean: true }),
+  });
+  orchestrator.reconciled = true;
+  return { dir, cfg, journal, keys, docker, compose, engine, gate, approvals, retention, orchestrator, envPath };
+}
+
+async function approve(s) {
+  // ApprovalStore.witness uses engine.authMe + status; FakeEngine has both.
+  const engineAdapter = {
+    authMe: () => s.engine.authMe(),
+    status: () => s.engine.status(),
+  };
+  return s.approvals.witness({
+    operationId: 'op1', candidateCommit: CANDIDATE,
+    sessionToken: 'tok', engine: engineAdapter,
+  });
+}
+
+test('full D4 promotion: gate, backup, candidate, provisional+final, aliases, journal chain', async () => {
+  const s = setup();
+  await approve(s);
+  const accepted = await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(accepted.accepted, true);
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult)+' journal:'+JSON.stringify(s.journal.records.filter(r=>r.action==='execute-failure')));
+  assert.equal(s.gate.gatePresent(), false);
+  assert.equal(s.gate.readAttestation().gateState, 'absent');
+  assert.equal(s.docker.tags.get('molecule-web:current'), CANDIDATE_ID);
+  assert.equal(s.docker.tags.get('molecule-web:previous'), DEPLOYED_ID);
+  assert.equal(s.docker.tags.get('molecule-web:staged'), CANDIDATE_ID);
+  const env = fs.readFileSync(s.envPath, 'utf8');
+  assert.match(env, /OPERATOR_SECRET=keep-me/);
+  assert.equal(parseManaged(env).MOLECULE_IMAGE, commitTag(CANDIDATE));
+  assert.equal(parseManaged(env).MOLECULE_START_MAINTENANCE, '0');
+  // Every helper one-off used the exact helper image, never candidate.
+  assert.ok(s.docker.helperRuns.length >= 1);
+  assert.ok(s.docker.helperRuns.every((r) => r.image === HELPER_ID));
+  // Backup verified by sidecar's own sqlite3 and journaled with hash.
+  const backupRec = s.journal.last((r) => r.kind === 'backup-verified');
+  assert.match(backupRec.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(backupRec.schemaVersion, 28);
+  // Journal chain intact after the whole run; no dangling intents
+  // except env-update intents resolved by envfile outcomes.
+  const reloaded = new Journal(s.journal.file).load();
+  assert.equal(reloaded.headHash, s.journal.headHash);
+  // Terminal run refused on re-accept.
+  await assert.rejects(s.orchestrator.acceptRun('op1'), /terminal/);
+});
+
+test('run acceptance idempotent while running; approval required', async () => {
+  const s = setup();
+  await assert.rejects(s.orchestrator.acceptRun('op1'), /no valid.*approval/);
+  s.orchestrator.runningOperationId = 'op1';
+  const again = await s.orchestrator.acceptRun('op1');
+  assert.deepEqual(again, { accepted: true, operationId: 'op1', alreadyRunning: true });
+});
+
+test('health failure after migration: restore-backup rollback, gate cleared, previous serving', async () => {
+  const s = setup({ healthFailsForCandidate: true });
+  // Health deadline would spin: pollHealth loops until deadline with
+  // instant sleep; shrink by making clock jump after candidate start.
+  let jumps = 0;
+  const realClock = () => new Date();
+  s.orchestrator.clock = () => (jumps++ > 200 ? new Date(Date.now() + 3600e3) : realClock());
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back');
+  assert.equal(s.orchestrator.lastResult.decision, 'restore_backup_then_restart_previous');
+  assert.equal(s.gate.gatePresent(), false);
+  assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_IMAGE, commitTag(DEPLOYED));
+  const cmds = s.docker.helperRuns.map((r) => r.cmd.join(' '));
+  assert.ok(cmds.some((c) => c.includes('--rollback-decision')));
+  assert.ok(cmds.some((c) => c.includes('restore.mjs')));
+  // Restore one-off is the only RW data mount; decision has no mounts.
+  const decisionRun = s.docker.helperRuns.find((r) => r.cmd.join(' ').includes('--rollback-decision'));
+  assert.equal(decisionRun.mounts.length, 0);
+  const restoreRun = s.docker.helperRuns.find((r) => r.cmd.join(' ').includes('restore.mjs'));
+  assert.equal(restoreRun.mounts.find((m) => m.Target === '/data').ReadOnly, false);
+  assert.equal(restoreRun.mounts.find((m) => m.Target === '/backups').ReadOnly, true);
+});
+
+test('helper-only one-off audit rejects candidate image, network, socket, keys mounts', () => {
+  const good = helperSpec({ helperImageId: HELPER_ID, cmd: ['true'], mounts: [] });
+  assert.equal(auditHelperSpec(good, { helperImageId: HELPER_ID }), true);
+  const candidate = helperSpec({ helperImageId: CANDIDATE_ID, cmd: ['true'], mounts: [] });
+  assert.throws(() => auditHelperSpec(candidate, { helperImageId: HELPER_ID }), /exact pinned helper/);
+  const net = helperSpec({ helperImageId: HELPER_ID, cmd: ['true'], mounts: [] });
+  net.HostConfig.NetworkMode = 'bridge';
+  assert.throws(() => auditHelperSpec(net, { helperImageId: HELPER_ID }), /network must be none/);
+  const sock = helperSpec({ helperImageId: HELPER_ID, cmd: ['true'], mounts: [
+    { Type: 'bind', Source: '/var/run/docker.sock', Target: '/var/run/docker.sock' }] });
+  assert.throws(() => auditHelperSpec(sock, { helperImageId: HELPER_ID }), /Docker socket/);
+  const keysMount = helperSpec({ helperImageId: HELPER_ID, cmd: ['true'], mounts: [
+    { Type: 'volume', Source: 'molecule-updater-keys', Target: '/keys' }] });
+  assert.throws(() => auditHelperSpec(keysMount, { helperImageId: HELPER_ID }), /must not mount \/keys/);
+});
+
+test('retention: external deletion consequences, deadline-only pruning', async () => {
+  const s = setup();
+  const past = new Date(Date.now() - 1000).toISOString();
+  const future = new Date(Date.now() + 3600e3).toISOString();
+  await s.retention.recordRetained({ imageId: DEPLOYED_ID, role: 'historical-retained', deadlineISO: future });
+  // External deletion before deadline.
+  s.docker.images.delete(DEPLOYED_ID);
+  let breaches = await s.retention.verifyRetained();
+  assert.equal(breaches.length, 1);
+  assert.equal(breaches[0].consequence, 'breach-ack-required');
+  // Not eligible before deadline: prune does nothing.
+  assert.deepEqual(await s.retention.pruneEligible(), []);
+
+  const s2 = setup();
+  await s2.retention.recordRetained({ imageId: DEPLOYED_ID, role: 'historical-retained', deadlineISO: past });
+  const deleted = await s2.retention.pruneEligible();
+  assert.deepEqual(deleted, [DEPLOYED_ID]);
+  assert.equal(s2.docker.images.has(DEPLOYED_ID), false);
+  // Current role never pruned here even past deadline.
+  const s3 = setup();
+  await s3.retention.recordRetained({ imageId: DEPLOYED_ID, role: 'current', deadlineISO: past });
+  assert.deepEqual(await s3.retention.pruneEligible(), []);
+  // Rollback image missing -> gated recovery consequence.
+  const s4 = setup();
+  await s4.retention.recordRetained({ imageId: DEPLOYED_ID, role: 'rollback', deadlineISO: future });
+  s4.docker.images.delete(DEPLOYED_ID);
+  breaches = await s4.retention.verifyRetained();
+  assert.equal(breaches[0].consequence, 'gated-recovery');
+});

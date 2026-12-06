@@ -1,0 +1,1092 @@
+#!/usr/bin/env node
+// Operator-present adoption tooling for the Docker updater adapter
+// (issue #35 Phase 2, plan D10). Node stdlib only. Every Docker /
+// Compose / git invocation is an argv array — never a shell string.
+//
+//   node scripts/adopt/adopt.mjs plan      --project-dir <dir> --commit <sha> [...]
+//   node scripts/adopt/adopt.mjs adopt     --project-dir <dir> --commit <sha> [...]
+//   node scripts/adopt/adopt.mjs compose-diff --project-dir <dir> --sentinel-dir <dir> [--apply]
+//   node scripts/adopt/adopt.mjs backup-verify --backup-dir <dir> [--manifest <file>]
+//   node scripts/adopt/adopt.mjs ownership --project-dir <dir> [--apply --acknowledge-unknown]
+//   node scripts/adopt/adopt.mjs helper-load [--updater-image molecule-updater:current]
+//   node scripts/adopt/adopt.mjs verify    --project-dir <dir> [--record <file>]
+//   node scripts/adopt/adopt.mjs bundle-decrypt --bundle <file> [--out <file>]
+//   node scripts/adopt/adopt.mjs manual-gate
+//
+// Adoption must not silently change the running deployment: `plan`
+// changes nothing; `adopt` performs the D10 steps in order, asking
+// before each mutating step unless --yes, and the only planned
+// interruption is the explicit recreate (--recreate). Compose edits
+// are printed as a diff; they are written only with --apply.
+// Existing adoption evidence (marker/journal/keys/gate/attestation)
+// refuses fresh adoption — that is re-adoption/recovery, see
+// docs/docker-updater-recovery.md.
+//
+// Key generation, marker, journal genesis, bundle and the first
+// attestation are produced by the sidecar library
+// (scripts/updater/lib/*) running inside a one-off updater container
+// with the keys/control/journal volumes mounted (internal-init
+// below). If that library is absent or its exports differ, adoption
+// refuses with a clear error rather than inventing formats.
+
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
+  readFileSync, statSync, writeFileSync, chmodSync,
+} from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  APP_IMAGE_REPO, APP_SERVICE, CANONICAL_REMOTE, GID_RPC, UID_ENGINE,
+  UID_WEB, VOLUMES, adoptionTags, canonicalPathCheck, classifyEvidence,
+  commit12, decryptBundle, dekFormatCheck, detectExistingAdoption,
+  isCommit, ownershipPlan, peerCredAssessment, privilegeAssessment,
+  renderedConfigMirror, sentinelAssessment, sha256Hex, transformCompose,
+  unifiedDiff, verifyInventory,
+} from "./lib.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+function parseOpts(argv) {
+  const opts = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) opts[key] = argv[++i];
+      else opts[key] = true;
+    } else opts._.push(a);
+  }
+  return opts;
+}
+
+function run(argv, { cwd = null, env = null, timeoutMs = 600_000, input = null } = {}) {
+  const res = spawnSync(argv[0], argv.slice(1), {
+    cwd: cwd ?? undefined,
+    env: env ? { ...process.env, ...env } : process.env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    input: input ?? undefined,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "", error: res.error ?? null };
+}
+
+function runChecked(argv, opts) {
+  const res = run(argv, opts);
+  if (res.error) throw new Error(`${argv[0]} unavailable: ${res.error.message}`);
+  if (res.status !== 0) {
+    throw new Error(`command failed (${res.status}): ${argv.join(" ")}\n${res.stderr.trim() || res.stdout.trim()}`);
+  }
+  return res.stdout;
+}
+
+function dockerAvailable() {
+  const res = run(["docker", "version", "--format", "{{.Server.Version}}"], { timeoutMs: 30_000 });
+  return res.status === 0 ? res.stdout.trim() : null;
+}
+
+function requireDocker() {
+  const v = dockerAvailable();
+  if (!v) throw new Error("Docker daemon unavailable (no socket / not running): adapter unavailable, adoption cannot proceed. Manual path remains: git pull + docker compose up --build.");
+  return v;
+}
+
+async function confirm(opts, question) {
+  if (opts.yes) { console.log(`[confirmed --yes] ${question}`); return true; }
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise((res) => rl.question(`${question} [y/N] `, res));
+  rl.close();
+  return /^y(es)?$/i.test(answer.trim());
+}
+
+function printJson(obj) { console.log(JSON.stringify(obj, null, 2)); }
+
+function composeProjectName(opts, projectDir) {
+  if (opts.project) return opts.project;
+  // Compose default: sanitized basename of the project directory.
+  return basename(resolve(projectDir)).toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+/** Resolve a logical volume name to the actual (project-prefixed) name. */
+function resolveVolume(logical, project) {
+  const out = run(["docker", "volume", "ls", "--format", "{{.Name}}",
+    "--filter", `label=com.docker.compose.volume=${logical}`]);
+  const names = out.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (names.length === 1) return names[0];
+  const prefixed = `${project}_${logical}`;
+  if (names.includes(prefixed)) return prefixed;
+  if (names.length > 1) throw new Error(`multiple volumes for ${logical}: ${names.join(", ")}; pass --project`);
+  return prefixed; // may not exist yet; caller checks existence
+}
+
+function volumeExists(name) {
+  return run(["docker", "volume", "inspect", name]).status === 0;
+}
+
+/** List a volume's top-level entries via a throwaway updater one-off. */
+function volumeEntries(volume, updaterImage) {
+  if (!volumeExists(volume)) return null;
+  const out = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "-v", `${volume}:/vol:ro`, "--entrypoint", "ls", updaterImage, "-A", "/vol"]);
+  if (out.status !== 0) return null;
+  return out.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+
+function inspectJson(argv) {
+  const out = run(argv);
+  if (out.status !== 0) return null;
+  try { return JSON.parse(out.stdout)[0] ?? null; } catch { return null; }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence gathering (D10 step 1)
+// ---------------------------------------------------------------------------
+
+function appContainerId(opts, projectDir) {
+  if (opts.container) return opts.container;
+  const out = run(["docker", "compose", "-f", join(projectDir, "docker-compose.web.yml"),
+    "ps", "-q", APP_SERVICE], { cwd: projectDir });
+  const id = out.stdout.trim().split("\n")[0];
+  return id || null;
+}
+
+function commitOnCanonicalMain(commit, opts) {
+  if (opts["skip-canonical-check"]) return null;
+  const remote = opts["test-remote"] ?? CANONICAL_REMOTE;
+  if (opts["test-remote"]) console.error(`WARNING: using test remote ${remote}; never in production adoption`);
+  const tmp = mkdtempSync(join(tmpdir(), "molecule-adopt-clone-"));
+  try {
+    runChecked(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout", remote, tmp],
+      { timeoutMs: 300_000 });
+    const isAncestor = run(["git", "-C", tmp, "merge-base", "--is-ancestor", commit, "origin/main"]);
+    if (isAncestor.status === 0) return true;
+    if (isAncestor.status === 1) return false;
+    // Commit object may not be fetched with blob filter on some servers.
+    const cat = run(["git", "-C", tmp, "cat-file", "-e", `${commit}^{commit}`]);
+    if (cat.status !== 0) return false;
+    return null;
+  } finally {
+    run(["rm", "-rf", tmp]);
+  }
+}
+
+function gatherEvidence(opts, projectDir) {
+  const containerId = appContainerId(opts, projectDir);
+  const container = containerId ? inspectJson(["docker", "inspect", containerId]) : null;
+  const imageId = container?.Image ?? opts["image-id"] ?? null;
+  const image = imageId ? inspectJson(["docker", "image", "inspect", imageId]) : null;
+  const labelRevision = image?.Config?.Labels?.["org.opencontainers.image.revision"] || null;
+  let independentRevision = opts["independent-commit"] ?? null;
+  if (!independentRevision && existsSync(join(projectDir, ".git"))) {
+    const head = run(["git", "-C", projectDir, "rev-parse", "HEAD"]);
+    if (head.status === 0 && isCommit(head.stdout.trim())) independentRevision = head.stdout.trim();
+  }
+  const declaredCommit = opts.commit ?? labelRevision ?? independentRevision;
+  const onMain = declaredCommit && isCommit(declaredCommit)
+    ? commitOnCanonicalMain(declaredCommit, opts) : null;
+  const classification = classifyEvidence({
+    labelRevision, independentRevision, declaredCommit,
+    commitOnCanonicalMain: onMain, imageId,
+    freshBuildFromDeclared: Boolean(opts["fresh-build"]),
+    tier3Attested: Boolean(opts["attest-unverified-baseline"]),
+  });
+  return {
+    containerId, imageId, labelRevision, independentRevision, declaredCommit,
+    commitOnCanonicalMain: onMain, ...classification,
+  };
+}
+
+function existingAdoptionEvidence(opts, projectDir, updaterImage) {
+  const project = composeProjectName(opts, projectDir);
+  const control = volumeEntries(resolveVolume(VOLUMES.control, project), updaterImage) ?? [];
+  const journal = volumeEntries(resolveVolume(VOLUMES.journal, project), updaterImage) ?? [];
+  const keys = volumeEntries(resolveVolume(VOLUMES.keys, project), updaterImage) ?? [];
+  return detectExistingAdoption({
+    marker: control.includes("adoption-marker.json"),
+    attestation: control.includes("startup-attestation.json"),
+    gate: control.includes("update-gate.json"),
+    journal: journal.length > 0,
+    keys: keys.length > 0,
+  });
+}
+
+function sentinelCheck(opts) {
+  const dir = opts["sentinel-dir"];
+  if (!dir) return { ok: false, problems: ["--sentinel-dir is required (empty dir on the daemon filesystem, operator-created)"], diskPreflightAvailable: false };
+  const canon = canonicalPathCheck(resolve(dir));
+  let entryCount = null, device = null;
+  if (existsSync(dir) && statSync(dir).isDirectory()) {
+    entryCount = readdirSync(dir).length;
+    device = statSync(dir).dev;
+  }
+  let daemonDevice = null;
+  const info = run(["docker", "info", "--format", "{{.DockerRootDir}}"]);
+  if (info.status === 0 && info.stdout.trim() && existsSync(info.stdout.trim())) {
+    try { daemonDevice = statSync(info.stdout.trim()).dev; } catch { /* not visible: recorded unavailable */ }
+  }
+  const assessment = sentinelAssessment({
+    exists: existsSync(dir),
+    isDirectory: existsSync(dir) && statSync(dir).isDirectory(),
+    entryCount: entryCount ?? 0, device, daemonDevice,
+  });
+  return { ...assessment, path: resolve(dir), canonicalProblems: canon.problems, ok: assessment.ok && canon.ok };
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands: plan / compose-diff
+// ---------------------------------------------------------------------------
+
+async function cmdPlan(opts) {
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
+  const dockerVersion = requireDocker();
+  const evidence = gatherEvidence(opts, projectDir);
+  const existing = existingAdoptionEvidence(opts, projectDir, updaterImage);
+  const sentinel = sentinelCheck(opts);
+  const projectPath = canonicalPathCheck(projectDir);
+  printJson({
+    dockerVersion, projectDir, project: composeProjectName(opts, projectDir),
+    evidence, existingAdoption: existing, sentinel,
+    projectPathMirroring: projectPath,
+    tagsThatWouldBeCreated: evidence.anchorCommit ? adoptionTags(evidence.anchorCommit) : [],
+    note: "plan changes nothing. Adoption refuses if tier is null or existing adoption evidence is present.",
+  });
+  if (!evidence.tier || existing.refuseFresh) process.exitCode = 2;
+}
+
+function composeFilePath(opts, projectDir) {
+  return opts["compose-file"] ?? join(projectDir, "docker-compose.web.yml");
+}
+
+async function cmdComposeDiff(opts) {
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const sentinelDir = opts["sentinel-dir"] ? resolve(opts["sentinel-dir"]) : null;
+  if (!sentinelDir) throw new Error("--sentinel-dir is required to render the updater service");
+  const file = composeFilePath(opts, projectDir);
+  const original = readFileSync(file, "utf8");
+  const result = transformCompose(original, { projectDir, sentinelDir });
+  console.log(unifiedDiff(original, result.text, basename(file)));
+  console.log("\nChanges:");
+  for (const c of result.changes) console.log(`  - ${c}`);
+  for (const w of result.warnings) console.log(`  WARNING: ${w}`);
+  console.log("\nOperator port overrides belong in docker-compose.override.yml (operator-owned; the adapter never edits it).");
+  if (result.alreadyApplied) { console.log("Already adopted shape; nothing to apply."); return result; }
+  if (opts.apply) {
+    if (!(await confirm(opts, `Write these edits to ${file}? (backup kept alongside)`))) {
+      console.log("Not applied."); return result;
+    }
+    const backup = `${file}.pre-adoption-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    copyFileSync(file, backup);
+    writeFileSync(file, result.text);
+    console.log(`Applied. Backup: ${backup}`);
+  } else {
+    console.log("\nNot applied. Re-run with --apply, or apply the diff by hand.");
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Helper image load (D1: bundled tar, pinned by exact ID)
+// ---------------------------------------------------------------------------
+
+/** POST /images/load over the Docker socket; returns loaded image ID. */
+function loadImageTarOverSocket(tarBuffer, socketPath = "/var/run/docker.sock") {
+  return new Promise((resolvePromise, reject) => {
+    const req = http.request({
+      socketPath, path: "/images/load?quiet=0", method: "POST",
+      headers: { "Content-Type": "application/x-tar", "Content-Length": tarBuffer.length },
+    }, (res) => {
+      let body = "";
+      res.on("data", (d) => { body += d; });
+      res.on("end", () => {
+        if (res.statusCode >= 400) return reject(new Error(`docker /images/load ${res.statusCode}: ${body}`));
+        resolvePromise(body);
+      });
+    });
+    req.on("error", reject);
+    req.end(tarBuffer);
+  });
+}
+
+async function loadHelper(opts) {
+  const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
+  // Extract the bundled tar + metadata from the sidecar image without
+  // running sidecar code: create (not start) a container and cp out.
+  const created = runChecked(["docker", "create", updaterImage]).trim();
+  const tmp = mkdtempSync(join(tmpdir(), "molecule-helper-"));
+  try {
+    runChecked(["docker", "cp", `${created}:/opt/helper.tar`, join(tmp, "helper.tar")]);
+    runChecked(["docker", "cp", `${created}:/opt/helper.json`, join(tmp, "helper.json")]);
+  } finally {
+    run(["docker", "rm", "-f", created]);
+  }
+  const meta = JSON.parse(readFileSync(join(tmp, "helper.json"), "utf8"));
+  const tar = readFileSync(join(tmp, "helper.tar"));
+  let loadOutput;
+  try {
+    loadOutput = await loadImageTarOverSocket(tar, opts["docker-socket"] ?? "/var/run/docker.sock");
+  } catch (err) {
+    // Fallback: docker CLI load (same daemon, argv only).
+    console.error(`socket load failed (${err.message}); falling back to docker load`);
+    loadOutput = runChecked(["docker", "load", "-i", join(tmp, "helper.tar")]);
+  }
+  const inspected = inspectJson(["docker", "image", "inspect", meta.repoTag]);
+  const loadedId = inspected?.Id ?? null;
+  if (!loadedId) throw new Error(`helper image ${meta.repoTag} not present after load: ${loadOutput}`);
+  if (meta.imageId && loadedId !== meta.imageId) {
+    throw new Error(`helper image ID mismatch: bundled metadata ${meta.imageId}, loaded ${loadedId}; refusing to pin`);
+  }
+  return { helperImageId: loadedId, repoTag: meta.repoTag, loadOutput: loadOutput.trim() };
+}
+
+async function cmdHelperLoad(opts) {
+  requireDocker();
+  printJson(await loadHelper(opts));
+}
+
+// ---------------------------------------------------------------------------
+// Backup verification (D10 step 6: two separate claims)
+// ---------------------------------------------------------------------------
+
+function inventoryDir(dir) {
+  const entries = [];
+  const walk = (cur, rel) => {
+    for (const name of readdirSync(cur).sort()) {
+      const full = join(cur, name);
+      const relPath = rel ? `${rel}/${name}` : name;
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full, relPath);
+      else entries.push({
+        path: relPath, size: st.size,
+        sha256: createHash("sha256").update(readFileSync(full)).digest("hex"),
+      });
+    }
+  };
+  walk(dir, "");
+  return entries;
+}
+
+function sqliteStandaloneCheck(dbPath) {
+  const results = {};
+  for (const pragma of ["integrity_check", "foreign_key_check"]) {
+    const res = run(["sqlite3", "-readonly", "-batch", "-noheader", dbPath, `PRAGMA ${pragma};`]);
+    if (res.error) return { available: false, note: `sqlite3 CLI unavailable on host (${res.error.message}); run inside helper/sidecar image` };
+    results[pragma] = res.stdout.trim();
+  }
+  return {
+    available: true,
+    integrityOk: results.integrity_check === "ok",
+    foreignKeyOk: results.foreign_key_check === "",
+    detail: results,
+  };
+}
+
+async function cmdBackupVerify(opts) {
+  const backupDir = resolve(opts["backup-dir"] ?? "");
+  if (!opts["backup-dir"] || !existsSync(backupDir)) throw new Error("--backup-dir <dir> with the full data-volume backup is required");
+  const actual = inventoryDir(backupDir);
+  let manifest = actual;
+  if (opts.manifest) manifest = JSON.parse(readFileSync(opts.manifest, "utf8"));
+  const inventory = verifyInventory(actual, manifest);
+  const dbPath = join(backupDir, "molecule.db");
+  const dbCheck = existsSync(dbPath) ? sqliteStandaloneCheck(dbPath) : { available: false, note: "molecule.db missing" };
+  let dek = { ok: false, note: "dek.key missing" };
+  const dekPath = join(backupDir, "dek.key");
+  if (existsSync(dekPath)) dek = dekFormatCheck(readFileSync(dekPath, "utf8"));
+
+  // Scratch correspondence check: copy db+dek to a scratch dir and ask
+  // the engine (helper image) to verify. --verify-db proves database
+  // integrity; dek correspondence is proven only if the engine exposes
+  // a key-load check — probed, never assumed.
+  let scratch = { attempted: false };
+  if (opts["helper-image"] && existsSync(dbPath)) {
+    const tmp = mkdtempSync(join(tmpdir(), "molecule-backup-scratch-"));
+    copyFileSync(dbPath, join(tmp, "molecule.db"));
+    if (existsSync(dekPath)) copyFileSync(dekPath, join(tmp, "dek.key"));
+    const help = run(["docker", "run", "--rm", "--network", "none", opts["helper-image"], "--help"]);
+    const hasVerifyDek = /--verify-dek/.test(help.stdout + help.stderr);
+    const verifyDb = run(["docker", "run", "--rm", "--network", "none",
+      "-v", `${tmp}:/scratch:ro`, opts["helper-image"], "--verify-db", "/scratch/molecule.db"]);
+    scratch = {
+      attempted: true,
+      engineVerifyDbOk: verifyDb.status === 0,
+      engineVerifyDbOutput: (verifyDb.stdout + verifyDb.stderr).trim().slice(0, 500),
+      dekCorrespondenceProven: false,
+      note: hasVerifyDek
+        ? "engine exposes --verify-dek; run it against the scratch copy to prove correspondence"
+        : "engine has no --verify-dek/key-load CLI: dek correspondence is format-checked only, NOT cryptographically proven (recorded gap)",
+    };
+    if (hasVerifyDek) {
+      const verifyDek = run(["docker", "run", "--rm", "--network", "none",
+        "-v", `${tmp}:/scratch:ro`, opts["helper-image"], "--verify-dek", "/scratch"]);
+      scratch.dekCorrespondenceProven = verifyDek.status === 0;
+      scratch.note = verifyDek.status === 0
+        ? "engine key-load against scratch copy succeeded: dek corresponds to backed-up database"
+        : `engine key-load failed: ${(verifyDek.stdout + verifyDek.stderr).trim().slice(0, 300)}`;
+    }
+    run(["rm", "-rf", tmp]);
+  }
+
+  const report = {
+    backupDir, inventory, databaseVerification: dbCheck, dekFormat: dek, scratch,
+    claim: "inventory + database integrity + dek presence/format are separate claims; --verify-db alone never verifies the whole volume (plan D10 step 6)",
+  };
+  printJson(report);
+  const ok = inventory.ok && dbCheck.integrityOk && dbCheck.foreignKeyOk && dek.ok;
+  if (!ok) process.exitCode = 2;
+  return report;
+}
+
+// ---------------------------------------------------------------------------
+// Ownership migration (D2 correction 2, D10)
+// ---------------------------------------------------------------------------
+
+async function cmdOwnership(opts) {
+  requireDocker();
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const project = composeProjectName(opts, projectDir);
+  const dataVolume = resolveVolume(VOLUMES.data, project);
+  const helperImage = opts["helper-image"] ?? "molecule-helper:bundled";
+  const listing = runChecked(["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "-v", `${dataVolume}:/data:ro`, "--entrypoint", "find", helperImage,
+    "/data", "-mindepth", "1", "-printf", "%y %p\n"]);
+  const entries = listing.split("\n").filter(Boolean).map((line) => {
+    const [type, ...rest] = line.split(" ");
+    return { type: type === "d" ? "dir" : "file", path: rest.join(" ").replace(/^\/data\//, "") };
+  });
+  const plan = ownershipPlan(entries);
+  printJson({ dataVolume, entries, plan });
+  if (!opts.apply) {
+    console.log("Report only. The app entrypoint chowns known paths at recreate; --apply here chowns known files only, via a root one-off, after operator review.");
+    return plan;
+  }
+  if (plan.refuseApply && !opts["acknowledge-unknown"]) {
+    throw new Error(`unknown files present (${plan.reportUnknown.join(", ")}): review them, then re-run with --acknowledge-unknown. Unknown files are never chowned.`);
+  }
+  if (!(await confirm(opts, `Chown known Molecule files in ${dataVolume} to ${UID_ENGINE} (0600)? Unknown files untouched.`))) return plan;
+  for (const item of plan.chown) {
+    runChecked(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
+      "-v", `${dataVolume}:/data`, "--entrypoint", "chown", helperImage,
+      `${item.uid}:${item.gid}`, `/data/${item.path}`]);
+    runChecked(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
+      "-v", `${dataVolume}:/data`, "--entrypoint", "chmod", helperImage,
+      item.mode, `/data/${item.path}`]);
+  }
+  console.log("Known files chowned. Unknown files reported above were not touched.");
+  return plan;
+}
+
+// ---------------------------------------------------------------------------
+// Internal init: runs INSIDE a one-off updater container (keys/control/
+// journal volumes mounted). Imports the sidecar library defensively.
+// ---------------------------------------------------------------------------
+
+async function loadSidecarLib() {
+  const candidates = [
+    process.env.MOLECULE_UPDATER_LIB,
+    join(HERE, "..", "updater", "lib"),
+    "/opt/updater/lib",
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "adoption.mjs"))) {
+      const adoption = await import(pathToFileURL(join(dir, "adoption.mjs")).href);
+      const journal = await import(pathToFileURL(join(dir, "journal.mjs")).href);
+      const attestation = await import(pathToFileURL(join(dir, "attestation.mjs")).href);
+      const config = await import(pathToFileURL(join(dir, "config.mjs")).href);
+      const keybundle = await import(pathToFileURL(join(dir, "keybundle.mjs")).href);
+      for (const [name, fn] of [
+        ["adoption.createAdoption", adoption.createAdoption],
+        ["journal.Journal", journal.Journal],
+        ["attestation.GateManager", attestation.GateManager],
+        ["config.loadConfig", config.loadConfig],
+        ["keybundle.KeyMaterial", keybundle.KeyMaterial],
+      ]) {
+        if (typeof fn !== "function") throw new Error(`sidecar library at ${dir} lacks ${name}; adoption refuses rather than inventing formats`);
+      }
+      return { dir, adoption, journal, attestation, config, keybundle };
+    }
+  }
+  throw new Error(
+    "sidecar library scripts/updater/lib/* not found (looked in " +
+    candidates.join(", ") + "). Key/marker/attestation generation is " +
+    "the sidecar's; adoption cannot complete until it exists.");
+}
+
+async function cmdInternalInit(opts) {
+  const lib = await loadSidecarLib();
+  const cfg = lib.config.loadConfig({
+    ...process.env,
+    MOLECULE_UPDATER_KEYS_DIR: opts["keys-dir"] ?? "/keys",
+    MOLECULE_UPDATER_JOURNAL_DIR: opts["journal-dir"] ?? "/journal",
+    MOLECULE_UPDATER_CONTROL_DIR: opts["control-dir"] ?? "/control",
+    COMPOSE_PROJECT_NAME: opts.project ?? process.env.COMPOSE_PROJECT_NAME ?? "",
+    MOLECULE_PROJECT_DIR: opts["project-dir"] ?? process.env.MOLECULE_PROJECT_DIR ?? "",
+  });
+  const journalFile = join(cfg.journalDir, "journal.jsonl");
+  const journal = new lib.journal.Journal(journalFile).load();
+  if (journal.records.length > 0) {
+    throw new Error("journal already has records: re-adoption/recovery, never fresh adoption (see docs/docker-updater-recovery.md)");
+  }
+  for (const [label, path] of [
+    ["marker", join(cfg.controlDir, "adoption-marker.json")],
+    ["attestation", join(cfg.controlDir, "startup-attestation.json")],
+    ["gate", join(cfg.controlDir, "update-gate.json")],
+  ]) {
+    if (existsSync(path)) throw new Error(`${label} already present in control volume: re-adoption/recovery, refusing fresh adoption`);
+  }
+  const dbEvidence = JSON.parse(opts["db-evidence"] ?? "null");
+  if (!dbEvidence) throw new Error("--db-evidence JSON required for the first attestation (helper-readonly read of the existing database)");
+
+  const deploymentId = opts["deployment-id"] ?? randomUUID();
+  const created = lib.adoption.createAdoption({
+    cfg, journal, deploymentId,
+    deployedImageId: opts["deployed-image-id"],
+    deployedCommit: opts["deployed-commit"],
+    helperImageId: opts["helper-image-id"],
+    composeContext: JSON.parse(opts["compose-context"] ?? "{}"),
+    passphrase: opts.passphrase ?? null,
+  });
+
+  // First signed startup-consistency attestation: seq 1, gate absent,
+  // operation null/none/terminal (plan D10 step 4).
+  const gate = new lib.attestation.GateManager({
+    journal, keys: created.keys, controlDir: cfg.controlDir,
+    identity: {
+      deploymentId,
+      adoptionRecordHash: created.record.adoptionRecordHash,
+      controlVolumeId: created.record.controlVolumeId,
+    },
+  });
+  const att = gate.issue({
+    operationId: null, operationState: "none", operationTerminal: true,
+    dbOperationEvidence: dbEvidence, gateState: "absent",
+  });
+
+  // Re-read and verify our own marker + attestation against the
+  // journal chain before declaring adoption complete.
+  const marker = lib.adoption.readMarker(cfg.controlDir);
+  const reread = gate.readAttestation();
+  const chain = new lib.journal.Journal(journalFile).load();
+  const verified =
+    marker?.adoptionRecordHash === created.record.adoptionRecordHash &&
+    marker?.publicKeyFingerprint === created.keys.fingerprint &&
+    reread?.attestationSeq === 1 && reread?.gateState === "absent" &&
+    chain.records.length >= 3;
+  if (!verified) throw new Error("post-adoption self-verification failed (marker/attestation/journal); adoption NOT complete");
+
+  // Bundle + passphrase go to stdout ONCE for the operator to store
+  // separately. The host side never writes the passphrase to disk.
+  printJson({
+    deploymentId,
+    record: created.record,
+    marker,
+    attestationSeq: att.attestationSeq,
+    publicKeyFingerprint: created.keys.fingerprint,
+    bundleHash: created.bundleHash,
+    bundleText: created.bundleText,
+    passphrase: created.passphrase,
+    journalHead: chain.head(),
+    selfVerified: true,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Adoption orchestration (D10 steps 1-8)
+// ---------------------------------------------------------------------------
+
+async function cmdAdopt(opts) {
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
+  const project = composeProjectName(opts, projectDir);
+  requireDocker();
+
+  // Step 1: deployed truth.
+  const evidence = gatherEvidence(opts, projectDir);
+  printJson({ step: 1, evidence });
+  if (!evidence.tier) throw new Error(`evidence below Tier 3: ${evidence.refusals.join("; ")}`);
+  const existing = existingAdoptionEvidence(opts, projectDir, updaterImage);
+  if (existing.refuseFresh) throw new Error(existing.message);
+  const projectPath = canonicalPathCheck(projectDir);
+  if (!projectPath.ok) throw new Error(`project path cannot be mirrored: ${projectPath.problems.join("; ")}`);
+  const sentinel = sentinelCheck(opts);
+  printJson({ sentinel });
+  if (!sentinel.ok) throw new Error(`sentinel check failed: ${[...sentinel.problems, ...sentinel.canonicalProblems].join("; ")}`);
+  if (!sentinel.diskPreflightAvailable) {
+    console.log(`NOTE: ${sentinel.note}`);
+  }
+
+  let deployedImageId = evidence.imageId;
+  const anchorCommit = evidence.anchorCommit;
+
+  // Tier 2: fresh build from the declared commit, redeployed in the
+  // planned recreate; baseline verified by construction.
+  if (evidence.tier === 2) {
+    if (!(await confirm(opts, `Build fresh image from declared commit ${anchorCommit} (Tier 2)?`))) throw new Error("aborted");
+    const tmp = mkdtempSync(join(tmpdir(), "molecule-adopt-build-"));
+    try {
+      runChecked(["git", "clone", "--quiet", opts["test-remote"] ?? CANONICAL_REMOTE, tmp], { timeoutMs: 300_000 });
+      runChecked(["git", "-C", tmp, "checkout", "--quiet", anchorCommit]);
+      runChecked(["docker", "build", "-f", "Dockerfile.web",
+        "--build-arg", `MOLECULE_COMMIT=${anchorCommit}`,
+        "-t", `${APP_IMAGE_REPO}:${commit12(anchorCommit)}`, tmp],
+        { timeoutMs: 1_800_000 });
+    } finally { run(["rm", "-rf", tmp]); }
+    deployedImageId = inspectJson(["docker", "image", "inspect", `${APP_IMAGE_REPO}:${commit12(anchorCommit)}`])?.Id;
+    if (!deployedImageId) throw new Error("Tier 2 build did not produce an image");
+  }
+
+  // Step 2: tag current/previous/<commit12> to the exact image ID.
+  if (!(await confirm(opts, `Tag ${deployedImageId} as ${adoptionTags(anchorCommit).join(", ")}?`))) throw new Error("aborted");
+  for (const tag of adoptionTags(anchorCommit)) runChecked(["docker", "tag", deployedImageId, tag]);
+  for (const tag of adoptionTags(anchorCommit)) {
+    const id = inspectJson(["docker", "image", "inspect", tag])?.Id;
+    if (id !== deployedImageId) throw new Error(`tag ${tag} resolves to ${id}, not ${deployedImageId}`);
+  }
+  console.log("Step 2 done: tags verified against exact image ID.");
+
+  // Build/load helper (sidecar image must exist; build is operator's
+  // explicit step because it needs the pinned CLI checksums).
+  if (!inspectJson(["docker", "image", "inspect", updaterImage])) {
+    throw new Error(`updater image ${updaterImage} not built. Build it first with pinned CLI checksums (see Dockerfile.updater header / runbook), then re-run adoption.`);
+  }
+  const helper = await loadHelper(opts);
+  console.log(`Trusted helper loaded and pinned: ${helper.helperImageId}`);
+
+  // Step 3: seed the repo volume at the deployed commit.
+  const repoVolume = resolveVolume(VOLUMES.repo, project);
+  if (!(await confirm(opts, `Seed repo volume ${repoVolume} by cloning canonical repo at ${anchorCommit}?`))) throw new Error("aborted");
+  const seed = run(["docker", "run", "--rm", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges",
+    "-v", `${repoVolume}:/repo`, "--entrypoint", "sh", updaterImage, "-c",
+    // argv-built script with values passed as positional parameters,
+    // never interpolated into the shell string.
+    'set -eu; if [ -e /repo/.git ]; then echo "repo volume already seeded" >&2; exit 3; fi; ' +
+    'git clone --quiet "$1" /repo; git -C /repo checkout --quiet "$2"; ' +
+    'test -z "$(git -C /repo status --porcelain)"; git -C /repo rev-parse HEAD',
+    "seed", opts["test-remote"] ?? CANONICAL_REMOTE, anchorCommit],
+    { timeoutMs: 300_000 });
+  if (seed.status !== 0) throw new Error(`repo volume seeding failed: ${seed.stderr.trim() || seed.stdout.trim()}`);
+  console.log(`Step 3 done: repo volume at ${seed.stdout.trim()}`);
+
+  // Database evidence for the first attestation (helper-readonly).
+  const dataVolume = resolveVolume(VOLUMES.data, project);
+  const schemaOut = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "-v", `${dataVolume}:/data:ro`, helper.helperImageId,
+    "--db-schema-version", "/data/molecule.db"]);
+  const schemaVersion = Number.parseInt(schemaOut.stdout.trim(), 10);
+  let instanceId = opts["instance-id"] ?? null;
+  if (!instanceId) {
+    const q = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+      "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "-v", `${dataVolume}:/data:ro`, "--entrypoint", "sqlite3", helper.helperImageId,
+      "-readonly", "-batch", "-noheader", "/data/molecule.db",
+      "SELECT value FROM settings WHERE key='instance_id';"]);
+    instanceId = q.status === 0 ? q.stdout.trim() : null;
+  }
+  if (!instanceId) {
+    throw new Error("could not read instance_id from the existing database; supply --instance-id (from the app status) — the first attestation must bind real database evidence");
+  }
+  const dbEvidence = {
+    operationId: null, operationState: "none", operationTerminal: true,
+    schemaVersion: Number.isSafeInteger(schemaVersion) ? schemaVersion : null,
+    instanceId, source: "helper-readonly",
+    observedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+  };
+
+  // Step 4: keys + bundle + marker + first attestation, inside a
+  // one-off updater container mounting only keys/control/journal.
+  if (!(await confirm(opts, "Generate signing keys, marker, journal genesis, key bundle and first attestation?"))) throw new Error("aborted");
+  const composeContext = {
+    projectName: project, projectDirectory: projectDir,
+    composeFiles: ["docker-compose.web.yml"], profiles: ["updater"],
+    sentinelDir: sentinel.path, diskPreflightAvailable: sentinel.diskPreflightAvailable,
+    evidenceTier: evidence.tier, baselineUnverified: evidence.baselineUnverified,
+  };
+  const initOut = runChecked(["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp",
+    "-v", `${resolveVolume(VOLUMES.keys, project)}:/keys`,
+    "-v", `${resolveVolume(VOLUMES.control, project)}:/control`,
+    "-v", `${resolveVolume(VOLUMES.journal, project)}:/journal`,
+    "--entrypoint", "node", updaterImage, "/opt/adopt/adopt.mjs", "internal-init",
+    "--project", project, "--project-dir", projectDir,
+    "--deployed-image-id", deployedImageId,
+    "--deployed-commit", anchorCommit,
+    "--helper-image-id", helper.helperImageId,
+    "--compose-context", JSON.stringify(composeContext),
+    "--db-evidence", JSON.stringify(dbEvidence),
+  ], { timeoutMs: 300_000 });
+  const init = JSON.parse(initOut);
+  console.log(`Step 4 done. Public-key fingerprint: ${init.publicKeyFingerprint}`);
+  console.log("\n=== KEY BUNDLE (store offline, separately from passphrase) ===");
+  console.log(init.bundleText.trim());
+  console.log("=== BUNDLE PASSPHRASE (shown once; store in password manager / vault, NEVER with the bundle, NEVER in .env/journal/project dir) ===");
+  console.log(init.passphrase);
+  console.log("================================================================\n");
+  if (opts["bundle-out"]) {
+    writeFileSync(opts["bundle-out"], init.bundleText, { mode: 0o600 });
+    chmodSync(opts["bundle-out"], 0o600);
+    console.log(`Bundle also written to ${opts["bundle-out"]} (0600). Passphrase was NOT written anywhere.`);
+  }
+
+  // Step 5: compose edits (diff printed; written only with --apply).
+  console.log("Step 5: compose edits");
+  await cmdComposeDiff({ ...opts, "project-dir": projectDir });
+
+  // Operator .env keys adoption owns (helper pin, project dir, socket
+  // GID). The sidecar itself writes only its two managed keys.
+  const envPath = join(projectDir, ".env");
+  const dockerGid = run(["getent", "group", "docker"]).stdout.split(":")[2] ?? "";
+  const operatorEnv = {
+    MOLECULE_HELPER_IMAGE_ID: helper.helperImageId,
+    MOLECULE_PROJECT_DIR: projectDir,
+    MOLECULE_SENTINEL_DIR: sentinel.path,
+    ...(dockerGid ? { DOCKER_SOCKET_GID: dockerGid } : {}),
+  };
+  console.log("Operator .env keys for adoption:", operatorEnv);
+  if (opts["apply-env"]) {
+    if (await confirm(opts, `Write operator keys to ${envPath}?`)) {
+      let text = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+      for (const [k, v] of Object.entries(operatorEnv)) {
+        const re = new RegExp(`^${k}=.*$`, "m");
+        text = re.test(text) ? text.replace(re, `${k}=${v}`) : text + `${k}=${v}\n`;
+      }
+      writeFileSync(envPath, text);
+      console.log("Operator .env keys written.");
+    }
+  } else {
+    console.log("Not written (re-run with --apply-env or add them by hand).");
+  }
+
+  // Step 6: full backup verification (operator took the backup).
+  if (opts["backup-dir"]) {
+    console.log("Step 6: backup verification");
+    await cmdBackupVerify({ ...opts, "helper-image": helper.helperImageId });
+    if (process.exitCode === 2) throw new Error("backup verification failed; adoption stops before recreate");
+  } else {
+    console.log("Step 6 SKIPPED: no --backup-dir. Take a full data-volume backup and verify it (backup-verify) BEFORE the recreate. Adoption does not recreate without it unless --recreate is passed with that risk accepted by the operator.");
+  }
+
+  // Step 7: path-mirroring proof — host vs sidecar rendered config.
+  console.log("Step 7: path-mirroring proof");
+  const hostRendered = runChecked(["docker", "compose", "-f", composeFilePath(opts, projectDir),
+    "--profile", "updater", "config"], { cwd: projectDir });
+  const sidecarRendered = runChecked(["docker", "run", "--rm", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "-v", "/var/run/docker.sock:/var/run/docker.sock",
+    "-v", `${projectDir}:${projectDir}`,
+    "-w", projectDir, "--entrypoint", "docker", updaterImage,
+    "compose", "-f", composeFilePath(opts, projectDir), "--profile", "updater", "config"]);
+  const mirror = renderedConfigMirror(hostRendered, sidecarRendered);
+  printJson({ renderedConfigMirror: mirror });
+  if (!mirror.match) throw new Error("rendered compose config hash mismatch host vs sidecar: path mirroring NOT proven, adoption fails closed before recreate");
+
+  const record = {
+    format: "molecule-adoption-operator-record", version: 1,
+    project, projectDir, evidenceTier: evidence.tier,
+    baselineUnverified: evidence.baselineUnverified,
+    deployedCommit: anchorCommit, deployedImageId,
+    helperImageId: helper.helperImageId,
+    publicKeyFingerprint: init.publicKeyFingerprint,
+    bundleHash: init.bundleHash, deploymentId: init.deploymentId,
+    adoptionRecordHash: init.record.adoptionRecordHash,
+    sentinel, renderedConfigHash: mirror.hostHash,
+    createdAt: new Date().toISOString(),
+  };
+  if (opts["record-out"]) {
+    writeFileSync(opts["record-out"], JSON.stringify(record, null, 2) + "\n");
+    console.log(`Operator adoption record written to ${opts["record-out"]} (no secrets).`);
+  }
+  printJson({ adoptionRecord: record });
+
+  // Step 8: one planned recreate + acceptance verification.
+  if (opts.recreate) {
+    if (!opts["backup-dir"] && !opts["accept-no-backup"]) {
+      throw new Error("--recreate requires a verified --backup-dir (or explicit --accept-no-backup)");
+    }
+    if (!(await confirm(opts, "Recreate app + start sidecar (the one planned interruption)?"))) throw new Error("aborted before recreate");
+    runChecked(["docker", "compose", "-f", composeFilePath(opts, projectDir),
+      "--profile", "updater", "up", "-d"], { cwd: projectDir, timeoutMs: 600_000 });
+    await cmdVerify({ ...opts, "project-dir": projectDir, record: opts["record-out"] });
+  } else {
+    console.log("Step 8 not run: recreate explicitly with --recreate, or run docker compose --profile updater up -d yourself, then `adopt.mjs verify`.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Post-recreate acceptance verification (D10 step 8 + privilege boundary)
+// ---------------------------------------------------------------------------
+
+const PEERCRED_PY = [
+  "import socket,struct,sys",
+  "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)",
+  "s.settimeout(5); s.connect(sys.argv[1])",
+  "cred=s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i'))",
+  "pid,uid,gid=struct.unpack('3i',cred)",
+  "print(uid)",
+].join(";");
+
+async function cmdVerify(opts) {
+  requireDocker();
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const project = composeProjectName(opts, projectDir);
+  const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
+  const record = opts.record && existsSync(opts.record)
+    ? JSON.parse(readFileSync(opts.record, "utf8")) : null;
+  const checks = [];
+  const add = (name, ok, detail = "") => checks.push({ name, ok, detail });
+
+  const psOut = run(["docker", "compose", "-f", composeFilePath(opts, projectDir),
+    "--profile", "updater", "ps", "-q"], { cwd: projectDir });
+  const containerIds = psOut.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+  const containers = containerIds.map((id) => inspectJson(["docker", "inspect", id])).filter(Boolean);
+  const app = containers.find((c) => c.Config?.Labels?.["com.docker.compose.service"] === APP_SERVICE);
+  const sidecar = containers.find((c) => c.Config?.Labels?.["com.docker.compose.service"] === "molecule-updater");
+  add("app container running", app?.State?.Running === true, app?.Id ?? "not found");
+  add("sidecar container running", sidecar?.State?.Running === true, sidecar?.Id ?? "not found");
+
+  const mountsOf = (c) => (c?.Mounts ?? []).map((m) => ({ source: m.Source, dest: m.Destination, rw: m.RW }));
+  const appMounts = mountsOf(app);
+  const sidecarMounts = mountsOf(sidecar);
+  add("app has NO docker socket", !appMounts.some((m) => m.dest === "/var/run/docker.sock"));
+  for (const dest of ["/keys", "/journal", "/backups", "/build", "/sentinel"]) {
+    add(`app has no ${dest} mount`, !appMounts.some((m) => m.dest === dest));
+  }
+  const controlMount = appMounts.find((m) => m.dest === "/control");
+  add("app control mount is read-only", controlMount != null && controlMount.rw === false,
+    JSON.stringify(controlMount ?? null));
+  add("sidecar has docker socket", sidecarMounts.some((m) => m.dest === "/var/run/docker.sock"));
+  const sidecarPorts = sidecar?.NetworkSettings?.Ports ?? {};
+  add("sidecar publishes no ports", Object.values(sidecarPorts).every((v) => !v),
+    JSON.stringify(sidecarPorts));
+  add("sidecar rootfs read-only + cap_drop ALL",
+    sidecar?.HostConfig?.ReadonlyRootfs === true &&
+    (sidecar?.HostConfig?.CapDrop ?? []).includes("ALL"));
+
+  // Control volume state + fingerprint.
+  const controlEntries = volumeEntries(resolveVolume(VOLUMES.control, project), updaterImage) ?? [];
+  add("adoption marker present", controlEntries.includes("adoption-marker.json"), controlEntries.join(","));
+  add("startup attestation present", controlEntries.includes("startup-attestation.json"));
+  add("gate absent after adoption", !controlEntries.includes("update-gate.json"));
+  if (record?.publicKeyFingerprint) {
+    const markerOut = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+      "-v", `${resolveVolume(VOLUMES.control, project)}:/control:ro`,
+      "--entrypoint", "cat", updaterImage, "/control/adoption-marker.json"]);
+    let marker = null;
+    try { marker = JSON.parse(markerOut.stdout); } catch { /* checked below */ }
+    add("marker fingerprint matches adoption record",
+      marker?.publicKeyFingerprint === record.publicKeyFingerprint,
+      marker?.publicKeyFingerprint ?? "unreadable");
+  }
+  if (record?.helperImageId) {
+    const helper = inspectJson(["docker", "image", "inspect", record.helperImageId]);
+    add("trusted helper image ID present and exact", helper?.Id === record.helperImageId);
+  }
+  if (record?.deployedCommit) {
+    const currentId = inspectJson(["docker", "image", "inspect", `${APP_IMAGE_REPO}:current`])?.Id;
+    add("current alias resolves to adopted image", currentId === record.deployedImageId, currentId ?? "");
+  }
+
+  // Sentinel statvfs from inside the sidecar.
+  if (sidecar) {
+    const statvfs = run(["docker", "exec", sidecar.Id, "python3", "-c",
+      "import os,sys; st=os.statvfs(sys.argv[1]); print(st.f_bavail*st.f_frsize)",
+      process.env.MOLECULE_SENTINEL_DIR ?? "/sentinel"]);
+    add("sentinel statvfs readable in sidecar", statvfs.status === 0 && Number(statvfs.stdout.trim()) >= 0,
+      statvfs.stdout.trim() || statvfs.stderr.trim());
+  }
+
+  // Live UID/GID mapping verification (correction 3): peer cred,
+  // socket gid/mode, web denial, fake-listener rejection.
+  let peerUid = null, socketGid = null, socketMode = null;
+  if (sidecar) {
+    const stat = run(["docker", "exec", sidecar.Id, "python3", "-c",
+      "import os,sys; st=os.stat(sys.argv[1]); print(st.st_gid, oct(st.st_mode & 0o777))",
+      "/rpc/engine.sock"]);
+    if (stat.status === 0) {
+      const [gid, mode] = stat.stdout.trim().split(/\s+/);
+      socketGid = Number(gid); socketMode = Number.parseInt(mode, 8);
+    }
+    const peer = run(["docker", "exec", sidecar.Id, "python3", "-c", PEERCRED_PY, "/rpc/engine.sock"]);
+    if (peer.status === 0) peerUid = Number(peer.stdout.trim());
+  }
+  let webCanConnect = null, webCanTraverse = null;
+  if (app) {
+    const connect = run(["docker", "exec", "--user", String(UID_WEB), app.Id, "python3", "-c",
+      "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/rpc/engine.sock'); print('connected')"]);
+    webCanConnect = connect.status === 0;
+    const traverse = run(["docker", "exec", "--user", String(UID_WEB), app.Id, "ls", "/rpc"]);
+    webCanTraverse = traverse.status === 0;
+    const readDb = run(["docker", "exec", "--user", String(UID_WEB), app.Id, "head", "-c", "1", "/app/data/molecule.db"]);
+    add("web UID cannot read engine database", readDb.status !== 0);
+    const readDek = run(["docker", "exec", "--user", String(UID_WEB), app.Id, "head", "-c", "1", "/app/data/dek.key"]);
+    add("web UID cannot read dek.key", readDek.status !== 0);
+    const ps = run(["docker", "exec", app.Id, "ps", "-eo", "uid,comm"]);
+    add("engine and web run as distinct UIDs 10002/10001",
+      ps.status === 0 && new RegExp(`^\\s*${UID_ENGINE}\\s`, "m").test(ps.stdout) &&
+      new RegExp(`^\\s*${UID_WEB}\\s`, "m").test(ps.stdout),
+      ps.stdout.trim().split("\n").slice(0, 6).join(" | "));
+  }
+  // Fake listener: a wrong-UID listener on a scratch volume must be
+  // identifiable (and thus rejected) by SO_PEERCRED.
+  let fakeListenerUid = null;
+  const scratchVolume = `molecule-adopt-fake-${randomUUID().slice(0, 8)}`;
+  try {
+    runChecked(["docker", "volume", "create", scratchVolume]);
+    const listener = run(["docker", "run", "-d", "--rm", "--network", "none",
+      "--user", String(UID_WEB), "-v", `${scratchVolume}:/rpc`,
+      "--entrypoint", "python3", updaterImage, "-c",
+      "import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('/rpc/engine.sock'); s.listen(1); time.sleep(30)"]);
+    if (listener.status === 0) {
+      run(["sleep", "1"]);
+      const peer = run(["docker", "run", "--rm", "--network", "none",
+        "-v", `${scratchVolume}:/rpc`, "--entrypoint", "python3", updaterImage,
+        "-c", PEERCRED_PY, "/rpc/engine.sock"]);
+      if (peer.status === 0) fakeListenerUid = Number(peer.stdout.trim());
+      run(["docker", "rm", "-f", listener.stdout.trim()]);
+    }
+  } finally {
+    run(["docker", "volume", "rm", "-f", scratchVolume]);
+  }
+  const peerAssessment = peerCredAssessment({
+    peerUid, socketGid, socketMode, webCanConnect, webCanTraverse, fakeListenerUid,
+  });
+  checks.push(...peerAssessment.checks);
+
+  if (opts["health-url"]) {
+    const health = run(["curl", "-fsS", "--max-time", "10", opts["health-url"]]);
+    add(`health endpoint ${opts["health-url"]}`, health.status === 0, health.stdout.trim().slice(0, 200));
+  }
+
+  const assessment = privilegeAssessment(checks);
+  printJson({ project, assessment });
+  if (!assessment.ok) process.exitCode = 2;
+  return assessment;
+}
+
+// ---------------------------------------------------------------------------
+// Standalone bundle decrypt + manual gate procedure pointer
+// ---------------------------------------------------------------------------
+
+async function readPassphrase(opts) {
+  if (opts["passphrase-env"]) {
+    const value = process.env[opts["passphrase-env"]];
+    if (!value) throw new Error(`environment variable ${opts["passphrase-env"]} is empty`);
+    return value;
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const value = await new Promise((res) => rl.question("Bundle passphrase (not echoed by your terminal history; input is visible): ", res));
+  rl.close();
+  return value.trim();
+}
+
+async function cmdBundleDecrypt(opts) {
+  if (!opts.bundle) throw new Error("--bundle <file> required");
+  const text = readFileSync(opts.bundle, "utf8");
+  const passphrase = await readPassphrase(opts);
+  // Prefer the sidecar library when present (same format; cross-checked
+  // in tests). Standalone lib.mjs decrypt is the no-app path.
+  let result = null;
+  try {
+    const lib = await loadSidecarLib();
+    const restored = lib.keybundle.restoreKeyBundle(text, passphrase, {
+      revokedFingerprints: (opts["revoked-fingerprint"] ? [opts["revoked-fingerprint"]] : []),
+    });
+    result = {
+      via: "sidecar library",
+      publicKeyFingerprint: restored.keys.fingerprint,
+      snapshotKeyFingerprint: restored.keys.snapshotFingerprint,
+      adoptionRecordHash: restored.adoptionRecordHash,
+      createdAt: restored.createdAt,
+      plaintext: {
+        privateKeyPem: restored.keys.privatePem(),
+        snapshotKeyHex: restored.keys.snapshotKey.toString("hex"),
+      },
+    };
+  } catch (err) {
+    if (!/not found/.test(err.message)) throw err;
+    const dec = decryptBundle(text, passphrase);
+    result = {
+      via: "standalone (scripts/adopt/lib.mjs)",
+      publicKeyFingerprint: dec.header.publicKeyFingerprint,
+      snapshotKeyFingerprint: dec.header.snapshotKeyFingerprint,
+      adoptionRecordHash: dec.plaintext.adoptionRecordHash,
+      createdAt: dec.header.createdAt,
+      plaintext: dec.plaintext,
+    };
+  }
+  const { plaintext, ...summary } = result;
+  printJson(summary);
+  if (opts.out) {
+    writeFileSync(opts.out, JSON.stringify(plaintext, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(opts.out, 0o600);
+    console.error(`Plaintext key material written to ${opts.out} (0600). Treat as the private key itself; delete after restore.`);
+  } else {
+    console.error("Key material NOT printed. Use --out <file> (0600) only when restoring into a fresh signing-key volume.");
+  }
+}
+
+function cmdManualGate() {
+  console.log([
+    "Manual gate procedure (plan D6) — summary; full text in docs/docker-updater-recovery.md.",
+    "",
+    "There is NO manual ungating by deleting the gate file. Hand-removing",
+    "/control/update-gate.json creates the ambiguous gate-absent/no-outcome",
+    "state; the engine stays fail-closed and the sidecar must recreate the",
+    "gate and run operator-acknowledged reconciliation. With the sidecar",
+    "unavailable there is no manual ungating at all.",
+    "",
+    "The only exit: verify no update is in flight, stop the app, then",
+    "operator-acknowledged sidecar reconciliation — the sidecar verifies",
+    "terminal/database/journal/health evidence and performs a fresh",
+    "two-phase clear (attestation A -> intent -> removal -> durable",
+    "gate-cleared outcome -> attestation B), then restart.",
+    "",
+    "This tool deliberately has no gate-delete operation.",
+  ].join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+
+const USAGE = `Usage: adopt.mjs <plan|adopt|compose-diff|backup-verify|ownership|helper-load|verify|bundle-decrypt|manual-gate> [options]
+See docs/docker-updater-adoption.md for the operator runbook.`;
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  const opts = parseOpts(rest);
+  switch (command) {
+    case "plan": await cmdPlan(opts); break;
+    case "adopt": await cmdAdopt(opts); break;
+    case "compose-diff": await cmdComposeDiff(opts); break;
+    case "backup-verify": await cmdBackupVerify(opts); break;
+    case "ownership": await cmdOwnership(opts); break;
+    case "helper-load": await cmdHelperLoad(opts); break;
+    case "verify": await cmdVerify(opts); break;
+    case "bundle-decrypt": await cmdBundleDecrypt(opts); break;
+    case "manual-gate": cmdManualGate(); break;
+    case "internal-init": await cmdInternalInit(opts); break;
+    default:
+      console.error(USAGE);
+      process.exitCode = command ? 2 : 0;
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(`ERROR: ${err.message}`);
+    process.exit(1);
+  });
+}
+
+export { loadSidecarLib, gatherEvidence, sentinelCheck };

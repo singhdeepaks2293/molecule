@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// Atomic DB restore, executed INSIDE the trusted helper one-off
+// (plan D4 step 11, correction 8). Helper image contract:
+//   /usr/local/bin/molecule-engine   (engine CLI modes)
+//   /opt/updater/restore.mjs         (this file)
+//   node + sqlite3 available
+// Mounts: data volume RW at /data (only RW data mount in the design),
+// backup-artifact volume RO at /backups, network none.
+//
+// Procedure: copy verified backup to a temp file on the data volume
+// (same filesystem), verify temp copy (hash + integrity/FK), 0600,
+// fsync temp, atomic rename over molecule.db, remove stale
+// -wal/-shm, fsync directory, re-verify in place.
+// Crash points: before rename live DB untouched (temp discarded /
+// re-copied idempotently); after rename before WAL/SHM removal,
+// reconciliation removes stale files and re-verifies before any
+// engine start; after removal, verify-in-place gates previous start.
+//
+// Usage: node restore.mjs --backup /backups/backup-<op>.db \
+//          --data-dir /data --expected-sha256 <hex> [--owner-uid 10002]
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 2) out[argv[i].replace(/^--/, '')] = argv[i + 1];
+  return out;
+}
+const sha256File = (f) => createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+function fsyncDir(dir) {
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function sqliteCheck(file) {
+  const uri = `file:${file}?mode=ro`;
+  for (const pragma of ['PRAGMA integrity_check;', 'PRAGMA foreign_key_check;']) {
+    const r = spawnSync('sqlite3', ['-readonly', uri, pragma], { encoding: 'utf8', timeout: 120000 });
+    const ok = pragma.includes('integrity') ? r.stdout.trim() === 'ok' : r.stdout.trim() === '';
+    if (r.status !== 0 || !ok) throw new Error(`${pragma} failed on ${file}: ${r.stdout} ${r.stderr}`);
+  }
+}
+
+export function restoreDb({ backup, dataDir, expectedSha256, ownerUid = null, ownerGid = null }) {
+  if (!expectedSha256 || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error('expected backup sha256 required; refusing unverified restore');
+  }
+  const backupHash = sha256File(backup);
+  if (backupHash !== expectedSha256) {
+    throw new Error(`backup hash ${backupHash} != expected ${expectedSha256}; live DB untouched`);
+  }
+  sqliteCheck(backup);
+  const live = path.join(dataDir, 'molecule.db');
+  const tmp = path.join(dataDir, `.molecule.db.restore-tmp`);
+  // Idempotent: a leftover temp from a crashed restore is discarded.
+  try { fs.unlinkSync(tmp); } catch { /* absent */ }
+  fs.copyFileSync(backup, tmp);
+  if (sha256File(tmp) !== expectedSha256) {
+    fs.unlinkSync(tmp);
+    throw new Error('temp copy hash mismatch; live DB untouched');
+  }
+  sqliteCheck(tmp);
+  fs.chmodSync(tmp, 0o600);
+  if (ownerUid !== null) {
+    try { fs.chownSync(tmp, ownerUid, ownerGid ?? ownerUid); }
+    catch (e) { throw new Error(`chown temp db to engine uid failed: ${e.message}`); }
+  }
+  const fd = fs.openSync(tmp, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, live); // atomic, same filesystem
+  for (const suffix of ['-wal', '-shm']) {
+    try { fs.unlinkSync(live + suffix); } catch { /* absent */ }
+  }
+  fsyncDir(dataDir);
+  sqliteCheck(live);
+  return { restored: live, sha256: sha256File(live) };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  try {
+    const args = parseArgs(process.argv.slice(2));
+    const result = restoreDb({
+      backup: args.backup, dataDir: args['data-dir'] || '/data',
+      expectedSha256: args['expected-sha256'],
+      ownerUid: args['owner-uid'] ? Number(args['owner-uid']) : null,
+      ownerGid: args['owner-gid'] ? Number(args['owner-gid']) : null,
+    });
+    console.log(JSON.stringify({ ok: true, ...result }));
+  } catch (e) {
+    console.error(JSON.stringify({ ok: false, error: e.message }));
+    process.exit(1);
+  }
+}

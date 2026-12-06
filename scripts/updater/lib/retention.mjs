@@ -1,0 +1,130 @@
+// Image alias table + retention (plan D5 incl. v0.6 correction 6,
+// v0.7 clarification 3). Exact image IDs in the journal are
+// authoritative; aliases are operator conveniences. Losing an alias
+// never makes an image deletion-eligible: eligibility is deadline
+// based only. Retained images carry molecule-web:retained-<id12>.
+// External deletion is detected, never assumed away, with
+// role-specific consequences.
+export const IMAGE_REPO = 'molecule-web';
+export const commitTag = (commit) => `${IMAGE_REPO}:${commit.slice(0, 12)}`;
+export const aliasTag = (alias) => `${IMAGE_REPO}:${alias}`;
+export const retainedTag = (imageId) =>
+  `${IMAGE_REPO}:retained-${imageId.replace(/^sha256:/, '').slice(0, 12)}`;
+
+// Alias-state transition table (D5). A=deployed, B=candidate, P=prior previous.
+export const ALIAS_TABLE = Object.freeze({
+  adoption:            { current: 'A', previous: 'A', staged: null },
+  'pre-build':         { current: 'A', previous: 'P', staged: 'prior-or-null' },
+  'candidate-built':   { current: 'A', previous: 'A', staged: 'B' },
+  maintenance:         { current: 'A', previous: 'A', staged: 'B' },
+  'candidate-running': { current: 'A', previous: 'A', staged: 'B' },
+  'final-promotion':   { current: 'B', previous: 'A', staged: 'B' },
+  'health-failure':    { current: 'A', previous: 'A', staged: 'B' },
+  'rolled-back':       { current: 'A', previous: 'A', staged: 'B' },
+  recovery:            { current: 'A', previous: 'A', staged: 'B' },
+});
+
+export class Retention {
+  constructor({ journal, docker, clock = () => new Date() }) {
+    this.journal = journal;
+    this.docker = docker;
+    this.clock = clock;
+  }
+
+  // Journal intent/outcome around every tag move; idempotent.
+  async moveAlias(alias, imageId, operationId = null) {
+    const intent = this.journal.intent('alias-move', { operationId, alias, imageId, ref: aliasTag(alias) });
+    await this.docker.tagImage(imageId, IMAGE_REPO, alias);
+    await this.docker.verifyTagResolvesTo(aliasTag(alias), imageId);
+    this.journal.outcome('alias-move', { operationId, intentSeq: intent.seq, alias, imageId });
+  }
+
+  async recordRetained({ imageId, role, deadlineISO, operationId = null }) {
+    const tag = retainedTag(imageId);
+    const intent = this.journal.intent('retention-record', {
+      operationId, imageId, role, deadline: deadlineISO, retentionTag: tag,
+    });
+    await this.docker.tagImage(imageId, IMAGE_REPO, tag.split(':')[1]);
+    this.journal.append('retention', {
+      operationId, intentSeq: intent.seq, imageId, role,
+      deadline: deadlineISO, retentionTag: tag,
+    });
+  }
+
+  // Latest retention record per image ID.
+  retainedImages() {
+    const byId = new Map();
+    for (const r of this.journal.records) {
+      if (r.kind === 'retention') byId.set(r.imageId, r);
+      if (r.kind === 'outcome' && r.action === 'image-delete') byId.delete(r.imageId);
+    }
+    return [...byId.values()];
+  }
+
+  isEligible(record, now = this.clock()) {
+    return Date.parse(record.deadline) <= now.getTime();
+  }
+
+  // Verify every retained ID still exists and its retention tag
+  // resolves to it. Returns breaches with D5 consequences:
+  // historical -> recorded breach, preflight refuses until operator
+  // acknowledgement; staged -> run refused; current/rollback ->
+  // gated recovery, no substitute.
+  async verifyRetained() {
+    const breaches = [];
+    for (const rec of this.retainedImages()) {
+      const img = await this.docker.inspectImage(rec.imageId);
+      if (!img) {
+        const consequence = rec.role === 'historical-retained' ? 'breach-ack-required'
+          : rec.role === 'staged' ? 'run-refused'
+          : 'gated-recovery';
+        breaches.push({ imageId: rec.imageId, role: rec.role, deadline: rec.deadline, consequence });
+        continue;
+      }
+      const tagId = await this.docker.imageIdOf(rec.retentionTag);
+      if (tagId !== rec.imageId) {
+        breaches.push({ imageId: rec.imageId, role: rec.role, deadline: rec.deadline,
+          consequence: 'tag-drift', tagResolvesTo: tagId });
+      }
+    }
+    return breaches;
+  }
+
+  async journalBreaches(breaches, operationId = null) {
+    for (const b of breaches) {
+      this.journal.observation('retention-breach', { operationId, ...b });
+    }
+  }
+
+  breachAcknowledged(imageId) {
+    return this.journal.find((r) => r.kind === 'operator-acknowledge' &&
+      r.action === 'retention-breach' && r.imageId === imageId).length > 0;
+  }
+
+  // Delete only exact journaled IDs whose deadline has elapsed.
+  // Never by tag, never broad membership, never a global prune.
+  async pruneEligible(operationId = null) {
+    const deleted = [];
+    for (const rec of this.retainedImages()) {
+      if (!this.isEligible(rec)) continue;
+      if (rec.role === 'current') continue; // serving image is never pruned here
+      const intent = this.journal.intent('image-delete', {
+        operationId, imageId: rec.imageId, role: rec.role, deadline: rec.deadline,
+      });
+      try {
+        await this.docker.deleteImage(rec.imageId);
+        this.journal.outcome('image-delete', { operationId, intentSeq: intent.seq, imageId: rec.imageId });
+        deleted.push(rec.imageId);
+      } catch (e) {
+        if (e.status === 404) {
+          this.journal.observation('image-already-absent', {
+            operationId, intentSeq: intent.seq, imageId: rec.imageId,
+          });
+          this.journal.outcome('image-delete', { operationId, intentSeq: intent.seq, imageId: rec.imageId, alreadyAbsent: true });
+          deleted.push(rec.imageId);
+        } else throw e;
+      }
+    }
+    return deleted;
+  }
+}

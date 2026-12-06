@@ -1,0 +1,56 @@
+// Sidecar configuration from environment (mounts per plan D1).
+// Defaults are the in-container paths; tests override every path.
+import path from 'node:path';
+
+export function loadConfig(env = process.env) {
+  const num = (name, dflt) => (env[name] ? Number(env[name]) : dflt);
+  return {
+    production: env.MOLECULE_PRODUCTION === '1',
+    // Mounts (D1 table)
+    dockerSocket: env.MOLECULE_DOCKER_SOCKET || '/var/run/docker.sock',
+    keysDir: env.MOLECULE_UPDATER_KEYS_DIR || '/keys',
+    journalDir: env.MOLECULE_UPDATER_JOURNAL_DIR || '/journal',
+    backupsDir: env.MOLECULE_UPDATER_BACKUPS_DIR || '/backups',
+    controlDir: env.MOLECULE_UPDATER_CONTROL_DIR || '/control',
+    buildDir: env.MOLECULE_UPDATER_BUILD_DIR || '/build',
+    repoDir: env.MOLECULE_REPO_DIR || '/repo',
+    projectDirectory: env.MOLECULE_PROJECT_DIR || null, // host-identical bind path
+    sentinelDir: env.MOLECULE_DAEMON_SENTINEL_DIR || '/daemon-sentinel',
+    rpcSocket: env.MOLECULE_ENGINE_RPC_SOCKET || '/rpc/engine.sock',
+    dataDir: env.MOLECULE_UPDATER_DATA_DIR || '/data', // RO mount in sidecar (D1)
+    dataVolumeName: env.MOLECULE_DATA_VOLUME || 'molecule-data',
+    backupsVolumeName: env.MOLECULE_BACKUPS_VOLUME || 'molecule-updater-backups',
+    // Deployment identity (adoption record mirrors these)
+    projectName: env.COMPOSE_PROJECT_NAME || env.MOLECULE_COMPOSE_PROJECT || null,
+    composeFiles: (env.MOLECULE_COMPOSE_FILES || '').split(':').filter(Boolean),
+    envFiles: (env.MOLECULE_COMPOSE_ENV_FILES || '').split(':').filter(Boolean),
+    profiles: ['updater'],
+    service: env.MOLECULE_APP_SERVICE || 'molecule-web',
+    helperImageId: env.MOLECULE_HELPER_IMAGE_ID || null, // exact ID, pinned at adoption
+    helperTar: env.MOLECULE_HELPER_TAR || '/opt/helper.tar',
+    helperMeta: env.MOLECULE_HELPER_META || '/opt/helper.json',
+    expectedEngineUid: num('MOLECULE_ENGINE_UID', 10002),
+    // Internal HTTP endpoint (internal network only, no published port)
+    httpHost: env.MOLECULE_UPDATER_HTTP_HOST || '0.0.0.0',
+    httpPort: num('MOLECULE_UPDATER_HTTP_PORT', 8791),
+    appHealthUrl: env.MOLECULE_APP_HEALTH_URL || 'http://molecule-web:8080/health',
+    // Budgets / timeouts (D4; starting hypotheses to measure, Q9)
+    buildTimeoutMs: num('MOLECULE_BUILD_TIMEOUT_MS', 30 * 60 * 1000),
+    drainTimeoutMs: num('MOLECULE_DRAIN_TIMEOUT_MS', 5 * 60 * 1000),
+    pollMs: num('MOLECULE_POLL_MS', 2000),
+    layerCacheFactor: num('MOLECULE_LAYER_CACHE_FACTOR', 2),
+    headroomBytes: num('MOLECULE_DISK_HEADROOM_BYTES', 1024 ** 3),
+    journalWarnBytes: num('MOLECULE_JOURNAL_WARN_BYTES', 64 * 1024 * 1024),
+    pythonBin: env.MOLECULE_PYTHON_BIN || 'python3',
+    sqliteBin: env.MOLECULE_SQLITE_BIN || 'sqlite3',
+    dockerBin: env.MOLECULE_DOCKER_BIN || 'docker',
+    env,
+  };
+}
+
+export const journalFile = (cfg) => path.join(cfg.journalDir, 'journal.jsonl');
+export const adoptionFile = (cfg) => path.join(cfg.journalDir, 'adoption.json');
+export const sequenceFile = (cfg) => path.join(cfg.journalDir, 'rpc-sequences.json');
+export const snapshotFile = (cfg, operationId) =>
+  path.join(cfg.journalDir, `compose-snapshot-${operationId || 'adoption'}.json`);
+export const envFilePath = (cfg) => path.join(cfg.projectDirectory, '.env');

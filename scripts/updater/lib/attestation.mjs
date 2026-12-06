@@ -1,0 +1,332 @@
+// Startup-consistency attestation v1 + two-phase gate transitions
+// (plan D6 v0.8/v0.9/v1.0, D9 item 1).
+//
+// Attestation file: /control/startup-attestation.json, exact fields,
+// signed over "molecule-startup-attestation-v1\n" + canonicalJSON of
+// every field except signature. Gate file: /control/update-gate.json.
+//
+// Clear transition: terminal record -> attestation A (gateState:set)
+// -> journal intent gate-clear -> remove gate + dir fsync -> durable
+// journal outcome gate-cleared -> attestation B (gateState:absent).
+// B issues automatically ONLY on the durable outcome; intent plus
+// observed absence is ambiguous (crash-after-removal vs external
+// deletion are indistinguishable) and goes to gated recovery +
+// operator reconciliation. Never backfill the outcome.
+//
+// Set transition: journal intent gate-set -> write gate file ->
+// (begin_maintenance ack for maintenance entry) -> journal outcome
+// gate-set -> attestation gateState:set. Completing a set on intent
+// proof is safe (more restrictive); completing a clear is not.
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  canonicalJSON, sha256hex, atomicWriteFile, nowISO, parseStrictObject,
+  exactFields, isHex64, fsyncDir,
+} from './canonical.mjs';
+import { verifyWithRawPublic } from './keybundle.mjs';
+
+export const ATTESTATION_FILE = 'startup-attestation.json';
+export const GATE_FILE = 'update-gate.json';
+export const MARKER_FILE = 'adoption-marker.json';
+export const ATTESTATION_FORMAT = 'molecule-startup-attestation';
+export const TERMINAL_STATES = ['promoted', 'rolled_back', 'recovery', 'failed', 'cancelled'];
+export const isTerminal = (s) => TERMINAL_STATES.includes(s);
+
+export const ATTESTATION_FIELDS = [
+  'format', 'version', 'attestationSeq', 'deploymentId', 'adoptionRecordHash',
+  'publicKeyFingerprint', 'controlVolumeId', 'journalSeq', 'journalHeadHash',
+  'operationId', 'operationState', 'operationTerminal', 'dbOperationEvidence',
+  'gateState', 'issuedAt', 'signature',
+];
+export const DB_EVIDENCE_FIELDS = [
+  'operationId', 'operationState', 'operationTerminal', 'schemaVersion',
+  'instanceId', 'source', 'observedAt',
+];
+
+export function validateDbEvidence(ev) {
+  if (ev === null || typeof ev !== 'object') throw new Error('dbOperationEvidence required');
+  exactFields(ev, DB_EVIDENCE_FIELDS, 'dbOperationEvidence');
+  if (!(ev.operationId === null || typeof ev.operationId === 'string')) throw new Error('dbOperationEvidence.operationId');
+  if (typeof ev.operationState !== 'string') throw new Error('dbOperationEvidence.operationState');
+  if (typeof ev.operationTerminal !== 'boolean') throw new Error('dbOperationEvidence.operationTerminal');
+  if (!Number.isSafeInteger(ev.schemaVersion) || ev.schemaVersion < 0) throw new Error('dbOperationEvidence.schemaVersion');
+  if (typeof ev.instanceId !== 'string') throw new Error('dbOperationEvidence.instanceId');
+  if (!['signed-status', 'helper-readonly'].includes(ev.source)) throw new Error('dbOperationEvidence.source');
+  if (typeof ev.observedAt !== 'string') throw new Error('dbOperationEvidence.observedAt');
+  return ev;
+}
+
+export function validateAttestation(att) {
+  exactFields(att, ATTESTATION_FIELDS, 'attestation');
+  if (att.format !== ATTESTATION_FORMAT) throw new Error('attestation format');
+  if (att.version !== 1) throw new Error('attestation version');
+  if (!Number.isSafeInteger(att.attestationSeq) || att.attestationSeq < 1) throw new Error('attestationSeq');
+  if (typeof att.deploymentId !== 'string' || !att.deploymentId) throw new Error('deploymentId');
+  if (!isHex64(att.adoptionRecordHash)) throw new Error('adoptionRecordHash');
+  if (!isHex64(att.publicKeyFingerprint)) throw new Error('publicKeyFingerprint');
+  if (typeof att.controlVolumeId !== 'string' || !att.controlVolumeId) throw new Error('controlVolumeId');
+  if (!Number.isSafeInteger(att.journalSeq) || att.journalSeq < 0) throw new Error('journalSeq');
+  if (!isHex64(att.journalHeadHash)) throw new Error('journalHeadHash');
+  if (!(att.operationId === null || typeof att.operationId === 'string')) throw new Error('operationId');
+  if (typeof att.operationState !== 'string') throw new Error('operationState');
+  if (typeof att.operationTerminal !== 'boolean') throw new Error('operationTerminal');
+  validateDbEvidence(att.dbOperationEvidence);
+  if (!['set', 'absent'].includes(att.gateState)) throw new Error('gateState');
+  if (typeof att.issuedAt !== 'string') throw new Error('issuedAt');
+  if (!/^[0-9a-f]{128}$/.test(att.signature)) throw new Error('signature');
+  return att;
+}
+
+export function attestationSigningBytes(attWithoutSignature) {
+  return Buffer.from('molecule-startup-attestation-v1\n' + canonicalJSON(attWithoutSignature), 'utf8');
+}
+export function verifyAttestation(att, rawPublic) {
+  validateAttestation(att);
+  const { signature, ...rest } = att;
+  if (!verifyWithRawPublic(rawPublic, attestationSigningBytes(rest), Buffer.from(signature, 'hex'))) {
+    throw new Error('attestation signature invalid');
+  }
+  return att;
+}
+export const attestationHash = (att) => sha256hex(canonicalJSON(att));
+
+export class GateManager {
+  // deps: journal, keys (KeyMaterial), controlDir, identity
+  // {deploymentId, adoptionRecordHash, controlVolumeId}, clock
+  constructor({ journal, keys, controlDir, identity, clock = () => new Date() }) {
+    this.journal = journal;
+    this.keys = keys;
+    this.controlDir = controlDir;
+    this.identity = identity;
+    this.clock = clock;
+  }
+  gatePath() { return path.join(this.controlDir, GATE_FILE); }
+  attestationPath() { return path.join(this.controlDir, ATTESTATION_FILE); }
+  gatePresent() { return fs.existsSync(this.gatePath()); }
+
+  readAttestation() {
+    if (!fs.existsSync(this.attestationPath())) return null;
+    const att = parseStrictObject(fs.readFileSync(this.attestationPath(), 'utf8'), 'attestation');
+    return verifyAttestation(att, this.keys.rawPublic);
+  }
+  nextAttestationSeq() {
+    let max = 0;
+    for (const r of this.journal.records) {
+      if (r.kind === 'attestation-issued' && r.attestationSeq > max) max = r.attestationSeq;
+    }
+    return max + 1;
+  }
+
+  // Issue + atomically write an attestation binding the journal head
+  // as of issuance, then append the issuance record (D6 ordering).
+  issue({ operationId, operationState, operationTerminal, dbOperationEvidence, gateState }) {
+    validateDbEvidence(dbOperationEvidence);
+    const head = this.journal.head();
+    const att = {
+      format: ATTESTATION_FORMAT, version: 1,
+      attestationSeq: this.nextAttestationSeq(),
+      deploymentId: this.identity.deploymentId,
+      adoptionRecordHash: this.identity.adoptionRecordHash,
+      publicKeyFingerprint: this.keys.fingerprint,
+      controlVolumeId: this.identity.controlVolumeId,
+      journalSeq: head.seq, journalHeadHash: head.headHash,
+      operationId, operationState, operationTerminal,
+      dbOperationEvidence, gateState,
+      issuedAt: nowISO(this.clock()),
+    };
+    att.signature = this.keys.signHex(attestationSigningBytes(att));
+    validateAttestation(att);
+    atomicWriteFile(this.attestationPath(), canonicalJSON(att) + '\n', 0o644);
+    this.journal.append('attestation-issued', {
+      operationId,
+      attestationSeq: att.attestationSeq,
+      attestationHash: attestationHash(att),
+      boundJournalSeq: att.journalSeq,
+      gateState, operationState,
+    });
+    return att;
+  }
+
+  writeGateFile(operationId, cause) {
+    atomicWriteFile(this.gatePath(), canonicalJSON({
+      format: 'molecule-update-gate', version: 1, operationId, cause,
+      setAt: nowISO(this.clock()),
+    }) + '\n', 0o644);
+  }
+  removeGateFile() {
+    fs.unlinkSync(this.gatePath());
+    fsyncDir(this.controlDir);
+  }
+
+  // Two-phase set. beginMaintenance (optional async callback) runs
+  // after the gate file is durable, before the outcome/attestation.
+  async setGate({ operationId = null, cause, operationState, operationTerminal = false,
+                  dbOperationEvidence, beginMaintenance = null }) {
+    const att = this.safeReadAttestation();
+    if (this.gatePresent() && att && att.gateState === 'set') {
+      return { alreadySet: true, attestation: att };
+    }
+    const intent = this.journal.intent('gate-set', { operationId, cause, operationState });
+    if (!this.gatePresent()) this.writeGateFile(operationId, cause);
+    if (beginMaintenance) await beginMaintenance();
+    this.journal.outcome('gate-set', { operationId, intentSeq: intent.seq, cause });
+    const issued = this.issue({
+      operationId, operationState, operationTerminal, dbOperationEvidence, gateState: 'set',
+    });
+    return { alreadySet: false, attestation: issued };
+  }
+
+  // Two-phase clear. dbEvidenceProvider: async () => fresh evidence,
+  // called for A and again for B. B is never issued on stale evidence.
+  async clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence = null }) {
+    if (!isTerminal(operationState) || operationState === 'recovery') {
+      throw new Error(`gate clear refused: operationState ${operationState} is not a conclusive terminal outcome`);
+    }
+    if (!this.gatePresent()) throw new Error('gate clear refused: gate file absent (ambiguous state; reconcile first)');
+    const evA = validateDbEvidence(await dbEvidenceProvider());
+    assertEvidenceTerminal(evA, operationId);
+    const attA = this.issue({
+      operationId, operationState, operationTerminal: true,
+      dbOperationEvidence: evA, gateState: 'set',
+    });
+    const intent = this.journal.intent('gate-clear', {
+      operationId, attestationSeqA: attA.attestationSeq, healthEvidence,
+    });
+    this.removeGateFile();
+    // Durable outcome: the only record proving an authorized removal.
+    this.journal.outcome('gate-cleared', {
+      operationId, intentSeq: intent.seq, intentHash: intent.recordHash,
+      attestationSeqA: attA.attestationSeq, removedBy: 'sidecar', dirFsync: true,
+    });
+    const evB = validateDbEvidence(await dbEvidenceProvider());
+    assertEvidenceTerminal(evB, operationId);
+    const attB = this.issue({
+      operationId, operationState, operationTerminal: true,
+      dbOperationEvidence: evB, gateState: 'absent',
+    });
+    return { attestationA: attA, attestationB: attB };
+  }
+
+  safeReadAttestation() {
+    try { return this.readAttestation(); } catch { return null; }
+  }
+
+  // Reconcile gate/attestation/journal at startup. Returns a decision
+  // object; performs only journal-proven completions. Ambiguous or
+  // unexplained states recreate/keep the gate, issue a recovery
+  // attestation, and require operator reconciliation.
+  async reconcileGate({ dbEvidenceProvider }) {
+    const gate = this.gatePresent();
+    let att = null, attError = null;
+    try { att = this.readAttestation(); } catch (e) { attError = e.message; }
+    if (attError) {
+      return this.enterRecovery(null, `attestation unreadable/invalid: ${attError}`, dbEvidenceProvider);
+    }
+    if (!att) {
+      if (!gate) return { action: 'no-attestation-no-gate', requiresOperator: true };
+      return this.enterRecovery(null, 'gate present but no attestation', dbEvidenceProvider);
+    }
+    if (gate && att.gateState === 'set') return { action: 'consistent-gated', attestation: att };
+    if (!gate && att.gateState === 'absent') return { action: 'consistent-ungated', attestation: att };
+
+    if (!gate && att.gateState === 'set') {
+      // Interrupted clear transition window.
+      const intent = this.journal.last((r) => r.kind === 'intent' && r.action === 'gate-clear' &&
+        r.operationId === att.operationId && r.attestationSeqA === att.attestationSeq);
+      const outcome = intent && this.journal.last((r) => r.kind === 'outcome' &&
+        r.action === 'gate-cleared' && r.intentSeq === intent.seq);
+      if (intent && outcome && att.operationTerminal && att.operationState !== 'recovery') {
+        // Removal proven by durable outcome: issue B on fresh evidence.
+        const ev = validateDbEvidence(await dbEvidenceProvider());
+        assertEvidenceTerminal(ev, att.operationId);
+        const attB = this.issue({
+          operationId: att.operationId, operationState: att.operationState,
+          operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
+        });
+        return { action: 'completed-clear-issued-b', attestation: attB };
+      }
+      if (intent && !outcome) {
+        // v1.0 ambiguous: never complete automatically, never backfill.
+        this.journal.observation('ambiguous-gate-clear', {
+          operationId: att.operationId, intentSeq: intent.seq,
+          attestationSeqA: att.attestationSeq, missingOutcome: 'gate-cleared',
+        });
+        return this.enterRecovery(att.operationId,
+          'ambiguous interrupted gate clear: intent present, durable gate-cleared outcome missing',
+          dbEvidenceProvider);
+      }
+      return this.enterRecovery(att.operationId,
+        'unexplained gate loss: no journal proof of authorized clear', dbEvidenceProvider);
+    }
+
+    // gate present, attestation absent-state: interrupted set or unexplained.
+    const setIntent = this.journal.last((r) => r.kind === 'intent' && r.action === 'gate-set');
+    const setOutcome = setIntent && this.journal.last((r) => r.kind === 'outcome' &&
+      r.action === 'gate-set' && r.intentSeq === setIntent.seq);
+    if (setIntent && !setOutcome) {
+      this.journal.outcome('gate-set', {
+        operationId: setIntent.operationId, intentSeq: setIntent.seq,
+        cause: setIntent.cause, completedByReconciliation: true,
+      });
+      const ev = await this.evidenceOrRecovery(dbEvidenceProvider, setIntent.operationId);
+      const issued = this.issue({
+        operationId: setIntent.operationId,
+        operationState: setIntent.operationState || 'recovery',
+        operationTerminal: isTerminal(setIntent.operationState || ''),
+        dbOperationEvidence: ev, gateState: 'set',
+      });
+      return { action: 'completed-set', attestation: issued };
+    }
+    return this.enterRecovery(att.operationId,
+      'gate present with gateState:absent attestation and no gate-set intent proof',
+      dbEvidenceProvider);
+  }
+
+  async evidenceOrRecovery(provider, operationId) {
+    try { return validateDbEvidence(await provider()); }
+    catch {
+      return {
+        operationId: operationId ?? null, operationState: 'recovery',
+        operationTerminal: true, schemaVersion: 0, // 0 = unverified (recovery only; engine requires integer)
+        instanceId: this.identity.deploymentId, source: 'helper-readonly',
+        observedAt: nowISO(this.clock()),
+      };
+    }
+  }
+
+  async enterRecovery(operationId, reason, dbEvidenceProvider) {
+    if (!this.gatePresent()) {
+      const intent = this.journal.intent('gate-set', { operationId, cause: 'recovery', operationState: 'recovery' });
+      this.writeGateFile(operationId, 'recovery');
+      this.journal.outcome('gate-set', { operationId, intentSeq: intent.seq, cause: 'recovery' });
+    }
+    this.journal.observation('recovery-entered', { operationId, reason });
+    const ev = await this.evidenceOrRecovery(dbEvidenceProvider, operationId);
+    const att = this.issue({
+      operationId, operationState: 'recovery', operationTerminal: true,
+      dbOperationEvidence: ev, gateState: 'set',
+    });
+    return { action: 'recovery', reason, attestation: att, requiresOperator: true };
+  }
+
+  // Operator path for the ambiguous clear (and manual procedure):
+  // acknowledgement is journaled, evidence re-verified, then a FRESH
+  // two-phase clear runs from the (recreated) gate. The old missing
+  // outcome is never backfilled and B never issues against old A.
+  async operatorReconcileClear({ acknowledge, operationId, operationState, dbEvidenceProvider, healthEvidence = null }) {
+    if (acknowledge !== true) throw new Error('operator acknowledgement required');
+    this.journal.append('operator-acknowledge', { operationId, action: 'reconcile-clear' });
+    if (!this.gatePresent()) {
+      const intent = this.journal.intent('gate-set', { operationId, cause: 'operator-reconcile', operationState: 'recovery' });
+      this.writeGateFile(operationId, 'operator-reconcile');
+      this.journal.outcome('gate-set', { operationId, intentSeq: intent.seq, cause: 'operator-reconcile' });
+    }
+    return this.clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence });
+  }
+}
+
+function assertEvidenceTerminal(ev, operationId) {
+  if (ev.operationId !== operationId || !ev.operationTerminal) {
+    throw new Error('database evidence does not show the terminal operation; refusing gate transition');
+  }
+}

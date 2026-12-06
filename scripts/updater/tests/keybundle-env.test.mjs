@@ -1,0 +1,133 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  KeyMaterial, createKeyBundle, restoreKeyBundle, generatePassphrase,
+  BUNDLE_KDF,
+} from '../lib/keybundle.mjs';
+import { updateEnvCas, parseManaged, unmanagedHash, ENV_LOCK_FILE } from '../lib/envfile.mjs';
+import { Journal } from '../lib/journal.mjs';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'updater-test-'));
+
+test('key bundle round-trip, generated passphrase policy', () => {
+  const keys = KeyMaterial.generate();
+  const pass = generatePassphrase();
+  assert.equal(pass.length, 26);
+  assert.match(pass, /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{26}$/);
+  const { text, bundleHash } = createKeyBundle(keys, {
+    passphrase: pass, generated: true, adoptionRecordHash: 'b'.repeat(64),
+  });
+  assert.match(bundleHash, /^[0-9a-f]{64}$/);
+  const restored = restoreKeyBundle(text, pass);
+  assert.equal(restored.keys.fingerprint, keys.fingerprint);
+  assert.equal(restored.keys.snapshotFingerprint, keys.snapshotFingerprint);
+  assert.equal(restored.adoptionRecordHash, 'b'.repeat(64));
+  // Short operator-chosen passphrase refused at creation.
+  assert.throws(() => createKeyBundle(keys, {
+    passphrase: 'short', adoptionRecordHash: 'b'.repeat(64),
+  }), /at least 20/);
+});
+
+test('bundle exact KDF params enforced before KDF work; tamper and wrong passphrase fail', () => {
+  const keys = KeyMaterial.generate();
+  const pass = generatePassphrase();
+  const { bundle, text } = createKeyBundle(keys, {
+    passphrase: pass, generated: true, adoptionRecordHash: 'b'.repeat(64),
+  });
+  assert.deepEqual(bundle.kdf, { ...BUNDLE_KDF });
+  for (const mutate of [
+    (b) => { b.kdf.N = 16384; },   // downgrade
+    (b) => { b.kdf.N = 1048576; }, // excessive work
+    (b) => { b.kdf.r = 16; },
+    (b) => { b.version = 2; },
+  ]) {
+    const copy = JSON.parse(text);
+    mutate(copy);
+    assert.throws(() => restoreKeyBundle(JSON.stringify(copy), pass),
+      /deviates from v1|unsupported/);
+  }
+  const tampered = JSON.parse(text);
+  tampered.ciphertext = Buffer.from('tampered-ciphertext-bytes-here!!').toString('base64');
+  assert.throws(() => restoreKeyBundle(JSON.stringify(tampered), pass), /authentication failed/);
+  const headerTamper = JSON.parse(text);
+  headerTamper.publicKeyFingerprint = 'c'.repeat(64);
+  assert.throws(() => restoreKeyBundle(JSON.stringify(headerTamper), pass), /authentication failed/);
+  assert.throws(() => restoreKeyBundle(text, generatePassphrase()), /authentication failed/);
+  assert.throws(() => restoreKeyBundle(text + ' '.repeat(70000), pass), /64 KiB/);
+  assert.throws(() => restoreKeyBundle(text, pass,
+    { revokedFingerprints: [keys.fingerprint] }), /revoked/);
+});
+
+test('bundle restore into a fresh signing-key volume', () => {
+  const dir = tmp();
+  const keys = KeyMaterial.generate();
+  const pass = generatePassphrase();
+  const { text } = createKeyBundle(keys, {
+    passphrase: pass, generated: true, adoptionRecordHash: 'b'.repeat(64),
+  });
+  const freshVolume = path.join(dir, 'fresh-keys');
+  const { keys: restored } = restoreKeyBundle(text, pass);
+  restored.saveTo(freshVolume);
+  const loaded = KeyMaterial.loadFrom(freshVolume);
+  assert.equal(loaded.fingerprint, keys.fingerprint);
+  const mode = fs.statSync(path.join(freshVolume, 'ed25519-private.pem')).mode & 0o777;
+  assert.equal(mode, 0o600);
+});
+
+test('.env CAS preserves unmanaged content byte-for-byte', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  const original = '# operator config\nSECRET_TOKEN=do-not-touch\nMOLECULE_IMAGE=molecule-web:old\nPORT=7689\n';
+  fs.writeFileSync(envPath, original);
+  const journal = new Journal(path.join(dir, 'journal.jsonl')).load();
+  const r = updateEnvCas(envPath, { MOLECULE_IMAGE: 'molecule-web:abc123', MOLECULE_START_MAINTENANCE: '1' },
+    { journal, operationId: 'op1' });
+  const final = fs.readFileSync(envPath, 'utf8');
+  assert.equal(unmanagedHash(final), unmanagedHash(original));
+  assert.match(final, /SECRET_TOKEN=do-not-touch/);
+  assert.deepEqual(parseManaged(final),
+    { MOLECULE_IMAGE: 'molecule-web:abc123', MOLECULE_START_MAINTENANCE: '1' });
+  assert.equal(r.attempts, 1);
+  assert.equal(journal.find((x) => x.action === 'env-update').length, 2); // intent + outcome
+  assert.throws(() => updateEnvCas(envPath, { SECRET_TOKEN: 'x' }), /unmanaged/);
+});
+
+test('.env CAS detects concurrent operator edit and retries from new content', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\nOPERATOR=before\n');
+  let raced = false;
+  const r = updateEnvCas(envPath, { MOLECULE_IMAGE: 'molecule-web:new' }, {
+    hooks: {
+      beforeRename(attempt) {
+        if (attempt === 1 && !raced) {
+          raced = true;
+          // Operator edit landing between read and rename.
+          fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\nOPERATOR=after\nNEW_KEY=added\n');
+        }
+      },
+    },
+  });
+  assert.equal(r.attempts, 2);
+  const final = fs.readFileSync(envPath, 'utf8');
+  assert.match(final, /OPERATOR=after/, 'operator edit preserved');
+  assert.match(final, /NEW_KEY=added/);
+  assert.match(final, /MOLECULE_IMAGE=molecule-web:new/);
+});
+
+test('.env CAS honours advisory lock and refuses persistent churn', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'A=1\n');
+  fs.writeFileSync(path.join(dir, ENV_LOCK_FILE), 'operator');
+  assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }), /advisory lock/);
+  fs.unlinkSync(path.join(dir, ENV_LOCK_FILE));
+  let n = 100;
+  assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }, {
+    maxRetries: 3,
+    hooks: { beforeRename() { fs.writeFileSync(envPath, `A=${++n}\n`); } },
+  }), /kept changing/);
+});
