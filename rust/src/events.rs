@@ -837,6 +837,14 @@ pub fn validate_payload(event_type: &str, payload: &Value) -> Result<(), ApiErro
         }
     }
     scan_for_secrets(payload)?;
+    // Gate 4 G4-OD-4: values-inclusive scan of the payload before
+    // enqueue. The keys-only scan above cannot see a secret carried
+    // as a VALUE under an innocent key — and an event payload reaches
+    // the outbox, Kafka, and every subscriber, the widest blast
+    // radius of any boundary. A detected value refuses the enqueue
+    // (the emitting transaction rolls back). The error names the
+    // field path only, never the value.
+    crate::secret_scan::scan_json(payload, "payload")?;
     let bytes = payload.to_string().len();
     if bytes > MAX_PAYLOAD_BYTES {
         return Err(ApiError::validation(format!(
@@ -2912,6 +2920,57 @@ mod tests {
             &json!({"username": "alice", "sessionId": "sess_1", "token": "x"}),
         )
         .is_err());
+    }
+
+    #[test]
+    fn w9_secret_shaped_value_refused_before_enqueue() {
+        // Gate 4 G4-OD-4: the values-inclusive scan refuses a secret
+        // carried as a VALUE under an innocent key — the keys-only
+        // scan cannot see it. Each shape the value scanner knows is
+        // refused (PEM, JWT, AKIA id, credential assignment, long
+        // token), nested or top-level; the error names the field path
+        // only and never echoes the value (A4).
+        for (name, value) in [
+            ("pem", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"),
+            ("jwt", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            ("akia", "AKIAIOSFODNN7EXAMPLE"),
+            ("assignment", "password=hunter2hunter"),
+            ("long-token", "ghp_abcdefghij1234567890ABCDEFGHIJ1234567890"),
+        ] {
+            // `reason` is a COMMON_KEYS field, so the allow-list
+            // passes and the refusal must come from the value scan.
+            let payload = json!({"username": "alice", "reason": value});
+            let err =
+                validate_payload("molecule.security.login_succeeded", &payload).unwrap_err();
+            assert!(
+                err.message.contains("Refused"),
+                "{name}: unexpected error: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains(value),
+                "{name}: refusal echoed the secret value"
+            );
+            // Nested under an allowed field is refused too.
+            let payload = json!({"username": "alice", "changes": {"note": value}});
+            assert!(
+                validate_payload("molecule.security.login_succeeded", &payload).is_err(),
+                "{name}: nested secret-shaped value must be refused"
+            );
+        }
+        // Innocent values still pass: UUIDs, hostnames, prose, and
+        // the workflow payloads the engine actually emits (instance
+        // ids, error codes, hashes).
+        assert!(validate_payload(
+            "molecule.security.login_succeeded",
+            &json!({"username": "alice", "reason": "wf-inst-550e8400-e29b-41d4-a716-446655440000"}),
+        )
+        .is_ok());
+        assert!(validate_payload(
+            "molecule.workflow.step_failed",
+            &json!({"instanceId": "wf-inst-550e8400-e29b-41d4-a716-446655440000", "definitionId": "wf-1", "definitionVersion": 1, "stepKey": "n", "actionType": "notification.send", "attempt": 1, "errorCode": "CONDITION_EVAL_FAILED"}),
+        )
+        .is_ok());
     }
 
     #[test]

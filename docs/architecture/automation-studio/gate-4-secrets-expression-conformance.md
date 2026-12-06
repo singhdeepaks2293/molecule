@@ -251,9 +251,9 @@ string) is stored (Gate 1 §10). Concretely:
 | `scan_json` (keys+values, recursive) | Exists (`secret_scan.rs:197`); 3 call sites, definition validation only | Invoked at every persistence boundary (§1.3 table) |
 | `value_looks_secret` (5 high-precision rules) | Exists (`:66-96`); detects PEM, JWT, `AKIA…`, credential assignments, ≥40-char mixed-case+digit tokens | Unchanged; limitations documented (§1.6) |
 | `validate_audit_content` (length caps + `scan_text`) | Exists (`secret_scan.rs:268`); called by `Engine::audit` — but all 176 production callers discard the result with `let _ =`, so a rejected row vanishes silently | OD-19 (Gate 1) moves audit rows inside the state tx, fail-closed; Gate 4 relies on that, does not re-specify it |
-| Dispatch-time `$secretRef` refusal | **Does not exist** (§0.3 item 1) | Specified (§1.3); implemented by the OD-6 fix, separately authorized, before Phase 2 |
-| Output / snapshot / event-payload scanning | **Does not exist** | Specified (§1.3); implemented in Phase 2 |
-| `workflow::eval_condition` | **Does not exist** | Specified (§2); implemented in Phase 2 |
+| Dispatch-time `$secretRef` refusal | **Does not exist** (§0.3 item 1) | Specified (§1.3); implemented by the OD-6 fix, separately authorized, before Phase 2. Phase 2 W9 adds the branch-condition and loop-items refusal (same `UNRESOLVED_SECRET_REFERENCE` code, before any evaluation or iteration is persisted) |
+| Output / snapshot / event-payload scanning | **Does not exist** | Specified (§1.3). Event-payload scanning implemented in Phase 2 W9 (G4-OD-4: values-inclusive `scan_json` in `events::validate_payload`, inside the domain tx, so refusal rolls back). Output/snapshot scanning (`OUTPUT_REJECTED`) remains unimplemented — not in W9 scope |
+| `workflow::eval_condition` | **Does not exist** | Specified (§2); **implemented in Phase 2 W9** (`workflow.rs` `workflow_eval_condition`; 9 shared operators identical to `events::eval_condition` per the conformance fixture, plus the 7 new v1 operators; `matches`/`changed` refused at validation, deferred to v1.1, G4-OD-1/G4-OD-3) |
 | Simulation masking | **Does not exist** (no simulation) | Specified now (§3.7); implemented in Phase 4 with simulation |
 
 ### 1.6 Scanner limitations (documented residual risk)
@@ -330,6 +330,16 @@ defined on it) is False. The `missing` operator is the way to test for it. (Conf
 for the 9 shared operators, `events::eval_condition`'s observable behaviour — as pinned by
 the fixture, §2.4 — is authoritative; see G4-OD-2.)
 
+**W9 finding (2026-12-06, Phase 2 W9, issue #26) — the §2.1 sentence above is amended
+on exactly one case.** The reference implementation diverges from the three-valued-logic
+sentence: `Null != "x"` evaluates **True** in `events::eval_condition` (`!=` is the
+negation of JSON equality, and Null is not equal to `"x"`). The conformance fixture pins
+True (case `ne-null-vs-string`, `rust/fixtures/expression_conformance_v1.json`), and
+`workflow::eval_condition` matches it identically on the 9 shared operators. Per G4-OD-2
+the fixture is authoritative for the 9; the sentence above stands for the other
+comparisons, which the fixture confirms (`Null == "x"` False, `Null < 1` False,
+`Null <= 1` False, `Null > 1` False, `Null >= 1` False).
+
 ### 2.2 Operators (18 total)
 
 | # | Operator | Meaning | v1 status |
@@ -343,15 +353,15 @@ the fixture, §2.4 — is authoritative; see G4-OD-2.)
 | 7 | `in` | Array membership (value ∈ array) | **Shared (7 of 9)** |
 | 8 | `contains` | String substring, or array item membership | **Shared (8 of 9)** |
 | 9 | `exists` | Key/path exists and is not Null | **Shared (9 of 9)** |
-| 10 | `not_in` | Negated array membership | **New in workflow evaluator** |
-| 11 | `missing` | Path resolves to Null or does not exist | **New** |
-| 12 | `is_empty` | String length 0, or array length 0 | **New** |
-| 13 | `is_true` | Strict boolean `true` | **New** |
-| 14 | `is_false` | Strict boolean `false` | **New** |
+| 10 | `not_in` | Negated array membership | **Implemented in Phase 2 W9** (workflow evaluator) |
+| 11 | `missing` | Path resolves to Null or does not exist | **Implemented in Phase 2 W9** |
+| 12 | `is_empty` | String length 0, or array length 0 | **Implemented in Phase 2 W9** |
+| 13 | `is_true` | Strict boolean `true` | **Implemented in Phase 2 W9** |
+| 14 | `is_false` | Strict boolean `false` | **Implemented in Phase 2 W9** |
 | 15 | `changed` | Compares current value to a stored previous value | **v1.1 (deferred)** — needs a stored previous value; in v1 the operator exists in the catalogue as `supported: false` and is refused at validation |
-| 16 | `starts_with` | String prefix | **New** |
-| 17 | `ends_with` | String suffix | **New** |
-| 18 | `matches` | Regex, capped at 500 characters, no backtracking exploits | **New, subject to G4-OD-1** (no regex crate in the engine) |
+| 16 | `starts_with` | String prefix | **Implemented in Phase 2 W9** |
+| 17 | `ends_with` | String suffix | **Implemented in Phase 2 W9** |
+| 18 | `matches` | Regex, capped at 500 characters, no backtracking exploits | **v1.1 (deferred, G4-OD-1)** — no regex crate in the engine; in v1 the operator exists in the catalogue as `supported: false` and is refused at validation |
 
 The first 9 must behave **identically** to the existing `events::eval_condition` to ensure
 conformance between ECA rules and workflow conditions. Verified: `events::eval_condition`
@@ -359,9 +369,11 @@ conformance between ECA rules and workflow conditions. Verified: `events::eval_c
 structural combinators `all` / `any` / `not` (`:2055-2064`); unknown op → `false` (`:2107`);
 non-object condition or missing `field`/`op` → `false` (`:2052`, `:2065-2072`). The validator
 `validate_condition` (`events.rs:1939-2010`) allow-lists the identical 9 (`:2003-2009`). The
-catalogue seeds exactly 9 `expressionOperators` (`migrations.rs:4006-4069`, test `:5902`
-asserts length 9). The other 9 return `false` at eval and `ValidationFailed` at validate time
-today — they are new work, not existing behaviour.
+catalogue v1 seed holds exactly 9 `expressionOperators` (`migrations.rs:4006-4069`, test `:5902`
+asserts length 9). The other 9 are the Phase 2 W9 work: the 7 new v1 operators are
+implemented in `workflow::eval_condition` (and listed supported in catalogue v3, migration
+v28); `matches` and `changed` return `false` at eval (fail-closed backstop) and are refused
+at validation, deferred to v1.1 (G4-OD-1/G4-OD-3).
 
 **Combinators.** `all` / `any` / `not` are structural (a condition object may combine
 sub-conditions with them), with the same semantics as `events::eval_condition`. They are not
@@ -397,10 +409,14 @@ test harness, run in CI:
   Any disagreement fails CI. The harness also runs every case twice through
   `workflow::eval_condition` and asserts identical results (determinism, §2.3).
 - **Scope.** The fixture covers the 9 shared operators and the `all`/`any`/`not` combinators.
-  The 8 new v1 operators (`not_in`, `missing`, `is_empty`, `is_true`, `is_false`,
-  `starts_with`, `ends_with`, `matches`) have their own fixture cases asserting specified
-  behaviour (not agreement — there is nothing to agree with). `changed` has no fixture cases
-  in v1 (deferred).
+  The 7 new v1 operators (`not_in`, `missing`, `is_empty`, `is_true`, `is_false`,
+  `starts_with`, `ends_with`) have their own fixture cases asserting specified
+  behaviour (not agreement — there is nothing to agree with). `matches` and `changed`
+  have no agreement cases: they are in the fixture's `unsupported` section, which asserts
+  validation refuses them (deferred to v1.1, G4-OD-1/G4-OD-3). The fixture as delivered
+  in Phase 2 W9 is `rust/fixtures/expression_conformance_v1.json` (125 cases: 79 shared,
+  6 divergences, 38 workflow-only, 2 unsupported), with the harness in
+  `workflow.rs` (`w9_expression_conformance_fixture`).
 - **Null semantics.** Where the specified three-valued logic (§2.1) and
   `events::eval_condition`'s observable behaviour differ, the fixture records the difference
   as a finding (G4-OD-2): the fixture is authoritative for the 9, and the specification is
@@ -566,6 +582,10 @@ exception escaping into the engine). The test fuzzes path shapes beyond the list
   wider blast radius than a workflow gate should carry.
 - **Does not block Phase 2** (the fixture records findings either way); the owner confirms the
   direction before the fixture is written.
+- **Resolved in Phase 2 W9 (2026-12-06):** the fixture found exactly one divergence from
+  the §2.1 three-valued-logic sentence — `Null != "x"` is **True** in the reference
+  (case `ne-null-vs-string`); the fixture pins True, the workflow evaluator agrees, and
+  §2.1 is amended to match. No other Null comparison diverges.
 
 ### G4-OD-3 — `changed`: what is the "stored previous value"? — DEFERRED to v1.1 (no decision needed now)
 

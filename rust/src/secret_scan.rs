@@ -263,7 +263,7 @@ pub fn refuse_secret_refs(value: &Value, path: &str) -> Result<(), ApiError> {
         Value::Object(map) => {
             if map.contains_key(SECRET_REF_KEY) {
                 return Err(ApiError::validation(format!(
-                    "Workflow step params contain a secret reference at '{path}' (secret references are refused at dispatch; no secret resolution exists yet)"
+                    "Secret reference at '{path}' (secret references are refused at dispatch; no secret resolution exists yet)"
                 )));
             }
             for (k, v) in map {

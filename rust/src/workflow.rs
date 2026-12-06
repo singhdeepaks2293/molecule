@@ -1342,15 +1342,73 @@ fn validate_control_step(
     Ok(node)
 }
 
+/// Nesting depth of a condition: a leaf is depth 1; each
+/// `all`/`any`/`not` level adds one. Used by the Gate 4 §2.3 depth
+/// cap (`MAX_CONDITION_DEPTH`).
+fn condition_depth(cond: &Value) -> usize {
+    let Some(obj) = cond.as_object() else {
+        return 1;
+    };
+    if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
+        return 1 + all.iter().map(condition_depth).max().unwrap_or(0);
+    }
+    if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
+        return 1 + any.iter().map(condition_depth).max().unwrap_or(0);
+    }
+    if let Some(not) = obj.get("not") {
+        return 1 + condition_depth(not);
+    }
+    1
+}
+
 /// Validate a `control.condition` condition object. A condition is
 /// either a leaf `{field, op, value}` (value required except for
-/// `exists`), or a compound `{all: [...]}`, `{any: [...]}`, or
-/// `{not: {...}}`. Field paths must name one of the workflow
-/// namespaces: `trigger.*`, `inputs.*`, `vars.*`, `steps.<key>.*`,
-/// `run.*`, `error.*`. Operators are the 9 shared with the event
-/// evaluator (W9 conformance will prove the two evaluators agree).
+/// `exists`, `missing`, `is_empty`, `is_true`, `is_false`), or a
+/// compound `{all: [...]}`, `{any: [...]}`, or `{not: {...}}`. Field
+/// paths must name one of the workflow namespaces: `trigger.*`,
+/// `inputs.*`, `vars.*`, `steps.<key>.*`, `run.*`, `error.*`.
+/// Operators are the 16 supported in v1 (Gate 4 §2.2): the 9 shared
+/// with the event evaluator plus the 7 new workflow operators
+/// (`not_in`, `missing`, `is_empty`, `is_true`, `is_false`,
+/// `starts_with`, `ends_with`). `matches` and `changed` are refused
+/// with a distinct unsupported-in-v1 error (deferred to v1.1,
+/// G4-OD-1/G4-OD-3). Gate 4 §2.3 limits apply: serialized condition
+/// over `MAX_EXPRESSION_CHARS` characters is refused with
+/// `EXPRESSION_TOO_LARGE`; nesting over `MAX_CONDITION_DEPTH` levels
+/// is refused with `EXPRESSION_TOO_DEEP`.
 fn validate_workflow_condition(cond: &Value, where_in: &str) -> Result<(), ApiError> {
-    const CONDITION_OPS: &[&str] = &["==", "!=", "<", "<=", ">", ">=", "in", "contains", "exists"];
+    const CONDITION_OPS: &[&str] = &[
+        "==",
+        "!=",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "in",
+        "contains",
+        "exists",
+        "not_in",
+        "missing",
+        "is_empty",
+        "is_true",
+        "is_false",
+        "starts_with",
+        "ends_with",
+    ];
+    if serde_json::to_string(cond)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        > MAX_EXPRESSION_CHARS
+    {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} exceeds the {MAX_EXPRESSION_CHARS}-character expression limit (EXPRESSION_TOO_LARGE)"
+        )));
+    }
+    if condition_depth(cond) > MAX_CONDITION_DEPTH {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} exceeds the {MAX_CONDITION_DEPTH}-level nesting limit (EXPRESSION_TOO_DEEP)"
+        )));
+    }
     let obj = cond.as_object().ok_or_else(|| {
         ApiError::validation(format!(
             "Workflow condition at {where_in} must be a JSON object"
@@ -1412,21 +1470,44 @@ fn validate_workflow_condition(cond: &Value, where_in: &str) -> Result<(), ApiEr
             CONDITION_OPS.join(", ")
         ))
     })?;
+    if op == "matches" {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} op 'matches' is not supported in v1 (regex operator deferred to v1.1, G4-OD-1)"
+        )));
+    }
+    if op == "changed" {
+        return Err(ApiError::validation(format!(
+            "Workflow condition at {where_in} op 'changed' is not supported in v1 (deferred to v1.1, G4-OD-3: no stored previous value exists)"
+        )));
+    }
     if !CONDITION_OPS.contains(&op) {
         return Err(ApiError::validation(format!(
             "Workflow condition at {where_in} op '{op}' is not supported (one of {})",
             CONDITION_OPS.join(", ")
         )));
     }
-    if op != "exists" && !obj.contains_key("value") {
+    if !matches!(
+        op,
+        "exists" | "missing" | "is_empty" | "is_true" | "is_false"
+    ) && !obj.contains_key("value")
+    {
         return Err(ApiError::validation(format!(
             "Workflow condition at {where_in} op '{op}' needs a 'value'"
         )));
     }
-    if op == "in" && !obj.get("value").map(|v| v.is_array()).unwrap_or(false) {
+    if (op == "in" || op == "not_in") && !obj.get("value").map(|v| v.is_array()).unwrap_or(false) {
         return Err(ApiError::validation(format!(
-            "Workflow condition at {where_in} op 'in' needs an array 'value'"
+            "Workflow condition at {where_in} op '{op}' needs an array 'value'"
         )));
+    }
+    if op == "exists" || op == "missing" {
+        if let Some(v) = obj.get("value") {
+            if !v.is_boolean() {
+                return Err(ApiError::validation(format!(
+                    "Workflow condition at {where_in} op '{op}' takes an optional boolean 'value' (default true)"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -4869,6 +4950,22 @@ fn workflow_json_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Array membership with the same numeric cross-type equality as
+/// `workflow_json_eq` (`5` is in `[5.0]`). Shared by `in` and
+/// `not_in` (the latter negates it).
+fn workflow_json_in(actual: &Value, want: &Value) -> bool {
+    want.as_array()
+        .map(|arr| arr.iter().any(|v| workflow_json_eq(actual, v)))
+        .unwrap_or(false)
+}
+
+/// Gate 4 §2.3: max serialized condition size (characters) and max
+/// nesting depth (levels) for workflow conditions. Enforced at
+/// definition validation (`validate_workflow_condition`) and
+/// re-checked at runtime by the evaluator (defence in depth).
+pub(crate) const MAX_EXPRESSION_CHARS: usize = 4000;
+pub(crate) const MAX_CONDITION_DEPTH: usize = 12;
+
 /// Resolve a dotted field path against a JSON root object. Returns
 /// `None` when any part is missing (distinct from a present null).
 fn resolve_dotted(root: &Value, field: &str) -> Option<Value> {
@@ -4959,21 +5056,53 @@ fn resolve_workflow_field(ctx: &InterpCtx, field: &str) -> Option<Value> {
 }
 
 /// Evaluate a `control.condition` condition against the interpreter
-/// context. Same 9 operators as `events::eval_condition`, same
-/// `all`/`any`/`not` compounds. Difference: a field that does not
-/// exist FAILS the evaluation (`CONDITION_EVAL_FAILED`, retryable
+/// context. The 9 shared operators (`==`, `!=`, `<`, `<=`, `>`, `>=`,
+/// `in`, `contains`, `exists`) behave exactly like
+/// `events::eval_condition` — proved by the shared conformance
+/// fixture (`rust/fixtures/expression_conformance_v1.json`, W9) —
+/// plus the 7 new v1 workflow operators (`not_in`, `missing`,
+/// `is_empty`, `is_true`, `is_false`, `starts_with`, `ends_with`).
+/// `matches` and `changed` are deferred to v1.1 (G4-OD-1, G4-OD-3):
+/// validation refuses them and the evaluator returns false for them
+/// (fail-closed backstop, never true). Same `all`/`any`/`not`
+/// compounds as the event evaluator. Difference: a field that does
+/// not exist FAILS the evaluation (`CONDITION_EVAL_FAILED`, retryable
 /// false) instead of silently evaluating against null — a condition
 /// over a missing value has no branch to take, and there is no
-/// default branch. `exists` is the exception: it tests presence,
-/// so a missing field is simply "does not exist".
+/// default branch. `exists` and `missing` are the exceptions: they
+/// test presence, so a missing field is simply "does not exist" (and
+/// a field resolving to Null counts as missing for both). Nesting
+/// deeper than `MAX_CONDITION_DEPTH` levels fails the evaluation
+/// (runtime re-check of the validation cap, Gate 4 §2.3).
 fn workflow_eval_condition(cond: &Value, ctx: &InterpCtx) -> Result<bool, ApiError> {
+    workflow_eval_condition_depth(cond, ctx, 1)
+}
+
+fn workflow_eval_condition_depth(
+    cond: &Value,
+    ctx: &InterpCtx,
+    depth: usize,
+) -> Result<bool, ApiError> {
     let cond_failed = |msg: String| ApiError::validation(format!("CONDITION_EVAL_FAILED: {msg}"));
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(cond_failed(format!(
+            "condition nesting exceeds {MAX_CONDITION_DEPTH} levels"
+        )));
+    }
+    // A non-object condition evaluates to false, matching
+    // `events::eval_condition` (which returns false for a non-object
+    // condition): the shared conformance fixture pins this
+    // (`not-non-object`: `{"not": 42}` is true, because `not` negates
+    // the false of its non-object operand). Validation refuses
+    // non-object conditions at definition save time, so this arm is
+    // only reachable from the fixture harness and direct calls —
+    // never from a validated definition.
     let Some(obj) = cond.as_object() else {
-        return Err(cond_failed("condition must be a JSON object".to_string()));
+        return Ok(false);
     };
     if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
         for c in all {
-            if !workflow_eval_condition(c, ctx)? {
+            if !workflow_eval_condition_depth(c, ctx, depth + 1)? {
                 return Ok(false);
             }
         }
@@ -4981,14 +5110,14 @@ fn workflow_eval_condition(cond: &Value, ctx: &InterpCtx) -> Result<bool, ApiErr
     }
     if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
         for c in any {
-            if workflow_eval_condition(c, ctx)? {
+            if workflow_eval_condition_depth(c, ctx, depth + 1)? {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
     if let Some(not) = obj.get("not") {
-        return Ok(!workflow_eval_condition(not, ctx)?);
+        return Ok(!workflow_eval_condition_depth(not, ctx, depth + 1)?);
     }
     let (Some(field), Some(op)) = (
         obj.get("field").and_then(|v| v.as_str()),
@@ -5013,11 +5142,31 @@ fn workflow_eval_condition(cond: &Value, ctx: &InterpCtx) -> Result<bool, ApiErr
         None => Value::Null,
     };
     if op == "exists" {
-        let exists = resolve_workflow_field(ctx, field).is_some();
+        // Present AND not Null — the same rule as
+        // `events::eval_condition` (Gate 4 §2.2): a field resolving to
+        // Null does not exist. (W9 conformance fix: `is_some()` alone
+        // counted an explicit Null as existing, which disagreed with
+        // the event evaluator on the shared fixture's null case.)
+        let exists = matches!(resolve_workflow_field(ctx, field), Some(v) if !v.is_null());
         return Ok(if want.as_bool().unwrap_or(true) {
             exists
         } else {
             !exists
+        });
+    }
+    if op == "missing" {
+        // Mirror `exists`: a missing field, or a field resolving to
+        // Null, counts as missing. Optional boolean `value` (default
+        // true) inverts, exactly like `exists`.
+        let missing = match resolve_workflow_field(ctx, field) {
+            None => true,
+            Some(Value::Null) => true,
+            Some(_) => false,
+        };
+        return Ok(if want.as_bool().unwrap_or(true) {
+            missing
+        } else {
+            !missing
         });
     }
     let actual = resolve_workflow_field(ctx, field)
@@ -5025,13 +5174,26 @@ fn workflow_eval_condition(cond: &Value, ctx: &InterpCtx) -> Result<bool, ApiErr
     Ok(match op {
         "==" => workflow_json_eq(&actual, &want),
         "!=" => !workflow_json_eq(&actual, &want),
-        "in" => want
-            .as_array()
-            .map(|arr| arr.iter().any(|v| workflow_json_eq(&actual, v)))
-            .unwrap_or(false),
+        "in" => workflow_json_in(&actual, &want),
+        "not_in" => !workflow_json_in(&actual, &want),
         "contains" => match (&actual, &want) {
             (Value::String(h), Value::String(n)) => h.contains(n.as_str()),
             (Value::Array(items), v) => items.iter().any(|i| workflow_json_eq(i, v)),
+            _ => false,
+        },
+        "is_empty" => match &actual {
+            Value::String(s) => s.is_empty(),
+            Value::Array(items) => items.is_empty(),
+            _ => false,
+        },
+        "is_true" => matches!(actual, Value::Bool(true)),
+        "is_false" => matches!(actual, Value::Bool(false)),
+        "starts_with" => match (&actual, &want) {
+            (Value::String(h), Value::String(n)) => h.starts_with(n.as_str()),
+            _ => false,
+        },
+        "ends_with" => match (&actual, &want) {
+            (Value::String(h), Value::String(n)) => h.ends_with(n.as_str()),
             _ => false,
         },
         "<" | "<=" | ">" | ">=" => {
@@ -5999,6 +6161,29 @@ fn advance_condition_node(
         Some((branch, _)) => branch,
         None => {
             let condition = node.condition.clone().unwrap_or(json!({}));
+            // Gate 4 A3: a $secretRef in a branch condition is refused
+            // at dispatch, never evaluated — including in a
+            // legacy-saved definition (the save-time scan allows the
+            // sanctioned reference form, so only dispatch can catch
+            // it). The refusal names the field path only.
+            if let Err(e) = crate::secret_scan::refuse_secret_refs(&condition, "condition") {
+                crate::itsm::in_tx(engine, |engine| {
+                    row.status = "failed".to_string();
+                    row.error_code = Some("UNRESOLVED_SECRET_REFERENCE".to_string());
+                    save_exec_node(&engine.conn, &row)?;
+                    emit_instance_event(
+                        engine,
+                        &instance,
+                        "molecule.workflow.step_failed",
+                        json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_CONDITION, "attempt": 1, "errorCode": "UNRESOLVED_SECRET_REFERENCE"}),
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(OneOutcome::Failed {
+                    error_code: "UNRESOLVED_SECRET_REFERENCE".to_string(),
+                    message: e.to_string(),
+                });
+            }
             let taken = match workflow_eval_condition(&condition, ctx) {
                 Ok(v) => v,
                 Err(e) => {
@@ -6133,6 +6318,31 @@ fn advance_loop_node(
     // Materialise items once (first entry into the loop).
     let items: Vec<(String, Value)> = if row.item_count.is_none() {
         let items = materialise_loop_items(node, ctx)?;
+        // Gate 4 A3: a $secretRef in loop items (literal, or resolved
+        // from a {{path}} expression) is refused at dispatch, never
+        // materialised into iterations. The refusal names the field
+        // path only.
+        if let Err(e) = crate::secret_scan::refuse_secret_refs(
+            &Value::Array(items.iter().map(|(_, v)| v.clone()).collect()),
+            "items",
+        ) {
+            crate::itsm::in_tx(engine, |engine| {
+                row.status = "failed".to_string();
+                row.error_code = Some("UNRESOLVED_SECRET_REFERENCE".to_string());
+                save_exec_node(&engine.conn, &row)?;
+                emit_instance_event(
+                    engine,
+                    &instance,
+                    "molecule.workflow.step_failed",
+                    json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": CONTROL_LOOP, "attempt": 1, "errorCode": "UNRESOLVED_SECRET_REFERENCE"}),
+                )?;
+                Ok(())
+            })?;
+            return Ok(OneOutcome::Failed {
+                error_code: "UNRESOLVED_SECRET_REFERENCE".to_string(),
+                message: e.to_string(),
+            });
+        }
         crate::itsm::in_tx(engine, |engine| {
             row.status = "running".to_string();
             row.item_count = Some(items.len() as i64);
@@ -10654,11 +10864,11 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/2"));
-        assert_eq!(out["catalogueVersion"], json!(2));
+        assert_eq!(out["format"], json!("molecule-catalogue/3"));
+        assert_eq!(out["catalogueVersion"], json!(3));
         assert_eq!(out["actions"].as_array().unwrap().len(), 13);
         assert_eq!(out["neverList"].as_array().unwrap().len(), 13);
-        assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 11);
+        assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
             out["relayCapabilities"],
             json!([
@@ -10701,8 +10911,8 @@ mod tests {
         );
         assert_eq!(out["schemaVersion"], json!(1));
         assert_eq!(out["format"], json!("molecule-flow/1"));
-        // New canonical saves pin the current catalogue (v2 after W1).
-        assert_eq!(out["catalogueVersion"], json!(2));
+        // New canonical saves pin the current catalogue (v3 after W9).
+        assert_eq!(out["catalogueVersion"], json!(3));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -12993,5 +13203,503 @@ mod tests {
         let payload: Value = serde_json::from_str(&failed_payload).unwrap();
         assert_eq!(payload["compensationPhase"], "failed");
         assert_eq!(payload["compensationError"], "DEFINITION_UNAVAILABLE");
+    }
+
+    // --- Automation Studio Phase 2 W9 (issue #26, Gate 4) ---
+
+    /// Minimal interpreter context for the conformance fixture: the
+    /// trigger event is the fixture case's context, everything else
+    /// is empty. The fixture only exercises `trigger.*` paths.
+    fn w9_test_ctx(trigger_event: Value) -> InterpCtx {
+        InterpCtx {
+            instance_id: "wf-inst-w9-fixture".to_string(),
+            definition_id: "wf-def-w9-fixture".to_string(),
+            definition_version: 1,
+            input: json!({}),
+            trigger_event,
+            step_outputs: std::collections::HashMap::new(),
+            loop_outputs: std::collections::HashMap::new(),
+            parallel_outputs: std::collections::HashMap::new(),
+            vars: std::collections::HashMap::new(),
+            current_items: std::collections::HashMap::new(),
+            executed_leaves: 0,
+            compensation: false,
+        }
+    }
+
+    /// Rewrite event-envelope field paths to workflow `trigger.*`
+    /// paths, recursing into `all`/`any`/`not`. The fixture stores
+    /// shared cases once, in event form; this is the harness's
+    /// translation for the workflow side.
+    fn w9_prefix_trigger_fields(cond: &Value) -> Value {
+        let Some(obj) = cond.as_object() else {
+            return cond.clone();
+        };
+        if let Some(all) = obj.get("all").and_then(|v| v.as_array()) {
+            return json!({"all": all.iter().map(w9_prefix_trigger_fields).collect::<Vec<_>>()});
+        }
+        if let Some(any) = obj.get("any").and_then(|v| v.as_array()) {
+            return json!({"any": any.iter().map(w9_prefix_trigger_fields).collect::<Vec<_>>()});
+        }
+        if let Some(not) = obj.get("not") {
+            return json!({"not": w9_prefix_trigger_fields(not)});
+        }
+        let mut out = cond.clone();
+        if let Some(field) = obj.get("field").and_then(|v| v.as_str()) {
+            out["field"] = json!(format!("trigger.{field}"));
+        }
+        out
+    }
+
+    #[test]
+    fn w9_expression_conformance_fixture() {
+        let raw = include_str!("../fixtures/expression_conformance_v1.json");
+        let fixture: Value = serde_json::from_str(raw).expect("conformance fixture parses as JSON");
+        assert_eq!(fixture["version"], json!(1));
+        // Shared section: both evaluators must agree with the
+        // reference expectation (the fixture is generated against
+        // events::eval_condition, G4-OD-2). The workflow run is
+        // repeated to prove determinism.
+        let shared = fixture["shared"].as_array().unwrap();
+        assert!(
+            shared.len() >= 70,
+            "shared section shrank unexpectedly: {}",
+            shared.len()
+        );
+        for case in shared {
+            let id = case["id"].as_str().unwrap();
+            let expected = case["expected"].as_bool().unwrap();
+            let got_events = crate::events::eval_condition(&case["condition"], &case["context"]);
+            assert_eq!(
+                got_events, expected,
+                "events::eval_condition disagrees with fixture {id} — the fixture is generated against the reference, so update the fixture, not the reference"
+            );
+            let wf_cond = w9_prefix_trigger_fields(&case["condition"]);
+            let ctx = w9_test_ctx(case["context"].clone());
+            let got_wf = workflow_eval_condition(&wf_cond, &ctx)
+                .unwrap_or_else(|e| panic!("workflow evaluator failed on shared case {id}: {e}"));
+            assert_eq!(
+                got_wf, expected,
+                "workflow evaluator disagrees with fixture {id}"
+            );
+            let ctx2 = w9_test_ctx(case["context"].clone());
+            let again =
+                workflow_eval_condition(&wf_cond, &ctx2).expect("determinism rerun must not fail");
+            assert_eq!(
+                again, got_wf,
+                "workflow evaluator is non-deterministic on {id}"
+            );
+        }
+        // Divergences: the documented missing-path difference
+        // (events evaluates against Null; workflow fails with
+        // CONDITION_EVAL_FAILED). Both sides are pinned.
+        for case in fixture["divergences"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let ev = case["events_expected"].as_bool().unwrap();
+            assert_eq!(
+                crate::events::eval_condition(&case["condition"], &case["context"]),
+                ev,
+                "divergence {id}: events side moved"
+            );
+            let wf_cond = w9_prefix_trigger_fields(&case["condition"]);
+            let ctx = w9_test_ctx(case["context"].clone());
+            let err = workflow_eval_condition(&wf_cond, &ctx).expect_err(&format!(
+                "divergence {id}: workflow evaluator must fail a missing field"
+            ));
+            assert!(
+                err.message
+                    .contains(case["workflow_expected"].as_str().unwrap()),
+                "divergence {id}: workflow error does not name the expected failure: {}",
+                err.message
+            );
+        }
+        // Workflow-only section: specified behaviour of the 7 new v1
+        // operators (no events counterpart).
+        for case in fixture["workflow_only"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let expected = case["expected"].as_bool().unwrap();
+            let ctx = w9_test_ctx(case["context"].clone());
+            let got = workflow_eval_condition(&case["condition"], &ctx)
+                .unwrap_or_else(|e| panic!("workflow-only case {id} failed: {e}"));
+            assert_eq!(got, expected, "workflow-only case {id}");
+        }
+        // Unsupported section: validation refuses matches/changed,
+        // and the evaluator never returns true for them.
+        for case in fixture["unsupported"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let err = validate_workflow_condition(&case["condition"], "w9-fixture").unwrap_err();
+            assert!(
+                err.message
+                    .contains(case["expected_error_contains"].as_str().unwrap()),
+                "unsupported {id}: refusal does not name the deferral: {}",
+                err.message
+            );
+            let ctx = w9_test_ctx(
+                json!({"event_type": "molecule.test.event", "payload": {"summary": "network outage", "severity": "high"}}),
+            );
+            assert!(
+                !workflow_eval_condition(&case["condition"], &ctx).unwrap_or(false),
+                "unsupported {id}: evaluator must never return true"
+            );
+        }
+    }
+
+    #[test]
+    fn w9_validate_workflow_condition_limits_and_deferrals() {
+        // The 7 new v1 operators are accepted.
+        for (op, value) in [
+            ("not_in", json!(["a"])),
+            ("missing", json!(null)),
+            ("is_empty", json!(null)),
+            ("is_true", json!(null)),
+            ("is_false", json!(null)),
+            ("starts_with", json!("drn-")),
+            ("ends_with", json!("-01")),
+        ] {
+            let mut cond = json!({"field": "trigger.payload.x", "op": op});
+            if !value.is_null() {
+                cond["value"] = value;
+            }
+            assert!(
+                validate_workflow_condition(&cond, "w9-new-op").is_ok(),
+                "new operator {op} must validate: {cond}"
+            );
+        }
+        // matches / changed are refused with a distinct deferral
+        // message naming v1.1 (G4-OD-1 / G4-OD-3).
+        let err = validate_workflow_condition(
+            &json!({"field": "trigger.payload.s", "op": "matches", "value": "^a"}),
+            "w9-matches",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("v1.1"), "matches: {}", err.message);
+        assert!(err.message.contains("G4-OD-1"), "matches: {}", err.message);
+        let err = validate_workflow_condition(
+            &json!({"field": "trigger.payload.s", "op": "changed"}),
+            "w9-changed",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("v1.1"), "changed: {}", err.message);
+        assert!(err.message.contains("G4-OD-3"), "changed: {}", err.message);
+        // in / not_in need an array value.
+        let err = validate_workflow_condition(
+            &json!({"field": "trigger.payload.s", "op": "not_in", "value": "a"}),
+            "w9-notin",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("array"), "not_in: {}", err.message);
+        // exists / missing take an optional boolean value only.
+        let err = validate_workflow_condition(
+            &json!({"field": "trigger.payload.s", "op": "missing", "value": "yes"}),
+            "w9-missing",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("boolean"), "missing: {}", err.message);
+        // Size boundary: exactly 4,000 serialized characters passes,
+        // 4,001 fails with EXPRESSION_TOO_LARGE (Gate 4 §3.5).
+        let base = json!({"field": "trigger.payload.note", "op": "==", "value": ""});
+        let base_len = serde_json::to_string(&base).unwrap().len();
+        let pad = "x".repeat(MAX_EXPRESSION_CHARS - base_len);
+        let cond = json!({"field": "trigger.payload.note", "op": "==", "value": pad});
+        assert_eq!(
+            serde_json::to_string(&cond).unwrap().len(),
+            MAX_EXPRESSION_CHARS
+        );
+        assert!(
+            validate_workflow_condition(&cond, "w9-size").is_ok(),
+            "exactly {MAX_EXPRESSION_CHARS} chars must pass"
+        );
+        let pad = "x".repeat(MAX_EXPRESSION_CHARS - base_len + 1);
+        let cond = json!({"field": "trigger.payload.note", "op": "==", "value": pad});
+        let err = validate_workflow_condition(&cond, "w9-size").unwrap_err();
+        assert!(
+            err.message.contains("EXPRESSION_TOO_LARGE"),
+            "size: {}",
+            err.message
+        );
+        // Depth boundary: 11 `not` levels around a leaf is depth 12
+        // (passes); 12 `not` levels is depth 13 (EXPRESSION_TOO_DEEP).
+        fn nest_not(cond: Value, n: usize) -> Value {
+            let mut c = cond;
+            for _ in 0..n {
+                c = json!({"not": c});
+            }
+            c
+        }
+        let leaf = json!({"field": "trigger.payload.x", "op": "==", "value": 1});
+        assert!(validate_workflow_condition(&nest_not(leaf.clone(), 11), "w9-depth").is_ok());
+        assert_eq!(condition_depth(&nest_not(leaf.clone(), 11)), 12);
+        let err = validate_workflow_condition(&nest_not(leaf, 12), "w9-depth").unwrap_err();
+        assert!(
+            err.message.contains("EXPRESSION_TOO_DEEP"),
+            "depth: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn w9_workflow_eval_condition_depth_guard() {
+        // Runtime re-check (defence in depth): a condition deeper
+        // than the cap fails evaluation even when it bypasses
+        // validation (e.g. a legacy-saved definition).
+        fn nest_not(cond: Value, n: usize) -> Value {
+            let mut c = cond;
+            for _ in 0..n {
+                c = json!({"not": c});
+            }
+            c
+        }
+        let leaf = json!({"field": "trigger.payload.x", "op": "==", "value": 1});
+        let ctx = w9_test_ctx(json!({"event_type": "molecule.test.event", "payload": {"x": 1}}));
+        assert!(
+            !workflow_eval_condition(&nest_not(leaf.clone(), 11), &ctx).unwrap(),
+            "11 nots around (x == 1): not(true) eleven times is false"
+        );
+        let err = workflow_eval_condition(&nest_not(leaf, 12), &ctx).unwrap_err();
+        assert!(
+            err.message.contains("CONDITION_EVAL_FAILED"),
+            "depth guard: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn w9_invalid_paths_never_panic() {
+        // Gate 4 A5: malformed paths resolve to `missing`, never a
+        // panic and never an error escaping the evaluator as a crash.
+        // A comparison on an invalid path fails evaluation
+        // (CONDITION_EVAL_FAILED); `missing` is true for it; the
+        // event evaluator evaluates it against Null (false).
+        let event = json!({"event_type": "molecule.test.event", "payload": {"severity": "high", "tags": ["a"]}});
+        let ctx = w9_test_ctx(event.clone());
+        let long_segment = format!("trigger.payload.{}", "x".repeat(200));
+        let fields: Vec<String> = vec![
+            "".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "...".to_string(),
+            "trigger.".to_string(),
+            "trigger..severity".to_string(),
+            "trigger.../../../etc/passwd".to_string(),
+            "trigger.9lives.output".to_string(),
+            "trigger.payload.".to_string(),
+            long_segment,
+            "trigger.payload.émoji".to_string(),
+            "steps.../../../etc/passwd".to_string(),
+            "trigger.payload.severity..x".to_string(),
+        ];
+        for field in &fields {
+            let cond = json!({"field": field, "op": "missing"});
+            assert!(
+                workflow_eval_condition(&cond, &ctx).unwrap(),
+                "missing must be true for invalid path {field:?}"
+            );
+            let cond = json!({"field": field, "op": "==", "value": "high"});
+            assert!(
+                workflow_eval_condition(&cond, &ctx).is_err(),
+                "comparison on invalid path {field:?} must fail, not panic"
+            );
+            // The event evaluator never panics either; an invalid
+            // path resolves to Null, so the comparison is false.
+            let ev_field = field.strip_prefix("trigger.").unwrap_or(field);
+            let cond = json!({"field": ev_field, "op": "==", "value": "high"});
+            assert!(
+                !crate::events::eval_condition(&cond, &event),
+                "events evaluator must return false for invalid path {field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn w9_secret_ref_in_branch_condition_refused_at_dispatch() {
+        // Gate 4 A3: the sanctioned reference form SAVES (the
+        // save-time scan allows it) but dispatch refuses it — the
+        // instance fails, the condition node carries
+        // UNRESOLVED_SECRET_REFERENCE, and the reference name appears
+        // nowhere in the outbox or audit rows (A4).
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w9-cond-ref",
+                "itsm.incident.created",
+                json!([
+                    {"key": "gate", "type": "control.condition",
+                     "condition": {"field": "inputs.ok", "op": "==", "value": {"$secretRef": "db-password"}},
+                     "then": [{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}], "else": []}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w9-cond-ref", "input": {"ok": true}, "triggerEventId": "evt-w9-cond-ref-1"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let row = load_exec_node(&f.engine.conn, &inst_id, "steps.gate")
+            .unwrap()
+            .expect("condition node row");
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some("UNRESOLVED_SECRET_REFERENCE")
+        );
+        // Neither branch ran.
+        assert!(
+            load_exec_node(&f.engine.conn, &inst_id, "steps.gate.then.steps.n")
+                .unwrap()
+                .is_none()
+        );
+        // A4: the reference name is in none of the emitted or
+        // audited surfaces.
+        let leaks: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM itsm_outbox WHERE payload_json LIKE '%db-password%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaks, 0, "reference name leaked into the outbox");
+        let audit_leaks: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE reason LIKE '%db-password%' OR resource LIKE '%db-password%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_leaks, 0, "reference name leaked into audit");
+    }
+
+    #[test]
+    fn w9_secret_ref_in_loop_items_refused_at_dispatch() {
+        // Gate 4 A3, loop placement: a $secretRef in the literal
+        // loop items is refused at dispatch, never materialised
+        // into iterations.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w9-loop-ref",
+                "itsm.incident.created",
+                json!([
+                    {"key": "loop1", "type": "control.loop",
+                     "items": [{"$secretRef": "db-password"}],
+                     "body": [{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}]}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w9-loop-ref", "input": {}, "triggerEventId": "evt-w9-loop-ref-1"}),
+        );
+        assert_eq!(inst["status"], "failed");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let row = load_exec_node(&f.engine.conn, &inst_id, "steps.loop1")
+            .unwrap()
+            .expect("loop node row");
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some("UNRESOLVED_SECRET_REFERENCE")
+        );
+        // No iteration was materialised.
+        let items: i64 = f
+            .engine
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_loop_items WHERE instance_id = ?1",
+                sqlparams![inst_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(items, 0, "refused loop must materialise no items");
+    }
+
+    #[test]
+    fn w9_new_operators_drive_branches_end_to_end() {
+        // The new v1 operators work through the real advance path:
+        // starts_with takes the `then` branch; missing on an absent
+        // input takes the `then` branch.
+        let f = Fixture::new();
+        let _ = f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-w9-new-ops",
+                "itsm.incident.created",
+                json!([
+                    {"key": "gate", "type": "control.condition",
+                     "condition": {"field": "inputs.name", "op": "starts_with", "value": "drn-"},
+                     "then": [{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}], "else": []},
+                    {"key": "gate2", "type": "control.condition",
+                     "condition": {"field": "inputs.absent", "op": "missing"},
+                     "then": [{"key": "m", "type": "notification.send", "params": {"to": ["alice-admin"]}, "maxAttempts": 1}], "else": []}
+                ]),
+            ),
+        );
+        let inst = f.ok(
+            "workflow.start",
+            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w9-new-ops", "input": {"name": "drn-fgt-01"}, "triggerEventId": "evt-w9-new-ops-1"}),
+        );
+        assert_eq!(inst["status"], "completed");
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+        let then_node = load_exec_node(&f.engine.conn, &inst_id, "steps.gate.then.steps.n")
+            .unwrap()
+            .expect("starts_with then-branch leaf");
+        assert_eq!(then_node.status, "completed");
+        let missing_node = load_exec_node(&f.engine.conn, &inst_id, "steps.gate2.then.steps.m")
+            .unwrap()
+            .expect("missing then-branch leaf");
+        assert_eq!(missing_node.status, "completed");
+    }
+
+    #[test]
+    fn w9_catalogue_v3_lists_v1_operators() {
+        // Catalogue v3 (migration v28): 18 expression operators —
+        // the 9 shared, the 7 new v1 operators, and matches/changed
+        // listed supported:false (deferred to v1.1, G4-OD-1/G4-OD-3).
+        let f = Fixture::new();
+        let out = f.ok(
+            "workflow.catalog.get",
+            json!({"sessionId": "tok-alice-admin"}),
+        );
+        assert_eq!(out["format"], json!("molecule-catalogue/3"));
+        assert_eq!(out["catalogueVersion"], json!(3));
+        let ops = out["expressionOperators"].as_array().unwrap();
+        assert_eq!(ops.len(), 18);
+        for sym in [
+            "not_in",
+            "missing",
+            "is_empty",
+            "is_true",
+            "is_false",
+            "starts_with",
+            "ends_with",
+        ] {
+            let entry = ops
+                .iter()
+                .find(|o| o["symbol"].as_str() == Some(sym))
+                .unwrap_or_else(|| panic!("catalogue is missing new operator {sym}"));
+            assert!(
+                entry
+                    .get("supported")
+                    .is_none_or(|v| v.as_bool() == Some(true)),
+                "new operator {sym} must be listed supported: {entry}"
+            );
+        }
+        for sym in ["matches", "changed"] {
+            let entry = ops
+                .iter()
+                .find(|o| o["symbol"].as_str() == Some(sym))
+                .unwrap_or_else(|| panic!("catalogue is missing deferred operator {sym}"));
+            assert_eq!(
+                entry["supported"],
+                json!(false),
+                "deferred operator {sym} must be listed supported:false"
+            );
+        }
     }
 }
