@@ -121,9 +121,14 @@ node scripts/adopt/adopt.mjs compose-diff \
   --project-dir /path/to/project \
   --sentinel-dir /var/lib/docker/molecule-sentinel
 
-# 2. Full backup of the data volume, then verify it (two claims:
-#    database integrity AND full-volume inventory + dek correspondence).
-node scripts/adopt/adopt.mjs backup-verify --backup-dir /path/to/backup
+# 2. Full backup of the data volume, then verify it (separate claims:
+#    inventory, database integrity, dek format/correspondence).
+#    With --helper-image, integrity + engine checks run inside the
+#    helper image on a scratch copy — the host needs no sqlite3 and
+#    the operator-owned (0700) backup dir is never bind-mounted.
+#    `adopt` step 6 passes the pinned helper ID automatically.
+node scripts/adopt/adopt.mjs backup-verify --backup-dir /path/to/backup \
+  --helper-image molecule-helper:bundled
 
 # 2b. Ownership migration, BEFORE adopt: adopt reads database
 #     evidence as the helper/engine UID, which cannot open a legacy
@@ -186,11 +191,16 @@ What `adopt` does, in D10 order:
    sidecar itself writes only its two managed keys
    (`MOLECULE_IMAGE`, `MOLECULE_START_MAINTENANCE`). No update secret
    is added anywhere.
-6. Backup verification (above). `--verify-db` alone is never claimed
-   to verify the whole volume. Note: if the engine exposes no
-   key-load CLI, `dek.key` correspondence to the backed-up database
-   is format-checked only and reported as such — a recorded gap, not
-   a silent pass.
+6. Backup verification (above). Claims stay separate: file
+   inventory (host hashes), database integrity (helper-image
+   `sqlite3` integrity/foreign-key pragmas on a scratch copy of
+   db+wal+shm+dek, chowned to the engine UID — the backup itself is
+   never mounted or modified, and the host needs no `sqlite3`),
+   `dek.key` format, and engine `--verify-db` on the copy.
+   `--verify-db` alone is never claimed to verify the whole volume.
+   Note: if the engine exposes no key-load CLI, `dek.key`
+   correspondence to the backed-up database is format-checked only
+   and reported as such — a recorded gap, not a silent pass.
 7. Path-mirroring proof: host-rendered vs sidecar-rendered
    `docker compose config` hashes must match, or adoption fails
    closed before any recreate.
@@ -205,6 +215,44 @@ What `adopt` does, in D10 order:
    Any failure = adapter unavailable, never configured-UID
    substitution. This privilege-boundary test is adoption acceptance,
    not deferred.
+
+## Resuming after a post-Step-4 failure
+
+If step 4 completed (keys, marker, journal genesis, bundle,
+passphrase shown, first attestation) but a later step failed —
+backup verification, mirror proof — or you stopped before the
+recreate, do **not** re-run fresh adoption and do **not** clear the
+updater volumes: that would destroy the only signing keys and
+orphan the bundle/passphrase you already stored. Resume instead,
+with the same arguments:
+
+```sh
+# Rebuild the updater image first if it predates this tool version
+# (the resume read runs inside it), with the pinned CLI checksums.
+docker compose -f docker-compose.web.yml --profile updater build molecule-updater
+
+node scripts/adopt/adopt.mjs adopt --resume \
+  --project-dir /path/to/project \
+  --commit <deployed-commit> \
+  --sentinel-dir /var/lib/docker/molecule-sentinel \
+  --backup-dir /path/to/backup \
+  --apply --apply-env --yes \
+  --record-out /path/to/adoption-record.json
+  # add --recreate to also take the planned interruption + verify
+```
+
+Resume re-reads and verifies the Step 4 state from the volumes
+read-only (adoption record hash, marker, journal chain, bundle
+record, attestation signature, key fingerprint), re-verifies the
+image tags, then runs steps 5–8. It never regenerates keys, a
+bundle, or a passphrase (`--bundle-out` is ignored with a note);
+the operator record it writes carries `resumed: true` and the
+original `adoptionCreatedAt`. If rebuilding the updater changed
+the helper image ID, resume logs it, pins the new ID in `.env`,
+and records both (`helperImageId` / `adoptionHelperImageId`).
+Partial Step 4 evidence (e.g. keys but no marker) or a set update
+gate is **not** resumable — that is recovery
+(docs/docker-updater-recovery.md).
 
 Ownership: the app entrypoint chowns only known paths (rpc dir,
 data dir, `molecule.db{,-wal,-shm}`, `dek.key`) at recreate — but

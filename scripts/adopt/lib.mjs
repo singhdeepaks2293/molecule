@@ -247,14 +247,41 @@ export function detectExistingAdoption(evidence) {
   const present = Object.entries(evidence ?? {})
     .filter(([, v]) => v === true)
     .map(([k]) => k);
+  const resume = assessResumeEvidence(evidence);
   return {
     present,
     refuseFresh: present.length > 0,
+    resumable: resume.resumable,
     message: present.length
       ? `existing adoption evidence present (${present.join(", ")}): this is re-adoption/recovery, ` +
-        "never fresh adoption. Follow docs/docker-updater-recovery.md; do not re-run fresh adoption over it."
+        "never fresh adoption. " +
+        (resume.resumable
+          ? "Evidence is complete (marker+attestation+journal+keys, no gate): if a later " +
+            "adoption step failed (backup verification, mirror proof, recreate), resume " +
+            "with `adopt --resume` — it reuses the existing keys/bundle/passphrase and " +
+            "never regenerates them. "
+          : "") +
+        "Follow docs/docker-updater-recovery.md; do not re-run fresh adoption over it."
       : "no existing adoption evidence found",
   };
+}
+
+/**
+ * Resume assessment (D10): adoption may resume at the post-key steps
+ * (compose/env, backup verification, mirror proof, record, recreate)
+ * only when Step 4 completed in full — marker, first attestation,
+ * journal and keys all present — and no update gate is set (a gate
+ * means an operation state machine owns the deployment, which is
+ * recovery, not adoption resume). Partial evidence is never resumed
+ * over and never silently cleared.
+ */
+export function assessResumeEvidence(evidence) {
+  const required = ["marker", "attestation", "journal", "keys"];
+  const missing = required.filter((k) => evidence?.[k] !== true);
+  const blockers = evidence?.gate === true
+    ? ["update gate present: an operation may be in flight; this is recovery, not adoption resume"]
+    : [];
+  return { resumable: missing.length === 0 && blockers.length === 0, missing, blockers };
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +472,58 @@ export function verifyInventory(actualEntries, manifestEntries) {
   if (!dbPresent) problems.push("molecule.db missing from backup");
   if (!dekPresent) problems.push("dek.key missing from backup (encrypted secrets would be unrecoverable)");
   return { ok: problems.length === 0, problems, dekPresent, dbPresent };
+}
+
+/**
+ * Backup-verification scratch runs (D10 step 6). The backup directory
+ * is operator-owned (typically 0700, files 0600), so the helper
+ * image's engine UID (10002) cannot traverse a bind mount of it —
+ * and root with all capabilities dropped cannot either (root is not
+ * the owner, so other-bits apply). The working shape: copy
+ * db+wal+shm+dek to a host scratch dir, chown the copy to the engine
+ * UID via a root one-off (CAP_CHOWN only), then run sqlite3 / the
+ * engine as the engine UID against the disposable copy. The backup
+ * itself is never mounted into a container and never modified; WAL
+ * recovery/checkpointing happens on the copy, which is what makes
+ * the integrity claim cover the WAL contents too.
+ */
+function backupScratchBase(scratchDir) {
+  return ["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--tmpfs", "/tmp", "-v", `${scratchDir}:/scratch`];
+}
+
+/** Root one-off chown of the scratch copy (to engine UID, or back to
+ * the operator for cleanup). CAP_CHOWN is the only capability added. */
+export function backupScratchChownArgs(scratchDir, helperImage, uid, gid) {
+  return ["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--cap-add", "CHOWN",
+    "--security-opt", "no-new-privileges", "--user", "0:0",
+    "-v", `${scratchDir}:/scratch`, "--entrypoint", "chown", helperImage,
+    "-R", `${uid}:${gid}`, "/scratch"];
+}
+
+/** sqlite3 integrity/foreign-key pragma against the scratch copy,
+ * run as the helper's engine UID (the copy's owner after chown).
+ * No -readonly: the copy is disposable and WAL recovery must be
+ * allowed to write its -shm. Host sqlite3 is not required. */
+export function backupScratchSqliteArgs(scratchDir, helperImage, pragma) {
+  return [...backupScratchBase(scratchDir),
+    "--entrypoint", "sqlite3", helperImage,
+    "-batch", "-noheader", "/scratch/molecule.db", `PRAGMA ${pragma};`];
+}
+
+/** Engine --verify-db / --verify-dek against the scratch copy. */
+export function backupScratchEngineArgs(scratchDir, helperImage, mode) {
+  const arg = mode === "verify-dek" ? "/scratch" : "/scratch/molecule.db";
+  return [...backupScratchBase(scratchDir), helperImage, `--${mode}`, arg];
+}
+
+/** Probe whether the engine exposes --verify-dek (never assumed). */
+export function backupEngineHelpArgs(helperImage) {
+  return ["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    helperImage, "--help"];
 }
 
 /** dek.key format: 32 bytes hex-encoded (engine.rs load_dek). */

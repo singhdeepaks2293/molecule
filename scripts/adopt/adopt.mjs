@@ -5,8 +5,9 @@
 //
 //   node scripts/adopt/adopt.mjs plan      --project-dir <dir> --commit <sha> [...]
 //   node scripts/adopt/adopt.mjs adopt     --project-dir <dir> --commit <sha> [...]
+//   node scripts/adopt/adopt.mjs adopt --resume --project-dir <dir> [...]  (Step 4 done, later step failed; keys never regenerated)
 //   node scripts/adopt/adopt.mjs compose-diff --project-dir <dir> --sentinel-dir <dir> [--apply]
-//   node scripts/adopt/adopt.mjs backup-verify --backup-dir <dir> [--manifest <file>]
+//   node scripts/adopt/adopt.mjs backup-verify --backup-dir <dir> [--manifest <file>] [--helper-image <image>]
 //   node scripts/adopt/adopt.mjs ownership --project-dir <dir> [--apply --acknowledge-unknown]
 //   node scripts/adopt/adopt.mjs helper-load [--updater-image molecule-updater:current]
 //   node scripts/adopt/adopt.mjs verify    --project-dir <dir> [--record <file>]
@@ -33,7 +34,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, statSync, writeFileSync, chmodSync,
+  readFileSync, rmSync, statSync, writeFileSync, chmodSync,
 } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -42,7 +43,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   APP_IMAGE_REPO, APP_SERVICE, CANONICAL_REMOTE, GID_RPC, UID_ENGINE,
-  UID_WEB, VOLUMES, adoptionTags, canonicalPathCheck, classifyEvidence,
+  UID_WEB, VOLUMES, adoptionTags, assessResumeEvidence,
+  backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
+  backupScratchSqliteArgs, canonicalPathCheck, classifyEvidence,
   commit12, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
   detectExistingAdoption, isCommit, ownershipApplyArgs,
   ownershipEnumerateArgs, ownershipPlan, parseDbSchemaVersionOutput,
@@ -383,15 +386,97 @@ function sqliteStandaloneCheck(dbPath) {
   const results = {};
   for (const pragma of ["integrity_check", "foreign_key_check"]) {
     const res = run(["sqlite3", "-readonly", "-batch", "-noheader", dbPath, `PRAGMA ${pragma};`]);
-    if (res.error) return { available: false, note: `sqlite3 CLI unavailable on host (${res.error.message}); run inside helper/sidecar image` };
+    if (res.error) return { available: false, source: "host-sqlite3", note: `sqlite3 CLI unavailable on host (${res.error.message}); pass --helper-image <helper> to verify inside the helper image instead` };
     results[pragma] = res.stdout.trim();
   }
   return {
-    available: true,
+    available: true, source: "host-sqlite3",
     integrityOk: results.integrity_check === "ok",
     foreignKeyOk: results.foreign_key_check === "",
     detail: results,
   };
+}
+
+/**
+ * Helper-image backup verification on a scratch copy. The backup dir
+ * is operator-owned 0700/0600: neither the helper engine UID nor
+ * cap-dropped root can traverse a bind mount of it (the live Step 6
+ * failure), and the host may have no sqlite3 at all. So: copy
+ * db+wal+shm+dek to a host scratch dir (0700), chown the copy to the
+ * engine UID via a root one-off (CAP_CHOWN only), then run sqlite3
+ * pragmas and the engine checks as the engine UID on the disposable
+ * copy. The backup is never mounted or modified. Claims stay
+ * separate: inventory (host), database integrity (helper sqlite3 on
+ * the copy, WAL included), dek format (host), dek correspondence
+ * (only if the engine exposes --verify-dek; otherwise recorded gap).
+ */
+function helperScratchBackupCheck(backupDir, helperImage) {
+  const tmp = mkdtempSync(join(tmpdir(), "molecule-backup-scratch-"));
+  chmodSync(tmp, 0o700);
+  const copied = [];
+  try {
+    for (const name of ["molecule.db", "molecule.db-wal", "molecule.db-shm", "dek.key"]) {
+      const src = join(backupDir, name);
+      if (!existsSync(src)) continue;
+      copyFileSync(src, join(tmp, name));
+      chmodSync(join(tmp, name), 0o600);
+      copied.push(name);
+    }
+    const chown = run(backupScratchChownArgs(tmp, helperImage, UID_ENGINE, UID_ENGINE));
+    if (chown.status !== 0) {
+      const detail = (chown.stderr || chown.stdout).trim().slice(0, 300);
+      return {
+        dbCheck: { available: false, source: "helper-sqlite3-scratch-copy", note: `could not chown scratch copy to engine UID: ${detail}` },
+        scratch: { attempted: true, copied, error: detail, dekCorrespondenceProven: false },
+      };
+    }
+    const results = {};
+    for (const pragma of ["integrity_check", "foreign_key_check"]) {
+      const res = run(backupScratchSqliteArgs(tmp, helperImage, pragma));
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout).trim().slice(0, 300);
+        return {
+          dbCheck: { available: false, source: "helper-sqlite3-scratch-copy", note: `helper sqlite3 ${pragma} failed: ${detail}` },
+          scratch: { attempted: true, copied, error: detail, dekCorrespondenceProven: false },
+        };
+      }
+      results[pragma] = res.stdout.trim();
+    }
+    const dbCheck = {
+      available: true, source: "helper-sqlite3-scratch-copy",
+      integrityOk: results.integrity_check === "ok",
+      foreignKeyOk: results.foreign_key_check === "",
+      detail: results,
+      note: "integrity/foreign-key pragmas ran via helper-image sqlite3 on a scratch copy (db+wal+shm); backup untouched, host sqlite3 not required",
+    };
+    const help = run(backupEngineHelpArgs(helperImage));
+    const hasVerifyDek = /--verify-dek/.test(help.stdout + help.stderr);
+    const verifyDb = run(backupScratchEngineArgs(tmp, helperImage, "verify-db"));
+    const scratch = {
+      attempted: true, copied,
+      engineVerifyDbOk: verifyDb.status === 0,
+      engineVerifyDbOutput: (verifyDb.stdout + verifyDb.stderr).trim().slice(0, 500),
+      dekCorrespondenceProven: false,
+      note: hasVerifyDek
+        ? "engine exposes --verify-dek; run it against the scratch copy to prove correspondence"
+        : "engine has no --verify-dek/key-load CLI: dek correspondence is format-checked only, NOT cryptographically proven (recorded gap)",
+    };
+    if (hasVerifyDek) {
+      const verifyDek = run(backupScratchEngineArgs(tmp, helperImage, "verify-dek"));
+      scratch.dekCorrespondenceProven = verifyDek.status === 0;
+      scratch.note = verifyDek.status === 0
+        ? "engine key-load against scratch copy succeeded: dek corresponds to backed-up database"
+        : `engine key-load failed: ${(verifyDek.stdout + verifyDek.stderr).trim().slice(0, 300)}`;
+    }
+    return { dbCheck, scratch };
+  } finally {
+    // Chown the copy back to the operator so host cleanup can remove
+    // it; if that fails, still try (parent dir is operator-owned).
+    if (typeof process.getuid === "function") {
+      run(backupScratchChownArgs(tmp, helperImage, process.getuid(), process.getgid()));
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 async function cmdBackupVerify(opts) {
@@ -402,42 +487,21 @@ async function cmdBackupVerify(opts) {
   if (opts.manifest) manifest = JSON.parse(readFileSync(opts.manifest, "utf8"));
   const inventory = verifyInventory(actual, manifest);
   const dbPath = join(backupDir, "molecule.db");
-  const dbCheck = existsSync(dbPath) ? sqliteStandaloneCheck(dbPath) : { available: false, note: "molecule.db missing" };
   let dek = { ok: false, note: "dek.key missing" };
   const dekPath = join(backupDir, "dek.key");
   if (existsSync(dekPath)) dek = dekFormatCheck(readFileSync(dekPath, "utf8"));
 
-  // Scratch correspondence check: copy db+dek to a scratch dir and ask
-  // the engine (helper image) to verify. --verify-db proves database
-  // integrity; dek correspondence is proven only if the engine exposes
-  // a key-load check — probed, never assumed.
+  // With a helper image, database integrity + engine checks run in
+  // the helper on a scratch copy (see helperScratchBackupCheck) —
+  // the host needs no sqlite3 and the operator-owned backup dir is
+  // never bind-mounted. Without one, fall back to host sqlite3 and
+  // report unavailable honestly if it is missing.
+  let dbCheck = { available: false, note: "molecule.db missing" };
   let scratch = { attempted: false };
-  if (opts["helper-image"] && existsSync(dbPath)) {
-    const tmp = mkdtempSync(join(tmpdir(), "molecule-backup-scratch-"));
-    copyFileSync(dbPath, join(tmp, "molecule.db"));
-    if (existsSync(dekPath)) copyFileSync(dekPath, join(tmp, "dek.key"));
-    const help = run(["docker", "run", "--rm", "--network", "none", opts["helper-image"], "--help"]);
-    const hasVerifyDek = /--verify-dek/.test(help.stdout + help.stderr);
-    const verifyDb = run(["docker", "run", "--rm", "--network", "none",
-      "-v", `${tmp}:/scratch:ro`, opts["helper-image"], "--verify-db", "/scratch/molecule.db"]);
-    scratch = {
-      attempted: true,
-      engineVerifyDbOk: verifyDb.status === 0,
-      engineVerifyDbOutput: (verifyDb.stdout + verifyDb.stderr).trim().slice(0, 500),
-      dekCorrespondenceProven: false,
-      note: hasVerifyDek
-        ? "engine exposes --verify-dek; run it against the scratch copy to prove correspondence"
-        : "engine has no --verify-dek/key-load CLI: dek correspondence is format-checked only, NOT cryptographically proven (recorded gap)",
-    };
-    if (hasVerifyDek) {
-      const verifyDek = run(["docker", "run", "--rm", "--network", "none",
-        "-v", `${tmp}:/scratch:ro`, opts["helper-image"], "--verify-dek", "/scratch"]);
-      scratch.dekCorrespondenceProven = verifyDek.status === 0;
-      scratch.note = verifyDek.status === 0
-        ? "engine key-load against scratch copy succeeded: dek corresponds to backed-up database"
-        : `engine key-load failed: ${(verifyDek.stdout + verifyDek.stderr).trim().slice(0, 300)}`;
-    }
-    run(["rm", "-rf", tmp]);
+  if (existsSync(dbPath) && opts["helper-image"]) {
+    ({ dbCheck, scratch } = helperScratchBackupCheck(backupDir, opts["helper-image"]));
+  } else if (existsSync(dbPath)) {
+    dbCheck = sqliteStandaloneCheck(dbPath);
   }
 
   const report = {
@@ -600,11 +664,167 @@ async function cmdInternalInit(opts) {
   });
 }
 
+/**
+ * Internal resume read: runs INSIDE a one-off updater container with
+ * keys/control/journal mounted read-only. Verifies the completed
+ * Step 4 state (adoption record hash, marker, journal chain,
+ * adoption + key-bundle-created records, first attestation, key
+ * fingerprint) and prints only non-secret record fields. It never
+ * generates keys, a bundle, or a passphrase.
+ */
+async function cmdInternalResumeRead(opts) {
+  const lib = await loadSidecarLib();
+  for (const [name, fn] of [
+    ["adoption.readAdoption", lib.adoption.readAdoption],
+    ["adoption.readMarker", lib.adoption.readMarker],
+    ["adoption.adoptionRecordHash", lib.adoption.adoptionRecordHash],
+    ["keybundle.KeyMaterial.loadFrom", lib.keybundle.KeyMaterial.loadFrom],
+  ]) {
+    if (typeof fn !== "function") throw new Error(`sidecar library lacks ${name}; resume refuses rather than guessing`);
+  }
+  const cfg = lib.config.loadConfig({
+    ...process.env,
+    MOLECULE_UPDATER_KEYS_DIR: opts["keys-dir"] ?? "/keys",
+    MOLECULE_UPDATER_JOURNAL_DIR: opts["journal-dir"] ?? "/journal",
+    MOLECULE_UPDATER_CONTROL_DIR: opts["control-dir"] ?? "/control",
+    COMPOSE_PROJECT_NAME: opts.project ?? process.env.COMPOSE_PROJECT_NAME ?? "",
+    MOLECULE_PROJECT_DIR: opts["project-dir"] ?? process.env.MOLECULE_PROJECT_DIR ?? "",
+  });
+  const record = lib.adoption.readAdoption(cfg);
+  if (!record) throw new Error("no adoption record in journal volume: Step 4 did not complete; this is recovery, not resume");
+  if (lib.adoption.adoptionRecordHash(record) !== record.adoptionRecordHash) {
+    throw new Error("adoption record hash mismatch; resume refuses");
+  }
+  const marker = lib.adoption.readMarker(cfg.controlDir);
+  if (!marker) throw new Error("no adoption marker in control volume; resume refuses");
+  if (marker.adoptionRecordHash !== record.adoptionRecordHash ||
+      marker.deploymentId !== record.deploymentId ||
+      marker.publicKeyFingerprint !== record.publicKeyFingerprint ||
+      marker.controlVolumeId !== record.controlVolumeId) {
+    throw new Error("marker does not match adoption record; resume refuses");
+  }
+  const journal = new lib.journal.Journal(join(cfg.journalDir, "journal.jsonl")).load();
+  const adoptionRec = journal.last((r) => r.kind === "adoption");
+  if (!adoptionRec || adoptionRec.adoptionRecordHash !== record.adoptionRecordHash ||
+      adoptionRec.publicKeyFingerprint !== record.publicKeyFingerprint) {
+    throw new Error("journal has no matching adoption record; resume refuses");
+  }
+  const bundleRec = journal.last((r) => r.kind === "key-bundle-created" &&
+    r.publicKeyFingerprint === record.publicKeyFingerprint);
+  if (!bundleRec?.bundleHash) throw new Error("journal has no key-bundle-created record for this fingerprint; resume refuses");
+  const keys = lib.keybundle.KeyMaterial.loadFrom(cfg.keysDir);
+  if (keys.fingerprint !== record.publicKeyFingerprint) {
+    throw new Error("signing key fingerprint does not match adoption record; resume refuses");
+  }
+  const gate = new lib.attestation.GateManager({
+    journal, keys, controlDir: cfg.controlDir,
+    identity: {
+      deploymentId: record.deploymentId,
+      adoptionRecordHash: record.adoptionRecordHash,
+      controlVolumeId: record.controlVolumeId,
+    },
+  });
+  if (gate.gatePresent()) throw new Error("update gate present: recovery, not adoption resume");
+  const att = gate.readAttestation();
+  if (!att || !(att.attestationSeq >= 1)) throw new Error("no valid first attestation in control volume; resume refuses");
+  printJson({
+    record, marker,
+    bundleHash: bundleRec.bundleHash,
+    publicKeyFingerprint: keys.fingerprint,
+    attestationSeq: att.attestationSeq,
+    journalHead: journal.head(),
+    selfVerified: true,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Adoption orchestration (D10 steps 1-8)
 // ---------------------------------------------------------------------------
 
+/**
+ * `adopt --resume`: Step 4 (keys/marker/journal/bundle/first
+ * attestation) completed but a later step failed — backup
+ * verification, mirror proof, or the operator stopped before the
+ * recreate. Resume re-reads and verifies the Step 4 state from the
+ * volumes (read-only one-off), re-verifies tags, then runs steps
+ * 5-8. It NEVER regenerates keys, a bundle, or a passphrase, and
+ * refuses partial evidence or a set gate (that is recovery).
+ * Rebuild the updater image first if it predates this tool version:
+ * internal-resume-read runs inside it. A changed helper pin (from
+ * that rebuild) is logged and recorded, not silently swapped.
+ */
+async function cmdAdoptResume(opts) {
+  const projectDir = resolve(opts["project-dir"] ?? ".");
+  const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
+  const project = composeProjectName(opts, projectDir);
+  requireDocker();
+  if (!inspectJson(["docker", "image", "inspect", updaterImage])) {
+    throw new Error(`updater image ${updaterImage} not built. Build it first with pinned CLI checksums (see Dockerfile.updater header / runbook), then re-run resume.`);
+  }
+  const existing = existingAdoptionEvidence(opts, projectDir, updaterImage);
+  const assessment = assessResumeEvidence(
+    Object.fromEntries(existing.present.map((k) => [k, true])));
+  if (!assessment.resumable) {
+    throw new Error(
+      "adoption resume refused: " +
+      (assessment.missing.length ? `missing Step 4 evidence (${assessment.missing.join(", ")}); ` : "") +
+      assessment.blockers.join("; ") +
+      " Partial adoption state is recovery (docs/docker-updater-recovery.md), never resume and never fresh adoption over it.");
+  }
+  const projectPath = canonicalPathCheck(projectDir);
+  if (!projectPath.ok) throw new Error(`project path cannot be mirrored: ${projectPath.problems.join("; ")}`);
+  const sentinel = sentinelCheck(opts);
+  printJson({ sentinel });
+  if (!sentinel.ok) throw new Error(`sentinel check failed: ${[...sentinel.problems, ...sentinel.canonicalProblems].join("; ")}`);
+
+  const helper = await loadHelper(opts);
+  console.log(`Trusted helper loaded and pinned: ${helper.helperImageId}`);
+  const readOut = runChecked(["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp",
+    "-v", `${resolveVolume(VOLUMES.keys, project)}:/keys:ro`,
+    "-v", `${resolveVolume(VOLUMES.control, project)}:/control:ro`,
+    "-v", `${resolveVolume(VOLUMES.journal, project)}:/journal:ro`,
+    "--entrypoint", "node", updaterImage, "/opt/adopt/adopt.mjs", "internal-resume-read",
+    "--project", project, "--project-dir", projectDir,
+  ], { timeoutMs: 300_000 });
+  const state = JSON.parse(readOut);
+  const record = state.record;
+  console.log(`Resume: Step 4 state verified (fingerprint ${state.publicKeyFingerprint}, attestationSeq ${state.attestationSeq}, journal seq ${state.journalHead.seq}). Keys/bundle/passphrase are reused as-is; nothing is regenerated or re-shown.`);
+  if (opts.commit && opts.commit !== record.deployedCommit) {
+    throw new Error(`--commit ${opts.commit} does not match the adoption record's deployed commit ${record.deployedCommit}; resume refuses`);
+  }
+  if (opts["bundle-out"]) {
+    console.log("NOTE: --bundle-out ignored on resume: the original bundle from Step 4 remains the bundle; resume never creates a new one.");
+  }
+  if (helper.helperImageId !== record.helperImageId) {
+    console.log(`NOTE: helper pin changed since Step 4 (adoption: ${record.helperImageId}, now: ${helper.helperImageId}) — expected after rebuilding the updater image. The new pin is written to .env and recorded as helperImageId; the original is kept as adoptionHelperImageId.`);
+  }
+  // Step 2 re-verify: tags must resolve to the recorded image ID.
+  if (!(await confirm(opts, `Verify tags ${adoptionTags(record.deployedCommit).join(", ")} resolve to ${record.deployedImageId} (re-tag if needed)?`))) throw new Error("aborted");
+  for (const tag of adoptionTags(record.deployedCommit)) runChecked(["docker", "tag", record.deployedImageId, tag]);
+  for (const tag of adoptionTags(record.deployedCommit)) {
+    const id = inspectJson(["docker", "image", "inspect", tag])?.Id;
+    if (id !== record.deployedImageId) throw new Error(`tag ${tag} resolves to ${id}, not ${record.deployedImageId}`);
+  }
+  console.log("Step 2 re-verified: tags resolve to the recorded deployed image ID.");
+
+  await finishAdoption(opts, {
+    project, projectDir, updaterImage, helper, sentinel,
+    evidenceTier: record.composeContext?.evidenceTier ?? null,
+    baselineUnverified: record.composeContext?.baselineUnverified ?? false,
+    deployedCommit: record.deployedCommit,
+    deployedImageId: record.deployedImageId,
+    publicKeyFingerprint: state.publicKeyFingerprint,
+    bundleHash: state.bundleHash, deploymentId: record.deploymentId,
+    adoptionRecordHash: record.adoptionRecordHash,
+    adoptionHelperImageId: record.helperImageId,
+    adoptionCreatedAt: record.createdAt ?? null,
+    resumed: true,
+  });
+}
+
 async function cmdAdopt(opts) {
+  if (opts.resume) return cmdAdoptResume(opts);
   const projectDir = resolve(opts["project-dir"] ?? ".");
   const updaterImage = opts["updater-image"] ?? "molecule-updater:current";
   const project = composeProjectName(opts, projectDir);
@@ -768,6 +988,30 @@ async function cmdAdopt(opts) {
     console.log(`Bundle also written to ${opts["bundle-out"]} (0600). Passphrase was NOT written anywhere.`);
   }
 
+  await finishAdoption(opts, {
+    project, projectDir, updaterImage, helper, sentinel,
+    evidenceTier: evidence.tier, baselineUnverified: evidence.baselineUnverified,
+    deployedCommit: anchorCommit, deployedImageId,
+    publicKeyFingerprint: init.publicKeyFingerprint,
+    bundleHash: init.bundleHash, deploymentId: init.deploymentId,
+    adoptionRecordHash: init.record.adoptionRecordHash,
+    adoptionHelperImageId: helper.helperImageId,
+    adoptionCreatedAt: init.record.createdAt ?? null,
+    resumed: false,
+  });
+}
+
+/**
+ * D10 steps 5-8, shared by fresh adoption and `adopt --resume`:
+ * compose edits, operator .env keys, backup verification, mirror
+ * proof, operator record, optional planned recreate + verify.
+ * Resume reaches here with the Step 4 record read back from the
+ * volumes; keys/bundle/passphrase are never regenerated or re-shown.
+ * A Step 6/7 failure here is resumable: fix the cause, re-run
+ * `adopt --resume` with the same arguments.
+ */
+async function finishAdoption(opts, ctx) {
+  const { project, projectDir, updaterImage, helper, sentinel } = ctx;
   // Step 5: compose edits (diff printed; written only with --apply).
   console.log("Step 5: compose edits");
   await cmdComposeDiff({ ...opts, "project-dir": projectDir });
@@ -801,7 +1045,7 @@ async function cmdAdopt(opts) {
   if (opts["backup-dir"]) {
     console.log("Step 6: backup verification");
     await cmdBackupVerify({ ...opts, "helper-image": helper.helperImageId });
-    if (process.exitCode === 2) throw new Error("backup verification failed; adoption stops before recreate");
+    if (process.exitCode === 2) throw new Error("backup verification failed; adoption stops before recreate. Keys/bundle from Step 4 are intact: fix the backup and resume with `adopt --resume` (same arguments) — never re-run fresh adoption, never regenerate keys");
   } else {
     console.log("Step 6 SKIPPED: no --backup-dir. Take a full data-volume backup and verify it (backup-verify) BEFORE the recreate. Adoption does not recreate without it unless --recreate is passed with that risk accepted by the operator.");
   }
@@ -822,13 +1066,16 @@ async function cmdAdopt(opts) {
 
   const record = {
     format: "molecule-adoption-operator-record", version: 1,
-    project, projectDir, evidenceTier: evidence.tier,
-    baselineUnverified: evidence.baselineUnverified,
-    deployedCommit: anchorCommit, deployedImageId,
+    project, projectDir, evidenceTier: ctx.evidenceTier,
+    baselineUnverified: ctx.baselineUnverified,
+    deployedCommit: ctx.deployedCommit, deployedImageId: ctx.deployedImageId,
     helperImageId: helper.helperImageId,
-    publicKeyFingerprint: init.publicKeyFingerprint,
-    bundleHash: init.bundleHash, deploymentId: init.deploymentId,
-    adoptionRecordHash: init.record.adoptionRecordHash,
+    adoptionHelperImageId: ctx.adoptionHelperImageId ?? helper.helperImageId,
+    publicKeyFingerprint: ctx.publicKeyFingerprint,
+    bundleHash: ctx.bundleHash, deploymentId: ctx.deploymentId,
+    adoptionRecordHash: ctx.adoptionRecordHash,
+    adoptionCreatedAt: ctx.adoptionCreatedAt ?? null,
+    resumed: ctx.resumed === true,
     sentinel, renderedConfigHash: mirror.hostHash,
     createdAt: new Date().toISOString(),
   };
@@ -1104,6 +1351,7 @@ async function main() {
     case "bundle-decrypt": await cmdBundleDecrypt(opts); break;
     case "manual-gate": cmdManualGate(); break;
     case "internal-init": await cmdInternalInit(opts); break;
+    case "internal-resume-read": await cmdInternalResumeRead(opts); break;
     default:
       console.error(USAGE);
       process.exitCode = command ? 2 : 0;

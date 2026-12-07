@@ -3,7 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  adoptionTags, canonicalPathCheck, classifyDataInventory,
+  adoptionTags, assessResumeEvidence, backupEngineHelpArgs,
+  backupScratchChownArgs, backupScratchEngineArgs,
+  backupScratchSqliteArgs, canonicalPathCheck, classifyDataInventory,
   classifyEvidence, dbEvidenceOwnershipHint, dekFormatCheck,
   detectExistingAdoption, ownershipApplyArgs, ownershipEnumerateArgs,
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
@@ -82,6 +84,59 @@ test("re-adoption evidence refuses fresh adoption", () => {
     const r = detectExistingAdoption({ [key]: true });
     assert.equal(r.refuseFresh, true, key);
     assert.match(r.message, /re-adoption\/recovery/);
+  }
+});
+
+test("resume only with complete Step 4 evidence and no gate", () => {
+  const complete = { marker: true, attestation: true, journal: true, keys: true };
+  assert.equal(assessResumeEvidence(complete).resumable, true);
+  // Partial state (e.g. failed internal-init) is recovery, not resume.
+  for (const drop of Object.keys(complete)) {
+    const partial = { ...complete, [drop]: false };
+    const r = assessResumeEvidence(partial);
+    assert.equal(r.resumable, false, drop);
+    assert.deepEqual(r.missing, [drop]);
+  }
+  const gated = assessResumeEvidence({ ...complete, gate: true });
+  assert.equal(gated.resumable, false);
+  assert.match(gated.blockers.join(" "), /gate/);
+  // Fresh adoption still refuses, but complete evidence points at resume.
+  const existing = detectExistingAdoption(complete);
+  assert.equal(existing.refuseFresh, true);
+  assert.equal(existing.resumable, true);
+  assert.match(existing.message, /adopt --resume/);
+  assert.match(existing.message, /never regenerates/);
+  assert.equal(detectExistingAdoption({ keys: true }).resumable, false);
+});
+
+test("backup scratch: chown copy to engine UID, helper sqlite3/engine on copy", () => {
+  // Backup dir is operator-owned 0700/0600: helper UID (and
+  // cap-dropped root) cannot traverse it bind-mounted, and the host
+  // may have no sqlite3. Scratch copy is chowned, backup untouched.
+  const chown = backupScratchChownArgs("/tmp/scratch", "helper:img", 10002, 10002);
+  assert.equal(chown[chown.indexOf("--user") + 1], "0:0");
+  assert.equal(chown[chown.indexOf("--cap-drop") + 1], "ALL");
+  assert.equal(chown[chown.indexOf("--cap-add") + 1], "CHOWN");
+  assert.ok(chown.includes("/tmp/scratch:/scratch"));
+  assert.deepEqual(chown.slice(-3), ["-R", "10002:10002", "/scratch"]);
+
+  const sqlite = backupScratchSqliteArgs("/tmp/scratch", "helper:img", "integrity_check");
+  assert.ok(!sqlite.includes("--user")); // engine UID, owner of the copy
+  assert.ok(sqlite.includes("/tmp/scratch:/scratch"));
+  assert.equal(sqlite[sqlite.indexOf("--entrypoint") + 1], "sqlite3");
+  assert.deepEqual(sqlite.slice(-4),
+    ["-batch", "-noheader", "/scratch/molecule.db", "PRAGMA integrity_check;"]);
+  assert.ok(!sqlite.includes("-readonly")); // disposable copy: WAL recovery may write -shm
+
+  const verifyDb = backupScratchEngineArgs("/tmp/scratch", "helper:img", "verify-db");
+  assert.deepEqual(verifyDb.slice(-2), ["--verify-db", "/scratch/molecule.db"]);
+  const verifyDek = backupScratchEngineArgs("/tmp/scratch", "helper:img", "verify-dek");
+  assert.deepEqual(verifyDek.slice(-2), ["--verify-dek", "/scratch"]);
+  for (const args of [sqlite, verifyDb, backupEngineHelpArgs("helper:img")]) {
+    assert.ok(args.includes("--network") && args.includes("none"));
+    assert.ok(args.includes("--read-only"));
+    assert.equal(args[args.indexOf("--cap-drop") + 1], "ALL");
+    assert.ok(!args.includes("--cap-add"));
   }
 });
 
