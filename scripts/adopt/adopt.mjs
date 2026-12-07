@@ -13,6 +13,7 @@
 //   node scripts/adopt/adopt.mjs verify    --project-dir <dir> [--record <file>]
 //   node scripts/adopt/adopt.mjs bundle-decrypt --bundle <file> [--out <file>]
 //   node scripts/adopt/adopt.mjs manual-gate
+//   node scripts/adopt/adopt.mjs update-run --project-dir <dir> --web-url <url> [--bootstrap] [--yes]
 //
 // Adoption must not silently change the running deployment: `plan`
 // changes nothing; `adopt` performs the D10 steps in order, asking
@@ -51,7 +52,8 @@ import {
   ownershipEnumerateArgs, ownershipPlan, parseDbSchemaVersionOutput,
   peerCredAssessment,
   privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
-  sentinelAssessment, sha256Hex, transformCompose,
+  sentinelAssessment, sessionFromLogin, sha256Hex, sidecarExecArgs,
+  isBootstrapWitnessFailure, operationFromStatus, transformCompose, unwrapRpc,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
 
@@ -1417,7 +1419,158 @@ function cmdManualGate() {
 
 // ---------------------------------------------------------------------------
 
-const USAGE = `Usage: adopt.mjs <plan|adopt|compose-diff|backup-verify|ownership|helper-load|verify|bundle-decrypt|manual-gate> [options]
+
+// ---------------------------------------------------------------------------
+// update-run: operator trigger when the running web image predates
+// app.updateRun (bootstrap). Real Admin login via web RPC; approval
+// is sidecar-witnessed exactly as the UI path (POST /approval with
+// the live session token, then POST /run) via docker exec into the
+// updater (no published port; token via stdin only). If the old
+// engine cannot be witnessed (no /rpc socket / nonce echo — the
+// pre-adapter bootstrap case), --bootstrap performs the documented
+// manual promotion instead: build candidate from the checked-out
+// candidate commit, verified backup first, ownership migration,
+// compose up, health poll, rollback to previous tag on failure.
+// Approval is never invented: bootstrap requires the same verified
+// Admin (update:admin) session and explicit --yes/confirmation.
+// ---------------------------------------------------------------------------
+
+async function promptHidden(question) {
+  if (!process.stdin.isTTY) throw new Error("password required: set MOLECULE_ADMIN_PASSWORD or run in a terminal");
+  process.stderr.write(question);
+  process.stdin.setRawMode(true);
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const onData = (chunk) => {
+      for (const ch of chunk.toString()) {
+        if (ch === "\r" || ch === "\n") { cleanup(); process.stderr.write("\n"); resolve(buf); return; }
+        if (ch === "\u0003") { cleanup(); reject(new Error("interrupted")); return; }
+        if (ch === "\u007f") buf = buf.slice(0, -1); else buf += ch;
+      }
+    };
+    const cleanup = () => { process.stdin.setRawMode(false); process.stdin.off("data", onData); process.stdin.pause(); };
+    process.stdin.resume(); process.stdin.on("data", onData);
+  });
+}
+
+async function webRpc(webUrl, method, params) {
+  const res = await fetch(`${webUrl}/api/rpc`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method, params }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok && !body.result && !body.error) throw new Error(`${method}: HTTP ${res.status}`);
+  return unwrapRpc(body);
+}
+
+function sidecarPost(container, path, payload) {
+  const out = run(sidecarExecArgs(container, path), { input: JSON.stringify(payload), timeoutMs: 60_000 });
+  const line = out.stdout.trim().split("\n").pop();
+  try { return JSON.parse(line); } catch { throw new Error(`sidecar ${path}: unparseable response (${out.stderr.trim()})`); }
+}
+
+async function cmdUpdateRun(opts) {
+  const projectDir = resolve(opts["project-dir"] || ".");
+  const webUrl = (opts["web-url"] || (opts["health-url"] ? new URL(opts["health-url"]).origin : "http://127.0.0.1:8080")).replace(/\/$/, "");
+  const container = opts["updater-container"] || `${composeProjectName(opts, projectDir)}-molecule-updater-1`;
+  let username = opts.username || process.env.MOLECULE_ADMIN_USER;
+  if (!username) {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    username = (await new Promise((r) => rl.question("Admin username: ", r))).trim(); rl.close();
+  }
+  const password = process.env.MOLECULE_ADMIN_PASSWORD || await promptHidden(`Password for ${username} (hidden): `);
+  const login = await webRpc(webUrl, "auth.login", { username, password });
+  const sessionId = sessionFromLogin(login);
+  const me = await webRpc(webUrl, "auth.me", { sessionId });
+  if (!(me.permissions || []).includes("update:admin"))
+    throw new Error(`user ${me.username} lacks update:admin; refusing`);
+  console.log(`Admin verified: ${me.username} (update:admin)`);
+  let op = operationFromStatus(await webRpc(webUrl, "update.status", { sessionId }));
+  if (!op || op.state !== "verifying" || !op.candidateCommit) {
+    const check = await webRpc(webUrl, "update.check", { sessionId });
+    if (!check.available) { printJson({ available: false, ...check }); return; }
+    const prep = await webRpc(webUrl, "update.prepare", { sessionId });
+    op = operationFromStatus(prep) || operationFromStatus(await webRpc(webUrl, "update.status", { sessionId }));
+  }
+  if (!op?.candidateCommit) throw new Error("no verifying operation with candidate; check/prepare in UI first");
+  console.log(`Operation ${op.operationId} candidate ${op.candidateCommit} state ${op.state}`);
+  if (!await confirm(opts, `Run update to ${op.candidateCommit.slice(0, 12)}?`)) throw new Error("not confirmed");
+  const approval = sidecarPost(container, "/approval",
+    { operationId: op.operationId, candidateCommit: op.candidateCommit, sessionToken: sessionId });
+  if (approval.status >= 400 || approval.status === 0) {
+    const msg = approval.body?.error || `HTTP ${approval.status}`;
+    if (opts.bootstrap && isBootstrapWitnessFailure(msg)) {
+      console.error(`Sidecar witness unavailable (pre-adapter engine): ${msg}`);
+      return bootstrapPromote(opts, projectDir, webUrl, op);
+    }
+    throw new Error(`approval refused: ${msg}${isBootstrapWitnessFailure(msg) ? " — pre-adapter engine cannot be witnessed; re-run with --bootstrap for documented manual promotion" : ""}`);
+  }
+  printJson({ approval: approval.body });
+  const runRes = sidecarPost(container, "/run", { operationId: op.operationId });
+  if (runRes.status >= 400 || runRes.status === 0) throw new Error(`run refused: ${runRes.body?.error || runRes.status}`);
+  printJson({ run: runRes.body });
+  // Poll operation + health until terminal or timeout.
+  const deadline = Date.now() + Number(opts["timeout-min"] || 30) * 60_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10_000));
+    try {
+      const st = operationFromStatus(await webRpc(webUrl, "update.status", { sessionId, operationId: op.operationId }));
+      console.log(`state=${st?.state}`);
+      if (["promoted", "completed", "failed", "rolled_back", "cancelled"].includes(st?.state)) { printJson(st); return; }
+    } catch { console.log("engine unreachable (container swap in progress)"); }
+  }
+  throw new Error("poll timeout; check updater logs / update.status");
+}
+
+async function bootstrapPromote(opts, projectDir, webUrl, op) {
+  const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
+  if (head !== op.candidateCommit)
+    throw new Error(`bootstrap requires checkout at candidate: HEAD ${head} != ${op.candidateCommit}; git pull first`);
+  const project = composeProjectName(opts, projectDir);
+  const tag = `molecule-web:${op.candidateCommit.slice(0, 12)}`;
+  console.log(`Bootstrap manual promotion (documented recovery): build ${tag}, backup, migrate ownership, recreate, health-check, rollback on failure.`);
+  runChecked(["docker", "build", "-f", join(projectDir, "Dockerfile.web"),
+    "--build-arg", `MOLECULE_COMMIT=${op.candidateCommit}`, "-t", tag, projectDir],
+    { cwd: projectDir, timeoutMs: 3_600_000 });
+  // Verified backup of data volume before touching ownership.
+  const backupDir = opts["backup-dir"] || join(projectDir, "..", `molecule-backup-bootstrap-${Date.now()}`);
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  runChecked(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data:ro`,
+    "-v", `${resolve(backupDir)}:/backup`, "alpine:3.19", "sh", "-c", "cp -a /data/. /backup/ && ls -la /backup"]);
+  console.log(`Backup: ${backupDir}`);
+  const composeUp = () => runChecked(composeArgv(opts, projectDir, ["up", "-d"], { profile: true }),
+    { cwd: projectDir, env: hostComposeEnv(), timeoutMs: 300_000 });
+  try {
+    runChecked(["docker", "tag", tag, "molecule-web:current"]);
+    runChecked(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }),
+      { cwd: projectDir, env: hostComposeEnv() });
+    runChecked(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`,
+      "-v", `${project}_molecule-repo:/repo`, "alpine:3.19", "sh", "-c",
+      "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo"]);
+    composeUp();
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      try {
+        const h = await (await fetch(`${webUrl}/health`)).json();
+        console.log(`health ${JSON.stringify(h)}`);
+        if (h.ok && h.engine === "up") { printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir }); return; }
+      } catch { /* swapping */ }
+    }
+    throw new Error("candidate health timeout");
+  } catch (e) {
+    console.error(`Bootstrap failed (${e.message}); rolling back to molecule-web:previous, restoring root ownership`);
+    run(["docker", "tag", "molecule-web:previous", "molecule-web:current"]);
+    run(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }), { cwd: projectDir, env: hostComposeEnv() });
+    run(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`, "-v", `${project}_molecule-repo:/repo`,
+      "alpine:3.19", "sh", "-c", "chown -R 0:0 /data /repo"]);
+    composeUp();
+    throw e;
+  }
+}
+
+
+const USAGE = `Usage: adopt.mjs <plan|adopt|compose-diff|backup-verify|ownership|helper-load|verify|bundle-decrypt|manual-gate|update-run> [options]
 See docs/docker-updater-adoption.md for the operator runbook.`;
 
 async function main() {
@@ -1433,6 +1586,7 @@ async function main() {
     case "verify": await cmdVerify(opts); break;
     case "bundle-decrypt": await cmdBundleDecrypt(opts); break;
     case "manual-gate": cmdManualGate(); break;
+    case "update-run": await cmdUpdateRun(opts); break;
     case "internal-init": await cmdInternalInit(opts); break;
     case "internal-resume-read": await cmdInternalResumeRead(opts); break;
     default:

@@ -11,6 +11,7 @@ import {
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
   renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
+  unwrapRpc, sessionFromLogin, operationFromStatus, sidecarExecArgs, isBootstrapWitnessFailure,
 } from "../../scripts/adopt/lib.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -466,4 +467,18 @@ test("repo compose: sentinel mirrored, socket GID from .env", async () => {
   assert.ok(!adopt.includes('getent", "group", "docker"'),
     "adoption must stat the socket, not look up a group name");
   assert.ok(adopt.includes("dockerSocketGidFromStat(statSync(socketPath))"));
+});
+
+test("update-run helpers: envelope, session, operation, stdin token", () => {
+  assert.deepEqual(unwrapRpc({result:{ok:true,data:{a:1}}}),{a:1});
+  assert.throws(()=>unwrapRpc({result:{ok:false,error:{message:"no"}}}),/no/);
+  assert.equal(sessionFromLogin({sessionId:"s1"}),"s1");
+  assert.throws(()=>sessionFromLogin({mfaRequired:true,pendingSessionId:"p"}),/MFA/);
+  assert.deepEqual(operationFromStatus({operation:{operationId:"op",candidateCommit:COMMIT,state:"verifying"}}),
+    {operationId:"op",candidateCommit:COMMIT,state:"verifying"});
+  const args=sidecarExecArgs("updater-1","/approval");
+  assert.ok(!args.join(" ").includes("sessionToken"));
+  assert.equal(args[args.length-1],"/approval");
+  assert.ok(isBootstrapWitnessFailure("peercred helper exit 1: engine.sock ENOENT"));
+  assert.ok(!isBootstrapWitnessFailure("approver lacks update:admin"));
 });

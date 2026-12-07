@@ -1103,3 +1103,38 @@ export function decryptBundle(bundleText, passphrase) {
   }
   return { header: bundle, plaintext: parsed };
 }
+
+// ---- operator update-run (bootstrap trigger, #35) ----
+// Pure helpers: RPC envelope unwrap, session/operation extraction,
+// sidecar exec argv (payload via stdin, never argv/log).
+export function unwrapRpc(body) {
+  const r = body?.result ?? body;
+  if (r && typeof r === "object" && "ok" in r) {
+    if (!r.ok) throw new Error(r.error?.message || "RPC failed");
+    return r.data ?? {};
+  }
+  if (body?.error) throw new Error(body.error.message || "RPC failed");
+  return r ?? {};
+}
+export function sessionFromLogin(data) {
+  if (data?.mfaRequired || data?.passwordChangeRequired || data?.pendingSessionId)
+    throw new Error("login requires MFA/password change; complete it in the UI first");
+  const s = data?.sessionId || data?.sessionToken || data?.token;
+  if (!s) throw new Error("auth.login returned no sessionId");
+  return s;
+}
+export function operationFromStatus(data) {
+  const op = data?.operation ?? data;
+  if (!op || !op.operationId) return null;
+  return { operationId: op.operationId, candidateCommit: op.candidateCommit || op.manifest?.commit || null, state: op.state || null };
+}
+export function sidecarExecArgs(container, path) {
+  // Node one-liner inside updater: reads JSON payload from stdin,
+  // POSTs to sidecar localhost:8791, prints status+body. Token in
+  // stdin only — never argv, env, or logs.
+  const script = "let d='';process.stdin.on('data',c=>d+=c).on('end',async()=>{try{const r=await fetch('http://127.0.0.1:8791'+process.argv[1],{method:'POST',headers:{'content-type':'application/json'},body:d});console.log(JSON.stringify({status:r.status,body:await r.json().catch(()=>({}))}))}catch(e){console.log(JSON.stringify({status:0,body:{error:e.message}}))}})";
+  return ["docker", "exec", "-i", container, "node", "-e", script, path];
+}
+export function isBootstrapWitnessFailure(msg) {
+  return /engine\.sock|peercred|SO_PEERCRED|auth\.me|nonce|ENOENT|ECONNREFUSED/i.test(String(msg));
+}

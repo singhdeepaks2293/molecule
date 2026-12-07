@@ -351,3 +351,24 @@ state to update out of.
 - Run the rollback drills (docs/docker-updater-recovery.md) before
   unattended use.
 - Keep the key bundle + passphrase stored separately, offline.
+
+## Operator update-run (pre-`app.updateRun` images)
+
+If the running web image predates `app.updateRun`, Update now fails
+"Method not found" although check/prepare created a verifying
+operation. From the host terminal (password hidden-prompted, never
+logged; or `MOLECULE_ADMIN_USER`/`MOLECULE_ADMIN_PASSWORD` env):
+
+    node scripts/adopt/adopt.mjs update-run --project-dir /home/end/molecule \
+      --web-url http://127.0.0.1:7689
+
+It logs in as Admin, verifies `update:admin`, takes the verifying
+operation, and posts sidecar `/approval` (live session token via
+`docker exec` stdin; sidecar has no published port) then `/run`,
+polling status. If the pre-adapter engine cannot be witnessed (no
+`/rpc/engine.sock`/nonce echo), re-run with `--bootstrap`: documented
+manual promotion — checkout must equal candidate, candidate image
+built/tagged, data volume backed up, ownership migrated to
+10002, compose recreate with override, health poll, rollback to
+`molecule-web:previous` + root ownership on failure. Subsequent
+updates use the UI button normally.
