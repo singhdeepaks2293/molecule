@@ -80,6 +80,64 @@ export function isImageId(value) {
   return typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value);
 }
 
+/**
+ * Parse engine `--db-schema-version` stdout. The engine prints one
+ * JSON line: {"ok":true,"schemaVersion":<int>} (or {"ok":false,...}
+ * on error) — NOT a bare integer (found live, #35: parseInt of the
+ * JSON yielded NaN, schemaVersion null reached internal-init and
+ * attestation validation refused it). A bare integer is also accepted
+ * for tolerance. Returns a non-negative safe integer or null.
+ */
+export function parseDbSchemaVersionOutput(stdout) {
+  const lines = String(stdout ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const last = lines[lines.length - 1];
+  if (!last) return null;
+  if (/^\d+$/.test(last)) {
+    const n = Number(last);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  try {
+    const parsed = JSON.parse(last);
+    if (parsed?.ok === false) return null;
+    const v = parsed?.schemaVersion ?? parsed?.version;
+    return Number.isSafeInteger(v) && v >= 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shell script for the repo-volume seed one-off (positional params:
+ * $1 = remote, $2 = anchor commit; values never interpolated).
+ * Resume-idempotent: a volume already seeded at the anchor commit
+ * with a clean tree is accepted (adoption reruns after a later-step
+ * failure must not require manual volume clearing); seeded at a
+ * different commit or dirty refuses. Prints HEAD on success.
+ */
+export function seedRepoScript() {
+  return [
+    "set -eu",
+    // Volume root is root-owned, the container runs as the sidecar
+    // UID: without safe.directory git refuses the seeded repo as
+    // dubious ownership on checkout/status (found live, #35).
+    "git config --global --add safe.directory /repo",
+    'if [ -e /repo/.git ]; then',
+    '  head="$(git -C /repo rev-parse HEAD)"',
+    '  if [ "$head" != "$2" ]; then',
+    '    echo "repo volume already seeded at $head, not anchor $2; refusing" >&2; exit 4',
+    "  fi",
+    '  if [ -n "$(git -C /repo status --porcelain)" ]; then',
+    '    echo "repo volume seeded at anchor but dirty; refusing" >&2; exit 5',
+    "  fi",
+    '  echo "$head"; exit 0',
+    "fi",
+    'git clone --quiet "$1" /repo',
+    'git -C /repo checkout --quiet "$2"',
+    'test -z "$(git -C /repo status --porcelain)"',
+    "git -C /repo rev-parse HEAD",
+  ].join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Evidence tiers (plan D10 step 1, v0.5 H-04)
 // ---------------------------------------------------------------------------

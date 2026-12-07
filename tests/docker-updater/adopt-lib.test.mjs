@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import {
   adoptionTags, canonicalPathCheck, classifyDataInventory,
   classifyEvidence, dekFormatCheck, detectExistingAdoption,
-  ownershipPlan, peerCredAssessment, renderedConfigMirror,
-  sentinelAssessment, transformCompose, unifiedDiff, verifyInventory,
+  ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
+  renderedConfigMirror, seedRepoScript, sentinelAssessment,
+  transformCompose, unifiedDiff, verifyInventory,
 } from "../../scripts/adopt/lib.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -226,4 +227,49 @@ test("peer-cred assessment: unproven is failure, never substitution", () => {
     webCanConnect: true, webCanTraverse: false, fakeListenerUid: 10001,
   });
   assert.equal(webCan.ok, false);
+});
+
+test("db schema version: engine JSON output parsed, not parseInt'd to NaN", () => {
+  // Exact engine format (rust/src/main.rs --db-schema-version).
+  assert.equal(parseDbSchemaVersionOutput('{"ok":true,"schemaVersion":28}\n'), 28);
+  assert.equal(parseDbSchemaVersionOutput('{"ok":true,"schemaVersion":0}'), 0);
+  assert.equal(parseDbSchemaVersionOutput('log line\n{"ok":true,"schemaVersion":30}\n'), 30);
+  assert.equal(parseDbSchemaVersionOutput("28\n"), 28); // bare-int tolerance (sqlite3 fallback)
+  assert.equal(parseDbSchemaVersionOutput('{"ok":false,"error":"no db"}'), null);
+  assert.equal(parseDbSchemaVersionOutput(""), null);
+  assert.equal(parseDbSchemaVersionOutput("garbage"), null);
+  assert.equal(parseDbSchemaVersionOutput('{"ok":true,"schemaVersion":null}'), null);
+  assert.equal(parseDbSchemaVersionOutput('{"ok":true,"schemaVersion":-1}'), null);
+});
+
+test("seed script: resume-idempotent at anchor, refuses other commit/dirty", async () => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "mol-seed-test-"));
+  const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+  try {
+    const origin = join(root, "origin");
+    execFileSync("git", ["init", "-q", "-b", "main", origin]);
+    git(origin, "config", "user.email", "t@t"); git(origin, "config", "user.name", "t");
+    writeFileSync(join(origin, "f"), "1\n"); git(origin, "add", "."); git(origin, "commit", "-qm", "one");
+    const anchor = git(origin, "rev-parse", "HEAD");
+    writeFileSync(join(origin, "f"), "2\n"); git(origin, "commit", "-qam", "two");
+    const other = git(origin, "rev-parse", "HEAD");
+    // Script hardcodes /repo; run a path-substituted copy (same logic).
+    const repo = join(root, "repo");
+    const script = seedRepoScript().replaceAll("/repo", repo);
+    const seed = (commit) => spawnSync("sh", ["-c", script, "seed", origin, commit],
+      { encoding: "utf8", env: { ...process.env, HOME: root } });
+    let r = seed(anchor);
+    assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout.trim(), anchor);
+    r = seed(anchor); // rerun after later-step failure: accepted
+    assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout.trim(), anchor);
+    r = seed(other); // different commit: refuse
+    assert.equal(r.status, 4); assert.match(r.stderr, /not anchor/);
+    writeFileSync(join(repo, "f"), "dirty\n");
+    r = seed(anchor); // dirty at anchor: refuse
+    assert.equal(r.status, 5); assert.match(r.stderr, /dirty/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

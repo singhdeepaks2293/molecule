@@ -44,8 +44,9 @@ import {
   APP_IMAGE_REPO, APP_SERVICE, CANONICAL_REMOTE, GID_RPC, UID_ENGINE,
   UID_WEB, VOLUMES, adoptionTags, canonicalPathCheck, classifyEvidence,
   commit12, decryptBundle, dekFormatCheck, detectExistingAdoption,
-  isCommit, ownershipPlan, peerCredAssessment, privilegeAssessment,
-  renderedConfigMirror, sentinelAssessment, sha256Hex, transformCompose,
+  isCommit, ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
+  privilegeAssessment, renderedConfigMirror, seedRepoScript,
+  sentinelAssessment, sha256Hex, transformCompose,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
 
@@ -670,14 +671,9 @@ async function cmdAdopt(opts) {
     "--security-opt", "no-new-privileges",
     "-v", `${repoVolume}:/repo`, "--entrypoint", "sh", updaterImage, "-c",
     // argv-built script with values passed as positional parameters,
-    // never interpolated into the shell string.
-    'set -eu; if [ -e /repo/.git ]; then echo "repo volume already seeded" >&2; exit 3; fi; ' +
-    // Volume root is root-owned, this container runs as the sidecar
-    // UID: without safe.directory git refuses the seeded repo as
-    // dubious ownership on checkout/status (found live, #35).
-    'git config --global --add safe.directory /repo; ' +
-    'git clone --quiet "$1" /repo; git -C /repo checkout --quiet "$2"; ' +
-    'test -z "$(git -C /repo status --porcelain)"; git -C /repo rev-parse HEAD',
+    // never interpolated into the shell string. Resume-idempotent:
+    // already seeded at the anchor commit clean is accepted.
+    seedRepoScript(),
     "seed", opts["test-remote"] ?? CANONICAL_REMOTE, anchorCommit],
     { timeoutMs: 300_000 });
   if (seed.status !== 0) throw new Error(`repo volume seeding failed: ${seed.stderr.trim() || seed.stdout.trim()}`);
@@ -689,7 +685,26 @@ async function cmdAdopt(opts) {
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "-v", `${dataVolume}:/data:ro`, helper.helperImageId,
     "--db-schema-version", "/data/molecule.db"]);
-  const schemaVersion = Number.parseInt(schemaOut.stdout.trim(), 10);
+  // Engine prints JSON {"ok":true,"schemaVersion":<int>}, not a bare
+  // integer. Fall back to a read-only sqlite3 query via the helper
+  // entrypoint (same route as instance_id below) if that fails.
+  let schemaVersion = schemaOut.status === 0
+    ? parseDbSchemaVersionOutput(schemaOut.stdout) : null;
+  if (schemaVersion === null) {
+    const q = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+      "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "-v", `${dataVolume}:/data:ro`, "--entrypoint", "sqlite3", helper.helperImageId,
+      "-readonly", "-batch", "-noheader", "/data/molecule.db",
+      "SELECT COALESCE(MAX(version),0) FROM schema_migrations;"]);
+    schemaVersion = q.status === 0 ? parseDbSchemaVersionOutput(q.stdout) : null;
+  }
+  if (schemaVersion === null) {
+    throw new Error(
+      "could not read database schema version " +
+      `(engine: status=${schemaOut.status} stdout=${schemaOut.stdout.trim().slice(0, 200)} ` +
+      `stderr=${schemaOut.stderr.trim().slice(0, 200)}); ` +
+      "the first attestation must bind real database evidence, not null");
+  }
   let instanceId = opts["instance-id"] ?? null;
   if (!instanceId) {
     const q = run(["docker", "run", "--rm", "--network", "none", "--read-only",
@@ -704,7 +719,7 @@ async function cmdAdopt(opts) {
   }
   const dbEvidence = {
     operationId: null, operationState: "none", operationTerminal: true,
-    schemaVersion: Number.isSafeInteger(schemaVersion) ? schemaVersion : null,
+    schemaVersion,
     instanceId, source: "helper-readonly",
     observedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
   };
