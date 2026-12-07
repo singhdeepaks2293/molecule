@@ -522,7 +522,7 @@ export class UpdateOrchestrator {
             { Type: 'volume', Source: cfg.backupsVolumeName, Target: '/backups', ReadOnly: false },
           ],
         });
-        if (fb.exitCode !== 0) throw new Error(`backup helper exit ${backupRun.exitCode}, fallback exit ${fb.exitCode}: ${fb.logs.slice(-500)}`);
+        if (fb.exitCode !== 0) throw new Error(`backup helper exit ${backupRun.exitCode}: ${(backupRun.logs || '').slice(-300)}; fallback exit ${fb.exitCode}: ${fb.logs.slice(-500)}`);
       }
       backup = await this.act('backup-verify', operationId, { backupName },
         () => this.backupVerifyFn(backupPath, { sqliteBin: cfg.sqliteBin }));

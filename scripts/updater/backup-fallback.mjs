@@ -31,6 +31,19 @@ try {
     const fd = fs.openSync(copyDb + suffix, 'r'); fs.fsyncSync(fd); fs.closeSync(fd);
     console.log(JSON.stringify({ copied: path.basename(from), sha256: hash, size: data.length }));
   }
+  // The orchestrator invokes this fallback only after the direct backup
+  // failed and before any backup-verified journal record, so an existing
+  // destination is that attempt's unverified partial file (the engine
+  // creates dst, then fails, and --backup-db refuses to overwrite).
+  // The source is quiesced and static, so discarding the partial and
+  // redoing the backup from the copy loses nothing. Without this, every
+  // update whose direct RO backup fails strands at the fallback.
+  for (const suffix of ['', '-wal', '-shm']) {
+    if (fs.existsSync(dst + suffix)) {
+      fs.rmSync(dst + suffix);
+      console.log(JSON.stringify({ removedUnverifiedPartial: path.basename(dst + suffix) }));
+    }
+  }
   const r = spawnSync(engineBin, ['--backup-db', copyDb, dst], { encoding: 'utf8' });
   process.stdout.write(r.stdout || '');
   process.stderr.write(r.stderr || '');
