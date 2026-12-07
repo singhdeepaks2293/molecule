@@ -1141,7 +1141,10 @@ fn validate_control_step(
     max_attempts: i64,
     action_version: Option<String>,
 ) -> Result<TreeNode, ApiError> {
-    if depth >= MAX_NESTING_DEPTH {
+    // W12: the cap is on control CONTAINERS (condition/loop/
+    // parallel); control.set_variable is a leaf and does not
+    // consume a nesting level.
+    if action_type != CONTROL_SET_VARIABLE && depth >= MAX_NESTING_DEPTH {
         return Err(ApiError::validation(format!(
             "Workflow {where_in} step '{key}' exceeds the maximum control nesting depth of {MAX_NESTING_DEPTH}"
         )));
@@ -6307,6 +6310,17 @@ fn exec_set_variable(
     let name = node.var_name.clone().unwrap_or_default();
     let raw_value = node.var_value.clone().unwrap_or(Value::Null);
     let value = resolve_value_interp(&raw_value, &instance, ctx);
+    // W12 Gate 4: variables are never a secret carrier — a
+    // $secretRef in the raw or resolved value is refused at
+    // dispatch, like branch conditions and loop items.
+    if let Err(e) = crate::secret_scan::refuse_secret_refs(&raw_value, "value")
+        .and_then(|_| crate::secret_scan::refuse_secret_refs(&value, "value"))
+    {
+        return Ok(OneOutcome::Failed {
+            error_code: "UNRESOLVED_SECRET_REFERENCE".to_string(),
+            message: e.to_string(),
+        });
+    }
     // W10: the 5,000-executed-steps cap applies to set_variable
     // leaves too (checked before execution, as for action leaves).
     if let Some(failure) = executed_step_cap_failure(ctx, &node.key) {
@@ -7359,9 +7373,12 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
     loop {
         guard += 1;
         if guard > 100 {
-            return Err(ApiError::unknown(
-                "Workflow advance loop exceeded 100 steps (definition too long or looping; refusing to continue)",
-            ));
+            // W12: graceful pause like the interpreter path — a
+            // valid long flat definition pauses running and the
+            // next advance continues; never an RPC error that
+            // hides the instance id from the caller.
+            let instance = load_instance(&engine.conn, instance_id)?;
+            return Ok(instance_json(&instance));
         }
         let instance = load_instance(&engine.conn, instance_id)?;
         if is_terminal_status(&instance.status) {
@@ -9815,6 +9832,11 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
             "workflow.start 'input' must be a JSON object",
         ));
     }
+    // W12 Gate 4: start input is persisted (state_json/inputs
+    // row), so it is secret-scanned before any persistence —
+    // a secret-shaped value is refused, never stored or echoed.
+    crate::secret_scan::scan_json(&input, "input")?;
+    crate::secret_scan::refuse_secret_refs(&input, "input")?;
     // Chain depth for a manual start is 0; an internal caller that
     // passes chainDepth (ECA/consumer) has it checked in guard_chain.
     if let Some(depth) = p_opt_i64(params, "chainDepth") {
@@ -14618,7 +14640,7 @@ mod tests {
             def_params(
                 "wf-w10-depth-ok",
                 "itsm.incident.created",
-                json!([nest(11)]),
+                json!([nest(12)]),
             ),
         );
         let err = f
@@ -14627,7 +14649,7 @@ mod tests {
                 def_params(
                     "wf-w10-depth-over",
                     "itsm.incident.created",
-                    json!([nest(12)]),
+                    json!([nest(13)]),
                 ),
             )
             .unwrap_err();
