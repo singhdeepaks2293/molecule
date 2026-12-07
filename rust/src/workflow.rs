@@ -11664,12 +11664,15 @@ mod tests {
         assert_eq!(inst["status"], "completed");
     }
 
-    /// OD-6: the check is post-resolution — a $secretRef smuggled in
-    /// via workflow.start input through a `$input.<path>` param is
-    /// refused at dispatch. (The instance JSON's stored state echoes
-    /// the operator-supplied input itself, so the no-echo assertion
-    /// here covers only the step row and audit reason, not the
-    /// returned state — pre-existing storage behaviour, out of scope.)
+    /// OD-6 + W12 Gate 4: a $secretRef smuggled in via
+    /// workflow.start input is now refused at start, before any
+    /// instance is persisted (start input is secret-scanned and
+    /// $secretRef-refused). This supersedes the earlier
+    /// dispatch-time refusal for the input route — the value
+    /// never reaches state_json, a step row, or audit. Dispatch
+    /// refusal for definition-carried $secretRef remains covered
+    /// by secret_reference_refused_at_dispatch_without_echo and
+    /// secret_reference_nested_forms_refused_at_dispatch.
     #[test]
     fn secret_reference_injected_via_input_refused_at_dispatch() {
         let f = Fixture::new();
@@ -11684,41 +11687,32 @@ mod tests {
                 }),
             ),
         );
-        let inst = f.ok(
-            "workflow.start",
-            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-input", "triggerEventId": "evt-p1-ref-input", "input": {"credential": {"$secretRef": "db-password"}}}),
-        );
-        assert_eq!(inst["status"], "failed");
-        let inst_id = inst["id"].as_str().unwrap();
-        let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
-        assert_eq!(steps[0].error_code.as_deref(), Some("PERMISSION_DENIED"));
+        let err = f
+            .call(
+                "workflow.start",
+                json!({"sessionId": "tok-alice-admin", "definitionId": "wf-p1-ref-input", "triggerEventId": "evt-p1-ref-input", "input": {"credential": {"$secretRef": "db-password"}}}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
         assert!(
-            steps[0]
-                .output_ref
-                .as_deref()
-                .map(|o| !o.contains("db-password"))
-                .unwrap_or(true),
-            "step output_ref echoed the secret name"
+            err.message.contains("input.credential"),
+            "refusal names the field path: {}",
+            err.message
         );
-        let reasons: Vec<String> = f
+        assert!(
+            !err.message.contains("db-password"),
+            "refusal echoed the secret name"
+        );
+        let instances: i64 = f
             .engine
             .conn
-            .prepare(
-                "SELECT reason FROM audit WHERE action = 'workflow.step.failed' AND resource = ?1",
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_instances WHERE definition_id = 'wf-p1-ref-input'",
+                [],
+                |r| r.get(0),
             )
-            .unwrap()
-            .query_map([inst_id], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
             .unwrap();
-        assert!(
-            reasons.iter().any(|r| r.contains("secret access denied")),
-            "audit reason must carry the generic denial: {reasons:?}"
-        );
-        assert!(
-            !reasons.iter().any(|r| r.contains("db-password")),
-            "audit reason echoed the secret name"
-        );
+        assert_eq!(instances, 0, "no instance persisted for refused start");
     }
 
     /// OD-6: compensation runs through the same chokepoint
@@ -14564,34 +14558,49 @@ mod tests {
             1,
             "only the set_variable completed"
         );
-        // Secret-shaped detail: refused terminally, value nowhere
-        // in the node output or the event stream.
-        let inst = f.ok(
-            "workflow.start",
-            json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-output",
-                   "input": {"sig": "AKIAIOSFODNN7EXAMPLE"}, "triggerEventId": "evt-w10-out-2"}),
-        );
-        let inst_id = inst["id"].as_str().unwrap().to_string();
-        assert_eq!(inst["status"], "failed");
-        let row = load_exec_node(&f.engine.conn, &inst_id, "steps.w")
-            .unwrap()
-            .expect("wait node row");
-        assert_eq!(row.status, "failed");
-        assert_eq!(row.error_code.as_deref(), Some("OUTPUT_REJECTED"));
+        let secret_sig = "AKIAIOSFODNN7EXAMPLE";
+        // Secret-shaped detail: W12 Gate 4 start-input scan now
+        // refuses a secret-shaped signal name at workflow.start,
+        // before any instance/output exists — superseding the
+        // earlier OUTPUT_REJECTED route for input-carried values.
+        // The output-preparation refusal itself (for details
+        // produced internally) is asserted directly below.
+        let err = f
+            .call(
+                "workflow.start",
+                json!({"sessionId": "tok-alice-admin", "definitionId": "wf-w10-output",
+                       "input": {"sig": secret_sig}, "triggerEventId": "evt-w10-out-2"}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationFailed);
         assert!(
-            row.output_ref.is_none(),
-            "secret-shaped output never persisted"
+            err.message.contains("input.sig"),
+            "refusal names the field path: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(secret_sig),
+            "refusal echoed the secret-shaped value"
         );
         let leaked: i64 = f
             .engine
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM itsm_outbox WHERE payload_json LIKE '%AKIAIOSFODNN7EXAMPLE%'",
-                [],
+                "SELECT COUNT(*) FROM itsm_outbox WHERE payload_json LIKE '%' || ?1 || '%'",
+                sqlparams![secret_sig],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(leaked, 0, "the secret never reached an event payload");
+        // Internal detail path: prepare_output_detail still
+        // refuses secret-shaped details (OUTPUT_REJECTED at the
+        // call site) and truncates before scanning.
+        let refusal =
+            prepare_output_detail(&format!("waiting for signal '{secret_sig}'"), "w").unwrap_err();
+        assert!(
+            refusal.contains("steps.w.output") && !refusal.contains(secret_sig),
+            "output refusal names field path only: {refusal}"
+        );
     }
 
     #[test]
