@@ -205,8 +205,9 @@ LABEL org.opencontainers.image.title="molecule-updater" \
 # git: canonical clone/provenance. python3: SO_PEERCRED checks and
 # statvfs (Node stdlib exposes neither). sqlite3: sidecar-side backup
 # verification independent of the helper (plan D1/D4 step 7).
+# util-linux: setpriv for the entrypoint ambient-CAP_CHOWN drop.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git python3 sqlite3 \
+    ca-certificates git python3 sqlite3 util-linux \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -g 10003 molecule-rpc \
   && useradd -u 10003 -g 10003 -M -s /usr/sbin/nologin molecule-updater \
@@ -224,12 +225,19 @@ COPY --from=helper-tar /out/helper.json /opt/helper.json
 COPY scripts/updater /opt/updater
 COPY scripts/adopt /opt/adopt
 RUN docker --version && docker compose version && git --version \
-  && sqlite3 --version && node --version && ls -l /opt/helper.tar /opt/helper.json
+  && sqlite3 --version && node --version && setpriv --version \
+  && chmod 0755 /opt/updater/entrypoint.sh \
+  && ls -l /opt/helper.tar /opt/helper.json
 ENV MOLECULE_HELPER_TAR=/opt/helper.tar \
     MOLECULE_HELPER_META=/opt/helper.json \
     MOLECULE_CLI_VERSIONS=/opt/cli-versions.json \
     HOME=/tmp
-USER molecule-updater
+# NO `USER molecule-updater`: Compose cap_add CHOWN with a non-root
+# user clears effective caps on exec (live e0168488 .env chown
+# EPERM after gate+drain+stop). The entrypoint starts as root
+# (cap_drop ALL + cap_add SETUID/SETGID/CHOWN in Compose) and
+# setpriv-drops to 10003:10003 with ambient CAP_CHOWN only; the
+# sidecar itself never runs as root. See entrypoint.sh.
 WORKDIR /opt/updater
-# Sidecar entrypoint contract: scripts/updater/sidecar.mjs (Node stdlib).
+ENTRYPOINT ["/opt/updater/entrypoint.sh"]
 CMD ["node", "/opt/updater/sidecar.mjs"]

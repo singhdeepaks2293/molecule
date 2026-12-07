@@ -558,6 +558,9 @@ test("host .env write preserves owner, group 10003 mode 0640 or host-readable", 
   } else {
     assert.ok((st.mode & 0o444) !== 0, "host-readable fallback");
   }
-  assert.match(String(updaterServiceBlock({ projectDir: "/p", sentinelDir: "/s" })),
-    /cap_add: \["CHOWN"\]/, "sidecar gets CHOWN to preserve .env owner");
+  const block = String(updaterServiceBlock({ projectDir: "/p", sentinelDir: "/s" }));
+  assert.match(block, /cap_add: \["SETUID", "SETGID", "CHOWN"\]/,
+    "entrypoint drop + ambient CHOWN to preserve .env owner");
+  assert.doesNotMatch(block, /user: "10003:10003"/,
+    "non-root user pin clears effective CHOWN (live e0168488)");
 });

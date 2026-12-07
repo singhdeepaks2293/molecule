@@ -130,15 +130,20 @@ services:
         COMPOSE_CLI_SHA256: "${COMPOSE_CLI_SHA256:-}"
     image: molecule-updater:current
     restart: unless-stopped
-    # Non-root: UID/GID 10003 (molecule-rpc, so it can connect to the
-    # engine's internal socket). Socket access needs the GID that
-    # owns the host socket — adoption stats the socket itself
-    # (following symlinks) and writes DOCKER_SOCKET_GID to .env.
-    # Never derive it from `getent group docker`: the owning group
-    # need not be named "docker" (live kiri host: socket gid 992, no
-    # docker group; the 999 default below then EACCESes). 999 is a
-    # pre-adoption placeholder only; verify checks it live.
-    user: "10003:10003"
+    # NO `user:` pin: cap_add CHOWN with user 10003 clears
+    # effective caps on exec, so .env chown EPERM'd live (e0168488)
+    # after gate+drain+old-stop. The image entrypoint starts as
+    # root and setpriv-drops to 10003:10003 with ambient CAP_CHOWN
+    # only (scripts/updater/entrypoint.sh); the sidecar process
+    # itself is uid 10003 (molecule-rpc, engine socket access).
+    # Socket access needs the GID that owns the host socket —
+    # adoption stats the socket itself (following symlinks) and
+    # writes DOCKER_SOCKET_GID to .env; entrypoint preserves it as
+    # a supplementary group across the drop. Never derive it from
+    # `getent group docker`: the owning group need not be named
+    # "docker" (live kiri host: socket gid 992, no docker group;
+    # the 999 default below then EACCESes). 999 is a pre-adoption
+    # placeholder only; verify checks it live.
     group_add:
       - "${DOCKER_SOCKET_GID:-999}"
     environment:
@@ -213,12 +218,14 @@ services:
       # placeholder until adoption sets it.
       - "${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:ro"
     cap_drop: [ALL]
-    # CHOWN: preserve the host operator's .env ownership (existing
-    # owner, group 10003, mode 0640) across managed-key rewrites —
-    # renaming a 10003:10003 0600 temp over it locked host-side
-    # compose out (live #35). envfile.mjs refuses the write if
-    # exact operator:10003 0640 cannot be landed; never 0644.
-    cap_add: [CHOWN]
+    # SETUID/SETGID: entrypoint root->10003 drop only. CHOWN:
+    # ambient after the drop, preserves the host operator's .env
+    # ownership (exact operator, group 10003, mode 0640) across
+    # managed-key rewrites. envfile.mjs refuses the write if exact
+    # operator:10003 0640 cannot be landed; never 0644. The
+    # pre-gate env write probe proves CHOWN is effective before
+    # any build/gate (cap_add alone proved nothing, live e0168488).
+    cap_add: [SETUID, SETGID, CHOWN]
     security_opt:
       - no-new-privileges:true
     read_only: true

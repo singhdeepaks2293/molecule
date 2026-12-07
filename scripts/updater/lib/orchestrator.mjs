@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJSON, sha256hex, nowISO, atomicWriteFile } from './canonical.mjs';
 import { buildSnapshot, checkDrift, composeFilesReferenceManagedVar, openSnapshot, normalizedRenderedHash, runArgv } from './compose.mjs';
-import { updateEnvCas, parseManaged, unmanagedHash } from './envfile.mjs';
+import { updateEnvCas, parseManaged, unmanagedHash, probeEnvWrite } from './envfile.mjs';
 import { freshCloneAndVerify, deployedCommitFromRecords } from './provenance.mjs';
 import { commitTag, aliasTag, IMAGE_REPO } from './retention.mjs';
 import { verifyBackupFile, safeBackupPath, assertRegularBackupFile, BACKUP_FILE_MODE } from './backup.mjs';
@@ -455,7 +455,17 @@ export class UpdateOrchestrator {
       throw new Error(
         `.env preflight: ${file} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} != exact operator ${this.cfg.operatorUid ?? 'unset (MOLECULE_OPERATOR_UID)'}:10003 0640; refusing before gate — fix: sudo chown <operator>:10003 ${file} && sudo chmod 0640 ${file}, record MOLECULE_OPERATOR_UID=<operator> (never chmod 0644)`);
     }
-    return verdict;
+    // Real write probe, still pre-build/pre-gate: prove this
+    // process can chown a temp to exact operator:10003 0640 (the
+    // exact operation candidate-start/rollback need). Effective
+    // CAP_CHOWN cannot be inferred from Compose cap_add (live
+    // e0168488 EPERM after gate+drain+stop).
+    const probe = probeEnvWrite(file, {
+      operatorUid: this.cfg.operatorUid ?? null,
+      gid: this.cfg.expectedRpcGid ?? 10003,
+    });
+    this.journal.observation('env-write-probe-verified', { operationId, ...probe });
+    return { ...verdict, writeProbe: probe };
   }
 
   // Backups preflight BEFORE build/gate/stop: prove the helper
@@ -751,6 +761,30 @@ export class UpdateOrchestrator {
     try {
       const gatedContainer = await this.docker.findAppContainer(
         this.cfg.projectName, this.cfg.service).catch(() => null);
+      // Fallback restart (env rewrite failed, env already previous
+      // + maintenance=0): the running container never started in
+      // maintenance, gate is cleared, env already ungated — no
+      // rewrite/recreate needed; verify health in place instead of
+      // failing on the same chown EPERM and flagging operator.
+      const startMaintenance = (gatedContainer?.Config?.Env || [])
+        .find((e) => e.startsWith('MOLECULE_START_MAINTENANCE='))
+        ?.slice('MOLECULE_START_MAINTENANCE='.length);
+      const envState = await this.envPointsAtDeployed(deployed);
+      if (gatedContainer && gatedContainer.Image === deployed.imageId &&
+          !this.gate.gatePresent() && envState.pointsAtDeployed &&
+          envState.maintenance === '0' &&
+          (startMaintenance === '0' || startMaintenance === '' || startMaintenance === undefined) &&
+          gatedContainer.Config?.Env) {
+        const health = await this.pollHealth(operationId, deployed.commit,
+          new Date(this.clock().getTime() + 120000),
+          { containerId: gatedContainer.Id, imageId: deployed.imageId,
+            startedAt: gatedContainer.State?.StartedAt || null });
+        this.journal.observation('rollback-ungated-already-ungated', {
+          operationId, containerId: gatedContainer.Id, healthPassed: health.passed,
+        });
+        return health.passed ? { ok: true, alreadyUngated: true }
+          : { ok: false, reason: health.reason };
+      }
       const envWrite = await this.act('env-clear-maintenance-rollback', operationId, {}, async () =>
         updateEnvCas(envFilePath(this.cfg), { MOLECULE_START_MAINTENANCE: '0' },
           { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
@@ -797,6 +831,54 @@ export class UpdateOrchestrator {
       });
     }
     return commitTag(deployed.commit);
+  }
+
+  readManagedEnv() {
+    const file = envFilePath(this.cfg);
+    return parseManaged(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+  }
+
+  // Does .env already point at the exact deployed image? Resolved
+  // ID equality, never tag-string trust alone (commit tag was just
+  // bound to the exact ID by tagDeployedForRollback).
+  async envPointsAtDeployed(deployed) {
+    const managed = this.readManagedEnv();
+    const imageRef = managed.MOLECULE_IMAGE || null;
+    const maintenance = managed.MOLECULE_START_MAINTENANCE ?? null;
+    if (!imageRef) return { imageRef, maintenance, pointsAtDeployed: false };
+    if (imageRef === commitTag(deployed.commit)) {
+      return { imageRef, maintenance, pointsAtDeployed: true };
+    }
+    const resolved = await this.docker.imageIdOf(imageRef).catch(() => null);
+    return { imageRef, maintenance, pointsAtDeployed: resolved === deployed.imageId, resolvedImageId: resolved };
+  }
+
+  // Set env to previous+maintenance for rollback/recovery. If the
+  // rewrite itself fails (live e0168488: chown EPERM) but .env
+  // ALREADY points at the exact deployed image, restart previous
+  // anyway — a failed env rewrite must never leave web down when
+  // compose up would start the right image. If env points
+  // elsewhere (candidate), refuse: up would start the wrong image.
+  async setPreviousEnvOrFallback(operationId, deployed, previousImageRef, action) {
+    try {
+      const envWrite = await this.act(action, operationId, {}, async () =>
+        updateEnvCas(envFilePath(this.cfg), {
+          MOLECULE_IMAGE: previousImageRef, MOLECULE_START_MAINTENANCE: '1',
+        }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
+      this.assertEnvContentHash(operationId, envWrite?.contentHash, action);
+      return { fallback: false, envWrite };
+    } catch (e) {
+      const envState = await this.envPointsAtDeployed(deployed);
+      this.journal.observation('env-rewrite-failed-previous-fallback', {
+        operationId, envAction: action, error: e.message, ...envState,
+      });
+      if (!envState.pointsAtDeployed) throw e;
+      this.liveLog.push(
+        `.env rewrite failed (${e.message}) but env already points at previous ${envState.imageRef} ` +
+        `(maintenance=${envState.maintenance}); restarting previous anyway`);
+      this.needsOperator = true;
+      return { fallback: true, ...envState };
+    }
   }
 
   async execute(operationId, op, approval) {
@@ -1337,11 +1419,8 @@ export class UpdateOrchestrator {
           // a bare up would restart the candidate, not previous.
           await this.tagDeployedForRollback(operationId, deployed);
           const recoveryImageRef = await this.previousImageRef(deployed, envSnapshotImage);
-          const recoveryEnvWrite = await this.act('env-set-previous-recovery', operationId, {}, async () =>
-            updateEnvCas(envFilePath(cfg), {
-              MOLECULE_IMAGE: recoveryImageRef, MOLECULE_START_MAINTENANCE: '1',
-            }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
-          this.assertEnvContentHash(operationId, recoveryEnvWrite?.contentHash, 'previous-recovery');
+          await this.setPreviousEnvOrFallback(
+            operationId, deployed, recoveryImageRef, 'env-set-previous-recovery');
           await this.act('compose-up-previous-recovery', operationId, {},
             () => this.compose.upService());
           const recoveryContainer = await this.captureAppContainer(
@@ -1640,11 +1719,8 @@ export class UpdateOrchestrator {
       // images may lack it), then env points at a resolvable ref.
       await this.tagDeployedForRollback(operationId, deployed);
       const previousImageRef = await this.previousImageRef(deployed, envSnapshotImage);
-      const previousEnvWrite = await this.act('env-set-previous', operationId, {}, async () =>
-        updateEnvCas(envFilePath(cfg), {
-          MOLECULE_IMAGE: previousImageRef, MOLECULE_START_MAINTENANCE: '1',
-        }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
-      this.assertEnvContentHash(operationId, previousEnvWrite?.contentHash, 'previous');
+      await this.setPreviousEnvOrFallback(
+        operationId, deployed, previousImageRef, 'env-set-previous');
       await this.assertSoleWriter(operationId, 'before-previous', null);
       const previousUpStartedAt = this.clock();
       await this.act('compose-up-previous', operationId, {}, () => this.compose.upService());

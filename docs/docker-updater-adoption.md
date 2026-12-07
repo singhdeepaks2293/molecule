@@ -14,9 +14,16 @@ and is unit-tested in `tests/docker-updater/`.
 
 - `molecule-updater` sidecar service under the `updater` Compose
   profile: no published ports, internal network only, read-only
-  rootfs, `cap_drop: [ALL]`, `no-new-privileges`, non-root
-  (10003:10003). It is the **only** component with the Docker socket
-  mounted.
+  rootfs, `cap_drop: [ALL]`, `no-new-privileges`. The sidecar
+  process runs non-root (10003:10003) with ambient `CAP_CHOWN`
+  only: the image entrypoint starts as root
+  (`cap_add: [SETUID, SETGID, CHOWN]`) and `setpriv`-drops,
+  because Compose `cap_add: [CHOWN]` with a non-root `user:` pin
+  clears effective capabilities on exec and the `.env` chown
+  EPERM'd live after gate+drain+stop (e0168488). A pre-gate
+  `.env` write probe (temp chown to exact operator:10003 0640)
+  refuses updates before build/gate if CHOWN is not effective.
+  It is the **only** component with the Docker socket mounted.
 - Volumes split by security domain (plan D1): signing keys, journal,
   backups, build checkout (sidecar-only); control (sidecar RW, app
   RO); repo (shared); rpc (engine listen / sidecar connect, web UID

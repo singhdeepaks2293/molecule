@@ -57,6 +57,36 @@ export function applyEnvOwnership(file, ownerUid, { gid = ENV_FILE_GID, operator
   return { uid: st.uid, gid: st.gid, mode: ENV_FILE_MODE, fallback: null };
 }
 
+// Pre-gate .env write probe (live e0168488): stat arithmetic cannot
+// prove CAP_CHOWN is effective — Compose cap_add CHOWN with a
+// non-root `user:` clears permitted/effective on exec, and the
+// first real chown EPERM'd after gate+drain+old-stop. Actually
+// create a temp in the project dir, chown it to exact
+// operator:10003 0640, verify by lstat, and clean up. Any failure
+// refuses BEFORE build/gate. The probe never touches .env itself.
+export function probeEnvWrite(envPath, { operatorUid = null, gid = ENV_FILE_GID } = {}) {
+  const exactUid = assertExactOperatorUid(operatorUid);
+  const dir = path.dirname(envPath);
+  const tmp = path.join(dir, `.env.probe-${randomBytes(6).toString('hex')}`);
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'wx', ENV_FILE_MODE);
+    fs.writeSync(fd, 'molecule-env-write-probe\n');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    const ownership = applyEnvOwnership(tmp, exactUid, { operatorUid: exactUid, gid });
+    return { ...ownership, probe: true };
+  } catch (e) {
+    throw new EnvCasError(
+      `.env write probe failed in ${dir}: ${e.message}; refusing before build/gate — ` +
+      'the sidecar needs effective CAP_CHOWN (ambient via entrypoint.sh; Compose cap_add alone with a non-root user: is ineffective)');
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { fs.unlinkSync(tmp); } catch { /* never created / already gone */ }
+    try { fsyncDir(dir); } catch { /* probe verdict already decided */ }
+  }
+}
+
 const lineKey = (line) => {
   const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
   return m ? m[1] : null;
