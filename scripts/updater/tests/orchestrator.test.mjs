@@ -325,6 +325,115 @@ test('live 2ba538d shape: migrationRequired (Unknown paths) but schema == maxRol
     { ...s.engine.manifest, migrationRequired: false }, { schemaVersion: 28 }), /without migrationRequired/);
 });
 
+test('schema expectation matrix: migrations/data-only/conservative/floor/conflicts', async () => {
+  const s = setup({ candidateSchema: 28 });
+  const o = s.orchestrator;
+  const base = { ...s.engine.manifest, components: ['engine'], migrationRequired: false };
+  const backup = { schemaVersion: 28 };
+  const check = (schema, manifest, bk = backup) =>
+    o.candidateSchemaFailure({ schemaVersion: schema }, manifest, bk);
+  const cases = [
+    // [name, schema, manifest, backup, expected: null | regex]
+    ['unchanged equal promotes', 28, base, backup, null],
+    ['unchanged bumped refused', 29, base, backup, /without migrationRequired/],
+    ['below floor refused', 27, { ...base, migrationRequired: true }, backup, /below/],
+    // Conservative Unknown, no migrations component: equal or bumped.
+    ['conservative equal promotes', 28,
+      { ...base, components: ['engine', 'unknown'], migrationRequired: true }, backup, null],
+    ['conservative bumped promotes', 29,
+      { ...base, components: ['engine', 'unknown'], migrationRequired: true }, backup, null],
+    // Migrations component, no target: bump expected/unknown.
+    ['migrations unchanged refused (legacy)', 28,
+      { ...base, components: ['migrations'], migrationRequired: true }, backup, /components include migrations/],
+    ['migrations bumped promotes (legacy)', 29,
+      { ...base, components: ['migrations'], migrationRequired: true }, backup, null],
+    ['migrations unknown unchanged refused', 28,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'unknown' },
+      backup, /components include migrations/],
+    ['migrations bump-expectation unchanged refused', 28,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'bump' },
+      backup, /did not advance|components include migrations/],
+    ['migrations bump-expectation bumped promotes', 29,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'bump' },
+      backup, null],
+    // Declared data-only policy is the exception.
+    ['migrations data-only equal promotes', 28,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'data-only' },
+      backup, null],
+    ['migrations data-only bumped refused', 29,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'data-only' },
+      backup, /schemaExpectation is data-only/],
+    ['migrations unchanged-expectation equal refused (needs data-only/target)', 28,
+      { ...base, components: ['migrations'], migrationRequired: true, schemaExpectation: 'unchanged' },
+      backup, /components include migrations/],
+    // Exact target governs, incl. target at floor with migrations.
+    ['migrations target-at-floor equal promotes', 28,
+      { ...base, components: ['migrations'], migrationRequired: true, targetSchemaVersion: 28 },
+      backup, null],
+    ['target bump hit promotes', 29,
+      { ...base, migrationRequired: true, targetSchemaVersion: 29 }, backup, null],
+    ['target bump missed refused', 28,
+      { ...base, migrationRequired: true, targetSchemaVersion: 29 }, backup, /target schema 29/],
+    ['alias schemaVersion target hit promotes', 29,
+      { ...base, migrationRequired: true, schemaVersion: 29 }, backup, null],
+    ['agreeing target+alias promotes', 29,
+      { ...base, migrationRequired: true, targetSchemaVersion: 29, schemaVersion: 29 }, backup, null],
+    ['conflicting target+alias refused even when schema matches one', 29,
+      { ...base, migrationRequired: true, targetSchemaVersion: 29, schemaVersion: 28 },
+      backup, /conflicts with schemaVersion/],
+    ['non-integer target refused', 28,
+      { ...base, targetSchemaVersion: '29' }, backup, /not an integer/],
+    ['bump expectation conflicts target-at-floor', 28,
+      { ...base, migrationRequired: true, schemaExpectation: 'bump', targetSchemaVersion: 28 },
+      backup, /conflicts with target/],
+    ['data-only conflicts target-above-floor', 29,
+      { ...base, components: ['migrations'], migrationRequired: true,
+        schemaExpectation: 'data-only', targetSchemaVersion: 29 },
+      backup, /conflicts with target/],
+    ['unknown expectation value refused', 28,
+      { ...base, schemaExpectation: 'maybe' }, backup, /not recognised/],
+    ['explicit unknown without migrationRequired bumped refused', 29,
+      { ...base, schemaExpectation: 'unknown' }, backup, /without migrationRequired/],
+    ['explicit bump without migrationRequired bumped promotes', 29,
+      { ...base, schemaExpectation: 'bump' }, backup, null],
+    ['explicit bump without migrationRequired equal refused', 28,
+      { ...base, schemaExpectation: 'bump' }, backup, /did not advance/],
+    // Floor unknown fails closed (no backup schema, no maxRollback).
+    ['floor null refused equal', 28,
+      { ...base, maxRollbackSchema: undefined }, {}, /floor unknown/],
+    ['floor null refused bumped', 29,
+      { ...base, maxRollbackSchema: null, migrationRequired: true }, null, /floor unknown/],
+    ['floor from maxRollback when backup missing', 28, base, {}, null],
+    ['floor is max(backup, maxRollback)', 28,
+      { ...base, maxRollbackSchema: 30, migrationRequired: true }, backup, /below/],
+  ];
+  for (const [name, schema, manifest, bk, expected] of cases) {
+    const got = check(schema, manifest, bk);
+    if (expected === null) assert.equal(got, null, `${name}: ${got}`);
+    else assert.match(got ?? '', expected, name);
+  }
+});
+
+test('migrations component with unchanged schema rolls back, data-only promotes', async () => {
+  const s = setup({ candidateSchema: 28 });
+  s.engine.manifest.components = ['engine', 'migrations'];
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back',
+    JSON.stringify(s.orchestrator.lastResult));
+  assert.match(s.orchestrator.lastResult.reason, /components include migrations/);
+  assert.equal(s.gate.gatePresent(), false);
+
+  const s2 = setup({ candidateSchema: 28 });
+  s2.engine.manifest.components = ['engine', 'migrations'];
+  s2.engine.manifest.schemaExpectation = 'data-only';
+  await approve(s2);
+  await s2.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s2.orchestrator.lastResult.outcome, 'promoted',
+    JSON.stringify(s2.orchestrator.lastResult));
+  assert.equal(s2.gate.gatePresent(), false);
+});
+
 test('run acceptance idempotent while running; approval required', async () => {
   const s = setup();
   await assert.rejects(s.orchestrator.acceptRun('op1'), /no valid.*approval/);

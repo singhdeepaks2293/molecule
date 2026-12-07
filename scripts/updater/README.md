@@ -91,6 +91,20 @@ Standalone decrypt: derive with those parameters, AAD is canonical
 JSON (sorted keys, no whitespace) of the header fields
 (format/version/kdf/salt/nonce/fingerprints/createdAt).
 
+**Candidate schema expectation** (`candidateSchemaFailure`):
+manifest `schemaExpectation` is `bump` (schema must advance past
+the floor = max(backup schema, `maxRollbackSchema`)), `unchanged`
+(must stay at floor), `data-only` (migrations-component change
+declared to carry no schema bump; must stay at floor), or
+`unknown`. Legacy manifests without the field are inferred: a
+`migrations` component with no exact `targetSchemaVersion` must
+advance (unchanged = failed migration, never promoted; only a
+declared `data-only` policy or an exact target at the floor
+excuses it), while conservative `migrationRequired` without a
+migrations component (Unknown paths) may promote equal or bumped.
+Unknown floor fails closed; conflicting
+`targetSchemaVersion`/`schemaVersion` is rejected.
+
 ## Honest gaps / not yet proven
 
 - No live Docker daemon was available in the build sandbox: Docker

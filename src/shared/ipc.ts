@@ -1168,6 +1168,9 @@ export interface ReleaseManifest {
   electronRestart: boolean;
   rendererReload: boolean;
   migrationRequired: boolean;
+  /** Explicit schema expectation: "bump" | "unchanged" |
+   *  "data-only" | "unknown". Absent on legacy manifests. */
+  schemaExpectation?: "bump" | "unchanged" | "data-only" | "unknown";
   minCompatibleSchema: number;
   maxRollbackSchema: number;
   longStartup: boolean;

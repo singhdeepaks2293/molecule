@@ -222,6 +222,16 @@ pub struct ReleaseManifest {
     /// The candidate carries a DB migration (engine restart +
     /// migration on startup).
     pub migration_required: bool,
+    /// Explicit schema expectation for candidate health:
+    /// `"bump"` (schema must advance), `"unchanged"` (must stay),
+    /// `"data-only"` (migrations-component change with no schema
+    /// bump, declared), or `"unknown"` (bump may or may not
+    /// happen — a migrations component must then advance, while
+    /// conservative Unknown-path candidates may stay equal).
+    /// `None` on legacy manifests; the updater infers from
+    /// components/`migration_required` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_expectation: Option<String>,
     /// Oldest schema version the candidate can open. The candidate
     /// migrates forward from the schema it starts on, so this is
     /// the pre-update schema version.
@@ -361,6 +371,21 @@ pub fn classify_changed_paths(paths: &[String]) -> (Vec<Component>, RestartRequi
     // only sets renderer_reload for Renderer, so this is already
     // the case — the check documents the invariant.)
     (components, req)
+}
+
+/// Explicit schema expectation from classification. A migrations
+/// component (or conservative Unknown) is `"unknown"`: path
+/// classification cannot tell a version bump from a data-only
+/// migration change, so the updater requires the schema to
+/// advance for a migrations component unless an exact target or
+/// a declared `"data-only"` policy says otherwise. Everything
+/// else is `"unchanged"`.
+pub fn schema_expectation_for(req: &RestartRequirements) -> &'static str {
+    if req.migration_required {
+        "unknown"
+    } else {
+        "unchanged"
+    }
 }
 
 /// Build targets a candidate needs, from its components (Q5).
@@ -2529,6 +2554,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         electron_restart: req.electron_restart,
         renderer_reload: req.renderer_reload,
         migration_required: req.migration_required,
+        schema_expectation: Some(schema_expectation_for(&req).to_string()),
         // The candidate migrates forward from the schema it starts
         // on, so the pre-update schema is both the oldest the
         // candidate can open and the newest the previous release
@@ -3531,6 +3557,29 @@ mod tests {
     }
 
     #[test]
+    fn schema_expectation_unknown_for_migrations_and_unknown_unchanged_otherwise() {
+        let (_, req) = classify_changed_paths(&["rust/src/migrations.rs".to_string()]);
+        assert_eq!(schema_expectation_for(&req), "unknown");
+        let (_, req) = classify_changed_paths(&["some/new/file.bin".to_string()]);
+        assert_eq!(schema_expectation_for(&req), "unknown");
+        let (_, req) = classify_changed_paths(&["rust/src/engine.rs".to_string()]);
+        assert_eq!(schema_expectation_for(&req), "unchanged");
+        // Legacy manifest JSON without the field still parses, and
+        // re-serializes without inventing an expectation.
+        let legacy: ReleaseManifest = serde_json::from_str(
+            r#"{"version":"0.1.0","commit":"a","previousCommit":"b","components":["engine"],
+                "buildTargets":["cargo"],"engineRestart":true,"electronRestart":false,
+                "rendererReload":false,"migrationRequired":false,"minCompatibleSchema":30,
+                "maxRollbackSchema":30,"longStartup":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.schema_expectation, None);
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("schemaExpectation"));
+    }
+
+    #[test]
     fn classify_changed_paths_renderer_only_needs_reload() {
         let (components, req) =
             classify_changed_paths(&["src/renderer/pages/Settings.tsx".to_string()]);
@@ -3988,6 +4037,7 @@ mod tests {
             electron_restart: false,
             renderer_reload: false,
             migration_required: false,
+            schema_expectation: Some("unchanged".to_string()),
             min_compatible_schema: 30,
             max_rollback_schema: 30,
             long_startup: false,
