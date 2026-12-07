@@ -846,6 +846,36 @@ pub fn current_commit(repo_dir: &Path) -> Result<String, ApiError> {
     Ok(out.trim().to_string())
 }
 
+/// Deployed commit baked into the running image
+/// (`MOLECULE_COMMIT`, Docker adapter): the truth for
+/// previous/current, NOT the shared /repo checkout HEAD — that
+/// volume is seeded at adoption and only advances after a
+/// promotion, so after a manual bootstrap promotion its HEAD is
+/// stale (live 2026-12-07: repo 78b3a62, running 7b384d2, manifest
+/// previousCommit 78b3a62 refused at provenance). Native/Electron
+/// builds carry no baked commit and fall back to the checkout.
+pub fn deployed_commit() -> Option<String> {
+    parse_deployed_commit(std::env::var("MOLECULE_COMMIT").ok().as_deref())
+}
+
+pub fn parse_deployed_commit(raw: Option<&str>) -> Option<String> {
+    let v = raw?.trim();
+    if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(v.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Current/previous commit for check+prepare: deployed (baked)
+/// commit when present, else checkout HEAD.
+pub fn current_or_deployed_commit(repo_dir: &Path) -> Result<String, ApiError> {
+    match deployed_commit() {
+        Some(c) => Ok(c),
+        None => current_commit(repo_dir),
+    }
+}
+
 /// The candidate commit on the canonical remote, without touching
 /// local state (`ls-remote` only). Used by the lightweight
 /// `update.check`.
@@ -1787,7 +1817,7 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "reason": e.message,
         }));
     }
-    let current = match current_commit(&repo_dir) {
+    let current = match current_or_deployed_commit(&repo_dir) {
         Ok(c) => c,
         Err(e) => {
             return Ok(json!({
@@ -1864,13 +1894,6 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             return Err(e);
         }
     };
-    let current = match current_commit(&repo_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            fail_op(&engine.conn, &operation_id, &e.message);
-            return Err(e);
-        }
-    };
     let candidate = if let Some(t) = tag {
         // Tag pinning (Q7): fetch the tag, then resolve it.
         if let Err(e) = run_git(
@@ -1895,6 +1918,17 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 fail_op(&engine.conn, &operation_id, &e.message);
                 return Err(e);
             }
+        }
+    };
+    // Previous = running/deployed commit (baked MOLECULE_COMMIT),
+    // never the stale shared-repo HEAD (see deployed_commit).
+    // Resolved after the fetch so the deployed object is present
+    // locally for the fast-forward/diff checks below.
+    let current = match current_or_deployed_commit(&repo_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            fail_op(&engine.conn, &operation_id, &e.message);
+            return Err(e);
         }
     };
     if candidate == current {
@@ -3124,6 +3158,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn deployed_commit_parse_requires_full_hex() {
+        let full = "7b384d29e2e6662ec8e3550405170cedd5472701";
+        assert_eq!(parse_deployed_commit(Some(full)).as_deref(), Some(full));
+        assert_eq!(parse_deployed_commit(Some(" 7B384D29E2E6662EC8E3550405170CEDD5472701 ")).as_deref(), Some(full));
+        assert_eq!(parse_deployed_commit(Some("78b3a62")), None);
+        assert_eq!(parse_deployed_commit(Some("")), None);
+        assert_eq!(parse_deployed_commit(None), None);
+        assert_eq!(parse_deployed_commit(Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")), None);
     }
 
     #[test]

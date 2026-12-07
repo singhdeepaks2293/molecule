@@ -78,10 +78,35 @@ export async function freshCloneAndVerify({
   if (head !== candidateCommit) throw new ProvenanceError(`HEAD ${head} != candidate ${candidateCommit}`);
   const status = (await git(runner, buildDir, ['status', '--porcelain'])).stdout.trim();
   if (status) throw new ProvenanceError('fresh clone tree is not clean after checkout');
+  let manifestPreviousStale = null;
   if (manifest) {
     const mismatches = [];
     if (manifest.commit !== candidateCommit) mismatches.push('manifest.commit');
-    if (manifest.previousCommit !== deployedCommit) mismatches.push('manifest.previousCommit');
+    if (manifest.previousCommit !== deployedCommit) {
+      // Stale-previous tolerance (live 2026-12-07): an engine
+      // predating the deployed-commit manifest fix prepares
+      // previousCommit from the shared /repo HEAD, which lags a
+      // manually bootstrap-promoted running image (repo 78b3a62,
+      // running/journal deployed 7b384d2). The deployed truth here
+      // is already independently verified (running image label ==
+      // journal deployed record, checked by the caller) and the
+      // candidate is a verified fast-forward from deployed.
+      // Accept only when the manifest previous is a strict
+      // ancestor of deployed (the stale-seed shape); anything
+      // else still refuses. Rollback always targets the deployed
+      // image, never manifest.previousCommit.
+      const stale = isCommit(manifest.previousCommit)
+        ? await git(runner, buildDir,
+            ['merge-base', '--is-ancestor', manifest.previousCommit, deployedCommit],
+            { check: false })
+        : { code: 1 };
+      if (stale.code === 0) {
+        manifestPreviousStale = manifest.previousCommit;
+      } else {
+        mismatches.push(
+          `manifest.previousCommit ${manifest.previousCommit} != deployed ${deployedCommit} (not an ancestor)`);
+      }
+    }
     if (mismatches.length) {
       throw new ProvenanceError(`manifest disagrees with independently verified values: ${mismatches.join(', ')}`);
     }
@@ -89,6 +114,7 @@ export async function freshCloneAndVerify({
   return {
     remoteUrl: url, isTestOverride, branch: CANONICAL_BRANCH,
     candidateCommit, deployedCommit, head, clean: true,
+    manifestPreviousStale,
   };
 }
 

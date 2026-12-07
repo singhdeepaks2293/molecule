@@ -61,7 +61,20 @@ test('fresh clone provenance: fast-forward ok, manifest mismatch and non-ancesto
   await assert.rejects(freshCloneAndVerify({
     buildDir: path.join(dir, 'build2'), candidateCommit: commitB, deployedCommit: commitA,
     manifest: { commit: commitB, previousCommit: commitB }, env,
-  }), /manifest disagrees/);
+  }), /manifest disagrees.*not an ancestor/);
+
+  // Stale-previous tolerance (live 2026-12-07): manifest previous
+  // is a strict ancestor of deployed (repo seeded 78b3a62, running
+  // 7b384d2) — accepted, flagged, deployed truth unchanged.
+  fs.writeFileSync(path.join(repo, 'c.txt'), 'c');
+  git(repo, 'add', '.'); git(repo, 'commit', '-m', 'C');
+  const commitC = git(repo, 'rev-parse', 'HEAD');
+  const stale = await freshCloneAndVerify({
+    buildDir: path.join(dir, 'build2b'), candidateCommit: commitC, deployedCommit: commitB,
+    manifest: { commit: commitC, previousCommit: commitA }, env,
+  });
+  assert.equal(stale.deployedCommit, commitB);
+  assert.equal(stale.manifestPreviousStale, commitA);
 
   // Not a fast-forward (candidate behind deployed).
   await assert.rejects(freshCloneAndVerify({
@@ -81,7 +94,7 @@ function fakeEngine({ permissions = ['update:admin'], candidate = 'c'.repeat(40)
       return { username: 'admin', permissions };
     },
     async status() {
-      return { operation: {
+      return { deployment: { commit: 'd'.repeat(40) }, operation: {
         operationId: 'op1', state: 'verifying', candidateCommit: candidate,
         previousCommit: 'a'.repeat(40),
         manifest: { commit: candidate, previousCommit: 'a'.repeat(40), version: '1.0' },
@@ -102,6 +115,8 @@ test('approval witnessing: signed, 30m expiry, single-use', async () => {
     sessionToken: 'session-token', engine: fakeEngine({ candidate }),
   });
   assert.equal(rec.approver, 'admin');
+  // Approval binds running deployed commit, not stale manifest previous.
+  assert.equal(rec.previousCommit, 'd'.repeat(40));
   assert.equal(Date.parse(rec.expiresAt) - Date.parse(rec.issuedAt), 30 * 60 * 1000);
   // Session token never journaled.
   assert.ok(!fs.readFileSync(journal.file, 'utf8').includes('session-token'));

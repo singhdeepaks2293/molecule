@@ -774,20 +774,49 @@ export class UpdateOrchestrator {
   }
 
   async advanceRepoVolume(operationId, candidateCommit) {
+    // Advance the shared /repo checkout to the deployed commit so
+    // the next prepare's repo HEAD agrees with deployed truth.
+    // Failure is RETURNED + journaled, never swallowed silently
+    // (live 2026-12-07: advance after reattest seq5 did not take,
+    // repo stayed 78b3a62, next manifest previousCommit stale and
+    // nobody could see why). Callers surface the result.
     try {
-      await this.act('repo-volume-advance', operationId, { candidateCommit }, async () => {
+      const result = await this.act('repo-volume-advance', operationId, { candidateCommit }, async () => {
         // /repo volume root is root-owned, sidecar is its own UID:
         // scope safe.directory to the repo volume (dubious ownership).
+        // core.sharedRepository=group + group-writable .git so the
+        // engine UID (group molecule-rpc) can fetch into the shared
+        // checkout the sidecar seeded/advanced.
         const safe = `safe.directory=${this.cfg.repoDir}`;
-        await this.runner(['git', '-c', safe, 'fetch', 'origin', 'main'],
-          { cwd: this.cfg.repoDir, timeoutMs: 300000 });
-        const r = await this.runner(['git', '-c', safe, 'checkout', '--detach', candidateCommit],
-          { cwd: this.cfg.repoDir, timeoutMs: 60000 });
-        if (r.code !== 0) throw new Error(r.stderr.slice(0, 500));
-        return { advancedTo: candidateCommit };
+        const git = (args, timeoutMs) => this.runner(
+          ['git', '-c', safe, '-c', 'core.sharedRepository=group', ...args],
+          { cwd: this.cfg.repoDir, timeoutMs });
+        const fetched = await git(['fetch', 'origin', 'main'], 300000);
+        if (fetched.code !== 0) {
+          throw new Error(`repo fetch failed (${fetched.code}): ${(fetched.stderr || fetched.stdout || '').slice(0, 500)}`);
+        }
+        const r = await git(['checkout', '--detach', candidateCommit], 60000);
+        if (r.code !== 0) {
+          throw new Error(`repo checkout ${candidateCommit} failed (${r.code}): ${(r.stderr || r.stdout || '').slice(0, 500)}`);
+        }
+        const head = await git(['rev-parse', 'HEAD'], 60000);
+        const headCommit = (head.stdout || '').trim();
+        if (head.code !== 0 || headCommit !== candidateCommit) {
+          throw new Error(`repo HEAD ${headCommit || '(unreadable)'} != advanced commit ${candidateCommit}`);
+        }
+        // Group-writable .git for engine fetch (best-effort: the
+        // sidecar owns the seeded tree; failure is reported in the
+        // result, not hidden, but does not undo a verified HEAD).
+        const chmod = await this.runner(['chmod', '-R', 'g+rwX', path.join(this.cfg.repoDir, '.git')],
+          { cwd: this.cfg.repoDir, timeoutMs: 120000 }).catch((e) => ({ code: 1, stderr: e.message }));
+        return { advancedTo: candidateCommit, head: headCommit,
+          groupWritable: chmod.code === 0,
+          ...(chmod.code === 0 ? {} : { groupWritableError: (chmod.stderr || '').slice(0, 300) }) };
       });
+      return { ok: true, ...result };
     } catch (e) {
-      this.journal.observation('repo-volume-advance-failed', { operationId, error: e.message });
+      this.journal.observation('repo-volume-advance-failed', { operationId, candidateCommit, error: e.message });
+      return { ok: false, candidateCommit, error: e.message };
     }
   }
 }

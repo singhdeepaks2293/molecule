@@ -326,8 +326,9 @@ export async function bootstrapPromoted(sc, body = {}) {
   // update.prepare manifests previousCommit == deployed (a stale
   // repo HEAD made manifest.previousCommit disagree with the
   // independently verified deployed commit at provenance).
+  let repoAdvance = null;
   if (runningCommit && sc.orchestrator.advanceRepoVolume) {
-    await sc.orchestrator.advanceRepoVolume(op.operationId, runningCommit);
+    repoAdvance = await sc.orchestrator.advanceRepoVolume(op.operationId, runningCommit);
   }
   const ev = await sc.orchestrator.dbEvidence(op.operationId);
   if (ev.operationId !== op.operationId || ev.operationState !== 'promoted' || !ev.operationTerminal)
@@ -352,10 +353,17 @@ export async function bootstrapPromoted(sc, body = {}) {
   return { promoted: true, operationId: op.operationId, candidateCommit,
     runningCommit: runningCommit ?? null,
     attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
-    engineGate };
+    repoAdvance, engineGate };
 }
 
 export function statusReport(sc) {
+  const records = sc.journal?.records || [];
+  const lastOf = (pred) => [...records].reverse().find(pred) || null;
+  const executeFailure = lastOf((r) => r.kind === 'observation' && r.action === 'execute-failure')
+    || lastOf((r) => r.kind === 'terminal' && r.outcome === 'failed');
+  const repoAdvanceFailed = lastOf((r) => r.kind === 'observation' && r.action === 'repo-volume-advance-failed');
+  const deployedCommit = sc.orchestrator?.latestDeployedCommit?.()
+    ?? sc.adoption?.deployedCommit ?? null;
   return {
     adopted: !!sc.adoption,
     reconciled: sc.reconciled,
@@ -366,7 +374,21 @@ export function statusReport(sc) {
     publicKeyFingerprint: sc.keys?.fingerprint ?? null,
     helperImageId: sc.cfg.helperImageId,
     baselineUnverified: sc.adoption?.baselineUnverified ?? sc.adoption?.tier === 3,
-    currentCommit: sc.adoption?.deployedCommit ?? null,
+    // Deployed truth = latest journal record (bootstrap running
+    // commit supersedes the adoption anchor), not the stale
+    // adoption deployedCommit (live 2026-12-07: 78b3a62 vs 7b384d2).
+    currentCommit: deployedCommit,
+    deployedCommit,
+    lastExecuteFailure: executeFailure
+      ? { operationId: executeFailure.operationId ?? null,
+          phase: executeFailure.phase ?? null,
+          error: executeFailure.error ?? executeFailure.reason ?? null }
+      : null,
+    repoAdvanceFailure: repoAdvanceFailed
+      ? { operationId: repoAdvanceFailed.operationId ?? null,
+          candidateCommit: repoAdvanceFailed.candidateCommit ?? null,
+          error: repoAdvanceFailed.error ?? null }
+      : null,
     stage: sc.orchestrator?.stage ?? null,
     approval: sc.approvals?.latest?.() ?? null,
     journal: sc.journalError ? { error: sc.journalError.message } : sc.journal.stats(),

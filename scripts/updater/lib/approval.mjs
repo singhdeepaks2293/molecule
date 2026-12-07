@@ -49,7 +49,10 @@ export class ApprovalStore {
       approvalId: randomId('appr-'),
       operationId,
       candidateCommit,
-      previousCommit: op.previousCommit || op.manifest.previousCommit || null,
+      // Bind the RUNNING deployed commit (signed status deployment
+      // truth), not a possibly stale manifest previousCommit from
+      // the shared repo HEAD (live 2026-12-07).
+      previousCommit: status.deployment?.commit || op.previousCommit || op.manifest.previousCommit || null,
       manifestHash: sha256hex(canonicalJSON(op.manifest)),
       approver: me.username,
       issuedAt: nowISO(now),

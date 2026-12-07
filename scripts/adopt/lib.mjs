@@ -156,6 +156,11 @@ export function seedRepoScript() {
     '  echo "$head"; exit 0',
     "fi",
     'git clone --quiet "$1" /repo',
+    // Shared checkout: engine (10002, group molecule-rpc) fetches,
+    // sidecar (10003) advances. Group-writable .git or engine
+    // fetch / sidecar checkout dies on permissions (live #35).
+    'git -C /repo config core.sharedRepository group',
+    'chmod -R g+rwX /repo/.git',
     'git -C /repo checkout --quiet "$2"',
     'test -z "$(git -C /repo status --porcelain)"',
     "git -C /repo rev-parse HEAD",

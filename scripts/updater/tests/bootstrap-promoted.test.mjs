@@ -132,3 +132,59 @@ test('latestDeployedRecord: bootstrap running commit supersedes stale terminal',
   assert.equal(orch.latestDeployedCommit(), 'next999');
   assert.equal(orch.latestDeployedImageId(), 'img9');
 });
+
+test('bootstrapPromoted surfaces repoAdvance result (failure not swallowed)', async () => {
+  const { sc } = fakeSc({ runningCommit: 'newer456', state: 'promoted' });
+  sc.orchestrator.advanceRepoVolume = async () => ({ ok: false, candidateCommit: 'newer456', error: 'repo checkout failed (1): permission denied' });
+  const res = await bootstrapPromoted(sc, { acknowledge: true, operationId: 'op1', reattestOnly: true });
+  assert.equal(res.repoAdvance.ok, false);
+  assert.match(res.repoAdvance.error, /permission denied/);
+});
+
+test('advanceRepoVolume verifies HEAD and returns failure instead of swallowing', async () => {
+  const { UpdateOrchestrator } = await import('../lib/orchestrator.mjs');
+  const mk = (runner) => {
+    const orch = Object.create(UpdateOrchestrator.prototype);
+    orch.cfg = { repoDir: '/repo' };
+    orch.journal = { records: [], intent: (a, f) => ({ seq: 1, action: a, ...f }),
+      outcome: () => {}, observation: (a, f) => orch.journal.records.push({ kind: 'observation', action: a, ...f }) };
+    orch.runner = runner;
+    return orch;
+  };
+  const target = 'b'.repeat(40);
+  const okOrch = mk(async (argv) => argv.includes('rev-parse')
+    ? { code: 0, stdout: target + '\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
+  const ok = await okOrch.advanceRepoVolume('op1', target);
+  assert.equal(ok.ok, true); assert.equal(ok.head, target); assert.equal(ok.groupWritable, true);
+
+  const failOrch = mk(async (argv) => argv.includes('checkout')
+    ? { code: 1, stdout: '', stderr: 'error: unable to unlink old file: Permission denied' }
+    : { code: 0, stdout: '', stderr: '' });
+  const bad = await failOrch.advanceRepoVolume('op1', target);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /repo checkout .* failed \(1\): .*Permission denied/);
+  assert.ok(failOrch.journal.records.some((r) => r.action === 'repo-volume-advance-failed'));
+});
+
+test('statusReport: deployed truth + execute failure + repo advance failure surfaced', async () => {
+  const { statusReport } = await import('../sidecar.mjs');
+  const sc = {
+    adoption: { deployedCommit: '78b3a62', baselineUnverified: true },
+    reconciled: true, needsOperator: false, journalError: null,
+    cfg: { helperImageId: 'img' }, keys: { fingerprint: 'fp' },
+    gate: { gatePresent: () => false },
+    approvals: { latest: () => null },
+    orchestrator: { runningOperationId: null, lastResult: { outcome: 'failed', error: 'manifest disagrees' },
+      latestDeployedCommit: () => '7b384d2' },
+    journal: { stats: () => ({}), records: [
+      { kind: 'observation', action: 'repo-volume-advance-failed', operationId: 'op0', candidateCommit: '7b384d2', error: 'checkout denied' },
+      { kind: 'observation', action: 'execute-failure', operationId: 'ad8eecd4', phase: 'verify', error: 'manifest disagrees: manifest.previousCommit' },
+    ] },
+  };
+  const r = statusReport(sc);
+  assert.equal(r.currentCommit, '7b384d2');
+  assert.equal(r.deployedCommit, '7b384d2');
+  assert.equal(r.lastExecuteFailure.operationId, 'ad8eecd4');
+  assert.match(r.lastExecuteFailure.error, /manifest\.previousCommit/);
+  assert.match(r.repoAdvanceFailure.error, /checkout denied/);
+});

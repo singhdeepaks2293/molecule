@@ -243,6 +243,12 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             notify("error", "The candidate failed health and was rolled back to the previous release.");
           else if (op.state === "recovery")
             notify("error", "Manual recovery is required — the deployment remains gated.");
+        } else if ((op.state === "failed" || op.state === "cancelled") && op.failureReason) {
+          // Page load after a failed attempt: show the execute
+          // failure reason, not just a witness/refusal error from
+          // a later retry click (live 2026-12-07).
+          setNeedsReconfirm(true);
+          setError((prev) => prev ?? op.failureReason);
         }
       } else if (op && !TERMINAL_STATES.has(op.state) && op.state !== "verifying") {
         // A run is in flight (possibly started before this page load).
@@ -251,6 +257,9 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     }
     if (updaterRes.status === "fulfilled" && updaterRes.value.ok) {
       setUpdater(updaterRes.value.data);
+      const execFail = (updaterRes.value.data as { lastExecuteFailure?: { error?: string } })
+        .lastExecuteFailure;
+      if (execFail?.error) setError((prev) => prev ?? execFail.error!);
     }
     // During the container swap the API is briefly unreachable:
     // that is an expected stage, not an error.
