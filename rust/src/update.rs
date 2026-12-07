@@ -2183,6 +2183,7 @@ pub fn handover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if running > 0 {
         return Ok(json!({
             "released": false,
+            "drained": false,
             "runningNodes": running,
             "releasedInstances": 0,
             "reason": format!("{running} workflow node(s) still actively executing — drain first, never terminate mid-operation"),
@@ -2191,6 +2192,7 @@ pub fn handover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let released = release_ownership(engine)?;
     let result = json!({
         "released": true,
+        "drained": true,
         "runningNodes": 0,
         "releasedInstances": released,
     });
@@ -2204,6 +2206,7 @@ pub fn handover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     );
     Ok(json!({
         "released": true,
+        "drained": true,
         "runningNodes": 0,
         "releasedInstances": released,
     }))

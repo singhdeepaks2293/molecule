@@ -9,7 +9,7 @@ import { KeyMaterial } from '../lib/keybundle.mjs';
 import { GateManager } from '../lib/attestation.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { Retention, commitTag } from '../lib/retention.mjs';
-import { UpdateOrchestrator } from '../lib/orchestrator.mjs';
+import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason } from '../lib/orchestrator.mjs';
 import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
 import { parseManaged } from '../lib/envfile.mjs';
 
@@ -133,7 +133,7 @@ class FakeEngine {
   async status() { return { operation: this.op(), deployment: { schemaVersion: 28, instanceId: 'db-instance-1', commit: CANDIDATE } }; }
   async setStage(opId, stage) { this.state = stage; return { operation: this.op() }; }
   async beginMaintenance() { this.state = 'maintenance'; return {}; }
-  async handover() { return { drained: true }; }
+  async handover() { this.handoverCalls = (this.handoverCalls || 0) + 1; return { released: true, runningNodes: 0, releasedInstances: 0 }; }
   async health(opId, expectedCommit) {
     if (this.state === 'migrating') this.state = 'validating';
     if (expectedCommit === CANDIDATE && this.healthFailsForCandidate) {
@@ -387,4 +387,47 @@ test('disk: post-build free above headroom passes without prune (live 1.08G case
   await s.orchestrator.acceptRun('op1', { wait: true });
   assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
   assert.equal(s.docker.pruneCalls, 0);
+});
+
+test('handover: real engine shape {released,runningNodes} completes drain (live fede384)', async () => {
+  assert.equal(isHandoverComplete({ released: true, runningNodes: 0, releasedInstances: 2 }), true);
+  assert.equal(isHandoverComplete({ released: false, runningNodes: 3 }), false);
+  assert.equal(isHandoverComplete({ error: 'boom' }), false);
+  assert.match(handoverWaitReason({ released: false, runningNodes: 3 }), /3 workflow/);
+  const s = setup();
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(s.engine.handoverCalls, 1);
+  const drained = s.journal.last((r) => r.action === 'handover-drained');
+  assert.equal(drained.attempts, 1);
+  assert.equal(drained.result.released, true);
+});
+
+test('handover: waits while runningNodes>0, then promotes; wait reason in live log', async () => {
+  const s = setup();
+  let calls = 0;
+  s.engine.handover = async () => (++calls < 3
+    ? { released: false, runningNodes: 2, releasedInstances: 0, reason: '2 workflow node(s) still actively executing' }
+    : { released: true, runningNodes: 0, releasedInstances: 1 });
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(calls, 3);
+  assert.ok(s.orchestrator.liveLog.snapshot().lines.some((l) => /waiting for drain/.test(l)));
+});
+
+test('handover: drain timeout surfaces last reason, gate cleared, no promotion', async () => {
+  const s = setup();
+  s.cfg.drainTimeoutMs = 30;
+  s.orchestrator.sleep = async () => { await new Promise((r) => setTimeout(r, 10)); };
+  s.engine.handover = async () => ({ released: false, runningNodes: 5, releasedInstances: 0 });
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'failed');
+  assert.match(s.orchestrator.lastResult.reason, /drain timeout after \d+ handover poll/);
+  assert.match(s.orchestrator.lastResult.reason, /5 workflow/);
+  assert.equal(s.gate.gatePresent(), false);
+  assert.ok(s.journal.last((r) => r.action === 'handover-drain-timeout'));
+  assert.ok(!s.compose.calls.includes('stop'));
 });

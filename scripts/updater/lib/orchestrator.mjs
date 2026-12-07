@@ -18,6 +18,29 @@ import { LiveLog } from './livelog.mjs';
 
 const sleepDefault = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Engine update.handover success shape is {released:true,
+// runningNodes:0, releasedInstances:n} (rust update::handover).
+// The sidecar originally waited for drained/ready/handoverComplete
+// — fields the engine never sends — so every GUI update polled
+// handover until the drain timeout and never promoted (live
+// 2026-12-07 fede384: candidate staged, dozens of handover polls,
+// no promotion). Accept the real shape; keep the legacy flags as
+// compat for any engine that sends them.
+export function isHandoverComplete(h) {
+  if (!h || h.error) return false;
+  if (h.released === true && (h.runningNodes === 0 || h.runningNodes === undefined)) return true;
+  return h.drained === true || h.ready === true || h.handoverComplete === true;
+}
+export function handoverWaitReason(h) {
+  if (!h) return 'no handover response';
+  if (h.error) return `handover error: ${h.error}`;
+  if (h.reason) return h.reason;
+  if (typeof h.runningNodes === 'number' && h.runningNodes > 0) {
+    return `${h.runningNodes} workflow node(s) still actively executing`;
+  }
+  return `handover not complete: ${JSON.stringify(h).slice(0, 300)}`;
+}
+
 export class UpdateOrchestrator {
   constructor({
     cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
@@ -414,22 +437,48 @@ export class UpdateOrchestrator {
         });
         gateSet = true;
       });
+      this.liveLog.setStage('maintenance');
+      this.liveLog.push('maintenance gate set; draining engine (handover)…');
       let drained = false;
+      let handoverAttempts = 0;
+      let lastHandover = null;
+      let lastWaitReason = null;
       while (this.clock() < drainDeadline) {
+        handoverAttempts++;
         const h = await this.engine.handover(operationId).catch((e) => ({ error: e.message }));
-        if (h && (h.drained === true || h.ready === true || h.handoverComplete === true)) { drained = true; break; }
+        lastHandover = h;
+        if (isHandoverComplete(h)) { drained = true; break; }
+        const reason = handoverWaitReason(h);
+        // Surface why we are waiting (GUI live log) on first poll,
+        // on reason change, and periodically — never silently poll
+        // for the whole drain timeout again.
+        if (reason !== lastWaitReason || handoverAttempts % 15 === 0) {
+          this.liveLog.push(`waiting for drain (attempt ${handoverAttempts}): ${reason}`);
+        }
+        lastWaitReason = reason;
         await this.sleep(cfg.pollMs);
+      }
+      if (drained) {
+        this.journal.observation('handover-drained', {
+          operationId, attempts: handoverAttempts, result: lastHandover,
+        });
+        this.liveLog.push(`engine drained after ${handoverAttempts} handover poll(s); stopping old container…`);
       }
       if (!drained) {
         // Deferred: record failed, verify old healthy, clear gate.
-        await this.engine.recordOutcome(operationId, 'failed', this.opState, 'drain timeout; update deferred');
-        this.journal.append('terminal', { operationId, outcome: 'failed', reason: 'drain-timeout' });
+        const reason = `drain timeout after ${handoverAttempts} handover poll(s); last: ${handoverWaitReason(lastHandover)}; update deferred`;
+        this.liveLog.push(`failed during maintenance: ${reason}`);
+        this.journal.observation('handover-drain-timeout', {
+          operationId, attempts: handoverAttempts, lastHandover, reason,
+        });
+        await this.engine.recordOutcome(operationId, 'failed', this.opState, reason);
+        this.journal.append('terminal', { operationId, outcome: 'failed', reason });
         await this.gate.clearGate({
           operationId, operationState: 'failed',
           dbEvidenceProvider: () => this.dbEvidence(operationId),
           healthEvidence: { oldEngineHealthy: true },
         });
-        return { operationId, outcome: 'failed', reason: 'drain-timeout' };
+        return { operationId, outcome: 'failed', reason };
       }
 
       // ---- Step 6: stop old, confirm exit ------------------------
