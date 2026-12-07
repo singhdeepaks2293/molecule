@@ -1,5 +1,22 @@
 # Gate 1 — Open Decisions
 
+> **Gate 1 Revision 9 (R9) — final-review reconciliation, 2026-12-07
+> (issue #28).** Owner instruction (2026-12-07): "Whatever qwen chatgpt n
+> you agree together" — recorded as the owner delegating/approving the
+> three-reviewer agreed resolution. ChatGPT final review: AGREE WITH
+> CHANGES (both original #28 blockers resolved; OD-18/OD-21 register
+> contradiction, OD-22 and OD-19 approvals unrecorded, Windows
+> cancellation bound unproven, Windows native evidence to state
+> honestly). Qwen final review: AGREE. R9 records OD-18, OD-19 and
+> OD-22 (option A) as APPROVED, reconciles OD-21's scope, specifies the
+> bounded Windows cancellation protocol (doc A §7.1 step 4), and states
+> Windows evidence honestly: Linux-only today, Windows transport is
+> contract-only, not compiled or run, native-addon/helper prerequisite
+> outstanding, no Windows verification claimed. R9 is documentation
+> only; it does not itself close #28 — closure follows the reviewers'
+> agreement on this R9 text. Base: `521752c` (W12 verified, 591 tests).
+
+
 > **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05
 > (issue #26).** Scope: design and research only. No implementation is
 > authorized by this document. No source code, migration, database, or
@@ -538,7 +555,7 @@ mutation path.
 approved record §6). Blocks Phase 2 because `workflow.recover`'s
 authorization is part of its contract.
 
-### OD-18 — Maintenance IPC authentication mechanism: how does the engine know a `workflow.recover` call comes from Electron main? [BLOCKING — R3, transport corrected R4]
+### OD-18 — Maintenance IPC authentication mechanism: how does the engine know a `workflow.recover` call comes from Electron main? [APPROVED — R9, 2026-12-07; formerly BLOCKING — R3, transport corrected R4]
 
 **Question:** The engine cannot distinguish an Electron caller from any
 other stdio caller (verified: `main.rs` performs no authentication;
@@ -621,13 +638,28 @@ no Admin is logged in; D puts a long-lived credential on disk; F leaves
 the token readable by any same-UID process via `/proc/<pid>/environ`,
 `ps eww`, and every relay child's environ.
 
-**Approval needed:** Project owner confirms A + the token mechanism
-(minting, transport, verification, rotation, invalidation) as the
-maintenance authentication design. The transport decision itself is
-decided separately in OD-21 (APPROVED — PROJECT OWNER DECISION, R5).
-Blocks Phase 2 because OD-18 itself is still undecided. **R8 (2026-12-05):** the distinction is unmistakable — OD-21 approves HOW the token travels; OD-18 is the complete authentication mechanism (minting, transport, verification, rotation, invalidation) and remains OPEN.
+[Superseded in R9: "**Approval needed:** Project owner confirms A + the
+token mechanism … Blocks Phase 2 because OD-18 itself is still
+undecided. **R8 (2026-12-05):** … OD-18 is the complete authentication
+mechanism … and remains OPEN."]
 
-### OD-19 — Audit durability: must a workflow audit row commit in the same transaction as its state transition? [BLOCKING — R3]
+**Status: `APPROVED` (R9, 2026-12-07).** One accurate history, reconciling
+OD-18 and OD-21: OD-21 (R5) approved the transport (inherited fd/pipe,
+never environment) and, in its status text, also described lifecycle,
+constant-time verification, narrow authority, exclusions and residual
+risks; OD-18 is the complete authentication mechanism (minting,
+transport, verification, rotation, invalidation, IPC/proxy denials,
+principal/permission scope, threat model). The owner instruction of
+2026-12-07 ("Whatever qwen chatgpt n you agree together"), delegating/
+approving the three-reviewer agreed resolution, approves OD-18 option A
+in full. OD-21's approval is therefore read as the transport component
+of OD-18, not a competing or partial approval of the whole mechanism,
+and no OPEN contradiction remains. Implemented and exercised in
+Phase 2 W1–W12 (591 tests, Gate 5 A+B pass) on Linux; the Windows
+transport remains contract-only (see R9 Windows evidence note, doc A
+§7.1). OD-18 no longer blocks anything.
+
+### OD-19 — Audit durability: must a workflow audit row commit in the same transaction as its state transition? [APPROVED — R9, 2026-12-07; formerly BLOCKING — R3]
 
 **Question:** Today `Engine::audit` writes outside the state transaction
 and is silently dropped on refusal (177 call sites, result discarded),
@@ -674,9 +706,18 @@ visible (rollback + error) instead of silent.
 — a transition can be durable and unaudited, and no reconciliation can
 reconstruct it; C keeps both failure combinations possible.
 
-**Approval needed:** Project owner confirms A + the per-class fail-closed
-policy (doc D §7) as the audit durability contract. Blocks Phase 2
-because every Phase 2 transition's audit placement is written against it.
+[Superseded in R9: "**Approval needed:** Project owner confirms A + the
+per-class fail-closed policy (doc D §7) … Blocks Phase 2 …"]
+
+**Status: `APPROVED` (R9, 2026-12-07).** Option A is approved under the
+owner's 2026-12-07 three-reviewer delegation: every workflow audit row
+commits inside the same transaction as its state transition; a failed
+audit rolls the transition back and fails the operation visibly and
+retryably; per-class policy — authorization changes fail closed always,
+execution progress / recovery / compensation fail closed, read-only
+inspection never fails closed on audit; recovery audit reasons carry a
+stable `recovery_run_id`. Implemented in Phase 2 W1–W12 and verified
+(591 tests, Gate 5 A+B pass). OD-19 no longer blocks anything.
 
 ### OD-20 — Waiting compensation prohibited in v1 [APPROVED — PROJECT OWNER DECISION]
 
@@ -784,13 +825,18 @@ by any same-UID process — including via `ps eww` and every relay child's
 environ — so any local process running as the user can invoke
 `workflow.recover` and trigger recovery passes at will.
 
-**Status: `APPROVED — PROJECT OWNER DECISION` (R5, 2026-12-04).** The project owner confirms option A as the maintenance token delivery mechanism: the per-launch token travels by inherited pipe / file handle (fd 3 on POSIX; the Windows equivalent extra-handle transport), never by environment variable. The approval covers: the POSIX contract and the Windows contract for passing the extra handle at spawn (doc A §7.1, doc D §1/§3); the token lifecycle — one 32-byte CSPRNG token per engine launch, held in memory only (never persisted, logged, or returned), rotation = revocation, engine restart re-establishes authority with a fresh token; token isolation — CLOEXEC / close-before-spawn so relay children never inherit the token handle, and the token is NEVER in any process environment; constant-time in-memory verification before any permission check; narrow `workflow.recover` authority — exactly one permission (`workflow:recover`, Admin role only), exactly one method, tick-path actor `system:maintenance`, on-demand path actor the Admin user's id, no `workflow:manage` for maintenance; the same-UID active attack exclusion and the privileged administrator exclusion; and the stated residual risks — core dumps may capture heap memory including the token (deployment should disable/restrict core dumps for the engine, documented not guaranteed) and in-launch replay by a token holder (bearer within one launch; replay protection is launch scoping + invalidation on restart, not per-call nonces; HMAC challenge/response deferred as future hardening, not v1). Implications: `workflow.recover`'s authorization contract is complete; Phase 2 may proceed on this basis; OD-21 no longer blocks Phase 2. **R6 (2026-12-04):** the exact Windows contract is now specified (doc A §7.1): `CreatePipe` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, handle value as the first stdin line `HANDLE:<value>`, Rust read of exactly 32 bytes + EOF check, parent closes `hWrite` immediately after writing, `Zeroizing` token, native-addon prerequisite recorded. The R5 deferral ("exact parameter spelling is a Phase 2 implementation detail") is WITHDRAWN. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged, the contract is now complete. OD-W1 (stdin first line) and OD-W2 (`Zeroizing`) are approved in R6. **R7 (2026-12-04):** the R6 step-1 wording is corrected — `CreatePipe` with `bInheritHandle = TRUE` makes both handles inheritable initially; main must clear `HANDLE_FLAG_INHERIT` on the write handle with `SetHandleInformation` (abort on failure; the read-handle call is optional-but-explicit). The token-read sequence is bounded (5 s timeout, `TOKEN_READ_TIMEOUT`). The handle type is validated (`GetFileType` → `FILE_TYPE_PIPE`). The unexpected-inherited-handle rule stays fail-closed (abort startup); the detect-and-alert alternative is recorded as open decision OD-22. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged, the contract is now technically complete. **R8 (2026-12-05):** the R7 transport contract is corrected — overlapped I/O withdrawn (reader thread + `WaitForSingleObject` + full cancellation contract), the allowlist completed to `{ hStdInput, hStdOutput, hStdError, hRead }` with an exact per-handle table, the 5 s bound extended to the WHOLE handshake (`HANDLE:` line + 32 bytes + EOF, one deadline, monotonic clock), the bootstrap parser must not consume NDJSON bytes, and OD-22 detection is parent-side. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged. **R8 distinction (2026-12-05):** OD-21 approves HOW the token is transported (inherited pipe/fd); it does NOT approve the complete authentication mechanism — that question is OD-18, which remains OPEN and blocking for Phase 2. The two must not be conflated.
+**Status: `APPROVED — PROJECT OWNER DECISION` (R5, 2026-12-04).** The project owner confirms option A as the maintenance token delivery mechanism: the per-launch token travels by inherited pipe / file handle (fd 3 on POSIX; the Windows equivalent extra-handle transport), never by environment variable. The approval covers: the POSIX contract and the Windows contract for passing the extra handle at spawn (doc A §7.1, doc D §1/§3); the token lifecycle — one 32-byte CSPRNG token per engine launch, held in memory only (never persisted, logged, or returned), rotation = revocation, engine restart re-establishes authority with a fresh token; token isolation — CLOEXEC / close-before-spawn so relay children never inherit the token handle, and the token is NEVER in any process environment; constant-time in-memory verification before any permission check; narrow `workflow.recover` authority — exactly one permission (`workflow:recover`, Admin role only), exactly one method, tick-path actor `system:maintenance`, on-demand path actor the Admin user's id, no `workflow:manage` for maintenance; the same-UID active attack exclusion and the privileged administrator exclusion; and the stated residual risks — core dumps may capture heap memory including the token (deployment should disable/restrict core dumps for the engine, documented not guaranteed) and in-launch replay by a token holder (bearer within one launch; replay protection is launch scoping + invalidation on restart, not per-call nonces; HMAC challenge/response deferred as future hardening, not v1). Implications: `workflow.recover`'s authorization contract is complete; Phase 2 may proceed on this basis; OD-21 no longer blocks Phase 2. **R6 (2026-12-04):** the exact Windows contract is now specified (doc A §7.1): `CreatePipe` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, handle value as the first stdin line `HANDLE:<value>`, Rust read of exactly 32 bytes + EOF check, parent closes `hWrite` immediately after writing, `Zeroizing` token, native-addon prerequisite recorded. The R5 deferral ("exact parameter spelling is a Phase 2 implementation detail") is WITHDRAWN. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged, the contract is now complete. OD-W1 (stdin first line) and OD-W2 (`Zeroizing`) are approved in R6. **R7 (2026-12-04):** the R6 step-1 wording is corrected — `CreatePipe` with `bInheritHandle = TRUE` makes both handles inheritable initially; main must clear `HANDLE_FLAG_INHERIT` on the write handle with `SetHandleInformation` (abort on failure; the read-handle call is optional-but-explicit). The token-read sequence is bounded (5 s timeout, `TOKEN_READ_TIMEOUT`). The handle type is validated (`GetFileType` → `FILE_TYPE_PIPE`). The unexpected-inherited-handle rule stays fail-closed (abort startup); the detect-and-alert alternative is recorded as open decision OD-22. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged, the contract is now technically complete. **R8 (2026-12-05):** the R7 transport contract is corrected — overlapped I/O withdrawn (reader thread + `WaitForSingleObject` + full cancellation contract), the allowlist completed to `{ hStdInput, hStdOutput, hStdError, hRead }` with an exact per-handle table, the 5 s bound extended to the WHOLE handshake (`HANDLE:` line + 32 bytes + EOF, one deadline, monotonic clock), the bootstrap parser must not consume NDJSON bytes, and OD-22 detection is parent-side. OD-21 remains APPROVED — PROJECT OWNER DECISION; the approval is unchanged. [Superseded in R9: "**R8 distinction (2026-12-05):** OD-21 approves HOW
+the token is transported … that question is OD-18, which remains OPEN
+and blocking for Phase 2."] **R9 reconciliation (2026-12-07):** OD-21
+is the transport component of OD-18; OD-18 (complete mechanism) is now
+APPROVED (see OD-18 status). The approvals are consistent and neither
+blocks.
 
 **OD-W1 — handle-value passing mechanism (APPROVED in R6, 2026-12-04).** **Question:** how does the engine learn the value of the inherited Windows read handle? **Decision:** the parent writes the handle value as a decimal integer on the child's stdin as the very first line, `HANDLE:<value>\n`, before the JSON-RPC stream (doc A §7.1 step 3). The handle value is not secret; the 32-byte token is the secret. **Alternative considered:** a separate pipe for the handle value — rejected: it doubles the inheritance complexity for a non-secret value. **Status: `APPROVED — PROJECT OWNER DECISION` (R6).**
 
 **OD-W2 — token zeroization (APPROVED in R6, 2026-12-04).** **Question:** how is the 32-byte maintenance token held in engine memory? **Decision:** `Zeroizing<[u8; 32]>` (`zeroize` is already an engine dependency — `rust/Cargo.toml:41`, verified — so this adds no new dependency), zeroized on drop (doc A §7.1 step 4). **Alternative considered:** manual zeroization with `std::ptr::write_volatile` — rejected: `Zeroizing` is already the engine's zeroization mechanism. **Status: `APPROVED — PROJECT OWNER DECISION` (R6).**
 
-### OD-22 — Unexpected inherited handle at startup: abort or warn? [BLOCKING — R7]
+### OD-22 — Unexpected inherited handle at startup: abort or warn? [APPROVED — option A, R9, 2026-12-07; formerly BLOCKING — R7]
 
 **Question:** If the engine observes an unexpected inherited handle at startup — a handle it was not told to expect, or an allowlist that names an unrelated handle — must startup abort, or may it log a warning and continue?
 
@@ -804,7 +850,18 @@ environ — so any local process running as the user can invoke
 
 **Risk if decided otherwise:** B lets an engine run after its spawn contract was violated; if the extra handle is a token handle leaked to the wrong child, the violation is logged but the run continues.
 
-**Status: `Open — owner decision required` (R7, 2026-12-04).** Blocking for Phase 2: it determines the startup failure behaviour the implementation must build. **R8 (2026-12-05):** detection framing corrected — parent-side prevention/enforcement + child-side token-handle validation; `GetProcessHandleCount` diagnostic only. The decision itself (abort vs warn) remains OPEN; R8 does not decide it.
+[Superseded in R9: "**Status: `Open — owner decision required` (R7,
+2026-12-04).** … The decision itself (abort vs warn) remains OPEN; R8
+does not decide it."]
+
+**Status: `APPROVED — option A, fail-closed abort` (R9, 2026-12-07).**
+Under the owner's 2026-12-07 three-reviewer delegation, an unexpected
+inherited handle, a wrong allowlist, or a failed child-side token-handle
+validation aborts startup / process creation and establishes no
+maintenance authority. Warn-and-continue (option B) is rejected.
+Detection remains parent-side prevention/enforcement plus child-side
+validation; `GetProcessHandleCount` is diagnostic only. OD-22 no longer
+blocks anything.
 
 ## 2. Risks
 
@@ -836,8 +893,9 @@ ordering: failed-first), OD-13 (immutable instance-input table + payload
 caps), OD-14 (fencing generation model), OD-15 (interpreter version
 scheme), OD-16 (Phase 2 vs Phase 6 maintenance ownership — R2),
 OD-17 (maintenance authorization — R2), OD-18 (maintenance IPC
-authentication mechanism — R3, transport corrected R4), OD-19 (audit
-durability contract — R3), OD-20 (waiting compensation prohibited — R4; decided in R5 — APPROVED — PROJECT OWNER DECISION),
+authentication mechanism — R3, transport corrected R4; APPROVED R9),
+OD-19 (audit durability contract — R3; APPROVED R9), OD-22 (unexpected
+inherited handle, option A fail-closed — R7; APPROVED R9), OD-20 (waiting compensation prohibited — R4; decided in R5 — APPROVED — PROJECT OWNER DECISION),
 OD-21 (maintenance token transport, fd/pipe — R4; decided in R5 — APPROVED — PROJECT OWNER DECISION; exact Windows contract specified in R6). Deferrable ODs (OD-3, OD-7, OD-8, OD-9) may be decided during
 Phase 2 design review. (R2 note: "the BLOCKER-4 invoker decision recorded
 for Phase 6" below means the *execution* invoker + full lifecycle
@@ -916,8 +974,8 @@ pass that is not satisfied.
 | All crash-injection scenarios have expected outcomes | ✅ — doc D §9, 28-row matrix (22 rows R1/R2 + 6 rows R3: row 18 cancel fix specified, row 23 compensation resume, row 24 maintenance forgery, row 25 state-commits-audit-fails, row 26 repeated recovery, row 27 unauthorized operator action, row 28 crash between state and audit); every row has a transaction boundary, expected state, recovery action, operator-intervention flag, and named test, including the R1 windows (crash mid-compensation, corrupt definition → `DEFINITION_UNAVAILABLE`, stale-executor write after reclaim), the R2 corrections (row 13 renewal predicate, row 19 Phase 2 tick, row 21 parent-generation comparison), and the R3 corrections (row 18, rows 23–28) |
 | All five documents mutually consistent | ✅ — coordinator's cross-document grep sweep after all five R3 revisions: `engine_version` survives only in withdrawal mentions; phase values (8, identical everywhere), `STALE_FENCE_REJECTED`, `interpreter_version`, `workflow.recover`, `workflow:recover`, `snapshot_hash`, `workflow_trigger_archive`, `recovery_run_id`, and the three new tables are named identically across docs; the R2 contradictions are corrected (terminal-state exception, two audit paths, trust boundary, fencing comment, §6 sweep claims, D §9 row 18, D §2 scope sentence, B §1.1a/§6 `pending` wording); no live contradictions found (see §6 R3 sweep) |
 | Compensation terminal exception defined | ✅ — doc B §8 rule 2a (enumerated compensation transitions on a terminal forward instance) + doc A §4.6 + doc D §2/§3 step 6 + doc A §11 item 19 (10 compensation acceptance scenarios with expected durable results) |
-| Maintenance token mechanism defined | ✅ — OD-18 (per-launch 32-byte token, inherited-fd/pipe transport — R4; env-var transport withdrawn, OD-21; in-memory verification, rotation = revocation) + doc A §7.1 (caller matrix, trust-boundary diagram, HTTP denial contract, threat scenarios; exact Windows contract specified in R6) + doc A §11 item 20 (8 maintenance authorization scenarios) |
-| Audit durability contract defined | ✅ — OD-19 (audit row inside the state tx, fail-closed per class) + doc D §7 (single durability contract, failure matrix, outbox atomicity contract, `recovery_run_id`) + doc A §11 item 21 (8 audit/transaction scenarios) |
+| Maintenance token mechanism defined and approved | ✅ — OD-18 APPROVED (R9, 2026-12-07, owner three-reviewer delegation) + OD-21 transport + OD-22 option A fail-closed APPROVED (R9); Windows transport contract-only, not verified (R9 evidence note) — OD-18 (per-launch 32-byte token, inherited-fd/pipe transport — R4; env-var transport withdrawn, OD-21; in-memory verification, rotation = revocation) + doc A §7.1 (caller matrix, trust-boundary diagram, HTTP denial contract, threat scenarios; exact Windows contract specified in R6) + doc A §11 item 20 (8 maintenance authorization scenarios) |
+| Audit durability contract defined and approved | ✅ — OD-19 APPROVED (R9, 2026-12-07, owner three-reviewer delegation; implemented W1–W12, 591 tests) — OD-19 (audit row inside the state tx, fail-closed per class) + doc D §7 (single durability contract, failure matrix, outbox atomicity contract, `recovery_run_id`) + doc A §11 item 21 (8 audit/transaction scenarios) |
 | No source code modified | ✅ — verified by `git status` (§6 R1) |
 | No migration created/modified | ✅ — verified by `git status` (§6 R1) |
 | No database modified | ✅ — no database opened for writing; inspection was read-only (§6 R1) |
@@ -1206,3 +1264,4 @@ pass that is not satisfied.
 | R6 (all five documents) | R6 changes (this revision, 2026-12-04) | R6 specifies the exact Windows maintenance-token transport contract (Blocker 1, #28 — doc A §7.1, doc E OD-21 + OD-W1/OD-W2) and corrects the R5 metadata (Blocker 2, #28 — all five headers, doc A §2.12, doc E §5/§6/§7). Design only: no implementation is authorized by this revision, and R6 does not approve Gate 1 — #28 remains open until the final Gate 1 review is completed and the project owner explicitly approves. |
 | R7 (all five Gate 1 documents + Phase 2–7 architecture documents) | R7 changes (this revision, 2026-12-04) | R7 technically completes the Windows maintenance-token transport contract (doc A §7.1: `SetHandleInformation` write-handle flag clearing with abort on failure, `GetFileType` handle validation, 5 s token-read timeout `TOKEN_READ_TIMEOUT`, completed failure table, universal grandchild spawn rule; docs B–D aligned; new open decision OD-22) and corrects the R6 metadata (Blocker 2, #28 — all five headers, doc A §2.1/§2.12, doc E §5/§6/§7). R7 also corrects the Phase 2–7 catalogue (v1/v2/v3), retry taxonomy (only `failed_no_effect` auto-retries), Relay NB-1 capability honesty, and the Phase 6 invoker-token Windows contract (separate token, two-pipe framing, one strict startup rule). Design only: no implementation is authorized by this revision, and R7 does not approve Gate 1 — #28 remains open until the final Gate 1 review is completed and the project owner explicitly approves. |
 | R8 (all five Gate 1 documents + Phase 2–7 architecture documents) | R8 changes (this revision, 2026-12-05) | R8 corrects the R7 Windows transport contract (doc A §7.1: overlapped I/O withdrawn — the token read is done on a dedicated reader thread with `WaitForSingleObject` and the full cancellation contract; the allowlist is completed to `{ hStdInput, hStdOutput, hStdError, hRead }` with an exact per-handle inheritance table; the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock; the bootstrap parser must not consume NDJSON bytes; OD-22 detection is parent-side) and corrects the R7 metadata (all five headers, doc A §2.1/§2.12, doc E §5/§6/§7 — R7 committed as `54239a9` and pushed 2026-12-04). R8 records NB-1 as DECIDED (owner decision, option (b) — Relay `"none"` / `"none"`, top-level only, `maxAttempts = 1`, refused in parallel branches and loop bodies; the same `logical_operation_id` is retained on manual retry). Design only: no implementation is authorized by this revision, and R8 does not approve Gate 1 — #28 remains open until the final Gate 1 review is completed and the project owner explicitly approves. |
+| R9 (all five Gate 1 documents) | R9 changes (this revision, 2026-12-07) | Final-review reconciliation (#28): owner instruction "Whatever qwen chatgpt n you agree together" recorded as delegating/approving the three-reviewer agreed resolution. OD-18 APPROVED (complete mechanism; OD-21 reconciled as its transport component), OD-19 option A APPROVED, OD-22 option A fail-closed APPROVED. Windows cancellation protocol completed (doc A §7.1 step 4: cancellation state before every blocking read, `ERROR_NOT_FOUND` race handling, bounded 2 s grace, whole-process termination on non-termination). Windows evidence stated honestly: Linux-only today, Windows transport contract-only not compiled/run, native-addon prerequisite outstanding, no verification claimed. Documentation only; #28 closure follows reviewer agreement on R9. |

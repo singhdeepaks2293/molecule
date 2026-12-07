@@ -1,5 +1,22 @@
 # Gate 1 — Recovery Algorithm
 
+> **Gate 1 Revision 9 (R9) — final-review reconciliation, 2026-12-07
+> (issue #28).** Owner instruction (2026-12-07): "Whatever qwen chatgpt n
+> you agree together" — recorded as the owner delegating/approving the
+> three-reviewer agreed resolution. ChatGPT final review: AGREE WITH
+> CHANGES (both original #28 blockers resolved; OD-18/OD-21 register
+> contradiction, OD-22 and OD-19 approvals unrecorded, Windows
+> cancellation bound unproven, Windows native evidence to state
+> honestly). Qwen final review: AGREE. R9 records OD-18, OD-19 and
+> OD-22 (option A) as APPROVED, reconciles OD-21's scope, specifies the
+> bounded Windows cancellation protocol (doc A §7.1 step 4), and states
+> Windows evidence honestly: Linux-only today, Windows transport is
+> contract-only, not compiled or run, native-addon/helper prerequisite
+> outstanding, no Windows verification claimed. R9 is documentation
+> only; it does not itself close #28 — closure follows the reviewers'
+> agreement on this R9 text. Base: `521752c` (W12 verified, 591 tests).
+
+
 > **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
 > This revision corrects the R6 Windows maintenance-token transport
 > contract (Blocker 1, issue #28) and the R6 metadata (Blocker 2,

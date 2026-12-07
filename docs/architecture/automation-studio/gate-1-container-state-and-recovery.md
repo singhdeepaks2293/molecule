@@ -1,5 +1,22 @@
 # Gate 1 — Container-State and Recovery Contract
 
+> **Gate 1 Revision 9 (R9) — final-review reconciliation, 2026-12-07
+> (issue #28).** Owner instruction (2026-12-07): "Whatever qwen chatgpt n
+> you agree together" — recorded as the owner delegating/approving the
+> three-reviewer agreed resolution. ChatGPT final review: AGREE WITH
+> CHANGES (both original #28 blockers resolved; OD-18/OD-21 register
+> contradiction, OD-22 and OD-19 approvals unrecorded, Windows
+> cancellation bound unproven, Windows native evidence to state
+> honestly). Qwen final review: AGREE. R9 records OD-18, OD-19 and
+> OD-22 (option A) as APPROVED, reconciles OD-21's scope, specifies the
+> bounded Windows cancellation protocol (doc A §7.1 step 4), and states
+> Windows evidence honestly: Linux-only today, Windows transport is
+> contract-only, not compiled or run, native-addon/helper prerequisite
+> outstanding, no Windows verification claimed. R9 is documentation
+> only; it does not itself close #28 — closure follows the reviewers'
+> agreement on this R9 text. Base: `521752c` (W12 verified, 591 tests).
+
+
 > Molecule Automation Studio, issue #26 · Phase 2 design preparation
 >
 > **Gate 1 Revision 8 (R8) — Windows transport correction completion (reader-thread token read, complete stdio/token allowlist, whole-handshake 5 s bound, NB-1 decided, OD-22 detection) + metadata corrections, 2026-12-05.**
@@ -1877,26 +1894,52 @@ security guarantees through native Windows mechanisms:
    The reader thread performs synchronous `ReadFile` calls; the
    coordinating thread waits on the reader thread's handle with
    `WaitForSingleObject` and the REMAINING handshake deadline.
-   Cancellation contract (R8 — all of this is required, not optional):
-   (a) on expiry of the remaining deadline, the coordinating thread
-   calls `CancelSynchronousIo` for the reader thread, then WAITS for
-   the reader thread to finish before freeing any buffer the reader
-   may still be writing into or closing any handle the reader may
-   still be using — freeing or closing early is a use-after-free;
-   (b) a timeout is a startup failure (`TOKEN_READ_TIMEOUT`); (c) a
-   cancellation failure — `CancelSynchronousIo` fails, or the reader
-   thread does not exit after cancellation — is a startup failure
-   (`TOKEN_READ_FAILED`); (d) an unexpected completion — the reader
+   Cancellation contract (R8, completed in R9 — all of this is
+   required, not optional). R9 closes the race ChatGPT identified in
+   the final Gate 1 review: `CancelSynchronousIo` can return
+   `ERROR_NOT_FOUND` when no synchronous I/O is pending (reader
+   between its `HANDLE:`-line, token and EOF reads), and it does not
+   wait for cancelled operations to complete, so cancellation alone
+   does not bound startup failure. The protocol is:
+   (a) the reader owns an explicit atomic cancellation state, checked
+   before EVERY blocking read (line, each token-read iteration, EOF);
+   once set, the reader performs no further blocking read and exits
+   with the timeout outcome;
+   (b) on expiry of the remaining deadline, the coordinating thread
+   first sets the cancellation state, then calls `CancelSynchronousIo`
+   for the reader thread;
+   (c) `ERROR_NOT_FOUND` is handled as the between-operations race —
+   neither proof cancellation succeeded nor proof it failed: the
+   cancellation state already prevents any next blocking read, and
+   the coordinator proceeds to the bounded wait in (d). Any other
+   `CancelSynchronousIo` failure is likewise not fatal by itself; the
+   bounded wait decides;
+   (d) the coordinator WAITS for reader termination with a bounded
+   cancellation grace of **2 s** after the 5 s handshake deadline,
+   without freeing any buffer the reader may still write into or
+   closing any handle it may still use — freeing or closing early is
+   a use-after-free. Total bounded startup failure: 5 s + 2 s;
+   (e) if the reader has not terminated within the grace, the engine
+   process is terminated as a whole (`TOKEN_READ_FAILED`); it must not
+   serve RPCs, establish maintenance authority, or continue with a
+   possibly-live reader thread;
+   (f) a timeout with reader termination inside the grace is a
+   startup failure (`TOKEN_READ_TIMEOUT`);
+   (g) an unexpected completion — the reader
    thread exits without delivering the complete handshake (short read
    then EOF, zero bytes, a read error) — is a startup failure with
-   the matching code (`TOKEN_SHORT_READ`, `TOKEN_READ_FAILED`); (e)
+   the matching code (`TOKEN_SHORT_READ`, `TOKEN_READ_FAILED`); (h)
    malformed data — a first stdin line that is not `HANDLE:<value>`,
    a handle value that is not a pipe (`GetFileType` does not return
    `FILE_TYPE_PIPE`), extra bytes after the 32nd — is a startup
    failure (`TOKEN_HANDLE_PARSE_FAILED`, `TOKEN_HANDLE_INVALID`,
-   `TOKEN_EXTRA_BYTES`). There is no partial acceptance: any of (b)–(e)
-   aborts startup before any RPC is served and before maintenance
-   authority is established.
+   `TOKEN_EXTRA_BYTES`). There is no partial acceptance: any of (f)–(h), and reader
+   non-termination under (e), abort startup before any RPC is served
+   and before maintenance authority is established. Required tests
+   (when Windows is implemented): timeout during each read stage,
+   cancellation between stages, `ERROR_NOT_FOUND`, and a reader that
+   does not terminate within the grace (whole-process termination,
+   no RPC served).
    The first stdin line is parsed from the same buffered stdin reader
    that the JSON-RPC parser will continue from, or read byte-at-a-time;
    the bootstrap parser MUST NOT consume bytes belonging to the
@@ -2000,12 +2043,16 @@ security guarantees through native Windows mechanisms:
    // match WaitForSingleObject(reader.handle(), deadline.remaining()) {
    //     Signalled => reader.join_result(), // Ok(token), or (b)/(d)/(e)
    //     Timeout => {
-   //         // Cancel, then JOIN before touching buffers/handles.
-   //         CancelSynchronousIo(reader.thread_id())
-   //             .map_err(|_| StartupError::TokenReadFailed)?;
-   //         reader.join() // must exit; if it does not, TokenReadFailed
-   //             .map_err(|_| StartupError::TokenReadFailed)?;
-   //         Err(StartupError::TokenReadTimeout)
+   //         // R9: set cancellation state first (reader checks it
+   //         // before every blocking read), then cancel; ERROR_NOT_FOUND
+   //         // is the between-reads race, not success or failure proof.
+   //         reader.cancel_state().store(true);
+   //         let _ = CancelSynchronousIo(reader.thread_id());
+   //         // Bounded 2 s grace; never free buffers/handles early.
+   //         match reader.join_timeout(Duration::from_secs(2)) {
+   //             Ok(_) => Err(StartupError::TokenReadTimeout),
+   //             Err(_) => terminate_process(StartupError::TokenReadFailed),
+   //         }
    //     }
    // }
    ```
@@ -2065,7 +2112,8 @@ security guarantees through native Windows mechanisms:
    | More than 32 bytes are available (no EOF after 32) | `TokenExtraBytes` | Abort startup with `TOKEN_EXTRA_BYTES` |
    | Whole handshake does not complete within 5 s (HANDLE: line + 32 bytes + EOF verification) | Single whole-handshake deadline expires (R7: 5 s timeout on the token-read sequence; R8: the bound covers the WHOLE handshake — HANDLE: line included — one deadline, monotonic clock, never reset per stage) | Abort startup with `TOKEN_READ_TIMEOUT`; no maintenance authority is established; a fresh spawn mints a fresh token |
    | `HANDLE:` line is not received within the 5 s whole-handshake deadline | Reader thread still blocked on the line read when the deadline expires (R8) | Abort startup with `TOKEN_READ_TIMEOUT` (coordinating thread cancels the reader thread per the step-4 cancellation contract, then joins it before touching buffers or handles) |
-   | Reader-thread cancellation fails (`CancelSynchronousIo` fails, or the reader thread does not exit after cancellation) | Cancellation contract, step 4 (c) (R8) | Abort startup with `TOKEN_READ_FAILED`; no maintenance authority is established |
+   | Reader-thread cancellation: `CancelSynchronousIo` returns `ERROR_NOT_FOUND` (reader between reads) | Cancellation contract, step 4 (c) (R9) | Not an error by itself: cancellation state prevents any next blocking read; coordinator takes the bounded 2 s grace wait; reader exit inside grace → `TOKEN_READ_TIMEOUT` |
+   | Reader thread does not terminate within the 2 s cancellation grace | Cancellation contract, step 4 (d)–(e) (R9) | Terminate the engine process as a whole with `TOKEN_READ_FAILED`; no RPC served, no maintenance authority; buffers/handles never freed under a live reader |
    | Unexpected inherited handle (the engine receives a handle it was not told to expect, or the allowlist names an unrelated handle) | Parent-side allowlist verification before spawn (step 2 — the allowlist must contain exactly `{ hStdInput, hStdOutput, hStdError, hRead }`; OD-22 detection is parent-side), or the engine's startup validation finding an unexpected handle | Security defect: abort startup, do not continue; no maintenance authority is established. `GetProcessHandleCount` is diagnostic only — it counts handles, it does not name them, and it is not proof of handle identity or inheritance correctness |
    | Parent crashes before writing | Read returns 0 bytes immediately | Abort startup with `TOKEN_SHORT_READ` |
    | Parent crashes between `CreatePipe` and the token write, and a write handle is retained by another process (no EOF delivered) | No EOF within the 5 s whole-handshake timeout | Abort startup with `TOKEN_READ_TIMEOUT` |
@@ -2107,6 +2155,17 @@ exclusions stand unchanged: active same-UID attack (ptrace,
 `/proc/<pid>/mem`), privileged administrators / root, and compromised
 same-user plugins are excluded; remote network attackers are out of
 scope.
+
+**Windows evidence status (R9, 2026-12-07 — honest limitation).**
+Molecule is Linux-only today. The Windows transport in this section is
+a contract only: it has not been compiled or run on a Windows host, the
+native-addon/helper-binary prerequisite for `STARTUPINFOEX` spawn is
+outstanding, and no Windows verification is claimed. Before any Windows
+support claim, required evidence: actual Windows process creation via
+the chosen native mechanism, exact handle inheritance + stdio
+operation, token delivery + EOF verification, timeout/cancellation
+behaviour per step 4 (including `ERROR_NOT_FOUND` and grace expiry),
+and confirmation relay children do not inherit the token handle.
 
 **Additional threats (R7 — controls vs residual risks; R8 whole-handshake bound).** Parent
 accidentally retaining a write handle: prevented by the immediate
