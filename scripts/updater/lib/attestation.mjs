@@ -228,13 +228,18 @@ export class GateManager {
       try {
         await beginMaintenance();
       } catch (e) {
+        // Lost-response (transient socket) may mean engine DID enter
+        // maintenance: removing gate would strand gated-inconsistent.
+        // Keep gate; same-op setGate retry completes. Explicit
+        // refusals roll back as before.
+        const transient = /ENOENT|ECONNREFUSED|ECONNRESET|No such file or directory|Connection refused|socket|timed out|timeout/i.test(e.message);
         let gateRolledBack = false;
-        if (wroteGate) {
+        if (wroteGate && !transient) {
           try { this.removeGateFile(); gateRolledBack = true; } catch { /* surfaced below */ }
         }
         this.journal.outcome('gate-set', {
           operationId, intentSeq: intent.seq, cause,
-          error: e.message, gateRolledBack,
+          error: e.message, gateRolledBack, gateRetainedTransient: transient && wroteGate,
         });
         throw e;
       }
@@ -262,7 +267,7 @@ export class GateManager {
     }
     if (!this.gatePresent()) throw new Error('gate clear refused: gate file absent (ambiguous state; reconcile first)');
     const evA = validateDbEvidence(await dbEvidenceProvider());
-    assertEvidenceTerminal(evA, operationId);
+    assertEvidenceTerminal(evA, operationId, operationState);
     const attA = this.issue({
       operationId, operationState, operationTerminal: true,
       dbOperationEvidence: evA, gateState: 'set',
@@ -277,7 +282,7 @@ export class GateManager {
       attestationSeqA: attA.attestationSeq, removedBy: 'sidecar', dirFsync: true,
     });
     const evB = validateDbEvidence(await dbEvidenceProvider());
-    assertEvidenceTerminal(evB, operationId);
+    assertEvidenceTerminal(evB, operationId, operationState);
     const attB = this.issue({
       operationId, operationState, operationTerminal: true,
       dbOperationEvidence: evB, gateState: 'absent',
@@ -316,7 +321,7 @@ export class GateManager {
       if (intent && outcome && att.operationTerminal && att.operationState !== 'recovery') {
         // Removal proven by durable outcome: issue B on fresh evidence.
         const ev = validateDbEvidence(await dbEvidenceProvider());
-        assertEvidenceTerminal(ev, att.operationId);
+        assertEvidenceTerminal(ev, att.operationId, att.operationState);
         const attB = this.issue({
           operationId: att.operationId, operationState: att.operationState,
           operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
@@ -407,9 +412,10 @@ export class GateManager {
   }
 }
 
-function assertEvidenceTerminal(ev, operationId) {
-  if (ev.operationId !== operationId || !ev.operationTerminal) {
-    throw new Error('database evidence does not show the terminal operation; refusing gate transition');
+function assertEvidenceTerminal(ev, operationId, operationState = null) {
+  if (ev.operationId !== operationId || !ev.operationTerminal ||
+      (operationState && ev.operationState !== operationState)) {
+    throw new Error(`database evidence does not show terminal operation ${operationId} in state ${operationState} (evidence: ${ev.operationId}/${ev.operationState}/terminal=${ev.operationTerminal}); refusing gate transition`);
   }
 }
 
