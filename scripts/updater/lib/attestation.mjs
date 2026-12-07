@@ -178,8 +178,15 @@ export class GateManager {
 
   // Two-phase clear. dbEvidenceProvider: async () => fresh evidence,
   // called for A and again for B. B is never issued on stale evidence.
-  async clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence = null }) {
-    if (!isTerminal(operationState) || operationState === 'recovery') {
+  async clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence = null,
+                    allowRecoveryState = false }) {
+    // 'recovery' is terminal in the DB but not conclusive: the
+    // orchestrator never clears on it. The operator terminal-gate
+    // reconcile may, after verifying the running previous release
+    // — attestation then binds operationState 'recovery' exactly as
+    // the DB latest operation, so engine triple consistency holds.
+    if (!isTerminal(operationState) ||
+        (operationState === 'recovery' && !allowRecoveryState)) {
       throw new Error(`gate clear refused: operationState ${operationState} is not a conclusive terminal outcome`);
     }
     if (!this.gatePresent()) throw new Error('gate clear refused: gate file absent (ambiguous state; reconcile first)');
@@ -313,7 +320,8 @@ export class GateManager {
   // acknowledgement is journaled, evidence re-verified, then a FRESH
   // two-phase clear runs from the (recreated) gate. The old missing
   // outcome is never backfilled and B never issues against old A.
-  async operatorReconcileClear({ acknowledge, operationId, operationState, dbEvidenceProvider, healthEvidence = null }) {
+  async operatorReconcileClear({ acknowledge, operationId, operationState, dbEvidenceProvider, healthEvidence = null,
+                                 allowRecoveryState = false }) {
     if (acknowledge !== true) throw new Error('operator acknowledgement required');
     this.journal.append('operator-acknowledge', { operationId, action: 'reconcile-clear' });
     if (!this.gatePresent()) {
@@ -321,7 +329,7 @@ export class GateManager {
       this.writeGateFile(operationId, 'operator-reconcile');
       this.journal.outcome('gate-set', { operationId, intentSeq: intent.seq, cause: 'operator-reconcile' });
     }
-    return this.clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence });
+    return this.clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence, allowRecoveryState });
   }
 }
 

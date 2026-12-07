@@ -9,7 +9,7 @@ import { KeyMaterial } from '../lib/keybundle.mjs';
 import { GateManager } from '../lib/attestation.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { Retention, commitTag } from '../lib/retention.mjs';
-import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason } from '../lib/orchestrator.mjs';
+import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason } from '../lib/orchestrator.mjs';
 import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
 import { parseManaged } from '../lib/envfile.mjs';
 
@@ -137,7 +137,9 @@ class FakeEngine {
   async health(opId, expectedCommit) {
     if (this.state === 'migrating') this.state = 'validating';
     if (expectedCommit === CANDIDATE && this.healthFailsForCandidate) {
-      return { passed: false, schemaVersion: 29, layers: [] };
+      return { passed: false, schemaVersion: 29, layers: [
+        { name: 'gate', passed: false, detail: 'gated-inconsistent: attestation lags database' },
+        { name: 'version', passed: true, detail: 'ok' }] };
     }
     return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? 29 : 28, layers: [] };
   }
@@ -260,7 +262,16 @@ test('health failure after migration: restore-backup rollback, gate cleared, pre
   assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back');
   assert.equal(s.orchestrator.lastResult.decision, 'restore_backup_then_restart_previous');
   assert.equal(s.gate.gatePresent(), false);
+  assert.equal(s.gate.readAttestation().gateState, 'absent');
+  assert.equal(s.gate.readAttestation().operationState, 'rolled_back');
   assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_IMAGE, commitTag(DEPLOYED));
+  // Rollback resets maintenance env + recreates previous ungated,
+  // and the candidate failure reason (failing layer) is surfaced.
+  assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_START_MAINTENANCE, '0');
+  assert.match(s.orchestrator.lastResult.reason, /gate: gated-inconsistent/);
+  assert.equal(s.orchestrator.lastResult.ungatedRestart.ok, true);
+  assert.ok(s.orchestrator.liveLog.snapshot().lines.some((l) => /candidate failed:.*gate:/.test(l)));
+  assert.ok(s.orchestrator.liveLog.snapshot().lines.some((l) => /rolled back; gate cleared/.test(l)));
   const cmds = s.docker.helperRuns.map((r) => r.cmd.join(' '));
   assert.ok(cmds.some((c) => c.includes('--rollback-decision')));
   assert.ok(cmds.some((c) => c.includes('restore.mjs')));
@@ -430,4 +441,31 @@ test('handover: drain timeout surfaces last reason, gate cleared, no promotion',
   assert.equal(s.gate.gatePresent(), false);
   assert.ok(s.journal.last((r) => r.action === 'handover-drain-timeout'));
   assert.ok(!s.compose.calls.includes('stop'));
+});
+
+test('healthFailureReason surfaces failing layers / http / rpc error', () => {
+  assert.match(healthFailureReason({ passed: false, layers: [
+    { name: 'version', passed: false, detail: 'MOLECULE_COMMIT x != y' }] }),
+    /version: MOLECULE_COMMIT x != y/);
+  assert.match(healthFailureReason({ passed: true, layers: [] }, false), /HTTP \/health/);
+  assert.match(healthFailureReason({ passed: false, error: 'socket gone' }), /socket gone/);
+});
+
+test('rollback gate clear failure retries via operator reconcile-clear, gate ends absent', async () => {
+  const s = setup({ healthFailsForCandidate: true });
+  let jumps = 0;
+  const realClock = () => new Date();
+  s.orchestrator.clock = () => (jumps++ > 200 ? new Date(Date.now() + 3600e3) : realClock());
+  const realClear = s.gate.clearGate.bind(s.gate);
+  let clearCalls = 0;
+  s.gate.clearGate = async (args) => {
+    if (++clearCalls === 1) throw new Error('evidence unavailable (injected)');
+    return realClear(args);
+  };
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(s.gate.gatePresent(), false);
+  assert.ok(s.journal.last((r) => r.action === 'gate-clear-retry'));
+  assert.ok(s.journal.last((r) => r.kind === 'operator-acknowledge' && r.action === 'reconcile-clear'));
 });

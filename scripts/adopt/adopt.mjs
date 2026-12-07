@@ -1514,8 +1514,8 @@ async function cmdUpdateRun(opts) {
     // is the trust boundary here (internal endpoint, explicit ack):
     // complete the promotion attestation, then retry login once.
     if (!opts.bootstrap || !isGatedLoginError(e.message)) throw e;
-    console.error(`Login gated (${e.message}); completing bootstrap promotion attestation via sidecar operator endpoint`);
-    if (!await confirm(opts, "Complete bootstrap promotion attestation (record promoted + fresh attestation)?"))
+    console.error(`Login gated (${e.message}); completing operator gate recovery via sidecar endpoint (bootstrap promotion attestation, or terminal-gate reconcile after a rollback)`);
+    if (!await confirm(opts, "Complete operator gate recovery (promotion attestation / terminal-gate reconcile + fresh attestation)?"))
       throw new Error("not confirmed");
     const rec = sidecarPost(container, "/operator/bootstrap-promoted", { acknowledge: true });
     if (rec.status >= 400 || rec.status === 0)
@@ -1534,6 +1534,8 @@ async function cmdUpdateRun(opts) {
       // recreate, health, rollback), then re-attest the terminal
       // operation on fresh evidence and retry login.
       if (!isGatedLoginError(e2.message)) throw e2;
+      if (rec.body.reconciledTerminalGate || !rec.body.candidateCommit)
+        throw new Error(`login still gated after terminal-gate reconcile; engine gate: ${JSON.stringify(rec.body.engineGate ?? null)}`);
       const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
       const decision = gatedRecoveryDecision({
         loginError: e2.message, headCommit: head,

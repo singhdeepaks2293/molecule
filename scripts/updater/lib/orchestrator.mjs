@@ -31,6 +31,19 @@ export function isHandoverComplete(h) {
   if (h.released === true && (h.runningNodes === 0 || h.runningNodes === undefined)) return true;
   return h.drained === true || h.ready === true || h.handoverComplete === true;
 }
+// Surface WHY health failed (live #35 e33781b: candidate rolled
+// back, GUI/journal only said generic failure; the failing layer
+// detail was in the health report nobody surfaced).
+export function healthFailureReason(report, httpOk = null) {
+  if (!report) return 'no health report (engine unreachable)';
+  if (report.error) return `health RPC error: ${report.error}`;
+  const failed = (report.layers || []).filter((l) => l.passed === false);
+  const parts = failed.map((l) => `${l.name}: ${l.detail || 'failed'}`);
+  if (report.passed === true && httpOk === false) {
+    parts.push('application: HTTP /health not answering ok');
+  }
+  return parts.length ? parts.join('; ') : 'health report not passed (no failing layer detail)';
+}
 export function handoverWaitReason(h) {
   if (!h) return 'no handover response';
   if (h.error) return `handover error: ${h.error}`;
@@ -473,11 +486,7 @@ export class UpdateOrchestrator {
         });
         await this.engine.recordOutcome(operationId, 'failed', this.opState, reason);
         this.journal.append('terminal', { operationId, outcome: 'failed', reason });
-        await this.gate.clearGate({
-          operationId, operationState: 'failed',
-          dbEvidenceProvider: () => this.dbEvidence(operationId),
-          healthEvidence: { oldEngineHealthy: true },
-        });
+        await this.clearGateTerminal(operationId, 'failed', { oldEngineHealthy: true });
         return { operationId, outcome: 'failed', reason };
       }
 
@@ -586,11 +595,7 @@ export class UpdateOrchestrator {
         deployedCommit, deployedImageId: deployed.imageId,
         healthEvidence: summarize(lastHealth),
       });
-      await this.gate.clearGate({
-        operationId, operationState: 'promoted',
-        dbEvidenceProvider: () => this.dbEvidence(operationId),
-        healthEvidence: summarize(lastHealth),
-      });
+      await this.clearGateTerminal(operationId, 'promoted', summarize(lastHealth));
       gateSet = false;
       // Aliases + retention clocks from final health pass.
       const finalAt = this.clock();
@@ -620,6 +625,21 @@ export class UpdateOrchestrator {
       // decision path. Between gate and candidate, restart previous
       // gated, record failed, clear gate after health.
       if (candidateStarted && backup) {
+        // A terminal journal record already exists (e.g. gate clear
+        // threw after rolled_back/promoted was recorded): never
+        // re-enter rollback against a terminal operation — that
+        // stops the healthy previous release and strands the gate.
+        // Operator terminal-gate reconcile is the exit.
+        const terminal = this.terminalJournalOutcome(operationId);
+        if (terminal) {
+          this.needsOperator = this.gate.gatePresent();
+          this.journal.observation('terminal-gate-reconcile-required', {
+            operationId, outcome: terminal.outcome, phase, error: e.message,
+            gatePresent: this.gate.gatePresent(),
+          });
+          return { operationId, outcome: terminal.outcome, reason: terminal.reason || e.message,
+            error: e.message, gatePresent: this.gate.gatePresent() };
+        }
         try {
           return await this.rollback({
             operationId, op, deployed, candidateImageId, backup,
@@ -636,10 +656,7 @@ export class UpdateOrchestrator {
             () => this.compose.upService()).catch(() => {});
           await this.engine.recordOutcome(operationId, 'failed', this.opState, e.message).catch(() => {});
           this.journal.append('terminal', { operationId, outcome: 'failed', reason: e.message, phase });
-          await this.gate.clearGate({
-            operationId, operationState: 'failed',
-            dbEvidenceProvider: () => this.dbEvidence(operationId),
-          });
+          await this.clearGateTerminal(operationId, 'failed');
         } catch (clearErr) {
           this.needsOperator = true;
           this.journal.observation('gate-clear-failed', { operationId, error: clearErr.message });
@@ -656,36 +673,70 @@ export class UpdateOrchestrator {
   async pollHealth(operationId, candidateCommit, deadline) {
     let gateObservedUnset = false;
     let report = null;
+    let httpOk = null;
     while (this.clock() <= deadline) {
       if (!this.gate.gatePresent()) gateObservedUnset = true;
       try {
         report = await this.engine.health(operationId, candidateCommit, this.opState);
         if (this.opState === 'migrating') this.opState = 'validating';
-        const httpOk = await this.fetchHealth().catch(() => false);
+        httpOk = await this.fetchHealth().catch(() => false);
         if (report.passed === true && httpOk) {
           return { passed: true, report, gateObservedUnset };
         }
-        if (report.passed === true && !httpOk) {
-          // Application-communication layer not yet answering: keep polling.
-        }
+        // passed-but-HTTP-down or layer failure: keep polling until
+        // deadline (startup may still be settling), reason retained.
       } catch (e) {
         report = { passed: false, error: e.message };
+        httpOk = null;
       }
       const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service).catch(() => null);
       if (container && container.State && container.State.Running === false &&
           container.State.Status === 'exited') {
-        return { passed: false, report, gateObservedUnset, reason: 'candidate container exited before health passed' };
+        return { passed: false, report, gateObservedUnset,
+          reason: `container exited before health passed; last health: ${healthFailureReason(report, httpOk)}` };
       }
       await this.sleep(this.cfg.pollMs);
     }
-    return { passed: false, report, gateObservedUnset, reason: 'health deadline expired' };
+    return { passed: false, report, gateObservedUnset,
+      reason: `health deadline expired; last health: ${healthFailureReason(report, httpOk)}` };
+  }
+
+  // Clear the gate after a conclusive terminal outcome, with one
+  // operator-reconcile retry: a clear that throws before removal
+  // (evidence/attestation) or after removal (gate absent, attestation
+  // still set) must not strand a healthy rolled-back deployment
+  // gated with sign-in refused (live #35 e33781b). The retry is the
+  // documented fresh two-phase clear, never a gate deletion.
+  async clearGateTerminal(operationId, operationState, healthEvidence = null) {
+    try {
+      return await this.gate.clearGate({
+        operationId, operationState,
+        dbEvidenceProvider: () => this.dbEvidence(operationId),
+        healthEvidence,
+      });
+    } catch (e) {
+      this.journal.observation('gate-clear-retry', {
+        operationId, operationState, error: e.message,
+      });
+      this.liveLog.push(`gate clear failed (${e.message}); retrying via operator reconcile-clear…`);
+      return this.gate.operatorReconcileClear({
+        acknowledge: true, operationId, operationState,
+        dbEvidenceProvider: () => this.dbEvidence(operationId),
+        healthEvidence,
+      });
+    }
   }
 
   // ---- Step 11: rollback ------------------------------------------
   async rollback({ operationId, op, deployed, candidateImageId, backup, lastHealth, gateObservedUnset, reason }) {
     const cfg = this.cfg;
     const manifest = op.manifest;
-    this.journal.observation('rollback-start', { operationId, reason });
+    this.liveLog.setStage('rolling_back');
+    this.liveLog.push(`candidate failed: ${reason}; rolling back to previous release…`);
+    this.journal.observation('rollback-start', {
+      operationId, reason, lastHealth: summarize(lastHealth),
+      logTail: this.liveLog.snapshot().lines,
+    });
     await this.setStage(operationId, 'rolling_back', { tolerantOrder: true }).catch(() => {});
     await this.act('compose-stop-candidate', operationId, {}, () => this.compose.stopService(30));
     await this.confirmAppExited(operationId);
@@ -786,11 +837,13 @@ export class UpdateOrchestrator {
       const deadline = new Date(this.clock().getTime() + 120000);
       const health = await this.pollHealth(operationId, deployed.commit, deadline);
       if (!health.passed) {
+        const recoveryReason = `candidate failed: ${reason}; previous release failed health after rollback: ${health.reason}`;
+        this.liveLog.push(`rollback recovery: ${recoveryReason}; gate stays set, operator reconcile required`);
         await this.engine.recordOutcome(operationId, 'recovery', this.opState,
-          `previous release failed health after rollback: ${health.reason}`).catch(() => {});
-        this.journal.append('terminal', { operationId, outcome: 'recovery', reason: health.reason });
+          recoveryReason).catch(() => {});
+        this.journal.append('terminal', { operationId, outcome: 'recovery', decision, reason: recoveryReason });
         this.needsOperator = true;
-        return { operationId, outcome: 'recovery', decision, reason: health.reason };
+        return { operationId, outcome: 'recovery', decision, reason: recoveryReason };
       }
       if (decision === 'restore_backup_then_restart_previous') {
         await this.reconstructFromJournal(operationId, backup);
@@ -798,15 +851,42 @@ export class UpdateOrchestrator {
       await this.engine.recordOutcome(operationId, 'rolled_back', this.opState, reason);
       this.opState = 'rolled_back';
       this.journal.append('terminal', { operationId, outcome: 'rolled_back', decision, reason });
-      await this.gate.clearGate({
-        operationId, operationState: 'rolled_back',
-        dbEvidenceProvider: () => this.dbEvidence(operationId),
-        healthEvidence: summarize(health.report),
-      });
-      return { operationId, outcome: 'rolled_back', decision };
+      await this.clearGateTerminal(operationId, 'rolled_back', summarize(health.report));
+      this.liveLog.push('rolled back; gate cleared, restarting previous release ungated…');
+      // Previous was started MOLECULE_START_MAINTENANCE=1 for the
+      // gated health check. Promotion clears that env + recreates;
+      // rollback must too, or the next restart (and the running
+      // engine's maintenance flag) refuses sign-in despite the
+      // cleared gate. Best-effort after gate clear: failure is
+      // journaled/surfaced, never re-gates a terminal rollback.
+      let ungatedRestart = { ok: true };
+      try {
+        await this.act('env-clear-maintenance-rollback', operationId, {}, async () =>
+          updateEnvCas(envFilePath(cfg), { MOLECULE_START_MAINTENANCE: '0' },
+            { journal: this.journal, operationId }));
+        await this.act('compose-recreate-previous-ungated', operationId, {},
+          () => this.compose.upService());
+        const ungatedDeadline = new Date(this.clock().getTime() + 120000);
+        const ungatedHealth = await this.pollHealth(operationId, deployed.commit, ungatedDeadline);
+        if (!ungatedHealth.passed) {
+          ungatedRestart = { ok: false, reason: ungatedHealth.reason };
+          this.journal.observation('rollback-ungated-restart-unhealthy', {
+            operationId, reason: ungatedHealth.reason,
+          });
+          this.liveLog.push(`previous release ungated restart unhealthy: ${ungatedHealth.reason}`);
+        }
+      } catch (e) {
+        ungatedRestart = { ok: false, reason: e.message };
+        this.journal.observation('rollback-ungated-restart-failed', {
+          operationId, error: e.message,
+        });
+        this.liveLog.push(`previous release ungated restart failed: ${e.message}`);
+      }
+      return { operationId, outcome: 'rolled_back', decision, reason, ungatedRestart };
     }
 
     // recovery: gate stays set, DB intact, operator required.
+    this.liveLog.push(`rollback decision recovery (${decision}): ${reason}; gate stays set, operator reconcile required`);
     await this.engine.recordOutcome(operationId, 'recovery', this.opState, reason).catch(() => {});
     this.journal.append('terminal', { operationId, outcome: 'recovery', decision, reason });
     this.needsOperator = true;

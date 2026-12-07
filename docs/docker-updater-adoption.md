@@ -414,3 +414,17 @@ adapter-era previous image with engine ownership restored); the
 terminal operation is re-attested on fresh DB evidence
 (`reattestOnly`) and login retried. Subsequent updates use the UI
 button normally.
+
+If a GUI update rolls back but sign-in stays gated with the gate
+file present (consistent-gated terminal operation — live
+2026-12-07 `e33781b`), do **not** delete the gate file. Rebuild +
+recreate the updater from current main, then re-run
+`update-run --bootstrap` (or `--bootstrap --reattest-deployed`):
+gated login triggers the sidecar terminal-gate reconcile
+(`/operator/reconcile-terminal-gate`), which verifies fresh DB
+evidence + journal terminal + running previous-release commit,
+runs the fresh two-phase gate clear (a DB `recovery` state clears
+only with that running-release proof, attesting `recovery` as the
+DB shows), resets `MOLECULE_START_MAINTENANCE=0`, recreates the
+app ungated, and login is retried. A non-terminal operation with
+no conclusive journal terminal is refused — the gate stays set.

@@ -188,3 +188,98 @@ test('statusReport: deployed truth + execute failure + repo advance failure surf
   assert.match(r.lastExecuteFailure.error, /manifest\.previousCommit/);
   assert.match(r.repoAdvanceFailure.error, /checkout denied/);
 });
+
+test('reconcileTerminalGate clears gate-present rolled_back, resets env, recreates', async () => {
+  const { reconcileTerminalGate } = await import('../sidecar.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'term-gate-'));
+  fs.writeFileSync(path.join(dir, '.env'), 'MOLECULE_IMAGE=molecule-web:cand12345678\nMOLECULE_START_MAINTENANCE=1\n');
+  const calls = [];
+  const sc = {
+    journalError: null, needsOperator: true,
+    cfg: { projectDirectory: dir },
+    journal: { records: [
+      { kind: 'terminal', operationId: 'op1', outcome: 'rolled_back', reason: 'health deadline expired; last health: gate: gated-inconsistent' },
+    ], append: (kind, rec) => calls.push(['journal', kind, rec]),
+      intent: (a, rec) => ({ seq: 1, action: a, ...rec }),
+      outcome: (a, rec) => calls.push(['outcome', a, rec]),
+      observation: (a, rec) => calls.push(['obs', a, rec]) },
+    gate: {
+      gatePresent: () => true,
+      readAttestation: () => ({ attestationSeq: 9, gateState: 'set', operationId: 'op1' }),
+      operatorReconcileClear: async (a) => { calls.push(['clear', a]); return { attestationB: { attestationSeq: 11 } }; },
+    },
+    engine: {
+      status: async () => ({
+        operation: { operationId: 'op1', state: 'rolled_back', candidateCommit: 'cand1234567890' },
+        deployment: { commit: 'prev1234567890', gate: { decision: 'normal', gated: false, gatePresent: false, reasons: [] } },
+      }),
+    },
+    orchestrator: { runningOperationId: null, needsOperator: true,
+      latestDeployedCommit: () => 'prev1234567890',
+      dbEvidence: async () => ({ operationId: 'op1', operationState: 'rolled_back', operationTerminal: true }) },
+    compose: { upService: async () => calls.push(['up']) },
+  };
+  const res = await reconcileTerminalGate(sc, { acknowledge: true });
+  assert.equal(res.cleared, true);
+  assert.equal(res.operationState, 'rolled_back');
+  assert.match(res.reason, /gate: gated-inconsistent/);
+  assert.equal(res.attestationSeq, 11);
+  const clear = calls.find((c) => c[0] === 'clear')[1];
+  assert.equal(clear.allowRecoveryState, false);
+  assert.equal(res.ungatedRestart.ok, true, JSON.stringify(res.ungatedRestart));
+  const env = fs.readFileSync(path.join(dir, '.env'), 'utf8');
+  assert.match(env, /MOLECULE_START_MAINTENANCE=0/);
+  assert.match(env, /MOLECULE_IMAGE=molecule-web:prev12345678/);
+  assert.ok(calls.some((c) => c[0] === 'up'));
+  assert.equal(sc.needsOperator, false);
+});
+
+test('reconcileTerminalGate recovery state clears only with running deployed proof', async () => {
+  const { reconcileTerminalGate } = await import('../sidecar.mjs');
+  const mk = (runningCommit) => {
+    const calls = [];
+    return { calls, sc: {
+      journalError: null, needsOperator: true, cfg: {},
+      journal: { records: [
+        { kind: 'terminal', operationId: 'op1', outcome: 'recovery', reason: 'previous health failed' },
+      ], append: () => {}, observation: () => {} },
+      gate: { gatePresent: () => true,
+        readAttestation: () => ({ attestationSeq: 9, gateState: 'set', operationId: 'op1' }),
+        operatorReconcileClear: async (a) => { calls.push(a); return { attestationB: { attestationSeq: 12 } }; } },
+      engine: { status: async () => ({
+        operation: { operationId: 'op1', state: 'recovery', candidateCommit: 'cand1234567890' },
+        deployment: { commit: runningCommit },
+      }) },
+      orchestrator: { runningOperationId: null, latestDeployedCommit: () => 'prev1234567890',
+        dbEvidence: async () => ({}) },
+    } };
+  };
+  const ok = mk('prev1234567890');
+  const res = await reconcileTerminalGate(ok.sc, { acknowledge: true });
+  assert.equal(res.operationState, 'recovery');
+  assert.equal(ok.calls[0].allowRecoveryState, true);
+  const bad = mk('cand1234567890');
+  await assert.rejects(reconcileTerminalGate(bad.sc, { acknowledge: true }), /running deployment commit/);
+});
+
+test('reconcileTerminalGate refuses non-terminal without journal terminal; bootstrap delegates gate-present', async () => {
+  const { reconcileTerminalGate, bootstrapPromoted } = await import('../sidecar.mjs');
+  const sc = {
+    journalError: null, cfg: {},
+    journal: { records: [], append: () => {}, observation: () => {} },
+    gate: { gatePresent: () => true,
+      readAttestation: () => ({ attestationSeq: 9, gateState: 'set', operationId: 'op1' }),
+      operatorReconcileClear: async () => { throw new Error('must not clear'); } },
+    engine: { status: async () => ({
+      operation: { operationId: 'op1', state: 'validating', candidateCommit: 'cand1234567890' },
+      deployment: { commit: 'cand1234567890' },
+    }) },
+    orchestrator: { runningOperationId: null, latestDeployedCommit: () => 'prev1234567890',
+      dbEvidence: async () => ({}) },
+  };
+  await assert.rejects(reconcileTerminalGate(sc, { acknowledge: true }), /non-terminal/);
+  await assert.rejects(bootstrapPromoted(sc, { acknowledge: true }), /non-terminal/);
+});
