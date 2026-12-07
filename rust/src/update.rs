@@ -553,32 +553,71 @@ pub fn get_latest_operation(
     .map_err(ApiError::from)
 }
 
+/// How long a pre-building operation (requested/fetching/
+/// verifying) may sit untouched before a fresh prepare may
+/// supersede it. An accepted operation claims `building` within
+/// seconds (sidecar acceptRun), and a prepared operation the
+/// Admin is about to confirm is minutes old at most; anything
+/// younger than this may be running or about to run and must
+/// never be duplicated or cancelled by a second check/prepare
+/// (live 2026-12-07: duplicate verifying operation created
+/// during a running build became the latest row, the promotion
+/// attestation bound the running operation, and the mismatch
+/// gated sign-in / failed candidate health). Two hours is far
+/// beyond any build; an abandoned prepare older than that is
+/// stale and supersedeable.
+pub const PREBUILDING_STALE_AFTER_SECS: i64 = 2 * 60 * 60;
+
+/// Whether a pre-building operation is stale enough to supersede:
+/// untouched for longer than `PREBUILDING_STALE_AFTER_SECS`.
+/// An unparseable timestamp is never stale (fail closed).
+pub fn prebuilding_is_stale(op: &UpdateOperation, now_unix: i64) -> bool {
+    if !matches!(op.state.as_str(), "requested" | "fetching" | "verifying") {
+        return false;
+    }
+    match chrono::DateTime::parse_from_rfc3339(&op.updated_at) {
+        Ok(t) => now_unix - t.timestamp() > PREBUILDING_STALE_AFTER_SECS,
+        Err(_) => false,
+    }
+}
+
 /// Supersede stale pre-building operations: when a fresh
 /// `update.prepare` succeeds (or finds the deployment already up
 /// to date), every OTHER operation still in
-/// requested/fetching/verifying is cancelled — its candidate may
-/// no longer be origin's head, and leaving it `verifying` lets a
-/// later trigger reuse it (live 2026-12-07: stale 567acc3
-/// operation reused after origin moved to 9e24004). Operations at
-/// building or beyond are an update actually in flight and are
-/// never touched. Returns the superseded operation ids.
+/// requested/fetching/verifying AND stale (untouched for over
+/// `PREBUILDING_STALE_AFTER_SECS`) is cancelled — its candidate
+/// may no longer be origin's head, and leaving it `verifying`
+/// lets a later trigger reuse it (live 2026-12-07: stale 567acc3
+/// operation reused after origin moved to 9e24004). A FRESH
+/// pre-building operation is never cancelled here: it may be
+/// accepted/running (the duplicate-operation live failure), and
+/// `prepare` refuses instead of creating a second operation
+/// beside it. Operations at building or beyond are an update
+/// actually in flight and are never touched. Returns the
+/// superseded operation ids.
 pub fn supersede_stale_operations(
     conn: &rusqlite::Connection,
     keep_operation_id: &str,
 ) -> Result<Vec<String>, ApiError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT operation_id FROM update_operations \
+        .prepare(&format!(
+            "SELECT {OPERATION_COLS} FROM update_operations \
              WHERE operation_id != ?1 AND state IN ('requested', 'fetching', 'verifying') \
-             ORDER BY created_at ASC, rowid ASC",
-        )
+             ORDER BY created_at ASC, rowid ASC"
+        ))
         .map_err(ApiError::from)?;
-    let ids: Vec<String> = stmt
-        .query_map(params![keep_operation_id], |row| row.get(0))
+    let ops: Vec<UpdateOperation> = stmt
+        .query_map(params![keep_operation_id], row_to_operation)
         .map_err(ApiError::from)?
         .collect::<Result<_, _>>()
         .map_err(ApiError::from)?;
     drop(stmt);
+    let now_unix = chrono::Utc::now().timestamp();
+    let ids: Vec<String> = ops
+        .into_iter()
+        .filter(|op| prebuilding_is_stale(op, now_unix))
+        .map(|op| op.operation_id)
+        .collect();
     let reason = format!("superseded by update operation {keep_operation_id}");
     for id in &ids {
         transition_operation(conn, id, "cancelled", Some(&reason))?;
@@ -590,8 +629,10 @@ pub fn supersede_stale_operations(
 /// in flight (building or later). `update.check`/`update.prepare`
 /// must refuse while one exists — a second candidate must never be
 /// prepared (or advertised) over the top of a running update.
-/// Pre-building states (requested/fetching/verifying) do not block:
-/// prepare reuses or supersedes them.
+/// Fresh pre-building states (requested/fetching/verifying) block
+/// `prepare` from creating a second operation too: it reuses an
+/// exact-match verifying operation or refuses; only a stale
+/// pre-building operation may be superseded.
 pub fn is_beyond_verifying(state: &str) -> bool {
     matches!(
         state,
@@ -627,6 +668,60 @@ pub fn refuse_if_update_in_flight(
             crate::error::ErrorCode::Conflict,
             format!(
                 "{method} refused: update operation '{}' is already in flight (state '{}'); wait for it to reach a terminal state",
+                op.operation_id, op.state
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The oldest non-terminal operation that must not be duplicated:
+/// anything beyond `verifying` (any age — actually in flight), or
+/// a fresh pre-building operation (may be accepted/running or
+/// about to be confirmed). `exclude_operation_id` is the exact
+/// reusable verifying operation a prepare is about to reuse.
+/// Stale pre-building operations do not block; prepare supersedes
+/// them. Terminal operations never block.
+pub fn fresh_nonterminal_operation(
+    conn: &rusqlite::Connection,
+    exclude_operation_id: Option<&str>,
+) -> Result<Option<UpdateOperation>, ApiError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {OPERATION_COLS} FROM update_operations \
+             WHERE state IN ('requested', 'fetching', 'verifying', 'building', \
+             'preflight', 'maintenance', 'migrating', 'validating', 'rolling_back') \
+             ORDER BY created_at ASC, rowid ASC"
+        ))
+        .map_err(ApiError::from)?;
+    let ops: Vec<UpdateOperation> = stmt
+        .query_map([], row_to_operation)
+        .map_err(ApiError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(ApiError::from)?;
+    let now_unix = chrono::Utc::now().timestamp();
+    Ok(ops.into_iter().find(|op| {
+        Some(op.operation_id.as_str()) != exclude_operation_id
+            && !prebuilding_is_stale(op, now_unix)
+    }))
+}
+
+/// Refuse `method` while a fresh non-terminal operation exists
+/// (other than `exclude_operation_id`, the reusable operation
+/// being reused). No new operation row is created and the
+/// existing operation is left untouched — a duplicate row beside
+/// a running update becomes the latest operation and breaks the
+/// attestation/latest-operation binding (live 2026-12-07).
+pub fn refuse_if_fresh_nonterminal(
+    conn: &rusqlite::Connection,
+    method: &str,
+    exclude_operation_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(op) = fresh_nonterminal_operation(conn, exclude_operation_id)? {
+        return Err(ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            format!(
+                "{method} refused: update operation '{}' is already {} — an update is prepared or running; wait for it to reach a terminal state instead of preparing a second operation",
                 op.operation_id, op.state
             ),
         ));
@@ -2121,10 +2216,15 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 /// flight beyond `verifying`. The candidate is fetched before a
 /// row is created so an existing `verifying` operation for the
 /// exact same candidate + previous commit is reused instead of
-/// duplicated; a non-matching pre-building operation is
-/// superseded by the fresh one. A fetch/verify failure still
-/// records a durable `failed` operation (the attempt is
-/// auditable, never silent). Returns the operation + the release
+/// duplicated. Any OTHER fresh non-terminal operation refuses
+/// the prepare outright — no second row is created beside a
+/// prepared/running update (live 2026-12-07 duplicate verifying
+/// operation during a build); only a stale pre-building
+/// operation (untouched >2h) may be superseded by a fresh one.
+/// A fetch/verify failure still records a durable `failed`
+/// operation (the attempt is auditable, never silent) unless a
+/// fresh non-terminal operation exists, beside which no row is
+/// created at all. Returns the operation + the release
 /// manifest. Does NOT build the candidate (the supervisor builds
 /// in `staged`) and does NOT touch the running release.
 pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -2166,7 +2266,14 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         Ok(v) => v,
         Err(e) => {
             // The failed attempt is durable even though no row
-            // existed during the fetch.
+            // existed during the fetch — unless a fresh
+            // non-terminal operation exists: creating any row
+            // beside a prepared/running update makes it the
+            // latest operation and breaks the attestation
+            // binding, so the error is returned row-less.
+            if fresh_nonterminal_operation(&engine.conn, None)?.is_some() {
+                return Err(e);
+            }
             if let Ok(id) = create_operation(
                 &engine.conn,
                 &actor,
@@ -2183,6 +2290,10 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     // An update may have moved beyond verifying during the fetch.
     refuse_if_update_in_flight(&engine.conn, "update.prepare")?;
     if candidate == current {
+        // Up to date, but a fresh prepared/running operation must
+        // not gain a duplicate cancelled row beside it (nor be
+        // superseded): refuse and leave it untouched.
+        refuse_if_fresh_nonterminal(&engine.conn, "update.prepare", None)?;
         // No update: record the no-op as cancelled rather than
         // leaving a dangling row.
         let operation_id = create_operation(
@@ -2215,17 +2326,29 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     // after a refused approval) instead of duplicating it. The
     // fast-forward and clean-tree checks are re-run: a candidate
     // that is no longer a fast-forward is not reused (the fresh
-    // path below refuses it and supersedes the stale row), and a
-    // dirty tree refuses now but leaves the operation reusable
-    // once the tree is clean.
-    if let Some(existing) = reusable_verifying_operation(
+    // path below refuses it), and a dirty tree refuses now but
+    // leaves the operation reusable once the tree is clean.
+    // Any other fresh non-terminal operation — a non-matching
+    // verifying row (e.g. stale previousCommit), a requested/
+    // fetching row, or anything beyond verifying — refuses the
+    // prepare: no second operation is created beside a
+    // prepared/running update, and the existing one is never
+    // supersede-cancelled while fresh. Only stale pre-building
+    // rows fall through to the fresh path, which supersedes them.
+    let reusable = reusable_verifying_operation(
         &engine.conn,
         &candidate,
         &current,
         tag,
         &remote_url,
         engine.schema_version,
-    )? {
+    )?;
+    refuse_if_fresh_nonterminal(
+        &engine.conn,
+        "update.prepare",
+        reusable.as_ref().map(|op| op.operation_id.as_str()),
+    )?;
+    if let Some(existing) = reusable {
         match is_fast_forward(&repo_dir, &current, &candidate) {
             Ok(true) => {
                 match is_clean_tree(&repo_dir) {
@@ -2262,7 +2385,15 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                     "supersededOperationIds": superseded,
                 }));
             }
-            Ok(false) => {}
+            // No longer a fast-forward: refuse without creating a
+            // second row beside the existing verifying operation
+            // (it is superseded only once stale, by a later
+            // prepare).
+            Ok(false) => {
+                return Err(ApiError::denied(format!(
+                    "Candidate {candidate} is not a fast-forward descendant of {current} (history rewritten or force-pushed) — refusing"
+                )));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -3197,6 +3328,18 @@ mod tests {
         };
         let stale_verifying = mk("verifying");
         let stale_requested = mk("requested");
+        // Only pre-building rows untouched for over the stale
+        // threshold may be superseded; backdate these two.
+        let old = (chrono::Utc::now()
+            - chrono::Duration::seconds(PREBUILDING_STALE_AFTER_SECS + 60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for id in [&stale_verifying, &stale_requested] {
+            conn.execute(
+                "UPDATE update_operations SET updated_at = ?1 WHERE operation_id = ?2",
+                params![old, id],
+            )
+            .unwrap();
+        }
         let in_flight = mk("building");
         let terminal = mk("failed");
         let keep = mk("verifying");
@@ -3652,6 +3795,72 @@ mod tests {
         }
         // The in-flight operation is untouched by the refusal.
         assert_eq!(get_operation(&conn, &building).unwrap().state, "building");
+    }
+
+    #[test]
+    fn fresh_nonterminal_blocks_duplicate_prepare_until_stale_or_terminal() {
+        // Live 2026-12-07: a duplicate verifying operation created
+        // during a running build became the latest row and broke
+        // the attestation binding. Prepare must reuse an exact
+        // verifying operation or refuse — never create a second
+        // row beside a fresh non-terminal one, and never
+        // supersede-cancel a fresh one.
+        let conn = operations_conn();
+        let verifying =
+            create_operation(&conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &verifying, "verifying");
+        // Fresh verifying blocks a duplicate prepare...
+        let err = refuse_if_fresh_nonterminal(&conn, "update.prepare", None).unwrap_err();
+        assert!(err.message.contains(&verifying), "{}", err.message);
+        assert!(err.message.contains("verifying"), "{}", err.message);
+        // ...unless it is the exact operation being reused.
+        assert!(refuse_if_fresh_nonterminal(&conn, "update.prepare", Some(&verifying)).is_ok());
+        // A fresh verifying row is never supersede-cancelled.
+        let keep = create_operation(&conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &keep, "verifying");
+        assert!(supersede_stale_operations(&conn, &keep).unwrap().is_empty());
+        assert_eq!(get_operation(&conn, &verifying).unwrap().state, "verifying");
+        // Once stale (untouched > threshold) it no longer blocks
+        // and may be superseded.
+        let old = (chrono::Utc::now()
+            - chrono::Duration::seconds(PREBUILDING_STALE_AFTER_SECS + 60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE update_operations SET updated_at = ?1 WHERE operation_id = ?2",
+            params![old, verifying],
+        )
+        .unwrap();
+        assert!(prebuilding_is_stale(
+            &get_operation(&conn, &verifying).unwrap(),
+            chrono::Utc::now().timestamp()
+        ));
+        assert_eq!(
+            fresh_nonterminal_operation(&conn, None)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            keep
+        );
+        assert_eq!(
+            supersede_stale_operations(&conn, &keep).unwrap(),
+            vec![verifying.clone()]
+        );
+        assert_eq!(get_operation(&conn, &verifying).unwrap().state, "cancelled");
+        // Beyond verifying blocks at any age, even backdated.
+        transition_operation(&conn, &keep, "building", None).unwrap();
+        conn.execute(
+            "UPDATE update_operations SET updated_at = ?1 WHERE operation_id = ?2",
+            params![old, keep],
+        )
+        .unwrap();
+        assert!(!prebuilding_is_stale(
+            &get_operation(&conn, &keep).unwrap(),
+            chrono::Utc::now().timestamp()
+        ));
+        assert!(refuse_if_fresh_nonterminal(&conn, "update.prepare", None).is_err());
+        // Terminal operations never block.
+        transition_operation(&conn, &keep, "failed", Some("done")).unwrap();
+        assert!(refuse_if_fresh_nonterminal(&conn, "update.prepare", None).is_ok());
     }
 
     #[test]

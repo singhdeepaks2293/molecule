@@ -205,6 +205,11 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const [updater, setUpdater] = useState<UpdaterStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
+  // Until the first status load lands, `running` is unknown —
+  // a page refresh during a build must not offer Check/Update
+  // (a check+prepare then creates a duplicate operation beside
+  // the running one; live 2026-12-07).
+  const [statusLoaded, setStatusLoaded] = useState(false);
   const [trackedOpId, setTrackedOpId] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [needsReconfirm, setNeedsReconfirm] = useState(false);
@@ -385,6 +390,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         // During the container swap the API is briefly unreachable:
         // that is an expected stage, not an error.
         setReconnecting(runningRef.current && !reachable);
+        setStatusLoaded(true);
         return { op, updater: updaterData };
       })();
       loadInFlightRef.current = promise;
@@ -481,6 +487,26 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
       return;
     }
     checkingRef.current = true;
+    // Re-read status before check+prepare: an update may have
+    // started in another tab (or this page was refreshed during
+    // a build and `running` has not caught up). Preparing beside
+    // a running operation creates a duplicate that breaks the
+    // attestation binding — adopt the running operation instead.
+    // A fresh non-terminal operation past `verifying`, or a
+    // sidecar runningOperationId, means running; a plain
+    // `verifying` row is a prepared candidate check+prepare
+    // reuses exactly, so it does not block.
+    const fresh = await loadStatus({ force: true });
+    const freshRunningId =
+      fresh.updater?.runningOperationId ??
+      (fresh.op && !TERMINAL_STATES.has(fresh.op.state) && fresh.op.state !== "verifying"
+        ? fresh.op.operationId
+        : null);
+    if (freshRunningId) {
+      checkingRef.current = false;
+      await adoptRunning(freshRunningId, freshRunningId === preparedRef.current);
+      return;
+    }
     hasCheckedRef.current = true;
     setChecking(true);
     setError(null);
@@ -507,6 +533,21 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         const prep = await getApi().updatePrepare();
         if (!prep.ok) {
           if (isTimeoutish(prep.error) && (await adoptLatestVerifying())) return;
+          if (prep.error.code === "CONFLICT") {
+            // A prepared/running operation already exists (the
+            // engine refused a duplicate): adopt it, never retry
+            // prepare beside it.
+            const freshStatus = await loadStatus({ force: true });
+            const runningId =
+              freshStatus.updater?.runningOperationId ??
+              (freshStatus.op && !TERMINAL_STATES.has(freshStatus.op.state)
+                ? freshStatus.op.operationId
+                : null);
+            if (runningId) {
+              await adoptRunning(runningId, runningId === preparedRef.current);
+              return;
+            }
+          }
           setError(prep.error.message);
         } else if (prep.data.available) {
           setManifest(prep.data.manifest);
@@ -774,7 +815,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         )}
       </dl>
       <div className="login-actions" style={{ marginTop: 12 }}>
-        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || checking || updating || running} onClick={() => void handleCheck()}>
+        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || !statusLoaded || checking || updating || running} onClick={() => void handleCheck()}>
           Check for updates
         </Button>
         <Button variant="ghost" type="button" disabled={checking || updating} onClick={() => void loadStatus({ force: true })}>
@@ -910,7 +951,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
               variant="primary"
               type="button"
               loading={updating}
-              disabled={!canUpdate || updating || checking || running || updaterUnavailable || previousMismatch}
+              disabled={!canUpdate || !statusLoaded || updating || checking || running || updaterUnavailable || previousMismatch}
               onClick={() => void handleUpdateNow()}
             >
               {running
