@@ -1128,6 +1128,27 @@ export function operationFromStatus(data) {
   if (!op || !op.operationId) return null;
   return { operationId: op.operationId, candidateCommit: op.candidateCommit || op.manifest?.commit || null, state: op.state || null };
 }
+// update-run must check FIRST and never reuse a stale verifying
+// operation (live 2026-12-07: operation candidate 567acc3 reused
+// after origin/checkout moved to 9e24004; bootstrap then refused
+// checkout != candidate, and a UI check alone had not superseded
+// it). Pure decision: reuse only a verifying operation whose
+// candidate exactly matches the fresh check candidate; otherwise
+// prepare a new operation (engine supersedes the stale one).
+export function decideUpdateRun(check, existingOp) {
+  if (!check || check.checked === false)
+    return { action: "error", reason: check?.reason || "update.check did not complete" };
+  const candidateCommit = check.candidateCommit || null;
+  if (!check.available || !candidateCommit)
+    return { action: "none", candidateCommit, currentCommit: check.currentCommit || null };
+  if (existingOp?.state === "verifying" && existingOp.candidateCommit === candidateCommit)
+    return { action: "reuse", candidateCommit, operation: existingOp };
+  return {
+    action: "prepare",
+    candidateCommit,
+    staleOperation: existingOp?.state === "verifying" ? existingOp : null,
+  };
+}
 export function sidecarExecArgs(container, path) {
   // Node one-liner inside updater: reads JSON payload from stdin,
   // POSTs to sidecar localhost:8791, prints status+body. Token in

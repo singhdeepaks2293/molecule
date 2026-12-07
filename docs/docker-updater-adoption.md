@@ -362,8 +362,12 @@ logged; or `MOLECULE_ADMIN_USER`/`MOLECULE_ADMIN_PASSWORD` env):
     node scripts/adopt/adopt.mjs update-run --project-dir /home/end/molecule \
       --web-url http://127.0.0.1:7689
 
-It logs in as Admin, verifies `update:admin`, takes the verifying
-operation, and posts sidecar `/approval` (live session token via
+It logs in as Admin, verifies `update:admin`, runs `update.check`
+first, and reuses a verifying operation only when its candidate
+exactly matches the fresh check candidate — otherwise it prepares
+a new operation, superseding the stale one (the engine cancels
+older requested/fetching/verifying operations on a successful
+prepare; a UI check is not required first). It then posts sidecar `/approval` (live session token via
 `docker exec` stdin; sidecar has no published port) then `/run`,
 polling status. If the pre-adapter engine cannot be witnessed (no
 `/rpc/engine.sock`/nonce echo), re-run with `--bootstrap`: documented

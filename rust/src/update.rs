@@ -553,6 +553,39 @@ pub fn get_latest_operation(
     .map_err(ApiError::from)
 }
 
+/// Supersede stale pre-building operations: when a fresh
+/// `update.prepare` succeeds (or finds the deployment already up
+/// to date), every OTHER operation still in
+/// requested/fetching/verifying is cancelled — its candidate may
+/// no longer be origin's head, and leaving it `verifying` lets a
+/// later trigger reuse it (live 2026-12-07: stale 567acc3
+/// operation reused after origin moved to 9e24004). Operations at
+/// building or beyond are an update actually in flight and are
+/// never touched. Returns the superseded operation ids.
+pub fn supersede_stale_operations(
+    conn: &rusqlite::Connection,
+    keep_operation_id: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT operation_id FROM update_operations \
+             WHERE operation_id != ?1 AND state IN ('requested', 'fetching', 'verifying') \
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(ApiError::from)?;
+    let ids: Vec<String> = stmt
+        .query_map(params![keep_operation_id], |row| row.get(0))
+        .map_err(ApiError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(ApiError::from)?;
+    drop(stmt);
+    let reason = format!("superseded by update operation {keep_operation_id}");
+    for id in &ids {
+        transition_operation(conn, id, "cancelled", Some(&reason))?;
+    }
+    Ok(ids)
+}
+
 /// Move an operation to a new state, enforcing the state machine.
 /// Also refreshes `updated_at`. Returns the updated row.
 pub fn transition_operation(
@@ -1874,10 +1907,13 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "cancelled",
             Some("already up to date"),
         );
+        // Up to date: any older verifying operation is stale.
+        let superseded = supersede_stale_operations(&engine.conn, &operation_id)?;
         return Ok(json!({
             "available": false,
             "currentCommit": current,
             "candidateCommit": candidate,
+            "supersededOperationIds": superseded,
             "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
         }));
     }
@@ -1955,6 +1991,9 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     };
     set_operation_result(&engine.conn, &operation_id, "verification", &verification)?;
     set_operation_manifest(&engine.conn, &operation_id, &manifest)?;
+    // The fresh candidate wins: cancel older pre-building
+    // operations so no trigger can reuse a stale candidate.
+    let superseded = supersede_stale_operations(&engine.conn, &operation_id)?;
     let _ = engine.audit(
         &actor,
         "update.prepare",
@@ -1970,6 +2009,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
         "manifest": manifest,
         "changedPaths": paths,
+        "supersededOperationIds": superseded,
     }))
 }
 
@@ -2690,6 +2730,63 @@ mod tests {
         git(&d, &["add", "."]);
         git(&d, &["commit", "-m", "initial"]);
         d
+    }
+
+    #[test]
+    fn supersede_cancels_stale_prebuilding_only() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE update_operations (operation_id TEXT PRIMARY KEY, state TEXT NOT NULL, \
+             requested_by TEXT NOT NULL, requested_at TEXT NOT NULL, remote_url TEXT NOT NULL, \
+             branch TEXT NOT NULL, previous_commit TEXT, candidate_commit TEXT, tag TEXT, \
+             verification_result TEXT, build_result TEXT, preflight_result TEXT, \
+             migration_result TEXT, handover_result TEXT, health_result TEXT, \
+             activation_result TEXT, failure_reason TEXT, manifest_json TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let mk = |state: &str| {
+            let id = create_operation(&conn, "admin", "https://example.invalid/r", "main", None)
+                .unwrap();
+            // Walk forward one legal step at a time to the target.
+            let path: &[&str] = match state {
+                "requested" => &[],
+                "verifying" => &["fetching", "verifying"],
+                "building" => &["fetching", "verifying", "building"],
+                "failed" => &["failed"],
+                _ => unreachable!(),
+            };
+            for s in path {
+                transition_operation(&conn, &id, s, None).unwrap();
+            }
+            id
+        };
+        let stale_verifying = mk("verifying");
+        let stale_requested = mk("requested");
+        let in_flight = mk("building");
+        let terminal = mk("failed");
+        let keep = mk("verifying");
+        let superseded = supersede_stale_operations(&conn, &keep).unwrap();
+        assert_eq!(
+            superseded,
+            vec![stale_verifying.clone(), stale_requested.clone()]
+        );
+        assert_eq!(
+            get_operation(&conn, &stale_verifying).unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(
+            get_operation(&conn, &stale_requested).unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(get_operation(&conn, &in_flight).unwrap().state, "building");
+        assert_eq!(get_operation(&conn, &terminal).unwrap().state, "failed");
+        assert_eq!(get_operation(&conn, &keep).unwrap().state, "verifying");
+        assert!(get_operation(&conn, &stale_verifying)
+            .unwrap()
+            .failure_reason
+            .unwrap()
+            .contains(&keep));
     }
 
     #[test]

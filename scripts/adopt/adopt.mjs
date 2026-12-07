@@ -54,7 +54,7 @@ import {
   privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
   sentinelAssessment, sessionFromLogin, sha256Hex, sidecarExecArgs,
   bootstrapComposeEnv, bootstrapUpArgs,
-  isBootstrapWitnessFailure, operationFromStatus, transformCompose, unwrapRpc,
+  decideUpdateRun, isBootstrapWitnessFailure, operationFromStatus, transformCompose, unwrapRpc,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
 
@@ -1497,12 +1497,28 @@ async function cmdUpdateRun(opts) {
   if (!(me.permissions || []).includes("update:admin"))
     throw new Error(`user ${me.username} lacks update:admin; refusing`);
   console.log(`Admin verified: ${me.username} (update:admin)`);
-  let op = operationFromStatus(await webRpc(webUrl, "update.status", { sessionId }));
-  if (!op || op.state !== "verifying" || !op.candidateCommit) {
-    const check = await webRpc(webUrl, "update.check", { sessionId });
-    if (!check.available) { printJson({ available: false, ...check }); return; }
+  // Check FIRST: a verifying operation from an earlier check is
+  // stale the moment origin moves. Reuse it only when its
+  // candidate exactly matches the fresh check candidate;
+  // otherwise prepare a new operation, which supersedes the
+  // stale one in the engine.
+  const existingOp = operationFromStatus(await webRpc(webUrl, "update.status", { sessionId }));
+  const check = await webRpc(webUrl, "update.check", { sessionId });
+  const decision = decideUpdateRun(check, existingOp);
+  if (decision.action === "error")
+    throw new Error(`update.check failed: ${decision.reason}`);
+  if (decision.action === "none") { printJson({ available: false, ...check }); return; }
+  let op;
+  if (decision.action === "reuse") {
+    op = decision.operation;
+  } else {
+    if (decision.staleOperation)
+      console.log(`Stale operation ${decision.staleOperation.operationId} candidate ${decision.staleOperation.candidateCommit} superseded by check candidate ${decision.candidateCommit}; preparing new operation`);
     const prep = await webRpc(webUrl, "update.prepare", { sessionId });
+    if (prep.available === false) { printJson({ available: false, ...prep }); return; }
     op = operationFromStatus(prep) || operationFromStatus(await webRpc(webUrl, "update.status", { sessionId }));
+    if (op?.candidateCommit !== decision.candidateCommit)
+      throw new Error(`prepared candidate ${op?.candidateCommit} != checked candidate ${decision.candidateCommit} (origin moved during prepare?); re-run update-run`);
   }
   if (!op?.candidateCommit) throw new Error("no verifying operation with candidate; check/prepare in UI first");
   console.log(`Operation ${op.operationId} candidate ${op.candidateCommit} state ${op.state}`);

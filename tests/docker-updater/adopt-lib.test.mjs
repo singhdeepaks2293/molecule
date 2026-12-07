@@ -11,7 +11,7 @@ import {
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
   renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
-  unwrapRpc, sessionFromLogin, operationFromStatus, sidecarExecArgs, isBootstrapWitnessFailure,
+  unwrapRpc, sessionFromLogin, operationFromStatus, decideUpdateRun, sidecarExecArgs, isBootstrapWitnessFailure,
   bootstrapUpArgs, bootstrapComposeEnv,
 } from "../../scripts/adopt/lib.mjs";
 
@@ -482,6 +482,30 @@ test("update-run helpers: envelope, session, operation, stdin token", () => {
   assert.equal(args[args.length-1],"/approval");
   assert.ok(isBootstrapWitnessFailure("peercred helper exit 1: engine.sock ENOENT"));
   assert.ok(!isBootstrapWitnessFailure("approver lacks update:admin"));
+});
+
+test("update-run checks first and supersedes stale verifying operation", () => {
+  const stale = { operationId: "op-stale", candidateCommit: OTHER, state: "verifying" };
+  const check = { checked: true, available: true, currentCommit: COMMIT, candidateCommit: "c".repeat(40) };
+  // Live 2026-12-07: stale 567acc3 op reused after origin moved.
+  const d = decideUpdateRun(check, stale);
+  assert.equal(d.action, "prepare");
+  assert.equal(d.candidateCommit, check.candidateCommit);
+  assert.equal(d.staleOperation, stale);
+  // Exact candidate match reuses; no re-prepare churn.
+  assert.equal(decideUpdateRun(check,
+    { operationId: "op", candidateCommit: check.candidateCommit, state: "verifying" }).action, "reuse");
+  // No operation / non-verifying operation prepares fresh.
+  assert.equal(decideUpdateRun(check, null).action, "prepare");
+  assert.equal(decideUpdateRun(check,
+    { operationId: "op", candidateCommit: check.candidateCommit, state: "failed" }).action, "prepare");
+  // Up to date wins over a stale verifying operation.
+  assert.equal(decideUpdateRun(
+    { checked: true, available: false, currentCommit: COMMIT, candidateCommit: COMMIT }, stale).action, "none");
+  // Failed check never falls back to the stale operation.
+  const err = decideUpdateRun({ checked: false, available: false, reason: "remote unreachable" }, stale);
+  assert.equal(err.action, "error");
+  assert.match(err.reason, /remote unreachable/);
 });
 
 test("bootstrap promotion force-recreates exact candidate image", async () => {
