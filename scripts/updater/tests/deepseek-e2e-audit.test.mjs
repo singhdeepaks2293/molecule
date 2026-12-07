@@ -30,6 +30,11 @@ function mk({
   envImage = tag(PREV), maintenance = '0', healthPassed = true,
   healthCommit = null, opState0 = 'maintenance', engineGateFailures = 0,
   resumeTail = null,
+  // Live gate-set attestation shape: issued inside setGate with
+  // operationState 'maintenance' (gate phase) while evidence was
+  // captured before beginMaintenance, still 'preflight'.
+  attOperationState = 'maintenance', attEvidenceState = 'preflight',
+  attEvidenceOperationId = 'op1', attOperationTerminal = false,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepseek-e2e-'));
   fs.writeFileSync(path.join(dir, '.env'),
@@ -51,8 +56,9 @@ function mk({
     gate: { gatePresent: () => true,
       readGateFile: () => ({ operationId: 'op1', cause: 'maintenance' }),
       readAttestation: () => ({ attestationSeq: 33, gateState: 'set', operationId: 'op1',
-        operationState: opState0, operationTerminal: false,
-        dbOperationEvidence: { operationId: 'op1', operationState: opState0 } }),
+        operationState: attOperationState, operationTerminal: attOperationTerminal,
+        dbOperationEvidence: { operationId: attEvidenceOperationId,
+          operationState: attEvidenceState, operationTerminal: false } }),
       operatorReconcileClear: async (a) => {
         calls.push(['clear', a]);
         const ev = await a.dbEvidenceProvider();
@@ -197,6 +203,66 @@ test('C2/C3: healthy running candidate finalizes promoted + clear + tail', async
   await assert.rejects(reconcileTerminalGate(envPrev.sc, { acknowledge: true }),
     /MOLECULE_IMAGE=.*!= candidate image/);
   envPrev.cleanup();
+});
+
+test('composite attestation binding: maintenance/preflight terminalizes + finalizes; other mismatches refuse', async () => {
+  // Live e0168488: attested maintenance/preflight, DB maintenance,
+  // deployed running -> terminalize (also covered by C1 default).
+  const live = mk({ records: crashRecords() });
+  const r1 = await reconcileTerminalGate(live.sc, { acknowledge: true });
+  assert.equal(r1.operationState, 'failed');
+  live.cleanup();
+
+  // Crash before beginMaintenance landed: DB still at the evidence
+  // state 'preflight', same composite attestation -> terminalize.
+  const pre = mk({ records: crashRecords(), opState0: 'preflight' });
+  const r2 = await reconcileTerminalGate(pre.sc, { acknowledge: true });
+  assert.equal(r2.operationState, 'failed');
+  assert.ok(pre.calls.some((c) => c[0] === 'recordOutcome' && c[3] === 'preflight'));
+  pre.cleanup();
+
+  // Finalize downstream of the gate: candidate started, DB
+  // 'migrating', attestation still maintenance/preflight.
+  const fin = mk({ records: crashRecords(), opState0: 'migrating',
+    runningCommit: CAND, containerImage: CAND_IMG, envImage: tag(CAND) });
+  const r3 = await reconcileTerminalGate(fin.sc, { acknowledge: true });
+  assert.equal(r3.operationState, 'promoted');
+  assert.equal(r3.finalizedHealthyCandidate, true);
+  fin.cleanup();
+
+  // Exact attested == evidence == DB binding still passes.
+  const exact = mk({ records: crashRecords(),
+    attOperationState: 'maintenance', attEvidenceState: 'maintenance' });
+  const r4 = await reconcileTerminalGate(exact.sc, { acknowledge: true });
+  assert.equal(r4.operationState, 'failed');
+  exact.cleanup();
+
+  // Every other mismatch refuses before recording/clearing.
+  const refusals = [
+    // Swapped pair is not the gate-set composite.
+    { attOperationState: 'preflight', attEvidenceState: 'maintenance' },
+    // Terminal evidence state on a non-terminal row.
+    { attEvidenceState: 'failed' },
+    // Recovery/unknown evidence.
+    { attEvidenceState: 'recovery' },
+    // DB state outside the preflight -> maintenance progression.
+    { opState0: 'verifying' },
+    // Evidence naming another operation.
+    { attEvidenceOperationId: 'opOther' },
+    // Terminal flag on the attestation.
+    { attOperationTerminal: true },
+    // Attested phase is not maintenance and not exact.
+    { attOperationState: 'migrating', attEvidenceState: 'preflight' },
+  ];
+  for (const opts of refusals) {
+    const bad = mk({ records: crashRecords(), ...opts });
+    await assert.rejects(reconcileTerminalGate(bad.sc, { acknowledge: true }),
+      /attestation state .* != DB state/, JSON.stringify(opts));
+    assert.ok(!bad.calls.some((c) => c[0] === 'recordOutcome' || c[0] === 'clear'),
+      JSON.stringify(opts));
+    assert.equal(bad.sc.needsOperator, true);
+    bad.cleanup();
+  }
 });
 
 test('needsOperator: transient engine-gate unknown retried, then cleared; persistent unknown keeps cause', async () => {

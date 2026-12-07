@@ -643,6 +643,44 @@ export async function reconcileOnStartup(sc) {
   return done(needsOperator);
 }
 
+// Attestation state binding for a gate-present NON-terminal
+// operation. The gate-set attestation is a COMPOSITE pair, not a
+// single state: setGate issues it with operationState
+// 'maintenance' (the gate phase being entered) while its
+// dbOperationEvidence is captured BEFORE beginMaintenance runs,
+// so the evidence still shows the pre-transition DB state
+// ('preflight' on the normal path; 'verifying'/'building' if a
+// tolerant stage move was refused). Live #35 e0168488 attested
+// exactly maintenance/preflight with the DB row since advanced to
+// 'maintenance', and demanding attested == evidence == DB
+// dead-ended recovery. Normalize only that pair: attested phase
+// 'maintenance', evidence a legitimate pre-maintenance state, and
+// the current DB row at the evidence state (beginMaintenance
+// never landed), at 'maintenance', or downstream gated
+// 'migrating'/'validating' (candidate started). The exact
+// attested == evidence == DB binding (other issuance paths) also
+// passes. Everything else — swapped pair, terminal/recovery/
+// unknown evidence, DB state outside that progression, evidence
+// naming another operation, terminal flags on a non-terminal
+// row — refuses fail-closed. A lagging attestation naming a
+// different operation is the caller's gateState check (set:
+// refuse; absent: proofs below decide), unchanged here.
+function assertAttestationStateBinding(att, op, refuse) {
+  if (att.operationId !== op.operationId) return;
+  const ev = att.dbOperationEvidence;
+  const attState = att.operationState;
+  const evState = ev?.operationState;
+  const dbState = op.state;
+  const exact = attState === dbState && evState === dbState;
+  const gateComposite = attState === 'maintenance' &&
+    ['verifying', 'building', 'preflight'].includes(evState) &&
+    [evState, 'maintenance', 'migrating', 'validating'].includes(dbState);
+  if (ev?.operationId !== op.operationId ||
+      att.operationTerminal === true || ev?.operationTerminal === true ||
+      (!exact && !gateComposite))
+    refuse(`attestation state ${attState}/${evState} != DB state ${dbState}`);
+}
+
 // Evidence-bound terminalize for a gate-present NON-terminal
 // operation whose run already failed conclusively in the journal
 // (live #35 e0168488: execute-failure at candidate-start on .env
@@ -661,7 +699,8 @@ export async function reconcileOnStartup(sc) {
 //     journal proof the candidate container ever started (no
 //     compose-up-candidate / candidate-container record);
 //   - gate file + gateState:set attestation bind this operation
-//     and its DB state;
+//     (composite maintenance/<pre-transition> state pair, see
+//     assertAttestationStateBinding);
 //   - running commit == deployed truth, != candidate;
 //   - .env MOLECULE_IMAGE resolves to the deployed image (never
 //     the candidate), MOLECULE_START_MAINTENANCE=0;
@@ -715,11 +754,7 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
   }
   if (att.gateState === 'set' && att.operationId !== operationId)
     refuse(`gateState:set attestation binds operation ${att.operationId}, not ${operationId}`);
-  if (att.operationId === operationId &&
-      (att.operationState !== op.state ||
-       att.dbOperationEvidence?.operationId !== operationId ||
-       att.dbOperationEvidence?.operationState !== op.state))
-    refuse(`attestation state ${att.operationState}/${att.dbOperationEvidence?.operationState} != DB state ${op.state}`);
+  assertAttestationStateBinding(att, op, refuse);
   if (!deployedCommit || !candidateCommit || deployedCommit === candidateCommit)
     refuse(`deployed ${deployedCommit} / candidate ${candidateCommit} identity unproven`);
   if (!runningCommit || runningCommit !== deployedCommit || runningCommit === candidateCommit)
@@ -828,7 +863,8 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
 // 'promoted' ONLY on the full proof set, checked before anything
 // is recorded:
 //   - gate file + gateState:set attestation bind this operation
-//     and its DB state; journal run-accepted for this operation;
+//     (composite maintenance/<pre-transition> state pair, see
+//     assertAttestationStateBinding); journal run-accepted;
 //   - running commit == candidate, != deployed truth;
 //   - .env MOLECULE_IMAGE resolves to the candidate image and
 //     MOLECULE_START_MAINTENANCE=0 (final, not provisional: a
@@ -859,11 +895,7 @@ async function finalizeHealthyCandidate(sc, { op, att, records, runningCommit, d
   }
   if (att.gateState === 'set' && att.operationId !== operationId)
     refuse(`gateState:set attestation binds operation ${att.operationId}, not ${operationId}`);
-  if (att.operationId === operationId &&
-      (att.operationState !== op.state ||
-       att.dbOperationEvidence?.operationId !== operationId ||
-       att.dbOperationEvidence?.operationState !== op.state))
-    refuse(`attestation state ${att.operationState}/${att.dbOperationEvidence?.operationState} != DB state ${op.state}`);
+  assertAttestationStateBinding(att, op, refuse);
   if (!sc.cfg?.projectDirectory) refuse('project directory unknown; .env proof unavailable');
   const envPath = envFilePath(sc.cfg);
   if (!fs.existsSync(envPath)) refuse('.env absent; env proof unavailable');

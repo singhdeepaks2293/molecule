@@ -780,9 +780,13 @@ test('reconcileTerminalGate terminalizes execute-failed maintenance op on full p
         observation: (a, rec) => calls.push(['obs', a, rec]) },
       gate: { gatePresent: () => true,
         readGateFile: () => ({ operationId: 'op1', cause: 'maintenance' }),
+        // Live e0168488 shape: gate-set attestation is the composite
+        // maintenance/preflight pair (phase attested before
+        // beginMaintenance transitioned the DB row).
         readAttestation: () => ({ attestationSeq: 33, gateState: 'set', operationId: 'op1',
           operationState: 'maintenance', operationTerminal: false,
-          dbOperationEvidence: { operationId: 'op1', operationState: 'maintenance' } }),
+          dbOperationEvidence: { operationId: 'op1', operationState: 'preflight',
+            operationTerminal: false } }),
         operatorReconcileClear: async (a) => {
           calls.push(['clear', a]);
           const ev = await a.dbEvidenceProvider();
