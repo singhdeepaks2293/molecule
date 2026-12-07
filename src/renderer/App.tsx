@@ -37,6 +37,7 @@ import { AuditLogsPage } from "./pages/AuditLogs";
 import { SecurityEventsPage } from "./pages/SecurityEvents";
 import { AccessDecisionsPage } from "./pages/AccessDecisions";
 import { SecretsPage } from "./pages/Secrets";
+import { VaultPage } from "./pages/Vault";
 import { HealthPage } from "./pages/Health";
 import { ApprovalsPage } from "./pages/Approvals";
 import { SettingsPage } from "./pages/Settings";
@@ -117,6 +118,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/security-events": () => <SecurityEventsPage />,
   "/app/access-decisions": () => <AccessDecisionsPage />,
   "/app/secrets": () => <SecretsPage />,
+  "/app/vault": () => <VaultPage />,
   "/app/health": () => <HealthPage />,
   "/app/approvals": () => <ApprovalsPage />,
   "/app/settings": () => <SettingsPage />,

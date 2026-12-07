@@ -3011,21 +3011,24 @@ fn resolve_target(
     // Resolve the credential reference through the secrets path
     // (AES-256-GCM); the plaintext lives in Core memory only, for
     // this dispatch, and is never logged, evented, or stored.
-    let value_enc: String = engine
-        .conn
-        .query_row(
-            "SELECT value_enc FROM secrets WHERE id = ?1",
-            params![secret_ref],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::validation(format!(
-                "NO_CREDENTIAL: device credential '{credential_id}' references secret '{secret_ref}', which no longer exists"
-            ))
-        })?;
-    let credential_value = engine.decrypt_value(&value_enc).map_err(ApiError::from)?;
+    // Vault Phase 1: engine-determined consumer identity (the
+    // credential record), binding checked at use, lease pins the
+    // version, audit attempt durable before decryption.
+    let lease_id = crate::vault::issue_lease(engine, &secret_ref, "relay", &credential_id, "")
+        .map_err(|_| ApiError::validation(format!(
+            "NO_CREDENTIAL: device credential '{credential_id}' references secret '{secret_ref}', which no longer exists"
+        )))?;
+    let credential_value = crate::vault::resolve(engine, &crate::vault::ResolveRequest {
+        principal: "system:relay",
+        consumer_type: "relay",
+        consumer_id: &credential_id,
+        secret_ref: &secret_ref,
+        by_name: false,
+        lease_id: Some(&lease_id),
+        production_integration: false,
+    }).map_err(|_| ApiError::validation(format!(
+        "NO_CREDENTIAL: device credential '{credential_id}' secret could not be resolved (binding, revocation, expiry, or audit state)"
+    )))?;
     Ok(ResolvedTarget {
         ci_id: ci_id.to_string(),
         endpoint_id,
@@ -7188,6 +7191,7 @@ fn load_credential(engine: &Engine, credential_id: &str) -> Result<Value, ApiErr
 /// active and resolution returns the newest (Step 17 release,
 /// v20: newest-active-wins).
 pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    crate::vault::check_migration_fence(&engine.conn)?;
     let ctx = engine.require_session(
         params,
         "relay.device.setCredential",
@@ -7260,10 +7264,20 @@ pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Valu
             None
         }
         (None, Some(v)) => {
-            let enc = engine.encrypt_value(v.as_bytes()).map_err(ApiError::from)?;
-            let id = crypto::new_uuid();
-            secret_ref = id.clone();
-            Some((id, enc))
+            // Vault Phase 1: value stored as an envelope-encrypted
+            // vault secret; binding created after the credential row.
+            let meta = crate::vault::create_secret(
+                engine,
+                &ctx.username,
+                &format!("relay-credential-{}", crypto::new_uuid()),
+                "device-credential",
+                &ci_id,
+                v.as_bytes(),
+                None,
+                false,
+            )?;
+            secret_ref = meta["id"].as_str().unwrap_or_default().to_string();
+            Some((secret_ref.clone(), String::new()))
         }
         _ => {
             return Err(ApiError::validation(
@@ -7282,15 +7296,7 @@ pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Valu
     let user_o = username.clone();
     let ctx_o = ctx.clone();
     in_tx(engine, |engine| {
-        if let Some((sid, enc)) = &new_secret {
-            engine
-                .conn
-                .execute(
-                    "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, 'device-credential', ?3, ?4, ?5, ?6, ?6)",
-                    params![sid, format!("relay-credential-{sid}"), ci_o, enc, ctx_o.username, now],
-                )
-                .map_err(ApiError::from)?;
-        }
+        let _ = &new_secret; // vault secret created before the transaction
         engine
             .conn
             .execute(
@@ -7337,6 +7343,8 @@ pub fn rpc_device_set_credential(engine: &Engine, params: &Value) -> Result<Valu
         )?;
         Ok(())
     })?;
+    // Vault binding for the new credential consumer (idempotent).
+    crate::vault::bind(engine, &ctx.username, &secret_ref, "relay", &id)?;
     load_credential(engine, &id)
 }
 
@@ -7432,6 +7440,16 @@ pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<V
         )?;
         Ok(())
     })?;
+    // Vault leases for this credential are revoked with it.
+    if let Ok(mut stmt) = engine.conn.prepare(
+        "SELECT lease_id FROM vault_leases WHERE consumer_type = 'relay' AND consumer_id = ?1 AND state = 'active'",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![credential_id], |r| r.get::<_, String>(0)) {
+            for lease_id in rows.flatten() {
+                crate::vault::revoke_lease(engine, &lease_id);
+            }
+        }
+    }
     load_credential(engine, &credential_id)
 }
 
@@ -7464,6 +7482,7 @@ pub fn rpc_device_revoke_credential(engine: &Engine, params: &Value) -> Result<V
 /// id pinned (relay_jobs.credential_id); jobs submitted after
 /// resolve (newest-active-wins) and pin the new one.
 pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    crate::vault::check_migration_fence(&engine.conn)?;
     let ctx = engine.require_session(
         params,
         "relay.device.rotateCredential",
@@ -7559,10 +7578,20 @@ pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<V
             None
         }
         (None, Some(v)) => {
-            let enc = engine.encrypt_value(v.as_bytes()).map_err(ApiError::from)?;
-            let id = crypto::new_uuid();
-            secret_ref = id.clone();
-            Some((id, enc))
+            // Vault Phase 1: value stored as an envelope-encrypted
+            // vault secret; binding created after the credential row.
+            let meta = crate::vault::create_secret(
+                engine,
+                &ctx.username,
+                &format!("relay-credential-{}", crypto::new_uuid()),
+                "device-credential",
+                &ci_id,
+                v.as_bytes(),
+                None,
+                false,
+            )?;
+            secret_ref = meta["id"].as_str().unwrap_or_default().to_string();
+            Some((secret_ref.clone(), String::new()))
         }
         _ => {
             return Err(ApiError::validation(
@@ -7588,15 +7617,7 @@ pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<V
         "superseded".to_string()
     };
     in_tx(engine, |engine| {
-        if let Some((sid, enc)) = &new_secret {
-            engine
-                .conn
-                .execute(
-                    "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, 'device-credential', ?3, ?4, ?5, ?6, ?6)",
-                    params![sid, format!("relay-credential-{sid}"), ci_o, enc, ctx_o.username, now],
-                )
-                .map_err(ApiError::from)?;
-        }
+        let _ = &new_secret; // vault secret created before the transaction
         engine
             .conn
             .execute(
@@ -7662,6 +7683,7 @@ pub fn rpc_device_rotate_credential(engine: &Engine, params: &Value) -> Result<V
         )?;
         Ok(())
     })?;
+    crate::vault::bind(engine, &ctx.username, &secret_ref, "relay", &new_id)?;
     load_credential(engine, &new_id)
 }
 

@@ -5910,6 +5910,290 @@ INSERT INTO workflow_catalogue(version, catalogue_json, created_at) VALUES (3, '
 }', '2026-12-06T00:00:00Z');
 "#;
 
+/// Vault Phase 1 (issue #36, plan v0.22): migration v29 — envelope
+/// encryption schema. `secrets` becomes the logical record (the old
+/// single-DEK ciphertext is preserved in `legacy_value_enc` until
+/// the engine, after key load, re-wraps it into a version-1
+/// envelope row in one transaction and clears the legacy column);
+/// new tables for versions, bindings, KEK registry/rotations,
+/// creation-seq counter, audit attempts/pending outcomes/state/
+/// aggregates/aggregate events/failure replay, key imports, leases,
+/// binding-migration progress, checkpoints and vault config.
+/// Permissions vault:admin / vault:use (Admin only). Event registry
+/// 430 -> 436. v23 stays reserved for issue #9.
+pub const MIGRATION_V29_SQL: &str = r#"-- Vault Phase 1 (issue #36): migration v29.
+
+-- 1. secrets becomes the logical record. legacy_value_enc holds
+-- the pre-vault single-DEK ciphertext until the startup envelope
+-- conversion re-wraps it (engine-side, needs key material); it is
+-- cleared in the same transaction that creates version 1.
+CREATE TABLE secrets_v29 (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'generic',
+    reference TEXT NOT NULL DEFAULT '',
+    legacy_value_enc TEXT,
+    current_version_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    revocation_generation INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO secrets_v29(id, name, kind, reference, legacy_value_enc, created_by, created_at, updated_at)
+    SELECT id, name, kind, reference, value_enc, created_by, created_at, updated_at FROM secrets;
+DROP TABLE secrets;
+ALTER TABLE secrets_v29 RENAME TO secrets;
+
+-- 2. Per-version envelope records (plan §3.1/§3.6). Material
+-- nullability CHECK expresses the permitted stable combinations.
+CREATE TABLE secret_versions (
+    secret_version_id TEXT PRIMARY KEY,
+    secret_id TEXT NOT NULL REFERENCES secrets(id),
+    version_no INTEGER NOT NULL,
+    secret_dek_id TEXT NOT NULL,
+    wrapped_dek TEXT,
+    kek_version INTEGER NOT NULL,
+    cipher_suite_version INTEGER NOT NULL DEFAULT 1,
+    value_enc TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    grace_until TEXT,
+    destroyed_at TEXT,
+    destruction_event_id TEXT,
+    destruction_initiated_at TEXT,
+    destruction_reason TEXT,
+    destruction_actor TEXT,
+    creation_seq INTEGER NOT NULL,
+    created_during_rotation_generation INTEGER,
+    UNIQUE(secret_id, version_no),
+    CHECK (
+        (status IN ('active','superseded','revoked','expired')
+            AND wrapped_dek IS NOT NULL AND value_enc IS NOT NULL AND destroyed_at IS NULL)
+        OR (status = 'destroying' AND destroyed_at IS NULL)
+        OR (status = 'destroyed'
+            AND wrapped_dek IS NULL AND value_enc IS NULL AND destroyed_at IS NOT NULL)
+    )
+);
+CREATE INDEX idx_secret_versions_secret ON secret_versions(secret_id, version_no);
+CREATE INDEX idx_secret_versions_kek ON secret_versions(kek_version) WHERE wrapped_dek IS NOT NULL;
+
+-- 3. Consumer bindings (plan §3.3).
+CREATE TABLE secret_bindings (
+    id TEXT PRIMARY KEY,
+    secret_id TEXT NOT NULL REFERENCES secrets(id),
+    consumer_type TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    migration_run_id TEXT,
+    UNIQUE(secret_id, consumer_type, consumer_id)
+);
+CREATE TABLE vault_binding_migration (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    run_id TEXT,
+    state TEXT NOT NULL DEFAULT 'not_started',
+    enforcement INTEGER NOT NULL DEFAULT 0,
+    report TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO vault_binding_migration(id, state) VALUES (1, 'not_started');
+CREATE TABLE vault_binding_migration_progress (
+    consumer_type TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    secret_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    migrated_at TEXT NOT NULL,
+    PRIMARY KEY (consumer_type, consumer_id)
+);
+
+-- 4. KEK registry + rotations (plan §3.2).
+CREATE TABLE kek_versions (
+    kek_version INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    storage TEXT NOT NULL
+);
+CREATE TABLE kek_rotations (
+    rotation_id TEXT PRIMARY KEY,
+    rotation_generation INTEGER NOT NULL UNIQUE,
+    old_kek_version INTEGER NOT NULL,
+    new_kek_version INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    active_switch_at TEXT,
+    watermark INTEGER,
+    retirement_state TEXT NOT NULL DEFAULT 'not_started',
+    retirement_started_at TEXT,
+    retirement_verified_at TEXT,
+    gate_stall_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+-- 5. Creation-sequence counter (plan §3.2).
+CREATE TABLE vault_counters (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    secret_version_seq INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO vault_counters(id, secret_version_seq) VALUES (1, 0);
+
+-- 6. Audit: individual attempts/outcomes, pending outcomes, state,
+-- aggregates + aggregate events, failure replay (plan §3.4).
+CREATE TABLE vault_audit_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    secret_id TEXT,
+    secret_version_id TEXT,
+    consumer_type TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    binding_outcome TEXT NOT NULL,
+    authorization_result TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    outcome TEXT,
+    outcome_at TEXT,
+    outcome_note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE vault_pending_outcomes (
+    attempt_id TEXT PRIMARY KEY,
+    secret_id TEXT,
+    secret_version_id TEXT,
+    consumer_type TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    release_confirmed INTEGER NOT NULL DEFAULT 1,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    first_failure_at TEXT NOT NULL,
+    last_failure_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE TABLE vault_audit_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL DEFAULT 'normal',
+    entered_at TEXT,
+    reason TEXT,
+    consecutive_outcome_failures INTEGER NOT NULL DEFAULT 0,
+    consecutive_audit_write_failures INTEGER NOT NULL DEFAULT 0,
+    pending_backlog_count INTEGER NOT NULL DEFAULT 0,
+    last_probe_at TEXT,
+    last_probe_ok INTEGER,
+    audit_state_seq INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO vault_audit_state(id) VALUES (1);
+CREATE TABLE vault_audit_aggregate_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal TEXT NOT NULL,
+    consumer_scope TEXT NOT NULL,
+    failure_category TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    stage INTEGER NOT NULL,
+    secret_id TEXT,
+    secret_version_id TEXT,
+    consumer TEXT,
+    binding_outcome TEXT,
+    authorization_result TEXT,
+    outcome_class TEXT,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    auth_tag TEXT NOT NULL,
+    tag_kek_version INTEGER NOT NULL
+);
+CREATE INDEX idx_vault_agg_attempt ON vault_audit_aggregate_events(attempt_id);
+CREATE INDEX idx_vault_agg_window ON vault_audit_aggregate_events(principal, consumer_scope, failure_category, window_start);
+CREATE TABLE vault_audit_aggregates (
+    principal TEXT NOT NULL,
+    consumer_scope TEXT NOT NULL,
+    failure_category TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    first_at TEXT,
+    last_at TEXT,
+    lockout_triggered INTEGER NOT NULL DEFAULT 0,
+    finalized INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (principal, consumer_scope, failure_category, window_start)
+);
+CREATE TABLE vault_audit_failure_replay (
+    entry_id TEXT PRIMARY KEY,
+    failed_at TEXT NOT NULL,
+    replayed_at TEXT NOT NULL,
+    global_seq INTEGER,
+    disposition TEXT NOT NULL
+);
+CREATE TABLE vault_chain_checkpoints (
+    checkpoint_id INTEGER NOT NULL,
+    chain TEXT NOT NULL,
+    head_hash TEXT NOT NULL,
+    event_count INTEGER NOT NULL,
+    window_start TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    prev_checkpoint_hash TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (chain, checkpoint_id)
+);
+
+-- 7. Key imports (plan §3.7), leases (plan §3.10), config.
+CREATE TABLE vault_key_imports (
+    import_id TEXT PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    kek_version_ids TEXT NOT NULL,
+    state TEXT NOT NULL,
+    progress_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    completed_at TEXT
+);
+CREATE TABLE vault_leases (
+    lease_id TEXT PRIMARY KEY,
+    secret_id TEXT NOT NULL,
+    secret_version_id TEXT NOT NULL,
+    revocation_generation INTEGER NOT NULL,
+    consumer_type TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    job_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'active',
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    terminal_at TEXT
+);
+CREATE TABLE vault_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- 7b. Workflow NEVER-list: every authoritative copy gains the
+-- vault entries (plan D5). The catalogue row is updated in place
+-- as a security correction; catalogue version stays v3.
+UPDATE workflow_catalogue SET catalogue_json = json_insert(
+  json_insert(
+    json_insert(
+      json_insert(
+        json_insert(
+          json_insert(catalogue_json, '$.neverList[#]', json('{"type":"vault:admin","reason":"A workflow must never hold vault:admin; secret resolution is the narrow Rust-owned dispatch path only."}')),
+          '$.neverList[#]', json('{"type":"vault:use","reason":"A workflow must never hold vault:use; secret resolution is the narrow Rust-owned dispatch path only."}')),
+        '$.neverList[#]', json('{"type":"vault.secrets.create","reason":"A workflow must never create secrets."}')),
+      '$.neverList[#]', json('{"type":"vault.secrets.rotate","reason":"A workflow must never rotate secrets."}')),
+    '$.neverList[#]', json('{"type":"vault.secrets.delete","reason":"A workflow must never delete secrets."}')),
+  '$.neverList[#]', json('{"type":"vault.testSecret","reason":"A workflow must never test secrets."}'))
+WHERE version = (SELECT MAX(version) FROM workflow_catalogue);
+
+-- 8. Permissions: vault:admin + vault:use, Admin only (plan §3.3).
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'vault:admin');
+INSERT OR IGNORE INTO role_permissions(role, permission) VALUES ('Admin', 'vault:use');
+
+-- 9. Event registry: vault/security additions (metadata only).
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_used', 1, 'molecule.security.secret_used/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_bind', 1, 'molecule.security.secret_bind/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_unbind', 1, 'molecule.security.secret_unbind/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.secret_revoked', 1, 'molecule.security.secret_revoked/v1', 'vault plan §3.6', '2026-12-07T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.vault_kek_rotated', 1, 'molecule.security.vault_kek_rotated/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
+INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.vault_degraded', 1, 'molecule.security.vault_degraded/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -6047,6 +6331,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 28,
         description: "Automation Studio Phase 2 W9 (issue #26, Gate 4): migration v28 - catalogue v3 seed (7 new v1 expression operators: not_in, missing, is_empty, is_true, is_false, starts_with, ends_with; matches/changed stay supported:false, deferred to v1.1, G4-OD-1/G4-OD-3). Catalogue v2 rows kept (append-only by version). No table, no column, no event type, no permission. v23 stays reserved for issue #9.",
         sql: MIGRATION_V28_SQL,
+    },
+    Migration {
+        version: 29,
+        description: "Vault Phase 1 (issue #36, plan v0.22): migration v29 - envelope encryption schema (secrets becomes the logical record with legacy_value_enc staged for the startup re-wrap; secret_versions with material-nullability CHECK, secret_bindings + binding-migration progress/state, kek_versions/kek_rotations, vault_counters, vault audit tables (attempts, pending outcomes, state with consecutive_audit_write_failures + audit_state_seq, aggregates, aggregate events, failure replay, chain checkpoints), vault_key_imports, vault_leases, vault_config); vault:admin + vault:use Admin-only; 6 new event types (430 -> 436). v23 stays reserved for issue #9.",
+        sql: MIGRATION_V29_SQL,
     },
 ];
 
@@ -6256,13 +6545,13 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&28));
-        assert_eq!(latest_version(), 28);
+        assert_eq!(applied.last(), Some(&29));
+        assert_eq!(latest_version(), 29);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 430,
+            registry, 436,
             "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20) + 5 Phase 2 (v25) + 1 unblock registration (v26)"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
@@ -6353,8 +6642,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&28));
-        assert_eq!(latest_version(), 28);
+        assert_eq!(applied.last(), Some(&29));
+        assert_eq!(latest_version(), 29);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -6526,7 +6815,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
@@ -6538,7 +6827,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
     }
@@ -6565,7 +6854,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         let (flag, status): (i64, String) = conn
             .query_row(
@@ -6589,7 +6878,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
     }
@@ -6602,17 +6891,17 @@ mod tests {
             applied,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
-        assert_eq!(latest_version(), 28);
+        assert_eq!(latest_version(), 29);
         for t in [
             "users",
             "roles",
@@ -6841,8 +7130,8 @@ mod tests {
         // (append-only by version).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&28));
-        assert_eq!(latest_version(), 28);
+        assert_eq!(applied.last(), Some(&29));
+        assert_eq!(latest_version(), 29);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
@@ -6860,7 +7149,7 @@ mod tests {
         assert_eq!(cat["format"], serde_json::json!("molecule-catalogue/3"));
         assert_eq!(cat["catalogueVersion"], serde_json::json!(3));
         assert_eq!(cat["actions"].as_array().unwrap().len(), 13);
-        assert_eq!(cat["neverList"].as_array().unwrap().len(), 13);
+        assert_eq!(cat["neverList"].as_array().unwrap().len(), 19);
         let ops = cat["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [
@@ -6930,7 +7219,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -6986,14 +7275,14 @@ mod tests {
             applied,
             vec![
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
-                26, 27, 28
+                26, 27, 28, 29
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         let title: String = conn
@@ -7026,14 +7315,14 @@ mod tests {
             applied,
             vec![
                 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26,
-                27, 28
+                27, 28, 29
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         let title: String = conn
@@ -7074,14 +7363,14 @@ mod tests {
             applied,
             vec![
                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27,
-                28
+                28, 29
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
@@ -7136,14 +7425,15 @@ mod tests {
         assert_eq!(
             applied,
             vec![
-                6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28
+                6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
+                29
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         let title: String = conn
@@ -7196,13 +7486,15 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![
+                7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29
+            ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         let (schema_id, source, workspace, seq, payload): (
@@ -7242,7 +7534,7 @@ mod tests {
         // + 58 Relay additions in v18 + 16 Checks additions in v19
         // + 1 rotation addition in v20 + 5 Phase 2 additions in v25
         // + 1 unblock registration in v26.
-        assert_eq!(registry, 430);
+        assert_eq!(registry, 436);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -7290,13 +7582,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         for t in [
@@ -7415,13 +7707,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         for t in [
@@ -7521,13 +7813,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         for key in [
@@ -7622,13 +7914,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28]
+            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         // Seeded Step 8 data survives the upgrade untouched.
@@ -7771,7 +8063,9 @@ mod tests {
         // v23 is reserved for issue #9 (no migration); v24, v25, v26, v27 and v28 apply.
         assert_eq!(
             applied,
-            (1..=22).chain([24, 25, 26, 27, 28]).collect::<Vec<u32>>()
+            (1..=22)
+                .chain([24, 25, 26, 27, 28, 29])
+                .collect::<Vec<u32>>()
         );
         let providers: i64 = conn
             .query_row("SELECT COUNT(*) FROM intel_providers", [], |r| r.get(0))
@@ -7851,7 +8145,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
     }
@@ -7862,8 +8156,8 @@ mod tests {
         // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&28));
-        assert_eq!(latest_version(), 28);
+        assert_eq!(applied.last(), Some(&29));
+        assert_eq!(latest_version(), 29);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -7911,7 +8205,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![24, 25, 26, 27, 28],
+            vec![24, 25, 26, 27, 28, 29],
             "only v24, v25, v26, v27 and v28 apply on top of v22"
         );
         let n: i64 = conn
@@ -7984,12 +8278,12 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24-v28 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
@@ -8017,7 +8311,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28
+                24, 25, 26, 27, 28, 29
             ]
         );
     }
@@ -8054,7 +8348,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
         // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
@@ -8103,6 +8397,7 @@ mod tests {
                 26,
                 27,
                 28,
+                29,
                 probe_version
             ]
         );
@@ -8202,7 +8497,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28
+                25, 26, 27, 28, 29
             ]
         );
     }

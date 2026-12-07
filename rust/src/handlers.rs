@@ -263,6 +263,34 @@ pub fn is_known_method(method: &str) -> bool {
             | "aaa.secrets.create"
             | "aaa.secrets.rotate"
             | "aaa.secrets.delete"
+            | "vault.status"
+            | "vault.secrets.list"
+            | "vault.secrets.create"
+            | "vault.secrets.rotate"
+            | "vault.secrets.revoke"
+            | "vault.secrets.unrevoke"
+            | "vault.secrets.delete"
+            | "vault.bindings.list"
+            | "vault.bindings.bind"
+            | "vault.bindings.unbind"
+            | "vault.testSecret"
+            | "vault.kek.rotate"
+            | "vault.kek.abortRotation"
+            | "vault.degraded.acknowledge"
+            | "vault.degraded.revokeAcknowledgement"
+            | "vault.promote"
+            | "vault.audit.list"
+            | "vault.audit.openAttempts"
+            | "vault.audit.recover"
+            | "vault.migration.status"
+            | "vault.migration.run"
+            | "vault.migration.reset"
+            | "vault.destruction.cleanup"
+            | "vault.restore.reconcile"
+            | "vault.checkpoint"
+            | "vault.reservation.reserve"
+            | "vault.config.set"
+            | "vault.leases.list"
             | "settings.get"
             | "settings.set"
             | "itsm.incident.list"
@@ -649,6 +677,9 @@ pub fn is_known_method(method: &str) -> bool {
 }
 
 pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, ApiError> {
+    if method.starts_with("vault.") {
+        return crate::vault::dispatch(engine, method, params);
+    }
     match method {
         // ----- app -----
         "app.ping" => Ok(json!({"status": "ok", "apiVersion": "1"})),
@@ -687,6 +718,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
                 {"service": "search-elasticsearch", "state": es_search["state"], "detail": es_search["detail"], "lastCheckedAt": now_str()},
                 {"service": "workflow-engine", "state": workflow["state"], "detail": workflow["detail"], "lastCheckedAt": now_str()},
                 {"service": "relay-worker", "state": relay["state"], "detail": relay["detail"], "lastCheckedAt": now_str()},
+                crate::vault::health_entry(engine),
             ]))
         }
 
@@ -4342,6 +4374,8 @@ fn list_secrets(engine: &Engine) -> Result<Vec<Value>, ApiError> {
 }
 
 fn secrets_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    // Vault Phase 1: the legacy surface delegates to the vault
+    // (envelope-encrypted version 1); response stays metadata-only.
     let ctx = engine.require_session(
         params,
         "aaa.secrets.create",
@@ -4350,36 +4384,21 @@ fn secrets_create(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let name = p_str(params, "name")?.to_string();
     let kind = p_opt_str(params, "kind").unwrap_or("generic").to_string();
     let reference = p_opt_str(params, "reference").unwrap_or("").to_string();
-    let value = p_str(params, "value")?.to_string();
-    let id = crypto::new_uuid();
-    let enc = engine
-        .encrypt_value(value.as_bytes())
-        .map_err(ApiError::from)?;
-    let r = in_tx(engine, |engine| {
-        let r = engine.conn.execute(
-            "INSERT INTO secrets(id, name, kind, reference, value_enc, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, name, kind, reference, enc, ctx.username, now_str(), now_str()],
-        );
-        if r.is_err() {
-            return Err(ApiError::validation(format!(
-                "Secret already exists: {name}"
-            )));
-        }
-        emit_aaa(
-            engine,
-            "molecule.security.secret_created",
-            "secret",
-            &id,
-            &ctx,
-            json!({"id": id, "name": name, "kind": kind, "reference": reference}),
-        )?;
-        Ok(())
-    });
-    r?;
-    let _ = engine.audit(&ctx.username, "aaa.secrets.create", &name, "success", "");
-    Ok(
-        json!({"id": id, "name": name, "kind": kind, "reference": reference, "createdBy": ctx.username}),
-    )
+    let value = zeroize::Zeroizing::new(p_str(params, "value")?.as_bytes().to_vec());
+    let meta = crate::vault::create_secret(
+        engine,
+        &ctx.username,
+        &name,
+        &kind,
+        &reference,
+        &value,
+        None,
+        false,
+    )?;
+    Ok(json!({
+        "id": meta["id"], "name": name, "kind": kind, "reference": reference,
+        "createdBy": ctx.username,
+    }))
 }
 
 fn secrets_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -4389,43 +4408,14 @@ fn secrets_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         Some("secret:reference:manage"),
     )?;
     let id = p_str(params, "id")?.to_string();
-    let value = p_str(params, "value")?.to_string();
-    let enc = engine
-        .encrypt_value(value.as_bytes())
-        .map_err(ApiError::from)?;
-    let secret_name: Option<String> = engine
-        .conn
-        .query_row("SELECT name FROM secrets WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(ApiError::from)?;
-    let rotated_at = now_str();
-    let changed = in_tx(engine, |engine| {
-        let changed = engine
-            .conn
-            .execute(
-                "UPDATE secrets SET value_enc = ?1, updated_at = ?2 WHERE id = ?3",
-                params![enc, rotated_at, id],
-            )
-            .map_err(ApiError::from)?;
-        if changed > 0 {
-            // Metadata only: the rotated value never enters an event.
-            emit_aaa(
-                engine,
-                "molecule.security.secret_rotated",
-                "secret",
-                &id,
-                &ctx,
-                json!({"id": id, "name": secret_name, "rotatedAt": rotated_at}),
-            )?;
+    let value = zeroize::Zeroizing::new(p_str(params, "value")?.as_bytes().to_vec());
+    crate::vault::rotate_secret(engine, &ctx.username, &id, &value, None).map_err(|e| {
+        if e.message.contains("not found") {
+            ApiError::unknown(format!("Secret not found: {id}"))
+        } else {
+            e
         }
-        Ok(changed)
     })?;
-    if changed == 0 {
-        return Err(ApiError::unknown(format!("Secret not found: {id}")));
-    }
-    let _ = engine.audit(&ctx.username, "aaa.secrets.rotate", &id, "success", "");
     Ok(json!({"rotated": true}))
 }
 
@@ -4436,38 +4426,17 @@ fn secrets_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         Some("secret:reference:manage"),
     )?;
     let id = p_str(params, "id")?.to_string();
-    let secret_name: Option<String> = engine
-        .conn
-        .query_row("SELECT name FROM secrets WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(ApiError::from)?;
-    let changed = in_tx(engine, |engine| {
-        let changed = engine
-            .conn
-            .execute("DELETE FROM secrets WHERE id = ?1", params![id])
-            .map_err(ApiError::from)?;
-        if changed > 0 {
-            emit_aaa(
-                engine,
-                "molecule.security.secret_deleted",
-                "secret",
-                &id,
-                &ctx,
-                json!({"id": id, "name": secret_name}),
-            )?;
+    // Deletion is blocked while bindings exist (vault D2); the
+    // legacy surface counts as confirmed by the explicit call.
+    crate::vault::delete_secret(engine, &ctx.username, &id, true).map_err(|e| {
+        if e.message.contains("not found") {
+            ApiError::unknown(format!("Secret not found: {id}"))
+        } else {
+            e
         }
-        Ok(changed)
     })?;
-    if changed == 0 {
-        return Err(ApiError::unknown(format!("Secret not found: {id}")));
-    }
-    let _ = engine.audit(&ctx.username, "aaa.secrets.delete", &id, "success", "");
     Ok(json!({"deleted": true}))
 }
-
-// ============================ settings ============================
 
 fn settings_get(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if let Some(key) = p_opt_str(params, "key") {

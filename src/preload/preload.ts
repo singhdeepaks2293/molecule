@@ -406,6 +406,32 @@ const api: MoleculeApi = {
     invoke<null>("aaa.secrets.rotate", { ...req }),
   deleteSecret: (req: { sessionId: string; id: string }) =>
     invoke<null>("aaa.secrets.delete", { ...req }),
+  vaultStatus: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.status", { ...req }),
+  vaultListSecrets: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.secrets.list", { ...req }),
+  vaultCreateSecret: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.secrets.create", { ...req }),
+  vaultRotateSecret: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.secrets.rotate", { ...req }),
+  vaultRevokeSecret: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.secrets.revoke", { ...req }),
+  vaultDeleteSecret: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.secrets.delete", { ...req }),
+  vaultListBindings: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.bindings.list", { ...req }),
+  vaultBind: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.bindings.bind", { ...req }),
+  vaultUnbind: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.bindings.unbind", { ...req }),
+  vaultTestSecret: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.testSecret", { ...req }),
+  vaultKekRotate: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.kek.rotate", { ...req }),
+  vaultDegradedAcknowledge: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.degraded.acknowledge", { ...req }),
+  vaultAuditList: (req: { sessionId: string } & Record<string, unknown>) =>
+    invoke<any>("vault.audit.list", { ...req }),
   getSettings: (req: { sessionId: string }) =>
     invoke<AppSettings>("settings.get", { ...req }),
   setSettings: (req: AppSettings & { sessionId: string }) =>

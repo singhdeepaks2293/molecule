@@ -33,7 +33,7 @@ const PERMISSION_GROUP_MEMBERS: Record<PermissionGroup, string[]> = {
   Approvals: ["change:approve"],
   "Users & roles": ["user:admin", "role:admin"],
   Audit: ["audit:read", "device:backup:read"],
-  Secrets: ["secret:reference:read", "secret:reference:manage"],
+  Secrets: ["secret:reference:read", "secret:reference:manage", "vault:admin", "vault:use"],
 };
 
 const PERMISSION_IDENTIFIERS = (Object.values(PERMISSION_GROUP_MEMBERS) as string[][]).flat();
@@ -49,6 +49,8 @@ const PERMISSION_LABELS: Record<string, string> = {
   "role:admin": "Administer roles",
   "secret:reference:read": "Read secret references",
   "secret:reference:manage": "Manage secret references",
+  "vault:admin": "Vault administration",
+  "vault:use": "Vault scoped use",
 };
 
 interface RoleRow {

@@ -509,6 +509,10 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "failedAttempts",
         "threshold",
         "permissions",
+        // Vault Phase 1: metadata-only consumer/outcome fields.
+        "consumerType",
+        "consumerId",
+        "outcome",
     ];
     const NOTIFICATION: &[&str] = &[
         "recipientType",
@@ -2813,6 +2817,18 @@ pub fn kafka_configure(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         ));
     }
     let secret_ref = p_opt_str(params, "passwordSecretRef").map(|s| s.to_string());
+    // Vault: reference changes respect the binding-migration fence
+    // and create a binding for the kafka consumer.
+    crate::vault::check_migration_fence(&engine.conn)?;
+    let previous_secret_ref: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT password_secret_ref FROM kafka_config WHERE id = 'default'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
     engine
         .conn
         .execute(
@@ -2820,6 +2836,14 @@ pub fn kafka_configure(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             params![broker, if tls { 1 } else { 0 }, mechanism, username, secret_ref, ctx.username, now_str()],
         )
         .map_err(ApiError::from)?;
+    if let Some(secret_id) = secret_ref.as_deref().filter(|v| !v.is_empty()) {
+        crate::vault::bind(engine, &ctx.username, secret_id, "kafka", "default")?;
+    }
+    if let Some(prev) = previous_secret_ref.as_deref() {
+        if !prev.is_empty() && Some(prev) != secret_ref.as_deref() {
+            crate::vault::unbind(engine, &ctx.username, prev, "kafka", "default")?;
+        }
+    }
     let _ = engine.audit(
         &ctx.username,
         "events.kafka.configure",

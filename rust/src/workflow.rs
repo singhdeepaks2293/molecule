@@ -257,6 +257,12 @@ pub const NEVER_ACTION_TYPES: &[&str] = &[
     "secret.read",
     "secret:reference:read",
     "secret:reference:manage",
+    "vault:admin",
+    "vault:use",
+    "vault.secrets.create",
+    "vault.secrets.rotate",
+    "vault.secrets.delete",
+    "vault.testSecret",
     "aaa.apply:request",
     "aaa.intent:write",
 ];
@@ -3141,15 +3147,17 @@ fn execute_step_action(
         return failed_from_api(e);
     }
     let params = resolve_step_params(step, instance);
-    // OD-6 (Phase 2 prerequisite P-B): dispatch refuses any step
-    // whose RESOLVED params contain a $secretRef object. Post-
-    // resolution, because $input.<path> substitution and
-    // policyFrom/resultsFrom indirections can inject values from
-    // instance input that a raw-params check would miss. Save time
-    // still allows the sanctioned form (see secret_scan::scan_json).
-    if let Err(e) = crate::secret_scan::refuse_secret_refs(&params, "params") {
-        return failed_from_api(e);
-    }
+    // Vault Phase 1 (D5): $secretRef resolves at dispatch through
+    // the narrow Rust-owned vault path, only for a workflow
+    // definition explicitly bound as a consumer. The plaintext
+    // exists only in this in-memory params value for this step's
+    // execution; it is never persisted (the leaf lock stores the
+    // pre-resolution params), logged, evented, or returned.
+    // Branch conditions and loop items still refuse $secretRef.
+    let params = match crate::vault::resolve_secret_refs(engine, &instance.definition_id, &params) {
+        Ok(p) => p,
+        Err(e) => return failed_from_api(e),
+    };
     let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
     let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
     match step.action_type.as_str() {
@@ -11222,7 +11230,7 @@ mod tests {
         assert_eq!(out["format"], json!("molecule-catalogue/3"));
         assert_eq!(out["catalogueVersion"], json!(3));
         assert_eq!(out["actions"].as_array().unwrap().len(), 13);
-        assert_eq!(out["neverList"].as_array().unwrap().len(), 13);
+        assert_eq!(out["neverList"].as_array().unwrap().len(), 19);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
             out["relayCapabilities"],
@@ -11496,7 +11504,7 @@ mod tests {
         let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].status, "failed");
-        assert_eq!(steps[0].error_code.as_deref(), Some("VALIDATION_FAILED"));
+        assert_eq!(steps[0].error_code.as_deref(), Some("PERMISSION_DENIED"));
         // No echo anywhere the failure is recorded.
         let inst_json = serde_json::to_string(&inst).unwrap();
         assert!(
@@ -11532,10 +11540,11 @@ mod tests {
                 "audit reason echoed the secret name: {reason}"
             );
         }
-        // ...but the message DOES name the field path.
+        // Vault Phase 1: unbound $secretRef is a generic denial
+        // (no existence leak, no field path, no secret name).
         assert!(
-            reasons.iter().any(|r| r.contains("params.credential")),
-            "audit reason must name the field path: {reasons:?}"
+            reasons.iter().any(|r| r.contains("secret access denied")),
+            "audit reason must carry the generic denial: {reasons:?}"
         );
     }
 
@@ -11581,7 +11590,7 @@ mod tests {
             let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
             assert_eq!(
                 steps[0].error_code.as_deref(),
-                Some("VALIDATION_FAILED"),
+                Some("PERMISSION_DENIED"),
                 "case {suffix} must report VALIDATION_FAILED"
             );
             let reasons: Vec<String> = f
@@ -11593,9 +11602,10 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
+            let _ = expected_path;
             assert!(
-                reasons.iter().any(|r| r.contains(expected_path)),
-                "case {suffix}: audit reason must name '{expected_path}': {reasons:?}"
+                reasons.iter().any(|r| r.contains("secret access denied")),
+                "case {suffix}: audit reason must carry the generic denial: {reasons:?}"
             );
             assert!(
                 !reasons.iter().any(|r| r.contains("db-password")),
@@ -11652,7 +11662,7 @@ mod tests {
         assert_eq!(inst["status"], "failed");
         let inst_id = inst["id"].as_str().unwrap();
         let steps = steps_of_instance(&f.engine.conn, inst_id).unwrap();
-        assert_eq!(steps[0].error_code.as_deref(), Some("VALIDATION_FAILED"));
+        assert_eq!(steps[0].error_code.as_deref(), Some("PERMISSION_DENIED"));
         assert!(
             steps[0]
                 .output_ref
@@ -11673,8 +11683,8 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert!(
-            reasons.iter().any(|r| r.contains("params.credential")),
-            "audit reason must name the field path: {reasons:?}"
+            reasons.iter().any(|r| r.contains("secret access denied")),
+            "audit reason must carry the generic denial: {reasons:?}"
         );
         assert!(
             !reasons.iter().any(|r| r.contains("db-password")),

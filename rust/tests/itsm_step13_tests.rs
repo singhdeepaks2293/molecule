@@ -785,7 +785,14 @@ fn corrupt_dek_key_file_fails_startup_without_rekeying() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
+        // Poll for dek.key (migrations run before load_dek; a fixed
+        // sleep flakes under parallel test load).
+        for _ in 0..300 {
+            if dir.join("dek.key").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = child.kill();
         let _ = child.wait();
     }

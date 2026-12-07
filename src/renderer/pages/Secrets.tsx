@@ -377,7 +377,7 @@ export function SecretsPage() {
     <div>
       <PageHeader drawingNo="MOL-SC-001"
         title="Secrets"
-        description="References to secrets held by the OS credential store. Secret values are never displayed."
+        description="References to vault secrets (envelope-encrypted; KEK in the OS credential store when available, otherwise a 0600 key file in degraded mode — see Vault). Secret values are never displayed."
         actions={
           <Button
             variant="primary"
@@ -398,7 +398,7 @@ export function SecretsPage() {
         <Card title="References, metadata, and material">
           <p style={{ marginTop: 0, lineHeight: 1.6 }}>
             A <strong>secret reference</strong> is a name that points at secret
-            material held outside the UI — the OS credential store is
+            material held outside the UI — the vault key store is
             preferred. <strong>Metadata</strong> (name, type, reference,
             created by, updated) is what this screen shows. <strong>Material</strong> (the
             actual secret value) is never displayed, never stored in the UI,
@@ -438,7 +438,7 @@ export function SecretsPage() {
             <p className="form-note" role="note">
               The Rust AAA engine is unavailable, so no secret references
               exist yet. Install and configure the engine to create and store
-              secrets with the OS credential store; you can check service
+              secrets with the vault; you can check service
               status on the Health page.
             </p>
           ) : null}
@@ -449,7 +449,7 @@ export function SecretsPage() {
             searchPlaceholder="Search secret references"
             searchText={(r) => `${r.name} ${r.kind} ${r.reference ?? ""}`}
             emptyTitle="No secret references yet"
-            emptyDescription="No secret references have been created. Secrets are created and stored by the Rust AAA engine with the OS credential store."
+            emptyDescription="No secret references have been created. Secrets are created and stored by the Rust engine vault (envelope encryption; degraded file-backed mode is shown honestly in Vault)."
             filters={[
               {
                 key: "type",

@@ -1075,3 +1075,18 @@ Anything in this section was **not** documented (or only partially) because the 
 - **Session/token field formats.** `sessionId` values are opaque tokens (hashed server-side); their length/format is not specified in the code read and is not documented here. `AuthPolicy` defaults (min password length, lockout threshold/minutes, session idle minutes, recovery-code count) live in `engine.rs:200-240` (`AuthPolicy::default`) and were not transcribed — the values matter for `auth.login`/`auth.setupFirstAdmin` errors and should be added by the policy-schema pass.
 - **Renderer-side contract (`src/shared/ipc.ts`, `src/renderer/lib/api.ts`).** This file documents the Rust engine only. Whether the TypeScript `MoleculeApi` exposes all 430 methods (the README notes 358 at Step 14 and later additions) was not checked — a renderer-coverage check belongs in a follow-up. (Automation Studio Phase 1 added `workflow.catalog.get` to the renderer plumbing — `ipc.ts`, `preload.ts`, `webBridge.ts`, `api.ts` — and the Workflows pages consume it; Phase 2 W7 added the four reconciliation methods to `ipc.ts` only; #35 added the nine `update.*` methods plus `app.updateRun` to `ipc.ts`, `preload.ts`, `webBridge.ts`, `api.ts`, and the Settings Updates tab consumes them; the remaining renderer coverage was not re-audited.)
 - **Counts quoted from README line 12 for non-method schemas** ("424 registered event types, 20 Kafka topics") were **not** verified here; they belong to the event-catalogue and Kafka companion files.
+
+> Vault amendment (2026-12-07, issue #36 Phase 1): **458** distinct
+> names in `is_known_method` (430 + 28 new `vault.*` methods:
+> `vault.status`, `vault.secrets.list/create/rotate/revoke/unrevoke/delete`,
+> `vault.bindings.list/bind/unbind`, `vault.testSecret`,
+> `vault.kek.rotate/abortRotation`,
+> `vault.degraded.acknowledge/revokeAcknowledgement`, `vault.promote`,
+> `vault.audit.list/openAttempts/recover`,
+> `vault.migration.status/run/reset`, `vault.destruction.cleanup`,
+> `vault.restore.reconcile`, `vault.checkpoint`,
+> `vault.reservation.reserve`, `vault.config.set`, `vault.leases.list`).
+> All require `vault:admin` except status/list/bindings-list
+> (`vault:admin` or `vault:use`). No method returns a secret value
+> or wrapped DEK. Key-backup export/import is CLI-only
+> (`vault-key-export` / `vault-key-import`); no RPC takes a passphrase.

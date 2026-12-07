@@ -97,6 +97,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "checks:read",
     "checks:manage",
     "checks:publish",
+    // Vault Phase 1 (issue #36): Admin only (Admin holds
+    // ALL_PERMISSIONS; no other built-in role lists them).
+    "vault:admin",
+    "vault:use",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -347,6 +351,8 @@ pub struct Engine {
     /// Docker-first topology the ENGINE must supervise the worker —
     /// this field is that supervision.
     pub relay: Mutex<crate::relay::RelaySupervisor>,
+    /// Vault Phase 1 (issue #36) runtime state.
+    pub vault: crate::vault::Vault,
     dummy_hash: String,
 }
 
@@ -462,7 +468,7 @@ impl Engine {
         // so a surviving row can only describe a dead launch.
         crate::relay::prune_stale_local_node_row(&conn);
 
-        Ok(Self {
+        let engine = Self {
             conn,
             dek,
             secret_store,
@@ -486,8 +492,14 @@ impl Engine {
             schema_version,
             migrations_applied,
             relay: Mutex::new(crate::relay::RelaySupervisor::new()),
+            vault: crate::vault::placeholder(),
             dummy_hash,
-        })
+        };
+        // Vault startup reconciliation runs before any request is
+        // served: KEK loading, reservation reconciliation, envelope
+        // migration, binding migration, audit replay/reconciliation.
+        crate::vault::startup(&engine);
+        Ok(engine)
     }
 
     /// Self-update (issue #35, Q2): enter or leave maintenance

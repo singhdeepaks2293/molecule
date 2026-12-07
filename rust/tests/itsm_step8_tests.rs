@@ -119,7 +119,12 @@ impl Rpc {
             "auth.login",
             json!({"username": "admin", "password": "correct-horse-battery"}),
         );
-        login["sessionId"].as_str().unwrap().to_string()
+        let session = login["sessionId"].as_str().unwrap().to_string();
+        // Vault Phase 1: tests run degraded (file-backed KEK);
+        // production integration resolution requires the recorded
+        // operator acknowledgement (plan §3.11 class 2).
+        self.ok("vault.degraded.acknowledge", json!({"sessionId": session}));
+        session
     }
 
     fn login_as(&mut self, username: &str) -> String {

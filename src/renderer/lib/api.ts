@@ -462,6 +462,19 @@ export interface RendererApi {
   createSecret(req: Omit<CreateSecretRequest, "sessionId">): Promise<ApiResult<SecretRef>>;
   rotateSecret(req: { id: string; value: string }): Promise<ApiResult<null>>;
   deleteSecret(id: string): Promise<ApiResult<null>>;
+  vaultStatus(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultListSecrets(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultCreateSecret(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultRotateSecret(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultRevokeSecret(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultDeleteSecret(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultListBindings(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultBind(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultUnbind(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultTestSecret(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultKekRotate(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultDegradedAcknowledge(req?: Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultAuditList(req?: Record<string, unknown>): Promise<ApiResult<any>>;
   getSettings(): Promise<ApiResult<AppSettings>>;
   setSettings(settings: AppSettings): Promise<ApiResult<AppSettings>>;
   // ----- ITSM Step 2: native incident management -----
@@ -1791,6 +1804,19 @@ function buildApi(bridge: MoleculeApi | null): RendererApi {
       ),
     deleteSecret: (id) =>
       authed(null, (s) => bridge!.deleteSecret({ sessionId: s, id })),
+    vaultStatus: (req) => authed<any>(null, (s) => bridge!.vaultStatus({ sessionId: s, ...req })),
+    vaultListSecrets: (req) => authed<any>(null, (s) => bridge!.vaultListSecrets({ sessionId: s, ...req })),
+    vaultCreateSecret: (req) => authed<any>(null, (s) => bridge!.vaultCreateSecret({ sessionId: s, ...req })),
+    vaultRotateSecret: (req) => authed<any>(null, (s) => bridge!.vaultRotateSecret({ sessionId: s, ...req })),
+    vaultRevokeSecret: (req) => authed<any>(null, (s) => bridge!.vaultRevokeSecret({ sessionId: s, ...req })),
+    vaultDeleteSecret: (req) => authed<any>(null, (s) => bridge!.vaultDeleteSecret({ sessionId: s, ...req })),
+    vaultListBindings: (req) => authed<any>(null, (s) => bridge!.vaultListBindings({ sessionId: s, ...req })),
+    vaultBind: (req) => authed<any>(null, (s) => bridge!.vaultBind({ sessionId: s, ...req })),
+    vaultUnbind: (req) => authed<any>(null, (s) => bridge!.vaultUnbind({ sessionId: s, ...req })),
+    vaultTestSecret: (req) => authed<any>(null, (s) => bridge!.vaultTestSecret({ sessionId: s, ...req })),
+    vaultKekRotate: (req) => authed<any>(null, (s) => bridge!.vaultKekRotate({ sessionId: s, ...req })),
+    vaultDegradedAcknowledge: (req) => authed<any>(null, (s) => bridge!.vaultDegradedAcknowledge({ sessionId: s, ...req })),
+    vaultAuditList: (req) => authed<any>(null, (s) => bridge!.vaultAuditList({ sessionId: s, ...req })),
     getSettings: () =>
       authed(PREVIEW_SETTINGS, (s) => bridge!.getSettings({ sessionId: s })),
     setSettings: (settings) =>

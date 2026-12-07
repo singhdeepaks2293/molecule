@@ -332,3 +332,9 @@ Items no per-area file could document from the code (see the per-area
 - **Workflow definitions:** versioned rows; 7 seeds are v1, 2 seeds are v2 (`wf-standard-change-execution`, `wf-emergency-change` — issue #15, migration v22). Definition schema versions (Phase 1, migration v24): `schema_version` 0 = legacy, 1 = canonical `molecule-flow/1` (strict keys, pinned `actionVersion`, secret-scanned params); the Rust-owned catalogue lives in `workflow_catalogue` (v1 Phase 1, v2 seeded v25, **v3 seeded v28** — 18 expression operators, `matches`/`changed` still `supported:false`).
 - **Search mappings:** versioned (`search_mappings` v1 seeds in v8).
 - **API:** `apiVersion: "1"` on every response; no per-method versioning.
+
+> Vault amendment (2026-12-07, issue #36 Phase 1): schema **v29**,
+> **458** JSON-RPC methods (430 + 28 `vault.*`), **56** permissions
+> (54 + `vault:admin`/`vault:use`), event registry **436**
+> (430 + 6). Counts re-verified at integration after W11 lands.
+> See `docs/vault-runbook.md`.

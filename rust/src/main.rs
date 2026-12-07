@@ -28,6 +28,7 @@ mod relay;
 mod search;
 mod secret_scan;
 mod update;
+mod vault;
 mod workflow;
 
 use std::{
@@ -146,6 +147,105 @@ fn handle_line(engine: &engine::Engine, line: &str) -> Value {
     }
 }
 
+/// Vault key backup CLI (plan §3.7): the passphrase travels only
+/// through this interactive entry path — never an RPC parameter,
+/// environment variable, config file, or log. Read from /dev/tty
+/// with echo disabled when available, else stdin.
+fn read_passphrase(prompt: &str) -> zeroize::Zeroizing<Vec<u8>> {
+    use std::io::{BufRead, Write};
+    if let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        let _ = write!(tty, "{prompt}");
+        let _ = tty.flush();
+        // Disable echo via termios when possible.
+        let fd = {
+            use std::os::unix::io::AsRawFd;
+            tty.as_raw_fd()
+        };
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        let have_termios = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;
+        if have_termios {
+            let mut noecho = orig;
+            noecho.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) };
+        }
+        let mut line = String::new();
+        let reader = std::io::BufReader::new(tty.try_clone().unwrap());
+        let _ = reader.lines().next().map(|l| line = l.unwrap_or_default());
+        if have_termios {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+        }
+        let _ = writeln!(tty);
+        return zeroize::Zeroizing::new(line.trim_end_matches(['\n', '\r']).as_bytes().to_vec());
+    }
+    eprint!("{prompt}");
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    zeroize::Zeroizing::new(line.trim_end_matches(['\n', '\r']).as_bytes().to_vec())
+}
+
+fn vault_key_cli(args: &[String]) -> Option<i32> {
+    let export = args.iter().position(|a| a == "vault-key-export");
+    let import = args.iter().position(|a| a == "vault-key-import");
+    let (pos, is_export) = match (export, import) {
+        (Some(p), _) => (p, true),
+        (_, Some(p)) => (p, false),
+        _ => return None,
+    };
+    let Some(path) = args.get(pos + 1) else {
+        eprintln!(
+            "usage: molecule-engine vault-key-{} <path>",
+            if is_export { "export" } else { "import" }
+        );
+        return Some(2);
+    };
+    let rollback = args.iter().any(|a| a == "--rollback");
+    let engine = match engine::Engine::open(&data_dir()) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("molecule-engine: engine open failed: {e}");
+            return Some(1);
+        }
+    };
+    let passphrase = read_passphrase("Vault key-backup passphrase: ");
+    if is_export {
+        let confirm = read_passphrase("Confirm passphrase: ");
+        if *passphrase != *confirm {
+            eprintln!("passphrases do not match; nothing exported");
+            return Some(1);
+        }
+    }
+    let result = if is_export {
+        vault::export_key_backup(
+            &engine,
+            "operator:cli",
+            std::path::Path::new(path),
+            &passphrase,
+        )
+    } else {
+        vault::import_key_backup(
+            &engine,
+            "operator:cli",
+            std::path::Path::new(path),
+            &passphrase,
+            rollback,
+        )
+    };
+    match result {
+        Ok(v) => {
+            println!("{}", v);
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("molecule-engine: {}", e.message);
+            Some(1)
+        }
+    }
+}
+
 fn main() {
     // Self-update #35 (Q3/Q6): `--verify-db <path>` verifies a
     // SQLite backup file (open read-only, integrity + foreign-key
@@ -158,6 +258,9 @@ fn main() {
     // it, and the exit code is 0 / 1.
     {
         let args: Vec<String> = std::env::args().collect();
+        if let Some(code) = vault_key_cli(&args) {
+            std::process::exit(code);
+        }
         if let Some(pos) = args.iter().position(|a| a == "--verify-db") {
             let Some(path) = args.get(pos + 1) else {
                 eprintln!("molecule-engine: --verify-db requires a path");

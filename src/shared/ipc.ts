@@ -303,6 +303,8 @@ export const PERMISSIONS = [
   "role:admin",
   "secret:reference:read",
   "secret:reference:manage",
+  "vault:admin",
+  "vault:use",
   "session:revoke",
   "policy:admin",
   "service:admin",
@@ -695,6 +697,19 @@ export type MoleculeMethod =
   | "aaa.secrets.create"
   | "aaa.secrets.rotate"
   | "aaa.secrets.delete"
+  | "vault.status"
+  | "vault.secrets.list"
+  | "vault.secrets.create"
+  | "vault.secrets.rotate"
+  | "vault.secrets.revoke"
+  | "vault.secrets.delete"
+  | "vault.bindings.list"
+  | "vault.bindings.bind"
+  | "vault.bindings.unbind"
+  | "vault.testSecret"
+  | "vault.kek.rotate"
+  | "vault.degraded.acknowledge"
+  | "vault.audit.list"
   | "settings.get"
   | "settings.set"
   | "itsm.incident.list"
@@ -1326,6 +1341,20 @@ export interface MoleculeApi {
   createSecret(req: CreateSecretRequest): Promise<ApiResult<SecretRef>>;
   rotateSecret(req: { sessionId: string; id: string; value: string }): Promise<ApiResult<null>>;
   deleteSecret(req: { sessionId: string; id: string }): Promise<ApiResult<null>>;
+  // Vault Phase 1 (issue #36): metadata-only; values never returned.
+  vaultStatus(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultListSecrets(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultCreateSecret(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultRotateSecret(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultRevokeSecret(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultDeleteSecret(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultListBindings(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultBind(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultUnbind(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultTestSecret(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultKekRotate(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultDegradedAcknowledge(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
+  vaultAuditList(req: { sessionId: string } & Record<string, unknown>): Promise<ApiResult<any>>;
   getSettings(req: { sessionId: string }): Promise<ApiResult<AppSettings>>;
   setSettings(req: AppSettings & { sessionId: string }): Promise<ApiResult<AppSettings>>;
   // ----- ITSM Step 2: native incident management -----

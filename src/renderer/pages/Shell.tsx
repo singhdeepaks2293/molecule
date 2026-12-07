@@ -66,6 +66,7 @@ const NAV_SECTIONS: NavSection[] = [
     title: "Administration",
     items: [
       { path: "/app/secrets", label: "Secret References", icon: "key" },
+      { path: "/app/vault", label: "Vault", icon: "key" },
       { path: "/app/health", label: "Service Health", icon: "pulse" },
       { path: "/app/approvals", label: "Approvals", icon: "checkCircle" },
       { path: "/app/settings", label: "Settings", icon: "gear" },

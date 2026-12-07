@@ -961,24 +961,32 @@ fn get_live_instance(conn: &Connection, id: &str) -> Result<Value, ApiError> {
 /// Read the credential value for an instance from the engine secret
 /// store. The value is used to build one request header and is never
 /// stored, logged, or returned.
-fn read_auth_secret(engine: &Engine, secret_id: &str) -> Result<String, ApiError> {
-    let enc: String = engine
-        .conn
-        .query_row(
-            "SELECT value_enc FROM secrets WHERE id = ?1",
-            params![secret_id],
-            |r| r.get(0),
+fn read_auth_secret(
+    engine: &Engine,
+    instance_id: &str,
+    secret_id: &str,
+) -> Result<zeroize::Zeroizing<String>, ApiError> {
+    // Vault Phase 1: engine-determined consumer identity (the
+    // integration instance row), binding checked at every use,
+    // audit attempt durable before decryption, Zeroizing end to
+    // end (the previous plain-String return is fixed).
+    let bytes = crate::vault::resolve(engine, &crate::vault::ResolveRequest {
+        principal: "system:integration",
+        consumer_type: "integration",
+        consumer_id: instance_id,
+        secret_ref: secret_id,
+        by_name: false,
+        lease_id: None,
+        production_integration: true,
+    }).map_err(|_| {
+        ApiError::validation(
+            "Auth secret could not be resolved (binding, revocation, expiry, degraded-mode policy, or audit state)"
+                .to_string(),
         )
-        .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::validation(format!(
-                "Auth secret '{secret_id}' does not exist; create it via secrets.create first"
-            ))
-        })?;
-    let bytes = engine.decrypt_value(&enc).map_err(ApiError::from)?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| ApiError::validation("Auth secret is not valid UTF-8 text".to_string()))
+    })?;
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| ApiError::validation("Auth secret is not valid UTF-8 text".to_string()))?;
+    Ok(zeroize::Zeroizing::new(text))
 }
 
 /// Build the auth header for an instance. Generic instances use
@@ -1006,7 +1014,8 @@ fn auth_header(engine: &Engine, inst: &Value) -> Result<(String, String), ApiErr
                 "Instance has no auth secret configured (authSecretId); store a credential via secrets.create and set it on the instance first".to_string(),
             )
         })?;
-        let value = read_auth_secret(engine, id)?;
+        let instance_id = inst.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let value = read_auth_secret(engine, instance_id, id)?;
         return crate::itsm_step8::platform_auth_header(&profile, method, &value)
             .map_err(|e| e.to_api_error());
     }
@@ -1015,10 +1024,11 @@ fn auth_header(engine: &Engine, inst: &Value) -> Result<(String, String), ApiErr
             "Instance has no auth secret configured (authSecretId); store a credential via secrets.create and set it on the instance first".to_string(),
         )),
         Some(id) => {
-            let value = read_auth_secret(engine, id)?;
+            let instance_id = inst.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let value = read_auth_secret(engine, instance_id, id)?;
             match method {
-                "api-key" => Ok(("X-Api-Key".to_string(), value)),
-                "bearer" => Ok(("Authorization".to_string(), format!("Bearer {value}"))),
+                "api-key" => Ok(("X-Api-Key".to_string(), value.to_string())),
+                "bearer" => Ok(("Authorization".to_string(), format!("Bearer {}", *value))),
                 "basic" => {
                     if !value.contains(':') {
                         return Err(ApiError::validation(
@@ -1150,6 +1160,10 @@ pub fn instance_create(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )?;
         Ok(())
     })?;
+    // Vault binding for the new instance consumer.
+    if let Some(secret_id) = itsm::p_opt_str(params, "authSecretId") {
+        crate::vault::bind(engine, &ctx.username, secret_id, "integration", &id)?;
+    }
     audit_integration(
         engine,
         &ctx,
@@ -1287,6 +1301,7 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             changes.push(format!("trustedAutoImport={v}"));
         }
         if let Some(secret_id) = params.get("authSecretId").and_then(|v| v.as_str()) {
+            crate::vault::check_migration_fence(&engine.conn)?;
             let exists: i64 = engine
                 .conn
                 .query_row(
@@ -1305,6 +1320,7 @@ pub fn instance_update(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 params![secret_id, ctx.username, now_str(), id],
             ).map_err(ApiError::from)?;
             changes.push("authSecretId".to_string());
+            crate::vault::bind(engine, &ctx.username, secret_id, "integration", &id)?;
         }
         if changes.is_empty() {
             return Err(ApiError::validation(

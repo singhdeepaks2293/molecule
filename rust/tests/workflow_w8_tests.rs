@@ -772,7 +772,10 @@ fn w8_registry_registers_compensation_unblocked() {
     let total: i64 = db
         .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(total, 430, "registry must hold 430 types, got {total}");
+    assert_eq!(
+        total, 436,
+        "registry must hold 436 types (430 + 6 vault), got {total}"
+    );
     let workflow: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM event_schemas WHERE event_type LIKE 'molecule.workflow.%' AND version = 1",

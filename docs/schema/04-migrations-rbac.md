@@ -4827,3 +4827,16 @@ Things this file could not document from the code, and why. Nothing here is gues
 ---
 
 *Generated from `~/workspace/molecule` at HEAD `3675af7` for issue #14. Counts verified as described in the header note; anything not verifiable from the code is listed under 'Not documented' rather than asserted.*
+
+> Vault amendment (2026-12-07, issue #36 Phase 1): migration **v29**
+> (next free after v28; v23 stays reserved for issue #9) — envelope
+> encryption schema: `secrets` becomes the logical record
+> (`legacy_value_enc` staged for the startup re-wrap, then cleared),
+> `secret_versions` (material-nullability CHECK), `secret_bindings`
+> + binding-migration progress/state, `kek_versions`/`kek_rotations`,
+> `vault_counters`, vault audit tables (attempts, pending outcomes,
+> state, aggregates, aggregate events, failure replay, chain
+> checkpoints), `vault_key_imports`, `vault_leases`, `vault_config`.
+> Permissions **56** (54 + `vault:admin`, `vault:use`, Admin only).
+> Event registry **436** (430 + 6 `molecule.security.*` vault events).
+> See `docs/vault-runbook.md`.

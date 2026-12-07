@@ -339,24 +339,25 @@ pub fn validate_base_url(raw: &str, model: &str) -> Result<String, ApiError> {
 /// Read the configured API key value from the engine secret store.
 /// The value is used to build one `Authorization: ApiKey` header
 /// and is never stored, logged, or returned.
-fn read_api_key(engine: &Engine, secret_id: &str) -> Result<String, ApiError> {
-    let enc: String = engine
-        .conn
-        .query_row(
-            "SELECT value_enc FROM secrets WHERE id = ?1",
-            params![secret_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::validation(format!(
-                "API key secret '{secret_id}' does not exist; create it via secrets.create first"
-            ))
-        })?;
-    let bytes = engine.decrypt_value(&enc).map_err(ApiError::from)?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| ApiError::validation("API key secret is not valid UTF-8 text".to_string()))
+fn read_api_key(engine: &Engine, secret_id: &str) -> Result<zeroize::Zeroizing<String>, ApiError> {
+    // Vault Phase 1: resolved through the vault with the
+    // elasticsearch consumer identity; binding checked at use.
+    let bytes = crate::vault::resolve(
+        engine,
+        &crate::vault::ResolveRequest {
+            principal: "system:search",
+            consumer_type: "elasticsearch",
+            consumer_id: "1",
+            secret_ref: secret_id,
+            by_name: false,
+            lease_id: None,
+            production_integration: false,
+        },
+    )
+    .map_err(|_| ApiError::validation("API key secret could not be resolved".to_string()))?;
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| ApiError::validation("API key secret is not valid UTF-8 text".to_string()))?;
+    Ok(zeroize::Zeroizing::new(text))
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +371,7 @@ fn read_api_key(engine: &Engine, secret_id: &str) -> Result<String, ApiError> {
 /// there is no code path that disables verification.
 pub struct EsClient {
     base_url: String,
-    api_key: Option<String>,
+    api_key: Option<zeroize::Zeroizing<String>>,
     agent: ureq::Agent,
 }
 
@@ -428,7 +429,7 @@ impl EsClient {
         content_type: &str,
     ) -> Result<Value, EsError> {
         let url = format!("{}{}", self.base_url, path);
-        let auth = self.api_key.as_ref().map(|key| format!("ApiKey {key}"));
+        let auth = self.api_key.as_ref().map(|key| format!("ApiKey {}", **key));
         // ureq 3 types GET/DELETE builders (`WithoutBody`) differently
         // from PUT/POST builders (`WithBody`), so each method builds
         // its own request; the header set is the same everywhere.
@@ -1772,6 +1773,11 @@ pub fn elasticsearch_configure(engine: &Engine, params: &Value) -> Result<Value,
         .get("enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    // Vault: fence checked before the reference change; binding
+    // created for the elasticsearch consumer and errors propagated
+    // (a saved config whose binding failed would be unusable).
+    crate::vault::check_migration_fence(&engine.conn)?;
+    let previous_secret_id = load_config(&engine.conn).api_key_secret_id;
     engine
         .conn
         .execute(
@@ -1779,6 +1785,12 @@ pub fn elasticsearch_configure(engine: &Engine, params: &Value) -> Result<Value,
             params![if enabled { 1 } else { 0 }, model, base_url, secret_id, ctx.username, now_str()],
         )
         .map_err(ApiError::from)?;
+    crate::vault::bind(engine, &ctx.username, &secret_id, "elasticsearch", "1")?;
+    if let Some(prev) = previous_secret_id.as_deref() {
+        if !prev.is_empty() && prev != secret_id {
+            crate::vault::unbind(engine, &ctx.username, prev, "elasticsearch", "1")?;
+        }
+    }
     let _ = engine.audit(
         &ctx.username,
         "search.elasticsearch.configure",
