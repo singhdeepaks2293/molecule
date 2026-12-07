@@ -153,9 +153,10 @@ class FakeCompose {
 }
 
 class FakeEngine {
-  constructor({ healthFailsForCandidate = false } = {}) {
+  constructor({ healthFailsForCandidate = false, candidateSchema = 29 } = {}) {
     this.state = 'verifying';
     this.healthFailsForCandidate = healthFailsForCandidate;
+    this.candidateSchema = candidateSchema;
     this.outcome = null;
     this.manifest = {
       version: '1.1.0', commit: CANDIDATE, previousCommit: DEPLOYED,
@@ -178,11 +179,11 @@ class FakeEngine {
   async health(opId, expectedCommit) {
     if (this.state === 'migrating') this.state = 'validating';
     if (expectedCommit === CANDIDATE && this.healthFailsForCandidate) {
-      return { passed: false, schemaVersion: 29, commit: expectedCommit, layers: [
+      return { passed: false, schemaVersion: this.candidateSchema, commit: expectedCommit, layers: [
         { name: 'gate', passed: false, detail: 'gated-inconsistent: attestation lags database' },
         { name: 'version', passed: true, detail: 'ok' }] };
     }
-    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? 29 : 28,
+    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? this.candidateSchema : 28,
       commit: expectedCommit, layers: [] };
   }
   async recordOutcome(opId, outcome) {
@@ -196,7 +197,7 @@ class FakeEngine {
   }
 }
 
-function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
+function setup({ healthFailsForCandidate = false, candidateSchema = 29, freeBytes = 10 ** 12 } = {}) {
   const statfsState = { free: freeBytes };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-orch-'));
   const projectDirectory = path.join(dir, 'proj');
@@ -236,7 +237,7 @@ function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
   docker.backupsDir = cfg.backupsDir;
   const compose = new FakeCompose(docker);
   docker.composeCalls = compose.calls;
-  const engine = new FakeEngine({ healthFailsForCandidate });
+  const engine = new FakeEngine({ healthFailsForCandidate, candidateSchema });
   // Restored backup reverts the operation row to maintenance.
   docker.onRestore = () => { engine.state = 'maintenance'; };
   const gate = new GateManager({ journal, keys, controlDir: cfg.controlDir, identity });
@@ -300,6 +301,26 @@ test('full D4 promotion: gate, backup, candidate, provisional+final, aliases, jo
   assert.ok(soleLabels.indexOf('before-backup') < soleLabels.indexOf('before-candidate'));
   // Terminal run refused on re-accept.
   await assert.rejects(s.orchestrator.acceptRun('op1'), /terminal/);
+});
+
+test('live 2ba538d shape: migrationRequired (Unknown paths) but schema == maxRollback promotes', async () => {
+  // Candidate latest schema == deployed == maxRollbackSchema (30 live,
+  // 28 here); manifest migrationRequired is conservative, no bump.
+  const s = setup({ candidateSchema: 28 });
+  s.engine.manifest.components = ['engine', 'unknown'];
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted',
+    JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(s.gate.gatePresent(), false);
+  // Unit boundaries of the same rule.
+  const o = s.orchestrator;
+  assert.equal(o.candidateSchemaFailure({ schemaVersion: 28 }, s.engine.manifest, { schemaVersion: 28 }), null);
+  assert.match(o.candidateSchemaFailure({ schemaVersion: 27 }, s.engine.manifest, { schemaVersion: 28 }), /below/);
+  assert.match(o.candidateSchemaFailure({ schemaVersion: 28 },
+    { ...s.engine.manifest, targetSchemaVersion: 29 }, { schemaVersion: 28 }), /target schema 29/);
+  assert.match(o.candidateSchemaFailure({ schemaVersion: 29 },
+    { ...s.engine.manifest, migrationRequired: false }, { schemaVersion: 28 }), /without migrationRequired/);
 });
 
 test('run acceptance idempotent while running; approval required', async () => {

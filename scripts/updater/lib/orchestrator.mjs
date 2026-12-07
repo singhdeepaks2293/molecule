@@ -846,8 +846,15 @@ export class UpdateOrchestrator {
   }
 
   // Candidate health must report the expected schema: exact target
-  // when the manifest names one, migrated past maxRollbackSchema
-  // when migration is required, unchanged from backup otherwise.
+  // when the manifest names one; otherwise never below the backup
+  // schema, and above it only when migration is declared.
+  // migrationRequired is conservative ("a migration may be
+  // involved" — Unknown-component candidates set it), NOT proof the
+  // candidate carries a schema bump: live 2ba538d had no migration
+  // (candidate latest == deployed == maxRollbackSchema == 30) and
+  // requiring schema > maxRollbackSchema rolled back a healthy
+  // candidate. Equal schema proceeds; rollback then needs no
+  // backup restore for schema reasons.
   candidateSchemaFailure(report, manifest, backup) {
     const schema = report?.schemaVersion;
     if (!Number.isSafeInteger(schema)) {
@@ -857,13 +864,14 @@ export class UpdateOrchestrator {
     if (target !== null && schema !== target) {
       return `candidate schema ${schema} != manifest target schema ${target}`;
     }
-    if (manifest.migrationRequired && Number.isSafeInteger(manifest.maxRollbackSchema) &&
-        schema <= manifest.maxRollbackSchema) {
-      return `candidate schema ${schema} did not migrate past maxRollbackSchema ${manifest.maxRollbackSchema}`;
+    const floor = Number.isSafeInteger(backup?.schemaVersion)
+      ? backup.schemaVersion
+      : (Number.isSafeInteger(manifest.maxRollbackSchema) ? manifest.maxRollbackSchema : null);
+    if (floor !== null && schema < floor) {
+      return `candidate schema ${schema} is below backup/maxRollbackSchema ${floor}`;
     }
-    if (!manifest.migrationRequired && backup &&
-        Number.isSafeInteger(backup.schemaVersion) && schema !== backup.schemaVersion) {
-      return `candidate schema ${schema} != backup schema ${backup.schemaVersion} without migrationRequired`;
+    if (!manifest.migrationRequired && floor !== null && schema !== floor) {
+      return `candidate schema ${schema} != backup schema ${floor} without migrationRequired`;
     }
     return null;
   }
@@ -1854,8 +1862,14 @@ export class UpdateOrchestrator {
       // Assume migrated (conservative), never guess migrationFailed.
       candidateSchema = manifest.migrationRequired ? preSchema + 1 : preSchema;
       schemaSource = 'assumed-migrated';
-    } else if (candidateSchema === preSchema) {
-      migrationFailed = true; // per-migration atomicity model (D4 step 11)
+    } else if (candidateSchema === preSchema &&
+        ((manifest.targetSchemaVersion ?? manifest.schemaVersion ?? preSchema) > preSchema ||
+         (manifest.components || []).includes('migrations'))) {
+      // A real migration was expected but schema did not advance:
+      // per-migration atomicity model (D4 step 11). Equal schema
+      // with only conservative migrationRequired (Unknown paths)
+      // is a no-migration candidate, not a failed migration.
+      migrationFailed = true;
     }
     const inputs = {
       candidateSchema,
