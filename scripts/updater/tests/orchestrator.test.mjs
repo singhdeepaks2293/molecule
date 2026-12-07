@@ -28,6 +28,8 @@ class FakeDocker {
     ]);
     this.tags = new Map([[commitTag(DEPLOYED), DEPLOYED_ID]]);
     this.helperRuns = [];
+    this.pruneCalls = 0;
+    this.onPrune = null;
     this.running = true;
     this.backupsDir = null;
   }
@@ -54,6 +56,7 @@ class FakeDocker {
     return { Id: 'app-container', Image: imageId, State: { Running: this.running, Status: this.running ? 'running' : 'exited' } };
   }
   async assertSoleDataWriter() { return []; }
+  async pruneBuildCache() { this.pruneCalls++; if (this.onPrune) this.onPrune(); return { SpaceReclaimed: 4096 }; }
   async runHelper({ helperImageId, cmd, mounts, labels, onCreated }) {
     const spec = helperSpec({ helperImageId, cmd, mounts, labels });
     auditHelperSpec(spec, { helperImageId }); // real audit on every fake run
@@ -145,7 +148,8 @@ class FakeEngine {
   async signedCall(method) { return { ok: true, method }; }
 }
 
-function setup({ healthFailsForCandidate = false } = {}) {
+function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
+  const statfsState = { free: freeBytes };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-orch-'));
   const projectDirectory = path.join(dir, 'proj');
   for (const d of ['keys', 'journal', 'backups', 'control', 'build', 'repo', 'sentinel', 'proj']) {
@@ -186,12 +190,12 @@ function setup({ healthFailsForCandidate = false } = {}) {
     cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
     identity, adoption,
     sleep: async () => {},
-    statfsFn: () => ({ bavail: 10 ** 9, bsize: 4096 }),
+    statfsFn: () => ({ bavail: statfsState.free, bsize: 1 }),
     fetchHealth: async () => true,
     provenanceFn: async () => ({ remoteUrl: 'canonical', head: CANDIDATE, clean: true }),
   });
   orchestrator.reconciled = true;
-  return { dir, cfg, journal, keys, docker, compose, engine, gate, approvals, retention, orchestrator, envPath };
+  return { dir, cfg, journal, keys, docker, compose, engine, gate, approvals, retention, orchestrator, envPath, statfsState };
 }
 
 async function approve(s) {
@@ -312,4 +316,75 @@ test('retention: external deletion consequences, deadline-only pruning', async (
   s4.docker.images.delete(DEPLOYED_ID);
   breaches = await s4.retention.verifyRetained();
   assert.equal(breaches[0].consequence, 'gated-recovery');
+});
+
+test('disk: staged candidate image reused, no rebuild, headroom-only need', async () => {
+  // Free 2000 < build need (1000*2+1024) but > headroom 1024:
+  // live #35 retry after post-build disk failure.
+  const s = setup({ freeBytes: 2000 });
+  s.docker.images.set(CANDIDATE_ID, {
+    Id: CANDIDATE_ID, Size: 1100,
+    Config: { Labels: { 'org.opencontainers.image.revision': CANDIDATE } },
+  });
+  s.docker.tags.set(commitTag(CANDIDATE), CANDIDATE_ID);
+  s.docker.tags.set('molecule-web:staged', CANDIDATE_ID);
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.ok(!s.compose.calls.includes('build'), 'candidate must not be rebuilt');
+  const reuse = s.journal.last((r) => r.action === 'candidate-image-reuse-check');
+  assert.equal(reuse.reused, true);
+  assert.equal(s.journal.last((r) => r.action === 'candidate-built').reused, true);
+  const pre = s.journal.find((r) => r.action === 'disk-preflight' && r.phase === 'pre-build').pop();
+  assert.equal(pre.buildRequired, false);
+  assert.equal(pre.checks.find((c) => c.fs === 'daemon').need, 1024);
+});
+
+test('disk: candidate tag with wrong revision label is rebuilt, not reused', async () => {
+  const s = setup();
+  s.docker.images.set(CANDIDATE_ID, {
+    Id: CANDIDATE_ID, Size: 1100,
+    Config: { Labels: { 'org.opencontainers.image.revision': 'd'.repeat(40) } },
+  });
+  s.docker.tags.set(commitTag(CANDIDATE), CANDIDATE_ID);
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.ok(s.compose.calls.includes('build'));
+  const reuse = s.journal.last((r) => r.action === 'candidate-image-reuse-check');
+  assert.equal(reuse.reused, false);
+  assert.match(reuse.reason, /revision label/);
+});
+
+test('disk: post-build need is headroom only; builder-cache prune retry recovers', async () => {
+  const s = setup({ freeBytes: 10000 });
+  const origBuild = s.compose.buildCandidate.bind(s.compose);
+  s.compose.buildCandidate = async (args) => {
+    const r = await origBuild(args);
+    s.statfsState.free = 500; // build cache consumed the disk
+    return r;
+  };
+  s.docker.onPrune = () => { s.statfsState.free = 5000; };
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(s.docker.pruneCalls, 1);
+  assert.ok(s.journal.last((r) => r.action === 'builder-cache-pruned'));
+  const post = s.journal.find((r) => r.action === 'disk-preflight' && r.phase === 'post-build').pop();
+  assert.equal(post.buildRequired, false);
+  assert.equal(post.checks.find((c) => c.fs === 'daemon').need, 1024);
+});
+
+test('disk: post-build free above headroom passes without prune (live 1.08G case)', async () => {
+  const s = setup({ freeBytes: 10000 });
+  const origBuild = s.compose.buildCandidate.bind(s.compose);
+  s.compose.buildCandidate = async (args) => {
+    const r = await origBuild(args);
+    s.statfsState.free = 1500; // > headroom, << old 2x-image need
+    return r;
+  };
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(s.docker.pruneCalls, 0);
 });

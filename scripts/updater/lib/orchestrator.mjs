@@ -162,7 +162,15 @@ export class UpdateOrchestrator {
     }
   }
 
-  diskPreflight({ currentImageSize, phase }) {
+  // buildRequired: a candidate build still has to happen, so the
+  // daemon filesystem must hold the new image plus layer cache
+  // (imageSize * layerCacheFactor) on top of headroom. Once the
+  // candidate image exists (built or reused) nothing else writes
+  // image-sized data — backup + journal + recreate fit in headroom
+  // — so demanding another 2x image post-build fails updates whose
+  // build just consumed the cache space (live #35: free 1.08G,
+  // need 3.7G, candidate already staged).
+  diskPreflight({ currentImageSize, phase, buildRequired = true }) {
     const cfg = this.cfg;
     if (!fs.existsSync(cfg.sentinelDir)) {
       throw new Error('daemon-filesystem sentinel mount absent; disk preflight refuses rather than measuring the wrong filesystem');
@@ -172,18 +180,62 @@ export class UpdateOrchestrator {
       return Number(s.bavail) * Number(s.bsize);
     };
     const checks = [
-      { fs: 'daemon', path: cfg.sentinelDir, need: currentImageSize * cfg.layerCacheFactor + cfg.headroomBytes },
+      { fs: 'daemon', path: cfg.sentinelDir,
+        need: (buildRequired ? currentImageSize * cfg.layerCacheFactor : 0) + cfg.headroomBytes },
       { fs: 'build', path: path.dirname(cfg.buildDir), need: cfg.headroomBytes },
       { fs: 'backups', path: cfg.backupsDir, need: cfg.headroomBytes },
       { fs: 'journal', path: cfg.journalDir, need: cfg.headroomBytes },
     ].map((c) => ({ ...c, freeBytes: free(c.path) }));
     const insufficient = checks.filter((c) => c.freeBytes < c.need);
-    this.journal.observation('disk-preflight', { phase, checks });
+    this.journal.observation('disk-preflight', { phase, buildRequired, checks });
     if (insufficient.length) {
       throw new Error(`insufficient disk space (${phase}): ` +
         insufficient.map((c) => `${c.fs} free=${c.freeBytes} need=${c.need}`).join('; '));
     }
     return checks;
+  }
+
+  // Disk preflight with one builder-cache prune retry: stale cache
+  // from earlier builds (or the candidate build itself) is the
+  // usual reason free space is short, and pruning it never touches
+  // tagged images/volumes. Prune failure is journaled, then the
+  // original insufficiency stands.
+  async diskPreflightWithPruneRetry(operationId, opts) {
+    try {
+      return this.diskPreflight(opts);
+    } catch (e) {
+      if (!/insufficient disk space/.test(e.message)
+          || typeof this.docker.pruneBuildCache !== 'function') throw e;
+      try {
+        const pruned = await this.act('builder-cache-prune', operationId,
+          { phase: opts.phase }, () => this.docker.pruneBuildCache());
+        this.journal.observation('builder-cache-pruned', {
+          operationId, phase: opts.phase,
+          spaceReclaimed: pruned?.SpaceReclaimed ?? null,
+        });
+      } catch (pruneErr) {
+        this.journal.observation('builder-cache-prune-failed', {
+          operationId, phase: opts.phase, error: pruneErr.message,
+        });
+        throw e;
+      }
+      return this.diskPreflight(opts);
+    }
+  }
+
+  // Reuse an already-built candidate image (e.g. staged by a prior
+  // attempt that failed after the build) instead of rebuilding:
+  // exact commit tag + revision label must equal the candidate.
+  // Anything else (absent, unlabelled, label mismatch) rebuilds.
+  async existingCandidateImage(candidateCommit) {
+    const tag = commitTag(candidateCommit);
+    const image = await this.docker.inspectImage(tag);
+    if (!image) return { reuse: false, tag, reason: 'absent' };
+    const label = image.Config?.Labels?.['org.opencontainers.image.revision'] || null;
+    if (label !== candidateCommit) {
+      return { reuse: false, tag, imageId: image.Id, reason: `revision label ${label} != candidate` };
+    }
+    return { reuse: true, tag, imageId: image.Id, image };
   }
 
   async helperOneOff(operationId, action, { cmd, mounts = [], labels = {}, entrypoint = null }) {
@@ -266,33 +318,60 @@ export class UpdateOrchestrator {
       }
 
       // ---- Step 2: pre-build disk preflight ----------------------
+      // A candidate image staged by an earlier attempt (exact tag +
+      // revision label) is reused, not rebuilt: no build means no
+      // image-sized disk demand in either preflight.
       phase = 'preflight';
       await this.setStage(operationId, 'preflight', { tolerantOrder: true });
-      this.diskPreflight({ currentImageSize: deployed.imageSize, phase: 'pre-build' });
+      const existing = await this.existingCandidateImage(candidateCommit);
+      this.journal.observation('candidate-image-reuse-check', {
+        operationId, candidateCommit, tag: existing.tag,
+        reused: existing.reuse, imageId: existing.imageId || null,
+        ...(existing.reuse ? {} : { reason: existing.reason }),
+      });
+      await this.diskPreflightWithPruneRetry(operationId, {
+        currentImageSize: deployed.imageSize, phase: 'pre-build',
+        buildRequired: !existing.reuse,
+      });
 
       // ---- Step 3: clone already done; build candidate -----------
       phase = 'building';
       await this.setStage(operationId, 'building', { tolerantOrder: true });
-      const build = await this.act('image-build', operationId,
-        { candidateCommit, tag: commitTag(candidateCommit) },
-        () => this.compose.buildCandidate({
-          checkoutDir: path.join(cfg.buildDir, 'checkout'),
-          candidateCommit, version: manifest.version, timeoutMs: cfg.buildTimeoutMs,
-        }));
-      candidateImageId = await this.docker.imageIdOf(build.tag);
-      if (!candidateImageId) throw new Error(`built image ${build.tag} not found by tag after build`);
-      const candidateImage = await this.docker.inspectImage(candidateImageId);
-      const builtLabel = candidateImage?.Config?.Labels?.['org.opencontainers.image.revision'];
-      if (builtLabel && builtLabel !== candidateCommit) {
-        throw new Error(`built image revision label ${builtLabel} != candidate ${candidateCommit}`);
+      let candidateImage;
+      if (existing.reuse) {
+        candidateImageId = existing.imageId;
+        candidateImage = existing.image;
+      } else {
+        const build = await this.act('image-build', operationId,
+          { candidateCommit, tag: commitTag(candidateCommit) },
+          () => this.compose.buildCandidate({
+            checkoutDir: path.join(cfg.buildDir, 'checkout'),
+            candidateCommit, version: manifest.version, timeoutMs: cfg.buildTimeoutMs,
+          }));
+        candidateImageId = await this.docker.imageIdOf(build.tag);
+        if (!candidateImageId) throw new Error(`built image ${build.tag} not found by tag after build`);
+        candidateImage = await this.docker.inspectImage(candidateImageId);
+        const builtLabel = candidateImage?.Config?.Labels?.['org.opencontainers.image.revision'];
+        if (builtLabel && builtLabel !== candidateCommit) {
+          throw new Error(`built image revision label ${builtLabel} != candidate ${candidateCommit}`);
+        }
       }
       await this.retention.moveAlias('staged', candidateImageId, operationId);
-      this.journal.observation('candidate-built', { operationId, candidateImageId, tag: build.tag });
+      this.journal.observation('candidate-built', {
+        operationId, candidateImageId, tag: commitTag(candidateCommit),
+        reused: existing.reuse,
+      });
 
       // ---- Step 4: post-build preflight --------------------------
+      // Candidate exists now: remaining writes are backup/journal,
+      // covered by headroom. If even that is short, prune builder
+      // cache (the build's own cache) and re-check once.
       phase = 'post-build-preflight';
       await this.setStage(operationId, 'preflight', { tolerantOrder: true });
-      this.diskPreflight({ currentImageSize: candidateImage?.Size || deployed.imageSize, phase: 'post-build' });
+      await this.diskPreflightWithPruneRetry(operationId, {
+        currentImageSize: candidateImage?.Size || deployed.imageSize,
+        phase: 'post-build', buildRequired: false,
+      });
       await this.retention.moveAlias('previous', deployed.imageId, operationId);
       const graceDeadline = new Date(this.clock().getTime() + 365 * 24 * 3600 * 1000).toISOString();
       await this.retention.recordRetained({

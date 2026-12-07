@@ -180,6 +180,15 @@ export class DockerClient {
   deleteImage(id) { // exact ID only, never by tag/broad membership
     return this.request('DELETE', `/images/${encodeURIComponent(id)}?force=false&noprune=false`);
   }
+  // Build-cache prune only (POST /build/prune, `docker builder
+  // prune`): removes builder cache records, never tagged images,
+  // containers, or volumes. Candidate/deployed image layers stay.
+  // Used by the orchestrator when a disk preflight fails, so cache
+  // the candidate build just wrote cannot fail its own update
+  // (live #35: build consumed ~4G cache, post-build free 1.08G).
+  pruneBuildCache() {
+    return this.request('POST', '/build/prune?all=true');
+  }
 
   inspectContainer(id) { return this.request('GET', `/containers/${encodeURIComponent(id)}/json`); }
   listContainers({ all = true, filters = null } = {}) {
