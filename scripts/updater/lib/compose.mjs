@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { canonicalJSON, sha256hex } from './canonical.mjs';
 import { encryptWithSnapshotKey, decryptWithSnapshotKey } from './keybundle.mjs';
 
-export function runArgv(argv, { cwd = null, env = null, timeoutMs = 120000, input = null } = {}) {
+export function runArgv(argv, { cwd = null, env = null, timeoutMs = 120000, input = null, onLine = null } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       cwd: cwd || undefined,
@@ -16,15 +16,27 @@ export function runArgv(argv, { cwd = null, env = null, timeoutMs = 120000, inpu
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';
+    // Live line streaming for GUI progress (#35): split on \n and
+    // \r (build progress redraws), emit complete lines as they
+    // arrive; a trailing partial line flushes on close.
+    let lineBuf = '';
+    const feed = (text) => {
+      if (!onLine) return;
+      lineBuf += text;
+      const parts = lineBuf.split(/\r\n|\r|\n/);
+      lineBuf = parts.pop();
+      for (const line of parts) { try { onLine(line); } catch { /* log sink never breaks the command */ } }
+    };
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`command timed out after ${timeoutMs}ms: ${argv[0]} ${argv.slice(1, 4).join(' ')}...`));
     }, timeoutMs);
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => { stdout += d; feed(String(d)); });
+    child.stderr.on('data', (d) => { stderr += d; feed(String(d)); });
     child.on('error', (e) => { clearTimeout(timer); reject(e); });
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (onLine && lineBuf) { try { onLine(lineBuf); } catch { /* ignore */ } }
       resolve({ code, stdout, stderr });
     });
     if (input !== null) child.stdin.write(input);
@@ -100,16 +112,16 @@ export class ComposeDriver {
   }
   // Candidate build via the bundled docker CLI (argv only). Build args
   // carry commit/version only — never a credential.
-  async buildCandidate({ checkoutDir, candidateCommit, version = null, timeoutMs = 30 * 60 * 1000 }) {
+  async buildCandidate({ checkoutDir, candidateCommit, version = null, timeoutMs = 30 * 60 * 1000, onLine = null }) {
     const tag = `molecule-web:${candidateCommit.slice(0, 12)}`;
-    const argv = [this.dockerBin, 'build',
+    const argv = [this.dockerBin, 'build', '--progress=plain',
       '-f', 'Dockerfile.web',
       '--build-arg', `MOLECULE_COMMIT=${candidateCommit}`];
     if (version) argv.push('--build-arg', `MOLECULE_VERSION=${version}`);
     argv.push('--label', 'molecule.update.managed=true',
       '--label', `org.opencontainers.image.revision=${candidateCommit}`,
       '-t', tag, '.');
-    const r = await this.runner(argv, { cwd: checkoutDir, env: this.env(), timeoutMs });
+    const r = await this.runner(argv, { cwd: checkoutDir, env: this.env(), timeoutMs, onLine });
     return { tag, outputTail: r.stdout.slice(-2000) };
   }
 

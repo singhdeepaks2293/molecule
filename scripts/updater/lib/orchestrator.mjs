@@ -14,6 +14,7 @@ import { verifyBackupFile } from './backup.mjs';
 import { envFilePath, snapshotFile } from './config.mjs';
 import { isTerminal } from './attestation.mjs';
 import { statusLive } from './engine-rpc.mjs';
+import { LiveLog } from './livelog.mjs';
 
 const sleepDefault = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -39,6 +40,8 @@ export class UpdateOrchestrator {
     this.reconcileReport = null;
     this.lastResult = null;
     this.opState = null;
+    // Bounded scrubbed live log tail for GUI progress (#35).
+    this.liveLog = new LiveLog();
   }
 
   // Intent/outcome wrapper for every external action.
@@ -133,6 +136,8 @@ export class UpdateOrchestrator {
       approver: approval.approver, approvalId: approval.approvalId,
     });
     this.runningOperationId = operationId;
+    this.liveLog.begin(operationId);
+    this.liveLog.push(`update accepted for candidate ${op.candidateCommit}`);
     const done = this.execute(operationId, op, approval)
       .then((result) => { this.lastResult = result; return result; })
       .catch((e) => {
@@ -149,6 +154,7 @@ export class UpdateOrchestrator {
       const r = await this.act('set-stage', operationId, { stage },
         () => this.engine.setStage(operationId, stage, this.opState));
       this.opState = stage;
+      this.liveLog.setStage(stage);
       return r;
     } catch (e) {
       // Existing engine state order is verifying->building->preflight;
@@ -347,6 +353,7 @@ export class UpdateOrchestrator {
           () => this.compose.buildCandidate({
             checkoutDir: path.join(cfg.buildDir, 'checkout'),
             candidateCommit, version: manifest.version, timeoutMs: cfg.buildTimeoutMs,
+            onLine: (line) => this.liveLog.push(line),
           }));
         candidateImageId = await this.docker.imageIdOf(build.tag);
         if (!candidateImageId) throw new Error(`built image ${build.tag} not found by tag after build`);
@@ -357,9 +364,16 @@ export class UpdateOrchestrator {
         }
       }
       await this.retention.moveAlias('staged', candidateImageId, operationId);
+      this.liveLog.push(existing.reuse
+        ? 'candidate image reused (already staged); skipping build'
+        : `candidate image built: ${commitTag(candidateCommit)}`);
       this.journal.observation('candidate-built', {
         operationId, candidateImageId, tag: commitTag(candidateCommit),
         reused: existing.reuse,
+        // Bounded scrubbed build-output tail, journaled once at
+        // build end (live lines stream via status, not per-line
+        // journal records).
+        logTail: this.liveLog.snapshot().lines,
       });
 
       // ---- Step 4: post-build preflight --------------------------
@@ -550,7 +564,8 @@ export class UpdateOrchestrator {
       });
       return { operationId, outcome: 'promoted', candidateCommit, candidateImageId };
     } catch (e) {
-      this.journal.observation('execute-failure', { operationId, phase, error: e.message });
+      this.liveLog.push(`failed during ${phase}: ${e.message}`);
+      this.journal.observation('execute-failure', { operationId, phase, error: e.message, logTail: this.liveLog.snapshot().lines });
       // Failure handling by phase: before gate, old container
       // untouched, record failed. After candidate start, rollback
       // decision path. Between gate and candidate, restart previous

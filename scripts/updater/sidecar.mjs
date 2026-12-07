@@ -389,7 +389,11 @@ export function statusReport(sc) {
           candidateCommit: repoAdvanceFailed.candidateCommit ?? null,
           error: repoAdvanceFailed.error ?? null }
       : null,
-    stage: sc.orchestrator?.stage ?? null,
+    stage: sc.orchestrator?.liveLog?.stage ?? sc.orchestrator?.opState ?? sc.orchestrator?.stage ?? null,
+    // Live progress for the Updates panel: bounded scrubbed log
+    // tail + stage, polled while a run executes (#35).
+    logTail: sc.orchestrator?.liveLog ? sc.orchestrator.liveLog.snapshot().lines : [],
+    logOperationId: sc.orchestrator?.liveLog?.operationId ?? null,
     approval: sc.approvals?.latest?.() ?? null,
     journal: sc.journalError ? { error: sc.journalError.message } : sc.journal.stats(),
     reconcileReport: sc.reconcileReport,

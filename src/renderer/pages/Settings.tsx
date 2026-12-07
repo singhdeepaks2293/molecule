@@ -200,6 +200,13 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const [error, setError] = useState<string | null>(null);
   const runningRef = useRef(false);
   runningRef.current = running;
+  const logPaneRef = useRef<HTMLPreElement | null>(null);
+  const logLines = updater?.logTail ?? [];
+  // Keep the live log pinned to the newest line while it streams.
+  useEffect(() => {
+    const el = logPaneRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logLines.length, running]);
 
   /** Backend-driven permission: the engine enforces `update:admin`
    *  for every `update.*` method and for `app.updateRun`. */
@@ -272,7 +279,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
 
   useEffect(() => {
     if (!running) return;
-    const timer = setInterval(() => void loadStatus(), 3000);
+    const timer = setInterval(() => void loadStatus(), 2000);
     return () => clearInterval(timer);
   }, [running, loadStatus]);
 
@@ -497,6 +504,32 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             <dt>Operation</dt>
             <dd className="mono">{lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
           </dl>
+          <pre
+            ref={logPaneRef}
+            className="mono"
+            aria-live="polite"
+            aria-label="Live update log"
+            style={{
+              marginTop: 12,
+              maxHeight: 260,
+              overflowY: "auto",
+              overflowX: "auto",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-all",
+              fontSize: 12,
+              lineHeight: 1.5,
+              padding: "10px 12px",
+              border: "1px solid var(--border, #d8d2c4)",
+              borderRadius: 6,
+              background: "var(--surface-muted, #f3f0e8)",
+            }}
+          >
+            {logLines.length
+              ? logLines.join("\n")
+              : reconnecting
+                ? "Restarting — reconnecting…"
+                : "Waiting for updater output…"}
+          </pre>
           <p className="form-note">
             The container restarts twice during an update (candidate
             start, then final promotion), so this page will briefly

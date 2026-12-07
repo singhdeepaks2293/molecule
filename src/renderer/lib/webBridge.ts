@@ -578,6 +578,9 @@ export interface UpdaterStatus {
   state?: string;
   operationId?: string;
   gated?: boolean;
+  /** Bounded scrubbed live log tail while a run executes (#35). */
+  logTail?: string[];
+  logOperationId?: string | null;
   [key: string]: unknown;
 }
 
