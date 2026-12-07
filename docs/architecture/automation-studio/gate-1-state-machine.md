@@ -1,5 +1,27 @@
 # Gate 1 — State Machines
 
+> **Gate 1 Revision 12 (R12) — connection/handle ordering fix,
+> 2026-12-07 (issue #28).** ChatGPT exact-text R11 review: AGREE
+> WITH CHANGES — R11's "confirm both connections before the first
+> read" was circular: the engine cannot call `ConnectNamedPipe` on
+> the token pipe until it knows `hRead`'s value, which arrives in
+> the `HANDLE:` stdin line it was told not to consume first. Qwen
+> R11 review: AGREE. R12 fixes the ordering only (doc A §7.1;
+> summaries aligned): (1) confirm stdin connection on the known
+> standard-input handle, (2) read/validate the `HANDLE:` line,
+> (3) confirm token-pipe connection via `ConnectNamedPipe` on that
+> handle, (4) read 32-byte token + EOF — all inside the same single
+> 5 s monotonic deadline, no RPC or maintenance authority until the
+> complete handshake succeeds. Deadline comparison is `>=`
+> (equality is expired) with a boundary test. [Withdrawn in R12:
+> "the engine confirms both connections before its first read" and
+> "the `HANDLE:` line is not consumed until both connections are
+> confirmed" — superseded by the sequence above.] OD approvals
+> unchanged. Windows remains contract-only, not compiled or run; no
+> Windows verification claimed. R12 is documentation only; closure
+> of #28 follows the reviewers' agreement on this R12 text.
+> Base: R11 `7bcd344`.
+
 > **Gate 1 Revision 11 (R11) — deadline revalidation, ConnectNamedPipe
 > lifecycle, cross-platform table correction, 2026-12-07 (issue #28).**
 > ChatGPT R10 review: AGREE WITH CHANGES, unconditional AGREE promised
@@ -723,8 +745,9 @@ verifies EOF within the bounded policy (R7: whole sequence 5 s; R8: the
 one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`; the read
 is overlapped I/O on `FILE_FLAG_OVERLAPPED` named pipes with
 targeted `CancelIoEx` and completion wait — R10, synchronous reader
-thread withdrawn; R11: both connections confirmed via overlapped
-`ConnectNamedPipe` before the first read inside the same deadline,
+thread withdrawn; R12 sequence: stdin connection confirmed via
+overlapped `ConnectNamedPipe`, then `HANDLE:` line, then token
+connection, then token + EOF, inside the same deadline,
 deadline revalidated at every completion, immediate completion
 consumes its byte count directly (`GetOverlappedResult`
 pending-only), late completion discarded `TOKEN_READ_TIMEOUT`; the
