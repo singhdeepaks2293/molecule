@@ -595,6 +595,151 @@ export async function reconcileOnStartup(sc) {
   return done(needsOperator);
 }
 
+// Evidence-bound terminalize for a gate-present NON-terminal
+// operation whose run already failed conclusively in the journal
+// (live #35 e0168488: execute-failure at candidate-start on .env
+// chown EPERM, then gate-clear-failed; DB row stuck 'maintenance',
+// gate present, deployed previous release manually restarted
+// healthy, env back on previous + maintenance=0). The orchestrator
+// never recorded a terminal because its recovery clear threw, and
+// terminal-gate reconcile dead-ended on "non-terminal". This path
+// records terminal 'failed' ONLY on the full proof set, checked
+// before anything is recorded:
+//   - journal execute-failure for this operation, and no journal
+//     proof the candidate container ever started (no
+//     compose-up-candidate / candidate-container record);
+//   - gate file + gateState:set attestation bind this operation
+//     and its DB state;
+//   - running commit == deployed truth, != candidate;
+//   - .env MOLECULE_IMAGE resolves to the deployed image (never
+//     the candidate), MOLECULE_START_MAINTENANCE=0;
+//   - app container running the deployed image, sole RW data
+//     writer, and no running candidate container anywhere;
+//   - previous-release health passes bound to that exact
+//     container/image/commit.
+// Any mismatch refuses with the gate untouched.
+async function terminalizeExecuteFailedOperation(sc, { op, att, records, runningCommit, deployedCommit }) {
+  const operationId = op.operationId;
+  const candidateCommit = op.candidateCommit || null;
+  const refuse = (why) => {
+    throw new Error(`operation ${operationId} is ${op.state} (non-terminal); refusing to terminalize/clear the gate: ${why}`);
+  };
+  const failure = [...records].reverse().find((r) =>
+    r.kind === 'observation' && r.action === 'execute-failure' &&
+    r.operationId === operationId && r.error) || null;
+  if (!failure) refuse('no journal execute-failure record for this operation');
+  const candidateStarted = records.some((r) => r.operationId === operationId &&
+    ((r.kind === 'intent' && r.action === 'compose-up-candidate') ||
+     (r.kind === 'observation' && r.action === 'candidate-container')));
+  if (candidateStarted)
+    refuse('journal shows the candidate container started; rollback/recovery proof required, not terminalize');
+  const gateClearFailed = [...records].reverse().find((r) =>
+    r.kind === 'observation' && r.action === 'gate-clear-failed' &&
+    r.operationId === operationId) || null;
+  // Gate/attestation binding: the gate being cleared must be this
+  // operation's gate, attested in its current DB state.
+  if (typeof sc.gate.readGateFile === 'function') {
+    const gateFile = sc.gate.readGateFile();
+    if (!gateFile || gateFile.operationId !== operationId)
+      refuse(`gate file names operation ${gateFile?.operationId ?? null}, not ${operationId}`);
+  }
+  if (att.gateState === 'set' && att.operationId !== operationId)
+    refuse(`gateState:set attestation binds operation ${att.operationId}, not ${operationId}`);
+  if (att.operationId === operationId &&
+      (att.operationState !== op.state ||
+       att.dbOperationEvidence?.operationId !== operationId ||
+       att.dbOperationEvidence?.operationState !== op.state))
+    refuse(`attestation state ${att.operationState}/${att.dbOperationEvidence?.operationState} != DB state ${op.state}`);
+  if (!deployedCommit || !candidateCommit || deployedCommit === candidateCommit)
+    refuse(`deployed ${deployedCommit} / candidate ${candidateCommit} identity unproven`);
+  if (!runningCommit || runningCommit !== deployedCommit || runningCommit === candidateCommit)
+    refuse(`running deployment commit ${runningCommit} != deployed ${deployedCommit} (candidate ${candidateCommit})`);
+  const deployedImageId = sc.orchestrator.latestDeployedImageId?.()
+    ?? sc.adoption?.deployedImageId ?? null;
+  // Env proof: managed image is the deployed release, maintenance
+  // off. An env still pointing at the candidate refuses outright.
+  if (!sc.cfg?.projectDirectory) refuse('project directory unknown; .env proof unavailable');
+  const envPath = envFilePath(sc.cfg);
+  if (!fs.existsSync(envPath)) refuse('.env absent; env proof unavailable');
+  const managed = parseManaged(fs.readFileSync(envPath, 'utf8'));
+  if (managed.MOLECULE_START_MAINTENANCE !== '0')
+    refuse(`.env MOLECULE_START_MAINTENANCE=${managed.MOLECULE_START_MAINTENANCE ?? null} != 0`);
+  if (!managed.MOLECULE_IMAGE) refuse('.env MOLECULE_IMAGE unset');
+  if (managed.MOLECULE_IMAGE === commitTag(candidateCommit))
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} points at the candidate`);
+  const envImageId = typeof sc.docker?.imageIdOf === 'function'
+    ? await sc.docker.imageIdOf(managed.MOLECULE_IMAGE).catch(() => null) : null;
+  const candidateImageId = typeof sc.docker?.imageIdOf === 'function'
+    ? await sc.docker.imageIdOf(commitTag(candidateCommit)).catch(() => null) : null;
+  if (candidateImageId && envImageId === candidateImageId)
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} resolves to the candidate image`);
+  if (deployedImageId && envImageId !== deployedImageId &&
+      managed.MOLECULE_IMAGE !== commitTag(deployedCommit))
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} (${envImageId}) != deployed image ${deployedImageId}`);
+  if (!deployedImageId && managed.MOLECULE_IMAGE !== commitTag(deployedCommit))
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} != deployed tag ${commitTag(deployedCommit)}`);
+  // Container proof: app container is the deployed image, sole RW
+  // data writer; no running candidate container anywhere.
+  if (typeof sc.docker?.findAppContainer !== 'function' ||
+      typeof sc.docker?.assertSoleDataWriter !== 'function' ||
+      typeof sc.docker?.listContainers !== 'function')
+    refuse('docker container proof unavailable');
+  const container = await sc.docker.findAppContainer(
+    sc.cfg.projectName, sc.cfg.service || 'molecule-web').catch((e) => refuse(e.message));
+  if (!container) refuse('app container not found');
+  if (container.State && container.State.Running === false)
+    refuse(`app container ${container.Id} is not running`);
+  const expectedImageId = deployedImageId || envImageId;
+  if (expectedImageId && container.Image !== expectedImageId)
+    refuse(`app container image ${container.Image} != deployed image ${expectedImageId}`);
+  if (candidateImageId && container.Image === candidateImageId)
+    refuse('app container is running the candidate image');
+  const revision = container.Config?.Labels?.['org.opencontainers.image.revision'] || null;
+  if (revision && revision !== deployedCommit)
+    refuse(`app container revision label ${revision} != deployed ${deployedCommit}`);
+  const writers = await sc.docker.assertSoleDataWriter(
+    sc.cfg.dataVolumeName, container.Id).catch((e) => refuse(e.message));
+  if (!Array.isArray(writers) || writers.length !== 1 || writers[0] !== container.Id)
+    refuse(`sole data writer proof failed: writers=${JSON.stringify(writers)} app=${container.Id}`);
+  const running = await sc.docker.listContainers({ all: false }).catch((e) => refuse(e.message));
+  if (!Array.isArray(running)) refuse('running container list unavailable');
+  for (const other of running) {
+    if (other.Id === container.Id) continue;
+    const otherRevision = other.Labels?.['org.opencontainers.image.revision'] || null;
+    if ((candidateImageId && other.ImageID === candidateImageId) ||
+        (candidateImageId && other.Image === candidateImageId) ||
+        otherRevision === candidateCommit)
+      refuse(`candidate container ${other.Id} is still running`);
+  }
+  // Health proof bound to the exact deployed container/image.
+  if (typeof sc.orchestrator.pollHealth !== 'function')
+    refuse('previous-release health proof unavailable');
+  sc.orchestrator.opState = op.state;
+  const health = await sc.orchestrator.pollHealth(operationId, deployedCommit,
+    new Date(Date.now() + 60000),
+    { containerId: container.Id, imageId: container.Image,
+      startedAt: container.State?.StartedAt || null });
+  if (!health?.passed)
+    refuse(`previous release health failed: ${health?.reason || 'no health report'}`);
+  if (health.report?.commit && health.report.commit !== deployedCommit)
+    refuse(`health commit ${health.report.commit} != deployed ${deployedCommit}`);
+  const reason = failure.error;
+  await sc.engine.recordOutcome(operationId, 'failed', op.state, reason);
+  sc.orchestrator.opState = 'failed';
+  sc.journal.append('terminal', {
+    operationId, outcome: 'failed', reason,
+    phase: failure.phase ?? null,
+    via: 'operator-terminalize-execute-failure',
+    executeFailureSeq: failure.seq ?? null,
+    gateClearFailedSeq: gateClearFailed?.seq ?? null,
+    candidateCommit, deployedCommit, deployedImageId: expectedImageId,
+    runningCommit, containerId: container.Id,
+    envImage: managed.MOLECULE_IMAGE,
+  });
+  return { reason, phase: failure.phase ?? null, containerId: container.Id,
+    deployedImageId: expectedImageId, healthReport: health.report ?? null };
+}
+
 // Operator reconcile for a gate-present TERMINAL operation (live
 // #35 e33781b: candidate rolled back, previous release healthy, but
 // the gate file remained consistent-gated, sign-in refused, and
@@ -610,6 +755,11 @@ export async function reconcileOnStartup(sc) {
 //   - DB 'recovery' (rollback health/record failure) clears only
 //     with operator ack + running commit == deployed/previous
 //     truth, attesting operationState 'recovery' as the DB shows;
+//   - non-terminal with a journal execute-failure before candidate
+//     start terminalizes 'failed' on the full proof in
+//     terminalizeExecuteFailedOperation (deployed container sole
+//     writer + healthy, env on deployed/maintenance=0, no running
+//     candidate), then clears the same way;
 //   - running deployment commit matches the outcome (candidate for
 //     promoted, deployed truth otherwise).
 // Then the documented fresh two-phase clear runs, managed env is
@@ -648,6 +798,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
   const deployedCommit = sc.orchestrator.latestDeployedCommit?.() ?? sc.adoption?.deployedCommit ?? null;
   const conclusive = ['promoted', 'rolled_back', 'failed', 'cancelled'];
   let operationState = op.state;
+  let terminalized = null;
   if (!conclusive.includes(operationState) && operationState !== 'recovery') {
     // DB row lagged the journal terminal (recordOutcome failed):
     // record the journaled conclusive outcome, then re-evidence.
@@ -655,8 +806,16 @@ export async function reconcileTerminalGate(sc, body = {}) {
       await sc.engine.recordOutcome(operationId, journalTerminal.outcome, operationState,
         journalTerminal.reason || null);
       operationState = journalTerminal.outcome;
+    } else if (journalTerminal) {
+      throw new Error(`operation ${operationId} is ${operationState} (non-terminal) with journal terminal ${journalTerminal.outcome}; refusing to clear the gate`);
     } else {
-      throw new Error(`operation ${operationId} is ${operationState} (non-terminal) with no conclusive journal terminal; refusing to clear the gate`);
+      // No terminal anywhere, but the run may have failed
+      // conclusively before candidate start with its recovery
+      // clear throwing (live e0168488): terminalize 'failed' on
+      // the full evidence proof, then clear below.
+      terminalized = await terminalizeExecuteFailedOperation(sc, {
+        op, att, records, runningCommit, deployedCommit });
+      operationState = 'failed';
     }
   }
   if (journalTerminal && conclusive.includes(operationState) &&
@@ -674,8 +833,10 @@ export async function reconcileTerminalGate(sc, body = {}) {
     action: 'reconcile-terminal-gate', operationId, operationState,
     attestedGateState: att.gateState, attestedOperationId: att.operationId ?? null,
     runningCommit, deployedCommit,
-    journalOutcome: journalTerminal?.outcome ?? null,
-    reason: journalTerminal?.reason ?? null,
+    journalOutcome: journalTerminal?.outcome ?? (terminalized ? 'failed' : null),
+    reason: journalTerminal?.reason ?? terminalized?.reason ?? null,
+    terminalizedExecuteFailure: !!terminalized,
+    terminalizedPhase: terminalized?.phase ?? null,
   });
   const cleared = await sc.gate.operatorReconcileClear({
     acknowledge: true, operationId, operationState,
@@ -717,7 +878,8 @@ export async function reconcileTerminalGate(sc, body = {}) {
   }
   return { cleared: true, reconciledTerminalGate: true, operationId, operationState,
     candidateCommit: op.candidateCommit ?? null, runningCommit,
-    reason: journalTerminal?.reason ?? null,
+    terminalizedExecuteFailure: !!terminalized,
+    reason: journalTerminal?.reason ?? terminalized?.reason ?? null,
     attestationSeq: cleared.attestationB.attestationSeq,
     ungatedRestart, engineGate };
 }

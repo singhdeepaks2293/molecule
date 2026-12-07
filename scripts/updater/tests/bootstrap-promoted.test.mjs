@@ -744,3 +744,135 @@ test('startup crash-stage: building crash failed closed, gated migrating needs o
   assert.equal(r4.needsOperator, false, JSON.stringify(r4.steps));
   assert.ok(r4.steps.some((x) => x.step === 'crash-stage-check' && x.ok));
 });
+
+test('reconcileTerminalGate terminalizes execute-failed maintenance op on full proof; refusals fail closed', async () => {
+  const { reconcileTerminalGate } = await import('../sidecar.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const prev = '7b384d29e2e6662ec8e3550405170cedd5472701';
+  const cand = '48ef24f7046089adb17dfc203608d3a9496ae51a';
+  const prevImg = 'sha256:' + 'a'.repeat(64);
+  const candImg = 'sha256:' + 'b'.repeat(64);
+  const mk = ({ envImage = `molecule-web:${prev.slice(0, 12)}`, maintenance = '0',
+      runningCommit = prev, containerImage = prevImg, healthPassed = true,
+      healthCommit = prev, withFailure = true, candidateRunning = false } = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'termize-'));
+    fs.writeFileSync(path.join(dir, '.env'),
+      `MOLECULE_IMAGE=${envImage}\nMOLECULE_START_MAINTENANCE=${maintenance}\n`);
+    const calls = [];
+    let opState = 'maintenance';
+    const records = withFailure ? [
+      { kind: 'observation', action: 'execute-failure', operationId: 'op1', seq: 695,
+        phase: 'candidate-start', error: 'cannot chown .env temp (EPERM)' },
+      { kind: 'observation', action: 'gate-clear-failed', operationId: 'op1', seq: 701,
+        error: 'cannot chown .env temp (EPERM)' },
+    ] : [];
+    const sc = {
+      journalError: null, needsOperator: true,
+      cfg: { projectDirectory: dir, projectName: 'molecule', service: 'molecule-web',
+        dataVolumeName: 'molecule_molecule-data',
+        operatorUid: process.getuid(), expectedRpcGid: process.getgid() },
+      journal: { records,
+        append: (kind, rec) => { calls.push(['journal', kind, rec]); records.push({ kind, ...rec }); },
+        intent: (a, rec) => ({ seq: 1, action: a, ...rec }),
+        outcome: (a, rec) => calls.push(['outcome', a, rec]),
+        observation: (a, rec) => calls.push(['obs', a, rec]) },
+      gate: { gatePresent: () => true,
+        readGateFile: () => ({ operationId: 'op1', cause: 'maintenance' }),
+        readAttestation: () => ({ attestationSeq: 33, gateState: 'set', operationId: 'op1',
+          operationState: 'maintenance', operationTerminal: false,
+          dbOperationEvidence: { operationId: 'op1', operationState: 'maintenance' } }),
+        operatorReconcileClear: async (a) => {
+          calls.push(['clear', a]);
+          const ev = await a.dbEvidenceProvider();
+          assert.equal(ev.operationState, 'failed');
+          assert.equal(ev.operationTerminal, true);
+          return { attestationB: { attestationSeq: 35 } };
+        } },
+      engine: {
+        status: async () => ({
+          operation: { operationId: 'op1', state: opState, candidateCommit: cand },
+          deployment: { commit: runningCommit,
+            gate: { decision: opState === 'failed' ? 'normal' : 'gated',
+              gated: opState !== 'failed', gatePresent: opState !== 'failed', reasons: [] } },
+        }),
+        recordOutcome: async (id, outcome, expected, reason) => {
+          calls.push(['recordOutcome', id, outcome, expected, reason]);
+          assert.equal(expected, 'maintenance');
+          opState = outcome;
+        },
+      },
+      docker: {
+        imageIdOf: async (ref) => ref === `molecule-web:${cand.slice(0, 12)}` ? candImg
+          : ref === `molecule-web:${prev.slice(0, 12)}` ? prevImg : null,
+        findAppContainer: async () => ({ Id: 'app1', Image: containerImage,
+          State: { Running: true, StartedAt: '2026-12-07T20:53:00Z' },
+          Config: { Labels: { 'org.opencontainers.image.revision':
+            containerImage === candImg ? cand : prev } } }),
+        assertSoleDataWriter: async (vol, allowed) => {
+          assert.equal(allowed, 'app1'); return ['app1'];
+        },
+        listContainers: async () => candidateRunning
+          ? [{ Id: 'app1', ImageID: containerImage },
+             { Id: 'cand1', ImageID: candImg, Labels: {} }]
+          : [{ Id: 'app1', ImageID: containerImage }],
+      },
+      orchestrator: { runningOperationId: null, needsOperator: true, opState: null,
+        latestDeployedCommit: () => prev,
+        latestDeployedImageId: () => prevImg,
+        pollHealth: async (opId, commit, deadline, expected) => {
+          calls.push(['pollHealth', opId, commit, expected]);
+          assert.equal(commit, prev);
+          assert.equal(expected.containerId, 'app1');
+          return healthPassed
+            ? { passed: true, report: { passed: true, commit: healthCommit } }
+            : { passed: false, reason: 'health commit mismatch', report: { commit: healthCommit } };
+        },
+        dbEvidence: async (operationId) => ({ operationId, operationState: opState,
+          operationTerminal: opState === 'failed' }) },
+      compose: { upService: async () => calls.push(['up']) },
+    };
+    return { sc, calls, dir };
+  };
+
+  const ok = mk();
+  const res = await reconcileTerminalGate(ok.sc, { acknowledge: true });
+  assert.equal(res.cleared, true);
+  assert.equal(res.operationState, 'failed');
+  assert.equal(res.terminalizedExecuteFailure, true);
+  assert.match(res.reason, /EPERM/);
+  assert.equal(res.attestationSeq, 35);
+  assert.equal(res.engineGate.gated, false);
+  assert.equal(ok.sc.needsOperator, false);
+  assert.equal(ok.sc.orchestrator.needsOperator, false);
+  assert.ok(ok.calls.some((c) => c[0] === 'recordOutcome' && c[2] === 'failed'));
+  const term = ok.calls.find((c) => c[0] === 'journal' && c[1] === 'terminal')[2];
+  assert.equal(term.via, 'operator-terminalize-execute-failure');
+  assert.equal(term.executeFailureSeq, 695);
+  assert.equal(term.gateClearFailedSeq, 701);
+  const ack = ok.calls.find((c) => c[0] === 'journal' && c[1] === 'operator-acknowledge')[2];
+  assert.equal(ack.terminalizedExecuteFailure, true);
+  assert.ok(ok.calls.some((c) => c[0] === 'clear' && c[1].operationState === 'failed'));
+  assert.ok(ok.calls.some((c) => c[0] === 'up'));
+  fs.rmSync(ok.dir, { recursive: true, force: true });
+
+  // Every proof failure refuses before recording/clearing.
+  const refusals = [
+    [{ withFailure: false }, /no journal execute-failure/],
+    [{ candidateRunning: true }, /candidate container cand1 is still running/],
+    [{ containerImage: candImg, runningCommit: cand }, /running deployment commit/],
+    [{ envImage: `molecule-web:${cand.slice(0, 12)}` }, /points at the candidate/],
+    [{ maintenance: '1' }, /MOLECULE_START_MAINTENANCE=1/],
+    [{ healthPassed: false }, /previous release health failed/],
+    [{ healthCommit: cand }, /health commit .* != deployed/],
+  ];
+  for (const [opts, pattern] of refusals) {
+    const bad = mk(opts);
+    await assert.rejects(reconcileTerminalGate(bad.sc, { acknowledge: true }), pattern);
+    assert.ok(!bad.calls.some((c) => c[0] === 'recordOutcome' || c[0] === 'clear'),
+      JSON.stringify(opts));
+    assert.equal(bad.sc.needsOperator, true);
+    fs.rmSync(bad.dir, { recursive: true, force: true });
+  }
+});
