@@ -5,13 +5,14 @@ import { bootstrapPromoted } from '../sidecar.mjs';
 // Regression (#35 live): bootstrap promotion health-passed but never
 // re-attested, so the candidate engine started gated-inconsistent
 // and refused auth.login. bootstrapPromoted completes the transition.
-function fakeSc({ runningCommit = 'cand123', state = 'verifying' } = {}) {
+function fakeSc({ runningCommit = 'cand123', state = 'verifying', deployedCommit = null, journalRecords = [] } = {}) {
   const calls = [];
   let opState = state;
+  const terminal = () => ['promoted', 'rolled_back', 'recovery', 'failed', 'cancelled'].includes(opState);
   const sc = {
     journalError: null,
     needsOperator: true,
-    journal: { append: (kind, rec) => calls.push(['journal', kind, rec]) },
+    journal: { records: journalRecords, append: (kind, rec) => calls.push(['journal', kind, rec]) },
     gate: {
       gatePresent: () => false,
       readAttestation: () => ({ attestationSeq: 1, gateState: 'absent' }),
@@ -22,9 +23,9 @@ function fakeSc({ runningCommit = 'cand123', state = 'verifying' } = {}) {
       status: async () => ({
         operation: { operationId: 'op1', state: opState, candidateCommit: 'cand123' },
         deployment: { commit: runningCommit, schemaVersion: 30, instanceId: 'instance-uuid',
-          gate: { decision: opState === 'promoted' ? 'normal' : 'gated-inconsistent',
-            gated: opState !== 'promoted', gatePresent: false,
-            reasons: opState === 'promoted' ? [] : ['database instance_id does not match adoption marker deploymentId'] } },
+          gate: { decision: terminal() ? 'normal' : 'gated-inconsistent',
+            gated: !terminal(), gatePresent: false,
+            reasons: terminal() ? [] : ['database instance_id does not match adoption marker deploymentId'] } },
       }),
       recordOutcome: async (id, outcome, expected) => {
         calls.push(['recordOutcome', id, outcome, expected]);
@@ -33,8 +34,9 @@ function fakeSc({ runningCommit = 'cand123', state = 'verifying' } = {}) {
     },
     orchestrator: {
       needsOperator: true,
+      latestDeployedCommit: () => deployedCommit,
       dbEvidence: async (operationId) => ({
-        operationId, operationState: opState, operationTerminal: opState === 'promoted',
+        operationId, operationState: opState, operationTerminal: terminal(),
         schemaVersion: 30, instanceId: 'instance-uuid', source: 'signed-status',
         observedAt: '2026-12-07T00:00:00Z',
       }),
@@ -93,6 +95,44 @@ test('bootstrapPromoted refuses when running commit is not the candidate', async
   await assert.rejects(
     bootstrapPromoted(sc, { acknowledge: true, operationId: 'op1', candidateCommit: 'cand123' }),
     /running deployment commit/);
+});
+
+test('bootstrapPromoted gate-absent terminal failed/rolled_back re-attests deployed running', async () => {
+  // Live #35 2026-12-07: gate cleared by terminal reconcile, but
+  // attestation operation != DB latest (failed candidate 047175b,
+  // running/deployed 7b384d2) -> gated-inconsistent, sign-in
+  // refused, and recovery dead-ended on running != candidate.
+  for (const state of ['failed', 'rolled_back']) {
+    const { sc, calls } = fakeSc({ runningCommit: 'prev123', state, deployedCommit: 'prev123',
+      journalRecords: [{ kind: 'terminal', operationId: 'op1', outcome: state, reason: 'backup destination already exists' }] });
+    const res = await bootstrapPromoted(sc, { acknowledge: true });
+    assert.equal(res.promoted, false, state);
+    assert.equal(res.reattestedTerminalDeployed, true, state);
+    assert.equal(res.operationState, state);
+    assert.equal(res.candidateCommit, 'cand123');
+    assert.equal(res.runningCommit, 'prev123');
+    assert.equal(res.attestationSeq, 2);
+    assert.equal(res.engineGate.decision, 'normal');
+    assert.ok(!calls.some((c) => c[0] === 'recordOutcome'), 'terminal outcome not re-recorded');
+    const issue = calls.find((c) => c[0] === 'issue')[1];
+    assert.equal(issue.operationId, 'op1');
+    assert.equal(issue.operationState, state);
+    assert.equal(issue.operationTerminal, true);
+    assert.equal(issue.gateState, 'absent');
+    assert.equal(issue.dbOperationEvidence.operationState, state);
+    const ack = calls.find((c) => c[0] === 'journal' && c[1] === 'operator-acknowledge')[2];
+    assert.equal(ack.action, 'reattest-terminal-deployed');
+    assert.equal(sc.needsOperator, false);
+  }
+  // Running release is not the deployed truth: refuse, no issue.
+  const bad = fakeSc({ runningCommit: 'other999', state: 'failed', deployedCommit: 'prev123' });
+  await assert.rejects(bootstrapPromoted(bad.sc, { acknowledge: true }), /!= deployed prev123/);
+  assert.ok(!bad.calls.some((c) => c[0] === 'issue'));
+  // Journal terminal disagrees with DB state: refuse.
+  const disagree = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: 'prev123',
+    journalRecords: [{ kind: 'terminal', operationId: 'op1', outcome: 'promoted' }] });
+  await assert.rejects(bootstrapPromoted(disagree.sc, { acknowledge: true }), /journal terminal promoted disagrees/);
+  assert.ok(!disagree.calls.some((c) => c[0] === 'issue'));
 });
 
 test('bootstrapPromoted requires acknowledgement', async () => {

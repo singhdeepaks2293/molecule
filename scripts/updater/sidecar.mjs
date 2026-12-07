@@ -424,6 +424,61 @@ export async function bootstrapPromoted(sc, body = {}) {
   if (!candidateCommit || op.candidateCommit !== candidateCommit)
     throw new Error(`candidate mismatch: operation candidate ${op.candidateCommit} != ${candidateCommit}`);
   const runningCommit = status.deployment?.commit;
+  // Gate-absent terminal failed/rolled_back/cancelled (live #35
+  // 2026-12-07 op 0d2bbee1 candidate 047175b, running 7b384d2):
+  // the gate was already cleared by terminal-gate reconcile, but
+  // the attestation binds an older operation than the DB latest,
+  // so the engine stays gated-inconsistent and refuses sign-in.
+  // This is NOT a promotion to attest — the candidate never
+  // deployed. Re-attest the deployed running release against the
+  // latest terminal operation on fresh DB evidence, with the
+  // same running-release proof reconcileTerminalGate requires
+  // (running == deployed truth; journal terminal must agree).
+  if (['failed', 'rolled_back', 'cancelled'].includes(op.state)) {
+    if (sc.orchestrator.runningOperationId)
+      throw new Error(`operation ${sc.orchestrator.runningOperationId} still running; refusing terminal re-attestation`);
+    if (!runningCommit) throw new Error('no running deployment commit in signed status; refusing');
+    const deployedCommit = sc.orchestrator.latestDeployedCommit?.()
+      ?? sc.adoption?.deployedCommit ?? null;
+    if (deployedCommit && runningCommit !== deployedCommit)
+      throw new Error(`running deployment commit ${runningCommit} != deployed ${deployedCommit} for ${op.state}; refusing to re-attest deployed`);
+    if (!deployedCommit && runningCommit === candidateCommit)
+      throw new Error(`running deployment commit ${runningCommit} is the ${op.state} candidate; refusing to re-attest deployed`);
+    const journalTerminal = [...(sc.journal.records || [])].reverse().find(
+      (r) => r.kind === 'terminal' && r.operationId === op.operationId) || null;
+    if (journalTerminal && journalTerminal.outcome !== op.state)
+      throw new Error(`journal terminal ${journalTerminal.outcome} disagrees with database state ${op.state}; refusing`);
+    const ev = await sc.orchestrator.dbEvidence(op.operationId);
+    if (ev.operationId !== op.operationId || ev.operationState !== op.state || !ev.operationTerminal)
+      throw new Error(`fresh DB evidence is not terminal ${op.state}: ${JSON.stringify(ev)}`);
+    sc.journal.append('operator-acknowledge', {
+      action: 'reattest-terminal-deployed', operationId: op.operationId,
+      operationState: op.state, candidateCommit, runningCommit, deployedCommit,
+      reason: journalTerminal?.reason ?? null,
+    });
+    let repoAdvance = null;
+    if (sc.orchestrator.advanceRepoVolume)
+      repoAdvance = await sc.orchestrator.advanceRepoVolume(op.operationId, runningCommit);
+    const issued = sc.gate.issue({
+      operationId: op.operationId, operationState: op.state,
+      operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
+    });
+    sc.needsOperator = false;
+    if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+    let engineGate = null;
+    try {
+      const after = await sc.engine.status(op.operationId, op.state);
+      const gate = after.deployment?.gate;
+      if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
+        gatePresent: gate.gatePresent, reasons: gate.reasons };
+    } catch { /* diagnostic only; attestation already issued */ }
+    return { promoted: false, cleared: true, reconciledTerminalGate: true,
+      reattestedTerminalDeployed: true, operationId: op.operationId,
+      operationState: op.state, candidateCommit, runningCommit, deployedCommit,
+      reason: journalTerminal?.reason ?? null,
+      attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
+      repoAdvance, engineGate };
+  }
   // reattestOnly: the terminal promoted operation is already recorded
   // and a newer engine image was manually promoted over it (the
   // running engine predated a gate-evaluate fix, so re-attestation

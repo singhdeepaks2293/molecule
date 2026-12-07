@@ -1534,7 +1534,7 @@ async function cmdUpdateRun(opts) {
       // recreate, health, rollback), then re-attest the terminal
       // operation on fresh evidence and retry login.
       if (!isGatedLoginError(e2.message)) throw e2;
-      if (rec.body.reconciledTerminalGate || !rec.body.candidateCommit)
+      if (rec.body.reconciledTerminalGate || rec.body.reattestedTerminalDeployed || !rec.body.candidateCommit)
         throw new Error(`login still gated after terminal-gate reconcile; engine gate: ${JSON.stringify(rec.body.engineGate ?? null)}`);
       const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
       const decision = gatedRecoveryDecision({
