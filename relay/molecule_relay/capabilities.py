@@ -13,6 +13,15 @@ parsing it with the engine-resolved TextFSM template — and returns
 per-check collections. The worker NEVER evaluates assertions;
 evaluation is engine-side.
 
+Verify loop (#1, D-V4/V6) adds ``verify.run``: the same collect +
+parse path for a pack's ``post`` phase. The worker still never
+evaluates, never compares against the pinned pre-run snapshots, and
+never soaks — compare, verdict, and soak scheduling are engine-side.
+A redacted parse-debug payload is attached to a failed/empty parse
+ONLY when the job message explicitly requests it (``parseDebug:
+true``, the Test Lab / authoring flow); production check runs never
+carry it.
+
 Seeded platform support (Device Model §6): IOS-XE is the ONLY seeded
 row. Any other platform is ``unsupported-capability`` at envelope
 validation (§3.4 check 5) and never reaches this module.
@@ -51,6 +60,7 @@ from molecule_relay.drivers import (
 )
 from molecule_relay.evidence import EvidenceBuffer
 from molecule_relay.failures import detect_command_rejection
+from molecule_relay.redaction import scrub_text
 from molecule_relay.protocol import MAX_STRUCTURED_RESULT_BYTES
 from molecule_relay.textfsm_parse import (
     TEMPLATE_HASH_MISMATCH,
@@ -67,14 +77,20 @@ from molecule_relay.textfsm_parse import (
 # EXPERIMENTAL — Drones emulator only, NOT verified against a physical
 # FortiGate; see EXPERIMENTAL_PLATFORMS below and plan §13).
 CAPABILITIES_BY_PLATFORM: dict[str, set[str]] = {
-    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
-    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run"},
+    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run"},
     # FortiOS v0: the same read-only lab set as ios-xe/eos.
     # `config.diff` is in the worker set (as for ios-xe/eos) but the
     # engine's submit gate excludes it from dispatch in Step 17 (it
     # needs a plan — Step 18); that asymmetry is pre-existing.
-    "fortios": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "fortios": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run"},
 }
+
+# Check-run capabilities sharing the collect + parse path
+# (`_run_precheck`): Step 17 `precheck.run` (pack `pre` phase) and
+# verify-loop `verify.run` (pack `post` phase, D-V4). Both are
+# read-only; neither evaluates assertions in the worker.
+CHECK_RUN_CAPABILITIES: frozenset[str] = frozenset({"precheck.run", "verify.run"})
 
 # Platforms whose support is EXPERIMENTAL: lab-verified only, never
 # production evidence. The marking is informational — it does not
@@ -531,6 +547,7 @@ class CapabilityContext:
         checks: Optional[list[dict[str, Any]]] = None,
         templates: Optional[list[dict[str, Any]]] = None,
         parameters: Optional[dict[str, Any]] = None,
+        parse_debug: bool = False,
     ) -> None:
         self.ci_id = ci_id
         self.platform = platform
@@ -546,6 +563,12 @@ class CapabilityContext:
         self.checks = list(checks) if checks else []
         self.templates = list(templates) if templates else []
         self.parameters = dict(parameters) if isinstance(parameters, dict) else {}
+        # Verify loop V6: redacted parse-debug payloads are Test Lab
+        # only. The engine sets this (job message `parseDebug: true`)
+        # solely for checks.pack.test / authoring runs; it defaults
+        # off so a production precheck/verify run can never carry a
+        # debug excerpt.
+        self.parse_debug = parse_debug is True
 
     def cancelled(self) -> bool:
         return bool(self.cancel_check and self.cancel_check())
@@ -590,15 +613,16 @@ def _check_structured_size(result: dict[str, Any]) -> Optional[dict[str, Any]]:
 def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
     """Run one capability against one target. Returns §4.4 result.
 
-    ``precheck.run`` (Step 17) does not use the fixed COMMANDS table:
-    its commands come from the checks' ``collect`` values, so it is
-    dispatched before the table lookup below.
+    ``precheck.run`` (Step 17) and ``verify.run`` (verify loop D-V4)
+    do not use the fixed COMMANDS table: their commands come from the
+    checks' ``collect`` values, so they are dispatched before the
+    table lookup below, to the one shared collect + parse path.
     """
     started = time.monotonic()
     result = _base_result(ctx)
-    if capability == "precheck.run":
+    if capability in CHECK_RUN_CAPABILITIES:
         try:
-            return _run_precheck(ctx, result, started)
+            return _run_precheck(ctx, result, started, capability=capability)
         except TemplateHashMismatch as exc:
             # Fail-closed: a template whose body does not match its
             # envelope hash refuses the whole job (Design §7.5). No
@@ -618,7 +642,7 @@ def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
             result["status"] = "failed"
             result["failureKind"] = kind
             result["failureCode"] = code
-            result["summary"] = "precheck.run failed: %s" % detail
+            result["summary"] = "%s failed: %s" % (capability, detail)
             result["details"] = {"failureDetail": detail}
             result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
             connect_ms = getattr(ctx.driver, "connect_ms", None)
@@ -1130,7 +1154,7 @@ def _finish_diff(ctx: CapabilityContext, result: dict[str, Any], outputs: dict[s
     return oversize if oversize is not None else result
 
 
-# ---------------------------------------------------------------- precheck.run (Step 17)
+# ------------------------------------------------- precheck.run / verify.run (Step 17 / D-V4)
 def _precheck_commands_for_collect(ctx: CapabilityContext, collect: Optional[str]) -> Optional[list[str]]:
     """Fixed driver commands for one precheck ``collect`` value (Design §2.4).
 
@@ -1203,6 +1227,7 @@ def _precheck_record(
     error_code: Optional[str] = None,
     auth: Optional[bool] = None,
     facts: Optional[dict[str, Any]] = None,
+    parse_debug: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """One per-(check, command) collection record.
 
@@ -1240,11 +1265,129 @@ def _precheck_record(
         record["facts"] = facts
     if not _is_sensitive_command(command, template):
         record["rawText"] = raw
+    if parse_debug is not None:
+        # Test Lab only (V6): the caller passes this solely when the
+        # job explicitly requested parse debug; production records
+        # never carry the field.
+        record["parseDebug"] = parse_debug
     return record
 
 
-def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float) -> dict[str, Any]:
-    """Collect + parse for ``precheck.run``; the worker NEVER evaluates assertions.
+
+# Caps for the Test Lab parse-debug payload (V6): enough for a
+# template author to see why a parse failed, never a config dump.
+PARSE_DEBUG_MAX_EXCERPT_CHARS = 2000
+PARSE_DEBUG_MAX_EXCERPT_LINES = 40
+PARSE_DEBUG_MAX_UNMATCHED_LINES = 20
+
+
+def _template_value_names(body: str) -> list[str]:
+    """The ``Value NAME (regex)`` field names a template declares."""
+    names: list[str] = []
+    for line in body.splitlines():
+        match = re.match(r"\s*Value\s+(?:Filldown\s+|Required\s+|List\s+|Key\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\(", line)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    return names
+
+
+def _template_rule_regexes(body: str) -> list["re.Pattern[str]"]:
+    """Best-effort compiled form of a template's ``^...`` rule lines.
+
+    ``${NAME}`` references are substituted with the Value's regex so
+    an output line can be tested against the rules the author wrote.
+    Rules that do not compile standalone are skipped — this is a
+    diagnostic aid, never a second parser, and a skipped rule only
+    means its lines may be reported unmatched.
+    """
+    values: dict[str, str] = {}
+    for line in body.splitlines():
+        match = re.match(
+            r"\s*Value\s+(?:Filldown\s+|Required\s+|List\s+|Key\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$",
+            line,
+        )
+        if match:
+            values[match.group(1)] = match.group(2)
+    regexes: list[re.Pattern[str]] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("^"):
+            continue
+        pattern = stripped.split(" -> ")[0].strip()
+        for name, value_regex in values.items():
+            pattern = pattern.replace("${%s}" % name, "(?:%s)" % value_regex)
+        if "${" in pattern:
+            continue
+        try:
+            regexes.append(re.compile(pattern))
+        except re.error:
+            continue
+    return regexes
+
+
+def _parse_debug_payload(
+    template: Optional[dict[str, Any]],
+    command: str,
+    raw: str,
+    reason: str,
+    error: Optional[BaseException] = None,
+) -> dict[str, Any]:
+    """Redacted parse-debug payload for the Test Lab (V6).
+
+    Names the template + version, the fields it declares, the output
+    lines no template rule matched, and a redacted excerpt of the
+    output. Every text field passes through the same secret scan the
+    worker applies to results (``redaction.scrub_text``) BEFORE it
+    leaves this function, so a secret-bearing line is shown as
+    ``[REDACTED]``, never raw — including for sensitive commands,
+    whose rawText is otherwise withheld entirely. The payload is
+    built only when the job explicitly requested parse debug
+    (authoring/Test Lab); it is never stored on a production run.
+    """
+    body = str(template.get("body") or "") if template else ""
+    lines = raw.splitlines()
+    regexes = _template_rule_regexes(body) if body else []
+    unmatched: list[str] = []
+    if regexes:
+        for line in lines:
+            if not line.strip():
+                continue
+            if not any(regex.search(line) for regex in regexes):
+                scrubbed, _hits = scrub_text(line)
+                unmatched.append(scrubbed[:300])
+                if len(unmatched) >= PARSE_DEBUG_MAX_UNMATCHED_LINES:
+                    break
+    excerpt_lines = lines[:PARSE_DEBUG_MAX_EXCERPT_LINES]
+    excerpt, _hits = scrub_text("\n".join(excerpt_lines))
+    payload: dict[str, Any] = {
+        "reason": reason,
+        "command": command,
+        "templateName": (template or {}).get("templateId"),
+        "templateVersion": (template or {}).get("templateVersion"),
+        "fields": _template_value_names(body) if body else [],
+        "unmatchedLines": unmatched,
+        "excerpt": excerpt[:PARSE_DEBUG_MAX_EXCERPT_CHARS],
+        "excerptTruncated": len(lines) > len(excerpt_lines)
+        or len(excerpt) > PARSE_DEBUG_MAX_EXCERPT_CHARS,
+        "redacted": True,
+    }
+    if error is not None:
+        message, _hits = scrub_text("%s: %s" % (type(error).__name__, error))
+        payload["error"] = message[:500]
+    return payload
+
+
+def _run_precheck(
+    ctx: CapabilityContext,
+    result: dict[str, Any],
+    started: float,
+    capability: str = "precheck.run",
+) -> dict[str, Any]:
+    """Collect + parse for ``precheck.run`` / ``verify.run`` (D-V4).
+
+    The worker NEVER evaluates assertions, compares snapshots, or
+    soaks — for either phase. ``capability`` only labels the summary;
+    the collection path is identical.
 
     One record per (check, command). Each distinct command is run once
     and shared across checks. A rejected read command (``% Invalid
@@ -1363,6 +1506,11 @@ def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float
                         _precheck_record(
                             check_name, command, "no_template", raw,
                             auth=auth, facts=facts,
+                            parse_debug=(
+                                _parse_debug_payload(None, command, raw, "no_template")
+                                if ctx.parse_debug
+                                else None
+                            ),
                         )
                     )
                     continue
@@ -1391,12 +1539,19 @@ def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float
                         )
                     )
                     continue
-                except Exception:
+                except Exception as exc:
                     records.append(
                         _precheck_record(
                             check_name, command, "parse_failed", raw,
                             template=template, error_kind="protocol-response",
                             error_code="parse-failed", auth=auth, facts=facts,
+                            parse_debug=(
+                                _parse_debug_payload(
+                                    template, command, raw, "parse_failed", exc
+                                )
+                                if ctx.parse_debug
+                                else None
+                            ),
                         )
                     )
                     continue
@@ -1404,6 +1559,14 @@ def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float
                     _precheck_record(
                         check_name, command, "collected", raw,
                         template=template, rows=parsed["rows"], auth=auth, facts=facts,
+                        # A parse that matched nothing is the common
+                        # authoring failure: same debug payload, reason
+                        # `no_rows`, Test Lab only.
+                        parse_debug=(
+                            _parse_debug_payload(template, command, raw, "no_rows")
+                            if ctx.parse_debug and not parsed["rows"]
+                            else None
+                        ),
                     )
                 )
             else:
@@ -1422,7 +1585,8 @@ def _run_precheck(ctx: CapabilityContext, result: dict[str, Any], started: float
         "checkCount": len(checks),
         "statusCounts": counts,
     }
-    result["summary"] = "precheck: %d checks, %d collection records (%s)" % (
+    result["summary"] = "%s: %d checks, %d collection records (%s)" % (
+        capability,
         len(checks),
         len(records),
         ", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts)) or "none",

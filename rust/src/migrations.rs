@@ -6194,6 +6194,131 @@ INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibilit
 INSERT OR IGNORE INTO event_schemas(event_type, version, schema_id, compatibility, created_at, superseded_by) VALUES ('molecule.security.vault_degraded', 1, 'molecule.security.vault_degraded/v1', 'vault plan §3.4', '2026-12-07T00:00:00Z', NULL);
 "#;
 
+/// Verification loop (#1 Step 18 verify.run + #22 attachment index,
+/// plan §4 V1, D-V11..D-V14): migration v30. Post/final verdict
+/// linkage + structured failure reason + rollback lifecycle on the
+/// change; parent/mode/dimension/auth-context/template-pin columns
+/// on check_runs; per-check soak scheduling on check_results; the
+/// bounded (24 h) durable authorization-context table; the rollback
+/// record table (monolithic, per-device outcomes); and the
+/// workflow_check_attachments index (the workflow definition
+/// version stays authoritative for execution — D-07). No new event
+/// types (verification_failed / rollback_offered /
+/// rollback_executed were registered in v19) and no new permission.
+pub const MIGRATION_V30_SQL: &str = r#"-- Verification loop (#1/#22): migration v30.
+ALTER TABLE itsm_changes ADD COLUMN check_post_verdict TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_post_run_id TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_final_verdict TEXT;
+ALTER TABLE itsm_changes ADD COLUMN check_final_run_id TEXT;
+ALTER TABLE itsm_changes ADD COLUMN verification_failure_reason TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_lifecycle_state TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_offered_at TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_authorized_by TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_authorized_at TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_delegation_id TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_executed_at TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_verified_at TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_outcome TEXT;
+ALTER TABLE itsm_changes ADD COLUMN rollback_targets_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE itsm_changes ADD COLUMN rollback_per_device_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE itsm_changes ADD COLUMN rollback_verification_run_id TEXT;
+ALTER TABLE check_runs ADD COLUMN parent_run_id TEXT;
+ALTER TABLE check_runs ADD COLUMN template_versions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE check_runs ADD COLUMN mode TEXT;
+ALTER TABLE check_runs ADD COLUMN config_dimension_state TEXT;
+ALTER TABLE check_runs ADD COLUMN operational_dimension_state TEXT;
+ALTER TABLE check_runs ADD COLUMN auth_context_id TEXT;
+ALTER TABLE check_runs ADD COLUMN pre_run_id TEXT;
+ALTER TABLE check_runs ADD COLUMN target_ci_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE check_runs ADD COLUMN parameters_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE check_runs ADD COLUMN verification_failure_reason TEXT;
+ALTER TABLE check_results ADD COLUMN soak_due_at TEXT;
+ALTER TABLE check_results ADD COLUMN soak_run_id TEXT;
+ALTER TABLE check_results ADD COLUMN dimension TEXT;
+ALTER TABLE check_results ADD COLUMN soak_state TEXT;
+ALTER TABLE check_results ADD COLUMN soak_lease_owner TEXT;
+ALTER TABLE check_results ADD COLUMN soak_lease_expires_at TEXT;
+ALTER TABLE check_results ADD COLUMN soak_attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_check_results_soak_due ON check_results(soak_state, soak_due_at);
+CREATE INDEX idx_check_runs_parent ON check_runs(parent_run_id, phase);
+CREATE TABLE check_auth_contexts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT,
+    change_id TEXT,
+    pack_id TEXT NOT NULL,
+    pack_version INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    delegation_id TEXT,
+    authorizing_identity TEXT NOT NULL,
+    target_ci_ids_json TEXT NOT NULL DEFAULT '[]',
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'active',
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_reason TEXT
+);
+CREATE INDEX idx_check_auth_contexts_change ON check_auth_contexts(change_id, state);
+CREATE TABLE check_rollbacks (
+    id TEXT PRIMARY KEY,
+    change_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT 'Restore pre-change configuration',
+    targets_json TEXT NOT NULL DEFAULT '[]',
+    per_device_json TEXT NOT NULL DEFAULT '[]',
+    backup_ref TEXT,
+    delegation_id TEXT,
+    authorized_by TEXT,
+    authorized_at TEXT,
+    offered_at TEXT,
+    executed_at TEXT,
+    verified_at TEXT,
+    verification_run_id TEXT,
+    outcome TEXT,
+    failure_reason TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_check_rollbacks_change ON check_rollbacks(change_id, created_at);
+CREATE TABLE workflow_check_attachments (
+    id TEXT PRIMARY KEY,
+    workflow_definition_id TEXT NOT NULL,
+    workflow_definition_version INTEGER NOT NULL,
+    pack_id TEXT NOT NULL,
+    pack_version INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('pre', 'post')),
+    step_key TEXT NOT NULL,
+    attached_by TEXT NOT NULL,
+    attached_at TEXT NOT NULL,
+    UNIQUE (workflow_definition_id, workflow_definition_version, phase, step_key)
+);
+CREATE INDEX idx_workflow_check_attachments_def ON workflow_check_attachments(workflow_definition_id, workflow_definition_version);
+CREATE INDEX idx_workflow_check_attachments_pack ON workflow_check_attachments(pack_id, pack_version);
+
+-- Catalogue v4 (verify loop #22/#1, D-V3): derived from the current
+-- catalogue row (v3, incl. the v29 vault NEVER-list correction) so
+-- historical rows stay byte-identical (append-only by version).
+-- Adds the two checks step actions (13 -> 15), verify.run to
+-- relayCapabilities and to the relay.job.submit capability enum
+-- (actions[8] in the v3 seed order), and bumps format/version.
+INSERT INTO workflow_catalogue(version, catalogue_json, created_at)
+SELECT 4,
+  json_set(
+    json_insert(catalogue_json,
+      '$.actions[#]', json('{"category":"checks","description":"Dispatch a check pack pre phase and gate on the verdict recorded by the checks engine (request-and-observe only, D-V3: the workflow never writes verification state). Params: packId, packVersion, targetCiIds, changeId (or the workflow change), parameters. Runs as the delegated executor; requires checks:manage.","displayName":"Run pre-check pack","idempotencySupport":"none","inputSchema":{"additionalProperties":true,"properties":{"changeId":{"description":"Change id; defaults to the workflow change","type":"string"},"packId":{"description":"Check pack id (pinned with packVersion; never silently switched)","type":"string"},"packVersion":{"description":"Pinned published pack version","type":"integer"},"parameters":{"description":"Pack parameter values","type":"object"},"pollIntervalSeconds":{"description":"Poll interval while waiting for the final verdict (5-3600)","type":"integer"},"targetCiId":{"description":"Single target CI id","type":"string"},"targetCiIds":{"description":"Target CI ids (1-20)","items":{"type":"string"},"type":"array"}},"required":["packId"],"type":"object"},"outputSchema":{"additionalProperties":true,"properties":{"detail":{"description":"Human-readable completion detail","type":"string"},"finalVerdict":{"description":"Authoritative final verdict recorded by the checks engine (pass, fail, unevaluated); null while a required soak is pending","type":["string","null"]},"runId":{"description":"Check run id recorded by the checks engine","type":"string"}},"type":"object"},"reconciliationSupport":"none","requiredPermissions":["checks:manage"],"requiresDelegation":true,"simulation":{"note":"Simulation arrives in Phase 4; no action simulates in v1.","supported":false},"supportNote":null,"supported":true,"type":"checks.precheck.run","version":"1.0.0","versions":["1.0.0"]}'),
+      '$.actions[#]', json('{"category":"checks","description":"Dispatch a check pack post phase (verify.run) and gate on the authoritative final verdict recorded by the checks engine, waiting for required soaks (request-and-observe only, D-V3: the workflow never writes verification state and never calls itsm.change.verify). Params: packId, packVersion, targetCiIds, mode (change-linked with changeId, or device-health without a change), parameters. Change-linked runs as the delegated executor (checks:read plus change execution authorization); device-health dispatches as system:workflow with checks:read.","displayName":"Verify with check pack","idempotencySupport":"none","inputSchema":{"additionalProperties":true,"properties":{"changeId":{"description":"Change id; defaults to the workflow change","type":"string"},"mode":{"description":"change-linked (requires a change) or device-health (must not name a change)","enum":["change-linked","device-health"],"type":"string"},"packId":{"description":"Check pack id (pinned with packVersion; never silently switched)","type":"string"},"packVersion":{"description":"Pinned published pack version","type":"integer"},"parameters":{"description":"Pack parameter values","type":"object"},"pollIntervalSeconds":{"description":"Poll interval while waiting for the final verdict (5-3600)","type":"integer"},"targetCiId":{"description":"Single target CI id","type":"string"},"targetCiIds":{"description":"Target CI ids (1-20)","items":{"type":"string"},"type":"array"}},"required":["packId"],"type":"object"},"outputSchema":{"additionalProperties":true,"properties":{"detail":{"description":"Human-readable completion detail","type":"string"},"finalVerdict":{"description":"Authoritative final verdict recorded by the checks engine (pass, fail, unevaluated); null while a required soak is pending","type":["string","null"]},"runId":{"description":"Check run id recorded by the checks engine","type":"string"}},"type":"object"},"reconciliationSupport":"none","requiredPermissions":["checks:read"],"requiresDelegation":true,"simulation":{"note":"Simulation arrives in Phase 4; no action simulates in v1.","supported":false},"supportNote":null,"supported":true,"type":"checks.verify.run","version":"1.0.0","versions":["1.0.0"]}'),
+      '$.relayCapabilities[#]', 'verify.run',
+      '$.actions[8].inputSchema.properties.capability.enum[#]', 'verify.run',
+      '$.notes[#]', 'Verify loop (issues 22 and 1, D-V3): checks.precheck.run and checks.verify.run steps dispatch a check-pack run and gate on the final verdict recorded by the checks engine (request-and-observe only; itsm.change.verify stays on the NEVER list). verify.run joins relayCapabilities.'),
+    '$.catalogueVersion', 4,
+    '$.format', 'molecule-catalogue/4',
+    '$.actions[8].description', 'Submit a real Relay job for a change under a human delegation. Params: capability (required, one of inventory.collect, config.fetch, config.backup, precheck.run, verify.run), changeId (or the workflow change). Targets come from the change steps at dispatch.'),
+  '2026-12-07T00:00:00Z'
+FROM workflow_catalogue
+WHERE version = (SELECT MAX(version) FROM workflow_catalogue);
+"#;
+
 /// All migrations, in application order. Append new versions here; never
 /// reorder, renumber, or edit an applied entry.
 pub static MIGRATIONS: &[Migration] = &[
@@ -6336,6 +6461,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 29,
         description: "Vault Phase 1 (issue #36, plan v0.22): migration v29 - envelope encryption schema (secrets becomes the logical record with legacy_value_enc staged for the startup re-wrap; secret_versions with material-nullability CHECK, secret_bindings + binding-migration progress/state, kek_versions/kek_rotations, vault_counters, vault audit tables (attempts, pending outcomes, state with consecutive_audit_write_failures + audit_state_seq, aggregates, aggregate events, failure replay, chain checkpoints), vault_key_imports, vault_leases, vault_config); vault:admin + vault:use Admin-only; 6 new event types (430 -> 436). v23 stays reserved for issue #9.",
         sql: MIGRATION_V29_SQL,
+    },
+    Migration {
+        version: 30,
+        description: "Verification loop (#1 Step 18 verify.run, plan §4 V1/D-V11-D-V14): migration v30 - itsm_changes check_post/check_final verdict+run linkage, structured verification_failure_reason and rollback lifecycle fields; check_runs parent_run_id, template_versions_json pin record, mode, configuration/operational dimension states, auth-context/pre-run/targets/parameters; check_results per-check soak_due_at/soak_run_id/dimension/soak lease state; check_auth_contexts (bounded 24 h durable authorization), check_rollbacks (monolithic restore record, per-device outcomes), workflow_check_attachments index (#22, definition version authoritative); catalogue v4 seed (15 actions incl. checks.precheck.run/checks.verify.run, relayCapabilities incl. verify.run; v1-v3 rows kept). No new event types, no new permission. v23 stays reserved for issue #9.",
+        sql: MIGRATION_V30_SQL,
     },
 ];
 
@@ -6747,8 +6877,8 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&29));
-        assert_eq!(latest_version(), 29);
+        assert_eq!(applied.last(), Some(&30));
+        assert_eq!(latest_version(), 30);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
@@ -6844,8 +6974,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&29));
-        assert_eq!(latest_version(), 29);
+        assert_eq!(applied.last(), Some(&30));
+        assert_eq!(latest_version(), 30);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -7017,7 +7147,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30]
         );
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
@@ -7029,7 +7159,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
     }
@@ -7056,7 +7186,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30]
         );
         let (flag, status): (i64, String) = conn
             .query_row(
@@ -7080,7 +7210,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
     }
@@ -7093,17 +7223,17 @@ mod tests {
             applied,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
-        assert_eq!(latest_version(), 29);
+        assert_eq!(latest_version(), 30);
         for t in [
             "users",
             "roles",
@@ -7332,12 +7462,15 @@ mod tests {
         // (append-only by version).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&29));
-        assert_eq!(latest_version(), 29);
+        assert_eq!(applied.last(), Some(&30));
+        assert_eq!(latest_version(), 30);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 3, "catalogue v1, v2 and v3 seeded");
+        assert_eq!(
+            n, 4,
+            "catalogue v1, v2, v3 and v4 seeded (v4 by migration v30)"
+        );
         let (version, raw, created_at): (i64, String, String) = conn
             .query_row(
                 "SELECT version, catalogue_json, created_at FROM workflow_catalogue WHERE version = 3",
@@ -7421,7 +7554,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -7477,14 +7610,14 @@ mod tests {
             applied,
             vec![
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
-                26, 27, 28, 29
+                26, 27, 28, 29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         let title: String = conn
@@ -7517,14 +7650,14 @@ mod tests {
             applied,
             vec![
                 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26,
-                27, 28, 29
+                27, 28, 29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         let title: String = conn
@@ -7565,14 +7698,14 @@ mod tests {
             applied,
             vec![
                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27,
-                28, 29
+                28, 29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
@@ -7628,14 +7761,14 @@ mod tests {
             applied,
             vec![
                 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29
+                29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         let title: String = conn
@@ -7689,14 +7822,15 @@ mod tests {
         assert_eq!(
             applied,
             vec![
-                7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29
+                7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
+                29, 30
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         let (schema_id, source, workspace, seq, payload): (
@@ -7784,13 +7918,16 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![
+                8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29,
+                30
+            ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         for t in [
@@ -7909,13 +8046,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         for t in [
@@ -8015,13 +8152,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         for key in [
@@ -8116,13 +8253,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29]
+            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         // Seeded Step 8 data survives the upgrade untouched.
@@ -8266,7 +8403,7 @@ mod tests {
         assert_eq!(
             applied,
             (1..=22)
-                .chain([24, 25, 26, 27, 28, 29])
+                .chain([24, 25, 26, 27, 28, 29, 30])
                 .collect::<Vec<u32>>()
         );
         let providers: i64 = conn
@@ -8347,7 +8484,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
     }
@@ -8358,8 +8495,8 @@ mod tests {
         // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&29));
-        assert_eq!(latest_version(), 29);
+        assert_eq!(applied.last(), Some(&30));
+        assert_eq!(latest_version(), 30);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -8407,7 +8544,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![24, 25, 26, 27, 28, 29],
+            vec![24, 25, 26, 27, 28, 29, 30],
             "only v24, v25, v26, v27 and v28 apply on top of v22"
         );
         let n: i64 = conn
@@ -8427,7 +8564,7 @@ mod tests {
         let cat: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cat, 3, "catalogue v1, v2 and v3 seeded by the upgrade");
+        assert_eq!(cat, 4, "catalogue v1, v2, v3 and v4 seeded by the upgrade");
     }
 
     #[test]
@@ -8480,12 +8617,12 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24-v28 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
@@ -8513,7 +8650,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29
+                24, 25, 26, 27, 28, 29, 30
             ]
         );
     }
@@ -8550,7 +8687,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
         // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
@@ -8600,6 +8737,7 @@ mod tests {
                 27,
                 28,
                 29,
+                30,
                 probe_version
             ]
         );
@@ -8699,7 +8837,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29
+                25, 26, 27, 28, 29, 30
             ]
         );
     }

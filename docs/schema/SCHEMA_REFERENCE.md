@@ -338,3 +338,12 @@ Items no per-area file could document from the code (see the per-area
 > (54 + `vault:admin`/`vault:use`), event registry **436**
 > (430 + 6). Counts re-verified at integration after W11 lands.
 > See `docs/vault-runbook.md`.
+
+> Verify-loop amendment (2026-12-07, issue #1): schema **v30**,
+> **462** JSON-RPC methods (459 + `checks.verify.run`,
+> `checks.rollback.execute`, `checks.rollback.get`), permissions
+> **56** (unchanged), event registry **436** (unchanged;
+> `molecule.checks.verification_failed` / `rollback_offered` /
+> `rollback_executed` were registered in v19 and now have
+> emitters, except `rollback_executed`, which fires only when a
+> restore capability exists).

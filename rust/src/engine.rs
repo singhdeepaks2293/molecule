@@ -500,6 +500,13 @@ impl Engine {
         // is deferred to run_deferred_startup on ungating (D6).
         if !gated {
             crate::vault::startup(&engine);
+            // Verification loop (#1, D-V7): resumable soak sweep at
+            // startup — due per-check soaks claimed under lease and
+            // run from stored snapshots/auth context; a restart
+            // never reauthorizes (expired/revoked contexts record
+            // unevaluated inside the sweep). Best-effort: a sweep
+            // failure must not block engine startup.
+            let _ = crate::checks::soak_sweep(&engine);
         }
         Ok(engine)
     }
@@ -619,6 +626,9 @@ impl Engine {
         crate::relay::orphan_sweep(&self.conn, &self.data_dir);
         crate::relay::prune_stale_local_node_row(&self.conn);
         crate::vault::startup(self);
+        // Verification loop (#1, D-V7): same resumable soak sweep
+        // after the deferred startup pass ungates.
+        let _ = crate::checks::soak_sweep(self);
         Ok(())
     }
 

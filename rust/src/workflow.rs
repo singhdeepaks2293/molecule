@@ -74,6 +74,22 @@
 //!   uncertain steps are marked `state-check` — they must be
 //!   explicitly checked (`workflow.checkStep`) before any retry.
 //!   NEVER a blind re-execute.
+//! * Verify loop (#22/#1, D-V3/U4): `checks.precheck.run` and
+//!   `checks.verify.run` steps are REQUEST-AND-OBSERVE only. A step
+//!   dispatches a check-pack run through the checks engine
+//!   (`checks::dispatch` by method name) and gates on the verdict the
+//!   checks engine records; the workflow never writes verification
+//!   state, never calls `itsm.change.verify` (still NEVER-listed),
+//!   never converts `unevaluated` to a pass, and never manufactures
+//!   evidence. A verify step whose run returns a pending soak stays
+//!   `waiting` and polls the recorded run (`checks.run.get`) — via
+//!   `workflow.advance` and an owned poll timer — until the checks
+//!   engine records the authoritative FINAL verdict; it never acts
+//!   on the immediate verdict alone while a soak is pending, and
+//!   polling never re-dispatches the run. The workflow definition
+//!   version is authoritative for the attachment (pack id + pinned
+//!   version + parameters + targets live in the step params); any
+//!   `workflow_check_attachments` row is an index, never read here.
 //! * `wait.window` reuses the existing calendar/DST machinery: no
 //!   second time model. Windows are UTC instants with a named IANA
 //!   timezone validated by the existing `valid_timezone` helper
@@ -128,8 +144,19 @@ pub const CONSUMER_WORKFLOW: &str = "workflow";
 /// `itsm.change:approve`, `itsm.change:verify`, any `aaa.*` write,
 /// or any secret permission: execution runs under a human
 /// delegation, never under this identity's own authority.
-pub const WORKFLOW_PERMISSIONS: &[&str] =
-    &["itsm.change:read", "itsm.change:write", "itsm.sla:read"];
+pub const WORKFLOW_PERMISSIONS: &[&str] = &[
+    "itsm.change:read",
+    "itsm.change:write",
+    "itsm.sla:read",
+    // Verify loop D-V3: request-and-observe only. `checks:read`
+    // lets a device-health verify step dispatch/observe its run and
+    // lets any checks step poll `checks.run.get` for the final
+    // verdict. It deliberately does NOT include `checks:manage` or
+    // `checks:publish`: a change-linked checks step runs as the
+    // delegated executor (whose live permissions are re-checked),
+    // and the workflow identity can never author or publish packs.
+    "checks:read",
+];
 
 /// Default step lease: a step that holds its lease longer than this
 /// without completing is stale after a restart (restart recovery).
@@ -238,7 +265,26 @@ pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
     "wait.timer",
     "wait.window",
     "human.task",
+    // Verify loop (#22/#1, D-V3/U4): dispatch a check-pack run and
+    // gate on the checks engine's recorded verdict (request-and-
+    // observe only — see the module doc). 13 + 2 = 15 action types.
+    "checks.precheck.run",
+    "checks.verify.run",
 ];
+
+/// Verify-loop check-run step action types (D-V3/U4).
+pub const CHECKS_PRECHECK_RUN: &str = "checks.precheck.run";
+pub const CHECKS_VERIFY_RUN: &str = "checks.verify.run";
+
+/// True when `action_type` is a verify-loop check-run step.
+pub fn is_checks_run_action_type(action_type: &str) -> bool {
+    matches!(action_type, CHECKS_PRECHECK_RUN | CHECKS_VERIFY_RUN)
+}
+
+/// Default/max poll interval (seconds) for a checks step waiting on
+/// a pending soak's final verdict. The step param
+/// `pollIntervalSeconds` may override within 5..=3600.
+pub const CHECKS_POLL_DEFAULT_SECS: i64 = 30;
 
 /// Action types `system:workflow` must NEVER perform (Step 14 §6).
 /// Enforced at definition-save time AND at step-dispatch time
@@ -995,6 +1041,14 @@ fn validate_step(
     // names the generic VALIDATION_FAILED; W5 uses the more
     // specific WAITING_COMPENSATION_PROHIBITED code — the intent,
     // refused at validation naming the step key, is preserved.)
+    if where_in == "compensation" && action_type == CHECKS_VERIFY_RUN {
+        // Verify loop D-V3/D-V11: a verify step may have to WAIT for
+        // the final verdict (pending soak), and compensation has no
+        // waiting state (OD-20) — refused at validation, like waits.
+        return Err(ApiError::waiting_compensation_prohibited(format!(
+            "Workflow compensation step '{key}' uses '{action_type}', which is refused at validation (OD-20): a checks.verify.run step gates on the final verdict and may wait for a pending soak, and compensation has no waiting state"
+        )));
+    }
     if where_in == "compensation"
         && matches!(action_type, "wait.signal" | "wait.timer" | "wait.window")
     {
@@ -1006,12 +1060,17 @@ fn validate_step(
     // default maxAttempts is 1, not the generic 3 ("maxAttempts 1
     // (the default)"). An explicit maxAttempts > 1 is refused
     // later by validate_retry_scopes; without this default every
-    // Relay step that omits maxAttempts would be refused.
+    // Relay step that omits maxAttempts would be refused. Verify-
+    // loop checks steps are the same shape (D-V3): dispatching a
+    // check run is an external effect with no dedup, so a checks
+    // step also defaults to — and is capped at — one attempt.
+    // Waiting for a pending soak's final verdict is polling, not a
+    // retry, and does not consume attempts.
     let max_attempts = obj
         .get("maxAttempts")
         .and_then(|v| v.as_i64())
         .unwrap_or_else(|| {
-            if action_type == "relay.job.submit" {
+            if action_type == "relay.job.submit" || is_checks_run_action_type(action_type) {
                 1
             } else {
                 DEFAULT_MAX_ATTEMPTS
@@ -1104,6 +1163,14 @@ fn validate_step(
             )));
         }
     }
+    // Verify loop D-V3/U4: a checks step's params are the attachment
+    // (pack id + pinned version + parameters + targets [+ change /
+    // mode]) and nothing else — validated here so a definition can
+    // never be saved in a shape dispatch would refuse, and so no
+    // param can smuggle a verdict write past the NEVER list.
+    if is_checks_run_action_type(action_type) {
+        validate_checks_step_params(key, action_type, &params)?;
+    }
     Ok(TreeNode {
         key: key.to_string(),
         action_type: action_type.to_string(),
@@ -1121,6 +1188,163 @@ fn validate_step(
         var_name: None,
         var_value: None,
     })
+}
+
+/// True when a step-param string is a runtime reference
+/// (`$input.…` / `{{…}}`) whose concrete value is only known at
+/// dispatch; save-time shape checks accept it and dispatch
+/// re-validates the resolved value through the checks engine.
+fn is_param_reference(value: &str) -> bool {
+    value.starts_with("$input.") || value.contains("{{")
+}
+
+/// Validate a verify-loop checks step's params at definition-save
+/// time (D-V3/U4). The step params ARE the attachment — the
+/// definition version is authoritative for execution — so they are
+/// a closed whitelist: `packId`, `packVersion` (pinned),
+/// `parameters`, `targetCiId`/`targetCiIds`, `changeId`, `mode`
+/// (verify only), `pollIntervalSeconds`. Any other key is refused,
+/// in particular anything that would write verification state or
+/// supply a verdict (`verdict`, `verificationState`,
+/// `checkPostVerdict`, `checkFinalVerdict`, `results`, …): the
+/// workflow is request-and-observe only and the checks engine is
+/// the sole verdict authority (rule `workflow.checks.request-and-observe`).
+fn validate_checks_step_params(
+    key: &str,
+    action_type: &str,
+    params: &Value,
+) -> Result<(), ApiError> {
+    let obj = params.as_object().ok_or_else(|| {
+        ApiError::validation(format!(
+            "Workflow step '{key}' ({action_type}) params must be a JSON object"
+        ))
+    })?;
+    const ALLOWED: &[&str] = &[
+        "packId",
+        "packVersion",
+        "parameters",
+        "targetCiId",
+        "targetCiIds",
+        "changeId",
+        "mode",
+        "pollIntervalSeconds",
+    ];
+    for name in obj.keys() {
+        if !ALLOWED.contains(&name.as_str()) {
+            return Err(ApiError::denied(format!(
+                "Workflow step '{key}' ({action_type}) param '{name}' is refused (rule workflow.checks.request-and-observe): a checks step may only name packId/packVersion/parameters/targetCiIds/changeId/mode/pollIntervalSeconds — it dispatches a run and observes the checks engine's verdict, it never writes verification state or supplies a verdict"
+            )));
+        }
+    }
+    let pack_id = obj.get("packId").and_then(|v| v.as_str()).unwrap_or("");
+    if pack_id.trim().is_empty() {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{key}' ({action_type}) needs a 'packId' in params (the attached check pack; the definition version is authoritative for the attachment)"
+        )));
+    }
+    match obj.get("packVersion") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) if n.as_i64().is_some_and(|v| v >= 1) => {}
+        Some(Value::String(v)) if is_param_reference(v) => {}
+        Some(_) => {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) packVersion must be a positive integer (the pinned pack version; a workflow never silently switches to a newer version)"
+            )))
+        }
+    }
+    if let Some(parameters) = obj.get("parameters") {
+        if !parameters.is_object() {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) parameters must be a JSON object"
+            )));
+        }
+    }
+    // Targets: targetCiId and/or targetCiIds (1–20, the Step 16 cap
+    // the checks engine also enforces), or one runtime reference
+    // resolving to the list.
+    let mut target_count = 0usize;
+    let mut has_target_reference = false;
+    if let Some(target) = obj.get("targetCiId") {
+        match target.as_str() {
+            Some(t) if !t.trim().is_empty() => target_count += 1,
+            _ => {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' ({action_type}) targetCiId must be a non-empty string"
+                )))
+            }
+        }
+    }
+    match obj.get("targetCiIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(v)) if is_param_reference(v) => has_target_reference = true,
+        Some(Value::Array(items)) => {
+            if items
+                .iter()
+                .any(|t| t.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' ({action_type}) targetCiIds must be non-empty CI id strings"
+                )));
+            }
+            target_count += items.len();
+        }
+        Some(_) => {
+            return Err(ApiError::validation(format!(
+            "Workflow step '{key}' ({action_type}) targetCiIds must be an array of CI id strings"
+        )))
+        }
+    }
+    if target_count == 0 && !has_target_reference {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{key}' ({action_type}) needs targetCiIds (or targetCiId) in params: the attachment names its targets"
+        )));
+    }
+    if target_count > 20 {
+        return Err(ApiError::validation(format!(
+            "Workflow step '{key}' ({action_type}) names {target_count} targets, over the 20-target cap"
+        )));
+    }
+    if let Some(change_id) = obj.get("changeId") {
+        if change_id.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) changeId must be a non-empty string"
+            )));
+        }
+    }
+    // Mode (D-V13/V2): verify steps only. `device-health` must not
+    // name a change; `change-linked` is accepted here with the
+    // change identified at dispatch (params, trigger aggregate, or
+    // delegation) and refused there if none is identifiable.
+    match (action_type, obj.get("mode")) {
+        (CHECKS_PRECHECK_RUN, Some(_)) => {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) must not set 'mode' (mode is a checks.verify.run param: 'change-linked' or 'device-health')"
+            )))
+        }
+        (_, None) | (_, Some(Value::Null)) => {}
+        (_, Some(Value::String(mode))) if mode == "change-linked" => {}
+        (_, Some(Value::String(mode))) if mode == "device-health" => {
+            if obj.get("changeId").is_some() {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' ({action_type}) mode 'device-health' must not name a changeId: a device-health run never writes any change's verification state (use mode 'change-linked' for change verification)"
+                )));
+            }
+        }
+        (_, Some(Value::String(mode))) if is_param_reference(mode) => {}
+        _ => {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) mode must be 'change-linked' or 'device-health'"
+            )))
+        }
+    }
+    if let Some(poll) = obj.get("pollIntervalSeconds") {
+        if poll.as_i64().is_none_or(|v| !(5..=3600).contains(&v)) {
+            return Err(ApiError::validation(format!(
+                "Workflow step '{key}' ({action_type}) pollIntervalSeconds must be an integer 5-3600"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validate a control step (`control.condition` / `control.loop` /
@@ -1723,6 +1947,34 @@ fn validate_steps(
             }
         }
     }
+    // Verify loop U4: a checks.verify.run step must never be placed
+    // before the apply step when the apply step is identifiable in
+    // this definition (a relay.job.submit step). Leaf order is the
+    // flattened author order (control children in place); a verify
+    // step that precedes the first apply step would verify a change
+    // that has not been applied yet. With no identifiable apply
+    // step the placement cannot be judged here — dispatch still
+    // requires an identifiable change for mode 'change-linked'.
+    {
+        let mut leaves: Vec<StepDef> = Vec::new();
+        for n in &steps {
+            n.flatten_leaves(&mut leaves);
+        }
+        if let Some(apply_at) = leaves
+            .iter()
+            .position(|l| l.action_type == "relay.job.submit")
+        {
+            if let Some(verify) = leaves[..apply_at]
+                .iter()
+                .find(|l| l.action_type == CHECKS_VERIFY_RUN)
+            {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{}' (checks.verify.run) is placed before the apply step '{}' (relay.job.submit): a verify step gates on the post-change final verdict and must come after the change is applied (U4)",
+                    verify.key, leaves[apply_at].key
+                )));
+            }
+        }
+    }
     Ok((steps, comp))
 }
 
@@ -2052,14 +2304,18 @@ fn dispatch_refusal_for(
     let in_parallel = node_path.map(|p| p.contains(".branches.")).unwrap_or(false);
     // NB-1 (DECIDED, R8): only Relay is refused in a re-execution
     // scope outright — its worker has no durable dedup and its
-    // effect is a device change. Other "none" actions
-    // (notification.send) may execute once per loop iteration /
-    // parallel branch: each iteration/branch is a distinct logical
-    // node, so one effect per item is the intended effect, and
-    // re-execution of the same node is stopped by the attempt rule
-    // below. The cheap path still covers every first dispatch that
-    // is not a Relay step in a loop/parallel scope.
-    let is_relay = action_type == "relay.job.submit";
+    // effect is a device change. Verify-loop checks steps join it
+    // (D-V3): dispatching a check run records a run and touches
+    // devices with no dedup, so the same refusal applies (waiting
+    // for a final verdict polls the recorded run; it never
+    // re-dispatches). Other "none" actions (notification.send) may
+    // execute once per loop iteration / parallel branch: each
+    // iteration/branch is a distinct logical node, so one effect
+    // per item is the intended effect, and re-execution of the same
+    // node is stopped by the attempt rule below. The cheap path
+    // still covers every first dispatch that is not a Relay/checks
+    // step in a loop/parallel scope.
+    let is_relay = action_type == "relay.job.submit" || is_checks_run_action_type(action_type);
     if attempt_no <= 1 && !(is_relay && (in_loop || in_parallel)) {
         return Ok(None);
     }
@@ -2133,10 +2389,15 @@ fn validate_retry_scopes_node(
     // idempotencySupport "none" — maxAttempts > 1 is refused
     // anywhere. Only maxAttempts 1, top level or inside
     // control.condition, is allowed for a Relay step in v1.
-    if node.action_type == "relay.job.submit" && node.max_attempts > 1 {
+    // Verify-loop checks steps are capped the same way (D-V3):
+    // a check run dispatch has no dedup, so it runs at most once;
+    // waiting for the final verdict is polling, not a retry.
+    if (node.action_type == "relay.job.submit" || is_checks_run_action_type(&node.action_type))
+        && node.max_attempts > 1
+    {
         return Err(ApiError::validation(format!(
-            "Workflow step '{}' (relay.job.submit) sets maxAttempts {}: refused (ADAPTER_NOT_RETRYABLE, Gate 2 NB-1 Option B) — the Relay adapter declares idempotencySupport 'none', so a Relay step runs at most once (maxAttempts 1, top level or inside control.condition only); a failed Relay step is resolved by the operator via workflow.checkStep, never auto-retried",
-            node.key, node.max_attempts
+            "Workflow step '{}' ({}) sets maxAttempts {}: refused (ADAPTER_NOT_RETRYABLE, Gate 2 NB-1 Option B) — the adapter declares idempotencySupport 'none', so the step runs at most once (maxAttempts 1, top level or inside control.condition only); a failed step is resolved by the operator via workflow.checkStep, never auto-retried",
+            node.key, node.action_type, node.max_attempts
         )));
     }
     // NB-1 (DECIDED, R8): only relay.job.submit is refused in a
@@ -2151,7 +2412,7 @@ fn validate_retry_scopes_node(
     // rationale preserves notification.send ("fire-and-forget ...
     // keeps working"), and the W2 interpreter tests use it as the
     // observable leaf in loops/parallel.
-    if node.action_type == "relay.job.submit" {
+    if node.action_type == "relay.job.submit" || is_checks_run_action_type(&node.action_type) {
         if in_loop {
             return Err(ApiError::validation(format!(
                 "Workflow step '{}' ({}) uses a non-idempotent action (idempotencySupport 'none') inside control.loop: refused (ADAPTER_NOT_RETRYABLE_IN_LOOP, Gate 2 §2.4, NB-1 Option B) — a loop body re-executes by construction and a non-idempotent effect inside it cannot be made safe",
@@ -3133,6 +3394,387 @@ fn failed_never_retry(e: ApiError) -> StepOutcome {
     outcome
 }
 
+// ---------------------------------------------------------------------------
+// Verify loop (#22/#1, D-V3/U4): checks step dispatch + final-verdict poll
+// ---------------------------------------------------------------------------
+
+/// Extract a `name=value` token from a checks step detail string
+/// (the waiting detail is the durable poll cursor: it carries the
+/// run id the step is observing, so a restart resumes polling the
+/// SAME recorded run and never re-dispatches it).
+fn checks_detail_token(detail: &str, name: &str) -> Option<String> {
+    detail.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(|v| v.to_string())
+    })
+}
+
+/// Poll interval for a waiting checks step: the step param at
+/// dispatch, carried in the waiting detail thereafter.
+fn checks_poll_seconds(params: &Value) -> i64 {
+    params
+        .get("pollIntervalSeconds")
+        .and_then(|v| v.as_i64())
+        .filter(|v| (5..=3600).contains(v))
+        .unwrap_or(CHECKS_POLL_DEFAULT_SECS)
+}
+
+/// Fire-at for the next checks poll timer, from the waiting detail.
+fn checks_poll_fire_at(detail: &str) -> String {
+    let secs = checks_detail_token(detail, "pollSeconds")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (5..=3600).contains(v))
+        .unwrap_or(CHECKS_POLL_DEFAULT_SECS);
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// True when a checks-engine response says the verdict is not final
+/// yet (a required soak is still pending, D-V11). The contract the
+/// workflow consumes from `checks.verify.run` / `checks.run.get`:
+/// `{runId, verdict, finalVerdict, finalRunId?, state, pendingSoak,
+/// results}` — `finalVerdict` is null and `pendingSoak` true (state
+/// `pending-soak`) until the immediate run + required soaks decide;
+/// then `finalVerdict` carries the authoritative verdict. An
+/// immediate PASS with a pending soak is NEVER read as final.
+fn checks_verdict_pending(action_type: &str, value: &Value) -> bool {
+    if value.get("pendingSoak").and_then(|v| v.as_bool()) == Some(true)
+        || value.get("soakPending").and_then(|v| v.as_bool()) == Some(true)
+        || value.get("pendingFinal").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    if matches!(
+        value.get("state").and_then(|v| v.as_str()),
+        Some("pending-soak" | "soak-pending" | "pending" | "running" | "waiting" | "in-progress")
+    ) {
+        return true;
+    }
+    // A verify response that carries an explicit null finalVerdict
+    // alongside an immediate verdict is pending by construction.
+    action_type == CHECKS_VERIFY_RUN
+        && matches!(value.get("finalVerdict"), Some(Value::Null))
+        && value.get("verdict").and_then(|v| v.as_str()).is_some()
+}
+
+/// Map one checks-engine response (dispatch or poll) to a step
+/// outcome. Pass completes; fail/unevaluated fails the step
+/// (never auto-retried, never converted to a pass); a pending soak
+/// waits. The detail strings are the durable record + poll cursor.
+fn checks_run_outcome(
+    action_type: &str,
+    value: &Value,
+    change_id: Option<&str>,
+    mode: Option<&str>,
+    poll_seconds: i64,
+) -> StepOutcome {
+    let run_id = value
+        .get("runId")
+        .or_else(|| value.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let immediate = value
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-")
+        .to_string();
+    if checks_verdict_pending(action_type, value) {
+        return StepOutcome::Waiting {
+            kind: "checks-run".to_string(),
+            detail: format!(
+                "{action_type} pending-final runId={run_id} changeId={} mode={} pollSeconds={poll_seconds} immediateVerdict={immediate} (waiting for the checks engine's final verdict; a pending soak is not a pass)",
+                change_id.unwrap_or("-"),
+                mode.unwrap_or("-"),
+            ),
+        };
+    }
+    let final_verdict = value
+        .get("finalVerdict")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.get("verdict").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    match final_verdict.as_str() {
+        "pass" => StepOutcome::Completed {
+            detail: format!(
+                "{action_type} runId={run_id} finalVerdict=pass changeId={} mode={} (verdict recorded by the checks engine)",
+                change_id.unwrap_or("-"),
+                mode.unwrap_or("-"),
+            ),
+        },
+        "fail" | "unevaluated" => StepOutcome::Failed {
+            error_code: if final_verdict == "fail" {
+                "CHECKS_VERDICT_FAIL".to_string()
+            } else {
+                "CHECKS_VERDICT_UNEVALUATED".to_string()
+            },
+            message: format!(
+                "{action_type} run {run_id} final verdict '{final_verdict}' (recorded by the checks engine; the workflow does not write verification state and never converts unevaluated to a pass)"
+            ),
+            retryable: false,
+        },
+        _ => StepOutcome::Failed {
+            error_code: "CHECKS_VERDICT_MISSING".to_string(),
+            message: format!(
+                "{action_type} run {run_id} returned no final verdict (state '{}', verdict '{immediate}'): refusing to treat an unrecorded verdict as a pass",
+                value.get("state").and_then(|v| v.as_str()).unwrap_or("-")
+            ),
+            retryable: false,
+        },
+    }
+}
+
+/// Dispatch one checks step (D-V3 request-and-observe): build the
+/// whitelisted request from the step params (the attachment, from
+/// the authoritative definition version), call the checks engine by
+/// method name through `checks::dispatch`, audit the DISPATCH (the
+/// checks engine audits/records the verdict), and gate on the
+/// recorded verdict. This function never writes verification state
+/// and never calls `itsm.change.verify`.
+fn execute_checks_step(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    step: &StepDef,
+    params: &Value,
+    logical_operation_id: Option<&str>,
+) -> StepOutcome {
+    let action_type = step.action_type.as_str();
+    // Dispatch-time re-validation of the resolved params (save-time
+    // validation saw references; a hand-edited definition row must
+    // not bypass the whitelist either).
+    if let Err(e) = validate_checks_step_params(&step.key, action_type, params) {
+        return failed_never_retry(e);
+    }
+    let change_id = change_id_for_step(instance, params);
+    // Mode rules (D-V13/V2 table), resolved against the identifiable
+    // change: device-health never names a change; change-linked
+    // requires one; a change with no explicit mode is refused rather
+    // than silently defaulted to device-health.
+    let mode_param = params
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mode: Option<String> = if action_type == CHECKS_VERIFY_RUN {
+        match (mode_param.as_deref(), change_id.as_deref()) {
+            (Some("device-health"), Some(_)) => {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "checks.verify.run mode 'device-health' must not run against a change: a device-health run never writes any change's verification state (use mode 'change-linked')".to_string(),
+                    retryable: false,
+                }
+            }
+            (Some("change-linked"), None) => {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "checks.verify.run mode 'change-linked' needs an identifiable change: pass changeId in the step params, start the workflow from a change event, or record a delegation for the change (a verify step is not a free-standing action)".to_string(),
+                    retryable: false,
+                }
+            }
+            (None, Some(_)) => {
+                return StepOutcome::Failed {
+                    error_code: "VALIDATION_FAILED".to_string(),
+                    message: "checks.verify.run against a change needs an explicit mode 'change-linked' in the step params: a change-linked verification is never silently defaulted to device-health".to_string(),
+                    retryable: false,
+                }
+            }
+            (Some(m), _) => Some(m.to_string()),
+            (None, None) => Some("device-health".to_string()),
+        }
+    } else {
+        None
+    };
+    // Actor: a change-linked checks step runs as the delegated
+    // executor (delegation re-validated at dispatch, live
+    // permissions — the checks engine enforces checks:manage /
+    // checks:read + delegation itself). A device-health verify runs
+    // as system:workflow (checks:read only). A precheck step with
+    // no change has no delegation to run under and refuses honestly.
+    let actor = match &change_id {
+        Some(change_id) => match validate_delegation(engine, instance, change_id) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                return StepOutcome::Failed {
+                    error_code: "PERMISSION_DENIED".to_string(),
+                    message: e.message,
+                    retryable: false,
+                }
+            }
+        },
+        None if action_type == CHECKS_PRECHECK_RUN => {
+            return StepOutcome::Failed {
+                error_code: "VALIDATION_FAILED".to_string(),
+                message: "checks.precheck.run needs a change: pass changeId in the step params, start the workflow from a change event, or record a delegation for the change (the step runs as the delegated executor)".to_string(),
+                retryable: false,
+            }
+        }
+        None => workflow_session_ctx(),
+    };
+    let mut request = Map::new();
+    for name in [
+        "packId",
+        "packVersion",
+        "parameters",
+        "targetCiId",
+        "targetCiIds",
+    ] {
+        if let Some(v) = params.get(name) {
+            request.insert(name.to_string(), v.clone());
+        }
+    }
+    if let Some(change_id) = &change_id {
+        request.insert("changeId".to_string(), json!(change_id));
+    }
+    if let Some(mode) = &mode {
+        request.insert("mode".to_string(), json!(mode));
+    }
+    // Provenance for the checks engine's dispatch-vs-verdict audit
+    // separation (D-V3); never a verdict input.
+    request.insert("workflowInstanceId".to_string(), json!(instance.id));
+    request.insert("stepKey".to_string(), json!(step.key));
+    if let Some(logical_operation_id) = logical_operation_id {
+        request.insert(
+            "logicalOperationId".to_string(),
+            json!(logical_operation_id),
+        );
+    }
+    let request = Value::Object(request);
+    let pack_id = params
+        .get("packId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-")
+        .to_string();
+    let dispatched = crate::checks::dispatch(engine, &actor, action_type, &request);
+    match dispatched {
+        Ok(Some(value)) => {
+            let run_id = value
+                .get("runId")
+                .or_else(|| value.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string();
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.checks.dispatch",
+                &instance.id,
+                "success",
+                &format!(
+                    "workflow.checks.request-and-observe: dispatched {action_type} pack {pack_id} mode {} change {} run {run_id} as {}; the verdict is recorded by the checks engine, never by the workflow",
+                    mode.as_deref().unwrap_or("-"),
+                    change_id.as_deref().unwrap_or("-"),
+                    actor.username,
+                ),
+            );
+            checks_run_outcome(
+                action_type,
+                &value,
+                change_id.as_deref(),
+                mode.as_deref(),
+                checks_poll_seconds(params),
+            )
+        }
+        Ok(None) => {
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.checks.dispatch",
+                &instance.id,
+                "failed",
+                &format!(
+                    "workflow.checks.request-and-observe: {action_type} pack {pack_id} refused — the checks engine has no {action_type} handler in this build"
+                ),
+            );
+            failed_unsupported(format!(
+                "{action_type} is not available in this build: the checks engine must provide checks::dispatch arm \"{action_type}\" -> pub fn {}(engine: &Engine, actor: &SessionCtx, params: &Value) -> Result<Value, ApiError> returning {{runId, verdict, finalVerdict, pendingSoak, results}}",
+                if action_type == CHECKS_VERIFY_RUN {
+                    "verify_run"
+                } else {
+                    "precheck_run"
+                }
+            ))
+        }
+        Err(e) => {
+            let _ = engine.audit(
+                WORKFLOW_ACTOR_ID,
+                "workflow.checks.dispatch",
+                &instance.id,
+                "failed",
+                &format!(
+                    "workflow.checks.request-and-observe: {action_type} pack {pack_id} dispatch failed: {}",
+                    e.message
+                ),
+            );
+            // A dispatch error may follow run creation; never
+            // auto-retry a check run dispatch.
+            failed_never_retry(e)
+        }
+    }
+}
+
+/// Poll a waiting checks step's recorded run for the final verdict
+/// (observe only — `checks.run.get` as system:workflow/checks:read;
+/// polling never re-dispatches the run and needs no delegation, so
+/// it stays resumable after the delegation expires while a soak is
+/// pending; the soak itself runs under the checks engine's durable
+/// authorization context, D-V7/V3).
+fn poll_checks_run(
+    engine: &Engine,
+    instance: &WorkflowInstance,
+    action_type: &str,
+    waiting_detail: &str,
+) -> StepOutcome {
+    let Some(run_id) = checks_detail_token(waiting_detail, "runId").filter(|v| !v.is_empty())
+    else {
+        return StepOutcome::Failed {
+            error_code: "VALIDATION_FAILED".to_string(),
+            message: format!(
+                "{action_type} waiting step carries no runId to poll (detail '{waiting_detail}'): refusing to re-dispatch or guess a verdict"
+            ),
+            retryable: false,
+        };
+    };
+    let change_id = checks_detail_token(waiting_detail, "changeId").filter(|v| v != "-");
+    let mode = checks_detail_token(waiting_detail, "mode").filter(|v| v != "-");
+    let poll_seconds = checks_detail_token(waiting_detail, "pollSeconds")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(CHECKS_POLL_DEFAULT_SECS);
+    let _ = instance;
+    match crate::checks::dispatch(
+        engine,
+        &workflow_session_ctx(),
+        "checks.run.get",
+        &json!({"runId": run_id}),
+    ) {
+        Ok(Some(value)) => checks_run_outcome(
+            action_type,
+            &value,
+            change_id.as_deref(),
+            mode.as_deref(),
+            poll_seconds,
+        ),
+        Ok(None) => failed_unsupported(
+            "checks.run.get is not available in this build: the checks engine must provide checks::dispatch arm \"checks.run.get\" returning {runId, verdict, finalVerdict, pendingSoak, state, results} for final-verdict polling".to_string(),
+        ),
+        Err(e)
+            if matches!(
+                e.code,
+                crate::error::ErrorCode::ValidationFailed
+                    | crate::error::ErrorCode::PermissionDenied
+                    | crate::error::ErrorCode::UnsupportedCapability
+            ) =>
+        {
+            failed_never_retry(e)
+        }
+        // Transient read failure: stay waiting; the next poll (timer
+        // or advance) observes again. Never a verdict guess.
+        Err(_) => StepOutcome::Waiting {
+            kind: "checks-run".to_string(),
+            detail: waiting_detail.to_string(),
+        },
+    }
+}
+
 /// Execute one step's action. Every action calls the EXISTING engine
 /// operation — never a back door. The workflow identity's permission
 /// is checked explicitly before each call; delegation-gated actions
@@ -3442,6 +4084,9 @@ fn execute_step_action(
                 }
                 Err(e) => failed_never_retry(e),
             }
+        }
+        CHECKS_PRECHECK_RUN | CHECKS_VERIFY_RUN => {
+            execute_checks_step(engine, instance, step, &params, logical_operation_id)
         }
         "wait.signal" => {
             let name = params
@@ -5987,23 +6632,32 @@ fn exec_leaf_node(
             // timer purpose names the NODE path (not the step key),
             // so `process_timers` can complete the right iteration's
             // node: `timer-node:<node_path>` / `window-open-node:<node_path>`.
-            let timer: Option<(String, String, String)> = if kind == "timer" || kind == "window" {
-                let fire_at = if kind == "window" {
-                    params_fire_at_window(&resolved_params)
+            let timer: Option<(String, String, String)> =
+                if kind == "timer" || kind == "window" || kind == "checks-run" {
+                    // A checks step waiting on a pending soak's final
+                    // verdict owns a poll timer (D-V3/D-V11):
+                    // process_timers polls the recorded run instead
+                    // of completing the step.
+                    let fire_at = if kind == "window" {
+                        params_fire_at_window(&resolved_params)
+                    } else if kind == "checks-run" {
+                        Some(checks_poll_fire_at(&detail))
+                    } else {
+                        params_fire_at_timer(&resolved_params)
+                    };
+                    let fire_at = fire_at.unwrap_or_else(now_str);
+                    let timer_id = format!("wf-timer-{}", crypto::new_uuid());
+                    let purpose = if kind == "window" {
+                        format!("window-open-node:{node_path}")
+                    } else if kind == "checks-run" {
+                        format!("checks-poll-node:{node_path}")
+                    } else {
+                        format!("timer-node:{node_path}")
+                    };
+                    Some((timer_id, fire_at, purpose))
                 } else {
-                    params_fire_at_timer(&resolved_params)
+                    None
                 };
-                let fire_at = fire_at.unwrap_or_else(now_str);
-                let timer_id = format!("wf-timer-{}", crypto::new_uuid());
-                let purpose = if kind == "window" {
-                    format!("window-open-node:{node_path}")
-                } else {
-                    format!("timer-node:{node_path}")
-                };
-                Some((timer_id, fire_at, purpose))
-            } else {
-                None
-            };
             // W4 (OD-14 / OD-19): fenced outcome write + audit
             // inside the tx, as in the Completed arm.
             let outcome = crate::itsm::in_tx(engine, |engine| {
@@ -6150,6 +6804,92 @@ fn advance_sequence_one(
                         row.status = "running".to_string();
                         row.waiting_child_path = None;
                         save_exec_node(&engine.conn, &row)?;
+                    } else if is_checks_run_action_type(&node.action_type) && !ctx.compensation {
+                        // Verify loop D-V3/D-V11: a waiting checks
+                        // leaf polls its recorded run for the final
+                        // verdict on advance (observe only, never a
+                        // re-dispatch). Still pending -> stay
+                        // waiting; final pass -> complete and walk
+                        // on; final fail/unevaluated -> fail.
+                        let instance = load_instance(&engine.conn, &ctx.instance_id)?;
+                        let waiting_detail = existing.output_ref.clone().unwrap_or_default();
+                        match poll_checks_run(engine, &instance, &node.action_type, &waiting_detail)
+                        {
+                            StepOutcome::Waiting { .. } => {
+                                return Ok(OneOutcome::Waiting);
+                            }
+                            StepOutcome::Completed { detail } => {
+                                let detail =
+                                    prepare_output_detail(&detail, &node.key).unwrap_or(detail);
+                                let transitioned = crate::itsm::in_tx(engine, |engine| {
+                                    let rows = engine.conn.execute(
+                                        "UPDATE workflow_exec_nodes SET status = 'completed', output_ref = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
+                                        params![detail, now_str(), existing.id],
+                                    ).map_err(ApiError::from)?;
+                                    if rows == 1 {
+                                        increment_executed_steps(&engine.conn, &ctx.instance_id)?;
+                                        emit_instance_event(
+                                            engine,
+                                            &instance,
+                                            "molecule.workflow.step_completed",
+                                            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": existing.attempt}),
+                                        )?;
+                                        audit_row(
+                                            &engine.conn,
+                                            WORKFLOW_ACTOR_ID,
+                                            "workflow.step.completed",
+                                            &instance.id,
+                                            "success",
+                                            &format!(
+                                                "step '{}' ({}) final verdict observed",
+                                                node.key, node.action_type
+                                            ),
+                                        )?;
+                                    }
+                                    Ok(rows == 1)
+                                })?;
+                                if transitioned {
+                                    ctx.step_outputs
+                                        .insert(node.key.clone(), Value::String(detail));
+                                    continue;
+                                }
+                                return Ok(OneOutcome::Waiting);
+                            }
+                            StepOutcome::Failed {
+                                error_code,
+                                message,
+                                ..
+                            } => {
+                                let _ = crate::itsm::in_tx(engine, |engine| {
+                                    engine.conn.execute(
+                                        "UPDATE workflow_exec_nodes SET status = 'failed', error_code = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
+                                        params![error_code, now_str(), existing.id],
+                                    ).map_err(ApiError::from)?;
+                                    emit_instance_event(
+                                        engine,
+                                        &instance,
+                                        "molecule.workflow.step_failed",
+                                        json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": node.key, "actionType": node.action_type, "attempt": existing.attempt, "errorCode": error_code}),
+                                    )?;
+                                    audit_row(
+                                        &engine.conn,
+                                        WORKFLOW_ACTOR_ID,
+                                        "workflow.step.failed",
+                                        &instance.id,
+                                        "failed",
+                                        &format!(
+                                            "step '{}' attempt {}: {error_code}: {message}",
+                                            node.key, existing.attempt
+                                        ),
+                                    )?;
+                                    Ok(())
+                                });
+                                return Ok(OneOutcome::Failed {
+                                    error_code,
+                                    message,
+                                });
+                            }
+                        }
                     } else {
                         return Ok(OneOutcome::Waiting);
                     }
@@ -7370,7 +8110,7 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
     // (300 s); the loop below does not re-establish per step.
     establish_instance_ownership(&engine.conn, instance_id, &engine.owner_token)?;
     let mut guard = 0;
-    loop {
+    'advance: loop {
         guard += 1;
         if guard > 100 {
             // W12: graceful pause like the interpreter path — a
@@ -7414,6 +8154,89 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
             match row {
                 Some(r) if r.status == "completed" || r.status == "skipped" => continue,
                 Some(r) if r.status == "waiting" => {
+                    if is_checks_run_action_type(&step.action_type) {
+                        // Verify loop D-V3/D-V11: poll the recorded
+                        // run for the final verdict (observe only).
+                        let waiting_detail = r.output_ref.clone().unwrap_or_default();
+                        match poll_checks_run(engine, &instance, &step.action_type, &waiting_detail)
+                        {
+                            StepOutcome::Waiting { .. } => {
+                                return Ok(instance_json(&instance));
+                            }
+                            StepOutcome::Completed { detail } => {
+                                let detail =
+                                    prepare_output_detail(&detail, &step.key).unwrap_or(detail);
+                                let step_key = step.key.clone();
+                                let action_type = step.action_type.clone();
+                                let attempt = r.attempt;
+                                let row_id = r.id.clone();
+                                let transitioned = crate::itsm::in_tx(engine, |engine| {
+                                    let rows = engine.conn.execute(
+                                        "UPDATE workflow_steps SET status = 'completed', locked_by = NULL, lease_expires_at = NULL, output_ref = ?1 WHERE id = ?2 AND status = 'waiting'",
+                                        params![detail, row_id],
+                                    ).map_err(ApiError::from)?;
+                                    if rows == 1 {
+                                        increment_executed_steps(&engine.conn, instance_id)?;
+                                        emit_instance_event(
+                                            engine,
+                                            &instance,
+                                            "molecule.workflow.step_completed",
+                                            json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": action_type, "attempt": attempt}),
+                                        )?;
+                                        audit_row(
+                                            &engine.conn,
+                                            WORKFLOW_ACTOR_ID,
+                                            "workflow.step.completed",
+                                            &instance.id,
+                                            "success",
+                                            &format!("step '{step_key}' ({action_type}) final verdict observed"),
+                                        )?;
+                                    }
+                                    Ok(rows == 1)
+                                })?;
+                                if transitioned {
+                                    continue 'advance;
+                                }
+                                return Ok(instance_json(&instance));
+                            }
+                            StepOutcome::Failed {
+                                error_code,
+                                message,
+                                ..
+                            } => {
+                                let step_key = step.key.clone();
+                                let action_type = step.action_type.clone();
+                                let attempt = r.attempt;
+                                let row_id = r.id.clone();
+                                let _ = crate::itsm::in_tx(engine, |engine| {
+                                    engine.conn.execute(
+                                        "UPDATE workflow_steps SET status = 'failed', locked_by = NULL, lease_expires_at = NULL, error_code = ?1 WHERE id = ?2 AND status = 'waiting'",
+                                        params![error_code, row_id],
+                                    ).map_err(ApiError::from)?;
+                                    emit_instance_event(
+                                        engine,
+                                        &instance,
+                                        "molecule.workflow.step_failed",
+                                        json!({"instanceId": instance.id, "definitionId": instance.definition_id, "definitionVersion": instance.definition_version, "stepKey": step_key, "actionType": action_type, "attempt": attempt, "errorCode": error_code}),
+                                    )?;
+                                    audit_row(
+                                        &engine.conn,
+                                        WORKFLOW_ACTOR_ID,
+                                        "workflow.step.failed",
+                                        &instance.id,
+                                        "failed",
+                                        &format!("step '{step_key}' attempt {attempt}: {error_code}: {message}"),
+                                    )?;
+                                    Ok(())
+                                });
+                                fail_instance(engine, &instance, &error_code, &message);
+                                return Ok(instance_json(&load_instance(
+                                    &engine.conn,
+                                    instance_id,
+                                )?));
+                            }
+                        }
+                    }
                     // Still waiting on its signal/timer — stop here.
                     return Ok(instance_json(&instance));
                 }
@@ -7669,25 +8492,31 @@ fn advance_instance(engine: &Engine, instance_id: &str) -> Result<Value, ApiErro
                 // wait.timer / wait.window create an owned timer row
                 // in the SAME transaction as the waiting transition;
                 // wait.signal just waits.
-                let timer: Option<(String, String, String)> = if kind == "timer" || kind == "window"
-                {
-                    let resolved = params_of(step, &inst_now);
-                    let fire_at = if kind == "window" {
-                        params_fire_at_window(&resolved)
+                let timer: Option<(String, String, String)> =
+                    if kind == "timer" || kind == "window" || kind == "checks-run" {
+                        // checks-run: poll timer for the pending
+                        // soak's final verdict (see interpreter path).
+                        let resolved = params_of(step, &inst_now);
+                        let fire_at = if kind == "window" {
+                            params_fire_at_window(&resolved)
+                        } else if kind == "checks-run" {
+                            Some(checks_poll_fire_at(&detail))
+                        } else {
+                            params_fire_at_timer(&resolved)
+                        };
+                        let fire_at = fire_at.unwrap_or_else(now_str);
+                        let timer_id = format!("wf-timer-{}", crypto::new_uuid());
+                        let purpose = if kind == "window" {
+                            format!("window-open:{}", step.key)
+                        } else if kind == "checks-run" {
+                            format!("checks-poll:{}", step.key)
+                        } else {
+                            format!("timer:{}", step.key)
+                        };
+                        Some((timer_id, fire_at, purpose))
                     } else {
-                        params_fire_at_timer(&resolved)
+                        None
                     };
-                    let fire_at = fire_at.unwrap_or_else(now_str);
-                    let timer_id = format!("wf-timer-{}", crypto::new_uuid());
-                    let purpose = if kind == "window" {
-                        format!("window-open:{}", step.key)
-                    } else {
-                        format!("timer:{}", step.key)
-                    };
-                    Some((timer_id, fire_at, purpose))
-                } else {
-                    None
-                };
                 crate::itsm::in_tx(engine, |engine| {
                     if let Some((timer_id, fire_at, purpose)) = &timer {
                         engine.conn.execute(
@@ -8782,9 +9611,15 @@ pub fn start_from_eca(engine: &Engine, action: &Value, row: &OutboxRow) -> (bool
 /// owned instances skipped, limbo completed as failed with
 /// `compensation_phase` `pending` (compensation itself does NOT run
 /// — W7's `resume_compensation` owns it), `needs_intervention`
+/// `needs_intervention`
 /// instances left fenced, a second pass is a no-op. The tick
 /// classifies/quarantines only — it never advances, never fires
-/// timers, never dispatches the outbox (OD-16). A pass-level audit
+/// timers, never dispatches the outbox (OD-16). One deliberate
+/// addition (verify loop, D-V7): after the recovery pass the tick
+/// runs the checks engine's due-soak sweep — leased, idempotent,
+/// bounded by the stored authorization contexts — so a pending
+/// soak completes periodically while the app runs, not only at
+/// startup or on a manual verify call. A pass-level audit
 /// row records who invoked the pass (the per-instance rows inside
 /// `restart_recovery` carry `system:workflow`).
 pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -8838,19 +9673,34 @@ pub fn recover(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         &engine.owner_token,
         trigger,
     )?;
+    // Verify loop D-V7: periodic due-soak sweep on the maintenance
+    // tick (and the Admin on-demand pass). Best-effort — a sweep
+    // failure is reported in the response, never fails recovery.
+    let soak_sweep = match crate::checks::soak_sweep(engine) {
+        Ok(v) => v,
+        Err(e) => json!({"error": e.message}),
+    };
     engine
         .audit(
             &actor,
             "workflow.recover",
             "workflow.recover",
             "success",
-            &format!("recovery pass: {} instance(s) resumed", resumed.len()),
+            &format!(
+                "recovery pass: {} instance(s) resumed; soak sweep claimed {}",
+                resumed.len(),
+                soak_sweep
+                    .get("claimed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            ),
         )
         .map_err(ApiError::from)?;
     Ok(json!({
         "recovered": resumed,
         "recoveredCount": resumed.len(),
         "actor": actor,
+        "soakSweep": soak_sweep,
     }))
 }
 
@@ -9455,6 +10305,214 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .unwrap_or_default();
         let is_node_timer = purpose_kind == "timer-node" || purpose_kind == "window-open-node";
+        // Verify loop D-V3/D-V11: a checks-poll timer does NOT
+        // complete its step — it polls the recorded check run for
+        // the final verdict. Still pending: re-arm the poll timer
+        // and stay waiting. Final pass/fail: transition the step
+        // (flat row or exec node) and advance/fail the instance.
+        if purpose_kind == "checks-poll" || purpose_kind == "checks-poll-node" {
+            let node_timer = purpose_kind == "checks-poll-node";
+            // Resolve the waiting row + action type + poll cursor.
+            let (action_type, waiting_detail, row_id, attempt) = if node_timer {
+                match load_exec_node(&engine.conn, &instance_id, &purpose_key) {
+                    Ok(Some(node)) if node.status == "waiting" => (
+                        node.action_type.clone().unwrap_or_default(),
+                        node.output_ref.clone().unwrap_or_default(),
+                        node.id.clone(),
+                        node.attempt,
+                    ),
+                    _ => {
+                        let _ = engine.conn.execute(
+                            "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                            params![timer_id],
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                let def = load_definition_version(
+                    &engine.conn,
+                    &inst.definition_id,
+                    inst.definition_version,
+                );
+                let action_type = def
+                    .ok()
+                    .and_then(|d| parse_steps_json(&d.steps_json).ok())
+                    .and_then(|(trees, _)| {
+                        let mut leaves: Vec<StepDef> = Vec::new();
+                        for n in &trees {
+                            n.flatten_leaves(&mut leaves);
+                        }
+                        leaves
+                            .iter()
+                            .find(|l| l.key == purpose_key)
+                            .map(|l| l.action_type.clone())
+                    })
+                    .unwrap_or_default();
+                let row = steps_of_instance(&engine.conn, &instance_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|r| r.step_key == purpose_key && r.status == "waiting");
+                match row {
+                    Some(row) => (
+                        action_type,
+                        row.output_ref.clone().unwrap_or_default(),
+                        row.id.clone(),
+                        row.attempt,
+                    ),
+                    None => {
+                        let _ = engine.conn.execute(
+                            "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                            params![timer_id],
+                        );
+                        continue;
+                    }
+                }
+            };
+            let outcome = poll_checks_run(engine, &inst, &action_type, &waiting_detail);
+            let step_key = if node_timer {
+                purpose_key
+                    .rsplit("steps.")
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                purpose_key.clone()
+            };
+            match outcome {
+                StepOutcome::Waiting { detail, .. } => {
+                    // Re-arm: this timer fired, the next poll is due
+                    // after the step's poll interval. The step stays
+                    // waiting; no verdict is guessed.
+                    let next_timer = format!("wf-timer-{}", crypto::new_uuid());
+                    let next_fire = checks_poll_fire_at(&detail);
+                    let rearmed = crate::itsm::in_tx(engine, |engine| {
+                        engine
+                            .conn
+                            .execute(
+                                "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                                params![timer_id],
+                            )
+                            .map_err(ApiError::from)?;
+                        engine.conn.execute(
+                            "INSERT INTO workflow_timers(id, instance_id, fire_at, purpose, fired) VALUES (?1, ?2, ?3, ?4, 0)",
+                            params![next_timer, instance_id, next_fire, purpose],
+                        ).map_err(ApiError::from)?;
+                        emit_instance_event(
+                            engine,
+                            &inst,
+                            "molecule.workflow.timer_fired",
+                            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepKey": step_key, "timerId": timer_id, "purpose": purpose}),
+                        )?;
+                        Ok(())
+                    });
+                    if rearmed.is_ok() {
+                        fired.push(timer_id.clone());
+                    }
+                    continue;
+                }
+                StepOutcome::Completed { detail } => {
+                    let detail = prepare_output_detail(&detail, &step_key).unwrap_or(detail);
+                    let transitioned = crate::itsm::in_tx(engine, |engine| {
+                        engine
+                            .conn
+                            .execute(
+                                "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                                params![timer_id],
+                            )
+                            .map_err(ApiError::from)?;
+                        let rows = if node_timer {
+                            engine.conn.execute(
+                                "UPDATE workflow_exec_nodes SET status = 'completed', output_ref = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
+                                params![detail, now_str(), row_id],
+                            ).map_err(ApiError::from)?
+                        } else {
+                            engine.conn.execute(
+                                "UPDATE workflow_steps SET status = 'completed', output_ref = ?1, locked_by = NULL, lease_expires_at = NULL WHERE id = ?2 AND status = 'waiting'",
+                                params![detail, row_id],
+                            ).map_err(ApiError::from)?
+                        };
+                        if rows == 1 {
+                            increment_executed_steps(&engine.conn, &instance_id)?;
+                            emit_instance_event(
+                                engine,
+                                &inst,
+                                "molecule.workflow.step_completed",
+                                json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepKey": step_key, "actionType": action_type, "attempt": attempt}),
+                            )?;
+                            audit_row(
+                                &engine.conn,
+                                WORKFLOW_ACTOR_ID,
+                                "workflow.step.completed",
+                                &inst.id,
+                                "success",
+                                &format!(
+                                    "step '{step_key}' ({action_type}) final verdict observed"
+                                ),
+                            )?;
+                        }
+                        emit_instance_event(
+                            engine,
+                            &inst,
+                            "molecule.workflow.timer_fired",
+                            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepKey": step_key, "timerId": timer_id, "purpose": purpose}),
+                        )?;
+                        Ok(rows == 1)
+                    });
+                    if transitioned.unwrap_or(false) {
+                        fired.push(timer_id.clone());
+                        let _ = advance_instance(engine, &instance_id);
+                    }
+                    continue;
+                }
+                StepOutcome::Failed {
+                    error_code,
+                    message,
+                    ..
+                } => {
+                    let _ = crate::itsm::in_tx(engine, |engine| {
+                        engine
+                            .conn
+                            .execute(
+                                "UPDATE workflow_timers SET fired = 1 WHERE id = ?1",
+                                params![timer_id],
+                            )
+                            .map_err(ApiError::from)?;
+                        if node_timer {
+                            engine.conn.execute(
+                                "UPDATE workflow_exec_nodes SET status = 'failed', error_code = ?1, locked_by = NULL, lease_expires_at = NULL, state_version = state_version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'waiting'",
+                                params![error_code, now_str(), row_id],
+                            ).map_err(ApiError::from)?;
+                        } else {
+                            engine.conn.execute(
+                                "UPDATE workflow_steps SET status = 'failed', error_code = ?1, locked_by = NULL, lease_expires_at = NULL WHERE id = ?2 AND status = 'waiting'",
+                                params![error_code, row_id],
+                            ).map_err(ApiError::from)?;
+                        }
+                        emit_instance_event(
+                            engine,
+                            &inst,
+                            "molecule.workflow.step_failed",
+                            json!({"instanceId": inst.id, "definitionId": inst.definition_id, "definitionVersion": inst.definition_version, "stepKey": step_key, "actionType": action_type, "attempt": attempt, "errorCode": error_code}),
+                        )?;
+                        audit_row(
+                            &engine.conn,
+                            WORKFLOW_ACTOR_ID,
+                            "workflow.step.failed",
+                            &inst.id,
+                            "failed",
+                            &format!(
+                                "step '{step_key}' attempt {attempt}: {error_code}: {message}"
+                            ),
+                        )?;
+                        Ok(())
+                    });
+                    fired.push(timer_id.clone());
+                    fail_instance(engine, &inst, &error_code, &message);
+                    continue;
+                }
+            }
+        }
         let step_key = if is_node_timer {
             // The step key for the event is the leaf key (the last
             // `steps.<key>` segment of the node path).
@@ -9540,6 +10598,25 @@ pub fn process_timers(engine: &Engine, params: &Value) -> Result<Value, ApiError
 // JSON-RPC methods
 // ---------------------------------------------------------------------------
 
+/// Audit a definition-save NEVER-list refusal with the rule named
+/// (D-V3: refusals are audited at save AND dispatch). Other
+/// validation errors are not audited here — only the NEVER list,
+/// whose refusal is a security boundary, not a shape error.
+fn audit_never_save_refusal(engine: &Engine, actor: &str, definition_id: &str, err: &ApiError) {
+    if err.message.contains("workflow.never-list") {
+        let _ = engine.audit(
+            actor,
+            "workflow.never-list.denied",
+            definition_id,
+            "denied",
+            &format!(
+                "workflow.never-list: definition save refused for '{definition_id}': {}",
+                err.message
+            ),
+        );
+    }
+}
+
 /// `workflow.definition.create` — Admin. Inserts version 1 + audit
 /// + `definition_created` event in one transaction.
 pub fn create_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -9574,8 +10651,8 @@ pub fn create_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         }
     }
     let steps_json = params.get("steps").cloned().unwrap_or(json!({"steps": []}));
-    let (steps_stored, schema_version) =
-        build_stored_definition(&engine.conn, params, &steps_json)?;
+    let (steps_stored, schema_version) = build_stored_definition(&engine.conn, params, &steps_json)
+        .inspect_err(|e| audit_never_save_refusal(engine, &ctx.username, &id, e))?;
     let enabled = params
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -9651,8 +10728,8 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
     if let Some(renames) = params.get("keyRenames").and_then(|v| v.as_object()) {
         steps_json = apply_key_renames(&steps_json, renames)?;
     }
-    let (steps_stored, schema_version) =
-        build_stored_definition(&engine.conn, params, &steps_json)?;
+    let (steps_stored, schema_version) = build_stored_definition(&engine.conn, params, &steps_json)
+        .inspect_err(|e| audit_never_save_refusal(engine, &ctx.username, &id, e))?;
     let enabled = params
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -11256,9 +12333,9 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/3"));
-        assert_eq!(out["catalogueVersion"], json!(3));
-        assert_eq!(out["actions"].as_array().unwrap().len(), 13);
+        assert_eq!(out["format"], json!("molecule-catalogue/4"));
+        assert_eq!(out["catalogueVersion"], json!(4));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 15);
         assert_eq!(out["neverList"].as_array().unwrap().len(), 19);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
@@ -11267,7 +12344,8 @@ mod tests {
                 "inventory.collect",
                 "config.fetch",
                 "config.backup",
-                "precheck.run"
+                "precheck.run",
+                "verify.run"
             ])
         );
         // Every engine-supported action is in the catalogue, and the
@@ -11303,8 +12381,9 @@ mod tests {
         );
         assert_eq!(out["schemaVersion"], json!(1));
         assert_eq!(out["format"], json!("molecule-flow/1"));
-        // New canonical saves pin the current catalogue (v3 after W9).
-        assert_eq!(out["catalogueVersion"], json!(3));
+        // New canonical saves pin the current catalogue (v4 after
+        // the verify loop, migration v30).
+        assert_eq!(out["catalogueVersion"], json!(4));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -14055,8 +15134,10 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/3"));
-        assert_eq!(out["catalogueVersion"], json!(3));
+        // Current catalogue is v4 (verify loop); the v3 operator
+        // set is carried forward unchanged.
+        assert_eq!(out["format"], json!("molecule-catalogue/4"));
+        assert_eq!(out["catalogueVersion"], json!(4));
         let ops = out["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [
@@ -14777,5 +15858,139 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    // --- Verify loop (#22/#1, D-V3/U4) checks steps ---
+
+    #[test]
+    fn checks_actions_supported_and_never_list_unchanged() {
+        assert_eq!(SUPPORTED_ACTION_TYPES.len(), 15);
+        assert!(is_supported_action_type("checks.precheck.run"));
+        assert!(is_supported_action_type("checks.verify.run"));
+        // The NEVER list is unchanged: itsm.change.verify stays on
+        // it, and the new checks actions are not on it.
+        assert!(is_never_action_type("itsm.change.verify"));
+        assert!(!is_never_action_type("checks.precheck.run"));
+        assert!(!is_never_action_type("checks.verify.run"));
+        assert!(WORKFLOW_PERMISSIONS.contains(&"checks:read"));
+        assert!(!WORKFLOW_PERMISSIONS.contains(&"checks:manage"));
+        assert!(!WORKFLOW_PERMISSIONS.contains(&"checks:publish"));
+    }
+
+    #[test]
+    fn checks_step_params_whitelist_refuses_verdict_writes() {
+        let ok = json!({"packId": "pack-1", "packVersion": 2, "parameters": {},
+                        "targetCiIds": ["ci-1"], "changeId": "chg-1",
+                        "mode": "change-linked"});
+        validate_checks_step_params("v", CHECKS_VERIFY_RUN, &ok).unwrap();
+        for bad in [
+            json!({"packId": "p", "targetCiIds": ["ci-1"], "verdict": "pass"}),
+            json!({"packId": "p", "targetCiIds": ["ci-1"], "verificationState": "verified"}),
+            json!({"packId": "p", "targetCiIds": ["ci-1"], "checkFinalVerdict": "pass"}),
+            json!({"packId": "p", "targetCiIds": ["ci-1"], "results": []}),
+        ] {
+            let err = validate_checks_step_params("v", CHECKS_VERIFY_RUN, &bad).unwrap_err();
+            assert!(
+                err.message.contains("workflow.checks.request-and-observe"),
+                "{}",
+                err.message
+            );
+        }
+        // Missing pack / targets, bad mode shapes.
+        assert!(validate_checks_step_params(
+            "v",
+            CHECKS_VERIFY_RUN,
+            &json!({"targetCiIds": ["ci-1"]})
+        )
+        .is_err());
+        assert!(
+            validate_checks_step_params("v", CHECKS_VERIFY_RUN, &json!({"packId": "p"})).is_err()
+        );
+        assert!(validate_checks_step_params(
+            "v",
+            CHECKS_VERIFY_RUN,
+            &json!({"packId": "p", "targetCiIds": ["ci-1"], "mode": "device-health", "changeId": "c"})
+        )
+        .is_err());
+        assert!(validate_checks_step_params(
+            "pre",
+            CHECKS_PRECHECK_RUN,
+            &json!({"packId": "p", "targetCiIds": ["ci-1"], "mode": "change-linked"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn checks_verify_step_before_apply_refused() {
+        let steps = json!([
+            {"key": "verify", "type": "checks.verify.run",
+             "params": {"packId": "p", "targetCiIds": ["ci-1"], "mode": "change-linked", "changeId": "chg-1"}},
+            {"key": "apply", "type": "relay.job.submit",
+             "params": {"capability": "config.fetch", "changeId": "chg-1"}, "maxAttempts": 1},
+        ]);
+        let err = validate_steps(&steps, false).unwrap_err();
+        assert!(
+            err.message.contains("before the apply step"),
+            "{}",
+            err.message
+        );
+        // After apply: fine. No identifiable apply step: not judged.
+        let steps = json!([
+            {"key": "apply", "type": "relay.job.submit",
+             "params": {"capability": "config.fetch", "changeId": "chg-1"}, "maxAttempts": 1},
+            {"key": "verify", "type": "checks.verify.run",
+             "params": {"packId": "p", "targetCiIds": ["ci-1"], "mode": "change-linked", "changeId": "chg-1"}},
+        ]);
+        validate_steps(&steps, false).unwrap();
+    }
+
+    #[test]
+    fn checks_outcome_pending_soak_waits_never_passes() {
+        // Immediate PASS + pending soak -> Waiting with poll cursor.
+        let value = json!({"runId": "run-1", "verdict": "pass",
+                           "finalVerdict": null, "pendingSoak": true,
+                           "state": "pending-soak"});
+        match checks_run_outcome(
+            CHECKS_VERIFY_RUN,
+            &value,
+            Some("chg-1"),
+            Some("change-linked"),
+            30,
+        ) {
+            StepOutcome::Waiting { kind, detail } => {
+                assert_eq!(kind, "checks-run");
+                assert_eq!(checks_detail_token(&detail, "runId").unwrap(), "run-1");
+                assert_eq!(checks_detail_token(&detail, "changeId").unwrap(), "chg-1");
+                assert_eq!(checks_detail_token(&detail, "pollSeconds").unwrap(), "30");
+            }
+            _ => panic!("pending soak must wait, never complete on the immediate verdict"),
+        }
+        // Final pass completes; final fail/unevaluated fail closed.
+        let value = json!({"runId": "run-1", "verdict": "pass", "finalVerdict": "pass",
+                           "pendingSoak": false, "state": "completed"});
+        assert!(matches!(
+            checks_run_outcome(
+                CHECKS_VERIFY_RUN,
+                &value,
+                Some("chg-1"),
+                Some("change-linked"),
+                30
+            ),
+            StepOutcome::Completed { .. }
+        ));
+        for verdict in ["fail", "unevaluated"] {
+            let value = json!({"runId": "run-2", "verdict": verdict,
+                               "finalVerdict": verdict, "state": "completed"});
+            match checks_run_outcome(CHECKS_VERIFY_RUN, &value, None, Some("device-health"), 30) {
+                StepOutcome::Failed { retryable, .. } => assert!(!retryable),
+                _ => panic!("final {verdict} must fail the step"),
+            }
+        }
+        // No verdict at all is never a pass.
+        let value = json!({"runId": "run-3", "state": "completed"});
+        assert!(matches!(
+            checks_run_outcome(CHECKS_VERIFY_RUN, &value, None, None, 30),
+            StepOutcome::Failed { .. }
+        ));
     }
 }

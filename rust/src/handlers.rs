@@ -617,6 +617,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "checks.pack.retire",
     "checks.pack.test",
     "checks.precheck.run",
+    "checks.verify.run",
+    "checks.rollback.execute",
+    "checks.rollback.get",
     "checks.run.get",
     "checks.run.list",
     "textfsm.template.create",
@@ -1083,6 +1086,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         | "checks.pack.retire"
         | "checks.pack.test"
         | "checks.precheck.run"
+        | "checks.verify.run"
+        | "checks.rollback.execute"
+        | "checks.rollback.get"
         | "checks.run.get"
         | "checks.run.list"
         | "textfsm.template.create"

@@ -2009,3 +2009,35 @@ dry-run-report | backup`; no HEAD capability emits `dry-run-report`
   local-worker row lifecycle. The EOS `terminal width 511` connect
   failure and the `show inventory` rejection on Drones routers remain as
   recorded in code comments, not re-proven here.
+
+> Verify-loop amendment (2026-12-07, issue #1): compare tests
+> (`no_rows_removed`, `no_rows_added`, `unchanged`, `delta`) are
+> post-only and judged engine-side against pinned pre-run
+> snapshots; parsed diff authoritative, raw diff advisory and
+> safe-outputs-only (otherwise `sensitive-output-protection`
+> unavailable, never a pass); missing baseline is `unevaluated`
+> reason `no_baseline`. Check spec gains `dimension`
+> (configuration|operational), `wait_up_to` (per-check soak,
+> seconds or Ns/Nm/Nh or true=5m), `auto_rollback_on: [lockout]`
+> (eligibility only). Compare assert fields: `key`,
+> `ignore_fields`, `tolerances {field:{pct|abs}}`, `fields`,
+> `where`, `aggregate count|sum`, `field`, `max_pct`, `max_abs`,
+> `raw_ignore`. Dimension states: `pass` / `fail` /
+> `not_applicable` (explicit persisted) / `unevaluated`. Final
+> verdict = immediate + required soaks, both applicable
+> dimensions; structured failure reasons: `check`, `collection`,
+> `parse`, `template-hash`, `baseline`, `unreachable`, `soak`.
+> Rollback v1 is configuration restore only, labelled "Restore
+> pre-change configuration", monolithic over all change targets,
+> partial = FAILED; the Relay contract has no restore capability
+> yet, so execution records authorization and refuses honestly.
+> Relay admits `verify.run` like `precheck.run` (read-only,
+> known worker capability, same submit gate; collections pass
+> through sanitized — sensitive raw text stripped, `parseDebug`
+> kept only for the Test Lab phase). `parseDebug: true` is set
+> in the job message only for `checks.pack.test`; the submit
+> gate refuses it for any other capability. Due soaks are swept
+> periodically: at engine startup, after deferred startup
+> ungates, and on every maintenance tick (`workflow.recover`,
+> 60 s) / Admin on-demand recover — leased and idempotent under
+> the bounded authorization contexts.

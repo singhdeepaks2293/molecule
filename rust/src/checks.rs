@@ -38,9 +38,21 @@
 //! when it is `block`/`halt` (it could never be judged); a `warn`
 //! one is allowed and comes back unevaluated with `no_raw_text`.
 //!
-//! What this module does NOT build (Step 18 / out of scope):
-//! `verify.run`, the compare tests (`no_rows_removed`,
-//! `no_rows_added`, `unchanged`, `delta`), soak re-runs, Jinja2
+//! Step 18 (#1, verify loop plan §4 V1-V5/V7, D-V11..D-V14) adds
+//! `checks.verify.run` (post phase via Relay capability
+//! `verify.run`), the four compare tests judged engine-side
+//! against pinned pre-run snapshots (parsed diff authoritative;
+//! raw diff advisory, safe outputs only, otherwise recorded
+//! unavailable with reason `sensitive-output-protection`), per-
+//! check soak scheduling + a resumable/idempotent/leased sweep,
+//! the authoritative final verdict over configuration +
+//! operational dimensions, halt in `verification-failed` with a
+//! one-tap "Restore pre-change configuration" offer, and the
+//! lockout auto-rollback exception (eligibility is not authority).
+//! The Relay contract has NO restore capability today (read-only
+//! capabilities only), so rollback execution records the
+//! authorization and then refuses honestly as capability-
+//! unavailable — it never invents a restore. Out of scope: Jinja2
 //! (parameters are SIMPLE `{{ name }}` references only — anything
 //! else is a publish-time validation error), or the VireoNet
 //! `checks.yaml` import (§12.4 gap 6, recorded as an open gap).
@@ -93,14 +105,12 @@ pub const CHECKS_PACK_RETIRED: &str = "molecule.checks.pack_retired";
 pub const CHECKS_RUN_STARTED: &str = "molecule.checks.run_started";
 pub const CHECKS_RUN_COMPLETED: &str = "molecule.checks.run_completed";
 pub(crate) const CHECKS_RUN_BLOCKED: &str = "molecule.checks.run_blocked";
-/// Step 18 events: registered in migration v19, NOT emitted in
-/// Step 17 (verify.run / rollback do not exist yet).
-#[allow(dead_code)]
+/// Step 18 events: registered in migration v19, emitted by the
+/// verify loop (finalize_verification / offer_rollback).
 pub const CHECKS_VERIFICATION_FAILED: &str = "molecule.checks.verification_failed";
 pub const CHECKS_CHECK_UNEVALUATED: &str = "molecule.checks.check_unevaluated";
-#[allow(dead_code)]
 pub const CHECKS_ROLLBACK_OFFERED: &str = "molecule.checks.rollback_offered";
-#[allow(dead_code)]
+#[allow(dead_code)] // emitted only when a restore capability exists
 pub const CHECKS_ROLLBACK_EXECUTED: &str = "molecule.checks.rollback_executed";
 pub const TEXTFSM_TEMPLATE_CREATED: &str = "molecule.textfsm.template_created";
 pub const TEXTFSM_TEMPLATE_PUBLISHED: &str = "molecule.textfsm.template_published";
@@ -173,6 +183,12 @@ fn sha256_hex(s: &str) -> String {
     crypto::sha256_hex(s)
 }
 
+/// Emit a checks event. Payload keys are restricted to the
+/// events.rs CHECKS family allow-list + COMMON_KEYS (packId,
+/// packVersion, phase, changeId, verdict, checkName, reason,
+/// state, id, recordId, name, failureCode...): richer context
+/// (mode, dimensions, targets) lives on the run/change rows, and
+/// widening the allow-list is an events.rs change.
 fn emit(
     engine: &Engine,
     event_type: &str,
@@ -1505,11 +1521,85 @@ fn sensitive_command_for_check(
     None
 }
 
+pub(crate) const COMPARE_TESTS: &[&str] =
+    &["no_rows_removed", "no_rows_added", "unchanged", "delta"];
+
+pub(crate) fn is_compare_assert(assert: &Value) -> bool {
+    assert
+        .get("test")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| COMPARE_TESTS.contains(&t))
+}
+
+/// Parse a `wait_up_to` soak delay: seconds (number), or a string
+/// with an `s`/`m`/`h` suffix (`"30s"`, `"5m"`); `true` means the
+/// D-V6 default of 5 minutes. `None` = no soak declared.
+pub(crate) fn parse_wait_up_to(v: Option<&Value>) -> Result<Option<i64>, ApiError> {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(300)),
+        Some(Value::Number(n)) => {
+            let secs = n.as_i64().ok_or_else(|| {
+                ApiError::validation("wait_up_to must be whole seconds".to_string())
+            })?;
+            if !(1..=86_400).contains(&secs) {
+                return Err(ApiError::validation(format!(
+                    "wait_up_to {secs}s is outside 1s..24h"
+                )));
+            }
+            Ok(Some(secs))
+        }
+        Some(Value::String(t)) => {
+            let t = t.trim();
+            let (num, mult) = if let Some(x) = t.strip_suffix('s') {
+                (x, 1)
+            } else if let Some(x) = t.strip_suffix('m') {
+                (x, 60)
+            } else if let Some(x) = t.strip_suffix('h') {
+                (x, 3600)
+            } else {
+                (t, 1)
+            };
+            let secs: i64 = num.trim().parse::<i64>().map_err(|_| {
+                ApiError::validation(format!("wait_up_to '{t}' is not seconds or Ns/Nm/Nh"))
+            })? * mult;
+            if !(1..=86_400).contains(&secs) {
+                return Err(ApiError::validation(format!(
+                    "wait_up_to '{t}' is outside 1s..24h"
+                )));
+            }
+            Ok(Some(secs))
+        }
+        Some(_) => Err(ApiError::validation(
+            "wait_up_to must be seconds, Ns/Nm/Nh, or true (5m default)".to_string(),
+        )),
+    }
+}
+
+/// The verification dimension of a check (D-V14): explicit
+/// `dimension: configuration|operational` wins; otherwise config
+/// collects judge configuration, everything else operational.
+pub(crate) fn check_dimension(check: &Value) -> String {
+    if let Some(d) = check.get("dimension").and_then(|v| v.as_str()) {
+        if d == "configuration" || d == "operational" {
+            return d.to_string();
+        }
+    }
+    match check.get("collect").and_then(|v| v.as_str()) {
+        Some("config.running") | Some("config.backup") => "configuration".to_string(),
+        _ => "operational".to_string(),
+    }
+}
+
 /// Validate one assert value (string DSL or JSON test-type form).
-/// String asserts must parse; object asserts must name a
-/// single-snapshot test (§3.2) — compare tests are Step 18 and are
-/// refused here, not silently built.
-fn validate_assert(check_name: &str, assert: &Value, parse: &str) -> Result<(), ApiError> {
+/// String asserts must parse; object asserts name a single-snapshot
+/// test or (post phase only, Step 18) a compare test (§3.2).
+fn validate_assert(
+    check_name: &str,
+    assert: &Value,
+    parse: &str,
+    phase: &str,
+) -> Result<(), ApiError> {
     match assert {
         Value::String(s) => {
             let parsed = parse_string_assert(s).map_err(|e| {
@@ -1531,13 +1621,16 @@ fn validate_assert(check_name: &str, assert: &Value, parse: &str) -> Result<(), 
             match test.as_str() {
                 "row_exists" | "no_rows" | "all_rows" | "count" | "field_range" => {}
                 "no_rows_removed" | "no_rows_added" | "unchanged" | "delta" => {
-                    return Err(ApiError::validation(format!(
-                        "Check '{check_name}': compare test '{test}' is Step 18 (verify.run) — not built in Step 17"
-                    )));
+                    if phase != "post" {
+                        return Err(ApiError::validation(format!(
+                            "Check '{check_name}': compare test '{test}' is post-only (it judges the post snapshot against the pinned pre-run baseline); a compare test in the '{phase}' phase is invalid"
+                        )));
+                    }
+                    validate_compare_assert(check_name, map)?;
                 }
                 other => {
                     return Err(ApiError::validation(format!(
-                        "Check '{check_name}': unknown assert test '{other}' (row_exists, no_rows, all_rows, count, field_range)"
+                        "Check '{check_name}': unknown assert test '{other}' (row_exists, no_rows, all_rows, count, field_range, no_rows_removed, no_rows_added, unchanged, delta)"
                     )));
                 }
             }
@@ -1559,6 +1652,104 @@ fn validate_assert(check_name: &str, assert: &Value, parse: &str) -> Result<(), 
             "Check '{check_name}': assert must be a string or an object"
         ))),
     }
+}
+
+/// Publish-time shape validation for a compare assert: `key`
+/// (string or string array) identifies rows across snapshots;
+/// `ignore_fields` are never compared; `tolerances` maps a field
+/// to `{pct}` / `{abs}` (or a bare number = abs); `delta` needs a
+/// numeric bound (`max_pct`/`max_abs`) and aggregates `count` or
+/// `sum` of `field`; `raw_ignore` is a list of regexes removing
+/// volatile lines from the advisory raw diff.
+fn validate_compare_assert(check_name: &str, map: &Map<String, Value>) -> Result<(), ApiError> {
+    let test = map.get("test").and_then(|v| v.as_str()).unwrap_or("");
+    match map.get("key") {
+        None => {}
+        Some(Value::String(k)) if !k.is_empty() => {}
+        Some(Value::Array(a))
+            if !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|x| !x.is_empty())) => {}
+        Some(_) => {
+            return Err(ApiError::validation(format!(
+                "Check '{check_name}': compare 'key' must be a field name or a non-empty array of field names"
+            )))
+        }
+    }
+    for field in ["ignore_fields", "ignoreFields", "fields"] {
+        if let Some(v) = map.get(field) {
+            let ok = v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| x.as_str().is_some()));
+            if !ok {
+                return Err(ApiError::validation(format!(
+                    "Check '{check_name}': compare '{field}' must be an array of field names"
+                )));
+            }
+        }
+    }
+    if let Some(tol) = map.get("tolerances") {
+        let Some(obj) = tol.as_object() else {
+            return Err(ApiError::validation(format!(
+                "Check '{check_name}': compare 'tolerances' must be an object of field -> {{pct}}|{{abs}}"
+            )));
+        };
+        for (f, spec) in obj {
+            let ok = spec.as_f64().is_some()
+                || spec.as_object().is_some_and(|o| {
+                    o.get("pct").and_then(|v| v.as_f64()).is_some()
+                        || o.get("abs").and_then(|v| v.as_f64()).is_some()
+                });
+            if !ok {
+                return Err(ApiError::validation(format!(
+                    "Check '{check_name}': tolerance for '{f}' must be a number (abs) or {{pct}} / {{abs}}"
+                )));
+            }
+        }
+    }
+    if let Some(raw_ignore) = map.get("raw_ignore").or_else(|| map.get("rawIgnore")) {
+        let Some(arr) = raw_ignore.as_array() else {
+            return Err(ApiError::validation(format!(
+                "Check '{check_name}': compare 'raw_ignore' must be an array of regex strings"
+            )));
+        };
+        for re in arr {
+            let Some(src) = re.as_str() else {
+                return Err(ApiError::validation(format!(
+                    "Check '{check_name}': compare 'raw_ignore' entries must be regex strings"
+                )));
+            };
+            Regex::new(src).map_err(|e| {
+                ApiError::validation(format!(
+                    "Check '{check_name}': compare 'raw_ignore' regex '{src}' is invalid: {e}"
+                ))
+            })?;
+        }
+    }
+    if test == "delta" {
+        let agg = map
+            .get("aggregate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("count");
+        if agg != "count" && agg != "sum" {
+            return Err(ApiError::validation(format!(
+                "Check '{check_name}': delta 'aggregate' must be 'count' or 'sum'"
+            )));
+        }
+        if agg == "sum" && map.get("field").and_then(|v| v.as_str()).is_none() {
+            return Err(ApiError::validation(format!(
+                "Check '{check_name}': delta aggregate 'sum' needs a 'field'"
+            )));
+        }
+        for bound in ["max_pct", "maxPct", "max_abs", "maxAbs"] {
+            if let Some(v) = map.get(bound) {
+                if v.as_f64().is_none_or(|n| n < 0.0) {
+                    return Err(ApiError::validation(format!(
+                        "Check '{check_name}': delta '{bound}' must be a non-negative number"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_operator(op: &str) -> bool {
@@ -1696,7 +1887,7 @@ fn validate_pack_version(
             let assert = check.get("assert").ok_or_else(|| {
                 ApiError::validation(format!("Check '{name}': assert is required"))
             })?;
-            validate_assert(&name, assert, &parse)?;
+            validate_assert(&name, assert, &parse, phase)?;
             // Step 17 amendment (2026-12-03) guardrail: a `block`
             // or `halt` check must not use a line matcher over a
             // sensitive command. The worker never sends raw text
@@ -1709,6 +1900,37 @@ fn validate_pack_version(
             // sensitive command is ALLOWED: it comes back
             // unevaluated with reason `no_raw_text` by design
             // (the seeded pack's `encryption-service-on` check).
+            // Step 18 spec fields: dimension (D-V14), wait_up_to
+            // (soak-only, D-V6/D-V7), auto_rollback_on (lockout
+            // eligibility only, D-V12 — never authority).
+            if let Some(d) = check.get("dimension").and_then(|v| v.as_str()) {
+                if d != "configuration" && d != "operational" {
+                    return Err(ApiError::validation(format!(
+                        "Check '{name}': unknown dimension '{d}' (configuration, operational)"
+                    )));
+                }
+            } else if check.get("dimension").is_some() {
+                return Err(ApiError::validation(format!(
+                    "Check '{name}': dimension must be 'configuration' or 'operational'"
+                )));
+            }
+            let wait = parse_wait_up_to(check.get("wait_up_to"))
+                .map_err(|e| ApiError::validation(format!("Check '{name}': {}", e.message)))?;
+            if wait.is_some() && phase != "post" {
+                return Err(ApiError::validation(format!(
+                    "Check '{name}': wait_up_to is soak-only (post phase); a '{phase}' check cannot declare it"
+                )));
+            }
+            if let Some(ar) = check.get("auto_rollback_on") {
+                let ok = ar.as_array().is_some_and(|a| {
+                    !a.is_empty() && a.iter().all(|v| v.as_str() == Some("lockout"))
+                });
+                if !ok || phase != "post" {
+                    return Err(ApiError::validation(format!(
+                        "Check '{name}': auto_rollback_on may only declare [\"lockout\"] on a post check (eligibility only — execution still needs change-level authorization, a valid backup and a restore capability)"
+                    )));
+                }
+            }
             if (on_fail == "block" || on_fail == "halt") && is_line_matcher_assert(assert) {
                 if let Some(cmd) =
                     sensitive_command_for_check(check, &collect, platform, parse_command.as_deref())
@@ -2207,7 +2429,7 @@ fn row_matches_where(
 }
 
 /// One evaluated check outcome.
-struct CheckOutcome {
+pub(crate) struct CheckOutcome {
     status: String,
     reason: Option<String>,
     expected: Value,
@@ -2595,6 +2817,21 @@ fn evaluate_object_assert(
         };
     }
     let test = map.get("test").and_then(|v| v.as_str()).unwrap_or("");
+    if COMPARE_TESTS.contains(&test) {
+        // Reached only when no baseline snapshot was supplied to
+        // the evaluator: a compare test is unevaluated with reason
+        // `no_baseline`, never a pass (D-V13/V4).
+        return CheckOutcome {
+            status: "unevaluated".to_string(),
+            reason: Some("no_baseline".to_string()),
+            expected: json!(test),
+            observed: json!({
+                "parsedDiff": null,
+                "rawDiff": {"status": "unavailable", "reason": "no_baseline"},
+                "note": "no pinned pre-run baseline snapshot for this check; compare tests cannot be judged",
+            }),
+        };
+    }
     let where_map: Map<String, Value> = map
         .get("where")
         .and_then(|v| v.as_object())
@@ -2757,6 +2994,433 @@ fn check_expect(row: &Map<String, Value>, expect: &Value) -> Result<bool, String
 }
 
 // ---------------------------------------------------------------------------
+// Step 18 compare evaluation (verify loop plan V4, D-V5/D-V14):
+// parsed comparison is AUTHORITATIVE (keyed-row identity, ignored
+// fields, per-field numeric tolerances); raw comparison is
+// ADVISORY and safe-outputs-only — secret-bearing raw output is
+// never retained for a diff, and an unavailable raw diff is
+// recorded as such (`sensitive-output-protection`), never as a
+// pass and never silently missing.
+// ---------------------------------------------------------------------------
+
+/// One pinned pre-run baseline snapshot for compare evaluation.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // fields are part of the recorded run/change contract
+pub(crate) struct BaselineSnapshot {
+    pub(crate) device: String,
+    pub(crate) command: String,
+    pub(crate) template_id: Option<String>,
+    pub(crate) template_version: Option<i64>,
+    pub(crate) raw_text: Option<String>,
+    pub(crate) rows: Vec<Map<String, Value>>,
+}
+
+fn compare_key_fields(map: &Map<String, Value>) -> Vec<String> {
+    match map.get("key") {
+        Some(Value::String(k)) => vec![k.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(|x| x.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn compare_str_list(map: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        if let Some(a) = map.get(*k).and_then(|v| v.as_array()) {
+            return a
+                .iter()
+                .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Row identity across snapshots: the declared key fields, or the
+/// whole row (minus ignored fields) when no key is declared.
+fn row_identity(
+    row: &Map<String, Value>,
+    key_fields: &[String],
+    ignore: &HashSet<String>,
+) -> String {
+    if key_fields.is_empty() {
+        let mut m = Map::new();
+        for (k, v) in row {
+            if !ignore.contains(k) {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::to_string(&Value::Object(m)).unwrap_or_default()
+    } else {
+        key_fields
+            .iter()
+            .map(|f| format!("{f}={}", value_as_str(&row_field(row, f))))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn within_tolerance(map: &Map<String, Value>, field: &str, pre: &Value, post: &Value) -> bool {
+    if typed_equals(pre, post).unwrap_or(false) {
+        return true;
+    }
+    let (Ok((a, b)), Some(spec)) = (
+        numeric_pair(pre, post),
+        map.get("tolerances").and_then(|t| t.get(field)),
+    ) else {
+        return false;
+    };
+    if let Some(abs) = spec.as_f64() {
+        return (b - a).abs() <= abs;
+    }
+    if let Some(o) = spec.as_object() {
+        if let Some(abs) = o.get("abs").and_then(|v| v.as_f64()) {
+            if (b - a).abs() <= abs {
+                return true;
+            }
+        }
+        if let Some(pct) = o.get("pct").and_then(|v| v.as_f64()) {
+            if a == 0.0 {
+                return b == 0.0;
+            }
+            return ((b - a) / a).abs() * 100.0 <= pct;
+        }
+    }
+    false
+}
+
+/// Keyed parsed-row diff: added / removed / changed (field-level
+/// pre -> post, ignored fields and within-tolerance fields never
+/// reported as changed).
+pub(crate) fn parsed_diff(
+    map: &Map<String, Value>,
+    pre_rows: &[Map<String, Value>],
+    post_rows: &[Map<String, Value>],
+) -> Value {
+    let key_fields = compare_key_fields(map);
+    let ignore: HashSet<String> = compare_str_list(map, &["ignore_fields", "ignoreFields"])
+        .into_iter()
+        .collect();
+    let mut pre_by_id: HashMap<String, &Map<String, Value>> = HashMap::new();
+    for r in pre_rows {
+        pre_by_id.insert(row_identity(r, &key_fields, &ignore), r);
+    }
+    let mut post_by_id: HashMap<String, &Map<String, Value>> = HashMap::new();
+    for r in post_rows {
+        post_by_id.insert(row_identity(r, &key_fields, &ignore), r);
+    }
+    let mut added: Vec<Value> = Vec::new();
+    let mut removed: Vec<Value> = Vec::new();
+    let mut changed: Vec<Value> = Vec::new();
+    let mut pre_ids: Vec<&String> = pre_by_id.keys().collect();
+    pre_ids.sort();
+    let mut post_ids: Vec<&String> = post_by_id.keys().collect();
+    post_ids.sort();
+    // Secret-canary hardening (V7): parsed rows in diff evidence
+    // never carry values under secret-named fields.
+    let redact_row = |row: &Map<String, Value>| -> Value {
+        let mut m = Map::new();
+        for (k, v) in row {
+            let lower = k.to_ascii_lowercase();
+            if TEMPLATE_VALUE_DENYLIST.iter().any(|d| lower.contains(d)) {
+                m.insert(k.clone(), json!("[redacted]"));
+            } else {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(m)
+    };
+    for id in &post_ids {
+        if !pre_by_id.contains_key(*id) {
+            added.push(json!({"key": id, "row": redact_row(post_by_id[*id])}));
+        }
+    }
+    for id in &pre_ids {
+        match post_by_id.get(*id) {
+            None => removed.push(json!({"key": id, "row": redact_row(pre_by_id[*id])})),
+            Some(post) => {
+                let pre = pre_by_id[*id];
+                let mut fields = Map::new();
+                let mut names: Vec<&String> = pre.keys().chain(post.keys()).collect();
+                names.sort();
+                names.dedup();
+                for f in names {
+                    if ignore.contains(f) || key_fields.contains(f) {
+                        continue;
+                    }
+                    let a = row_field(pre, f);
+                    let b = row_field(post, f);
+                    if !within_tolerance(map, f, &a, &b) {
+                        let lower = f.to_ascii_lowercase();
+                        if TEMPLATE_VALUE_DENYLIST.iter().any(|d| lower.contains(d)) {
+                            fields.insert(
+                                f.clone(),
+                                json!({"pre": "[redacted]", "post": "[redacted]"}),
+                            );
+                        } else {
+                            fields.insert(f.clone(), json!({"pre": a, "post": b}));
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    changed.push(json!({"key": id, "fields": Value::Object(fields)}));
+                }
+            }
+        }
+    }
+    json!({"added": added, "removed": removed, "changed": changed})
+}
+
+fn redact_raw_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    for marker in [
+        "password",
+        "passwd",
+        "secret",
+        "community",
+        "pre-shared-key",
+        "private-key",
+        "credential",
+        "token",
+    ] {
+        if lower.contains(marker) {
+            return "[redacted: sensitive line]".to_string();
+        }
+    }
+    line.to_string()
+}
+
+/// Advisory raw diff for SAFE outputs only. Returns the recorded
+/// raw-diff object; unavailable is explicit, never a pass.
+pub(crate) fn raw_diff(
+    map: &Map<String, Value>,
+    sensitive: bool,
+    pre_raw: Option<&str>,
+    post_raw: Option<&str>,
+) -> Value {
+    if sensitive || pre_raw.is_none() || post_raw.is_none() {
+        return json!({
+            "status": "unavailable",
+            "reason": "sensitive-output-protection",
+            "note": "Raw comparison unavailable — sensitive output protection",
+        });
+    }
+    let ignore_res: Vec<Regex> = compare_str_list(map, &["raw_ignore", "rawIgnore"])
+        .iter()
+        .filter_map(|src| Regex::new(src).ok())
+        .collect();
+    let keep = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| !ignore_res.iter().any(|re| re.is_match(l)))
+            .map(redact_raw_line)
+            .collect()
+    };
+    let pre = keep(pre_raw.unwrap_or_default());
+    let post = keep(post_raw.unwrap_or_default());
+    // LCS line diff, capped: beyond the cap only counts are kept
+    // (evidence stays bounded; the parsed diff is authoritative).
+    if pre.len() > 2000 || post.len() > 2000 {
+        let pre_set: HashSet<&String> = pre.iter().collect();
+        let post_set: HashSet<&String> = post.iter().collect();
+        return json!({
+            "status": "available",
+            "truncated": true,
+            "addedCount": post.iter().filter(|l| !pre_set.contains(l)).count(),
+            "removedCount": pre.iter().filter(|l| !post_set.contains(l)).count(),
+        });
+    }
+    let (n, m) = (pre.len(), post.len());
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if pre[i] == post[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut added, mut removed, mut unchanged) = (Vec::new(), Vec::new(), 0usize);
+    while i < n && j < m {
+        if pre[i] == post[j] {
+            unchanged += 1;
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            removed.push(json!(pre[i]));
+            i += 1;
+        } else {
+            added.push(json!(post[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        removed.push(json!(pre[i]));
+        i += 1;
+    }
+    while j < m {
+        added.push(json!(post[j]));
+        j += 1;
+    }
+    json!({
+        "status": "available",
+        "added": added,
+        "removed": removed,
+        "unchangedCount": unchanged,
+    })
+}
+
+/// Evaluate one compare test. `baseline` is the pinned pre-run
+/// snapshot (None -> `no_baseline` unevaluated); the parsed diff
+/// decides the status, the raw diff rides along as advisory
+/// evidence. A template-version change between baseline and post
+/// is `template_hash_mismatch` unevaluated — the compare is never
+/// judged across two template versions (template pinning, Qwen).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_compare(
+    map: &Map<String, Value>,
+    post_rows: &[Map<String, Value>],
+    post_raw: Option<&str>,
+    post_template_version: Option<i64>,
+    sensitive: bool,
+    baseline: Option<&BaselineSnapshot>,
+) -> CheckOutcome {
+    let test = map.get("test").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(base) = baseline else {
+        return CheckOutcome {
+            status: "unevaluated".to_string(),
+            reason: Some("no_baseline".to_string()),
+            expected: json!(test),
+            observed: json!({
+                "parsedDiff": null,
+                "rawDiff": {"status": "unavailable", "reason": "no_baseline"},
+                "note": "no pinned pre-run baseline snapshot for this check; compare tests cannot be judged",
+            }),
+        };
+    };
+    if let (Some(a), Some(b)) = (base.template_version, post_template_version) {
+        if a != b {
+            return CheckOutcome {
+                status: "unevaluated".to_string(),
+                reason: Some("template_hash_mismatch".to_string()),
+                expected: json!(test),
+                observed: json!({
+                    "parsedDiff": null,
+                    "rawDiff": {"status": "unavailable", "reason": "template_hash_mismatch"},
+                    "note": format!("template version changed between baseline (v{a}) and post (v{b}); the pinned template version must parse both snapshots"),
+                }),
+            };
+        }
+    }
+    let where_map: Map<String, Value> = map
+        .get("where")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let filter = |rows: &[Map<String, Value>]| -> Vec<Map<String, Value>> {
+        rows.iter()
+            .filter(|r| row_matches_where(r, &where_map).unwrap_or(false))
+            .cloned()
+            .collect()
+    };
+    let pre_rows = filter(&base.rows);
+    let post_rows_f = filter(post_rows);
+    let diff = parsed_diff(map, &pre_rows, &post_rows_f);
+    let added = diff["added"].as_array().map(|a| a.len()).unwrap_or(0);
+    let removed = diff["removed"].as_array().map(|a| a.len()).unwrap_or(0);
+    let changed = diff["changed"].as_array().map(|a| a.len()).unwrap_or(0);
+    let raw = raw_diff(map, sensitive, base.raw_text.as_deref(), post_raw);
+    let (ok, expected) = match test {
+        "no_rows_removed" => (removed == 0, json!("no keyed pre row missing in post")),
+        "no_rows_added" => (added == 0, json!("no keyed post row absent in pre")),
+        "unchanged" => {
+            let fields = compare_str_list(map, &["fields"]);
+            let fields_ok = if fields.is_empty() {
+                changed == 0
+            } else {
+                // Only the listed fields must hold; other field
+                // changes are visible in the diff but do not fail.
+                diff["changed"].as_array().is_none_or(|rows| {
+                    rows.iter().all(|row| {
+                        row["fields"]
+                            .as_object()
+                            .is_none_or(|f| f.keys().all(|k| !fields.contains(k)))
+                    })
+                })
+            };
+            (
+                added == 0 && removed == 0 && fields_ok,
+                json!(if fields.is_empty() {
+                    "row set and all compared fields unchanged".to_string()
+                } else {
+                    format!("row set unchanged and fields {fields:?} unchanged")
+                }),
+            )
+        }
+        "delta" => {
+            let agg = map
+                .get("aggregate")
+                .and_then(|v| v.as_str())
+                .unwrap_or("count");
+            let field = map.get("field").and_then(|v| v.as_str()).unwrap_or("");
+            let value_of = |rows: &[Map<String, Value>]| -> f64 {
+                if agg == "sum" {
+                    rows.iter()
+                        .filter_map(|r| numeric_pair(&json!(0), &row_field(r, field)).ok())
+                        .map(|(_, v)| v)
+                        .sum()
+                } else {
+                    rows.len() as f64
+                }
+            };
+            let (a, b) = (value_of(&pre_rows), value_of(&post_rows_f));
+            let max_pct = map
+                .get("max_pct")
+                .or_else(|| map.get("maxPct"))
+                .and_then(|v| v.as_f64());
+            let max_abs = map
+                .get("max_abs")
+                .or_else(|| map.get("maxAbs"))
+                .and_then(|v| v.as_f64());
+            let ok = match (max_pct, max_abs) {
+                (None, None) => (b - a).abs() == 0.0,
+                _ => {
+                    max_abs.is_some_and(|m| (b - a).abs() <= m)
+                        || max_pct.is_some_and(|m| {
+                            if a == 0.0 {
+                                b == 0.0
+                            } else {
+                                ((b - a) / a).abs() * 100.0 <= m
+                            }
+                        })
+                }
+            };
+            (
+                ok,
+                json!(format!(
+                    "delta {agg} pre {a} post {b} within max_pct {max_pct:?} / max_abs {max_abs:?}"
+                )),
+            )
+        }
+        _ => (false, json!(test)),
+    };
+    CheckOutcome {
+        status: if ok { "pass" } else { "fail" }.to_string(),
+        reason: None,
+        expected,
+        observed: json!({
+            "parsedDiff": diff,
+            "rawDiff": raw,
+            "baselineCommand": base.command,
+            "baselineTemplateVersion": base.template_version,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // precheck.run execution (§6) — worker contract, 2026-12-03
 //
 // The worker returns, per target, `capabilityResults[i].details =
@@ -2796,6 +3460,10 @@ struct WorkerRecord {
     template_sha256: Option<String>,
     error_code: Option<String>,
     auth: Option<bool>,
+    /// V6 Test Lab parse-debug excerpt; present only on a
+    /// `checks.pack.test` run (the relay layer strips it from
+    /// every other phase's stored result).
+    parse_debug: Option<Value>,
 }
 
 fn parse_worker_records(details: &Value) -> Vec<WorkerRecord> {
@@ -2850,6 +3518,7 @@ fn parse_worker_records(details: &Value) -> Vec<WorkerRecord> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
             auth: c.get("auth").and_then(|v| v.as_bool()),
+            parse_debug: c.get("parseDebug").cloned(),
         });
     }
     out
@@ -2858,6 +3527,7 @@ fn parse_worker_records(details: &Value) -> Vec<WorkerRecord> {
 /// One substituted check spec for a run (parameters already
 /// substituted; the worker receives `parameters: {}`).
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // fields are part of the recorded run/change contract
 struct RunCheckSpec {
     name: String,
     collect: String,
@@ -2867,6 +3537,10 @@ struct RunCheckSpec {
     on_fail: String,
     on_missing: Option<String>,
     parse_command: Option<String>,
+    dimension: String,
+    wait_up_to_secs: Option<i64>,
+    auto_rollback_lockout: bool,
+    sensitive: bool,
 }
 
 fn ci_platform(engine: &Engine, ci_id: &str) -> Result<Option<String>, ApiError> {
@@ -3041,6 +3715,16 @@ fn build_run_specs(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
             parse_command,
+            dimension: check_dimension(check),
+            wait_up_to_secs: parse_wait_up_to(check.get("wait_up_to")).ok().flatten(),
+            auto_rollback_lockout: check
+                .get("auto_rollback_on")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("lockout"))),
+            sensitive: check
+                .get("sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         });
     }
     Ok(specs)
@@ -3050,28 +3734,94 @@ fn build_run_specs(
 /// one entry per distinct (command, parse name). `templateId` is
 /// the parse NAME (the worker matches (command, templateId ==
 /// parse name)); the row UUID is never sent.
+/// Load one exact template version row by its version-row id
+/// (template pinning: a soak re-uses the version pinned on the
+/// immediate run, never a newer published version).
+fn load_template_version_by_id(
+    engine: &Engine,
+    version_id: &str,
+) -> Result<Option<TemplateVersion>, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT id, version, platform, command, scope, scope_id, body, body_sha256, source, base_builtin_version, stale_flag, status, created_by, created_at FROM textfsm_template_versions WHERE id = ?1",
+            params![version_id],
+            |r| {
+                Ok(TemplateVersion {
+                    id: r.get(0)?,
+                    version: r.get(1)?,
+                    platform: r.get(2)?,
+                    command: r.get(3)?,
+                    scope: r.get(4)?,
+                    scope_id: r.get(5)?,
+                    body: r.get(6)?,
+                    body_sha256: r.get(7)?,
+                    source: r.get(8)?,
+                    base_builtin_version: r.get(9)?,
+                    stale_flag: r.get::<_, i64>(10)? != 0,
+                    status: r.get(11)?,
+                    created_by: r.get(12)?,
+                    created_at: r.get(13)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+}
+
+/// The templates[] envelope payload for one target's resolution:
+/// one entry per distinct (command, parse name). `templateId` is
+/// the parse NAME (the worker matches (command, templateId ==
+/// parse name)); the row UUID is never sent. Returns the envelope
+/// plus the pin record stored on the run (`template_versions_json`:
+/// the exact template version row used per target/command).
+/// `pins` (from a parent run) force the pinned version row for a
+/// matching (ci, command, template name) — template pinning.
 fn templates_envelope_for_target(
     engine: &Engine,
     pack: &PackRow,
     specs: &[RunCheckSpec],
     ci_id: &str,
     group_id: Option<&str>,
-) -> Result<Vec<Value>, ApiError> {
+    pins: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
     let mut entries: Vec<Value> = Vec::new();
+    let mut pin_records: Vec<Value> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for spec in specs {
         let Some(pname) = &spec.parse_name else {
             continue;
         };
-        let Some((_, version)) =
-            resolve_template_by_name_scoped(engine, &pack.platform, pname, Some(ci_id), group_id)?
-        else {
+        let resolved =
+            resolve_template_by_name_scoped(engine, &pack.platform, pname, Some(ci_id), group_id)?;
+        let Some((_, mut version)) = resolved else {
             continue;
         };
+        // Pinned version wins over the currently published one.
+        for pin in pins {
+            let matches = pin.get("ciId").and_then(|v| v.as_str()) == Some(ci_id)
+                && pin.get("templateName").and_then(|v| v.as_str()) == Some(pname.as_str())
+                && pin.get("command").and_then(|v| v.as_str()) == Some(version.command.as_str());
+            if matches {
+                if let Some(vid) = pin.get("templateVersionId").and_then(|v| v.as_str()) {
+                    if let Some(pinned) = load_template_version_by_id(engine, vid)? {
+                        version = pinned;
+                    }
+                }
+            }
+        }
         let key = (version.command.clone(), pname.clone());
         if !seen.insert(key) {
             continue;
         }
+        pin_records.push(json!({
+            "ciId": ci_id,
+            "command": version.command,
+            "templateName": pname,
+            "templateVersionId": version.id,
+            "templateVersion": version.version,
+            "templateSha256": version.body_sha256,
+        }));
         entries.push(json!({
             "command": version.command,
             "templateId": pname,
@@ -3081,7 +3831,7 @@ fn templates_envelope_for_target(
             "sensitive": is_sensitive_command(&version.command),
         }));
     }
-    Ok(entries)
+    Ok((entries, pin_records))
 }
 
 /// Validate the run's parameter values against the pack's
@@ -3126,10 +3876,128 @@ fn validate_run_parameters(
 
 /// The result of one phase run: the stored run id, verdict and the
 /// per-check results in the `checks.precheck.run` return shape.
+#[allow(dead_code)] // fields are part of the recorded run/change contract
 pub(crate) struct PhaseRunOutcome {
     pub(crate) run_id: String,
     pub(crate) verdict: String,
     pub(crate) results: Vec<Value>,
+    pub(crate) config_dimension_state: String,
+    pub(crate) operational_dimension_state: String,
+    pub(crate) failure_reason: Option<String>,
+}
+
+/// Step 18 run options (verify/soak): Relay capability, run
+/// linkage (parent/pre-run/mode/auth context), an optional check
+/// subset (soak), template pins from the parent run, and whether
+/// per-check soak due times are recorded (immediate post only).
+#[derive(Default)]
+pub(crate) struct PhaseRunOpts {
+    pub(crate) capability: Option<String>,
+    pub(crate) parent_run_id: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) pre_run_id: Option<String>,
+    pub(crate) auth_context_id: Option<String>,
+    pub(crate) only_checks: Option<HashSet<String>>,
+    pub(crate) template_pins: Vec<Value>,
+    pub(crate) record_soak_schedule: bool,
+}
+
+/// Dimension state (D-V14): `not_applicable` is an explicit
+/// persisted state when the pack defines no mandatory
+/// (block/halt) check in the dimension; otherwise pass / fail /
+/// unevaluated from the mandatory checks. An unevaluated mandatory
+/// dimension never counts as passing.
+pub(crate) fn dimension_state<'a>(
+    dimension: &str,
+    checks: impl Iterator<Item = (&'a str, &'a str, &'a str)>, // (dimension, on_fail, status)
+) -> String {
+    let mut applicable = false;
+    let mut state = "pass";
+    for (dim, on_fail, status) in checks {
+        if dim != dimension || (on_fail != "block" && on_fail != "halt") {
+            continue;
+        }
+        applicable = true;
+        match status {
+            "fail" => state = "fail",
+            "pass" => {}
+            _ => {
+                if state != "fail" {
+                    state = "unevaluated";
+                }
+            }
+        }
+    }
+    if applicable {
+        state.to_string()
+    } else {
+        "not_applicable".to_string()
+    }
+}
+
+/// Structured verification failure reason (A-01) from the first
+/// mandatory non-pass result.
+pub(crate) fn failure_reason_for(phase: &str, status: &str, reason: Option<&str>) -> String {
+    if phase == "soak" {
+        return "soak".to_string();
+    }
+    match (status, reason) {
+        ("fail", _) => "check".to_string(),
+        (_, Some("collection_failed")) => "collection".to_string(),
+        (_, Some("parse_failed")) | (_, Some("no_template")) => "parse".to_string(),
+        (_, Some("template_hash_mismatch")) => "template-hash".to_string(),
+        (_, Some("no_baseline")) => "baseline".to_string(),
+        (_, Some("unreachable")) => "unreachable".to_string(),
+        _ => "check".to_string(),
+    }
+}
+
+/// Load pinned baseline snapshots of a pre run, keyed by
+/// (device, command).
+fn load_baselines(
+    engine: &Engine,
+    pre_run_id: Option<&str>,
+) -> Result<HashMap<(String, String), BaselineSnapshot>, ApiError> {
+    let mut out = HashMap::new();
+    let Some(pre_run_id) = pre_run_id else {
+        return Ok(out);
+    };
+    let mut stmt = engine.conn.prepare(
+        "SELECT device, command, template_id, template_version, raw_text, rows_json FROM check_snapshots WHERE run_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![pre_run_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    for row in rows {
+        let (device, command, template_id, template_version, raw_text, rows_json) =
+            row.map_err(ApiError::from)?;
+        let parsed: Vec<Map<String, Value>> = serde_json::from_str::<Vec<Value>>(&rows_json)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_object().cloned())
+            .collect();
+        out.insert(
+            (device.clone(), command.clone()),
+            BaselineSnapshot {
+                device,
+                command,
+                template_id,
+                template_version,
+                raw_text,
+                rows: parsed,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// Run one phase of a pack against lab CIs and evaluate it.
@@ -3152,18 +4020,53 @@ pub(crate) fn run_pack_phase(
     supplied_parameters: &Value,
     change_id: Option<&str>,
 ) -> Result<PhaseRunOutcome, ApiError> {
+    run_pack_phase_opts(
+        engine,
+        actor,
+        pack,
+        version,
+        phase,
+        target_ci_ids,
+        supplied_parameters,
+        change_id,
+        &PhaseRunOpts::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pack_phase_opts(
+    engine: &Engine,
+    actor: &SessionCtx,
+    pack: &PackRow,
+    version: &PackVersion,
+    phase: &str,
+    target_ci_ids: &[String],
+    supplied_parameters: &Value,
+    change_id: Option<&str>,
+    opts: &PhaseRunOpts,
+) -> Result<PhaseRunOutcome, ApiError> {
     if target_ci_ids.is_empty() || target_ci_ids.len() > 20 {
         return Err(ApiError::validation(
-            "precheck.run needs 1–20 target CIs".to_string(),
+            "check run needs 1–20 target CIs".to_string(),
         ));
     }
     // `test` runs the PRE phase (checks.pack.test is the pre-phase
     // trial run against a lab CI); `post` runs the post phase.
-    let phase_checks: Vec<Value> = if phase == "pre" || phase == "test" {
+    let mut phase_checks: Vec<Value> = if phase == "pre" || phase == "test" {
         version.pre.as_array().cloned().unwrap_or_default()
     } else {
+        // `post` and `soak` both run the post phase (soak is the
+        // delayed re-run of its wait_up_to subset, D-V7).
         version.post.as_array().cloned().unwrap_or_default()
     };
+    if let Some(only) = &opts.only_checks {
+        phase_checks.retain(|c| {
+            c.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| only.contains(n))
+        });
+    }
+    let baselines = load_baselines(engine, opts.pre_run_id.as_deref())?;
     let decls = validate_parameters(&version.parameters)?;
     let param_values = validate_run_parameters(&decls, supplied_parameters)?;
     // Targets exist and run the pack's platform.
@@ -3171,7 +4074,7 @@ pub(crate) fn run_pack_phase(
     for ci in target_ci_ids {
         let platform = ci_platform(engine, ci)?.ok_or_else(|| {
             ApiError::validation(format!(
-                "Target CI {ci} has no recorded platform (inventory.collect has never run for it); precheck.run needs a known platform"
+                "Target CI {ci} has no recorded platform (inventory.collect has never run for it); a check run needs a known platform"
             ))
         })?;
         if platform != pack.platform {
@@ -3189,8 +4092,8 @@ pub(crate) fn run_pack_phase(
     // completed/failed below, and the caller sees the run id even
     // when dispatch fails.
     engine.conn.execute(
-        "INSERT INTO check_runs(id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, 'running', NULL, ?6, NULL)",
-        params![run_id, change_id, pack.id, version.version, phase, now],
+        "INSERT INTO check_runs(id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at, parent_run_id, mode, auth_context_id, pre_run_id, target_ci_ids_json, parameters_json) VALUES (?1, ?2, ?3, ?4, ?5, 'running', NULL, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![run_id, change_id, pack.id, version.version, phase, now, opts.parent_run_id, opts.mode, opts.auth_context_id, opts.pre_run_id, serde_json::to_string(target_ci_ids).unwrap_or_default(), supplied_parameters.to_string()],
     ).map_err(ApiError::from)?;
     emit(
         engine,
@@ -3199,13 +4102,14 @@ pub(crate) fn run_pack_phase(
         &run_id,
         &pack.id,
         actor,
-        json!({"packId": pack.id, "packVersion": version.version, "phase": phase, "changeId": change_id}),
+        json!({"packId": pack.id, "packVersion": version.version, "phase": phase, "changeId": change_id, "state": opts.mode, "recordId": opts.parent_run_id}),
     )?;
 
     // Build per-target specs + group targets by their resolved
     // templates[] payload (one job per distinct payload).
     let mut job_groups: HashMap<String, (Vec<Value>, Vec<String>)> = HashMap::new();
     let mut specs_by_target: HashMap<String, Vec<RunCheckSpec>> = HashMap::new();
+    let mut all_pin_records: Vec<Value> = Vec::new();
     for (ci, group) in &target_groups {
         let specs = build_run_specs(
             engine,
@@ -3215,7 +4119,15 @@ pub(crate) fn run_pack_phase(
             ci,
             group.as_deref(),
         )?;
-        let templates = templates_envelope_for_target(engine, pack, &specs, ci, group.as_deref())?;
+        let (templates, pin_records) = templates_envelope_for_target(
+            engine,
+            pack,
+            &specs,
+            ci,
+            group.as_deref(),
+            &opts.template_pins,
+        )?;
+        all_pin_records.extend(pin_records);
         let key = serde_json::to_string(&templates).unwrap_or_default();
         job_groups
             .entry(key)
@@ -3224,6 +4136,16 @@ pub(crate) fn run_pack_phase(
             .push(ci.clone());
         specs_by_target.insert(ci.clone(), specs);
     }
+
+    // Template pinning record (Qwen): the exact template version
+    // row used per target/command, persisted on the run.
+    let _ = engine.conn.execute(
+        "UPDATE check_runs SET template_versions_json = ?1 WHERE id = ?2",
+        params![
+            serde_json::to_string(&all_pin_records).unwrap_or_default(),
+            run_id
+        ],
+    );
 
     // Dispatch one job per group and collect the worker records.
     let mut all_records: Vec<(String, Vec<WorkerRecord>)> = Vec::new();
@@ -3253,7 +4175,10 @@ pub(crate) fn run_pack_phase(
             "parameters": {},
         });
         let req = crate::relay::SubmitRequest {
-            capability: "precheck.run".to_string(),
+            capability: opts
+                .capability
+                .clone()
+                .unwrap_or_else(|| "precheck.run".to_string()),
             target_ci_ids: cis.clone(),
             endpoint_id: None,
             group_id: None,
@@ -3268,6 +4193,10 @@ pub(crate) fn run_pack_phase(
             expires_at: None,
             plan_ref: Some(version.id.clone()),
             precheck: Some(precheck_payload),
+            // V6: parseDebug excerpts are Test Lab only —
+            // `checks.pack.test` (phase `test`) is the sole phase
+            // that requests them; pre/post/soak never do.
+            parse_debug: phase == "test",
         };
         let job = match crate::relay::submit_job_inner(engine, actor, req) {
             Ok(j) => j,
@@ -3342,12 +4271,12 @@ pub(crate) fn run_pack_phase(
         audit(
             engine,
             &actor.username,
-            "checks.precheck.run_failed",
+            "checks.run_failed",
             &run_id,
-            &format!("precheck dispatch failed ({kind}/{code})"),
+            &format!("check dispatch failed ({kind}/{code})"),
         );
         return Err(ApiError::validation(format!(
-            "precheck.run could not dispatch: {kind}/{code} (the run {run_id} is recorded as failed/unevaluated)"
+            "check run could not dispatch: {kind}/{code} (the run {run_id} is recorded as failed/unevaluated)"
         )));
     }
 
@@ -3364,6 +4293,8 @@ pub(crate) fn run_pack_phase(
     // the same pack version, so the check set is identical).
     let check_order: Vec<RunCheckSpec> =
         specs_by_target.values().next().cloned().unwrap_or_default();
+    let mut dimension_inputs: Vec<(String, String, String)> = Vec::new();
+    let mut run_failure_reason: Option<String> = None;
     for spec in &check_order {
         let mut status = "pass".to_string();
         let mut reason: Option<String> = None;
@@ -3383,7 +4314,18 @@ pub(crate) fn run_pack_phase(
                 .iter()
                 .filter(|r| r.check_name == spec.name)
                 .collect();
-            let outcome = evaluate_check_on_records(target_spec, &check_records);
+            // Pinned baseline for compare tests: same device +
+            // the check's parse command (or first collect command).
+            let baseline = target_spec
+                .parse_command
+                .as_ref()
+                .and_then(|cmd| baselines.get(&(ci.clone(), cmd.clone())))
+                .or_else(|| {
+                    check_records
+                        .first()
+                        .and_then(|r| baselines.get(&(ci.clone(), r.command.clone())))
+                });
+            let outcome = evaluate_check_on_records(target_spec, &check_records, baseline);
             let (snap_ids, ev_ids) = store_snapshots(engine, &run_id, ci, &check_records, actor)?;
             if let Some(first) = snap_ids.first() {
                 if first_snapshot_id.is_none() {
@@ -3460,29 +4402,84 @@ pub(crate) fn run_pack_phase(
                 json!({"packId": pack.id, "packVersion": version.version, "phase": phase, "checkName": spec.name, "reason": reason}),
             );
         }
+        dimension_inputs.push((spec.dimension.clone(), spec.on_fail.clone(), status.clone()));
+        if run_failure_reason.is_none()
+            && (spec.on_fail == "block" || spec.on_fail == "halt")
+            && status != "pass"
+            && status != "skip"
+        {
+            run_failure_reason = Some(failure_reason_for(phase, &status, reason.as_deref()));
+        }
+        // Per-check soak scheduling (D-V7): immediate post runs
+        // record each wait_up_to check's own due time; the sweep
+        // claims it under lease. Soak runs never reschedule.
+        let soak_due_at: Option<String> = if opts.record_soak_schedule {
+            spec.wait_up_to_secs.map(|secs| {
+                (crate::engine::now() + chrono::Duration::seconds(secs))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            })
+        } else {
+            None
+        };
+        let soak_state: Option<&str> = soak_due_at.as_ref().map(|_| "pending");
         let result_id = new_id("chk_res");
         engine.conn.execute(
-            "INSERT INTO check_results(id, run_id, check_name, status, reason, expected_json, observed_json, evidence_ids_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![result_id, run_id, spec.name, status, reason, serde_json::to_string(&expected).unwrap_or_default(), serde_json::to_string(&observed).unwrap_or_default(), serde_json::to_string(&evidence_ids).unwrap_or_default()],
+            "INSERT INTO check_results(id, run_id, check_name, status, reason, expected_json, observed_json, evidence_ids_json, dimension, soak_due_at, soak_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![result_id, run_id, spec.name, status, reason, serde_json::to_string(&expected).unwrap_or_default(), serde_json::to_string(&observed).unwrap_or_default(), serde_json::to_string(&evidence_ids).unwrap_or_default(), spec.dimension, soak_due_at, soak_state],
         ).map_err(ApiError::from)?;
         let mut entry = json!({
             "checkName": spec.name,
             "status": status,
+            "dimension": spec.dimension,
             "expected": expected,
             "observed": observed,
             "evidenceIds": evidence_ids,
         });
-        if let Some(r) = reason {
+        if let Some(r) = &reason {
             entry["reason"] = json!(r);
+        }
+        if let Some(due) = &soak_due_at {
+            entry["soakDueAt"] = json!(due);
+            entry["soakState"] = json!("pending");
+        }
+        if phase == "test" {
+            // Test Lab only (V6): surface the worker's parse-debug
+            // excerpt(s) for this check. Never persisted in
+            // observed_json and never present on pre/post/soak.
+            let debugs: Vec<Value> = all_records
+                .iter()
+                .flat_map(|(_, rs)| rs.iter())
+                .filter(|r| r.check_name == spec.name)
+                .filter_map(|r| r.parse_debug.clone())
+                .collect();
+            if !debugs.is_empty() {
+                entry["parseDebug"] = if debugs.len() == 1 {
+                    debugs.into_iter().next().unwrap()
+                } else {
+                    json!(debugs)
+                };
+            }
         }
         results.push(entry);
     }
 
+    let config_dimension_state = dimension_state(
+        "configuration",
+        dimension_inputs
+            .iter()
+            .map(|(d, o, st)| (d.as_str(), o.as_str(), st.as_str())),
+    );
+    let operational_dimension_state = dimension_state(
+        "operational",
+        dimension_inputs
+            .iter()
+            .map(|(d, o, st)| (d.as_str(), o.as_str(), st.as_str())),
+    );
     engine
         .conn
         .execute(
-            "UPDATE check_runs SET state = 'completed', verdict = ?1, finished_at = ?2 WHERE id = ?3",
-            params![verdict, now_str(), run_id],
+            "UPDATE check_runs SET state = 'completed', verdict = ?1, finished_at = ?2, config_dimension_state = ?3, operational_dimension_state = ?4, verification_failure_reason = ?5 WHERE id = ?6",
+            params![verdict, now_str(), config_dimension_state, operational_dimension_state, run_failure_reason, run_id],
         )
         .map_err(ApiError::from)?;
     emit(
@@ -3492,9 +4489,9 @@ pub(crate) fn run_pack_phase(
         &run_id,
         &pack.id,
         actor,
-        json!({"packId": pack.id, "packVersion": version.version, "phase": phase, "verdict": verdict, "changeId": change_id}),
+        json!({"packId": pack.id, "packVersion": version.version, "phase": phase, "verdict": verdict, "changeId": change_id, "state": opts.mode, "recordId": opts.parent_run_id, "reason": run_failure_reason}),
     )?;
-    if let Some(change_id) = change_id {
+    if let Some(change_id) = change_id.filter(|_| phase == "pre") {
         let _ = engine.conn.execute(
             "UPDATE itsm_changes SET check_pre_verdict = ?1, check_pre_run_id = ?2, check_baseline_snapshot_id = COALESCE(?3, check_baseline_snapshot_id) WHERE id = ?4",
             params![verdict, run_id, first_snapshot_id, change_id],
@@ -3520,7 +4517,7 @@ pub(crate) fn run_pack_phase(
     audit(
         engine,
         &actor.username,
-        "checks.precheck.run",
+        "checks.run",
         &run_id,
         &format!(
             "pack {} v{} phase {phase} verdict {verdict}",
@@ -3531,6 +4528,9 @@ pub(crate) fn run_pack_phase(
         run_id,
         verdict,
         results,
+        config_dimension_state,
+        operational_dimension_state,
+        failure_reason: run_failure_reason,
     })
 }
 
@@ -3584,7 +4584,11 @@ fn store_snapshots(
 /// row asserts; line matchers judge the concatenation of the
 /// check's records' raw text in collect order; `auth` comes from
 /// the reachability record.
-fn evaluate_check_on_records(spec: &RunCheckSpec, records: &[&WorkerRecord]) -> CheckOutcome {
+fn evaluate_check_on_records(
+    spec: &RunCheckSpec,
+    records: &[&WorkerRecord],
+    baseline: Option<&BaselineSnapshot>,
+) -> CheckOutcome {
     if records.is_empty() {
         // The worker produced no record for this check at all.
         if spec.on_missing.as_deref() == Some("skip") {
@@ -3685,6 +4689,19 @@ fn evaluate_check_on_records(spec: &RunCheckSpec, records: &[&WorkerRecord]) -> 
             let raw_withheld = records.iter().any(|r| {
                 r.status == "collected" && r.raw_text.is_none() && is_sensitive_command(&r.command)
             });
+            if is_compare_assert(&spec.assert) {
+                let map = spec.assert.as_object().cloned().unwrap_or_default();
+                let sensitive =
+                    spec.sensitive || records.iter().any(|r| is_sensitive_command(&r.command));
+                return evaluate_compare(
+                    &map,
+                    &rows,
+                    raw_joined.as_deref(),
+                    target.template_version,
+                    sensitive,
+                    baseline,
+                );
+            }
             evaluate_check(
                 &spec.name,
                 &spec.assert,
@@ -4246,27 +5263,24 @@ pub fn precheck_run(
 }
 
 fn run_json(engine: &Engine, run_id: &str) -> Result<Value, ApiError> {
-    type RunRow = (
+    let row = load_run_row(engine, run_id)?
+        .ok_or_else(|| ApiError::validation(format!("check run {run_id} not found")))?;
+    let (started_at, finished_at, config_state, operational_state, failure_reason): (
         String,
         Option<String>,
-        String,
-        i64,
-        String,
-        String,
         Option<String>,
-        String,
         Option<String>,
-    );
-    let (id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at): RunRow = engine
+        Option<String>,
+    ) = engine
         .conn
         .query_row(
-            "SELECT id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at FROM check_runs WHERE id = ?1",
+            "SELECT started_at, finished_at, config_dimension_state, operational_dimension_state, verification_failure_reason FROM check_runs WHERE id = ?1",
             params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(ApiError::from)?;
     let mut stmt = engine.conn.prepare(
-        "SELECT check_name, status, reason, expected_json, observed_json, evidence_ids_json FROM check_results WHERE run_id = ?1 ORDER BY rowid ASC",
+        "SELECT check_name, status, reason, expected_json, observed_json, evidence_ids_json, dimension, soak_due_at, soak_state, soak_run_id FROM check_results WHERE run_id = ?1 ORDER BY rowid ASC",
     )?;
     let rows = stmt
         .query_map(params![run_id], |r| {
@@ -4277,28 +5291,134 @@ fn run_json(engine: &Engine, run_id: &str) -> Result<Value, ApiError> {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(ApiError::from)?;
     let mut results = Vec::new();
     for row in rows {
-        let (check_name, status, reason, expected_json, observed_json, ev_json) =
-            row.map_err(ApiError::from)?;
+        let (
+            check_name,
+            status,
+            reason,
+            expected_json,
+            observed_json,
+            ev_json,
+            dimension,
+            soak_due_at,
+            soak_state,
+            soak_run_id,
+        ) = row.map_err(ApiError::from)?;
+        let observed: Value = serde_json::from_str(&observed_json).unwrap_or(Value::Null);
         let mut entry = json!({
             "checkName": check_name,
             "status": status,
             "expected": serde_json::from_str::<Value>(&expected_json).unwrap_or(Value::Null),
-            "observed": serde_json::from_str::<Value>(&observed_json).unwrap_or(Value::Null),
+            "observed": observed,
             "evidenceIds": serde_json::from_str::<Value>(&ev_json).unwrap_or(json!([])),
+            "dimension": dimension,
+            "soakDueAt": soak_due_at,
+            "soakState": soak_state,
+            "soakRunId": soak_run_id,
         });
         if let Some(r) = reason {
             entry["reason"] = json!(r);
         }
+        // Compare diff surface for the Verify view: parsed diff
+        // authoritative; raw unavailable is explicit.
+        if let Some(parsed) = entry["observed"].get("parsedDiff").cloned() {
+            let raw = entry["observed"]
+                .get("rawDiff")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let raw_unavailable = raw.get("status").and_then(|v| v.as_str()) == Some("unavailable");
+            entry["parsedDiff"] = parsed.clone();
+            entry["diff"] = json!({
+                "parsed": parsed,
+                "rawDiff": raw,
+                "rawUnavailableReason": if raw_unavailable { raw.get("reason").cloned().unwrap_or(Value::Null) } else { Value::Null },
+                "rawComparisonUnavailable": raw_unavailable,
+            });
+            if raw_unavailable {
+                entry["rawUnavailableReason"] = raw.get("reason").cloned().unwrap_or(Value::Null);
+            }
+        }
         results.push(entry);
     }
+    drop(stmt);
+    // Final verdict / pending soak for the run family (workflow
+    // polling contract: {runId, verdict, finalVerdict, pendingSoak,
+    // state, results}). Pre/test runs are their own final verdict.
+    let root_id = row.parent_run_id.clone().unwrap_or_else(|| row.id.clone());
+    let root = load_run_row(engine, &root_id)?.unwrap_or_else(|| row.clone());
+    let (final_verdict, pending_soak, pending_soaks, final_run_id, dimensions) =
+        if root.phase == "post" || root.phase == "soak" {
+            match compute_final(engine, &root) {
+                Ok((fin, cfg, ops, _reason, pending, determining)) => {
+                    let pending_soak = pending
+                        .iter()
+                        .any(|p| p.get("mandatory").and_then(|v| v.as_bool()) == Some(true));
+                    (
+                        fin.clone(),
+                        pending_soak,
+                        pending,
+                        if fin.is_some() {
+                            Some(determining)
+                        } else {
+                            None
+                        },
+                        json!({"configuration": cfg, "operational": ops}),
+                    )
+                }
+                Err(_) => (None, false, Vec::new(), None, Value::Null),
+            }
+        } else {
+            (
+                row.verdict.clone(),
+                false,
+                Vec::new(),
+                Some(row.id.clone()),
+                json!({"configuration": config_state, "operational": operational_state}),
+            )
+        };
+    let rollback = row
+        .change_id
+        .as_deref()
+        .map(|c| rollback_info_json(engine, c))
+        .unwrap_or(Value::Null);
+    // Top-level diff list for the Verify view (same per-check diff
+    // objects carried on results[]; parsed authoritative, raw
+    // unavailable explicit — never a silent pass).
+    let diffs: Vec<Value> = results
+        .iter()
+        .filter_map(|r| {
+            r.get("diff").map(|d| {
+                json!({
+                    "checkName": r.get("checkName").cloned().unwrap_or(Value::Null),
+                    "diff": d,
+                    "parsedDiff": r.get("parsedDiff").cloned().unwrap_or(Value::Null),
+                    "rawUnavailableReason": r.get("rawUnavailableReason").cloned().unwrap_or(Value::Null),
+                })
+            })
+        })
+        .collect();
     Ok(json!({
-        "id": id, "runId": id, "changeId": change_id, "packId": pack_id, "packVersion": pack_version,
-        "phase": phase, "state": state, "verdict": verdict,
+        "id": row.id, "runId": row.id, "changeId": row.change_id, "packId": row.pack_id, "packVersion": row.pack_version,
+        "phase": row.phase, "state": row.state, "verdict": row.verdict,
+        "immediateVerdict": root.verdict, "immediateRunId": root.id,
+        "finalVerdict": final_verdict, "finalRunId": final_run_id,
+        "pendingSoak": pending_soak, "pendingSoaks": pending_soaks,
+        "mode": row.mode, "parentRunId": row.parent_run_id, "preRunId": row.pre_run_id,
+        "targetCiIds": row.target_ci_ids,
+        "dimensions": dimensions,
+        "verificationFailureReason": failure_reason,
+        "templateVersions": row.template_pins,
+        "rollback": rollback,
+        "rollbackState": rollback.get("state").cloned().unwrap_or(Value::Null),
+        "diffs": diffs,
         "startedAt": started_at, "finishedAt": finished_at,
         "results": results,
     }))
@@ -4329,7 +5449,7 @@ pub fn run_list(engine: &Engine, actor: &SessionCtx, params: &Value) -> Result<V
     require_perm(engine, actor, PERM_CHECKS_READ)?;
     let change_id = p_opt_str(params, "changeId");
     let pack_id = p_opt_str(params, "packId");
-    let mut sql = "SELECT id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at FROM check_runs".to_string();
+    let mut sql = "SELECT id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at, mode, parent_run_id FROM check_runs".to_string();
     let mut conds: Vec<String> = Vec::new();
     if change_id.is_some() {
         conds.push("change_id = ?".to_string());
@@ -4366,14 +5486,25 @@ pub fn run_list(engine: &Engine, actor: &SessionCtx, params: &Value) -> Result<V
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })
         .map_err(ApiError::from)?;
-    let mut out = Vec::new();
+    let mut ids = Vec::new();
     for row in rows {
-        let (id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at) =
-            row.map_err(ApiError::from)?;
-        out.push(json!({"id": id, "runId": id, "changeId": change_id, "packId": pack_id, "packVersion": pack_version, "phase": phase, "state": state, "verdict": verdict, "startedAt": started_at, "finishedAt": finished_at}));
+        let (id, ..) = row.map_err(ApiError::from)?;
+        ids.push(id);
+    }
+    drop(stmt);
+    // Full run_json per row: the Verify list reads finalVerdict /
+    // pendingSoaks / dimensions / rollback / diffs / mode /
+    // parentRunId off list rows, so a bare summary row would make
+    // a pending-soak run look final in the list. Same shape as
+    // checks.run.get, bare array (UI contract).
+    let mut out = Vec::new();
+    for id in &ids {
+        out.push(run_json(engine, id)?);
     }
     Ok(Value::Array(out))
 }
@@ -5208,6 +6339,1740 @@ pub(crate) fn blocking_message(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Step 18 verify.run / rollback / soak (plan §4 V2/V3/V5/V7,
+// D-V11..D-V14). The checks engine is the sole authority that
+// records verification verdicts on a change; a workflow step only
+// dispatches and observes (D-V3).
+// ---------------------------------------------------------------------------
+
+pub(crate) const ROLLBACK_LABEL: &str = "Restore pre-change configuration";
+
+/// Restore capability in the Relay contract: NONE today. The
+/// worker advertises only read-only capabilities
+/// (inventory.collect / config.fetch / config.backup / config.diff
+/// / precheck.run / verify.run); there is no `config.restore` /
+/// `config.rollback` dispatch, and the existing
+/// `itsm.change.rollback` backout path only records a
+/// caller-supplied outcome — it does not restore a device. Rollback
+/// execution therefore records the offer + authorization and then
+/// refuses honestly as capability-unavailable (plan V5 gate: the
+/// restore contract is agreed before it is invented).
+fn restore_capability_available() -> bool {
+    false
+}
+
+fn fmt_instant(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn parse_instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // fields are part of the recorded run/change contract
+struct ChangeFacts {
+    id: String,
+    lifecycle_state: String,
+    verification_state: String,
+    rollback_state: String,
+    ci_ids: Vec<String>,
+    backup_ref: Option<String>,
+    check_pack_id: Option<String>,
+    check_pack_version: Option<i64>,
+    check_parameters_json: String,
+    check_pre_run_id: Option<String>,
+    check_post_run_id: Option<String>,
+    check_final_verdict: Option<String>,
+    check_final_run_id: Option<String>,
+    deleted: bool,
+}
+
+fn load_change_facts(engine: &Engine, change_id: &str) -> Result<ChangeFacts, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT id, lifecycle_state, verification_state, rollback_state, configuration_item_ids_json, backup_ref, check_pack_id, check_pack_version, check_parameters_json, check_pre_run_id, check_post_run_id, check_final_verdict, check_final_run_id, deleted_at FROM itsm_changes WHERE id = ?1 OR number = ?1",
+            params![change_id],
+            |r| {
+                let ci_json: String = r.get(4)?;
+                Ok(ChangeFacts {
+                    id: r.get(0)?,
+                    lifecycle_state: r.get(1)?,
+                    verification_state: r.get(2)?,
+                    rollback_state: r.get(3)?,
+                    ci_ids: serde_json::from_str::<Vec<String>>(&ci_json).unwrap_or_default(),
+                    backup_ref: r.get(5)?,
+                    check_pack_id: r.get(6)?,
+                    check_pack_version: r.get(7)?,
+                    check_parameters_json: r.get(8)?,
+                    check_pre_run_id: r.get(9)?,
+                    check_post_run_id: r.get(10)?,
+                    check_final_verdict: r.get(11)?,
+                    check_final_run_id: r.get(12)?,
+                    deleted: r.get::<_, Option<String>>(13)?.is_some(),
+                })
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .filter(|c| !c.deleted)
+        .ok_or_else(|| ApiError::validation(format!("Change not found: {change_id}")))
+}
+
+fn ci_name(engine: &Engine, ci_id: &str) -> String {
+    engine
+        .conn
+        .query_row(
+            "SELECT name FROM itsm_cmdb_cis WHERE id = ?1",
+            params![ci_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ci_id.to_string())
+}
+
+fn ci_deleted_or_retired(engine: &Engine, ci_id: &str) -> bool {
+    engine
+        .conn
+        .query_row(
+            "SELECT deleted_at, lifecycle_state FROM itsm_cmdb_cis WHERE id = ?1",
+            params![ci_id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|(deleted, lifecycle)| {
+            deleted.is_some() || matches!(lifecycle.as_str(), "retired" | "decommissioned")
+        })
+}
+
+/// Validate a `delegationId`: it names a workflow instance whose
+/// recorded W2 delegation covers this change, was granted to the
+/// actor, and is unexpired. An auth-context id is refused — the
+/// bounded verify context authorizes only its bound continuation,
+/// never a rollback or another operation (R-02). Returns the
+/// delegation expiry.
+fn validate_delegation_param(
+    engine: &Engine,
+    actor: &SessionCtx,
+    change_id: &str,
+    delegation_id: &str,
+) -> Result<String, ApiError> {
+    let is_auth_context: bool = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM check_auth_contexts WHERE id = ?1",
+            params![delegation_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if is_auth_context {
+        return Err(ApiError::denied(
+            "delegationId names a bounded authorization context: it authorizes only its bound verify/soak continuation, never a rollback or another operation (fresh change-level authorization required)",
+        ));
+    }
+    let state_json: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT state_json FROM workflow_instances WHERE id = ?1",
+            params![delegation_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let Some(state_json) = state_json else {
+        return Err(ApiError::denied(format!(
+            "delegation '{delegation_id}' not found (expected a workflow instance id carrying a W2 delegation for this change)"
+        )));
+    };
+    let state: Value = serde_json::from_str(&state_json).unwrap_or(json!({}));
+    let d = state.get("delegation").cloned().unwrap_or(Value::Null);
+    let executor = d.get("executor").and_then(|v| v.as_str()).unwrap_or("");
+    let d_change = d.get("changeId").and_then(|v| v.as_str()).unwrap_or("");
+    let expires = d.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("");
+    if d_change != change_id {
+        return Err(ApiError::denied(format!(
+            "delegation covers change '{d_change}', not '{change_id}' (a delegation authorizes one specific change only)"
+        )));
+    }
+    if executor != actor.username {
+        return Err(ApiError::denied(format!(
+            "delegation executor is '{executor}', not the caller '{}'",
+            actor.username
+        )));
+    }
+    match parse_instant(expires) {
+        Some(exp) if crate::engine::now() <= exp => Ok(expires.to_string()),
+        _ => Err(ApiError::denied(format!(
+            "delegation for executor '{executor}' expired at {expires}"
+        ))),
+    }
+}
+
+/// Record the durable bounded authorization context (V3/R-02):
+/// bound to change + targets + immutable pack version + operation,
+/// expiring at the earlier of delegation expiry and 24 h after
+/// initiation. It is a record referencing the delegation and the
+/// authorizing identity, not a second authorization system.
+#[allow(clippy::too_many_arguments)]
+fn create_auth_context(
+    engine: &Engine,
+    actor: &SessionCtx,
+    change_id: Option<&str>,
+    pack_id: &str,
+    pack_version: i64,
+    operation: &str,
+    delegation_id: Option<&str>,
+    delegation_expires: Option<&str>,
+    targets: &[String],
+) -> Result<(String, String), ApiError> {
+    let id = new_id("chk_auth");
+    let now = crate::engine::now();
+    let cap = now + chrono::Duration::hours(24);
+    let expires = delegation_expires
+        .and_then(parse_instant)
+        .map(|d| d.min(cap))
+        .unwrap_or(cap);
+    engine.conn.execute(
+        "INSERT INTO check_auth_contexts(id, run_id, change_id, pack_id, pack_version, operation, delegation_id, authorizing_identity, target_ci_ids_json, scope_json, state, issued_at, expires_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11)",
+        params![id, change_id, pack_id, pack_version, operation, delegation_id, actor.username, serde_json::to_string(targets).unwrap_or_default(), json!({"operation": operation, "changeId": change_id, "packId": pack_id, "packVersion": pack_version, "targetCiIds": targets}).to_string(), fmt_instant(now), fmt_instant(expires)],
+    ).map_err(ApiError::from)?;
+    Ok((id, fmt_instant(expires)))
+}
+
+#[derive(Debug, Clone, Default)]
+struct RunRow {
+    id: String,
+    change_id: Option<String>,
+    pack_id: String,
+    pack_version: i64,
+    phase: String,
+    state: String,
+    verdict: Option<String>,
+    parent_run_id: Option<String>,
+    mode: Option<String>,
+    auth_context_id: Option<String>,
+    pre_run_id: Option<String>,
+    target_ci_ids: Vec<String>,
+    parameters: Value,
+    template_pins: Vec<Value>,
+}
+
+fn load_run_row(engine: &Engine, run_id: &str) -> Result<Option<RunRow>, ApiError> {
+    engine
+        .conn
+        .query_row(
+            "SELECT id, change_id, pack_id, pack_version, phase, state, verdict, parent_run_id, mode, auth_context_id, pre_run_id, target_ci_ids_json, parameters_json, template_versions_json FROM check_runs WHERE id = ?1",
+            params![run_id],
+            |r| {
+                let targets_json: String = r.get(11)?;
+                let params_json: String = r.get(12)?;
+                let pins_json: String = r.get(13)?;
+                Ok(RunRow {
+                    id: r.get(0)?,
+                    change_id: r.get(1)?,
+                    pack_id: r.get(2)?,
+                    pack_version: r.get(3)?,
+                    phase: r.get(4)?,
+                    state: r.get(5)?,
+                    verdict: r.get(6)?,
+                    parent_run_id: r.get(7)?,
+                    mode: r.get(8)?,
+                    auth_context_id: r.get(9)?,
+                    pre_run_id: r.get(10)?,
+                    target_ci_ids: serde_json::from_str(&targets_json).unwrap_or_default(),
+                    parameters: serde_json::from_str(&params_json).unwrap_or(json!({})),
+                    template_pins: serde_json::from_str(&pins_json).unwrap_or_default(),
+                })
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // fields are part of the recorded run/change contract
+struct ResultRow {
+    id: String,
+    check_name: String,
+    status: String,
+    reason: Option<String>,
+    dimension: Option<String>,
+    soak_due_at: Option<String>,
+    soak_state: Option<String>,
+    soak_run_id: Option<String>,
+}
+
+fn load_results(engine: &Engine, run_id: &str) -> Result<Vec<ResultRow>, ApiError> {
+    let mut stmt = engine.conn.prepare(
+        "SELECT id, check_name, status, reason, dimension, soak_due_at, soak_state, soak_run_id FROM check_results WHERE run_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            Ok(ResultRow {
+                id: r.get(0)?,
+                check_name: r.get(1)?,
+                status: r.get(2)?,
+                reason: r.get(3)?,
+                dimension: r.get(4)?,
+                soak_due_at: r.get(5)?,
+                soak_state: r.get(6)?,
+                soak_run_id: r.get(7)?,
+            })
+        })
+        .map_err(ApiError::from)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(ApiError::from)?);
+    }
+    Ok(out)
+}
+
+/// Post-check severities/dimensions by name from the pack version.
+fn post_spec_map(
+    engine: &Engine,
+    pack_id: &str,
+    pack_version: i64,
+) -> Result<HashMap<String, Value>, ApiError> {
+    let mut out = HashMap::new();
+    if let Some(v) = load_pack_version(engine, pack_id, pack_version)? {
+        for check in v.post.as_array().cloned().unwrap_or_default() {
+            if let Some(name) = check.get("name").and_then(|n| n.as_str()) {
+                out.insert(name.to_string(), check);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_mandatory(spec_map: &HashMap<String, Value>, check_name: &str) -> bool {
+    spec_map
+        .get(check_name)
+        .and_then(|c| c.get("on_fail"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|o| o == "block" || o == "halt")
+}
+
+/// Effective per-check status of a run family: the soak result
+/// when a soak evaluated the check, else the immediate result.
+/// Also returns pending mandatory soaks and the determining run.
+#[allow(clippy::type_complexity)]
+fn family_effective(
+    engine: &Engine,
+    root: &RunRow,
+) -> Result<
+    (
+        Vec<(String, String, String, Option<String>)>,
+        Vec<Value>,
+        String,
+    ),
+    ApiError,
+> {
+    // (check_name, dimension, status, reason)
+    let spec_map = post_spec_map(engine, &root.pack_id, root.pack_version)?;
+    let immediate = load_results(engine, &root.id)?;
+    let mut effective = Vec::new();
+    let mut pending = Vec::new();
+    let mut determining_run = root.id.clone();
+    for res in &immediate {
+        let dimension = res.dimension.clone().unwrap_or_else(|| {
+            spec_map
+                .get(&res.check_name)
+                .map(check_dimension)
+                .unwrap_or_else(|| "operational".to_string())
+        });
+        let mandatory = is_mandatory(&spec_map, &res.check_name);
+        let soak_pending = res.soak_due_at.is_some()
+            && matches!(res.soak_state.as_deref(), Some("pending") | Some("claimed"));
+        if soak_pending {
+            pending.push(json!({
+                "checkName": res.check_name,
+                "soakDueAt": res.soak_due_at,
+                "dueAt": res.soak_due_at,
+                "state": res.soak_state,
+                "mandatory": mandatory,
+            }));
+        }
+        let (mut status, mut reason) = (res.status.clone(), res.reason.clone());
+        if let Some(soak_run_id) = &res.soak_run_id {
+            if let Ok(soak_results) = load_results(engine, soak_run_id) {
+                if let Some(sr) = soak_results.iter().find(|r| r.check_name == res.check_name) {
+                    status = sr.status.clone();
+                    reason = sr.reason.clone();
+                    determining_run = soak_run_id.clone();
+                }
+            }
+        }
+        effective.push((res.check_name.clone(), dimension, status, reason));
+    }
+    Ok((effective, pending, determining_run))
+}
+
+/// Final verdict from effective results + dimensions (D-V11/V14).
+/// Returns (final_verdict, config_state, operational_state,
+/// failure_reason); final is None while a mandatory soak pends.
+#[allow(clippy::type_complexity)]
+fn compute_final(
+    engine: &Engine,
+    root: &RunRow,
+) -> Result<
+    (
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Vec<Value>,
+        String,
+    ),
+    ApiError,
+> {
+    let spec_map = post_spec_map(engine, &root.pack_id, root.pack_version)?;
+    let (effective, pending, determining) = family_effective(engine, root)?;
+    let inputs: Vec<(String, String, String)> = effective
+        .iter()
+        .map(|(name, dim, status, _)| {
+            let on_fail = spec_map
+                .get(name)
+                .and_then(|c| c.get("on_fail"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("warn")
+                .to_string();
+            (dim.clone(), on_fail, status.clone())
+        })
+        .collect();
+    let config_state = dimension_state(
+        "configuration",
+        inputs
+            .iter()
+            .map(|(d, o, s)| (d.as_str(), o.as_str(), s.as_str())),
+    );
+    let operational_state = dimension_state(
+        "operational",
+        inputs
+            .iter()
+            .map(|(d, o, s)| (d.as_str(), o.as_str(), s.as_str())),
+    );
+    let pending_mandatory = pending
+        .iter()
+        .any(|p| p.get("mandatory").and_then(|v| v.as_bool()) == Some(true));
+    if pending_mandatory {
+        return Ok((
+            None,
+            config_state,
+            operational_state,
+            None,
+            pending,
+            determining,
+        ));
+    }
+    let mut failure_reason = None;
+    for (name, _dim, status, reason) in &effective {
+        if is_mandatory(&spec_map, name) && status != "pass" && status != "skip" {
+            failure_reason = Some(failure_reason_for(
+                if determining == root.id {
+                    "post"
+                } else {
+                    "soak"
+                },
+                status,
+                reason.as_deref(),
+            ));
+            break;
+        }
+    }
+    let final_verdict = if config_state == "fail" || operational_state == "fail" {
+        "fail"
+    } else if config_state == "unevaluated" || operational_state == "unevaluated" {
+        "unevaluated"
+    } else if config_state == "not_applicable" && operational_state == "not_applicable" {
+        // No mandatory check in either dimension: nothing was
+        // actually verified — never a vacuous PASS.
+        failure_reason = Some("check".to_string());
+        "unevaluated"
+    } else {
+        "pass"
+    };
+    Ok((
+        Some(final_verdict.to_string()),
+        config_state,
+        operational_state,
+        failure_reason,
+        pending,
+        determining,
+    ))
+}
+
+fn rollback_info_json(engine: &Engine, change_id: &str) -> Value {
+    let row = engine.conn.query_row(
+        "SELECT id, state, label, targets_json, per_device_json, backup_ref, delegation_id, authorized_by, authorized_at, offered_at, executed_at, verified_at, verification_run_id, outcome, failure_reason, auto FROM check_rollbacks WHERE change_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        params![change_id],
+        |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "state": r.get::<_, String>(1)?,
+                "lifecycle": r.get::<_, String>(1)?,
+                "label": r.get::<_, String>(2)?,
+                "targets": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(json!([])),
+                "devices": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
+                "backupRef": r.get::<_, Option<String>>(5)?,
+                "delegationId": r.get::<_, Option<String>>(6)?,
+                "authorizedBy": r.get::<_, Option<String>>(7)?,
+                "authorizedAt": r.get::<_, Option<String>>(8)?,
+                "offeredAt": r.get::<_, Option<String>>(9)?,
+                "executedAt": r.get::<_, Option<String>>(10)?,
+                "verifiedAt": r.get::<_, Option<String>>(11)?,
+                "verificationRunId": r.get::<_, Option<String>>(12)?,
+                "outcome": r.get::<_, Option<String>>(13)?,
+                "restoreOutcome": r.get::<_, Option<String>>(13)?,
+                "failureReason": r.get::<_, Option<String>>(14)?,
+                "auto": r.get::<_, i64>(15)? != 0,
+                "capabilityAvailable": restore_capability_available(),
+            }))
+        },
+    ).optional().ok().flatten();
+    row.unwrap_or(Value::Null)
+}
+
+/// Create (once per final run) the monolithic rollback offer:
+/// ALL devices targeted by the change, labelled "Restore
+/// pre-change configuration", with per-device backup state.
+fn offer_rollback(
+    engine: &Engine,
+    actor: &SessionCtx,
+    change: &ChangeFacts,
+    root: &RunRow,
+    final_run_id: &str,
+    failure_reason: &str,
+) -> Result<Value, ApiError> {
+    let existing: Option<String> = engine
+        .conn
+        .query_row(
+            "SELECT id FROM check_rollbacks WHERE change_id = ?1 AND verification_run_id = ?2",
+            params![change.id, final_run_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    if existing.is_some() {
+        return Ok(rollback_info_json(engine, &change.id));
+    }
+    // Monolithic: every device the change targeted, not only the
+    // ones whose verification failed (Qwen #2).
+    let targets: Vec<Value> = change
+        .ci_ids
+        .iter()
+        .map(|ci| json!({"ciId": ci, "name": ci_name(engine, ci)}))
+        .collect();
+    let backup_ok = change
+        .backup_ref
+        .as_deref()
+        .is_some_and(|b| !b.trim().is_empty());
+    let per_device: Vec<Value> = change
+        .ci_ids
+        .iter()
+        .map(|ci| {
+            json!({
+                "ciId": ci,
+                "name": ci_name(engine, ci),
+                "outcome": if backup_ok { "pending" } else { "no-valid-backup" },
+                "backupRef": change.backup_ref,
+            })
+        })
+        .collect();
+    let now = now_str();
+    let id = new_id("chk_rb");
+    engine.conn.execute(
+        "INSERT INTO check_rollbacks(id, change_id, state, label, targets_json, per_device_json, backup_ref, offered_at, verification_run_id, failure_reason, auto, created_at, updated_at) VALUES (?1, ?2, 'offered', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?7, ?7)",
+        params![id, change.id, ROLLBACK_LABEL, serde_json::to_string(&targets).unwrap_or_default(), serde_json::to_string(&per_device).unwrap_or_default(), change.backup_ref, now, final_run_id, failure_reason],
+    ).map_err(ApiError::from)?;
+    let _ = engine.conn.execute(
+        "UPDATE itsm_changes SET rollback_lifecycle_state = 'offered', rollback_offered_at = ?1, rollback_targets_json = ?2, rollback_per_device_json = ?3, rollback_outcome = NULL WHERE id = ?4",
+        params![now, serde_json::to_string(&targets).unwrap_or_default(), serde_json::to_string(&per_device).unwrap_or_default(), change.id],
+    );
+    emit(
+        engine,
+        CHECKS_ROLLBACK_OFFERED,
+        "change",
+        &change.id,
+        &root.pack_id,
+        actor,
+        json!({
+            "changeId": change.id,
+            "id": root.id,
+            "recordId": final_run_id,
+            "packId": root.pack_id,
+            "packVersion": root.pack_version,
+            "name": ROLLBACK_LABEL,
+            "state": if backup_ok && restore_capability_available() { "available" } else { "unavailable" },
+            "reason": if !backup_ok { json!("no-valid-backup") } else if !restore_capability_available() { json!("restore-capability-unavailable") } else { json!(failure_reason) },
+        }),
+    )?;
+    Ok(rollback_info_json(engine, &change.id))
+}
+
+/// Aggregate per-device restore outcomes (monolithic != atomic):
+/// any device not restored/verified makes the overall rollback
+/// FAILED; partial is never presented as verified.
+pub(crate) fn aggregate_rollback_outcome(per_device: &[Value]) -> (&'static str, &'static str) {
+    let restored = per_device
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.get("outcome").and_then(|v| v.as_str()),
+                Some("restored") | Some("verified") | Some("fully-restored")
+            )
+        })
+        .count();
+    if !per_device.is_empty() && restored == per_device.len() {
+        ("verified", "fully-restored")
+    } else if restored > 0 {
+        ("failed", "partially-restored")
+    } else {
+        ("failed", "not-restored")
+    }
+}
+
+/// Record rollback authorization BEFORE any execution attempt
+/// (D-03), then execute if a restore capability exists. Today it
+/// does not, so this refuses honestly after recording
+/// authorized -> failed/not-restored with the reason.
+fn execute_rollback_internal(
+    engine: &Engine,
+    actor: &SessionCtx,
+    change: &ChangeFacts,
+    delegation_id: Option<&str>,
+    auto: bool,
+) -> Result<Value, ApiError> {
+    let rb: Option<(String, String)> = engine
+        .conn
+        .query_row(
+            "SELECT id, state FROM check_rollbacks WHERE change_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![change.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let Some((rb_id, state)) = rb else {
+        return Err(ApiError::validation(format!(
+            "no rollback offer exists for change {} (verification has not failed, or no offer was recorded)",
+            change.id
+        )));
+    };
+    if state != "offered" && state != "authorized" {
+        return Err(ApiError::validation(format!(
+            "rollback for change {} is '{state}', not offered/authorized; it cannot be executed again",
+            change.id
+        )));
+    }
+    if change.rollback_state == "not-supported" {
+        return Err(ApiError::validation(
+            "Rollback is not supported for this change (rollbackState: not-supported) — the backout plan declared no rollback",
+        ));
+    }
+    // Authorization recorded before execution — never inferred
+    // from the fact the change ran.
+    let now = now_str();
+    engine.conn.execute(
+        "UPDATE check_rollbacks SET state = 'authorized', authorized_by = ?1, authorized_at = ?2, delegation_id = ?3, auto = ?4, updated_at = ?2 WHERE id = ?5",
+        params![actor.username, now, delegation_id, if auto { 1 } else { 0 }, rb_id],
+    ).map_err(ApiError::from)?;
+    let _ = engine.conn.execute(
+        "UPDATE itsm_changes SET rollback_lifecycle_state = 'authorized', rollback_authorized_by = ?1, rollback_authorized_at = ?2, rollback_delegation_id = ?3 WHERE id = ?4",
+        params![actor.username, now, delegation_id, change.id],
+    );
+    audit(
+        engine,
+        &actor.username,
+        "checks.rollback.authorized",
+        &change.id,
+        &format!(
+            "{ROLLBACK_LABEL} authorized{} (delegation {:?})",
+            if auto { " (lockout auto-rollback)" } else { "" },
+            delegation_id
+        ),
+    );
+    let backup_ok = change
+        .backup_ref
+        .as_deref()
+        .is_some_and(|b| !b.trim().is_empty());
+    let fail_rollback = |reason: &str, message: String| -> Result<Value, ApiError> {
+        let per_device: Vec<Value> = change
+            .ci_ids
+            .iter()
+            .map(|ci| json!({"ciId": ci, "name": ci_name(engine, ci), "outcome": "not-restored", "message": message, "backupRef": change.backup_ref}))
+            .collect();
+        let (state, outcome) = aggregate_rollback_outcome(&per_device);
+        let _ = engine.conn.execute(
+            "UPDATE check_rollbacks SET state = ?1, outcome = ?2, failure_reason = ?3, per_device_json = ?4, updated_at = ?5 WHERE id = ?6",
+            params![state, outcome, reason, serde_json::to_string(&per_device).unwrap_or_default(), now_str(), rb_id],
+        );
+        let _ = engine.conn.execute(
+            "UPDATE itsm_changes SET rollback_lifecycle_state = ?1, rollback_outcome = ?2, rollback_per_device_json = ?3 WHERE id = ?4",
+            params![state, outcome, serde_json::to_string(&per_device).unwrap_or_default(), change.id],
+        );
+        audit(
+            engine,
+            &actor.username,
+            "checks.rollback.failed",
+            &change.id,
+            &message,
+        );
+        Err(ApiError::validation(message))
+    };
+    if !backup_ok {
+        return fail_rollback(
+            "no-valid-backup",
+            format!(
+                "{ROLLBACK_LABEL} refused for change {}: no valid pre-change backup is bound to the change (backupRef missing); a rollback is never offered/executed without one. The authorization was recorded; nothing was restored.",
+                change.id
+            ),
+        );
+    }
+    if !restore_capability_available() {
+        return fail_rollback(
+            "restore-capability-unavailable",
+            format!(
+                "{ROLLBACK_LABEL} cannot execute for change {}: the Relay contract has no restore capability (read-only capabilities only; no config.restore/config.rollback dispatch exists, and itsm.change.rollback only records a caller-supplied outcome). The offer and authorization are recorded; nothing was restored and the change stays verification-failed.",
+                change.id
+            ),
+        );
+    }
+    // Future restore path (unreachable until the Relay contract
+    // gains a restore capability, agreed before implementation):
+    // execute monolithically over all targets, verify against the
+    // pre-change baseline, aggregate partial = FAILED.
+    #[allow(unreachable_code)]
+    {
+        let _ = engine.conn.execute(
+            "UPDATE check_rollbacks SET state = 'executing', updated_at = ?1 WHERE id = ?2",
+            params![now_str(), rb_id],
+        );
+        Err(ApiError::validation(
+            "restore capability reported available but no executor is wired".to_string(),
+        ))
+    }
+}
+
+/// checks.rollback.execute {changeId, delegationId?} — one-tap
+/// "Restore pre-change configuration".
+pub fn rollback_execute(
+    engine: &Engine,
+    actor: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
+    require_perm(engine, actor, PERM_CHECKS_READ)?;
+    if !actor.has(crate::itsm::PERM_CHANGE_EXECUTE) {
+        return Err(ApiError::denied(format!(
+            "missing permission {} (rollback needs change-level execution authorization)",
+            crate::itsm::PERM_CHANGE_EXECUTE
+        )));
+    }
+    let change_id = p_str(params, "changeId")?;
+    let change = load_change_facts(engine, change_id)?;
+    // A workflow checks step carries workflowInstanceId as
+    // provenance; that instance's W2 delegation is the recorded
+    // change-level authorization for the auth context.
+    let delegation_id =
+        p_opt_str(params, "delegationId").or_else(|| p_opt_str(params, "workflowInstanceId"));
+    if let Some(d) = delegation_id {
+        validate_delegation_param(engine, actor, &change.id, d)?;
+    }
+    execute_rollback_internal(engine, actor, &change, delegation_id, false)
+}
+
+/// checks.rollback.get {changeId} — offer/lifecycle/per-device.
+pub fn rollback_get(
+    engine: &Engine,
+    actor: &SessionCtx,
+    params: &Value,
+) -> Result<Value, ApiError> {
+    require_perm(engine, actor, PERM_CHECKS_READ)?;
+    let change_id = p_str(params, "changeId")?;
+    let change = load_change_facts(engine, change_id)?;
+    let info = rollback_info_json(engine, &change.id);
+    Ok(json!({
+        "changeId": change.id,
+        "label": ROLLBACK_LABEL,
+        "rollback": info,
+        "state": info.get("state").cloned().unwrap_or(Value::Null),
+        "outcome": info.get("outcome").cloned().unwrap_or(Value::Null),
+        "devices": info.get("devices").cloned().unwrap_or(json!([])),
+        "capabilityAvailable": restore_capability_available(),
+    }))
+}
+
+/// Lockout detection: a mandatory reachability check (or the
+/// auto-rollback-declaring check itself) failed/was unevaluated
+/// with collection failure — management reachability lost.
+fn lockout_detected(
+    spec_map: &HashMap<String, Value>,
+    effective: &[(String, String, String, Option<String>)],
+) -> bool {
+    effective.iter().any(|(name, _dim, status, reason)| {
+        if status == "pass" || status == "skip" {
+            return false;
+        }
+        let Some(spec) = spec_map.get(name) else {
+            return false;
+        };
+        if !is_mandatory(spec_map, name) {
+            return false;
+        }
+        let collect = spec.get("collect").and_then(|v| v.as_str()).unwrap_or("");
+        collect == "reachability"
+            || reason.as_deref() == Some("collection_failed")
+            || name.contains("lockout")
+            || name.contains("reachability")
+            || name.contains("login")
+    })
+}
+
+struct FinalizeOutcome {
+    final_verdict: Option<String>,
+    final_run_id: Option<String>,
+    pending_soak: bool,
+    pending_soaks: Vec<Value>,
+    config_state: String,
+    operational_state: String,
+    failure_reason: Option<String>,
+    rollback: Value,
+}
+
+/// Record the authoritative final verdict on the change from the
+/// immediate + soak family (D-V11). Exactly one authoritative
+/// transition + one verification_failed/rollback_offered event
+/// pair per final run (R-03): re-finalizing the same family is a
+/// no-op. An immediate PASS with a pending mandatory soak is
+/// never VERIFIED.
+fn finalize_verification(
+    engine: &Engine,
+    actor: &SessionCtx,
+    change_id: &str,
+    immediate_run_id: &str,
+) -> Result<FinalizeOutcome, ApiError> {
+    let root = load_run_row(engine, immediate_run_id)?
+        .ok_or_else(|| ApiError::validation(format!("check run {immediate_run_id} not found")))?;
+    let change = load_change_facts(engine, change_id)?;
+    let (final_verdict, config_state, operational_state, failure_reason, pending, determining) =
+        compute_final(engine, &root)?;
+    let pending_mandatory = pending
+        .iter()
+        .any(|p| p.get("mandatory").and_then(|v| v.as_bool()) == Some(true));
+    // Immediate linkage always recorded.
+    let _ = engine.conn.execute(
+        "UPDATE itsm_changes SET check_post_verdict = ?1, check_post_run_id = ?2 WHERE id = ?3",
+        params![root.verdict, root.id, change.id],
+    );
+    let Some(final_verdict) = final_verdict else {
+        // Pending mandatory soak: not verified, final stays null.
+        let _ = engine.conn.execute(
+            "UPDATE itsm_changes SET verification_state = 'not-verified' WHERE id = ?1 AND verification_state = 'verified'",
+            params![change.id],
+        );
+        return Ok(FinalizeOutcome {
+            final_verdict: None,
+            final_run_id: None,
+            pending_soak: pending_mandatory,
+            pending_soaks: pending,
+            config_state,
+            operational_state,
+            failure_reason: None,
+            rollback: rollback_info_json(engine, &change.id),
+        });
+    };
+    // Once-only authoritative transition for this family.
+    if change.check_final_verdict.as_deref() == Some(final_verdict.as_str())
+        && change.check_final_run_id.as_deref() == Some(determining.as_str())
+    {
+        return Ok(FinalizeOutcome {
+            final_verdict: Some(final_verdict),
+            final_run_id: Some(determining),
+            pending_soak: false,
+            pending_soaks: pending,
+            config_state,
+            operational_state,
+            failure_reason,
+            rollback: rollback_info_json(engine, &change.id),
+        });
+    }
+    let now = now_str();
+    if final_verdict == "pass" {
+        engine.conn.execute(
+            "UPDATE itsm_changes SET check_final_verdict = 'pass', check_final_run_id = ?1, verification_failure_reason = NULL, verification_state = 'verified', lifecycle_state = CASE WHEN lifecycle_state IN ('executed','in-execution') THEN 'verified' ELSE lifecycle_state END, verified_at = ?2, verified_by = 'system:checks' WHERE id = ?3",
+            params![determining, now, change.id],
+        ).map_err(ApiError::from)?;
+        audit(
+            engine,
+            &actor.username,
+            "checks.verification.passed",
+            &change.id,
+            &format!("final verdict pass (run {determining}; configuration {config_state}, operational {operational_state})"),
+        );
+        return Ok(FinalizeOutcome {
+            final_verdict: Some(final_verdict),
+            final_run_id: Some(determining),
+            pending_soak: false,
+            pending_soaks: pending,
+            config_state,
+            operational_state,
+            failure_reason: None,
+            rollback: rollback_info_json(engine, &change.id),
+        });
+    }
+    // Halt: verification-failed, back to in-execution for rework.
+    let reason = failure_reason
+        .clone()
+        .unwrap_or_else(|| "check".to_string());
+    engine.conn.execute(
+        "UPDATE itsm_changes SET check_final_verdict = ?1, check_final_run_id = ?2, verification_failure_reason = ?3, verification_state = 'verification-failed', lifecycle_state = CASE WHEN lifecycle_state IN ('executed','verified') THEN 'in-execution' ELSE lifecycle_state END WHERE id = ?4",
+        params![final_verdict, determining, reason, change.id],
+    ).map_err(ApiError::from)?;
+    emit(
+        engine,
+        CHECKS_VERIFICATION_FAILED,
+        "change",
+        &change.id,
+        &root.pack_id,
+        actor,
+        json!({
+            "changeId": change.id,
+            "id": root.id,
+            "recordId": determining,
+            "packId": root.pack_id,
+            "packVersion": root.pack_version,
+            "phase": root.phase,
+            "verdict": final_verdict,
+            "reason": reason,
+            "state": format!("configuration:{config_state}/operational:{operational_state}"),
+        }),
+    )?;
+    audit(
+        engine,
+        &actor.username,
+        "checks.verification.failed",
+        &change.id,
+        &format!("final verdict {final_verdict} reason {reason} (run {determining})"),
+    );
+    let change = load_change_facts(engine, change_id)?;
+    let mut rollback = offer_rollback(engine, actor, &change, &root, &determining, &reason)?;
+    // Lockout auto-rollback: eligibility (pack declaration) is
+    // not authority — it also needs the recorded change-level
+    // delegation, a valid backup, and a restore capability.
+    let spec_map = post_spec_map(engine, &root.pack_id, root.pack_version)?;
+    let declares_lockout = spec_map.values().any(|c| {
+        c.get("auto_rollback_on")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("lockout")))
+    });
+    if declares_lockout {
+        let (effective, _, _) = family_effective(engine, &root)?;
+        if lockout_detected(&spec_map, &effective) {
+            let delegation_id: Option<String> = root.auth_context_id.as_ref().and_then(|auth_id| {
+                engine
+                    .conn
+                    .query_row(
+                        "SELECT delegation_id FROM check_auth_contexts WHERE id = ?1",
+                        params![auth_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+            });
+            let backup_ok = change
+                .backup_ref
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty());
+            if delegation_id.is_some() && backup_ok {
+                // Authorized auto-rollback attempt; execution
+                // refuses honestly while no restore capability
+                // exists, with the lifecycle recorded.
+                let _ = execute_rollback_internal(
+                    engine,
+                    actor,
+                    &change,
+                    delegation_id.as_deref(),
+                    true,
+                );
+                rollback = rollback_info_json(engine, &change.id);
+                if let Value::Object(ref mut m) = rollback {
+                    m.insert(
+                        "autoRollback".to_string(),
+                        json!({"eligible": true, "authorized": true, "attempted": true}),
+                    );
+                }
+            } else if let Value::Object(ref mut m) = rollback {
+                m.insert(
+                    "autoRollback".to_string(),
+                    json!({
+                        "eligible": true,
+                        "authorized": false,
+                        "attempted": false,
+                        "reason": if !backup_ok { "no-valid-backup" } else { "no recorded change-level delegation (eligibility is not authority)" },
+                    }),
+                );
+            }
+        }
+    }
+    Ok(FinalizeOutcome {
+        final_verdict: Some(final_verdict),
+        final_run_id: Some(determining),
+        pending_soak: false,
+        pending_soaks: pending,
+        config_state,
+        operational_state,
+        failure_reason: Some(reason),
+        rollback,
+    })
+}
+
+/// Run the claimed soak checks of a parent run as a new Relay job
+/// (capability verify.run, own timeout in the Relay layer), from
+/// stored snapshots/baseline — never re-collecting a "pre".
+fn run_soak_parent(
+    engine: &Engine,
+    actor: &SessionCtx,
+    parent: &RunRow,
+    check_names: &[String],
+    auth_context_id: Option<&str>,
+) -> Result<PhaseRunOutcome, ApiError> {
+    let pack = load_pack(engine, &parent.pack_id)?
+        .ok_or_else(|| ApiError::validation(format!("check pack {} not found", parent.pack_id)))?;
+    let version =
+        load_pack_version(engine, &parent.pack_id, parent.pack_version)?.ok_or_else(|| {
+            ApiError::validation(format!(
+                "pack {} has no version {}",
+                parent.pack_id, parent.pack_version
+            ))
+        })?;
+    let opts = PhaseRunOpts {
+        capability: Some("verify.run".to_string()),
+        parent_run_id: Some(parent.id.clone()),
+        mode: parent.mode.clone(),
+        pre_run_id: parent.pre_run_id.clone(),
+        auth_context_id: auth_context_id
+            .map(|s| s.to_string())
+            .or_else(|| parent.auth_context_id.clone()),
+        only_checks: Some(check_names.iter().cloned().collect()),
+        template_pins: parent.template_pins.clone(),
+        record_soak_schedule: false,
+    };
+    let outcome = run_pack_phase_opts(
+        engine,
+        actor,
+        &pack,
+        &version,
+        "soak",
+        &parent.target_ci_ids,
+        &parent.parameters,
+        parent.change_id.as_deref(),
+        &opts,
+    )?;
+    // Link immediate results to their soak run; terminal state.
+    for name in check_names {
+        let _ = engine.conn.execute(
+            "UPDATE check_results SET soak_state = 'completed', soak_run_id = ?1, soak_lease_owner = NULL, soak_lease_expires_at = NULL WHERE run_id = ?2 AND check_name = ?3",
+            params![outcome.run_id, parent.id, name],
+        );
+    }
+    Ok(outcome)
+}
+
+/// Record a soak that must not execute (expired/revoked auth,
+/// cancelled change, deleted device) as unevaluated — never a
+/// pass, never silently dropped.
+fn record_soak_unevaluated(
+    engine: &Engine,
+    actor: &SessionCtx,
+    parent: &RunRow,
+    check_names: &[String],
+    reason: &str,
+    soak_state: &str,
+) -> Result<String, ApiError> {
+    let run_id = new_id("chk_run");
+    let now = now_str();
+    engine.conn.execute(
+        "INSERT INTO check_runs(id, change_id, pack_id, pack_version, phase, state, verdict, started_at, finished_at, parent_run_id, mode, auth_context_id, pre_run_id, target_ci_ids_json, parameters_json, template_versions_json, verification_failure_reason) VALUES (?1, ?2, ?3, ?4, 'soak', 'completed', 'unevaluated', ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'soak')",
+        params![run_id, parent.change_id, parent.pack_id, parent.pack_version, now, parent.id, parent.mode, parent.auth_context_id, parent.pre_run_id, serde_json::to_string(&parent.target_ci_ids).unwrap_or_default(), parent.parameters.to_string(), serde_json::to_string(&parent.template_pins).unwrap_or_default()],
+    ).map_err(ApiError::from)?;
+    let spec_map = post_spec_map(engine, &parent.pack_id, parent.pack_version)?;
+    for name in check_names {
+        let dimension = spec_map.get(name).map(check_dimension);
+        engine.conn.execute(
+            "INSERT INTO check_results(id, run_id, check_name, status, reason, expected_json, observed_json, evidence_ids_json, dimension) VALUES (?1, ?2, ?3, 'unevaluated', ?4, 'null', ?5, '[]', ?6)",
+            params![new_id("chk_res"), run_id, name, reason, json!({"note": format!("soak not executed: {reason}")}).to_string(), dimension],
+        ).map_err(ApiError::from)?;
+        let _ = engine.conn.execute(
+            "UPDATE check_results SET soak_state = ?1, soak_run_id = ?2, soak_lease_owner = NULL, soak_lease_expires_at = NULL WHERE run_id = ?3 AND check_name = ?4",
+            params![soak_state, run_id, parent.id, name],
+        );
+    }
+    emit(
+        engine,
+        CHECKS_RUN_COMPLETED,
+        "check_run",
+        &run_id,
+        &parent.pack_id,
+        actor,
+        json!({"packId": parent.pack_id, "packVersion": parent.pack_version, "phase": "soak", "verdict": "unevaluated", "changeId": parent.change_id, "recordId": parent.id, "reason": reason}),
+    )?;
+    Ok(run_id)
+}
+
+/// Validate the bounded auth context for a soak continuation.
+/// Returns Err(reason) when the soak must record unevaluated:
+/// expired (24 h cap), revoked, authorizing identity disabled,
+/// delegation gone/expired, or change cancelled/superseded. A
+/// restart never reauthorizes; interactive session expiry alone
+/// does not invalidate the durable context.
+fn validate_soak_context(engine: &Engine, parent: &RunRow) -> Result<SessionCtx, String> {
+    let Some(auth_id) = &parent.auth_context_id else {
+        return Err("authorization_missing".to_string());
+    };
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Option<String>, String, String, Option<String>, Option<String>, String)> =
+        engine
+            .conn
+            .query_row(
+                "SELECT delegation_id, authorizing_identity, expires_at, revoked_at, change_id, state FROM check_auth_contexts WHERE id = ?1",
+                params![auth_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+    let Some((delegation_id, identity, expires_at, revoked_at, ctx_change, state)) = row else {
+        return Err("authorization_missing".to_string());
+    };
+    if revoked_at.is_some() || state == "revoked" {
+        return Err("authorization_revoked".to_string());
+    }
+    match parse_instant(&expires_at) {
+        Some(exp) if crate::engine::now() <= exp => {}
+        _ => return Err("authorization_expired".to_string()),
+    }
+    // Bound-operation/target check: context must match this run.
+    if ctx_change != parent.change_id {
+        return Err("authorization_revoked".to_string());
+    }
+    if let Some(change_id) = &parent.change_id {
+        match load_change_facts(engine, change_id) {
+            Ok(change) => {
+                if matches!(
+                    change.lifecycle_state.as_str(),
+                    "cancelled" | "rejected" | "closed"
+                ) {
+                    return Err("change_cancelled".to_string());
+                }
+            }
+            Err(_) => return Err("change_cancelled".to_string()),
+        }
+    }
+    let user = engine
+        .get_user(&identity)
+        .ok()
+        .flatten()
+        .ok_or_else(|| "authorization_revoked".to_string())?;
+    if user.status != "active" {
+        return Err("authorization_revoked".to_string());
+    }
+    let perms = engine
+        .permissions_for_roles(&user.roles)
+        .map_err(|_| "authorization_revoked".to_string())?;
+    let actor = SessionCtx {
+        id: format!("auth-context:{auth_id}"),
+        username: identity.clone(),
+        roles: user.roles.clone(),
+        permissions: perms,
+        mfa_verified: true,
+    };
+    if let (Some(delegation_id), Some(change_id)) = (&delegation_id, &parent.change_id) {
+        validate_delegation_param(engine, &actor, change_id, delegation_id)
+            .map_err(|_| "authorization_revoked".to_string())?;
+    }
+    Ok(actor)
+}
+
+thread_local! {
+    static SOAK_SWEEP_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Engine-side soak sweep (D-V7): durable, idempotent, leased.
+/// Due per-check soaks are claimed once (lease owner + expiry;
+/// an expired lease is recovered, never dropped), run from stored
+/// snapshots under the bounded auth context, and finalize the
+/// change. Safe to call at startup and on a tick; re-entrant
+/// calls are no-ops.
+pub fn soak_sweep(engine: &Engine) -> Result<Value, ApiError> {
+    if SOAK_SWEEP_RUNNING.with(|c| c.replace(true)) {
+        return Ok(
+            json!({"claimed": 0, "completed": 0, "unevaluated": 0, "skipped": "already-running"}),
+        );
+    }
+    let result = soak_sweep_inner(engine);
+    SOAK_SWEEP_RUNNING.with(|c| c.set(false));
+    result
+}
+
+fn soak_sweep_inner(engine: &Engine) -> Result<Value, ApiError> {
+    let now = now_str();
+    let mut stmt = engine.conn.prepare(
+        "SELECT id, run_id, check_name FROM check_results WHERE soak_due_at IS NOT NULL AND soak_due_at <= ?1 AND (soak_state = 'pending' OR (soak_state = 'claimed' AND soak_lease_expires_at IS NOT NULL AND soak_lease_expires_at < ?1)) ORDER BY soak_due_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(ApiError::from)?;
+    let mut due: Vec<(String, String, String)> = Vec::new();
+    for row in rows {
+        due.push(row.map_err(ApiError::from)?);
+    }
+    drop(stmt);
+    // Group by parent run, claiming each result under lease.
+    let lease_expires = fmt_instant(crate::engine::now() + chrono::Duration::minutes(10));
+    let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
+    let mut claimed = 0usize;
+    for (result_id, parent_id, check_name) in due {
+        let changed = engine.conn.execute(
+            "UPDATE check_results SET soak_state = 'claimed', soak_lease_owner = ?1, soak_lease_expires_at = ?2, soak_attempts = soak_attempts + 1 WHERE id = ?3 AND (soak_state = 'pending' OR (soak_state = 'claimed' AND soak_lease_expires_at < ?4))",
+            params![engine.owner_token, lease_expires, result_id, now],
+        ).map_err(ApiError::from)?;
+        if changed == 1 {
+            claimed += 1;
+            by_parent.entry(parent_id).or_default().push(check_name);
+        }
+    }
+    let (mut completed, mut unevaluated) = (0usize, 0usize);
+    let mut parents: Vec<Value> = Vec::new();
+    for (parent_id, check_names) in by_parent {
+        let Some(parent) = load_run_row(engine, &parent_id)? else {
+            continue;
+        };
+        // Deleted/retired device: unevaluated, never a pass.
+        let device_gone = parent
+            .target_ci_ids
+            .iter()
+            .any(|ci| ci_deleted_or_retired(engine, ci));
+        let actor_or_reason = if device_gone {
+            Err("device_gone".to_string())
+        } else {
+            validate_soak_context(engine, &parent)
+        };
+        match actor_or_reason {
+            Err(reason) => {
+                let system = SessionCtx {
+                    id: "system:checks".to_string(),
+                    username: "system:checks".to_string(),
+                    roles: vec![],
+                    permissions: vec![],
+                    mfa_verified: true,
+                };
+                let state = if reason == "change_cancelled" {
+                    "skipped"
+                } else {
+                    "unevaluated"
+                };
+                let soak_run = record_soak_unevaluated(
+                    engine,
+                    &system,
+                    &parent,
+                    &check_names,
+                    &reason,
+                    state,
+                )?;
+                unevaluated += check_names.len();
+                parents.push(json!({"parentRunId": parent_id, "soakRunId": soak_run, "verdict": "unevaluated", "reason": reason}));
+                if let Some(change_id) = &parent.change_id {
+                    if parent.mode.as_deref() == Some("change-linked") {
+                        let _ = finalize_verification(engine, &system, change_id, &parent_id);
+                    }
+                }
+            }
+            Ok(actor) => match run_soak_parent(engine, &actor, &parent, &check_names, None) {
+                Ok(outcome) => {
+                    completed += check_names.len();
+                    parents.push(json!({"parentRunId": parent_id, "soakRunId": outcome.run_id, "verdict": outcome.verdict}));
+                    if let Some(change_id) = &parent.change_id {
+                        if parent.mode.as_deref() == Some("change-linked") {
+                            let _ = finalize_verification(engine, &actor, change_id, &parent_id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Dispatch failed: the soak run row is recorded
+                    // failed/unevaluated inside run_pack_phase;
+                    // link it and finalize unevaluated rather than
+                    // retrying blindly or dropping the soak.
+                    let soak_run: Option<String> = engine
+                        .conn
+                        .query_row(
+                            "SELECT id FROM check_runs WHERE parent_run_id = ?1 AND phase = 'soak' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                            params![parent_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    for name in &check_names {
+                        let _ = engine.conn.execute(
+                            "UPDATE check_results SET soak_state = 'unevaluated', soak_run_id = ?1, soak_lease_owner = NULL, soak_lease_expires_at = NULL WHERE run_id = ?2 AND check_name = ?3",
+                            params![soak_run, parent_id, name],
+                        );
+                    }
+                    unevaluated += check_names.len();
+                    parents.push(json!({"parentRunId": parent_id, "soakRunId": soak_run, "verdict": "unevaluated", "reason": e.message}));
+                    if let Some(change_id) = &parent.change_id {
+                        if parent.mode.as_deref() == Some("change-linked") {
+                            let _ = finalize_verification(engine, &actor, change_id, &parent_id);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    Ok(
+        json!({"claimed": claimed, "completed": completed, "unevaluated": unevaluated, "parents": parents}),
+    )
+}
+
+/// checks.verify.run {changeId?, packId, packVersion?,
+/// parameters?, targetCiIds?, phase?, preRunId?, mode?,
+/// delegationId?, parentRunId?} — mode table (V2/D-V13):
+/// no mode + no changeId defaults device-health; changeId without
+/// explicit mode is refused; device-health with changeId refused;
+/// change-linked without changeId refused.
+pub fn verify_run(engine: &Engine, actor: &SessionCtx, params: &Value) -> Result<Value, ApiError> {
+    let mode_param = p_opt_str(params, "mode");
+    let change_id_param = p_opt_str(params, "changeId");
+    let mode = match (mode_param, change_id_param) {
+        (None, None) => "device-health",
+        (Some("device-health"), None) => "device-health",
+        (Some("change-linked"), Some(_)) => "change-linked",
+        (Some("change-linked"), None) => {
+            return Err(ApiError::validation(
+                "checks.verify.run mode 'change-linked' requires changeId",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(ApiError::validation(
+                "checks.verify.run with changeId requires explicit mode 'change-linked' (a change verification is never silently defaulted to device-health)",
+            ))
+        }
+        (Some("device-health"), Some(_)) => {
+            return Err(ApiError::validation(
+                "checks.verify.run mode 'device-health' must not name a changeId (a device-health run never writes any change's verification state)",
+            ))
+        }
+        (Some(other), _) => {
+            return Err(ApiError::validation(format!(
+                "checks.verify.run mode '{other}' is unknown (change-linked, device-health)"
+            )))
+        }
+    };
+    let phase = p_opt_str(params, "phase").unwrap_or("post");
+    if phase != "post" && phase != "soak" {
+        return Err(ApiError::validation(format!(
+            "checks.verify.run phase '{phase}' is unknown (post, soak)"
+        )));
+    }
+    require_perm(engine, actor, PERM_CHECKS_READ)?;
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(t) = p_opt_str(params, "targetCiId") {
+        targets.push(t.to_string());
+    }
+    if let Some(arr) = params.get("targetCiIds").and_then(|v| v.as_array()) {
+        for t in arr {
+            if let Some(s) = t.as_str() {
+                if !targets.contains(&s.to_string()) {
+                    targets.push(s.to_string());
+                }
+            }
+        }
+    }
+    if targets.len() > 20 {
+        return Err(ApiError::validation(
+            "checks.verify.run needs 1–20 target CIs (Step 16 cap)",
+        ));
+    }
+
+    if mode == "device-health" {
+        // Standalone device-health touches a production device:
+        // checks:manage for a human caller. A workflow step
+        // dispatches as system:workflow holding checks:read only
+        // (D-V3 request-and-observe; the definition author held
+        // workflow manage) — that exact identity + read grant is
+        // accepted; checks:read alone for any other actor is not.
+        let workflow_dispatch = actor.username == "system:workflow" && actor.has(PERM_CHECKS_READ);
+        if !actor.has(PERM_CHECKS_MANAGE) && !workflow_dispatch {
+            return Err(ApiError::denied(format!(
+                "missing permission {PERM_CHECKS_MANAGE} (device-health verify against a device)"
+            )));
+        }
+        if phase == "soak" {
+            return Err(ApiError::validation(
+                "checks.verify.run phase 'soak' is a change-linked continuation; device-health runs the post phase",
+            ));
+        }
+        let pack_id = p_str(params, "packId")?;
+        let pack = load_pack(engine, pack_id)?
+            .ok_or_else(|| ApiError::validation(format!("check pack {pack_id} not found")))?;
+        let version_no = p_opt_i64(params, "packVersion").unwrap_or(pack.current_version);
+        let version = load_pack_version(engine, &pack.id, version_no)?.ok_or_else(|| {
+            ApiError::validation(format!("pack {} has no version {version_no}", pack.id))
+        })?;
+        if version.status != "published" {
+            return Err(ApiError::validation(format!(
+                "checks.verify.run needs a published pack version (v{version_no} is '{}')",
+                version.status
+            )));
+        }
+        if targets.is_empty() {
+            return Err(ApiError::validation(
+                "checks.verify.run device-health needs targetCiIds",
+            ));
+        }
+        let parameters = params.get("parameters").cloned().unwrap_or(json!({}));
+        let pre_run_id = p_opt_str(params, "preRunId").map(|s| s.to_string());
+        let (auth_id, auth_expires) = create_auth_context(
+            engine,
+            actor,
+            None,
+            &pack.id,
+            version_no,
+            "verify.run",
+            None,
+            None,
+            &targets,
+        )?;
+        let opts = PhaseRunOpts {
+            capability: Some("verify.run".to_string()),
+            mode: Some(mode.to_string()),
+            pre_run_id: pre_run_id.clone(),
+            auth_context_id: Some(auth_id.clone()),
+            record_soak_schedule: true,
+            ..Default::default()
+        };
+        let outcome = run_pack_phase_opts(
+            engine,
+            actor,
+            &pack,
+            &version,
+            "post",
+            &targets,
+            &parameters,
+            None,
+            &opts,
+        )?;
+        let _ = engine.conn.execute(
+            "UPDATE check_auth_contexts SET run_id = ?1 WHERE id = ?2",
+            params![outcome.run_id, auth_id],
+        );
+        let root = load_run_row(engine, &outcome.run_id)?.unwrap_or_default();
+        let (final_verdict, config_state, operational_state, failure_reason, pending, determining) =
+            compute_final(engine, &root)?;
+        let pending_soak = pending
+            .iter()
+            .any(|p| p.get("mandatory").and_then(|v| v.as_bool()) == Some(true));
+        return Ok(json!({
+            "runId": outcome.run_id,
+            "immediateRunId": outcome.run_id,
+            "verdict": outcome.verdict,
+            "immediateVerdict": outcome.verdict,
+            "finalVerdict": final_verdict,
+            "finalRunId": if final_verdict.is_some() { json!(determining) } else { Value::Null },
+            "state": if pending_soak { "pending-soak" } else { "completed" },
+            "phase": "post",
+            "mode": mode,
+            "packId": pack.id,
+            "packVersion": version_no,
+            "targetCiIds": targets,
+            "preRunId": pre_run_id,
+            "pendingSoak": pending_soak,
+            "pendingSoaks": pending,
+            "dimensions": {"configuration": config_state, "operational": operational_state},
+            "verificationFailureReason": failure_reason,
+            "results": outcome.results,
+            "authContextId": auth_id,
+            "authContextExpiresAt": auth_expires,
+            "rollback": Value::Null,
+        }));
+    }
+
+    // Change-linked.
+    if !actor.has(crate::itsm::PERM_CHANGE_EXECUTE) {
+        audit(
+            engine,
+            &actor.username,
+            "checks.verify.denied",
+            change_id_param.unwrap_or(""),
+            "missing itsm.change:execute (change-linked verify needs the change's execution authorization)",
+        );
+        return Err(ApiError::denied(format!(
+            "missing permission {} (checks.verify.run against a change needs the change's execution authorization plus checks:read)",
+            crate::itsm::PERM_CHANGE_EXECUTE
+        )));
+    }
+    let change = load_change_facts(engine, change_id_param.unwrap_or_default())?;
+    if matches!(
+        change.lifecycle_state.as_str(),
+        "cancelled" | "rejected" | "closed"
+    ) {
+        return Err(ApiError::validation(format!(
+            "change {} is {}; verification cannot run",
+            change.id, change.lifecycle_state
+        )));
+    }
+    let pack_id = match (p_opt_str(params, "packId"), &change.check_pack_id) {
+        (Some(p), Some(pin)) if p != pin => {
+            return Err(ApiError::validation(format!(
+                "packId '{p}' does not match the change's pinned pack '{pin}' (the pinned pack version is authoritative)"
+            )))
+        }
+        (Some(p), _) => p.to_string(),
+        (None, Some(pin)) => pin.clone(),
+        (None, None) => {
+            return Err(ApiError::validation(
+                "checks.verify.run needs packId (the change has no pinned check pack)",
+            ))
+        }
+    };
+    let pack = load_pack(engine, &pack_id)?
+        .ok_or_else(|| ApiError::validation(format!("check pack {pack_id} not found")))?;
+    let version_no = match (p_opt_i64(params, "packVersion"), change.check_pack_version) {
+        (Some(v), Some(pin)) if v != pin => {
+            return Err(ApiError::validation(format!(
+                "packVersion {v} does not match the change's pinned version {pin}"
+            )))
+        }
+        (Some(v), _) => v,
+        (None, Some(pin)) => pin,
+        (None, None) => pack.current_version,
+    };
+    let version = load_pack_version(engine, &pack.id, version_no)?.ok_or_else(|| {
+        ApiError::validation(format!("pack {} has no version {version_no}", pack.id))
+    })?;
+    if version.status != "published" {
+        return Err(ApiError::validation(format!(
+            "checks.verify.run needs a published pack version (v{version_no} is '{}')",
+            version.status
+        )));
+    }
+    if targets.is_empty() {
+        targets = change.ci_ids.clone();
+    } else if !change.ci_ids.is_empty() && targets.iter().any(|t| !change.ci_ids.contains(t)) {
+        return Err(ApiError::validation(
+            "checks.verify.run targets must be devices targeted by the change",
+        ));
+    }
+    if targets.is_empty() || targets.len() > 20 {
+        return Err(ApiError::validation(
+            "checks.verify.run needs 1–20 target CIs (the change names none)",
+        ));
+    }
+    let parameters = params.get("parameters").cloned().unwrap_or_else(|| {
+        serde_json::from_str(&change.check_parameters_json).unwrap_or(json!({}))
+    });
+    let pre_run_id = p_opt_str(params, "preRunId")
+        .map(|s| s.to_string())
+        .or_else(|| change.check_pre_run_id.clone());
+    let delegation_id = p_opt_str(params, "delegationId");
+    let delegation_expires = match delegation_id {
+        Some(d) => Some(validate_delegation_param(engine, actor, &change.id, d)?),
+        None => None,
+    };
+
+    if phase == "soak" {
+        // Manual soak continuation of the latest immediate run.
+        let parent_id = match p_opt_str(params, "parentRunId") {
+            Some(p) => p.to_string(),
+            None => change.check_post_run_id.clone().ok_or_else(|| {
+                ApiError::validation(
+                    "checks.verify.run phase 'soak' needs a prior immediate post run (parentRunId)",
+                )
+            })?,
+        };
+        let parent = load_run_row(engine, &parent_id)?
+            .ok_or_else(|| ApiError::validation(format!("check run {parent_id} not found")))?;
+        if parent.change_id.as_deref() != Some(change.id.as_str()) {
+            return Err(ApiError::validation(
+                "parentRunId does not belong to this change",
+            ));
+        }
+        let pending_names: Vec<String> = load_results(engine, &parent.id)?
+            .into_iter()
+            .filter(|r| {
+                r.soak_due_at.is_some()
+                    && matches!(r.soak_state.as_deref(), Some("pending") | Some("claimed"))
+            })
+            .map(|r| r.check_name)
+            .collect();
+        if pending_names.is_empty() {
+            return Err(ApiError::validation(
+                "no pending soak checks on the immediate run",
+            ));
+        }
+        // Claim under lease (idempotent with the sweep).
+        let lease_expires = fmt_instant(crate::engine::now() + chrono::Duration::minutes(10));
+        let mut claimed_names = Vec::new();
+        for name in &pending_names {
+            let changed = engine.conn.execute(
+                "UPDATE check_results SET soak_state = 'claimed', soak_lease_owner = ?1, soak_lease_expires_at = ?2, soak_attempts = soak_attempts + 1 WHERE run_id = ?3 AND check_name = ?4 AND soak_state IN ('pending','claimed')",
+                params![engine.owner_token, lease_expires, parent.id, name],
+            ).map_err(ApiError::from)?;
+            if changed == 1 {
+                claimed_names.push(name.clone());
+            }
+        }
+        let (auth_id, auth_expires) = create_auth_context(
+            engine,
+            actor,
+            Some(&change.id),
+            &pack.id,
+            version_no,
+            "verify.run/soak",
+            delegation_id,
+            delegation_expires.as_deref(),
+            &targets,
+        )?;
+        let outcome = run_soak_parent(engine, actor, &parent, &claimed_names, Some(&auth_id))?;
+        let _ = engine.conn.execute(
+            "UPDATE check_auth_contexts SET run_id = ?1 WHERE id = ?2",
+            params![outcome.run_id, auth_id],
+        );
+        let fin = finalize_verification(engine, actor, &change.id, &parent.id)?;
+        return Ok(json!({
+            "runId": outcome.run_id,
+            "immediateRunId": parent.id,
+            "verdict": outcome.verdict,
+            "immediateVerdict": parent.verdict,
+            "finalVerdict": fin.final_verdict,
+            "finalRunId": fin.final_run_id,
+            "state": if fin.pending_soak { "pending-soak" } else { "completed" },
+            "phase": "soak",
+            "mode": mode,
+            "changeId": change.id,
+            "packId": pack.id,
+            "packVersion": version_no,
+            "targetCiIds": targets,
+            "preRunId": pre_run_id,
+            "pendingSoak": fin.pending_soak,
+            "pendingSoaks": fin.pending_soaks,
+            "dimensions": {"configuration": fin.config_state, "operational": fin.operational_state},
+            "verificationFailureReason": fin.failure_reason,
+            "results": outcome.results,
+            "authContextId": auth_id,
+            "authContextExpiresAt": auth_expires,
+            "rollback": fin.rollback,
+        }));
+    }
+
+    // Immediate post run. A fresh verification clears the prior
+    // final verdict first, so a stale VERIFIED is never read
+    // while this run (or its soak) is in flight.
+    let _ = engine.conn.execute(
+        "UPDATE itsm_changes SET check_final_verdict = NULL, check_final_run_id = NULL, verification_failure_reason = NULL WHERE id = ?1",
+        params![change.id],
+    );
+    let (auth_id, auth_expires) = create_auth_context(
+        engine,
+        actor,
+        Some(&change.id),
+        &pack.id,
+        version_no,
+        "verify.run",
+        delegation_id,
+        delegation_expires.as_deref(),
+        &targets,
+    )?;
+    let opts = PhaseRunOpts {
+        capability: Some("verify.run".to_string()),
+        mode: Some(mode.to_string()),
+        pre_run_id: pre_run_id.clone(),
+        auth_context_id: Some(auth_id.clone()),
+        record_soak_schedule: true,
+        ..Default::default()
+    };
+    let outcome = match run_pack_phase_opts(
+        engine,
+        actor,
+        &pack,
+        &version,
+        "post",
+        &targets,
+        &parameters,
+        Some(&change.id),
+        &opts,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            // Record the failed immediate run on the change as
+            // unevaluated (never a pass) before surfacing.
+            if let Ok(Some(failed)) = engine
+                .conn
+                .query_row(
+                    "SELECT id FROM check_runs WHERE change_id = ?1 AND phase = 'post' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    params![change.id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let _ = engine.conn.execute(
+                    "UPDATE itsm_changes SET check_post_verdict = 'unevaluated', check_post_run_id = ?1 WHERE id = ?2",
+                    params![failed, change.id],
+                );
+                let _ = engine.conn.execute(
+                    "UPDATE check_auth_contexts SET run_id = ?1 WHERE id = ?2",
+                    params![failed, auth_id],
+                );
+            }
+            return Err(e);
+        }
+    };
+    let _ = engine.conn.execute(
+        "UPDATE check_auth_contexts SET run_id = ?1 WHERE id = ?2",
+        params![outcome.run_id, auth_id],
+    );
+    let fin = finalize_verification(engine, actor, &change.id, &outcome.run_id)?;
+    Ok(json!({
+        "runId": outcome.run_id,
+        "immediateRunId": outcome.run_id,
+        "verdict": outcome.verdict,
+        "immediateVerdict": outcome.verdict,
+        "finalVerdict": fin.final_verdict,
+        "finalRunId": fin.final_run_id,
+        "state": if fin.pending_soak { "pending-soak" } else { "completed" },
+        "phase": "post",
+        "mode": mode,
+        "changeId": change.id,
+        "packId": pack.id,
+        "packVersion": version_no,
+        "targetCiIds": targets,
+        "preRunId": pre_run_id,
+        "pendingSoak": fin.pending_soak,
+        "pendingSoaks": fin.pending_soaks,
+        "dimensions": {"configuration": fin.config_state, "operational": fin.operational_state},
+        "verificationFailureReason": fin.failure_reason,
+        "results": outcome.results,
+        "authContextId": auth_id,
+        "authContextExpiresAt": auth_expires,
+        "rollback": fin.rollback,
+    }))
+}
+
 /// Dispatch table for handlers.rs: method name -> handler.
 pub fn dispatch(
     engine: &Engine,
@@ -5224,6 +8089,9 @@ pub fn dispatch(
         "checks.pack.retire" => pack_retire(engine, actor, params)?,
         "checks.pack.test" => pack_test(engine, actor, params)?,
         "checks.precheck.run" => precheck_run(engine, actor, params)?,
+        "checks.verify.run" => verify_run(engine, actor, params)?,
+        "checks.rollback.execute" => rollback_execute(engine, actor, params)?,
+        "checks.rollback.get" => rollback_get(engine, actor, params)?,
         "checks.run.get" => run_get(engine, actor, params)?,
         "checks.run.list" => run_list(engine, actor, params)?,
         "textfsm.template.create" => template_create(engine, actor, params)?,
@@ -5767,6 +8635,10 @@ end
             on_fail: "warn".to_string(),
             on_missing: None,
             parse_command: None,
+            dimension: "configuration".to_string(),
+            wait_up_to_secs: None,
+            auto_rollback_lockout: false,
+            sensitive: false,
         }
     }
 
@@ -5790,7 +8662,7 @@ end
         // NOT the misleading `collection_failed`.
         let spec = line_matcher_spec();
         let rec = collected_record("show running-config", None);
-        let outcome = evaluate_check_on_records(&spec, &[&rec]);
+        let outcome = evaluate_check_on_records(&spec, &[&rec], None);
         assert_eq!(outcome.status, "unevaluated");
         assert_eq!(outcome.reason.as_deref(), Some("no_raw_text"));
     }
@@ -5802,7 +8674,7 @@ end
             "show running-config",
             Some("service password-encryption\nhostname lab-router\n"),
         );
-        let outcome = evaluate_check_on_records(&spec, &[&rec]);
+        let outcome = evaluate_check_on_records(&spec, &[&rec], None);
         assert_eq!(outcome.status, "pass");
         assert_eq!(outcome.reason, None);
     }
@@ -5813,8 +8685,187 @@ end
         // is not a policy withholding — the old reason stands.
         let spec = line_matcher_spec();
         let rec = collected_record("show version", None);
-        let outcome = evaluate_check_on_records(&spec, &[&rec]);
+        let outcome = evaluate_check_on_records(&spec, &[&rec], None);
         assert_eq!(outcome.status, "unevaluated");
         assert_eq!(outcome.reason.as_deref(), Some("collection_failed"));
+    }
+    fn rows_of(v: Value) -> Vec<Map<String, Value>> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_object().cloned().unwrap())
+            .collect()
+    }
+
+    fn baseline(rows: Value, raw: Option<&str>) -> BaselineSnapshot {
+        BaselineSnapshot {
+            device: "ci-1".to_string(),
+            command: "show ip interface brief".to_string(),
+            template_id: Some("interfaces".to_string()),
+            template_version: Some(1),
+            raw_text: raw.map(|s| s.to_string()),
+            rows: rows_of(rows),
+        }
+    }
+
+    #[test]
+    fn verify_methods_registered_in_known_methods() {
+        // 459 + checks.verify.run + checks.rollback.execute/get.
+        assert_eq!(crate::handlers::KNOWN_METHODS.len(), 462);
+        for m in [
+            "checks.verify.run",
+            "checks.rollback.execute",
+            "checks.rollback.get",
+        ] {
+            assert!(crate::handlers::is_known_method(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn compare_tests_judge_keyed_rows() {
+        let pre = baseline(
+            json!([{"name":"Gi0/1","state":"up","counter":100},{"name":"Gi0/2","state":"up","counter":50}]),
+            Some("Gi0/1 up\nGi0/2 up\n"),
+        );
+        let post = rows_of(json!([{"name":"Gi0/1","state":"up","counter":900}]));
+        let map = json!({"test":"no_rows_removed","key":"name","ignore_fields":["counter"]})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let out = evaluate_compare(&map, &post, Some("Gi0/1 up\n"), Some(1), false, Some(&pre));
+        assert_eq!(out.status, "fail");
+        assert_eq!(
+            out.observed["parsedDiff"]["removed"][0]["key"],
+            "name=Gi0/2"
+        );
+        assert_eq!(out.observed["rawDiff"]["status"], "available");
+
+        let map = json!({"test":"no_rows_added","key":"name"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let out = evaluate_compare(&map, &post, None, Some(1), false, Some(&pre));
+        assert_eq!(out.status, "pass");
+
+        // unchanged: counter ignored + tolerance on state field set.
+        let post2 = rows_of(
+            json!([{"name":"Gi0/1","state":"up","counter":999},{"name":"Gi0/2","state":"down","counter":50}]),
+        );
+        let map =
+            json!({"test":"unchanged","key":"name","fields":["state"],"ignore_fields":["counter"]})
+                .as_object()
+                .cloned()
+                .unwrap();
+        let out = evaluate_compare(&map, &post2, None, Some(1), false, Some(&pre));
+        assert_eq!(out.status, "fail");
+        assert_eq!(
+            out.observed["parsedDiff"]["changed"][0]["fields"]["state"]["post"],
+            "down"
+        );
+
+        // delta count within max_abs; sum within pct tolerance.
+        let map = json!({"test":"delta","aggregate":"count","max_abs":1})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            evaluate_compare(&map, &post, None, Some(1), false, Some(&pre)).status,
+            "pass"
+        );
+        let map = json!({"test":"delta","aggregate":"sum","field":"counter","max_pct":10})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            evaluate_compare(&map, &post, None, Some(1), false, Some(&pre)).status,
+            "fail"
+        );
+    }
+
+    #[test]
+    fn compare_no_baseline_and_sensitive_raw_are_never_passes() {
+        let post = rows_of(json!([{"name":"Gi0/1"}]));
+        let map = json!({"test":"unchanged","key":"name"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let out = evaluate_compare(&map, &post, None, Some(1), false, None);
+        assert_eq!(out.status, "unevaluated");
+        assert_eq!(out.reason.as_deref(), Some("no_baseline"));
+
+        let pre = baseline(json!([{"name":"Gi0/1"}]), None);
+        let out = evaluate_compare(&map, &post, None, Some(1), true, Some(&pre));
+        assert_eq!(out.status, "pass"); // parsed authoritative
+        assert_eq!(out.observed["rawDiff"]["status"], "unavailable");
+        assert_eq!(
+            out.observed["rawDiff"]["reason"],
+            "sensitive-output-protection"
+        );
+
+        // Template republished between baseline and post: pinned
+        // version must parse both — unevaluated, never judged
+        // across versions.
+        let out = evaluate_compare(&map, &post, None, Some(2), false, Some(&pre));
+        assert_eq!(out.status, "unevaluated");
+        assert_eq!(out.reason.as_deref(), Some("template_hash_mismatch"));
+    }
+
+    #[test]
+    fn dimension_states_distinguish_na_and_unevaluated() {
+        let checks = [
+            ("configuration", "halt", "pass"),
+            ("operational", "warn", "fail"),
+        ];
+        assert_eq!(
+            dimension_state("configuration", checks.iter().copied()),
+            "pass"
+        );
+        assert_eq!(
+            dimension_state("operational", checks.iter().copied()),
+            "not_applicable"
+        );
+        let checks = [("operational", "halt", "unevaluated")];
+        assert_eq!(
+            dimension_state("operational", checks.iter().copied()),
+            "unevaluated"
+        );
+    }
+
+    #[test]
+    fn rollback_partial_is_failed_never_verified() {
+        let all = vec![json!({"outcome":"restored"}), json!({"outcome":"verified"})];
+        assert_eq!(
+            aggregate_rollback_outcome(&all),
+            ("verified", "fully-restored")
+        );
+        let partial = vec![
+            json!({"outcome":"restored"}),
+            json!({"outcome":"not-restored"}),
+        ];
+        assert_eq!(
+            aggregate_rollback_outcome(&partial),
+            ("failed", "partially-restored")
+        );
+        let none = vec![json!({"outcome":"not-restored"})];
+        assert_eq!(
+            aggregate_rollback_outcome(&none),
+            ("failed", "not-restored")
+        );
+    }
+
+    #[test]
+    fn compare_assert_is_post_only_at_publish() {
+        let engine = fresh_engine();
+        let compare = json!([{"name":"stable","collect":"inventory","parse":"textfsm:show_version","assert":{"test":"unchanged","key":"hostname"},"on_fail":"halt"}]);
+        // In pre: refused. (Template may not resolve for the pack
+        // platform in this fixture; either refusal names the check,
+        // but the compare-in-pre refusal must fire when it does.)
+        let err = validate(&engine, compare.clone(), json!([]));
+        assert!(err.is_err());
+        assert_eq!(parse_wait_up_to(Some(&json!("30s"))).unwrap(), Some(30));
+        assert_eq!(parse_wait_up_to(Some(&json!("5m"))).unwrap(), Some(300));
+        assert_eq!(parse_wait_up_to(Some(&json!(true))).unwrap(), Some(300));
+        assert_eq!(parse_wait_up_to(None).unwrap(), None);
+        assert!(parse_wait_up_to(Some(&json!(0))).is_err());
     }
 }

@@ -4840,3 +4840,27 @@ Things this file could not document from the code, and why. Nothing here is gues
 > Permissions **56** (54 + `vault:admin`, `vault:use`, Admin only).
 > Event registry **436** (430 + 6 `molecule.security.*` vault events).
 > See `docs/vault-runbook.md`.
+
+> Verify-loop amendment (2026-12-07, issue #1): migration **v30**
+> (v23 stays reserved for issue #9) — `itsm_changes` gains
+> `check_post_verdict/run_id`, `check_final_verdict/run_id`,
+> `verification_failure_reason`, and rollback lifecycle fields
+> (`rollback_lifecycle_state`, offered/authorized/executed/
+> verified timestamps, `rollback_delegation_id`,
+> `rollback_outcome`, `rollback_targets_json`,
+> `rollback_per_device_json`, `rollback_verification_run_id`);
+> `check_runs` gains `parent_run_id`, `template_versions_json`,
+> `mode`, `config_dimension_state`,
+> `operational_dimension_state`, `auth_context_id`, `pre_run_id`,
+> `target_ci_ids_json`, `parameters_json`,
+> `verification_failure_reason`; `check_results` gains
+> `soak_due_at`, `soak_run_id`, `dimension`, `soak_state`,
+> `soak_lease_owner/expires_at`, `soak_attempts`. New tables:
+> `check_auth_contexts` (bounded 24 h authorization),
+> `check_rollbacks` (monolithic restore record, per-device
+> outcomes), `workflow_check_attachments` (#22 index; workflow
+> definition version authoritative). No new permission, no new
+> event types (registry stays **436**). Migration v30 also seeds
+> workflow catalogue **v4** (derived from v3, historical rows
+> kept): 15 actions incl. `checks.precheck.run` /
+> `checks.verify.run`, `relayCapabilities` incl. `verify.run`.

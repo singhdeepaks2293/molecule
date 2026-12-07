@@ -4921,7 +4921,7 @@ pub(crate) fn users_with_permission(engine: &Engine, perm: &str) -> Result<Vec<S
     Ok(out)
 }
 
-const CHANGE_COLS: &str = "id, number, version, title, description, change_type, origin, template_id, template_version, requester_id, lifecycle_state, approval_state, execution_state, verification_state, rollback_state, risk_level, risk_assessment, impact_assessment, implementation_plan, verification_plan, backout_plan, backout_not_applicable, backout_not_applicable_reason, configuration_item_ids_json, no_ci, no_ci_reason, scheduled_start, scheduled_end, window_timezone, unscheduled, executed_at, executed_by, verified_at, verified_by, approval_policy_json, approval_instance_id, conflict_checked_at, dry_run_result_json, backup_ref, policy_violation_json, cancelled_reason, closed_reason, closure_notes, failure_kind, failure_note, linked_incident_ids_json, linked_problem_ids_json, linked_request_ids_json, deviation_from_template, source, external_id, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by, check_pack_id, check_pack_version, check_parameters_json, check_baseline_snapshot_id, check_pre_verdict, check_pre_run_id";
+const CHANGE_COLS: &str = "id, number, version, title, description, change_type, origin, template_id, template_version, requester_id, lifecycle_state, approval_state, execution_state, verification_state, rollback_state, risk_level, risk_assessment, impact_assessment, implementation_plan, verification_plan, backout_plan, backout_not_applicable, backout_not_applicable_reason, configuration_item_ids_json, no_ci, no_ci_reason, scheduled_start, scheduled_end, window_timezone, unscheduled, executed_at, executed_by, verified_at, verified_by, approval_policy_json, approval_instance_id, conflict_checked_at, dry_run_result_json, backup_ref, policy_violation_json, cancelled_reason, closed_reason, closure_notes, failure_kind, failure_note, linked_incident_ids_json, linked_problem_ids_json, linked_request_ids_json, deviation_from_template, source, external_id, origin_system, origin_instance, ownership, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by, check_pack_id, check_pack_version, check_parameters_json, check_baseline_snapshot_id, check_pre_verdict, check_pre_run_id, check_post_verdict, check_post_run_id, check_final_verdict, check_final_run_id, verification_failure_reason, rollback_lifecycle_state, rollback_offered_at, rollback_authorized_by, rollback_authorized_at, rollback_delegation_id, rollback_executed_at, rollback_verified_at, rollback_outcome, rollback_targets_json, rollback_per_device_json, rollback_verification_run_id";
 
 #[derive(Debug, Clone)]
 pub struct ChangeRow {
@@ -4995,6 +4995,25 @@ pub struct ChangeRow {
     pub check_baseline_snapshot_id: Option<String>,
     pub check_pre_verdict: Option<String>,
     pub check_pre_run_id: Option<String>,
+    // Verification loop (#1, migration v30): immediate post run,
+    // authoritative final verdict, structured failure reason, and
+    // the rollback ("Restore pre-change configuration") lifecycle.
+    pub check_post_verdict: Option<String>,
+    pub check_post_run_id: Option<String>,
+    pub check_final_verdict: Option<String>,
+    pub check_final_run_id: Option<String>,
+    pub verification_failure_reason: Option<String>,
+    pub rollback_lifecycle_state: Option<String>,
+    pub rollback_offered_at: Option<String>,
+    pub rollback_authorized_by: Option<String>,
+    pub rollback_authorized_at: Option<String>,
+    pub rollback_delegation_id: Option<String>,
+    pub rollback_executed_at: Option<String>,
+    pub rollback_verified_at: Option<String>,
+    pub rollback_outcome: Option<String>,
+    pub rollback_targets_json: String,
+    pub rollback_per_device_json: String,
+    pub rollback_verification_run_id: Option<String>,
 }
 
 impl ChangeRow {
@@ -5066,6 +5085,22 @@ impl ChangeRow {
             check_baseline_snapshot_id: r.get(63)?,
             check_pre_verdict: r.get(64)?,
             check_pre_run_id: r.get(65)?,
+            check_post_verdict: r.get(66)?,
+            check_post_run_id: r.get(67)?,
+            check_final_verdict: r.get(68)?,
+            check_final_run_id: r.get(69)?,
+            verification_failure_reason: r.get(70)?,
+            rollback_lifecycle_state: r.get(71)?,
+            rollback_offered_at: r.get(72)?,
+            rollback_authorized_by: r.get(73)?,
+            rollback_authorized_at: r.get(74)?,
+            rollback_delegation_id: r.get(75)?,
+            rollback_executed_at: r.get(76)?,
+            rollback_verified_at: r.get(77)?,
+            rollback_outcome: r.get(78)?,
+            rollback_targets_json: r.get(79)?,
+            rollback_per_device_json: r.get(80)?,
+            rollback_verification_run_id: r.get(81)?,
         })
     }
 
@@ -5580,6 +5615,40 @@ fn change_json(engine: &Engine, row: &ChangeRow) -> Result<Value, ApiError> {
     );
     put("checkPreVerdict", json!(row.check_pre_verdict));
     put("checkPreRunId", json!(row.check_pre_run_id));
+    // Verification loop (#1): immediate post verdict is NOT the
+    // final verdict while a required soak pends (D-V11).
+    put("checkPostVerdict", json!(row.check_post_verdict));
+    put("checkPostRunId", json!(row.check_post_run_id));
+    put("checkFinalVerdict", json!(row.check_final_verdict));
+    put("checkFinalRunId", json!(row.check_final_run_id));
+    put(
+        "verificationFailureReason",
+        json!(row.verification_failure_reason),
+    );
+    put(
+        "rollbackLifecycleState",
+        json!(row.rollback_lifecycle_state),
+    );
+    put("rollbackLabel", json!("Restore pre-change configuration"));
+    put("rollbackOfferedAt", json!(row.rollback_offered_at));
+    put("rollbackAuthorizedBy", json!(row.rollback_authorized_by));
+    put("rollbackAuthorizedAt", json!(row.rollback_authorized_at));
+    put("rollbackDelegationId", json!(row.rollback_delegation_id));
+    put("rollbackExecutedAt", json!(row.rollback_executed_at));
+    put("rollbackVerifiedAt", json!(row.rollback_verified_at));
+    put("rollbackOutcome", json!(row.rollback_outcome));
+    put(
+        "rollbackTargets",
+        serde_json::from_str::<Value>(&row.rollback_targets_json).unwrap_or(json!([])),
+    );
+    put(
+        "rollbackPerDevice",
+        serde_json::from_str::<Value>(&row.rollback_per_device_json).unwrap_or(json!([])),
+    );
+    put(
+        "rollbackVerificationRunId",
+        json!(row.rollback_verification_run_id),
+    );
     put("steps", json!(steps));
     put("checks", json!(checks));
     put("links", json!(links));

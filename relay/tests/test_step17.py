@@ -117,10 +117,10 @@ def test_eos_device_type_mapping():
 
 def test_eos_capability_and_command_tables():
     assert CAPABILITIES_BY_PLATFORM["eos"] == {
-        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run",
+        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run",
     }
     assert CAPABILITIES_BY_PLATFORM["ios-xe"] == {
-        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run",
+        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run",
     }
     assert COMMANDS["eos"] == {
         "inventory.collect": ["show version", "show inventory", "show ip interface brief"],

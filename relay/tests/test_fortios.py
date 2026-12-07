@@ -446,7 +446,7 @@ def test_fortios_capability_matrix_and_experimental():
     assert DEVICE_TYPE_BY_PLATFORM["fortios"] == "fortinet"
     assert "fortios" in EXPERIMENTAL_PLATFORMS
     assert CAPABILITIES_BY_PLATFORM["fortios"] == {
-        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run",
+        "inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run",
     }
     assert COMMANDS["fortios"] == {
         "inventory.collect": ["get system status", "get system interface"],

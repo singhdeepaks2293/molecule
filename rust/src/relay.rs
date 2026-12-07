@@ -97,6 +97,10 @@ pub const READ_ONLY_CAPABILITIES: &[&str] = &[
     "config.fetch",
     "config.backup",
     "precheck.run",
+    // Verify loop (#1, D-V4): post-phase collect + parse, same
+    // read-only envelope/delegation/limits as `precheck.run`; the
+    // compare/verdict judgement stays engine-side (checks.rs).
+    "verify.run",
 ];
 
 /// Worker capability advertisement (issue #17, plan §5.2 + review
@@ -132,6 +136,7 @@ pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
     "config.backup",
     "config.diff",
     "precheck.run",
+    "verify.run",
 ];
 pub const MAX_ADVERTISEMENT_BYTES: usize = 4096;
 
@@ -2815,10 +2820,17 @@ pub(crate) struct SubmitRequest {
     /// `planRef` (non-null; the worker rejects a null planRef for
     /// `precheck.run` with `plan-required`).
     pub(crate) plan_ref: Option<String>,
-    /// Step 17: the precheck envelope extras — `checks[]`
-    /// (parameters already substituted), `templates[]` and
-    /// `parameters: {}`. Only for `precheck.run`.
+    /// Step 17 / verify loop: the check-run envelope extras —
+    /// `checks[]` (parameters already substituted), `templates[]`
+    /// and `parameters: {}`. Only for `precheck.run` / `verify.run`.
     pub(crate) precheck: Option<Value>,
+    /// Verify loop V6: request worker `parseDebug` excerpts in the
+    /// job message. Test Lab only — the checks engine sets this
+    /// solely for `checks.pack.test` (phase `test`, capability
+    /// `precheck.run`); `submit_job_inner` refuses it for every
+    /// other capability so a production pre/post run can never
+    /// carry debug excerpts.
+    pub(crate) parse_debug: bool,
 }
 
 /// Validate the change side of a direct `relay.job.submit` (no
@@ -3063,6 +3075,7 @@ fn worker_relay_group() -> String {
         .unwrap_or_else(|| "rg-lab".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_job_message(
     job: &JobRow,
     target: &ResolvedTarget,
@@ -3070,6 +3083,7 @@ fn build_job_message(
     evidence_dir: &str,
     plan_ref: Option<&str>,
     precheck: Option<&Value>,
+    parse_debug: bool,
     dispatch_id: &str,
 ) -> String {
     let mut envelope = json!({
@@ -3142,6 +3156,12 @@ fn build_job_message(
         if let Some(parameters) = pre.get("parameters") {
             msg["parameters"] = parameters.clone();
         }
+    }
+    // V6: explicit boolean, present only when requested (Test Lab
+    // `checks.pack.test`); absent — never `false`-by-default
+    // ambiguity — on every production precheck/verify job.
+    if parse_debug {
+        msg["parseDebug"] = json!(true);
     }
     msg.to_string()
 }
@@ -3237,22 +3257,33 @@ fn signal_workflow_instance(
     })
 }
 
-/// Step 17: strip `rawText` from the collection records of
-/// sensitive commands (`show running-config`, `show startup-config`)
-/// before a `precheck.run` result is stored in the job row. The
-/// worker already omits the key there; this is defense in depth so
-/// a misbehaving worker cannot land config text in `result_json`.
-fn sanitize_precheck_details(details: &Value) -> Value {
+/// Step 17 / verify loop: strip `rawText` from the collection
+/// records of sensitive commands (`show running-config`,
+/// `show startup-config`) before a `precheck.run` / `verify.run`
+/// result is stored in the job row. The worker already omits the
+/// key there; this is defense in depth so a misbehaving worker
+/// cannot land config text in `result_json`. `parseDebug`
+/// excerpts (V6) are likewise stripped unless this job is the
+/// Test Lab phase (`step_ref == "test"`, `checks.pack.test`) —
+/// debug output is test-only and never lands in a production
+/// pre/post run's stored result.
+fn sanitize_check_details(details: &Value, allow_parse_debug: bool) -> Value {
     let mut details = details.clone();
     if let Some(collections) = details
         .get_mut("collections")
         .and_then(|v| v.as_array_mut())
     {
         for rec in collections.iter_mut() {
-            let cmd = rec.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            if cmd == "show running-config" || cmd == "show startup-config" {
-                if let Some(obj) = rec.as_object_mut() {
+            let sensitive = matches!(
+                rec.get("command").and_then(|v| v.as_str()),
+                Some("show running-config" | "show startup-config")
+            );
+            if let Some(obj) = rec.as_object_mut() {
+                if sensitive {
                     obj.remove("rawText");
+                }
+                if !allow_parse_debug {
+                    obj.remove("parseDebug");
                 }
             }
         }
@@ -3713,13 +3744,14 @@ fn evaluate_result(
             failure_code = Some(code.to_string());
         }
         // Evidence refs (result level + per-target level). For
-        // `precheck.run` there are none to store: the worker returns
+        // `precheck.run` / `verify.run` there are none to store: the
+        // worker returns
         // snapshots INLINE in `details.collections`, and the checks
         // module stores its own evidence from them (raw text is
         // never stored for sensitive commands). Storing worker file
         // refs here would double-store config text.
         let mut refs: Vec<Value> = Vec::new();
-        if job.capability != "precheck.run" {
+        if job.capability != "precheck.run" && job.capability != "verify.run" {
             if let Some(r) = result.get("evidenceRefs").and_then(|v| v.as_array()) {
                 refs.extend(r.iter().cloned());
             }
@@ -3972,13 +4004,16 @@ fn evaluate_result(
             "evidenceIds": target_evidence,
             "facts": normalized_facts.clone().unwrap_or(Value::Null),
         });
-        // Step 17 `precheck.run`: pass the worker's per-(check,
-        // command) collections through to the checks module, with
-        // raw text stripped for sensitive commands (defense in
-        // depth — the worker already omits rawText there).
-        if job.capability == "precheck.run" {
+        // Step 17 `precheck.run` / verify loop `verify.run`: pass
+        // the worker's per-(check, command) collections through to
+        // the checks module, with raw text stripped for sensitive
+        // commands and `parseDebug` kept only for the Test Lab
+        // phase (defense in depth — the worker already omits both
+        // where they do not belong).
+        if job.capability == "precheck.run" || job.capability == "verify.run" {
             if let Some(details) = entry.get("details") {
-                outcome["details"] = sanitize_precheck_details(details);
+                outcome["details"] =
+                    sanitize_check_details(details, job.step_ref.as_deref() == Some("test"));
             }
         } else if job.capability == "config.fetch" || job.capability == "config.backup" {
             // Config jobs: the worker's details are hashes, flags,
@@ -4198,33 +4233,41 @@ pub(crate) fn submit_job_inner(
     actor: &SessionCtx,
     req: SubmitRequest,
 ) -> Result<Value, ApiError> {
-    // 1. Capability: Step 16 dispatches read-only capabilities
-    // only; Step 17 adds `precheck.run` (read-only, lab-only, same
-    // envelope/delegation/limits). `config.diff` is OUT (it needs
-    // a plan — Step 18); `verify.run`, `plan.render` and
-    // `interface.status` are NOT built in Step 17 either.
-    // `relay.device.compareBaseline` is the read-only
-    // baseline-compare instead (D6).
+    // 1. Capability: read-only capabilities only. Step 17 adds
+    // `precheck.run`; the verify loop (#1, D-V4) adds `verify.run`
+    // on the same envelope/delegation/limits (collect + parse in
+    // the worker, judgement engine-side). `config.diff` stays OUT
+    // (it needs a plan); `relay.device.compareBaseline` is the
+    // read-only baseline-compare instead (D6).
     if !READ_ONLY_CAPABILITIES.contains(&req.capability.as_str()) {
         let reason = if req.capability == "config.diff" {
-            "config.diff is out of scope for Step 17 (it needs a plan — Step 18); use relay.device.compareBaseline for a read-only baseline comparison instead"
+            "config.diff is out of scope (it needs a plan); use relay.device.compareBaseline for a read-only baseline comparison instead"
         } else if [
             "config.apply",
             "config.rollback",
             "config.dryrun",
             "plan.render",
-            "verify.run",
             "interface.status",
         ]
         .contains(&req.capability.as_str())
         {
-            "this capability is not dispatched in Step 17 (Step 17 dispatches inventory.collect, config.fetch, config.backup, precheck.run — read-only, lab-only)"
+            "this capability is not dispatched (the engine dispatches inventory.collect, config.fetch, config.backup, precheck.run, verify.run — read-only, lab-only)"
         } else {
-            "unknown capability (Step 17 dispatches inventory.collect, config.fetch, config.backup, precheck.run only)"
+            "unknown capability (the engine dispatches inventory.collect, config.fetch, config.backup, precheck.run, verify.run only)"
         };
         return Err(ApiError::unsupported(format!(
             "UNSUPPORTED_CAPABILITY: {}",
             reason
+        )));
+    }
+    // 1b. V6: `parseDebug` is Test Lab only (`checks.pack.test`,
+    // phase `test` over `precheck.run`). Any other capability —
+    // notably a production `verify.run` — carrying it is refused
+    // before a job row exists, never silently honoured or dropped.
+    if req.parse_debug && req.capability != "precheck.run" {
+        return Err(ApiError::validation(format!(
+            "parseDebug is Test Lab only (checks.pack.test); capability '{}' must not request it",
+            req.capability
         )));
     }
     // 2. Targets: 1..=20, de-duplicated, order preserved.
@@ -4577,6 +4620,7 @@ pub(crate) fn submit_job_inner(
             buffer_dir.to_str().unwrap_or(""),
             req.plan_ref.as_deref(),
             req.precheck.as_ref(),
+            req.parse_debug,
             &dispatch_id,
         );
         let job_id_c = job.id.clone();
@@ -4794,7 +4838,7 @@ pub(crate) fn submit_for_workflow(
     let capability = p_opt_str(params, "capability").unwrap_or("").to_string();
     if capability.is_empty() {
         return Err(ApiError::validation(
-            "relay.job.submit step needs a capability in the step params (inventory.collect, config.fetch, config.backup, or precheck.run)",
+            "relay.job.submit step needs a capability in the step params (inventory.collect, config.fetch, config.backup, precheck.run, or verify.run)",
         ));
     }
     let mut target_ci_ids: Vec<String> = Vec::new();
@@ -4842,6 +4886,7 @@ pub(crate) fn submit_for_workflow(
             expires_at: p_opt_str(params, "expiresAt").map(|s| s.to_string()),
             plan_ref: None,
             precheck: None,
+            parse_debug: false,
         },
     )
 }
@@ -5155,6 +5200,7 @@ pub fn rpc_job_submit(engine: &Engine, params: &Value) -> Result<Value, ApiError
             expires_at: p_opt(params, "expiresAt"),
             plan_ref: None,
             precheck: None,
+            parse_debug: false,
         },
     )?;
     let job_id = out
@@ -8342,4 +8388,37 @@ pub fn rpc_platform_set_capability(engine: &Engine, params: &Value) -> Result<Va
         Ok(())
     })?;
     Ok(capability_json(&platform, &capability, &value, &now))
+}
+
+#[cfg(test)]
+mod verify_loop_tests {
+    use super::*;
+
+    #[test]
+    fn verify_run_admitted_like_precheck_run() {
+        assert!(READ_ONLY_CAPABILITIES.contains(&"verify.run"));
+        assert!(READ_ONLY_CAPABILITIES.contains(&"precheck.run"));
+        assert!(KNOWN_WORKER_CAPABILITIES.contains(&"verify.run"));
+        // Mutating / plan capabilities stay out of the submit gate.
+        assert!(!READ_ONLY_CAPABILITIES.contains(&"config.apply"));
+        assert!(!READ_ONLY_CAPABILITIES.contains(&"config.diff"));
+    }
+
+    #[test]
+    fn sanitize_strips_sensitive_raw_and_non_test_parse_debug() {
+        let details = json!({"collections": [
+            {"command": "show running-config", "rawText": "secret", "parseDebug": {"x": 1}},
+            {"command": "show version", "rawText": "ok", "parseDebug": {"y": 2}}
+        ]});
+        let prod = sanitize_check_details(&details, false);
+        assert!(prod["collections"][0].get("rawText").is_none());
+        assert!(prod["collections"][0].get("parseDebug").is_none());
+        assert_eq!(prod["collections"][1]["rawText"], json!("ok"));
+        assert!(prod["collections"][1].get("parseDebug").is_none());
+        // Test Lab phase keeps parseDebug, still strips sensitive raw.
+        let test = sanitize_check_details(&details, true);
+        assert!(test["collections"][0].get("rawText").is_none());
+        assert_eq!(test["collections"][0]["parseDebug"], json!({"x": 1}));
+        assert_eq!(test["collections"][1]["parseDebug"], json!({"y": 2}));
+    }
 }

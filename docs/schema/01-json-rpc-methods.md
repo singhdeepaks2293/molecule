@@ -1098,3 +1098,31 @@ Anything in this section was **not** documented (or only partially) because the 
 > once Read/Write/Update for the durable gate (`docker_gate.rs`);
 > all `vault.*` methods classify Write (refused while gated — vault
 > reads can audit, so none are gate-safe reads).
+
+> Verify-loop amendment (2026-12-07, issue #1 Step 18): **462**
+> distinct names in `KNOWN_METHODS` (459 + `checks.verify.run`,
+> `checks.rollback.execute`, `checks.rollback.get`).
+> `checks.verify.run {changeId?, packId, packVersion?,
+> parameters?, targetCiIds?, phase?: post|soak, preRunId?, mode?,
+> delegationId?, parentRunId?}` returns `{runId, immediateRunId,
+> verdict, immediateVerdict, finalVerdict, finalRunId, state,
+> phase, mode, changeId?, packId, packVersion, targetCiIds,
+> preRunId, pendingSoak, pendingSoaks, dimensions
+> {configuration, operational}, verificationFailureReason,
+> results, authContextId, authContextExpiresAt, rollback}`.
+> Mode table: no mode + no changeId defaults `device-health`;
+> changeId without explicit mode refused; `device-health` with
+> changeId refused; `change-linked` without changeId refused.
+> `checks.rollback.execute {changeId, delegationId?}` is the
+> one-tap "Restore pre-change configuration"; authorization is
+> recorded before execution, and execution refuses honestly while
+> the Relay contract has no restore capability.
+> `checks.rollback.get {changeId}` is Read-classified for the
+> docker gate; verify/rollback.execute classify Write.
+> `checks.run.get` also returns `finalVerdict`, `finalRunId`,
+> `pendingSoak(s)`, `mode`, `parentRunId`, `dimensions`,
+> `templateVersions`, `rollback`, `diffs` (per-check compare
+> diffs); `checks.run.list` rows carry the same full shape.
+> `workflow.catalog.get` returns catalogue v4 (15 actions,
+> `relayCapabilities` incl. `verify.run`). `workflow.recover`
+> also runs the due-soak sweep and returns `soakSweep`.
