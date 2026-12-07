@@ -1138,3 +1138,19 @@ export function sidecarExecArgs(container, path) {
 export function isBootstrapWitnessFailure(msg) {
   return /engine\.sock|peercred|SO_PEERCRED|auth\.me|nonce|ENOENT|ECONNREFUSED/i.test(String(msg));
 }
+// Bootstrap promotion compose args. MUST force-recreate: retagging
+// molecule-web:current does not change the compose config hash, so
+// plain `stop` + `up -d` restarts the EXISTING container on the OLD
+// image ID (live 2026-12-07: candidate healthy isolated, compose
+// health timeout because old root engine could not read data after
+// ownership migration to 10002). --no-build: candidate was built
+// explicitly with MOLECULE_COMMIT; never rebuild implicitly here.
+export function bootstrapUpArgs(service = APP_SERVICE) {
+  return ["up", "-d", "--no-build", "--force-recreate", service];
+}
+// Explicit image selection for bootstrap compose runs: MOLECULE_IMAGE
+// names the exact candidate/previous tag (config-hash change +
+// unambiguous), maintenance gate cleared. Other shell leakage scrubbed.
+export function bootstrapComposeEnv(env, image) {
+  return { ...scrubComposeEnv(env), MOLECULE_IMAGE: image, MOLECULE_START_MAINTENANCE: "" };
+}

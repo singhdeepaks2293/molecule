@@ -368,7 +368,12 @@ operation, and posts sidecar `/approval` (live session token via
 polling status. If the pre-adapter engine cannot be witnessed (no
 `/rpc/engine.sock`/nonce echo), re-run with `--bootstrap`: documented
 manual promotion — checkout must equal candidate, candidate image
-built/tagged, data volume backed up, ownership migrated to
-10002, compose recreate with override, health poll, rollback to
-`molecule-web:previous` + root ownership on failure. Subsequent
-updates use the UI button normally.
+built/tagged, app stopped, data volume backed up, ownership
+migrated to 10002, compose **force-recreate** with override and
+`MOLECULE_IMAGE=<candidate tag>` written to `.env` (retagging
+`:current` alone restarts the old container on the old image ID —
+live health-timeout root cause), health poll with progress,
+candidate logs captured before rollback to
+`molecule-web:previous` + root ownership on failure. Build and
+compose output stream live. Subsequent updates use the UI button
+normally.

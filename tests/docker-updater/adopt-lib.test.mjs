@@ -12,6 +12,7 @@ import {
   renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
   unwrapRpc, sessionFromLogin, operationFromStatus, sidecarExecArgs, isBootstrapWitnessFailure,
+  bootstrapUpArgs, bootstrapComposeEnv,
 } from "../../scripts/adopt/lib.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -481,4 +482,18 @@ test("update-run helpers: envelope, session, operation, stdin token", () => {
   assert.equal(args[args.length-1],"/approval");
   assert.ok(isBootstrapWitnessFailure("peercred helper exit 1: engine.sock ENOENT"));
   assert.ok(!isBootstrapWitnessFailure("approver lacks update:admin"));
+});
+
+test("bootstrap promotion force-recreates exact candidate image", async () => {
+  const { readFileSync } = await import("node:fs");
+  // Retagging :current alone restarts old container/image (live timeout).
+  assert.deepEqual(bootstrapUpArgs(), ["up","-d","--no-build","--force-recreate","molecule-web"]);
+  const env=bootstrapComposeEnv({MOLECULE_IMAGE:"molecule-web:old",MOLECULE_START_MAINTENANCE:"1",DOCKER_CLI_SHA256:"x",PATH:"/bin"},"molecule-web:abc123");
+  assert.equal(env.MOLECULE_IMAGE,"molecule-web:abc123");
+  assert.equal(env.MOLECULE_START_MAINTENANCE,"");
+  assert.equal(env.DOCKER_CLI_SHA256,undefined);
+  const adopt=readFileSync(new URL("../../scripts/adopt/adopt.mjs",import.meta.url),"utf8");
+  assert.ok(adopt.includes("runStreamed"),"build/compose output streamed live");
+  assert.ok(adopt.includes('captureLogs("candidate failure (before rollback)")'));
+  assert.ok(adopt.includes("health +${elapsed}s"),"health poll progress printed");
 });

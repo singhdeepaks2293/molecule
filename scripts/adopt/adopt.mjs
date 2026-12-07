@@ -53,6 +53,7 @@ import {
   peerCredAssessment,
   privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
   sentinelAssessment, sessionFromLogin, sha256Hex, sidecarExecArgs,
+  bootstrapComposeEnv, bootstrapUpArgs,
   isBootstrapWitnessFailure, operationFromStatus, transformCompose, unwrapRpc,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
@@ -95,6 +96,17 @@ function runChecked(argv, opts) {
     throw new Error(`command failed (${res.status}): ${argv.join(" ")}\n${res.stderr.trim() || res.stdout.trim()}`);
   }
   return res.stdout;
+}
+
+/** Streamed variant: build/compose output live to the operator terminal. */
+function runStreamed(argv, { cwd = null, env = null, timeoutMs = 600_000 } = {}) {
+  console.log(`$ ${argv.join(" ")}`);
+  const res = spawnSync(argv[0], argv.slice(1), {
+    cwd: cwd ?? undefined, env: env ?? process.env,
+    stdio: "inherit", timeout: timeoutMs,
+  });
+  if (res.error) throw new Error(`${argv[0]} unavailable: ${res.error.message}`);
+  if (res.status !== 0) throw new Error(`command failed (${res.status}): ${argv.join(" ")}`);
 }
 
 function dockerAvailable() {
@@ -1528,43 +1540,79 @@ async function bootstrapPromote(opts, projectDir, webUrl, op) {
     throw new Error(`bootstrap requires checkout at candidate: HEAD ${head} != ${op.candidateCommit}; git pull first`);
   const project = composeProjectName(opts, projectDir);
   const tag = `molecule-web:${op.candidateCommit.slice(0, 12)}`;
+  const appContainer = `${project}-${APP_SERVICE}-1`;
   console.log(`Bootstrap manual promotion (documented recovery): build ${tag}, backup, migrate ownership, recreate, health-check, rollback on failure.`);
-  runChecked(["docker", "build", "-f", join(projectDir, "Dockerfile.web"),
+  // Pin previous to the image actually running before any retag.
+  const runningImage = run(["docker", "inspect", "-f", "{{.Image}}", appContainer]).stdout.trim();
+  if (runningImage) runChecked(["docker", "tag", runningImage, "molecule-web:previous"]);
+  runStreamed(["docker", "build", "-f", join(projectDir, "Dockerfile.web"),
     "--build-arg", `MOLECULE_COMMIT=${op.candidateCommit}`, "-t", tag, projectDir],
     { cwd: projectDir, timeoutMs: 3_600_000 });
-  // Verified backup of data volume before touching ownership.
-  const backupDir = opts["backup-dir"] || join(projectDir, "..", `molecule-backup-bootstrap-${Date.now()}`);
-  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  runChecked(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data:ro`,
-    "-v", `${resolve(backupDir)}:/backup`, "alpine:3.19", "sh", "-c", "cp -a /data/. /backup/ && ls -la /backup"]);
-  console.log(`Backup: ${backupDir}`);
-  const composeUp = () => runChecked(composeArgv(opts, projectDir, ["up", "-d"], { profile: true }),
-    { cwd: projectDir, env: hostComposeEnv(), timeoutMs: 300_000 });
+  runChecked(["docker", "tag", tag, "molecule-web:current"]);
+  const setManagedImage = (image) => {
+    const envPath = join(projectDir, ".env");
+    let text = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+    for (const [k, v] of [["MOLECULE_IMAGE", image], ["MOLECULE_START_MAINTENANCE", ""]]) {
+      const re = new RegExp(`^${k}=.*$`, "m");
+      text = re.test(text) ? text.replace(re, `${k}=${v}`) : text + `${k}=${v}
+`;
+    }
+    writeFileSync(envPath, text);
+  };
+  // Force-recreate is mandatory (see bootstrapUpArgs): retag alone
+  // restarts the old container/image. MOLECULE_IMAGE selects exact tag.
+  const composeUp = (image) => {
+    setManagedImage(image);
+    runStreamed(composeArgv(opts, projectDir, ["up", "-d", "--no-build", "molecule-updater"], { profile: true }),
+      { cwd: projectDir, env: bootstrapComposeEnv(process.env, image), timeoutMs: 300_000 });
+    runStreamed(composeArgv(opts, projectDir, bootstrapUpArgs(), { profile: true }),
+      { cwd: projectDir, env: bootstrapComposeEnv(process.env, image), timeoutMs: 300_000 });
+  };
+  const captureLogs = (label) => {
+    console.error(`--- ${label}: docker ps ---`);
+    console.error(run(["docker", "ps", "-a", "--filter", `name=${project}-`,
+      "--format", "{{.Names}} {{.Image}} {{.Status}}"]).stdout);
+    for (const c of [appContainer, `${project}-molecule-updater-1`]) {
+      console.error(`--- ${label}: logs ${c} (tail 80) ---`);
+      const r = run(["docker", "logs", "--tail", "80", c]);
+      console.error(r.stdout + r.stderr);
+    }
+  };
+  let stopped = false;
   try {
-    runChecked(["docker", "tag", tag, "molecule-web:current"]);
-    runChecked(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }),
+    runStreamed(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }),
       { cwd: projectDir, env: hostComposeEnv() });
-    runChecked(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`,
+    stopped = true;
+    // Verified backup of data volume (app stopped: consistent copy).
+    const backupDir = opts["backup-dir"] || join(projectDir, "..", `molecule-backup-bootstrap-${Date.now()}`);
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    runStreamed(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data:ro`,
+      "-v", `${resolve(backupDir)}:/backup`, "alpine:3.19", "sh", "-c", "cp -a /data/. /backup/ && ls -la /backup"]);
+    console.log(`Backup: ${backupDir}`);
+    runStreamed(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`,
       "-v", `${project}_molecule-repo:/repo`, "alpine:3.19", "sh", "-c",
-      "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo"]);
-    composeUp();
-    const deadline = Date.now() + 180_000;
+      "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo && ls -lan /data /repo | head -20"]);
+    composeUp(tag);
+    const started = Date.now();
+    const deadline = started + Number(opts["health-timeout-sec"] || 300) * 1000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 5_000));
+      const elapsed = Math.round((Date.now() - started) / 1000);
       try {
         const h = await (await fetch(`${webUrl}/health`)).json();
-        console.log(`health ${JSON.stringify(h)}`);
+        console.log(`health +${elapsed}s ${JSON.stringify(h)}`);
         if (h.ok && h.engine === "up") { printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir }); return; }
-      } catch { /* swapping */ }
+      } catch (e) { console.log(`health +${elapsed}s unreachable: ${e.cause?.code || e.message}`); }
     }
     throw new Error("candidate health timeout");
   } catch (e) {
+    captureLogs("candidate failure (before rollback)");
     console.error(`Bootstrap failed (${e.message}); rolling back to molecule-web:previous, restoring root ownership`);
     run(["docker", "tag", "molecule-web:previous", "molecule-web:current"]);
-    run(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }), { cwd: projectDir, env: hostComposeEnv() });
+    if (stopped) run(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }), { cwd: projectDir, env: hostComposeEnv() });
     run(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`, "-v", `${project}_molecule-repo:/repo`,
       "alpine:3.19", "sh", "-c", "chown -R 0:0 /data /repo"]);
-    composeUp();
+    composeUp("molecule-web:previous");
     throw e;
   }
 }
