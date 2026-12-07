@@ -32,8 +32,20 @@ export function assertRegularBackupFile(file) {
   return stat;
 }
 
-export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = runArgv, expectedHash = null } = {}) {
+export const BACKUP_FILE_MODE = 0o640;
+export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = runArgv, expectedHash = null,
+    expectedUid = null, expectedGid = null, expectedMode = null } = {}) {
   const stat = assertRegularBackupFile(file);
+  const mode = stat.mode & 0o777;
+  if (expectedUid !== null && stat.uid !== expectedUid) {
+    throw new Error(`backup ${file} uid ${stat.uid} != expected helper uid ${expectedUid}; refusing`);
+  }
+  if (expectedGid !== null && stat.gid !== expectedGid) {
+    throw new Error(`backup ${file} gid ${stat.gid} != expected rpc gid ${expectedGid}; refusing`);
+  }
+  if (expectedMode !== null && mode !== expectedMode) {
+    throw new Error(`backup ${file} mode ${mode.toString(8)} != expected ${expectedMode.toString(8)}; refusing (sidecar group-read contract)`);
+  }
   const hash = sha256File(file);
   if (expectedHash && hash !== expectedHash) {
     throw new Error(`backup hash ${hash} != journaled ${expectedHash}`);
@@ -60,5 +72,6 @@ export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = r
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fsyncDir(path.dirname(file));
   return { path: file, sha256: hash, size: stat.size, schemaVersion,
+    uid: stat.uid, gid: stat.gid, mode,
     integrity: 'ok', foreignKeys: 'ok', fsynced: true };
 }

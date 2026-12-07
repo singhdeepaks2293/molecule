@@ -3225,11 +3225,26 @@ pub fn reconstruct(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
 /// read-only source, fsync file + directory, JSON result with
 /// hash/size/schema. Refuses to overwrite an existing destination.
 pub fn backup_db_cli(src: &Path, dst: &Path) -> Result<Value, String> {
-    if dst.exists() {
-        return Err(format!(
-            "backup destination {} already exists; refusing to overwrite",
-            dst.display()
-        ));
+    // O_EXCL pre-create at the artifact contract mode 0640: a
+    // symlink (even broken) or existing file at dst is refused,
+    // never followed/overwritten, and there is no window where the
+    // backup exists other-readable or sidecar-unreadable (0600
+    // helper-owned locked the sidecar's group verify/delete out).
+    // SQLite accepts the 0-byte file as an empty database.
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o640);
+        }
+        opts.open(dst).map_err(|e| {
+            format!(
+                "backup destination {} already exists or cannot be created exclusively: {e}",
+                dst.display()
+            )
+        })?;
     }
     let src_conn = crate::docker_gate::open_readonly(src)?;
     let mut dst_conn = rusqlite::Connection::open(dst)
@@ -3243,7 +3258,13 @@ pub fn backup_db_cli(src: &Path, dst: &Path) -> Result<Value, String> {
     }
     drop(dst_conn);
     drop(src_conn);
-    // fsync the file and its directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o640))
+            .map_err(|e| format!("cannot chmod backup {} to 0640: {e}", dst.display()))?;
+    }
+    // fsync the file and its directory after the final mode lands.
     let file = std::fs::File::open(dst).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
@@ -3252,10 +3273,22 @@ pub fn backup_db_cli(src: &Path, dst: &Path) -> Result<Value, String> {
             let _ = dir.sync_all();
         }
     }
+    let meta = std::fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("backup {} is not a regular file", dst.display()));
+    }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+    let (uid, gid, mode) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        (meta.uid(), meta.gid(), meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let (uid, gid, mode) = (0u32, 0u32, 0o640u32);
+    if mode != 0o640 {
+        return Err(format!(
+            "backup {} mode {mode:o} != 0640 artifact contract",
+            dst.display()
+        ));
     }
     let bytes = std::fs::read(dst).map_err(|e| e.to_string())?;
     let schema = db_schema_version_cli(dst)?;
@@ -3265,6 +3298,9 @@ pub fn backup_db_cli(src: &Path, dst: &Path) -> Result<Value, String> {
         "sha256": crate::docker_gate::sha256_hex_bytes(&bytes),
         "sizeBytes": bytes.len(),
         "schemaVersion": schema,
+        "uid": uid,
+        "gid": gid,
+        "mode": mode,
     }))
 }
 

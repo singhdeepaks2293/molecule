@@ -32,6 +32,7 @@ import { UpdateOrchestrator } from './lib/orchestrator.mjs';
 import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle } from './lib/adoption.mjs';
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO } from './lib/canonical.mjs';
+import { acquireSingletonLock } from './lib/singleton.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -150,7 +151,7 @@ async function ensureHelperImageInner(sc) {
       if (sc.cfg.projectDirectory) {
         updateEnvCas(envFilePath(sc.cfg),
           { MOLECULE_HELPER_IMAGE_ID: sc.cfg.helperImageId },
-          { journal: sc.journalError ? null : sc.journal });
+          { journal: sc.journalError ? null : sc.journal, operatorUid: sc.cfg.operatorUid ?? null, gid: sc.cfg.expectedRpcGid ?? 10003 });
       }
     } catch { /* runtime pin above still applies */ }
     if (!sc.journalError) {
@@ -297,7 +298,7 @@ export async function reconcileOnStartup(sc) {
   // initial attestation on fresh DB evidence. Later attestation
   // loss is NOT masked by this path (issuance records would exist).
   if (!att && !sc.gate.gatePresent() &&
-      sc.journal.find((r) => r.kind === 'attestation-issued').length === 0) {
+      sc.journal.find((r) => r.kind === 'attestation-issued' || r.kind === 'attestation-reserved').length === 0) {
     try {
       const ev = await sc.orchestrator.dbEvidence(null);
       const issued = sc.gate.issue({
@@ -349,7 +350,24 @@ export async function reconcileOnStartup(sc) {
         const journalTerminal = records.some((r) => r.kind === 'terminal' &&
           r.operationId === ev.operationId);
         const preBuilding = ['requested', 'fetching', 'verifying'].includes(ev.operationState);
-        if (preBuilding && !runAccepted && !sc.gate.gatePresent()) {
+        let freshPreBuilding = preBuilding && !runAccepted && !sc.gate.gatePresent();
+        if (freshPreBuilding) {
+          // Fresh means fresh: a verifying row older than the
+          // engine's stale threshold is not a normal check state.
+          try {
+            const st = await statusForOperation(sc, ev.operationId);
+            const requestedAt = st.operation?.requestedAt || st.operation?.createdAt || null;
+            const ageMs = requestedAt ? Date.now() - Date.parse(requestedAt) : null;
+            if (ageMs !== null && Number.isFinite(ageMs) && ageMs > 2 * 3600 * 1000) {
+              freshPreBuilding = false;
+              needsOperator = true;
+              report.steps.push({ step: 'crash-stage-check', ok: false,
+                operationId: ev.operationId, operationState: ev.operationState,
+                error: `stale ${ev.operationState} operation age ${Math.round(ageMs / 1000)}s exceeds fresh threshold; operator/supersede required` });
+            }
+          } catch { /* age unproven: gate/terminal guards below still apply */ }
+        }
+        if (freshPreBuilding) {
           report.steps.push({ step: 'crash-stage-check', ok: true,
             operationId: ev.operationId, operationState: ev.operationState,
             note: 'fresh prepared operation, never accepted; normal' });
@@ -452,6 +470,24 @@ export async function reconcileOnStartup(sc) {
     }
   }
 
+  // Promotion tail resume: terminal promoted without a clean
+  // final-steady-state means the sidecar died mid-tail.
+  try {
+    const promotedTerminal = [...(sc.journal.records || [])].reverse().find(
+      (r) => r.kind === 'terminal' && r.outcome === 'promoted');
+    if (promotedTerminal && typeof sc.orchestrator.resumePromotionTail === 'function') {
+      const resumed = await sc.orchestrator.resumePromotionTail(promotedTerminal.operationId);
+      if (resumed.resumed) {
+        report.steps.push({ step: 'promotion-tail-resume', ok: !resumed.degraded,
+          operationId: promotedTerminal.operationId, tailErrors: resumed.tailErrors });
+        if (resumed.degraded) needsOperator = true;
+      }
+    }
+  } catch (e) {
+    needsOperator = true;
+    report.steps.push({ step: 'promotion-tail-resume', ok: false, error: e.message });
+  }
+
   const breaches = await sc.retention.verifyRetained().catch((e) => {
     report.steps.push({ step: 'retention-verify', ok: false, error: e.message });
     return [];
@@ -552,11 +588,10 @@ export async function reconcileTerminalGate(sc, body = {}) {
   });
   const cleared = await sc.gate.operatorReconcileClear({
     acknowledge: true, operationId, operationState,
-    allowRecoveryState: operationState === 'recovery',
+    allowRecoveryState: operationState === 'recovery', alreadyAcknowledged: true,
     dbEvidenceProvider: () => sc.orchestrator.dbEvidence(operationId),
     healthEvidence: { runningCommit, deployedCommit, via: 'operator-reconcile-terminal-gate' },
   });
-  clearNeedsOperator(sc);
   // Reset managed env ungated + recreate app: a previous release
   // started MOLECULE_START_MAINTENANCE=1 keeps refusing sign-in
   // after gate clear until recreated with =0. Best-effort after
@@ -566,7 +601,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
     if (sc.cfg?.projectDirectory && runningCommit) {
       updateEnvCas(envFilePath(sc.cfg), {
         MOLECULE_IMAGE: commitTag(runningCommit), MOLECULE_START_MAINTENANCE: '0',
-      }, { journal: sc.journal, operationId });
+      }, { journal: sc.journal, operationId, operatorUid: sc.cfg.operatorUid ?? null, gid: sc.cfg.expectedRpcGid ?? 10003 });
     }
     if (sc.compose?.upService) await sc.compose.upService();
   } catch (e) {
@@ -580,6 +615,15 @@ export async function reconcileTerminalGate(sc, body = {}) {
     if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
       gatePresent: gate.gatePresent, reasons: gate.reasons };
   } catch { /* diagnostic only; gate already cleared */ }
+  // Clear needsOperator only once the ungated restart succeeded
+  // and the engine gate is known ungated; degraded/unknown stays
+  // operator-visible.
+  if (ungatedRestart.ok && engineGate && !engineGate.gated) {
+    clearNeedsOperator(sc);
+  } else {
+    sc.needsOperator = true;
+    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+  }
   return { cleared: true, reconciledTerminalGate: true, operationId, operationState,
     candidateCommit: op.candidateCommit ?? null, runningCommit,
     reason: journalTerminal?.reason ?? null,
@@ -901,7 +945,7 @@ export function statusReport(sc) {
   return {
     adopted: !!sc.adoption,
     reconciled: sc.reconciled,
-    needsOperator: sc.needsOperator,
+    needsOperator: !!(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError),
     runningOperationId: sc.orchestrator?.runningOperationId ?? null,
     lastResult: sc.orchestrator?.lastResult ?? null,
     gatePresent: sc.gate ? sc.gate.gatePresent() : null,
@@ -985,15 +1029,15 @@ export function createHttpServer(sc) {
           }
         }
         case '/operator/reconcile-clear': {
-          if (!sc.gate) return send(res, 503, { error: 'not adopted' });
-          const result = await sc.gate.operatorReconcileClear({
-            acknowledge: body.acknowledge === true,
-            operationId: body.operationId,
-            operationState: body.operationState,
-            dbEvidenceProvider: () => sc.orchestrator.dbEvidence(body.operationId),
-          });
-          clearNeedsOperator(sc);
-          return send(res, 200, { cleared: true, attestationSeq: result.attestationB.attestationSeq });
+          // Guarded: never a direct gate clear on caller-supplied
+          // operation/state. The evidence-bound terminal reconcile
+          // proves latest operation, terminal agreement and the
+          // running release before any clear; a fresh verifying
+          // latest operation refuses there.
+          if (!body.operationId) return send(res, 400, { error: 'operationId required' });
+          const result = await reconcileTerminalGate(sc, body);
+          return send(res, 200, { cleared: true, attestationSeq: result.attestationSeq,
+            operationId: result.operationId, operationState: result.operationState });
         }
         case '/operator/reconcile-terminal-gate': {
           const result = await reconcileTerminalGate(sc, body);
@@ -1004,6 +1048,7 @@ export function createHttpServer(sc) {
           return send(res, 200, result);
         }
         case '/operator/acknowledge-breach': {
+          if (body.acknowledge !== true) return send(res, 400, { error: 'operator acknowledgement required' });
           if (!body.imageId) return send(res, 400, { error: 'imageId required' });
           sc.journal.append('operator-acknowledge', {
             action: 'retention-breach', imageId: body.imageId,
@@ -1059,12 +1104,74 @@ export function createHttpServer(sc) {
   });
 }
 
+// Orphan cleanup under the singleton lock: helper one-offs from a
+// crashed sidecar and exited duplicate app containers are removed;
+// running duplicate app containers are operator territory (never
+// deleted blind). Journaled when the journal is usable.
+export async function cleanupOrphanContainers(sc) {
+  const removed = [];
+  const problems = [];
+  if (!sc.docker?.listContainers || !sc.docker?.removeContainer) {
+    return { removed, problems: ['docker container list/remove unavailable'] };
+  }
+  try {
+    const helpers = await sc.docker.listContainers({
+      all: true, filters: { label: ['molecule.update.helper=true'] },
+    });
+    for (const c of helpers || []) {
+      try {
+        if (c.State === 'running' && sc.docker.stopContainer) {
+          await sc.docker.stopContainer(c.Id, 5).catch(() => {});
+        }
+        await sc.docker.removeContainer(c.Id);
+        removed.push(c.Id);
+      } catch (e) { problems.push(`helper orphan ${c.Id}: ${e.message}`); }
+    }
+  } catch (e) { problems.push(`helper orphan list: ${e.message}`); }
+  try {
+    if (sc.cfg.projectName) {
+      const apps = await sc.docker.listContainers({
+        all: true,
+        filters: { label: [
+          `com.docker.compose.project=${sc.cfg.projectName}`,
+          `com.docker.compose.service=${sc.cfg.service}`,
+        ] },
+      });
+      const running = (apps || []).filter((c) => c.State === 'running');
+      if (running.length > 1) {
+        problems.push(`multiple running app containers: ${running.map((c) => c.Id).join(',')}`);
+        sc.needsOperator = true;
+        if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+      } else {
+        for (const c of apps || []) {
+          if (c.State === 'running') continue;
+          try { await sc.docker.removeContainer(c.Id); removed.push(c.Id); }
+          catch (e) { problems.push(`app orphan ${c.Id}: ${e.message}`); }
+        }
+      }
+    }
+  } catch (e) { problems.push(`app orphan list: ${e.message}`); }
+  if ((removed.length || problems.length) && !sc.journalError) {
+    sc.journal.observation('orphan-container-cleanup', { removed, problems });
+  }
+  return { removed, problems };
+}
+
 export async function main(env = process.env) {
   const cfg = loadConfig(env);
   for (const dir of [cfg.keysDir, cfg.journalDir, cfg.backupsDir, cfg.controlDir, cfg.buildDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  const singleton = await acquireSingletonLock(cfg.journalDir,
+    { pythonBin: cfg.pythonBin });
   const sc = buildSidecar(cfg);
+  sc.singleton = singleton;
+  singleton.child.on('exit', (code) => {
+    console.error(JSON.stringify({ msg: 'singleton lock holder exited; refusing to run unlocked', code }));
+    process.exit(1);
+  });
+  await cleanupOrphanContainers(sc).catch((e) =>
+    console.error(JSON.stringify({ msg: 'orphan cleanup failed', error: e.message })));
   await ensureHelperImage(sc).catch((e) =>
     console.error(JSON.stringify({ msg: 'helper image load failed', error: e.message })));
   // A reconcile throw must not crash-loop the sidecar (Docker
@@ -1087,7 +1194,8 @@ export async function main(env = process.env) {
   const server = createHttpServer(sc);
   await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));
   console.log(JSON.stringify({ msg: 'updater listening (internal only)', host: cfg.httpHost, port: cfg.httpPort }));
-  return { sc, server };
+  server.on('close', () => singleton.release());
+  return { sc, server, singleton };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

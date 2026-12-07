@@ -63,7 +63,7 @@ test('ensureHelperImage advances a stale adoption pin to the bundled helper', as
     const loaded = [];
     const observations = [];
     const sc = {
-      cfg: { helperImageId: stale, helperTar: tar, helperMeta: meta, projectDirectory: dir },
+      cfg: { helperImageId: stale, helperTar: tar, helperMeta: meta, projectDirectory: dir, operatorUid: process.getuid(), expectedRpcGid: process.getgid() },
       docker: {
         inspectImage: async (id) => ({ Id: id }),
         loadImageTar: async (buf) => { loaded.push(buf.toString()); },

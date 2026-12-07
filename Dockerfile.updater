@@ -69,6 +69,8 @@ COPY scripts/adopt/helper-restore.mjs /opt/molecule-helper/restore.mjs
 # Sidecar contract path for the restore one-off (scripts/updater/restore.mjs).
 COPY scripts/updater/restore.mjs /opt/updater/restore.mjs
 COPY scripts/updater/backup-fallback.mjs /opt/updater/backup-fallback.mjs
+COPY scripts/updater/backup-probe.mjs /opt/updater/backup-probe.mjs
+COPY scripts/updater/db-size.mjs /opt/updater/db-size.mjs
 RUN set -eu; \
   if ldd /usr/local/bin/molecule-engine | grep -q "not found"; then \
     ldd /usr/local/bin/molecule-engine; echo "missing shared libraries" >&2; exit 1; \

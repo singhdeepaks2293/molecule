@@ -170,3 +170,23 @@ boundary; a compromised web-server handling a live Admin session is
 inside the approval boundary. Mitigations are provenance, prominent
 candidate hash, fast-forward only, verified backup before migration,
 and signed releases as the recorded follow-up.
+
+## Ownership contracts (ChatGPT P1 / Qwen audit)
+
+- Project `.env` is exactly `MOLECULE_OPERATOR_UID:10003` mode
+  `0640`, recorded at adoption. The sidecar refuses updates and
+  `.env` rewrites when the operator UID is unset or ownership
+  differs; it never widens `.env` to `0644`. Fix on the host:
+  `sudo chown <operator>:10003 .env && sudo chmod 0640 .env`, with
+  `MOLECULE_OPERATOR_UID=<operator>` in `.env`, then recreate the
+  updater.
+- Backups volume is `10003:10003` mode `2770`; backup artifacts are
+  helper-owned, group `10003`, mode `0640`. A root-owned volume
+  needs a full recursive repair (the preflight error prints the
+  exact command); a real trusted-helper probe file proves create +
+  group/mode inheritance + sidecar read before gate and again
+  after build.
+- One sidecar per journal volume: a second sidecar refuses to
+  start on the singleton flock. A failed gate clear never
+  synthesizes an operator acknowledgement; it strands gated with
+  `needsOperator` for the real operator reconcile endpoint.

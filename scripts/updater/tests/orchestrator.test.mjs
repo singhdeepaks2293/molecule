@@ -35,6 +35,8 @@ class FakeDocker {
     this.containerSeq = 1;
     this.containerId = 'app-container-1';
     this.startedAt = new Date().toISOString();
+    this.soleWriterCalls = [];
+    this.rogueWriter = false;
   }
   async inspectImage(ref) {
     const id = this.tags.get(ref) || ref;
@@ -65,7 +67,12 @@ class FakeDocker {
     return [{ Id: this.containerId,
       Ports: [{ PrivatePort: 8080, PublicPort: 7689, Type: 'tcp' }] }];
   }
-  async assertSoleDataWriter() { return []; }
+  async assertSoleDataWriter(volume, allowed) {
+    this.soleWriterCalls.push({ volume, allowed, helperRuns: this.helperRuns.length,
+      composeCalls: [...(this.composeCalls || [])] });
+    if (this.rogueWriter) throw new Error('sole-data-writer violation: rogue also mounts RW');
+    return allowed ? [allowed] : [];
+  }
   async pruneBuildCache() { this.pruneCalls++; if (this.onPrune) this.onPrune(); return { SpaceReclaimed: 4096 }; }
   async runHelper({ helperImageId, cmd, mounts, labels, onCreated }) {
     const spec = helperSpec({ helperImageId, cmd, mounts, labels });
@@ -73,11 +80,28 @@ class FakeDocker {
     this.helperRuns.push({ cmd, mounts, image: helperImageId });
     if (onCreated) await onCreated('helper-' + this.helperRuns.length, spec);
     const joined = cmd.join(' ');
+    if (joined.includes('backup-probe.mjs')) {
+      const name = cmd[cmd.length - 2].split('/').pop();
+      const nonce = cmd[cmd.length - 1];
+      const file = path.join(this.backupsDir, name);
+      fs.writeFileSync(file, nonce + '\n', { mode: 0o640 });
+      fs.chmodSync(file, 0o640);
+      const st = fs.lstatSync(file);
+      return { containerId: 'h', exitCode: 0, logs: JSON.stringify({
+        ok: true, path: cmd[cmd.length - 2], uid: st.uid, gid: st.gid,
+        mode: st.mode & 0o777, size: st.size }) };
+    }
+    if (joined.includes('db-size.mjs')) {
+      return { containerId: 'h', exitCode: 0, logs: JSON.stringify({
+        ok: true, db: this.dbBytes ?? 0, '-wal': this.walBytes ?? 0,
+        '-shm': 0, totalBytes: (this.dbBytes ?? 0) + (this.walBytes ?? 0) }) };
+    }
     if (joined.includes('--backup-db')) {
       const name = cmd[cmd.length - 1].split('/').pop();
       const file = path.join(this.backupsDir, name);
       execFileSync('sqlite3', [file,
         'CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES (28);']);
+      fs.chmodSync(file, 0o640);
       return { containerId: 'h', exitCode: 0, logs: '' };
     }
     if (joined.includes('--db-schema-version')) {
@@ -190,7 +214,9 @@ function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
     sentinelDir: path.join(dir, 'sentinel'), dataDir: path.join(dir, 'data'),
     dataVolumeName: 'molecule-data', backupsVolumeName: 'molecule-updater-backups',
     projectName: 'mol', composeFiles: [composeFile], envFiles: [], profiles: ['updater'],
-    service: 'molecule-web', helperImageId: HELPER_ID, expectedEngineUid: 10002,
+    service: 'molecule-web', helperImageId: HELPER_ID,
+    expectedEngineUid: process.getuid(), expectedRpcGid: process.getgid(),
+    sidecarUid: process.getuid(), operatorUid: process.getuid() === 0 ? 1000 : process.getuid(),
     buildTimeoutMs: 60000, drainTimeoutMs: 5000, pollMs: 1,
     layerCacheFactor: 2, headroomBytes: 1024, sqliteBin: 'sqlite3',
     appHealthUrl: 'http://unused/health', env: {},
@@ -201,9 +227,13 @@ function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
     deploymentId: 'instance-1', adoptionRecordHash: 'a'.repeat(64), controlVolumeId: 'uuid-1',
   };
   const adoption = { deployedCommit: DEPLOYED, deployedImageId: DEPLOYED_ID, ...identity };
+  try { fs.chownSync(envPath, cfg.operatorUid, cfg.expectedRpcGid); } catch {}
+  fs.chmodSync(envPath, 0o640);
+  fs.chmodSync(cfg.backupsDir, 0o2770);
   const docker = new FakeDocker(envPath);
   docker.backupsDir = cfg.backupsDir;
   const compose = new FakeCompose(docker);
+  docker.composeCalls = compose.calls;
   const engine = new FakeEngine({ healthFailsForCandidate });
   // Restored backup reverts the operation row to maintenance.
   docker.onRestore = () => { engine.state = 'maintenance'; };
@@ -219,6 +249,7 @@ function setup({ healthFailsForCandidate = false, freeBytes = 10 ** 12 } = {}) {
     provenanceFn: async () => ({ remoteUrl: 'canonical', head: CANDIDATE, clean: true }),
   });
   orchestrator.reconciled = true;
+  orchestrator.advanceRepoVolume = async (operationId, candidateCommit) => ({ ok: true, candidateCommit });
   return { dir, cfg, journal, keys, docker, compose, engine, gate, approvals, retention, orchestrator, envPath, statfsState };
 }
 
@@ -260,6 +291,11 @@ test('full D4 promotion: gate, backup, candidate, provisional+final, aliases, jo
   // except env-update intents resolved by envfile outcomes.
   const reloaded = new Journal(s.journal.file).load();
   assert.equal(reloaded.headHash, s.journal.headHash);
+  const soleLabels = s.journal.records
+    .filter((r) => r.action === 'sole-data-writer-verified').map((r) => r.label);
+  assert.ok(soleLabels.includes('before-backup'), JSON.stringify(soleLabels));
+  assert.ok(soleLabels.includes('before-candidate'), JSON.stringify(soleLabels));
+  assert.ok(soleLabels.indexOf('before-backup') < soleLabels.indexOf('before-candidate'));
   // Terminal run refused on re-accept.
   await assert.rejects(s.orchestrator.acceptRun('op1'), /terminal/);
 });
@@ -474,7 +510,7 @@ test('healthFailureReason surfaces failing layers / http / rpc error', () => {
   assert.match(healthFailureReason({ passed: false, error: 'socket gone' }), /socket gone/);
 });
 
-test('rollback gate clear failure retries via operator reconcile-clear, gate ends absent', async () => {
+test('rollback gate clear failure: no synthetic operator ack, gate remains for real operator', async () => {
   const s = setup({ healthFailsForCandidate: true });
   let jumps = 0;
   const realClock = () => new Date();
@@ -487,10 +523,11 @@ test('rollback gate clear failure retries via operator reconcile-clear, gate end
   };
   await approve(s);
   await s.orchestrator.acceptRun('op1', { wait: true });
-  assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back', JSON.stringify(s.orchestrator.lastResult));
-  assert.equal(s.gate.gatePresent(), false);
-  assert.ok(s.journal.last((r) => r.action === 'gate-clear-retry'));
-  assert.ok(s.journal.last((r) => r.kind === 'operator-acknowledge' && r.action === 'reconcile-clear'));
+  assert.equal(s.orchestrator.needsOperator, true);
+  assert.equal(s.gate.gatePresent(), true, 'gate stays until a real operator reconcile');
+  assert.ok(s.journal.last((r) => r.action === 'gate-clear-failed-operator-required'));
+  assert.ok(!s.journal.last((r) => r.kind === 'operator-acknowledge'),
+    'no synthetic operator acknowledgement was journaled');
 });
 
 test('acceptRun: synchronous reservation, gate refusal, claim-before-consume', async () => {
@@ -666,32 +703,41 @@ test('pollHealth bound to expected container ID+image; wrong container never pas
   assert.equal(good.passed, true);
 });
 
-test('env preflight verdict: sidecar-owned 0640 is host lockout, operator/0644 pass', () => {
-  assert.equal(envReadableVerdict({ uid: 10003, gid: 10003, mode: 0o640 }).hostReadable, false);
-  assert.equal(envReadableVerdict({ uid: 10003, gid: 10003, mode: 0o644 }).hostReadable, true);
-  assert.equal(envReadableVerdict({ uid: 1000, gid: 10003, mode: 0o640 }).hostReadable, true);
-  assert.equal(envReadableVerdict({ uid: 1000, gid: 1000, mode: 0o600 }).hostReadable, true);
+test('env preflight verdict: exact operator 0640 only, 0644/sidecar refuse', () => {
+  assert.equal(envReadableVerdict({ uid: 10003, gid: 10003, mode: 0o640 }, 1000).hostReadable, false);
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 10003, mode: 0o644 }, 1000).hostReadable, false,
+    '0644 other-readable never passes');
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 10003, mode: 0o640 }, 1000).hostReadable, true);
+  assert.equal(envReadableVerdict({ uid: 1001, gid: 10003, mode: 0o640 }, 1000).hostReadable, false,
+    'wrong operator uid refuses');
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 1000, mode: 0o640 }, 1000).hostReadable, false);
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 10003, mode: 0o640 }, null).hostReadable, false,
+    'unset operator uid refuses');
   const s = setup();
   assert.equal(s.orchestrator.verifyEnvReadable('op1').hostReadable, true);
   assert.ok(s.journal.last((r) => r.action === 'env-preflight'));
 });
 
-test('backups preflight: seeded 10003:10003 0755 repaired group-writable for helper', () => {
-  // Live ea2d748a: volume seeded from sidecar image /backups
-  // 10003:10003 0755; helper 10002:10003 group r-x -> EACCES.
+test('backups preflight: strict 2770/gid, repair, real helper probe', async () => {
   assert.equal(backupsWritableVerdict({ uid: 10003, gid: 10003, mode: 0o755 }).helperWritable, false);
   assert.equal(backupsWritableVerdict({ uid: 10003, gid: 10003, mode: 0o2770 }).helperWritable, true);
-  assert.equal(backupsWritableVerdict({ uid: 10002, gid: 10003, mode: 0o700 }).helperWritable, true);
-  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 1000, mode: 0o770 }).helperWritable, false);
+  assert.equal(backupsWritableVerdict({ uid: 10002, gid: 10003, mode: 0o700 }).helperWritable, false,
+    'helper-owner-only dir sidecar cannot traverse refuses');
+  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 1000, mode: 0o2770 }).helperWritable, false);
+  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 10003, mode: 0o2777 }).helperWritable, false);
   const s = setup();
   fs.chmodSync(s.cfg.backupsDir, 0o755);
-  const verdict = s.orchestrator.ensureBackupsWritable('op1');
+  const verdict = await s.orchestrator.ensureBackupsWritable('op1');
   assert.equal(verdict.helperWritable, true);
   const st = fs.statSync(s.cfg.backupsDir);
   assert.equal(st.mode & 0o7777, 0o2770);
-  assert.equal(st.gid, 10003);
   const rec = s.journal.last((r) => r.action === 'backups-preflight');
   assert.equal(rec.repaired, true);
+  assert.ok(s.journal.last((r) => r.action === 'backup-probe-verified'),
+    'real helper probe created + sidecar lstat verified');
+  assert.ok(s.docker.helperRuns.some((r) => r.cmd.join(' ').includes('backup-probe.mjs')));
+  assert.ok(!fs.readdirSync(s.cfg.backupsDir).some((n) => n.startsWith('.backup-probe-')),
+    'probe file cleaned up');
 });
 
 test('promotion tail best-effort: advanceRepo failure surfaced, post-ungate verified', async () => {
@@ -708,14 +754,16 @@ test('promotion tail best-effort: advanceRepo failure surfaced, post-ungate veri
   assert.equal(result.postUngateHealth.passed, true);
   assert.equal(result.postUngateHealth.gatePresent, false);
   assert.equal(s.gate.gatePresent(), false);
+  assert.equal(s.orchestrator.needsOperator, true, 'degraded tail sets needsOperator');
 });
 
-test('disk backup sizing from data mount; backups need includes backup bytes', async () => {
+test('disk backup sizing via helper db-size; backups need includes backup bytes', async () => {
   const s = setup();
   fs.mkdirSync(s.cfg.dataDir, { recursive: true });
   fs.writeFileSync(path.join(s.cfg.dataDir, 'molecule.db'), Buffer.alloc(5000));
   fs.writeFileSync(path.join(s.cfg.dataDir, 'molecule.db-wal'), Buffer.alloc(1000));
-  assert.equal(s.orchestrator.estimateBackupBytes(), 6600);
+  s.docker.dbBytes = 5000; s.docker.walBytes = 1000;
+  assert.equal(await s.orchestrator.estimateBackupBytes('op1'), 6600);
   s.orchestrator.diskPreflight({
     currentImageSize: 0, phase: 'test', buildRequired: false, backupBytes: 6600,
   });

@@ -84,7 +84,7 @@ test('.env CAS preserves unmanaged content byte-for-byte', () => {
   fs.writeFileSync(envPath, original);
   const journal = new Journal(path.join(dir, 'journal.jsonl')).load();
   const r = updateEnvCas(envPath, { MOLECULE_IMAGE: 'molecule-web:abc123', MOLECULE_START_MAINTENANCE: '1' },
-    { journal, operationId: 'op1' });
+    { journal, operationId: 'op1', operatorUid: process.getuid(), gid: process.getgid() });
   const final = fs.readFileSync(envPath, 'utf8');
   assert.equal(unmanagedHash(final), unmanagedHash(original));
   assert.match(final, /SECRET_TOKEN=do-not-touch/);
@@ -92,7 +92,7 @@ test('.env CAS preserves unmanaged content byte-for-byte', () => {
     { MOLECULE_IMAGE: 'molecule-web:abc123', MOLECULE_START_MAINTENANCE: '1' });
   assert.equal(r.attempts, 1);
   assert.equal(journal.find((x) => x.action === 'env-update').length, 2); // intent + outcome
-  assert.throws(() => updateEnvCas(envPath, { SECRET_TOKEN: 'x' }), /unmanaged/);
+  assert.throws(() => updateEnvCas(envPath, { SECRET_TOKEN: 'x' }, { operatorUid: process.getuid(), gid: process.getgid() }), /unmanaged/);
 });
 
 test('.env CAS detects concurrent operator edit and retries from new content', () => {
@@ -101,6 +101,7 @@ test('.env CAS detects concurrent operator edit and retries from new content', (
   fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\nOPERATOR=before\n');
   let raced = false;
   const r = updateEnvCas(envPath, { MOLECULE_IMAGE: 'molecule-web:new' }, {
+    operatorUid: process.getuid(), gid: process.getgid(),
     hooks: {
       beforeRename(attempt) {
         if (attempt === 1 && !raced) {
@@ -123,45 +124,58 @@ test('.env CAS honours advisory lock and refuses persistent churn', () => {
   const envPath = path.join(dir, '.env');
   fs.writeFileSync(envPath, 'A=1\n');
   fs.writeFileSync(path.join(dir, ENV_LOCK_FILE), 'operator');
-  assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }), /advisory lock/);
+  assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }, { operatorUid: process.getuid(), gid: process.getgid() }), /advisory lock/);
   fs.unlinkSync(path.join(dir, ENV_LOCK_FILE));
   let n = 100;
   assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }, {
-    maxRetries: 3,
+    operatorUid: process.getuid(), gid: process.getgid(), maxRetries: 3,
     hooks: { beforeRename() { fs.writeFileSync(envPath, `A=${++n}\n`); } },
   }), /kept changing/);
 });
 
-test('.env CAS preserves host owner, group 10003, mode 0640 across rewrites', () => {
+test('.env CAS preserves exact operator owner, rpc group, mode 0640 across rewrites', () => {
   const dir = tmp();
   const envPath = path.join(dir, '.env');
   fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\nPORT=7689\n');
-  // Host operator owns .env (uid 1000); sidecar rewrites managed keys.
-  try { fs.chownSync(envPath, 1000, 1000); } catch { /* non-root test host */ }
+  try { fs.chownSync(envPath, 1000, 10003); } catch { /* non-root test host */ }
   const before = fs.statSync(envPath);
+  const gid = before.gid === 10003 ? 10003 : process.getgid();
   for (const image of ['molecule-web:new1', 'molecule-web:new2']) {
-    const r = updateEnvCas(envPath, { MOLECULE_IMAGE: image });
+    const r = updateEnvCas(envPath, { MOLECULE_IMAGE: image },
+      { operatorUid: before.uid, gid });
     const st = fs.statSync(envPath);
-    assert.equal(st.uid, before.uid, 'existing owner preserved, never sidecar-owned');
-    if (r.ownership.fallback === null) {
-      assert.equal(st.gid, 10003);
-      assert.equal(st.mode & 0o777, 0o640);
-    } else {
-      // No effective CAP_CHOWN: host-readable, never 0600 lockout.
-      assert.ok((st.mode & 0o444) !== 0, 'host-readable fallback');
-      assert.notEqual(st.mode & 0o777, 0o600);
-    }
+    assert.equal(st.uid, before.uid, 'exact operator preserved, never sidecar-owned');
+    assert.equal(st.gid, gid);
+    assert.equal(st.mode & 0o777, 0o640);
+    assert.equal(r.ownership.fallback, null);
   }
 });
 
-test('.env owner is sidecar uid 10003: host-readable 0644 fallback, never 0640 lockout', () => {
+test('.env sidecar-owned or unset operator: refusal, never 0644 fallback', () => {
   const dir = tmp();
   const envPath = path.join(dir, '.env');
   fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\n');
-  const r = applyEnvOwnership(envPath, 10003, {});
-  assert.equal(r.fallback, 'host-readable');
-  assert.equal(fs.statSync(envPath).mode & 0o777, 0o644);
-  const r2 = applyEnvOwnership(envPath, null, {});
-  assert.equal(r2.fallback, 'host-readable');
-  assert.equal(fs.statSync(envPath).mode & 0o777, 0o644);
+  fs.chmodSync(envPath, 0o640);
+  assert.throws(() => applyEnvOwnership(envPath, 10003, { operatorUid: 1000 }),
+    /exact operator/);
+  assert.throws(() => applyEnvOwnership(envPath, null, {}), /exact operator/);
+  assert.throws(() => updateEnvCas(envPath, { MOLECULE_IMAGE: 'x' }),
+    /exact operator/);
+  assert.equal(fs.statSync(envPath).mode & 0o777, 0o640, 'never widened to 0644');
+});
+
+test('.env lock TTL: stale lock taken over, fresh lock defers, own lock released', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\n');
+  const lockPath = path.join(dir, ENV_LOCK_FILE);
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'dead' }));
+  const old = new Date(Date.now() - 11 * 60 * 1000);
+  fs.utimesSync(lockPath, old, old);
+  const journal = new Journal(path.join(dir, 'journal.jsonl')).load();
+  const r = updateEnvCas(envPath, { MOLECULE_IMAGE: 'molecule-web:new' },
+    { journal, operationId: 'op1', operatorUid: process.getuid(), gid: process.getgid() });
+  assert.equal(r.attempts, 1);
+  assert.ok(journal.last((x) => x.action === 'env-lock-stale-takeover'));
+  assert.equal(fs.existsSync(lockPath), false, 'own lock released');
 });

@@ -86,7 +86,7 @@ test('sidecar startup reconcile + internal HTTP endpoints', async () => {
 
     res = await fetch(base + '/operator/acknowledge-breach', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageId: 'sha256:' + '9'.repeat(64) }),
+      body: JSON.stringify({ acknowledge: true, imageId: 'sha256:' + '9'.repeat(64) }),
     });
     assert.equal(res.status, 200);
   } finally {
@@ -104,18 +104,19 @@ test('restore.mjs atomic restore, stale WAL removal, hash refusal', () => {
   fs.writeFileSync(path.join(dataDir, 'molecule.db'), 'corrupt-candidate-db');
   fs.writeFileSync(path.join(dataDir, 'molecule.db-wal'), 'stale');
   fs.writeFileSync(path.join(dataDir, 'molecule.db-shm'), 'stale');
+  fs.chmodSync(backup, 0o640);
   const hash = sha256File(backup);
   assert.throws(() => restoreDb({
-    backup, dataDir, expectedSha256: 'f'.repeat(64),
+    backup, dataDir, expectedSha256: 'f'.repeat(64), backupGid: process.getgid(),
   }), /live DB untouched/);
   assert.equal(fs.readFileSync(path.join(dataDir, 'molecule.db'), 'utf8'), 'corrupt-candidate-db');
-  const result = restoreDb({ backup, dataDir, expectedSha256: hash });
+  const result = restoreDb({ backup, dataDir, expectedSha256: hash, backupGid: process.getgid() });
   assert.equal(result.sha256, hash);
   assert.equal(fs.existsSync(path.join(dataDir, 'molecule.db-wal')), false);
   assert.equal(fs.existsSync(path.join(dataDir, 'molecule.db-shm')), false);
   assert.equal(fs.statSync(path.join(dataDir, 'molecule.db')).mode & 0o777, 0o600);
   // Idempotent re-run.
-  assert.equal(restoreDb({ backup, dataDir, expectedSha256: hash }).sha256, hash);
+  assert.equal(restoreDb({ backup, dataDir, expectedSha256: hash, backupGid: process.getgid() }).sha256, hash);
 });
 
 test('restore.mjs schema-version refusal leaves live DB untouched', () => {
@@ -126,13 +127,14 @@ test('restore.mjs schema-version refusal leaves live DB untouched', () => {
   const dataDir = path.join(dir, 'data');
   fs.mkdirSync(dataDir);
   fs.writeFileSync(path.join(dataDir, 'molecule.db'), 'live-db');
+  fs.chmodSync(backup, 0o640);
   const hash = sha256File(backup);
   assert.throws(() => restoreDb({
-    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 30,
+    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 30, backupGid: process.getgid(),
   }), /schema version 28 != expected 30/);
   assert.equal(fs.readFileSync(path.join(dataDir, 'molecule.db'), 'utf8'), 'live-db');
   const result = restoreDb({
-    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 28,
+    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 28, backupGid: process.getgid(),
   });
   assert.equal(result.schemaVersion, 28);
 });

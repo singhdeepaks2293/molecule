@@ -10,7 +10,8 @@ import { buildSnapshot, checkDrift, composeFilesReferenceManagedVar, openSnapsho
 import { updateEnvCas, parseManaged, unmanagedHash } from './envfile.mjs';
 import { freshCloneAndVerify, deployedCommitFromRecords } from './provenance.mjs';
 import { commitTag, aliasTag, IMAGE_REPO } from './retention.mjs';
-import { verifyBackupFile, safeBackupPath, assertRegularBackupFile } from './backup.mjs';
+import { verifyBackupFile, safeBackupPath, assertRegularBackupFile, BACKUP_FILE_MODE } from './backup.mjs';
+import { randomBytes } from 'node:crypto';
 import { envFilePath, snapshotFile } from './config.mjs';
 import { isTerminal } from './attestation.mjs';
 import { statusLive, parseExpectedStateMismatch } from './engine-rpc.mjs';
@@ -61,34 +62,28 @@ export function imageEnvCommit(image) {
   return null;
 }
 
-// .env readability verdict for the preflight: the sidecar must be
-// able to read/write it AND the host operator (who runs host-side
-// `docker compose`) must be able to read it. Host-readable means
-// other-read, or owner-read by a non-sidecar uid (the operator;
-// live lockout was 10003:10003 mode 0640, unreadable by uid 1000
-// who is not in group 10003). Group-read alone never proves the
-// operator can read it.
-export function envReadableVerdict({ uid, gid, mode }) {
+// .env verdict: exact operator uid, rpc gid, mode 0640, and the
+// sidecar can read the file + write the DIRECTORY (CAS renames a
+// temp over it; file W_OK is neither needed nor present at 0640
+// group-read). Other-readable (0644) or any other owner refuses:
+// .env may carry operator secrets and widening it is never a fix.
+export function envReadableVerdict({ uid, gid, mode }, operatorUid = null, rpcGid = 10003, sidecarUid = 10003) {
   const m = mode & 0o777;
-  const hostReadable = (m & 0o004) !== 0 || (uid !== 10003 && (m & 0o400) !== 0);
-  return { hostReadable, uid, gid, mode: m };
+  const exactOperator = Number.isSafeInteger(operatorUid) && operatorUid >= 0 &&
+    operatorUid !== sidecarUid && uid === operatorUid && gid === rpcGid && m === 0o640;
+  return { hostReadable: exactOperator, exactOperator, operatorUid, uid, gid, mode: m };
 }
 
-// Backups-volume writability for the trusted helper (10002:10003,
-// docker.mjs HELPER_USER). The volume is Compose-created and seeded
-// from the SIDECAR image's /backups (10003:10003, default 0755), so
-// the helper's group had r-x only and backup-create died EACCES
-// opening /backups/backup-<op>.db — after gate set + old stopped
-// (live ea2d748a). Helper needs w+x on the directory: as owner
-// (10002), via group 10003, or other. Group-writable setgid 2770
-// is the fix: sidecar (10003) and helper (10002:10003) both write,
-// backups inherit group 10003 for sidecar verify/delete.
-export function backupsWritableVerdict({ uid, gid, mode }) {
+// Backups-volume contract: real directory (never symlink), gid
+// 10003, mode 2770 (setgid so artifacts inherit rpc group), owner
+// sidecar or helper. Anything else — other-writable, foreign gid,
+// no setgid, owner-only helper dir the sidecar cannot traverse —
+// refuses or is repaired before any gate/stop.
+export function backupsWritableVerdict({ uid, gid, mode, isDirectory = true, isSymbolicLink = false },
+    { rpcGid = 10003, helperUid = 10002, sidecarUid = 10003 } = {}) {
   const m = mode & 0o7777;
-  const helperWritable =
-    (uid === 10002 && (m & 0o300) === 0o300) ||
-    (gid === 10003 && (m & 0o030) === 0o030) ||
-    (m & 0o003) === 0o003;
+  const helperWritable = !!isDirectory && !isSymbolicLink &&
+    gid === rpcGid && m === 0o2770 && (uid === helperUid || uid === sidecarUid);
   return { helperWritable, uid, gid, mode: m };
 }
 
@@ -114,6 +109,7 @@ export class UpdateOrchestrator {
     this.reconcileReport = null;
     this.lastResult = null;
     this.opState = null;
+    this.rollbackInFlight = new Map(); // operationId -> Promise (reentrancy guard)
     // Bounded scrubbed live log tail for GUI progress (#35).
     this.liveLog = new LiveLog();
   }
@@ -391,15 +387,27 @@ export class UpdateOrchestrator {
   // Backup sizing from the RO data mount when visible: db + wal
   // (+10% slack). Unknown (mount absent) = 0, headroom still applies;
   // never invent a size.
-  estimateBackupBytes() {
-    try {
-      let total = 0;
-      for (const name of ['molecule.db', 'molecule.db-wal']) {
-        const file = path.join(this.cfg.dataDir, name);
-        if (fs.existsSync(file)) total += fs.statSync(file).size;
-      }
-      return Math.ceil((total * 11) / 10);
-    } catch { return 0; }
+  async estimateBackupBytes(operationId) {
+    // Helper-measured: sidecar RO mount cannot stat the 0600
+    // engine DB inside its 0700 dir, and a guessed 0 under-sizes
+    // disk preflight. Helper failure refuses before build/gate.
+    const run = await this.helperOneOff(operationId, 'db-size-probe', {
+      entrypoint: ['node'],
+      cmd: ['/opt/updater/db-size.mjs', '/data/molecule.db'],
+      mounts: [{ Type: 'volume', Source: this.cfg.dataVolumeName, Target: '/data', ReadOnly: true }],
+    });
+    if (run.exitCode !== 0) {
+      throw new Error(`db size helper exit ${run.exitCode}: ${String(run.logs || '').slice(-500)}; refusing before build`);
+    }
+    const parsed = JSON.parse(String(run.logs).trim().split('\n').pop());
+    if (!Number.isSafeInteger(parsed.totalBytes) || parsed.totalBytes < 0) {
+      throw new Error(`db size helper returned invalid totalBytes ${parsed.totalBytes}; refusing before build`);
+    }
+    const bytes = Math.ceil((parsed.totalBytes * 11) / 10);
+    this.journal.observation('backup-size-estimate', {
+      operationId, dbBytes: parsed.db, walBytes: parsed['-wal'] ?? 0, backupBytes: bytes,
+    });
+    return bytes;
   }
 
   // Trusted-helper image must exist at its pinned ID BEFORE the gate
@@ -423,19 +431,29 @@ export class UpdateOrchestrator {
   // Fail here, before anything is gated or stopped.
   verifyEnvReadable(operationId) {
     const file = envFilePath(this.cfg);
+    const dir = path.dirname(file);
     let st, content;
     try {
-      fs.accessSync(file, fs.constants.R_OK | fs.constants.W_OK);
-      st = fs.statSync(file);
+      const lst = fs.lstatSync(file);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new Error('.env is not a regular file (symlink/non-file refused)');
+      }
+      // File R_OK (group-read at 0640) + directory W_OK/X_OK for
+      // the CAS temp+rename. File W_OK must NOT be required: the
+      // sidecar is group, not owner, at the exact 0640 contract.
+      fs.accessSync(file, fs.constants.R_OK);
+      fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+      st = lst;
       content = fs.readFileSync(file, 'utf8');
     } catch (e) {
-      throw new Error(`.env preflight: ${file} not readable/writable by updater (${e.message}); refusing before gate`);
+      throw new Error(`.env preflight: ${file} not readable by updater / project dir not writable for CAS rename (${e.message}); refusing before gate`);
     }
-    const verdict = { ...envReadableVerdict(st),
+    const verdict = { ...envReadableVerdict(st, this.cfg.operatorUid ?? null, this.cfg.expectedRpcGid ?? 10003, this.cfg.sidecarUid ?? 10003),
       contentHash: sha256hex(content), unmanagedHash: unmanagedHash(content) };
     this.journal.observation('env-preflight', { operationId, ...verdict });
-    if (!verdict.hostReadable) {
-      throw new Error(`.env preflight: ${file} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} is not host-readable (operator cannot run docker compose against it); refusing before gate — chown it to the operator or chmod 0644`);
+    if (!verdict.exactOperator) {
+      throw new Error(
+        `.env preflight: ${file} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} != exact operator ${this.cfg.operatorUid ?? 'unset (MOLECULE_OPERATOR_UID)'}:10003 0640; refusing before gate — fix: sudo chown <operator>:10003 ${file} && sudo chmod 0640 ${file}, record MOLECULE_OPERATOR_UID=<operator> (never chmod 0644)`);
     }
     return verdict;
   }
@@ -445,31 +463,107 @@ export class UpdateOrchestrator {
   // repairing group-writable setgid in place when the sidecar owns
   // the directory (the live seeded 10003:10003 0755 case). Refuse
   // here rather than EACCES after the old container is stopped.
-  ensureBackupsWritable(operationId) {
+  async ensureBackupsWritable(operationId) {
     const dir = this.cfg.backupsDir;
     let st;
     try {
-      fs.mkdirSync(dir, { recursive: true });
-      st = fs.statSync(dir);
+      st = fs.lstatSync(dir);
     } catch (e) {
-      throw new Error(`backups preflight: ${dir} not accessible by updater (${e.message}); refusing before gate`);
+      if (e.code !== 'ENOENT') {
+        throw new Error(`backups preflight: ${dir} not accessible by updater (${e.message}); refusing before gate`);
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      st = fs.lstatSync(dir);
     }
-    let verdict = backupsWritableVerdict(st);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`backups preflight: ${dir} is not a real directory (symlink/non-dir refused); refusing before gate`);
+    }
+    const idOpts = { rpcGid: this.cfg.expectedRpcGid ?? 10003, helperUid: this.cfg.expectedEngineUid ?? 10002, sidecarUid: this.cfg.sidecarUid ?? 10003 };
+    let verdict = backupsWritableVerdict({ ...st, isDirectory: true }, idOpts);
     let repaired = false;
     if (!verdict.helperWritable) {
+      // Repair in place when the sidecar owns the directory,
+      // including existing artifacts: a root-owned backups volume
+      // needs a FULL recursive chown (dir-only repair leaves
+      // root-owned backup files the sidecar cannot verify/delete).
       try {
-        if (st.gid !== 10003) fs.chownSync(dir, -1, 10003);
+        fs.chownSync(dir, idOpts.sidecarUid, idOpts.rpcGid);
         fs.chmodSync(dir, 0o2770);
+        for (const name of fs.readdirSync(dir)) {
+          const file = path.join(dir, name);
+          const lst = fs.lstatSync(file);
+          if (lst.isSymbolicLink()) continue; // never follow; verify/delete paths refuse it
+          if (lst.isDirectory()) { fs.chownSync(file, idOpts.sidecarUid, idOpts.rpcGid); fs.chmodSync(file, 0o2770); }
+          else if (lst.isFile()) {
+            try { fs.chownSync(file, idOpts.helperUid, idOpts.rpcGid); } catch { fs.chownSync(file, idOpts.sidecarUid, idOpts.rpcGid); }
+            fs.chmodSync(file, BACKUP_FILE_MODE);
+          }
+        }
         repaired = true;
-        st = fs.statSync(dir);
-        verdict = backupsWritableVerdict(st);
-      } catch { /* verdict below names the operator fix */ }
+        st = fs.lstatSync(dir);
+        verdict = backupsWritableVerdict({ ...st, isDirectory: true }, idOpts);
+      } catch { /* verdict below names the full operator fix */ }
     }
     this.journal.observation('backups-preflight', { operationId, dir, repaired, ...verdict });
     if (!verdict.helperWritable) {
-      throw new Error(`backups preflight: ${dir} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o7777).toString(8)} is not writable by helper 10002:10003; refusing before gate — fix volume ownership: docker run --rm -v ${this.cfg.backupsVolumeName}:/backups alpine sh -c 'chown 10003:10003 /backups && chmod 2770 /backups'`);
+      throw new Error(`backups preflight: ${dir} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o7777).toString(8)} != 10003:10003 2770; refusing before gate — fix volume ownership recursively: docker run --rm -v ${this.cfg.backupsVolumeName}:/backups alpine sh -c 'chown -R 10003:10003 /backups && chmod 2770 /backups && find /backups -type f -exec chown 10002:10003 {} + -exec chmod 0640 {} +'`);
     }
+    await this.probeBackupsWithHelper(operationId);
     return verdict;
+  }
+
+  // Real helper probe: arithmetic on the sidecar's stat proves
+  // neither that the helper can create in the named volume, that
+  // the volume is the same filesystem as cfg.backupsDir, nor that
+  // created files land helper:10003 0640 readable by the sidecar.
+  async probeBackupsWithHelper(operationId) {
+    const nonce = randomBytes(12).toString('hex');
+    const probeName = `.backup-probe-${operationId}-${nonce.slice(0, 8)}`;
+    const probePath = path.join(this.cfg.backupsDir, probeName);
+    try {
+      const run = await this.helperOneOff(operationId, 'backup-probe', {
+        entrypoint: ['node'],
+        cmd: ['/opt/updater/backup-probe.mjs', `/backups/${probeName}`, nonce],
+        mounts: [{ Type: 'volume', Source: this.cfg.backupsVolumeName, Target: '/backups', ReadOnly: false }],
+      });
+      if (run.exitCode !== 0) {
+        throw new Error(`backup probe helper exit ${run.exitCode}: ${String(run.logs || '').slice(-500)}; refusing before gate`);
+      }
+      const reported = JSON.parse(String(run.logs).trim().split('\n').pop());
+      const st = fs.lstatSync(probePath);
+      const content = fs.readFileSync(probePath, 'utf8').trim();
+      const expectedUid = this.cfg.expectedEngineUid ?? 10002;
+      const expectedGid = this.cfg.expectedRpcGid ?? 10003;
+      const facts = { uid: st.uid, gid: st.gid, mode: st.mode & 0o777 };
+      if (st.isSymbolicLink() || !st.isFile() || content !== nonce ||
+          facts.uid !== expectedUid || facts.gid !== expectedGid ||
+          facts.mode !== BACKUP_FILE_MODE ||
+          reported.uid !== facts.uid || reported.gid !== facts.gid ||
+          reported.mode !== facts.mode) {
+        throw new Error(
+          `backup probe mismatch: sidecar lstat ${JSON.stringify(facts)} content-ok=${content === nonce} helper=${JSON.stringify(reported)} expected ${expectedUid}:${expectedGid} 0640; refusing before gate`);
+      }
+      this.journal.observation('backup-probe-verified', { operationId, ...facts });
+      return facts;
+    } finally {
+      try { fs.unlinkSync(probePath); } catch { /* absent on helper failure */ }
+      try {
+        const fd = fs.openSync(this.cfg.backupsDir, 'r');
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      } catch { /* journal/probe verdict already recorded */ }
+    }
+  }
+
+  // Journaled sole-writer assertion at the exact points where a
+  // second RW data writer would corrupt the transition.
+  async assertSoleWriter(operationId, label, allowedContainerId = null) {
+    const writers = await this.act('sole-data-writer', operationId,
+      { label, allowedContainerId },
+      () => this.docker.assertSoleDataWriter(this.cfg.dataVolumeName, allowedContainerId));
+    this.journal.observation('sole-data-writer-verified', {
+      operationId, label, allowedContainerId, writers,
+    });
+    return writers;
   }
 
   // Sonnet round-2: .env is read at preflight but consumed by
@@ -520,10 +614,19 @@ export class UpdateOrchestrator {
       }
     }
     const describe = (m) => `${m.ip}:${m.port}/${m.proto}`;
-    if (!mine.length || typeof this.docker.listContainers !== 'function')
-      return mine.map(describe);
-    const running = await this.docker.listContainers({ all: false }).catch(() => null);
-    if (!running) return mine.map(describe);
+    // Fail closed: without a published binding and a successful
+    // container list, port ownership is unproven and HTTP health
+    // could be answered by a leftover owner.
+    if (!mine.length) {
+      throw new Error(`${label} container ${container.Id} publishes no host port; port ownership unproven, refusing health`);
+    }
+    if (typeof this.docker.listContainers !== 'function') {
+      throw new Error('docker listContainers unavailable; port ownership unproven, refusing health');
+    }
+    const running = await this.docker.listContainers({ all: false });
+    if (!Array.isArray(running)) {
+      throw new Error('docker listContainers returned no list; port ownership unproven, refusing health');
+    }
     const wildcard = (ip) => !ip || ip === '0.0.0.0' || ip === '::';
     for (const other of running) {
       if (other.Id === container.Id) continue;
@@ -650,7 +753,7 @@ export class UpdateOrchestrator {
         this.cfg.projectName, this.cfg.service).catch(() => null);
       const envWrite = await this.act('env-clear-maintenance-rollback', operationId, {}, async () =>
         updateEnvCas(envFilePath(this.cfg), { MOLECULE_START_MAINTENANCE: '0' },
-          { journal: this.journal, operationId }));
+          { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
       this.assertEnvContentHash(operationId, envWrite?.contentHash, 'previous-ungated');
       const upStartedAt = this.clock();
       await this.act('compose-recreate-previous-ungated', operationId, {},
@@ -733,7 +836,7 @@ export class UpdateOrchestrator {
       envSnapshotImage = parseManaged(
         fs.existsSync(envFilePath(cfg)) ? fs.readFileSync(envFilePath(cfg), 'utf8') : '',
       ).MOLECULE_IMAGE || null;
-      this.ensureBackupsWritable(operationId);
+      await this.ensureBackupsWritable(operationId);
 
       const rendered = await this.act('compose-config-render', operationId, {},
         () => this.compose.renderConfig());
@@ -781,7 +884,7 @@ export class UpdateOrchestrator {
       }).catch((e) => {
         this.journal.observation('retention-prune-failed', { operationId, error: e.message });
       });
-      const backupBytes = this.estimateBackupBytes();
+      const backupBytes = await this.estimateBackupBytes(operationId);
       await this.diskPreflightWithPruneRetry(operationId, {
         currentImageSize: deployed.imageSize, phase: 'pre-clone',
         buildRequired: !existing.reuse, backupBytes,
@@ -883,6 +986,9 @@ export class UpdateOrchestrator {
       // ---- Step 5: maintenance + drain, durably gated ------------
       phase = 'maintenance';
       this.assertEnvUnmanagedUnchanged(operationId, envBaseline, 'before-gate');
+      // Re-probe after the long build: backups drift discovered
+      // after gate/stop strands the deployment.
+      await this.ensureBackupsWritable(operationId);
       const drainDeadline = new Date(this.clock().getTime() + cfg.drainTimeoutMs);
       this.journal.observation('drain-deadline', { operationId, deadline: drainDeadline.toISOString() });
       let deployedSchema = null;
@@ -958,6 +1064,7 @@ export class UpdateOrchestrator {
       await this.act('compose-stop', operationId, { service: cfg.service },
         () => this.compose.stopService(30));
       await this.confirmAppExited(operationId);
+      await this.assertSoleWriter(operationId, 'before-backup', null);
 
       // ---- Step 7: verified backup via trusted helper ------------
       phase = 'backup';
@@ -987,7 +1094,10 @@ export class UpdateOrchestrator {
         if (fb.exitCode !== 0) throw new Error(`backup helper exit ${backupRun.exitCode}: ${(backupRun.logs || '').slice(-300)}; fallback exit ${fb.exitCode}: ${fb.logs.slice(-500)}`);
       }
       backup = await this.act('backup-verify', operationId, { backupName },
-        () => this.backupVerifyFn(backupPath, { sqliteBin: cfg.sqliteBin }));
+        () => this.backupVerifyFn(backupPath, { sqliteBin: cfg.sqliteBin,
+          expectedUid: cfg.expectedEngineUid ?? 10002,
+          expectedGid: cfg.expectedRpcGid ?? 10003,
+          expectedMode: BACKUP_FILE_MODE }));
       if (!Number.isSafeInteger(backup.schemaVersion) ||
           (deployedSchema !== null && backup.schemaVersion !== deployedSchema) ||
           (Number.isSafeInteger(manifest.maxRollbackSchema) &&
@@ -999,15 +1109,17 @@ export class UpdateOrchestrator {
       this.journal.append('backup-verified', {
         operationId, backupName, sha256: backup.sha256, size: backup.size,
         schemaVersion: backup.schemaVersion, sourceImageId: deployed.imageId,
+        uid: backup.uid ?? null, gid: backup.gid ?? null, mode: backup.mode ?? null,
       });
 
       // ---- Step 8: start candidate -------------------------------
       phase = 'candidate-start';
+      await this.assertSoleWriter(operationId, 'before-candidate', null);
       this.assertEnvUnmanagedUnchanged(operationId, envBaseline, 'before-candidate-env');
       const candidateEnvWrite = await this.act('env-set-candidate', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), {
           MOLECULE_IMAGE: commitTag(candidateCommit), MOLECULE_START_MAINTENANCE: '1',
-        }, { journal: this.journal, operationId }));
+        }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
       envSetCandidate = true;
       await this.verifyLifecycleRefs(operationId, deployed, candidateImageId);
       this.assertEnvContentHash(operationId, candidateEnvWrite?.contentHash, 'candidate');
@@ -1020,7 +1132,7 @@ export class UpdateOrchestrator {
       const candidateContainer = await this.captureAppContainer(
         operationId, candidateImageId, 'candidate',
         { notContainerId: appContainer.Id, notBefore: candidateUpStartedAt });
-      await this.docker.assertSoleDataWriter(cfg.dataVolumeName, candidateContainer.Id);
+      await this.assertSoleWriter(operationId, 'candidate-started', candidateContainer.Id);
       await this.setStage(operationId, 'migrating', { tolerantOrder: true });
       // Health deadline starts AFTER compose up, so a slow recreate
       // does not eat the candidate's startup window.
@@ -1051,7 +1163,7 @@ export class UpdateOrchestrator {
       phase = 'promotion';
       const promotedEnvWrite = await this.act('env-clear-maintenance', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), { MOLECULE_START_MAINTENANCE: '0' },
-          { journal: this.journal, operationId }));
+          { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
       this.assertEnvContentHash(operationId, promotedEnvWrite?.contentHash, 'promoted');
       const promotedUpStartedAt = this.clock();
       await this.act('compose-recreate-promoted', operationId, { service: cfg.service },
@@ -1144,8 +1256,12 @@ export class UpdateOrchestrator {
         this.journal.observation('post-ungate-verify-failed', {
           operationId, ...postUngateHealth,
         });
-        if (postUngateHealth.gatePresent) this.needsOperator = true;
+        // Degraded post-ungate state is operator territory even
+        // though promotion is terminal: never report clean while
+        // the promoted release is unverified/unhealthy ungated.
+        this.needsOperator = true;
       }
+      if (tailErrors.length) this.needsOperator = true;
       this.journal.observation('final-steady-state', {
         operationId, currentImageId: candidateImageId, previousImageId: deployed.imageId,
         graceDeadline: new Date(finalAt.getTime() + 5 * 60 * 1000).toISOString(),
@@ -1224,7 +1340,7 @@ export class UpdateOrchestrator {
           const recoveryEnvWrite = await this.act('env-set-previous-recovery', operationId, {}, async () =>
             updateEnvCas(envFilePath(cfg), {
               MOLECULE_IMAGE: recoveryImageRef, MOLECULE_START_MAINTENANCE: '1',
-            }, { journal: this.journal, operationId }));
+            }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
           this.assertEnvContentHash(operationId, recoveryEnvWrite?.contentHash, 'previous-recovery');
           await this.act('compose-up-previous-recovery', operationId, {},
             () => this.compose.upService());
@@ -1252,6 +1368,7 @@ export class UpdateOrchestrator {
           return { operationId, outcome: 'recovery', error: `${e.message}; recovery: ${clearErr.message}` };
         }
         const ungatedRestart = await this.ungatedRestartPrevious(operationId, deployed);
+        if (!ungatedRestart.ok) this.needsOperator = true;
         return { operationId, outcome: 'failed', error: e.message, phase, ungatedRestart };
       }
       const recorded = await this.engine.recordOutcome(
@@ -1362,20 +1479,42 @@ export class UpdateOrchestrator {
         healthEvidence,
       });
     } catch (e) {
-      this.journal.observation('gate-clear-retry', {
+      // NEVER synthesize an operator acknowledgement: the
+      // operator-reconcile path requires a real operator ack via
+      // its endpoint. A failed clear strands gated + needsOperator
+      // for that real reconciliation, journaled here.
+      this.needsOperator = true;
+      this.journal.observation('gate-clear-failed-operator-required', {
         operationId, operationState, error: e.message,
+        gatePresent: this.gate.gatePresent(),
       });
-      this.liveLog.push(`gate clear failed (${e.message}); retrying via operator reconcile-clear…`);
-      return this.gate.operatorReconcileClear({
-        acknowledge: true, operationId, operationState,
-        dbEvidenceProvider: () => this.dbEvidence(operationId),
-        healthEvidence,
-      });
+      this.liveLog.push(`gate clear failed (${e.message}); operator reconcile required (no synthetic acknowledgement)`);
+      throw e;
     }
   }
 
   // ---- Step 11: rollback ------------------------------------------
-  async rollback({ operationId, op, deployed, candidateImageId, backup, lastHealth, gateObservedUnset, reason, envSnapshotImage = null }) {
+  async rollback(args) {
+    const { operationId } = args;
+    if (this.rollbackInFlight.has(operationId)) {
+      this.journal.observation('rollback-reentrant-joined', { operationId });
+      return this.rollbackInFlight.get(operationId);
+    }
+    const terminal = this.terminalJournalOutcome(operationId);
+    if (terminal) {
+      this.journal.observation('rollback-reentrant-terminal', {
+        operationId, outcome: terminal.outcome,
+      });
+      return { operationId, outcome: terminal.outcome,
+        reason: terminal.reason || 'already terminal; rollback not re-entered' };
+    }
+    const run = this.rollbackOnce(args)
+      .finally(() => { this.rollbackInFlight.delete(operationId); });
+    this.rollbackInFlight.set(operationId, run);
+    return run;
+  }
+
+  async rollbackOnce({ operationId, op, deployed, candidateImageId, backup, lastHealth, gateObservedUnset, reason, envSnapshotImage = null }) {
     const cfg = this.cfg;
     const manifest = op.manifest;
     this.liveLog.setStage('rolling_back');
@@ -1460,15 +1599,20 @@ export class UpdateOrchestrator {
       const backupName = `backup-${operationId}.db`;
       const reverified = await this.act('backup-reverify', operationId, { backupName },
         () => this.backupVerifyFn(path.join(cfg.backupsDir, backupName),
-          { sqliteBin: cfg.sqliteBin, expectedHash: backup.sha256 }));
+          { sqliteBin: cfg.sqliteBin, expectedHash: backup.sha256,
+            expectedUid: cfg.expectedEngineUid ?? 10002,
+            expectedGid: cfg.expectedRpcGid ?? 10003,
+            expectedMode: BACKUP_FILE_MODE }));
       if (reverified.schemaVersion !== backup.schemaVersion) {
         throw new Error(`backup schema ${reverified.schemaVersion} != verified backup schema ${backup.schemaVersion}; refusing restore`);
       }
+      await this.assertSoleWriter(operationId, 'before-restore', null);
       const restoreRun = await this.helperOneOff(operationId, 'restore-backup', {
         entrypoint: ['node'],
         cmd: ['/opt/updater/restore.mjs',
           '--backup', `/backups/${backupName}`, '--data-dir', '/data',
           '--expected-sha256', backup.sha256, '--owner-uid', String(cfg.expectedEngineUid),
+          '--owner-gid', String(cfg.expectedRpcGid ?? 10003),
           '--expected-schema-version', String(backup.schemaVersion)],
         mounts: [
           { Type: 'volume', Source: cfg.dataVolumeName, Target: '/data', ReadOnly: false },
@@ -1499,8 +1643,9 @@ export class UpdateOrchestrator {
       const previousEnvWrite = await this.act('env-set-previous', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), {
           MOLECULE_IMAGE: previousImageRef, MOLECULE_START_MAINTENANCE: '1',
-        }, { journal: this.journal, operationId }));
+        }, { journal: this.journal, operationId, operatorUid: this.cfg.operatorUid ?? null, gid: this.cfg.expectedRpcGid ?? 10003 }));
       this.assertEnvContentHash(operationId, previousEnvWrite?.contentHash, 'previous');
+      await this.assertSoleWriter(operationId, 'before-previous', null);
       const previousUpStartedAt = this.clock();
       await this.act('compose-up-previous', operationId, {}, () => this.compose.upService());
       const previousContainer = await this.captureAppContainer(
@@ -1536,6 +1681,7 @@ export class UpdateOrchestrator {
       await this.clearGateTerminal(operationId, 'rolled_back', summarize(health.report));
       this.liveLog.push('rolled back; gate cleared, restarting previous release ungated…');
       const ungatedRestart = await this.ungatedRestartPrevious(operationId, deployed);
+      if (!ungatedRestart.ok) this.needsOperator = true;
       return { operationId, outcome: 'rolled_back', decision, reason, ungatedRestart };
     }
 
@@ -1551,14 +1697,35 @@ export class UpdateOrchestrator {
   // transaction (D6 correction 4). Payload: journal records for the
   // operation, hash of the sequence range as idempotency key.
   async reconstructFromJournal(operationId, backup) {
-    const records = this.journal.forOperation(operationId);
-    const rangeHash = sha256hex(canonicalJSON(records.map((r) => r.recordHash)));
+    // Freeze the reconstruction range on first attempt: the
+    // intent record itself (and any retry's records) must not
+    // change the rangeHash idempotency key, or a retry after a
+    // lost response re-applies audit rows under a new key.
+    const prior = this.journal.last((r) => r.kind === 'intent' &&
+      r.action === 'audit-reconstruction' && r.operationId === operationId &&
+      r.rangeHash && Number.isSafeInteger(r.frozenThroughSeq));
+    let records, rangeHash, frozenThroughSeq;
+    if (prior) {
+      frozenThroughSeq = prior.frozenThroughSeq;
+      records = this.journal.forOperation(operationId)
+        .filter((r) => r.seq <= frozenThroughSeq &&
+          !(r.action === 'audit-reconstruction'));
+      rangeHash = prior.rangeHash;
+      const recomputed = sha256hex(canonicalJSON(records.map((r) => r.recordHash)));
+      if (recomputed !== rangeHash) {
+        throw new Error(`frozen reconstruction rangeHash ${rangeHash} != recomputed ${recomputed}; refusing`);
+      }
+    } else {
+      records = this.journal.forOperation(operationId)
+        .filter((r) => !(r.action === 'audit-reconstruction'));
+      frozenThroughSeq = records.length ? records[records.length - 1].seq : 0;
+      rangeHash = sha256hex(canonicalJSON(records.map((r) => r.recordHash)));
+    }
     try {
-      // Expected state is the restored row's pre-candidate state;
-      // read it via evidence rather than assuming.
       let expectedState = this.opState || 'none';
       try { expectedState = (await this.dbEvidence(operationId)).operationState; } catch { /* keep */ }
-      await this.act('audit-reconstruction', operationId, { rangeHash, records: records.length },
+      await this.act('audit-reconstruction', operationId,
+        { rangeHash, records: records.length, frozenThroughSeq },
         () => this.engine.signedCall('update.reconstruct', {
           operationId, journalHash: rangeHash, journalRangeHash: rangeHash,
           restoredBackupHash: backup.sha256, finalState: 'rolled_back',
@@ -1573,7 +1740,7 @@ export class UpdateOrchestrator {
         }, { operationId, expectedState }));
       return true;
     } catch (e) {
-      this.journal.observation('reconstruction-failed', { operationId, error: e.message });
+      this.journal.observation('reconstruction-failed', { operationId, error: e.message, rangeHash, frozenThroughSeq });
       throw e;
     }
   }
@@ -1656,6 +1823,85 @@ export class UpdateOrchestrator {
     const rec = this.latestDeployedRecord();
     if (rec) return rec.imageId;
     return this.adoption?.deployedImageId || null;
+  }
+
+  // Resume the post-promotion tail after a sidecar crash between
+  // terminal promoted/gate-clear and final-steady-state. Every
+  // step is idempotent (alias moves, retention records, prior
+  // backup delete, repo advance, health poll); degraded outcomes
+  // set needsOperator and are journaled, never silently clean.
+  async resumePromotionTail(operationId) {
+    const terminal = this.terminalJournalOutcome(operationId);
+    if (!terminal || terminal.outcome !== 'promoted') {
+      return { resumed: false, reason: 'no promoted terminal record' };
+    }
+    const done = this.journal.last((r) => r.kind === 'observation' &&
+      r.action === 'final-steady-state' && r.operationId === operationId &&
+      !(r.tailErrors && r.tailErrors.length));
+    if (done) return { resumed: false, reason: 'promotion tail already complete' };
+    const candidateCommit = terminal.candidateCommit || null;
+    const candidateImageId = terminal.candidateImageId || null;
+    const deployedImageId = terminal.deployedImageId || null;
+    const tailErrors = [];
+    const tail = async (step, fn) => {
+      try { return await fn(); } catch (err) {
+        tailErrors.push({ step, error: err.message });
+        this.journal.observation('promotion-tail-failed', {
+          operationId, step, error: err.message, resumed: true,
+        });
+        return null;
+      }
+    };
+    if (this.gate.gatePresent()) {
+      tailErrors.push({ step: 'post-ungate-gate-verify', error: 'gate file present after promoted terminal' });
+    }
+    if (!candidateCommit || !candidateImageId || !deployedImageId) {
+      tailErrors.push({ step: 'promotion-tail-evidence',
+        error: `terminal record lacks candidate/deployed identity (${candidateCommit}/${candidateImageId}/${deployedImageId})` });
+    } else {
+      const finalAt = this.clock();
+      await tail('alias-current', () => this.retention.moveAlias('current', candidateImageId, operationId));
+      await tail('alias-previous', () => this.retention.moveAlias('previous', deployedImageId, operationId));
+      await tail('alias-staged', () => this.retention.moveAlias('staged', candidateImageId, operationId));
+      await tail('retention-current', () => this.retention.recordRetained({
+        imageId: candidateImageId, role: 'current',
+        deadlineISO: new Date(finalAt.getTime() + 365 * 24 * 3600 * 1000).toISOString(), operationId,
+      }));
+      await tail('retention-rollback', () => this.retention.recordRetained({
+        imageId: deployedImageId, role: 'rollback',
+        deadlineISO: new Date(finalAt.getTime() + 5 * 60 * 1000).toISOString(), operationId,
+      }));
+      await tail('delete-prior-backup', () => this.deletePriorBackup(operationId));
+      const repoAdvance = await tail('advance-repo',
+        () => this.advanceRepoVolume(operationId, candidateCommit));
+      if (repoAdvance && !repoAdvance.ok) {
+        tailErrors.push({ step: 'advance-repo', error: repoAdvance.error || 'repo advance failed' });
+      }
+      const postUngate = await tail('post-ungate-health', async () => {
+        const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service);
+        if (!container) throw new Error('promoted app container absent');
+        const deadline = new Date(this.clock().getTime() + 60000);
+        return this.pollHealth(operationId, candidateCommit, deadline,
+          { containerId: container.Id, imageId: candidateImageId,
+            startedAt: container.State?.StartedAt || null, requireCommit: true });
+      });
+      if (!postUngate?.passed) {
+        if (!tailErrors.some((t) => t.step === 'post-ungate-health')) {
+          tailErrors.push({ step: 'post-ungate-health',
+            error: postUngate?.reason || 'post-ungate health not verified on resume' });
+        }
+      }
+      this.journal.observation('final-steady-state', {
+        operationId, currentImageId: candidateImageId, previousImageId: deployedImageId,
+        resumed: true, tailErrors,
+        postUngateHealth: { passed: !!postUngate?.passed, gatePresent: this.gate.gatePresent() },
+      });
+    }
+    if (tailErrors.length) this.needsOperator = true;
+    this.journal.observation('promotion-tail-resumed', {
+      operationId, degraded: tailErrors.length > 0, tailErrors,
+    });
+    return { resumed: true, degraded: tailErrors.length > 0, tailErrors };
   }
 
   async deletePriorBackup(operationId) {

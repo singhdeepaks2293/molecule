@@ -153,6 +153,9 @@ services:
       MOLECULE_UPDATER_DATA_DIR: "/data"
       MOLECULE_APP_HEALTH_URL: "http://molecule-web:8080/health"
       MOLECULE_ENGINE_UID: "10002"
+      # Exact host operator uid owning .env (adoption records it in
+      # .env); sidecar refuses .env writes without it, never 0644.
+      MOLECULE_OPERATOR_UID: "${MOLECULE_OPERATOR_UID:-}"
       # Compose project + ACTUAL (project-prefixed) volume names for
       # helper one-offs: the logical name alone mounts a different,
       # empty volume (live #35 db-evidence failure).
@@ -213,8 +216,8 @@ services:
     # CHOWN: preserve the host operator's .env ownership (existing
     # owner, group 10003, mode 0640) across managed-key rewrites —
     # renaming a 10003:10003 0600 temp over it locked host-side
-    # compose out (live #35). envfile.mjs falls back to
-    # host-readable 0644 where the cap is ineffective non-root.
+    # compose out (live #35). envfile.mjs refuses the write if
+    # exact operator:10003 0640 cannot be landed; never 0644.
     cap_add: [CHOWN]
     security_opt:
       - no-new-privileges:true

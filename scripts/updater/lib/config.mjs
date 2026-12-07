@@ -60,6 +60,11 @@ export function loadConfig(env = process.env) {
     helperTar: env.MOLECULE_HELPER_TAR || '/opt/helper.tar',
     helperMeta: env.MOLECULE_HELPER_META || '/opt/helper.json',
     expectedEngineUid: num('MOLECULE_ENGINE_UID', 10002),
+    expectedRpcGid: num('MOLECULE_RPC_GID', 10003),
+    sidecarUid: num('MOLECULE_UPDATER_UID', 10003),
+    // Exact host operator uid that must own .env (adoption records
+    // it; no 0644/other-readable fallback is ever acceptable).
+    operatorUid: env.MOLECULE_OPERATOR_UID ? Number(env.MOLECULE_OPERATOR_UID) : null,
     // Internal HTTP endpoint (internal network only, no published port)
     httpHost: env.MOLECULE_UPDATER_HTTP_HOST || '0.0.0.0',
     httpPort: num('MOLECULE_UPDATER_HTTP_PORT', 8791),

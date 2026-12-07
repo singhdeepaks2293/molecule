@@ -294,7 +294,7 @@ test('reconcileTerminalGate clears gate-present rolled_back, resets env, recreat
   const calls = [];
   const sc = {
     journalError: null, needsOperator: true,
-    cfg: { projectDirectory: dir },
+    cfg: { projectDirectory: dir, operatorUid: process.getuid(), expectedRpcGid: process.getgid() },
     journal: { records: [
       { kind: 'terminal', operationId: 'op1', outcome: 'rolled_back', reason: 'health deadline expired; last health: gate: gated-inconsistent' },
     ], append: (kind, rec) => calls.push(['journal', kind, rec]),

@@ -56,7 +56,7 @@ function sqliteCheck(file, expectedSchemaVersion = null) {
   }
 }
 
-export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersion = null, ownerUid = null, ownerGid = null }) {
+export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersion = null, ownerUid = null, ownerGid = null, backupGid = 10003, backupMode = 0o640 }) {
   if (!expectedSha256 || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
     throw new Error('expected backup sha256 required; refusing unverified restore');
   }
@@ -70,6 +70,9 @@ export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersi
   if (!/^backup-[A-Za-z0-9][A-Za-z0-9._-]*\.db$/.test(path.basename(backup)) ||
       path.basename(backup).includes('..')) {
     throw new Error(`refusing unsafe backup name ${path.basename(backup)}; live DB untouched`);
+  }
+  if ((lst.mode & 0o777) !== backupMode || lst.gid !== backupGid) {
+    throw new Error(`backup ${backup} ${lst.uid}:${lst.gid} mode ${(lst.mode & 0o777).toString(8)} != helper:10003 0640; live DB untouched`);
   }
   const backupHash = sha256File(backup);
   if (backupHash !== expectedSha256) {
@@ -88,8 +91,24 @@ export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersi
   sqliteCheck(tmp, expectedSchemaVersion);
   fs.chmodSync(tmp, 0o600);
   if (ownerUid !== null) {
-    try { fs.chownSync(tmp, ownerUid, ownerGid ?? ownerUid); }
-    catch (e) { throw new Error(`chown temp db to engine uid failed: ${e.message}`); }
+    // Helper runs 10002:10003: chowning to gid=ownerUid (10002)
+    // EPERMs because the helper is not in that group. The DB is
+    // 0600 owner-only, so land uid exactly and gid as the rpc
+    // group the helper actually carries (or leave gid unchanged
+    // when already the owner). Verify by lstat, never assume.
+    const gid = ownerGid ?? (typeof process.getgid === 'function' ? process.getgid() : -1);
+    try { fs.chownSync(tmp, ownerUid, gid); }
+    catch (e) {
+      const st = fs.lstatSync(tmp);
+      if (st.uid !== ownerUid) {
+        throw new Error(`chown temp db to engine uid ${ownerUid} failed: ${e.message}`);
+      }
+      // Already engine-owned; gid is immaterial at 0600.
+    }
+    const st = fs.lstatSync(tmp);
+    if (st.uid !== ownerUid || (st.mode & 0o777) !== 0o600) {
+      throw new Error(`restored temp db ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} != engine ${ownerUid} 0600; live DB untouched`);
+    }
   }
   const fd = fs.openSync(tmp, 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }

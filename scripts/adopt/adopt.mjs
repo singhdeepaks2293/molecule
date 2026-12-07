@@ -1094,6 +1094,7 @@ async function finishAdoption(opts, ctx) {
     MOLECULE_SENTINEL_DIR: sentinel.path,
     MOLECULE_COMPOSE_FILES: composeFiles(opts, projectDir).join(":"),
     DOCKER_SOCKET_GID: String(dockerGid),
+    MOLECULE_OPERATOR_UID: String(process.getuid()),
   };
   console.log("Operator .env keys for adoption:", operatorEnv);
   if (opts["apply-env"]) {

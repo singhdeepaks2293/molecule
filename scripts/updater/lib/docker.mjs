@@ -204,12 +204,24 @@ export class DockerClient {
     if (list.length > 1) throw new DockerError(`multiple app containers for ${projectName}/${service}`);
     return this.inspectContainer(list[0].Id);
   }
-  // Assert no other container mounts the data volume read-write.
+  // Assert no other running container mounts the data volume RW.
+  // Inspect each container (list Mounts can be truncated); an
+  // inspect failure refuses. Bind mounts of the same host data
+  // under another name stay invisible to Docker metadata
+  // (accepted residual; the named volume is the managed identity).
   async assertSoleDataWriter(dataVolumeName, allowedContainerId = null) {
     const list = await this.listContainers({ all: false });
+    if (!Array.isArray(list)) {
+      throw new DockerError('sole-data-writer check: container list unavailable; refusing');
+    }
     const writers = [];
-    for (const c of list || []) {
-      const mounts = c.Mounts || [];
+    for (const c of list) {
+      let mounts = c.Mounts || [];
+      const inspected = await this.inspectContainer(c.Id).catch((e) => {
+        throw new DockerError(`sole-data-writer check cannot inspect ${c.Id} (${e.message}); refusing`);
+      });
+      if (inspected?.Mounts) mounts = inspected.Mounts;
+      if (inspected?.State && !inspected.State.Running) continue;
       if (mounts.some((m) => m.Name === dataVolumeName && m.RW)) writers.push(c.Id);
     }
     const others = writers.filter((id) => id !== allowedContainerId);

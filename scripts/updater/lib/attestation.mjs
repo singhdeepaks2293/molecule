@@ -112,19 +112,39 @@ export class GateManager {
   nextAttestationSeq() {
     let max = 0;
     for (const r of this.journal.records) {
-      if (r.kind === 'attestation-issued' && r.attestationSeq > max) max = r.attestationSeq;
+      if ((r.kind === 'attestation-issued' || r.kind === 'attestation-reserved') &&
+          r.attestationSeq > max) max = r.attestationSeq;
     }
+    // A written attestation whose issuance record never landed
+    // (crash between file write and journal append) still burns
+    // its sequence: never reissue the same seq for a different
+    // attestation.
+    const existing = this.safeReadAttestation();
+    if (existing && existing.attestationSeq > max) max = existing.attestationSeq;
     return max + 1;
+  }
+
+  // Durable sequence reservation BEFORE signing/writing: the
+  // reservation record is fsynced by the journal append, so a
+  // crash at any later point burns the seq instead of reusing it.
+  reserveAttestationSeq(fields = {}) {
+    const attestationSeq = this.nextAttestationSeq();
+    this.journal.append('attestation-reserved', { ...fields, attestationSeq });
+    return attestationSeq;
   }
 
   // Issue + atomically write an attestation binding the journal head
   // as of issuance, then append the issuance record (D6 ordering).
   issue({ operationId, operationState, operationTerminal, dbOperationEvidence, gateState }) {
     validateDbEvidence(dbOperationEvidence);
+    assertAttestableOperation(operationId, operationState, dbOperationEvidence);
+    const attestationSeq = this.reserveAttestationSeq({
+      operationId, operationState, gateState,
+    });
     const head = this.journal.head();
     const att = {
       format: ATTESTATION_FORMAT, version: 1,
-      attestationSeq: this.nextAttestationSeq(),
+      attestationSeq,
       deploymentId: this.identity.deploymentId,
       adoptionRecordHash: this.identity.adoptionRecordHash,
       publicKeyFingerprint: this.keys.fingerprint,
@@ -180,6 +200,7 @@ export class GateManager {
   // gated; a pre-existing gate is never removed here.
   async setGate({ operationId = null, cause, operationState, operationTerminal = false,
                   dbOperationEvidence, beginMaintenance = null }) {
+    assertOperationId(operationId, 'gate set');
     const att = this.safeReadAttestation();
     if (this.gatePresent()) {
       const gate = this.readGateFile();
@@ -229,6 +250,7 @@ export class GateManager {
   // called for A and again for B. B is never issued on stale evidence.
   async clearGate({ operationId, operationState, dbEvidenceProvider, healthEvidence = null,
                     allowRecoveryState = false }) {
+    assertOperationId(operationId, 'gate clear');
     // 'recovery' is terminal in the DB but not conclusive: the
     // orchestrator never clears on it. The operator terminal-gate
     // reconcile may, after verifying the running previous release
@@ -370,9 +392,12 @@ export class GateManager {
   // two-phase clear runs from the (recreated) gate. The old missing
   // outcome is never backfilled and B never issues against old A.
   async operatorReconcileClear({ acknowledge, operationId, operationState, dbEvidenceProvider, healthEvidence = null,
-                                 allowRecoveryState = false }) {
+                                 allowRecoveryState = false, alreadyAcknowledged = false }) {
     if (acknowledge !== true) throw new Error('operator acknowledgement required');
-    this.journal.append('operator-acknowledge', { operationId, action: 'reconcile-clear' });
+    assertOperationId(operationId, 'operator reconcile-clear');
+    if (!alreadyAcknowledged) {
+      this.journal.append('operator-acknowledge', { operationId, action: 'reconcile-clear' });
+    }
     if (!this.gatePresent()) {
       const intent = this.journal.intent('gate-set', { operationId, cause: 'operator-reconcile', operationState: 'recovery' });
       this.writeGateFile(operationId, 'operator-reconcile');
@@ -385,5 +410,32 @@ export class GateManager {
 function assertEvidenceTerminal(ev, operationId) {
   if (ev.operationId !== operationId || !ev.operationTerminal) {
     throw new Error('database evidence does not show the terminal operation; refusing gate transition');
+  }
+}
+
+export function assertOperationId(operationId, what = 'operation') {
+  if (typeof operationId !== 'string' || !operationId) {
+    throw new Error(`${what} requires a non-empty operationId; refusing null operation`);
+  }
+  return operationId;
+}
+
+function assertAttestableOperation(operationId, operationState, ev) {
+  // Null operation is attestable only for the initial no-operation
+  // state and for gated recovery when no operation could be
+  // identified (journal unavailable); every real transition binds
+  // an exact operation, and evidence must agree.
+  if (operationId === null || operationId === undefined) {
+    if (!['none', 'recovery'].includes(operationState)) {
+      throw new Error(`attestation for ${operationState} requires a non-empty operationId; refusing null operation`);
+    }
+    if (ev.operationId !== null && ev.operationId !== undefined) {
+      throw new Error('attestation operationId null but evidence names an operation; refusing');
+    }
+    return;
+  }
+  assertOperationId(operationId, 'attestation');
+  if (ev.operationId !== operationId) {
+    throw new Error(`attestation operation ${operationId} != evidence operation ${ev.operationId}; refusing`);
   }
 }

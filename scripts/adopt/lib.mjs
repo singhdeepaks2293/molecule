@@ -708,25 +708,34 @@ export function dekFormatCheck(text) {
 export const MANAGED_ENV_KEYS = Object.freeze(["MOLECULE_IMAGE", "MOLECULE_START_MAINTENANCE"]);
 
 /**
- * Host-side .env write preserving the ownership contract the
- * sidecar honours (envfile.mjs): existing owner, group GID_RPC
- * (10003), mode 0640 — host compose (owner) and sidecar (group)
- * both read it. Where chown/chgrp is refused (operator not in
- * group 10003), fall back to host-readable 0644 instead of
- * stranding either side. Truncating write preserves the inode,
- * so an existing owner is never replaced by the writer.
+ * Host-side .env write under the exact ownership contract the
+ * sidecar honours (envfile.mjs): exact operator uid, group GID_RPC
+ * (10003), mode 0640. No 0644 fallback: if the existing file is
+ * owned by someone else (e.g. the sidecar) or chgrp is refused,
+ * fail before writing and name the operator fix.
  */
-export function writeEnvPreservingOwnership(envPath, text) {
+export function writeEnvPreservingOwnership(envPath, text, { operatorUid = process.getuid?.() } = {}) {
+  if (!Number.isSafeInteger(operatorUid) || operatorUid < 0 || operatorUid === UID_UPDATER) {
+    throw new Error(`exact operator uid required to write .env (got ${operatorUid}); refusing 0644 fallback`);
+  }
   const ownerUid = existsSync(envPath) ? statSync(envPath).uid : null;
+  if (ownerUid !== null && ownerUid !== operatorUid) {
+    throw new Error(
+      `.env owner ${ownerUid} != exact operator uid ${operatorUid}; refusing to rewrite — fix first: sudo chown ${operatorUid}:${GID_RPC} ${envPath} && sudo chmod 0640 ${envPath}`);
+  }
   writeFileSync(envPath, text);
   try {
-    chownSync(envPath, ownerUid ?? -1, GID_RPC);
+    chownSync(envPath, operatorUid, GID_RPC);
     chmodSync(envPath, 0o640);
-    return { uid: ownerUid, gid: GID_RPC, mode: 0o640, fallback: null };
-  } catch { /* operator may not be able to chgrp to 10003 */ }
-  chmodSync(envPath, 0o644);
+  } catch (e) {
+    throw new Error(
+      `cannot land exact .env ownership ${operatorUid}:${GID_RPC} 0640 (${e.message}); refusing 0644 fallback — fix first: sudo chown ${operatorUid}:${GID_RPC} ${envPath} && sudo chmod 0640 ${envPath}`);
+  }
   const st = statSync(envPath);
-  return { uid: st.uid, gid: st.gid, mode: 0o644, fallback: "host-readable" };
+  if (st.uid !== operatorUid || st.gid !== GID_RPC || (st.mode & 0o777) !== 0o640) {
+    throw new Error(`.env ownership ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} != exact ${operatorUid}:${GID_RPC} 0640`);
+  }
+  return { uid: st.uid, gid: st.gid, mode: 0o640, fallback: null };
 }
 
 export function parseEnvManaged(text) {
@@ -797,6 +806,7 @@ export function updaterServiceBlock({ projectDir, sentinelDir }) {
     `      MOLECULE_UPDATER_JOURNAL_DIR: "/journal"`,
     `      MOLECULE_UPDATER_BACKUPS_DIR: "/backups"`,
     `      MOLECULE_UPDATER_BUILD_DIR: "/build"`,
+    `      MOLECULE_OPERATOR_UID: "\${MOLECULE_OPERATOR_UID:-}"`,
     `      MOLECULE_PROJECT_DIR: "${projectDir}"`,
     `      MOLECULE_DAEMON_SENTINEL_DIR: "\${MOLECULE_SENTINEL_DIR:-${sentinelDir}}",`,
     `      # Exact helper image ID, written by adoption after loading`,

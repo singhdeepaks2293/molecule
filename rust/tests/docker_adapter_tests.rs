@@ -746,6 +746,29 @@ fn cli_modes_backup_schema_evidence_rollback() {
     assert_eq!(v["schemaVersion"], json!(30));
     assert_eq!(v["sha256"].as_str().unwrap().len(), 64);
     assert!(v["sizeBytes"].as_u64().unwrap() > 0);
+    assert_eq!(v["mode"], json!(0o640));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "backup artifact must be group-readable 0640");
+    }
+    // Broken symlink at destination is refused, never followed.
+    #[cfg(unix)]
+    {
+        let link = fx.root.join("backup-link.db");
+        std::os::unix::fs::symlink(fx.root.join("nonexistent-target.db"), &link).unwrap();
+        let out = Command::new(bin)
+            .args([
+                "--backup-db",
+                fx.data.join("molecule.db").to_str().unwrap(),
+                link.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "symlink destination must be refused");
+        assert!(!fx.root.join("nonexistent-target.db").exists());
+    }
     // Refuses overwrite.
     let out = Command::new(bin)
         .args([
