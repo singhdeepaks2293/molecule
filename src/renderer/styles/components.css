@@ -195,6 +195,11 @@ button[data-variant="ghost"]:active:not(:disabled) {
 select.field-input {
   color: var(--ink);
   background-color: var(--input-bg);
+  /* .field-input's background shorthand resets repeat/position/size,
+   * which tiled the chevron SVG across the whole control. */
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 10px 6px;
   padding-right: 30px;
 }
 select.field-input option {
@@ -671,13 +676,15 @@ select.field-input option {
 }
 .table-scroll {
   overflow: auto;
+  overscroll-behavior: contain;
   /* Framed view: long ledgers scroll inside the frame under a
    * sticky header instead of pushing pagination off-screen. */
   max-height: min(68vh, 760px);
   scrollbar-gutter: stable;
 }
 .data-table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-base);
   font-variant-numeric: tabular-nums;
@@ -1256,7 +1263,7 @@ select.field-input option {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex: 0 1 480px;
+  flex: 0 1 360px;
   min-width: 0;
 }
 .topbar-search-label {
@@ -2473,3 +2480,45 @@ select.field-input option {
 }
 
 .page-pattern-studio { max-width: none; }
+
+/* --- Visual audit fixes (screenshot-verified) ------------------- */
+/* Topbar theme control: label beside select, never stacked above it;
+ * at laptop widths the label and command text yield so breadcrumb,
+ * search and account never clip. */
+.topbar-theme {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  white-space: nowrap;
+}
+@media (max-width: 1500px) {
+  .topbar-theme label { display: none; }
+  .topbar-command-label { display: none; }
+}
+/* Live update log pane: themed surface (was inline light fallback),
+ * readable wrapping, contained scroll. */
+.update-log-pane {
+  margin-top: var(--space-3);
+  max-height: min(42vh, 340px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+  background: var(--code-bg);
+  color: var(--ink);
+  scrollbar-gutter: stable;
+}
+/* Login on phones: brand panel compacts so the form is reachable
+ * without a full screen of branding first. */
+@media (max-width: 640px) {
+  .login-left { padding: var(--space-4); gap: var(--space-2); }
+  .login-brand-name { font-size: 22px; }
+  .login-tagline-sub { display: none; }
+  .login-right { padding: var(--space-3); align-items: flex-start; }
+  .login-card { padding: var(--space-4); }
+}

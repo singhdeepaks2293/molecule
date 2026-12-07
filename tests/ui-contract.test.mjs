@@ -42,3 +42,16 @@ test("login two-panel and states taxonomy", () => {
     assert.match(doc, new RegExp(s));
   }
 });
+
+test("visual audit: select chevron, table scroll, log pane, bare inputs", () => {
+  const app = read("src/renderer/styles/app.css");
+  const studio = read("src/renderer/styles/studio.css");
+  const settings = read("src/renderer/pages/Settings.tsx");
+  assert.match(css, /select\.field-input \{[^}]*background-repeat: no-repeat/);
+  assert.match(css, /\.data-table \{\s*width: max-content;\s*min-width: 100%;/);
+  assert.match(css, /\.update-log-pane \{[^}]*background: var\(--code-bg\)/);
+  assert.match(settings, /update-log-pane/);
+  assert.doesNotMatch(settings, /#f3f0e8/);
+  assert.match(app, /input:not\(\[type="checkbox"\]\)[^{]*\{[^}]*background: var\(--input-bg\)/);
+  assert.match(studio, /@media \(max-width: 640px\) \{[^}]*\.studio-minimap \{ display: none; \}/);
+});

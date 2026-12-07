@@ -384,3 +384,26 @@ pre code {
     padding: var(--space-3);
   }
 }
+
+/* Bare form controls (Studio inspector/approvals/runs render plain
+ * input/textarea/select without .field-input): theme them from the
+ * same tokens so dark mode never shows browser-default tan/white. */
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+textarea {
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-sm);
+  min-height: var(--control-h);
+  padding: 6px 10px;
+}
+textarea { min-height: auto; line-height: 1.5; resize: vertical; }
+input:not([type="checkbox"]):not([type="radio"]):focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--highlight);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+input:disabled, textarea:disabled, select:disabled {
+  background: var(--surface-2);
+  color: var(--ink-muted);
+}

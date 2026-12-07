@@ -2381,3 +2381,14 @@
 .studio-shortcuts{border-collapse:collapse;width:100%}
 .studio-shortcuts td{padding:6px 10px 6px 0;border-bottom:1px solid var(--surface-border);vertical-align:top}
 .studio-shortcuts kbd{font-family:var(--font-mono);font-size:12px;border:1px solid var(--rule-strong);border-bottom-width:2px;border-radius:5px;padding:1px 6px;background:var(--surface);white-space:nowrap}
+
+/* Visual audit: minimap overlays nodes on small canvases; hide it
+ * on phones and shorten the stacked canvas so inspector is reachable. */
+@media (max-width: 640px) {
+  .studio-minimap { display: none; }
+  .studio-canvas-wrap { min-height: 380px; }
+  .studio-graph { min-height: 340px; }
+  .studio-topbar-actions .button,
+  .studio-top-actions button { min-height: 40px; }
+}
+.studio-field input, .studio-field textarea, .studio-field select { width: 100%; }

@@ -824,7 +824,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
       )}
       <dl className="kv-list">
         <dt>Current version</dt>
-        <dd className="mono">{appVersion ?? "—"}</dd>
+        <dd className="mono update-log-pane">{appVersion ?? "—"}</dd>
         <dt>Current commit</dt>
         <dd className="mono" style={{ wordBreak: "break-all" }}>{currentCommit ?? "—"}</dd>
         <dt>Trusted updater key</dt>
@@ -886,20 +886,6 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             className="mono"
             aria-live="polite"
             aria-label="Live update log"
-            style={{
-              marginTop: 12,
-              maxHeight: 260,
-              overflowY: "auto",
-              overflowX: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-all",
-              fontSize: 12,
-              lineHeight: 1.5,
-              padding: "10px 12px",
-              border: "1px solid var(--border, #d8d2c4)",
-              borderRadius: 6,
-              background: "var(--surface-muted, #f3f0e8)",
-            }}
           >
             {logLines.length
               ? logLines.join("\n")
