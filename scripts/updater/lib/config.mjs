@@ -73,6 +73,11 @@ export function loadConfig(env = process.env) {
     buildTimeoutMs: num('MOLECULE_BUILD_TIMEOUT_MS', 30 * 60 * 1000),
     drainTimeoutMs: num('MOLECULE_DRAIN_TIMEOUT_MS', 5 * 60 * 1000),
     pollMs: num('MOLECULE_POLL_MS', 2000),
+    // Bounded engine-socket readiness wait after candidate start
+    // (peercred ENOENT/ECONNREFUSED retries; health deadline caps).
+    engineSocketMaxAttempts: num('MOLECULE_ENGINE_SOCKET_MAX_ATTEMPTS', 60),
+    rollbackStageWaitMs: num('MOLECULE_ROLLBACK_STAGE_WAIT_MS', 10000),
+    rollbackStageMaxAttempts: num('MOLECULE_ROLLBACK_STAGE_MAX_ATTEMPTS', 5),
     layerCacheFactor: num('MOLECULE_LAYER_CACHE_FACTOR', 2),
     headroomBytes: num('MOLECULE_DISK_HEADROOM_BYTES', 1024 ** 3),
     journalWarnBytes: num('MOLECULE_JOURNAL_WARN_BYTES', 64 * 1024 * 1024),

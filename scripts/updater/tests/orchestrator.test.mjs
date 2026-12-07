@@ -9,7 +9,7 @@ import { KeyMaterial } from '../lib/keybundle.mjs';
 import { GateManager } from '../lib/attestation.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { Retention, commitTag } from '../lib/retention.mjs';
-import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason, envReadableVerdict, backupsWritableVerdict } from '../lib/orchestrator.mjs';
+import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason, envReadableVerdict, backupsWritableVerdict, isTransientEngineSocketError } from '../lib/orchestrator.mjs';
 import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
 import { parseManaged } from '../lib/envfile.mjs';
 
@@ -341,6 +341,83 @@ test('health failure after migration: restore-backup rollback, gate cleared, pre
   const restoreRun = s.docker.helperRuns.find((r) => r.cmd.join(' ').includes('restore.mjs'));
   assert.equal(restoreRun.mounts.find((m) => m.Target === '/data').ReadOnly, false);
   assert.equal(restoreRun.mounts.find((m) => m.Target === '/backups').ReadOnly, true);
+});
+
+
+test('candidate socket race: peercred ENOENT on set-stage migrating retries, promotes (live 0be49657)', async () => {
+  const s = setup();
+  let migratingAttempts = 0;
+  const origSetStage = s.engine.setStage.bind(s.engine);
+  s.engine.setStage = async (opId, stage) => {
+    if (stage === 'migrating' && ++migratingAttempts <= 2) {
+      throw new Error('peercred helper exit 3: peercred: connect failed: [Errno 2] No such file or directory');
+    }
+    return origSetStage(opId, stage);
+  };
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
+  assert.equal(migratingAttempts, 3);
+  const waits = s.journal.records.filter((r) => r.action === 'engine-socket-wait');
+  assert.equal(waits.length, 2);
+  assert.ok(waits.every((r) => r.stage === 'migrating'));
+  const ready = s.journal.last((r) => r.action === 'engine-socket-ready');
+  assert.equal(ready.attempts, 3);
+  assert.equal(s.journal.records.some((r) => r.action === 'rollback-start'), false);
+});
+
+test('rollback set-stage tolerates engine down: journaled, rollback proceeds', async () => {
+  const s = setup({ healthFailsForCandidate: true });
+  s.cfg.rollbackStageWaitMs = 50;
+  s.cfg.rollbackStageMaxAttempts = 3;
+  const origSetStage = s.engine.setStage.bind(s.engine);
+  s.engine.setStage = async (opId, stage) => {
+    if (stage === 'rolling_back') {
+      throw new Error('peercred helper exit 3: peercred: connect failed: [Errno 111] Connection refused');
+    }
+    return origSetStage(opId, stage);
+  };
+  let jumps = 0;
+  const realClock = () => new Date();
+  s.orchestrator.clock = () => (jumps++ > 200 ? new Date(Date.now() + 3600e3) : realClock());
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'rolled_back');
+  const unrecorded = s.journal.last((r) => r.action === 'rolling-back-stage-unrecorded');
+  assert.ok(unrecorded, 'rolling-back stage failure journaled');
+  assert.equal(unrecorded.attempts, 3);
+  assert.equal(s.gate.gatePresent(), false);
+});
+
+test('engine socket wait: deadline and container-exit fail, non-transient never retries', async () => {
+  assert.equal(isTransientEngineSocketError(new Error('peercred: connect failed: [Errno 2] No such file or directory')), true);
+  assert.equal(isTransientEngineSocketError(new Error('connect ECONNREFUSED /rpc/engine.sock')), true);
+  assert.equal(isTransientEngineSocketError(new Error('peer uid 10001 != expected 10002')), false);
+  const s = setup();
+  s.orchestrator.opState = 'maintenance';
+  let calls = 0;
+  s.engine.setStage = async () => { calls++; throw new Error('peercred: connect failed: [Errno 2] No such file or directory'); };
+  await assert.rejects(
+    s.orchestrator.setStageWaitingForEngine('op1', 'migrating', {
+      deadline: new Date(Date.now() + 60000), maxAttempts: 3 }),
+    /engine socket not ready for stage migrating after 3 attempt/);
+  assert.equal(calls, 3);
+  // Container exited: fail immediately, no further retries.
+  calls = 0;
+  s.docker.running = false;
+  await assert.rejects(
+    s.orchestrator.setStageWaitingForEngine('op1', 'migrating', {
+      deadline: new Date(Date.now() + 60000), containerId: s.docker.containerId, maxAttempts: 60 }),
+    /exited while waiting for engine socket/);
+  assert.equal(calls, 1);
+  // Non-transient: single attempt.
+  calls = 0;
+  s.engine.setStage = async () => { calls++; throw new Error('maintenanceAuth signature invalid'); };
+  await assert.rejects(
+    s.orchestrator.setStageWaitingForEngine('op1', 'migrating', {
+      deadline: new Date(Date.now() + 60000), maxAttempts: 60 }),
+    /signature invalid/);
+  assert.equal(calls, 1);
 });
 
 test('helper-only one-off audit rejects candidate image, network, socket, keys mounts', () => {

@@ -45,6 +45,20 @@ export function healthFailureReason(report, httpOk = null) {
   }
   return parts.length ? parts.join('; ') : 'health report not passed (no failing layer detail)';
 }
+// Candidate compose-up returns when the container starts, but the
+// engine inside binds /rpc/engine.sock seconds later (entrypoint
+// privilege drop + DB open/migrate). The first signed RPC after
+// candidate start (set-stage migrating) therefore races socket
+// creation: live #35 0be49657 compose-up + sole-writer passed, then
+// peercred connect ENOENT rolled back a healthy candidate and
+// restored the backup. ENOENT/ECONNREFUSED from the peercred
+// connect is transient startup, never a candidate verdict; retry
+// bounded by the health deadline / container exit. Any other RPC
+// error (auth, state, peer uid) is conclusive and never retried.
+export function isTransientEngineSocketError(e) {
+  return /peercred: connect failed: \[Errno (2|111)\]|connect (ENOENT|ECONNREFUSED)|No such file or directory|Connection refused/i
+    .test(e?.message || '');
+}
 export function handoverWaitReason(h) {
   if (!h) return 'no handover response';
   if (h.error) return `handover error: ${h.error}`;
@@ -385,6 +399,54 @@ export class UpdateOrchestrator {
         return null;
       }
       throw e;
+    }
+  }
+
+  // setStage with bounded wait for the engine socket to appear
+  // after a container (re)start. Each attempt is journaled by
+  // act() intent/outcome; retries additionally journal an
+  // engine-socket-wait observation. Fails only on a non-transient
+  // error, the expected container exiting, maxAttempts, or the
+  // deadline — never on the first ENOENT.
+  async setStageWaitingForEngine(operationId, stage, {
+    deadline, containerId = null, tolerantOrder = false, maxAttempts = null,
+  } = {}) {
+    const cap = maxAttempts ?? this.cfg.engineSocketMaxAttempts ?? 60;
+    let attempt = 0;
+    for (;;) {
+      attempt++;
+      try {
+        const r = await this.setStage(operationId, stage, { tolerantOrder });
+        if (attempt > 1) {
+          this.journal.observation('engine-socket-ready', {
+            operationId, stage, attempts: attempt,
+          });
+          this.liveLog.push(`engine socket ready after ${attempt} attempts; stage ${stage} recorded`);
+        }
+        return r;
+      } catch (e) {
+        e.attempts = attempt;
+        if (!isTransientEngineSocketError(e)) throw e;
+        if (containerId) {
+          const c = await this.docker.findAppContainer(
+            this.cfg.projectName, this.cfg.service).catch(() => null);
+          if (c && c.Id === containerId && c.State?.Running === false &&
+              c.State?.Status === 'exited') {
+            const err = new Error(`container ${containerId} exited while waiting for engine socket (stage ${stage}, attempt ${attempt}): ${e.message}`);
+            err.attempts = attempt; throw err;
+          }
+        }
+        const remaining = deadline ? deadline.getTime() - this.clock().getTime() : 0;
+        if (attempt >= cap || remaining <= 0) {
+          const err = new Error(`engine socket not ready for stage ${stage} after ${attempt} attempt(s)${deadline ? ` by deadline ${deadline.toISOString()}` : ''}: ${e.message}`);
+          err.attempts = attempt; throw err;
+        }
+        this.journal.observation('engine-socket-wait', {
+          operationId, stage, attempt, error: e.message,
+          deadline: deadline?.toISOString() ?? null,
+        });
+        await this.sleep(Math.min(this.cfg.pollMs ?? 2000, remaining));
+      }
     }
   }
 
@@ -1357,13 +1419,19 @@ export class UpdateOrchestrator {
         operationId, candidateImageId, 'candidate',
         { notContainerId: appContainer.Id, notBefore: candidateUpStartedAt });
       await this.assertSoleWriter(operationId, 'candidate-started', candidateContainer.Id);
-      await this.setStage(operationId, 'migrating', { tolerantOrder: true });
       // Health deadline starts AFTER compose up, so a slow recreate
-      // does not eat the candidate's startup window.
+      // does not eat the candidate's startup window. The engine
+      // socket binds inside that window; set-stage migrating waits
+      // for it (bounded by the same deadline) instead of treating
+      // peercred ENOENT as candidate failure.
       const healthDeadline = new Date(this.clock().getTime() +
         (manifest.longStartup ? 120000 : 60000));
       this.journal.observation('health-deadline', {
         operationId, deadline: healthDeadline.toISOString(), longStartup: !!manifest.longStartup,
+      });
+      await this.setStageWaitingForEngine(operationId, 'migrating', {
+        deadline: healthDeadline, containerId: candidateContainer.Id,
+        tolerantOrder: true,
       });
 
       // ---- Step 9: health gate -----------------------------------
@@ -1744,7 +1812,18 @@ export class UpdateOrchestrator {
       operationId, reason, lastHealth: summarize(lastHealth),
       logTail: this.liveLog.snapshot().lines,
     });
-    await this.setStage(operationId, 'rolling_back', { tolerantOrder: true }).catch(() => {});
+    // Engine may already be down (that is often why we roll back):
+    // brief bounded socket wait, then tolerate + journal — the
+    // stage record is bookkeeping, rollback itself must proceed.
+    await this.setStageWaitingForEngine(operationId, 'rolling_back', {
+      deadline: new Date(this.clock().getTime() + (cfg.rollbackStageWaitMs ?? 10000)),
+      tolerantOrder: true, maxAttempts: cfg.rollbackStageMaxAttempts ?? 5,
+    }).catch((e) => {
+      this.journal.observation('rolling-back-stage-unrecorded', {
+        operationId, error: e.message, attempts: e.attempts ?? null,
+        note: 'engine unreachable at rollback start; proceeding with rollback',
+      });
+    });
     const candidateContainerBeforeStop = await this.docker.findAppContainer(
       cfg.projectName, cfg.service).catch(() => null);
     await this.act('compose-stop-candidate', operationId, {}, () => this.compose.stopService(30));
