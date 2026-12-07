@@ -754,9 +754,12 @@ export class UpdateOrchestrator {
   async advanceRepoVolume(operationId, candidateCommit) {
     try {
       await this.act('repo-volume-advance', operationId, { candidateCommit }, async () => {
-        await this.runner(['git', 'fetch', 'origin', 'main'],
+        // /repo volume root is root-owned, sidecar is its own UID:
+        // scope safe.directory to the repo volume (dubious ownership).
+        const safe = `safe.directory=${this.cfg.repoDir}`;
+        await this.runner(['git', '-c', safe, 'fetch', 'origin', 'main'],
           { cwd: this.cfg.repoDir, timeoutMs: 300000 });
-        const r = await this.runner(['git', 'checkout', '--detach', candidateCommit],
+        const r = await this.runner(['git', '-c', safe, 'checkout', '--detach', candidateCommit],
           { cwd: this.cfg.repoDir, timeoutMs: 60000 });
         if (r.code !== 0) throw new Error(r.stderr.slice(0, 500));
         return { advancedTo: candidateCommit };

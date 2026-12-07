@@ -9,6 +9,7 @@ import {
   resolveRemoteUrl, freshCloneAndVerify, CANONICAL_REMOTE_URL,
 } from '../lib/provenance.mjs';
 import { Journal } from '../lib/journal.mjs';
+import { runArgv } from '../lib/compose.mjs';
 import { KeyMaterial } from '../lib/keybundle.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { EngineRpc, SequenceStore, payloadHashOf, maintenanceSigningString } from '../lib/engine-rpc.mjs';
@@ -42,10 +43,18 @@ test('fresh clone provenance: fast-forward ok, manifest mismatch and non-ancesto
   const commitB = git(repo, 'rev-parse', 'HEAD');
   const env = { MOLECULE_UPDATER_TEST_REMOTE: repo };
 
+  const gitCalls = [];
+  const recordingRunner = (argv, opts) => { gitCalls.push({ argv, cwd: opts.cwd }); return runArgv(argv, opts); };
   const ok = await freshCloneAndVerify({
     buildDir: path.join(dir, 'build1'), candidateCommit: commitB, deployedCommit: commitA,
-    manifest: { commit: commitB, previousCommit: commitA }, env,
+    manifest: { commit: commitB, previousCommit: commitA }, env, runner: recordingRunner,
   });
+  // Volume roots may be root-owned while the sidecar is its own UID:
+  // every git call must scope safe.directory to its checkout (#35).
+  assert.ok(gitCalls.length > 0);
+  for (const { argv, cwd } of gitCalls) {
+    assert.deepEqual(argv.slice(0, 3), ['git', '-c', `safe.directory=${cwd}`]);
+  }
   assert.equal(ok.head, commitB);
   assert.equal(ok.clean, true);
 

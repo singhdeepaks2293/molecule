@@ -678,7 +678,12 @@ pub fn operation_json(op: &UpdateOperation) -> Value {
 /// A timeout kills the child and reports it as such.
 pub fn run_git(repo_dir: &Path, args: &[&str], timeout_secs: u64) -> Result<String, ApiError> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    // Shared /repo volume is seeded by the sidecar UID / root-owned
+    // volume root, engine runs as its own UID: scope safe.directory
+    // to this repo so git does not refuse dubious ownership (#35).
+    cmd.arg("-c")
+        .arg(format!("safe.directory={}", repo_dir.display()))
+        .args(args)
         .current_dir(repo_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -866,7 +871,9 @@ pub fn is_clean_tree(repo_dir: &Path) -> Result<bool, ApiError> {
 /// force-pushed, and the update is refused.
 pub fn is_fast_forward(repo_dir: &Path, from: &str, to: &str) -> Result<bool, ApiError> {
     let mut cmd = Command::new("git");
-    cmd.args(["merge-base", "--is-ancestor", from, to])
+    cmd.arg("-c")
+        .arg(format!("safe.directory={}", repo_dir.display()))
+        .args(["merge-base", "--is-ancestor", from, to])
         .current_dir(repo_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

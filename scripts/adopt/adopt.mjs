@@ -672,6 +672,10 @@ async function cmdAdopt(opts) {
     // argv-built script with values passed as positional parameters,
     // never interpolated into the shell string.
     'set -eu; if [ -e /repo/.git ]; then echo "repo volume already seeded" >&2; exit 3; fi; ' +
+    // Volume root is root-owned, this container runs as the sidecar
+    // UID: without safe.directory git refuses the seeded repo as
+    // dubious ownership on checkout/status (found live, #35).
+    'git config --global --add safe.directory /repo; ' +
     'git clone --quiet "$1" /repo; git -C /repo checkout --quiet "$2"; ' +
     'test -z "$(git -C /repo status --porcelain)"; git -C /repo rev-parse HEAD',
     "seed", opts["test-remote"] ?? CANONICAL_REMOTE, anchorCommit],

@@ -25,7 +25,10 @@ export function resolveRemoteUrl(env = process.env) {
 export class ProvenanceError extends Error {}
 
 async function git(runner, cwd, args, { check = true, timeoutMs = 300000 } = {}) {
-  const r = await runner(['git', ...args], { cwd, timeoutMs, env: {
+  // Build volume root may be root-owned while the sidecar runs as
+  // its own UID; scope safe.directory to this checkout only, never
+  // '*', so git does not refuse it as dubious ownership (#35).
+  const r = await runner(['git', '-c', `safe.directory=${cwd}`, ...args], { cwd, timeoutMs, env: {
     PATH: process.env.PATH || '/usr/bin:/bin', HOME: process.env.HOME || '/tmp',
     GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
   } });
