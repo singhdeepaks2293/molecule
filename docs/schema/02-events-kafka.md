@@ -1321,3 +1321,10 @@ catalogue.
   it lives outside the repo at `/home/hatch/workspace/kafka-expansion-proposal.txt`
   and is an input to the generator, not a repo source; its table contents are
   summarised via the generator's assertions, not reproduced here.
+
+> Vault amendment (2026-12-07, issue #36 Phase 1): event registry
+> **436** (430 + 6 in migration v29: `molecule.security.secret_used`,
+> `secret_bind`, `secret_unbind`, `secret_revoked`,
+> `vault_kek_rotated`, `vault_degraded`), catalogue **561** entries
+> (555 + 6), emitted 224 (218 + 6). Counts above are the W11/v28
+> baseline; this amendment supersedes them.

@@ -8,10 +8,10 @@ A supervised Python Relay worker executes read-only jobs against lab devices
 over SSH/Netmiko. No cloud service, no external database, no hosted AI and
 no broker is required to run it.
 
-> **Status — 2026-12-07: Automation Studio Phase 2 W10 done (W11 docs
-> refresh).** HEAD `6c2953c`, schema v28, 430 JSON-RPC methods, 430
-> registered event types, 20 Kafka topics, 555-entry event catalogue, 54
-> permissions. Engine tests 510/0 (W10 parent verification). **Step 18 (`verify.run`) is gated — it does not start
+> **Status — 2026-12-07: Automation Studio Phase 2 W11 done; vault
+> Phase 1 (#36) integrated.** Schema v29, 458 JSON-RPC methods, 436
+> registered event types, 20 Kafka topics, 561-entry event catalogue, 56
+> permissions. **Step 18 (`verify.run`) is gated — it does not start
 > without explicit approval.**
 
 ## Architecture
