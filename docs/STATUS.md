@@ -69,8 +69,23 @@ is observed.**
   Stages 1–3 + C-4 allowlist. NetBox has no ETag/If-Match
   (correction owed to reviewers); engine reaches neither NetBox nor
   ServiceNow today (transport decision OPEN-7-1 first).
-- Decisions #2 (OPEN-C-1–C-8), #5 (live Laya), #6 (ES licence),
-  #7 (Kafka rdkafka) delegated to Muse + ChatGPT + Qwen unanimous.
+- Decisions #2/#5/#6/#7: **unanimous** Muse + ChatGPT + Qwen 4 Max,
+  recorded on the issues 2026-12-08 (#2 comment 7499320848, #5
+  7499321138, #6 7499321435, #7 7499321719):
+  - #2 checks: fail-closed always incl. parse failure (C-1/C-6);
+    per-template `wait_up_to` default 300s, 30–600s (C-2);
+    test-before-publish mandatory block/halt (C-3); operator authors,
+    Admin publishes (C-4); device override self-publish, group/global
+    Admin (C-5); Type 5 banned, 6/9 only (C-7); per-check timeout
+    provisional 30–60s default inside existing 180s device cap, no
+    5-minute pack raise (C-8).
+  - #5 Laya: pinned deps approved for evaluation prototype only;
+    production wiring needs separate approval after held-out eval.
+  - #6 search Model B: OpenSearch 3.10.1 (Apache 2.0), not ES/ELv2;
+    optional, FTS5 fallback, live validation still owed.
+  - #7 Kafka: rdkafka 0.39.0 approved, optional feature,
+    default-features off, ThreadedProducer, disabled by default,
+    outbox remains source of truth.
 - Remaining open: #3, #4, #8–#10, #18–#20, #23, #24, #25 (tracker,
   stays open), #27, #29 epic. Re-check live issue state before acting.
 
