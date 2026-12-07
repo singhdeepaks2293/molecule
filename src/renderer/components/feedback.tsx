@@ -203,6 +203,7 @@ export function ToastList({
           key={t.id}
           className="toast"
           data-kind={t.kind}
+          data-state={t.kind}
           role={t.kind === "error" ? "alert" : "status"}
         >
           <span className="toast-message">{t.message}</span>
@@ -231,7 +232,7 @@ export function ToastList({
 
 export function Skeleton({ lines = 3, label = "Loading" }: { lines?: number; label?: string }) {
   return (
-    <div className="skeleton" role="status" aria-label={label}>
+    <div className="skeleton" data-state="loading" role="status" aria-label={label}>
       {Array.from({ length: lines }, (_, i) => (
         <div key={i} className="skeleton-line" />
       ))}
@@ -241,7 +242,7 @@ export function Skeleton({ lines = 3, label = "Loading" }: { lines?: number; lab
 
 export function LoadingState({ label = "Loading…" }: { label?: string }) {
   return (
-    <div className="state-block" role="status" aria-live="polite">
+    <div className="state-block" data-state="loading" role="status" aria-live="polite">
       <div className="spinner" aria-hidden="true" />
       <p>{label}</p>
     </div>
@@ -260,7 +261,7 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="state-block">
+    <div className="state-block" data-state="empty">
       <div className="state-icon" aria-hidden="true">
         <Icon name="doc" size={20} />
       </div>
@@ -286,7 +287,7 @@ export function ErrorState({
   retryLabel?: string;
 }) {
   return (
-    <div className="state-block" role="alert">
+    <div className="state-block" data-state="error" role="alert">
       <div className="state-icon state-icon-danger" aria-hidden="true">
         <Icon name="alert" size={20} />
       </div>

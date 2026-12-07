@@ -196,3 +196,13 @@ Selector/token diff against the pre-revision CSS: no class or variable removed (
   undo/redo draft history, keyboard shortcuts with a real shortcuts list.
 - Module detail pattern: `.detail-header/.detail-grid/.detail-panel/
   .meta-list`, applied to Catalog item, Knowledge, and CI detail.
+
+### Per-tab design contract revision
+
+Nav regrouped Operations / Automation Studio (separate) / ITSM /
+Intelligence / Administration; Shell applies page patterns
+(dashboard, table-drawer, split, config, studio) by route; login is
+two-panel brand/trust + form; state taxonomy loading/empty/error/
+success/info/warning/running/pending/unknown/stale/disabled/
+unavailable (unknown never healthy). Full contract:
+`docs/ui-design-contract.md`.

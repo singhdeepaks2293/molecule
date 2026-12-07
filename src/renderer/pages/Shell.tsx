@@ -47,7 +47,7 @@ interface NavSection {
  *  Icons are drawn SVG from icons.tsx, one consistent stroke. */
 const NAV_SECTIONS: NavSection[] = [
   {
-    title: "Identity & Access",
+    title: "Operations",
     items: [
       { path: "/app/overview", label: "Overview", icon: "grid" },
       { path: "/app/users", label: "Users", icon: "user" },
@@ -55,11 +55,6 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/auth-policies", label: "Authentication Policies", icon: "doc" },
       { path: "/app/sessions", label: "Sessions", icon: "clock" },
       { path: "/app/mfa", label: "MFA Management", icon: "lock" },
-    ],
-  },
-  {
-    title: "Device AAA",
-    items: [
       { path: "/app/tacacs", label: "TACACS+ Server", icon: "server" },
       { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "gear" },
       { path: "/app/radius", label: "RADIUS Server", icon: "server" },
@@ -67,48 +62,20 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/server-groups", label: "Server Groups", icon: "layers" },
       { path: "/app/aaa-policies", label: "AAA Policies", icon: "doc" },
       { path: "/app/clients", label: "Network Device Clients", icon: "monitor" },
-    ],
-  },
-  {
-    title: "Accounting & Security",
-    items: [
       { path: "/app/accounting", label: "Accounting", icon: "list" },
       { path: "/app/audit", label: "Audit Logs", icon: "list" },
       { path: "/app/security-events", label: "Security Events", icon: "alert" },
       { path: "/app/access-decisions", label: "Access Decisions", icon: "checkShield" },
-    ],
-  },
-  {
-    title: "Administration",
-    items: [
-      { path: "/app/secrets", label: "Secret References", icon: "key" },
-      { path: "/app/vault", label: "Vault", icon: "key" },
-      { path: "/app/health", label: "Service Health", icon: "pulse" },
-      { path: "/app/approvals", label: "Approvals", icon: "checkCircle" },
-      { path: "/app/settings", label: "Settings", icon: "gear" },
+      { path: "/app/relay", label: "Relay", icon: "radio", permission: "relay:read" },
+      { path: "/app/checks", label: "Checks", icon: "checkCircle", permission: "checks:read" },
     ],
   },
   {
     title: "Automation Studio",
     items: [
-      {
-        path: "/app/studio",
-        label: "Builder",
-        icon: "flow",
-        permission: "workflow:read",
-      },
-      {
-        path: "/app/studio/approvals",
-        label: "Approvals",
-        icon: "checkCircle",
-        permission: "workflow:read",
-      },
-      {
-        path: "/app/studio/runs",
-        label: "Runs",
-        icon: "play",
-        permission: "workflow:read",
-      },
+      { path: "/app/studio", label: "Builder", icon: "flow", permission: "workflow:read" },
+      { path: "/app/studio/approvals", label: "Approvals", icon: "checkCircle", permission: "workflow:read" },
+      { path: "/app/studio/runs", label: "Runs", icon: "play", permission: "workflow:read" },
     ],
   },
   {
@@ -130,31 +97,24 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/events", label: "Event Stream", icon: "activity" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "bolt" },
       { path: "/app/integrations", label: "Integrations", icon: "link" },
-      {
-        path: "/app/relay",
-        label: "Relay",
-        icon: "radio",
-        permission: "relay:read",
-      },
-      {
-        path: "/app/checks",
-        label: "Checks",
-        icon: "checkCircle",
-        permission: "checks:read",
-      },
     ],
   },
   {
-    title: "Intelligence & Search",
+    title: "Intelligence",
     items: [
       { path: "/app/search", label: "Search", icon: "search" },
-      {
-        path: "/app/search/status",
-        label: "Search Index",
-        icon: "list",
-        permission: "search:admin",
-      },
+      { path: "/app/search/status", label: "Search Index", icon: "list", permission: "search:admin" },
       { path: "/app/intelligence", label: "Decision Intelligence", icon: "sparkle" },
+    ],
+  },
+  {
+    title: "Administration",
+    items: [
+      { path: "/app/secrets", label: "Secret References", icon: "key" },
+      { path: "/app/vault", label: "Vault", icon: "key" },
+      { path: "/app/health", label: "Service Health", icon: "pulse" },
+      { path: "/app/approvals", label: "Approvals", icon: "checkCircle" },
+      { path: "/app/settings", label: "Settings", icon: "gear" },
     ],
   },
 ];
@@ -220,6 +180,20 @@ function sectionForRoute(rawRoute: string): string {
     }
   }
   return best?.title ?? "Molecule";
+}
+
+/** Per-tab page pattern (docs/ui-design-contract.md). Shell applies
+ *  it to every route so existing pages share layout rhythm without
+ *  each page re-implementing chrome. Studio stays immersive. */
+export type PagePattern = "dashboard" | "table-drawer" | "split" | "config" | "studio";
+export function patternForRoute(rawRoute: string): PagePattern {
+  const route = rawRoute.split("?")[0];
+  if (route === "/app/studio" || route.startsWith("/app/studio/")) return "studio";
+  if (/^\/app\/(overview|tacacs|radius|health|sla|intelligence)$/.test(route)) return "dashboard";
+  if (/^\/app\/(incidents|problems|requests|catalog|cmdb|knowledge|changes)\/.+/.test(route) && route !== "/app/changes/calendar") return "split";
+  if (/^\/app\/(search|checks|relay|events|outbox)(\/|$)/.test(route)) return "split";
+  if (/^\/app\/(auth-policies|tacacs-config|radius-config|server-groups|aaa-policies|mfa|settings|custom-fields|integrations|eca-rules|change-templates|secrets|vault)$/.test(route)) return "config";
+  return "table-drawer";
 }
 
 /** One command-palette entry. Every entry is a real capability:
@@ -574,6 +548,7 @@ export function Shell({
       data-narrow={narrow}
       data-density={density}
       data-mode={mode}
+      data-page-pattern={patternForRoute(route)}
     >
       <aside className="sidebar" aria-label="Primary navigation">
         <div className="sidebar-brand">
@@ -587,7 +562,7 @@ export function Shell({
         </div>
         <nav ref={navRef} onKeyDown={onNavKeyDown} aria-label="Sections">
           {NAV_SECTIONS.map((section) => (
-            <div key={section.title} className="nav-section">
+            <div key={section.title} className={`nav-section${section.title === "Automation Studio" ? " nav-section-studio" : ""}`} data-nav-section={section.title}>
               {collapsed || narrow ? null : (
                 <div className="nav-section-title">{section.title}</div>
               )}
@@ -654,7 +629,7 @@ export function Shell({
           >
             <Icon name="menu" size={20} />
           </button>
-          <span className="topbar-title">{titleForRoute(route)}</span>
+          <span className="topbar-title"><span className="topbar-breadcrumb">{sectionForRoute(route)}<span aria-hidden="true"> / </span></span>{titleForRoute(route)}</span>
           <button
             type="button"
             className="topbar-search-toggle"
@@ -740,7 +715,7 @@ export function Shell({
               </button>
             </div>
           ) : null}
-          <div className="workspace-inner">{children}</div>
+          <div className={`workspace-inner page-pattern page-pattern-${patternForRoute(route)}`} data-page-pattern={patternForRoute(route)}>{children}</div>
         </main>
 
         {/* Status bar: only facts the shell actually knows — where

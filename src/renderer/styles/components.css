@@ -2411,3 +2411,65 @@ select.field-input option {
     justify-content: flex-start;
   }
 }
+
+/* ---------- Per-tab design contract (docs/ui-design-contract.md) ----------
+ * Page patterns are applied by Shell to every existing route.
+ * They set width/rhythm only; page RPCs/actions are unchanged. */
+.topbar-breadcrumb { color: var(--ink-muted); font-weight: 500; }
+.nav-section-studio { border-block: 1px solid var(--rail-border, var(--rule)); margin-block: var(--space-2); }
+.page-pattern { min-width: 0; }
+.page-pattern-dashboard { max-width: 1320px; }
+.page-pattern-table-drawer { max-width: 1440px; }
+.page-pattern-split { max-width: 1440px; }
+.page-pattern-config { max-width: 980px; }
+.page-pattern-table-drawer .table-wrap,
+.page-pattern-split .table-wrap { width: 100%; }
+.page-pattern-split .detail-grid { align-items: start; }
+.page-pattern-config .card,
+.page-pattern-config form { max-width: 100%; }
+.page-pattern-dashboard .card-grid { align-items: stretch; }
+@media (max-width: 900px) {
+  .topbar-breadcrumb { display: none; }
+  .page-pattern { max-width: none; }
+}
+
+/* State taxonomy: meaning is text/icon + tone, never colour alone.
+ * loading | empty | error | success | info | warning | unknown |
+ * stale | disabled | unavailable. Unknown/stale/disabled must never
+ * borrow the healthy/success treatment. */
+.state-block[data-state="loading"] .state-icon,
+.state-block[data-state="empty"] .state-icon { color: var(--ink-muted); }
+.state-block[data-state="error"] { border-color: var(--danger); }
+.state-block[data-state="warning"] { border-color: var(--warning); }
+.state-block[data-state="unknown"],
+.state-block[data-state="stale"],
+.state-block[data-state="disabled"],
+.state-block[data-state="unavailable"] { border-style: dashed; color: var(--ink-muted); }
+.badge[data-state="unknown"], .badge[data-state="stale"],
+.badge[data-state="disabled"], .badge[data-state="unavailable"] {
+  background: var(--surface-2); color: var(--ink-muted); border: 1px dashed var(--rule-strong);
+}
+.badge[data-state="running"], .badge[data-state="pending"] {
+  background: var(--highlight-soft); color: var(--link); border: 1px solid var(--highlight-border);
+}
+.toast[data-state="warning"] { border-color: var(--warning); }
+.toast[data-state="error"] { border-color: var(--danger); }
+.toast[data-state="success"] { border-color: var(--ok); }
+
+/* Login two-panel: brand/trust left, form right; stacks on narrow. */
+.login-two-panel { grid-template-columns: minmax(320px, 5fr) minmax(360px, 7fr); }
+.login-panel { min-width: 0; }
+.login-panel-brand { justify-content: space-between; }
+.login-trust-list {
+  display: flex; flex-wrap: wrap; gap: var(--space-2);
+  list-style: none; margin: 0; padding: 0;
+  color: var(--rail-muted); font-size: var(--font-size-sm);
+}
+.login-trust-list li { border: 1px solid var(--rail-border, var(--rule)); padding: 4px 8px; }
+.login-panel-form .login-card { max-width: 460px; }
+@media (max-width: 900px) {
+  .login-two-panel { grid-template-columns: 1fr; }
+  .login-panel-brand { gap: var(--space-3); }
+}
+
+.page-pattern-studio { max-width: none; }

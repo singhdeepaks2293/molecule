@@ -317,8 +317,8 @@ export function LoginPage({
   const preview = isDesignPreview ? previewMessageFor(previewState) : null;
 
   return (
-    <div className="login-layout">
-      <div className="login-left">
+    <div className="login-layout login-two-panel">
+      <section className="login-left login-panel login-panel-brand" aria-label="About Molecule">
         <div className="login-brand">
           <LogoMark size={44} />
           <div>
@@ -336,9 +336,14 @@ export function LoginPage({
           Runs locally on this machine. No cloud account required. Your
           credentials and audit trail never leave this instance.
         </p>
-      </div>
+        <ul className="login-trust-list">
+          <li>Local-first instance</li>
+          <li>Audited operator access</li>
+          <li>No cloud account required</li>
+        </ul>
+      </section>
 
-      <div className="login-right">
+      <main className="login-right login-panel login-panel-form">
         <div className="login-card">
           <h1 className="login-title">Sign in to Molecule</h1>
           <p className="login-lede">
@@ -495,7 +500,7 @@ export function LoginPage({
             />
           </footer>
         </div>
-      </div>
+      </main>
       {infoDialog === "security" ? (
         <Dialog title="Security info" onClose={() => setInfoDialog(null)}>
           <p className="form-note">
