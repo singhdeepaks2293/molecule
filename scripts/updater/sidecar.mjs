@@ -19,7 +19,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, journalFile, sequenceFile, volumeName, envFilePath } from './lib/config.mjs';
-import { updateEnvCas } from './lib/envfile.mjs';
+import { updateEnvCas, parseManaged } from './lib/envfile.mjs';
 import { Journal, JournalError } from './lib/journal.mjs';
 import { KeyMaterial } from './lib/keybundle.mjs';
 import { GateManager, MARKER_FILE } from './lib/attestation.mjs';
@@ -31,7 +31,7 @@ import { Retention, commitTag } from './lib/retention.mjs';
 import { UpdateOrchestrator } from './lib/orchestrator.mjs';
 import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle } from './lib/adoption.mjs';
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
-import { nowISO } from './lib/canonical.mjs';
+import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
@@ -193,6 +193,90 @@ async function assertLatestOperation(sc, operationId) {
   return latest;
 }
 
+// Legacy dangling intents (live #35: retention seq541/543 for
+// terminal-failed ea2d, env-update seq590 null operation) must not
+// strand startup forever, but are only resolved on proof — never
+// assumed done: retention converts to a real record only if the
+// image and its retention tag still resolve, or closes as absent
+// only for a terminal failed/cancelled/rolled_back operation in a
+// non-serving role; env-update closes only if live .env already
+// carries the intended managed values/hash, or a later env-update
+// outcome superseded it. Anything unproven stays dangling.
+export async function reconcileLegacyDanglingIntents(sc) {
+  const resolved = [];
+  for (const d of sc.journal.danglingIntents()) {
+    const records = sc.journal.records || [];
+    const terminal = d.operationId
+      ? [...records].reverse().find((r) => r.kind === 'terminal' &&
+          r.operationId === d.operationId && r.seq > d.seq) || null
+      : null;
+    try {
+      if (d.action === 'retention-record' && d.imageId) {
+        const img = await sc.docker.inspectImage(d.imageId).catch(() => null);
+        const tagId = d.retentionTag
+          ? await sc.docker.imageIdOf(d.retentionTag).catch(() => null) : null;
+        if (img && tagId === d.imageId) {
+          sc.journal.append('retention', {
+            operationId: d.operationId, intentSeq: d.seq, imageId: d.imageId,
+            role: d.role, deadline: d.deadline, retentionTag: d.retentionTag,
+            legacyReconciled: true,
+          });
+          resolved.push({ seq: d.seq, action: d.action, proof: 'image+tag resolve' });
+        } else if (!img && terminal &&
+            ['failed', 'cancelled', 'rolled_back'].includes(terminal.outcome) &&
+            !['current', 'rollback'].includes(d.role)) {
+          sc.journal.outcome('retention-record', {
+            operationId: d.operationId, intentSeq: d.seq, imageId: d.imageId,
+            role: d.role, legacyReconciled: true,
+            error: `legacy retention image absent; operation terminal ${terminal.outcome}, non-serving role`,
+          });
+          resolved.push({ seq: d.seq, action: d.action, proof: 'image absent, terminal non-serving' });
+        }
+      } else if (d.action === 'env-update') {
+        let applied = false;
+        if (sc.cfg.projectDirectory) {
+          const envPath = envFilePath(sc.cfg);
+          if (fs.existsSync(envPath)) {
+            const content = fs.readFileSync(envPath, 'utf8');
+            const managed = parseManaged(content);
+            applied = (!!d.newContentHash && sha256hex(content) === d.newContentHash) ||
+              (!!d.newManaged && Object.entries(d.newManaged)
+                .every(([k, v]) => managed[k] === v));
+            if (applied) {
+              sc.journal.outcome('env-update', {
+                operationId: d.operationId, intentSeq: d.seq,
+                managed, contentHash: sha256hex(content), legacyReconciled: true,
+              });
+              resolved.push({ seq: d.seq, action: d.action, proof: 'live .env carries intended values' });
+            }
+          }
+        }
+        if (!applied) {
+          const superseded = records.some((r) => r.seq > d.seq &&
+            r.kind === 'outcome' && r.action === 'env-update' && !r.error);
+          if (superseded) {
+            sc.journal.observation('legacy-dangling-intent-reconciled', {
+              operationId: d.operationId, intentSeq: d.seq, action: d.action,
+              proof: 'superseded by later env-update outcome',
+            });
+            resolved.push({ seq: d.seq, action: d.action, proof: 'superseded by later env-update' });
+          }
+        }
+      } else if (d.action === 'alias-move' && d.imageId && d.ref) {
+        const tagId = await sc.docker.imageIdOf(d.ref).catch(() => null);
+        if (tagId === d.imageId) {
+          sc.journal.outcome('alias-move', {
+            operationId: d.operationId, intentSeq: d.seq, alias: d.alias,
+            imageId: d.imageId, legacyReconciled: true,
+          });
+          resolved.push({ seq: d.seq, action: d.action, proof: 'alias resolves to image' });
+        }
+      }
+    } catch { /* unproven: stays dangling, reported below */ }
+  }
+  return resolved;
+}
+
 export async function reconcileOnStartup(sc) {
   const report = { at: nowISO(), steps: [] };
   const done = (needsOperator) => {
@@ -250,6 +334,10 @@ export async function reconcileOnStartup(sc) {
   }
   report.steps.push({ step: 'marker-compare', ok: true });
 
+  const legacyResolved = await reconcileLegacyDanglingIntents(sc).catch(() => []);
+  if (legacyResolved.length) {
+    report.steps.push({ step: 'legacy-dangling-reconciled', ok: true, resolved: legacyResolved });
+  }
   const dangling = sc.journal.danglingIntents();
   if (dangling.length) {
     report.steps.push({ step: 'dangling-intents', count: dangling.length,
@@ -481,6 +569,9 @@ export async function reconcileOnStartup(sc) {
         report.steps.push({ step: 'promotion-tail-resume', ok: !resumed.degraded,
           operationId: promotedTerminal.operationId, tailErrors: resumed.tailErrors });
         if (resumed.degraded) needsOperator = true;
+      } else if (resumed.legacySuperseded) {
+        report.steps.push({ step: 'promotion-tail-resume', ok: true,
+          operationId: promotedTerminal.operationId, legacySuperseded: true });
       }
     }
   } catch (e) {

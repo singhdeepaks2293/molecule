@@ -1839,9 +1839,39 @@ export class UpdateOrchestrator {
       r.action === 'final-steady-state' && r.operationId === operationId &&
       !(r.tailErrors && r.tailErrors.length));
     if (done) return { resumed: false, reason: 'promotion tail already complete' };
-    const candidateCommit = terminal.candidateCommit || null;
-    const candidateImageId = terminal.candidateImageId || null;
-    const deployedImageId = terminal.deployedImageId || null;
+    // Legacy terminal records (live 35ff) may lack identity;
+    // derive it from this operation's other journal records.
+    const opRecords = (this.journal.records || [])
+      .filter((r) => r.operationId === operationId);
+    const derive = (field) => terminal[field] ||
+      [...opRecords].reverse().find((r) => r[field])?.[field] || null;
+    const candidateCommit = derive('candidateCommit');
+    const candidateImageId = derive('candidateImageId');
+    const deployedImageId = derive('deployedImageId');
+    if ((!candidateCommit || !candidateImageId || !deployedImageId) &&
+        !this.gate.gatePresent()) {
+      // Identity unrecoverable but this promotion is long
+      // superseded (later deployed truth / later terminal op):
+      // its tail can no longer affect the serving release, so it
+      // must not set needsOperator and block every future update.
+      const superseded = (this.journal.records || []).some((r) =>
+        r.seq > terminal.seq && r.operationId !== operationId &&
+        ((r.kind === 'terminal') ||
+         (r.kind === 'operator-acknowledge' &&
+          r.action === 'bootstrap-promoted' && r.runningCommit)));
+      if (superseded) {
+        const already = this.journal.last((r) =>
+          r.action === 'promotion-tail-legacy-superseded' &&
+          r.operationId === operationId);
+        if (!already) {
+          this.journal.observation('promotion-tail-legacy-superseded', {
+            operationId, terminalSeq: terminal.seq,
+            note: 'legacy promoted terminal lacks identity and is superseded by later deployed truth/terminal operation; tail not resumed',
+          });
+        }
+        return { resumed: false, legacySuperseded: true, degraded: false, tailErrors: [] };
+      }
+    }
     const tailErrors = [];
     const tail = async (step, fn) => {
       try { return await fn(); } catch (err) {

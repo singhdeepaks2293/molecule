@@ -107,7 +107,8 @@ export class Journal {
   danglingIntents() {
     const resolved = new Set();
     for (const r of this.records) {
-      if ((r.kind === 'outcome' || r.kind === 'observation') && r.intentSeq != null) resolved.add(r.intentSeq);
+      if ((r.kind === 'outcome' || r.kind === 'observation' || r.kind === 'retention') &&
+          r.intentSeq != null) resolved.add(r.intentSeq);
     }
     return this.records.filter((r) => r.kind === 'intent' && !resolved.has(r.seq));
   }
