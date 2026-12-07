@@ -8,12 +8,15 @@ A supervised Python Relay worker executes read-only jobs against lab devices
 over SSH/Netmiko. No cloud service, no external database, no hosted AI and
 no broker is required to run it.
 
-> **Status — 2026-12-07: Automation Studio Phase 2 W11 done; vault
-> Phase 1 (#36) integrated; Docker update adapter (#35) integrated;
-> verification loop (#22 + #1 Step 18 `verify.run`) integrated.**
-> Schema v30, 462 JSON-RPC methods, 436
-> registered event types, 20 Kafka topics, 561-entry event catalogue, 56
-> permissions.
+> **Status — 2026-12-08: Automation Studio Phase 2 (W1–W12, Gate 5)
+> done with rebuilt top-level Studio UI + whole-UI elevation; Gate 1
+> (#28) approved and closed; vault Phase 1 (#36) integrated (Phase 2
+> gated); verification loop (#1 + #22) integrated; Docker self-update
+> (#35) adopted — candidate build/backup/gate/drain/rollback proven
+> live, GUI promotion still unproven (candidate `2ba538d` running,
+> deployed `7b384d2`).** Schema v30 deployed, 462 JSON-RPC methods,
+> 436 registered event types, 20 Kafka topics, 561-entry catalogue,
+> 56 permissions. Current-state detail: `docs/STATUS.md`.
 
 ## Architecture
 
@@ -33,14 +36,17 @@ the Molecule Architecture page (artifact `molecule-architecture`).
    authorization fail-closed), shared events (versioned envelope,
    transactional outbox + DLQ, in-engine ECA rules), FTS5 search, and
    the Relay supervisor. stdio JSON-RPC 2.0 (NDJSON), `apiVersion: "1"`.
-   Schema migrations v1–v20, applied in place on startup.
+   Schema migrations through v30 deployed, applied in place on startup.
+   Also in-engine: Automation Studio (catalogue v4), lightweight vault
+   module (Phase 1), checks + verification loop.
 3. **Persistence** — one SQLite file: domain tables, outbox, hash-chained
    audit log, FTS5 index, SHA-256 evidence store. No Postgres/Redis/
    Keycloak/Vault/Temporal/Docker as mandatory dependencies.
 4. **Relay worker** (`relay/`, Python: Nornir/Netmiko/TextFSM, hash-locked
    pins) — supervised by the engine; LAB-ONLY device execution. Jobs:
-   `inventory.collect`, `config.fetch`, `config.backup`, `precheck.run`
-   (Step 17, TextFSM templates, IOS-XE + EOS). AWX + Ansible remains the
+   `inventory.collect`, `config.fetch`, `config.backup`, `precheck.run`,
+   `verify.run` (TextFSM templates; IOS-XE + EOS + FortiOS experimental).
+   No Relay restore capability yet — rollback execution refuses honestly. AWX + Ansible remains the
    designated production device-access layer; no parallel production
    Nornir engine.
 5. **Optional side integrations** — Kafka transport (operator-managed
@@ -91,8 +97,14 @@ vs the supervisor timeout.
   `not-configured` (Model B gated).
 - No live-device execution outside the Relay lab worker; execution /
   verification in ITSM record real reports only, never simulated success.
-- Docker runs were verified for the web image build path only; native
-  Windows GUI run never verified; host DB upgrades v16→v19 unverified.
+- Docker self-update (#35): adoption/bootstrap done; GUI promotion,
+  rollback drill and fake-listener verify still owed — do not claim
+  GUI update works until promotion is proven live. Linux-only;
+  Windows transport is contract/documentation only, never run.
+- Studio UI visual-audit fixes are committed local only (screenshot-
+  verified, UI tests 12/12); live visual check after promotion owed.
+- Vault Phase 2 gated: no real credentials until target-host runbook
+  + restore drill pass.
 - EOS live test re-run 2026-12-03: 14/14 PASS (arista_eos connect +
   config.fetch/backup with real evidence). `inventory.collect` still
   closes COMMAND_REJECTED — Drones has no `show inventory` yet; the
@@ -106,7 +118,7 @@ lives in the referenced doc; this table is the index, not the decision.
 
 | ID | Item | Status | Detail / reference | Issue |
 |----|------|--------|--------------------|-------|
-| Step 18 | `verify.run` | GATED | No start without explicit approval. | [#1](https://github.com/singhdeepaks2293/molecule/issues/1) |
+| Verify loop | `verify.run` + pre/post | Integrated, not closed | Parent 610/0, v30. Owed: Relay restore, live FortiOS post-check. | [#1](https://github.com/singhdeepaks2293/molecule/issues/1) [#22](https://github.com/singhdeepaks2293/molecule/issues/22) |
 | OPEN-C-1–C-8 | Checks design §15 | Undecided | Do not guess. `docs/itsm/MOLECULE_ITSM_STEP17_CHECKS_DESIGN.md` §15 | [#2](https://github.com/singhdeepaks2293/molecule/issues/2) |
 | OPEN-D22-1–5, R-13-1–R-13-5 | Packaging | Open | electron-builder recommended; D22-1 bridge `resourcesPath` fix still open. `docs/itsm/MOLECULE_ITSM_STEP15_PACKAGING.md` | [#3](https://github.com/singhdeepaks2293/molecule/issues/3) |
 | OPEN-14-1–6 | Workflow engine | Open | `docs/itsm/MOLECULE_ITSM_STEP14_WORKFLOW.md` | [#4](https://github.com/singhdeepaks2293/molecule/issues/4) |
@@ -118,6 +130,11 @@ lives in the referenced doc; this table is the index, not the decision.
 | Unverified legs | Linux SSH host, lab IOS-XE, Docker image, DB upgrades v16→v19, live Kafka, live-tenant adapters | Unverified | Live verification still owed on a real host. | [#10](https://github.com/singhdeepaks2293/molecule/issues/10) |
 | EOS re-test | Molecule EOS live test | Decision: Drones implements it | User chose option 2 (2026-12-03): Drones implements `show inventory` in both flavours; implementation commissioned in the Drones tree. Re-test 14/14 PASS for connect + config jobs; `inventory.collect` still COMMAND_REJECTED until the command lands. | [#11](https://github.com/singhdeepaks2293/molecule/issues/11) |
 | FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. | [#12](https://github.com/singhdeepaks2293/molecule/issues/12) |
+
+| Studio | Phase 2 W1–W12 + UI rebuild | Done; acceptance pending | Gate 5 pass (591/0); Gate 1 #28 closed. Audit fixes local only. | [#26](https://github.com/singhdeepaks2293/molecule/issues/26) |
+| Vault | Phase 1 | Integrated; Phase 2 gated | 541/0, v29, 28 methods. Runbook + restore drill gate Phase 2. | [#36](https://github.com/singhdeepaks2293/molecule/issues/36) |
+| Self-update | Docker adapter | Adopted; promotion unproven | Build/backup/gate/rollback live-proven; GUI promotion + drills owed. | [#35](https://github.com/singhdeepaks2293/molecule/issues/35) |
+| Post-Studio | #30–#34 | Plans drafted / spec signed | #30/#31/#32/#34 plans; #33 CMDB v0.10 gated. Reviewer rounds in order. | [#30](https://github.com/singhdeepaks2293/molecule/issues/30) |
 
 ### Recently resolved (2026-12-03)
 
