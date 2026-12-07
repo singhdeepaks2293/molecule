@@ -22,6 +22,7 @@ import {
   isDesignPreview,
 } from "../lib/api";
 import { useToast } from "../lib/toast";
+import { setPendingVerifyContext } from "../lib/step17";
 import {
   combineValidators,
   maxLength,
@@ -416,9 +417,14 @@ export function ChangeDetailPage({ number }: { number: string }) {
         title={`${ch.number} — ${ch.title}`}
         description={`${changeTypeLabel(ch.changeType)} · ${changeLifecycleLabel(state)} · Risk ${changeRiskLabel(ch.riskLevel)} · ${changeOriginLabel(ch.origin)}`}
         actions={
-          <Button onClick={() => navigate("/app/changes")}>
-            Back to changes
-          </Button>
+          <>
+            <Button onClick={() => { setPendingVerifyContext({ mode: "change-linked", changeId: ch.id, ciId: ch.configurationItemIds[0] }); navigate("/app/checks"); }}>
+              Verify device (change-linked)
+            </Button>
+            <Button onClick={() => navigate("/app/changes")}>
+              Back to changes
+            </Button>
+          </>
         }
       />
       {isDesignPreview ? (

@@ -237,6 +237,7 @@ import {
   type RelayPlatformFacts,
   type CheckPack,
   type CheckPackTestResult,
+  type CheckRollbackResult,
   type CheckRun,
   type TextFsmCoverage,
   type TextFsmParseResult,
@@ -786,6 +787,8 @@ export interface RendererApi {
   retireCheckPack(req: Omit<Parameters<MoleculeApi["retireCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPack>>;
   testCheckPack(req: Omit<Parameters<MoleculeApi["testCheckPack"]>[0], "sessionId">): Promise<ApiResult<CheckPackTestResult>>;
   runPrecheck(req: Omit<Parameters<MoleculeApi["runPrecheck"]>[0], "sessionId">): Promise<ApiResult<CheckRun>>;
+  runVerify(req: Omit<Parameters<MoleculeApi["runVerify"]>[0], "sessionId">): Promise<ApiResult<CheckRun>>;
+  executeCheckRollback(req: Omit<Parameters<MoleculeApi["executeCheckRollback"]>[0], "sessionId">): Promise<ApiResult<CheckRollbackResult>>;
   getCheckRun(runId: string): Promise<ApiResult<CheckRun>>;
   listCheckRuns(filters?: Omit<Parameters<MoleculeApi["listCheckRuns"]>[0], "sessionId">): Promise<ApiResult<CheckRun[]>>;
   createTextFsmTemplate(req: Omit<Parameters<MoleculeApi["createTextFsmTemplate"]>[0], "sessionId">): Promise<ApiResult<TextFsmTemplate>>;
@@ -3423,6 +3426,38 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
         },
         async (s) => {
           const res = await bridge!.runPrecheck({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    runVerify: (req) =>
+      authed<CheckRun>(
+        {
+          runId: "",
+          packId: req.packId,
+          packVersion: req.packVersion ?? 0,
+          phase: req.phase ?? "post",
+          mode: req.mode,
+          verdict: "unevaluated",
+          results: [],
+          message: "Verification cannot run in design preview — no engine is running. This is not a pass.",
+        },
+        async (s) => {
+          // Graceful method-unavailable: older bridges may not expose it yet.
+          const fn = (bridge as unknown as Partial<MoleculeApi>).runVerify;
+          if (typeof fn !== "function") return fail("UNSUPPORTED_CAPABILITY", "checks.verify.run is not available in this build yet — the engine or bridge does not expose it. No verification was run and nothing was marked verified.");
+          const res = await fn({ sessionId: s, ...req });
+          if (!res.ok) return fail(res.error.code, res.error.message);
+          return ok(res.data);
+        },
+      ),
+    executeCheckRollback: (req) =>
+      authed<CheckRollbackResult>(
+        { changeId: req.changeId, state: "failed", message: "Restore cannot run in design preview — no engine is running. Nothing was restored." },
+        async (s) => {
+          const fn = (bridge as unknown as Partial<MoleculeApi>).executeCheckRollback;
+          if (typeof fn !== "function") return fail("UNSUPPORTED_CAPABILITY", "checks.rollback.execute is not available in this build yet — the engine or bridge does not expose it. Nothing was restored.");
+          const res = await fn({ sessionId: s, ...req });
           if (!res.ok) return fail(res.error.code, res.error.message);
           return ok(res.data);
         },

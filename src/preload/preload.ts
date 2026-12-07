@@ -196,7 +196,9 @@ import type {
   CheckPack,
   CheckPackTestResult,
   CheckParameter,
+  CheckRollbackResult,
   CheckRun,
+  CheckVerifyMode,
   CheckSpec,
   TextFsmCoverage,
   TextFsmParseResult,
@@ -861,6 +863,10 @@ const api: MoleculeApi = {
     invoke<CheckPackTestResult>("checks.pack.test", { ...req }),
   runPrecheck: (req: { sessionId: string; packId: string; packVersion: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }) =>
     invoke<CheckRun>("checks.precheck.run", { ...req }),
+  runVerify: (req: { sessionId: string; packId: string; packVersion?: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string; preRunId?: string; phase?: "post" | "soak"; mode: CheckVerifyMode }) =>
+    invoke<CheckRun>("checks.verify.run", { ...req }),
+  executeCheckRollback: (req: { sessionId: string; changeId: string; runId?: string; targetCiIds?: string[] }) =>
+    invoke<CheckRollbackResult>("checks.rollback.execute", { ...req }),
   getCheckRun: (req: { sessionId: string; runId: string }) =>
     invoke<CheckRun>("checks.run.get", { ...req }),
   listCheckRuns: (req: { sessionId: string; changeId?: string; packId?: string; limit?: number; offset?: number }) =>

@@ -38,6 +38,7 @@ import type {
   ChangeStep,
   ChangeTemplate,
   ChangeType,
+  CheckPack,
   Role,
   UserSummary,
 } from "../../shared/ipc";
@@ -142,6 +143,7 @@ type CreateFormValues = {
   implementationPlan: string;
   stepsText: string;
   verificationPlan: string;
+  checkPack: string;
   backoutPlan: string;
   backoutNotApplicable: string;
   backoutReason: string;
@@ -162,12 +164,14 @@ type CreateFormValues = {
 function CreateChangeForm({
   approvers,
   templates,
+  checkPacks,
   prefill,
   onClose,
   onSubmit,
 }: {
   approvers: UserSummary[];
   templates: ChangeTemplate[];
+  checkPacks: CheckPack[];
   prefill: ChangePrefill | null;
   onClose: () => void;
   onSubmit: (values: CreateFormValues) => void;
@@ -189,6 +193,7 @@ function CreateChangeForm({
       implementationPlan: "",
       stepsText: "",
       verificationPlan: "",
+      checkPack: "",
       backoutPlan: "",
       backoutNotApplicable: "no",
       backoutReason: "",
@@ -220,6 +225,7 @@ function CreateChangeForm({
       implementationPlan: { label: "Implementation plan", id: "change-implementation-plan" },
       stepsText: { label: "Implementation steps", id: "change-steps" },
       verificationPlan: { label: "Verification plan", id: "change-verification-plan" },
+      checkPack: { label: "Check pack (pre/post verification)", id: "change-check-pack" },
       backoutPlan: { label: "Backout plan", id: "change-backout-plan" },
       backoutNotApplicable: { label: "Backout not applicable", id: "change-backout-na" },
       backoutReason: { label: "Backout not-applicable reason", id: "change-backout-reason" },
@@ -585,6 +591,24 @@ function CreateChangeForm({
           rows={3}
           {...form.fieldProps("verificationPlan")}
         />
+        <Select
+          label="Check pack (pre/post verification, optional)"
+          options={[
+            { value: "", label: "No check pack — manual verification plan only" },
+            ...checkPacks
+              .filter((pack) => !pack.status || pack.status === "published")
+              .map((pack) => ({
+                value: `${pack.id}@${pack.currentVersion}`,
+                label: `${pack.name} v${pack.currentVersion} — ${pack.platform} · ${pack.changeType} (pinned version)`,
+              })),
+          ]}
+          hint={
+            checkPacks.length === 0
+              ? "No published check packs were returned — author, test on a device and publish one in Checks first. Attaching a pack pins that exact version; the pre phase runs at creation and before apply, the post phase verifies after apply."
+              : "Pins this exact published version to the change: pre-checks run at creation and before apply, post-checks verify after apply (immediate + soak, final verdict). It never silently moves to a newer version."
+          }
+          {...form.fieldProps("checkPack")}
+        />
         <Textarea
           label="Backout plan"
           required={form.values.backoutNotApplicable === "no"}
@@ -766,6 +790,7 @@ export function ChangesPage() {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
   const [templates, setTemplates] = useState<ChangeTemplate[]>([]);
+  const [checkPacks, setCheckPacks] = useState<CheckPack[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -793,11 +818,13 @@ export function ChangesPage() {
     setRealRows(res.data.changes);
     // User/role/template lists only narrow pickers; a failure here
     // must not fail the change list.
-    const [usersRes, rolesRes, templatesRes] = await Promise.all([
+    const [usersRes, rolesRes, templatesRes, packsRes] = await Promise.all([
       api.listUsers(),
       api.listRoles(),
       api.listChangeTemplates(),
+      api.listCheckPacks({ status: "published" }).catch(() => null),
     ]);
+    if (packsRes && packsRes.ok) setCheckPacks(packsRes.data);
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
     if (templatesRes.ok) setTemplates(templatesRes.data.templates);
@@ -833,6 +860,9 @@ export function ChangesPage() {
             ? "request"
             : "standalone";
     const policy = buildPolicy(values);
+    const packAt = values.checkPack.lastIndexOf("@");
+    const checkPackId = packAt > 0 ? values.checkPack.slice(0, packAt) : undefined;
+    const checkPackVersion = packAt > 0 ? Number(values.checkPack.slice(packAt + 1)) : undefined;
     const steps = parseStepTitles(values.stepsText).map((title) => ({ title }));
     const base = {
       title: values.title.trim(),
@@ -866,6 +896,7 @@ export function ChangesPage() {
       unscheduled: values.unscheduled === "yes" ? true : undefined,
       policy,
       steps: steps.length > 0 ? steps : undefined,
+      ...(checkPackId ? { checkPackId, checkPackVersion } : {}),
     };
     if (isDesignPreview) {
       const now = new Date().toISOString();
@@ -1228,6 +1259,7 @@ export function ChangesPage() {
           <CreateChangeForm
             approvers={approvers}
             templates={templates}
+            checkPacks={checkPacks}
             prefill={prefill}
             onClose={() => {
               setDialogOpen(false);

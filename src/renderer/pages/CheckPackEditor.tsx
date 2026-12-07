@@ -154,7 +154,7 @@ function CheckCard({
   templateFields: string[];
   templateSource: string;
 }) {
-  const errors = checkSpecErrors(spec, parameters);
+  const errors = checkSpecErrors(spec, parameters, phase);
   const parseMode = parseModeOf(spec.parse);
   const templateName = templateNameOfParse(spec.parse);
   const rowTest = isRowTest(spec.test);
@@ -253,6 +253,22 @@ function CheckCard({
             onChange={(e) => set({ on_missing: e.target.value ? (e.target.value as "skip" | "fail") : undefined })}
           />
         </div>
+        {phase === "post" ? (
+          <div style={{ minWidth: 220, flex: "1 1 220px" }}>
+            <Select
+              id={`check-dimension-${phase}-${spec.name}`}
+              label="Verification dimension"
+              hint="Configuration = intended config landed. Operational = network state is healthy. A dimension with no mandatory checks is not applicable."
+              value={spec.dimension ?? ""}
+              placeholder="Engine classification"
+              options={[
+                { value: "configuration", label: "Configuration" },
+                { value: "operational", label: "Operational" },
+              ]}
+              onChange={(e) => set({ dimension: e.target.value ? (e.target.value as "configuration" | "operational") : undefined })}
+            />
+          </div>
+        ) : null}
       </div>
 
       {parseMode === "textfsm" && templateName ? (
@@ -536,9 +552,11 @@ export function CheckPackEditor({
     if (!draft.name.trim()) errors.push("The pack needs a name.");
     if (!draft.changeType.trim()) errors.push("The pack needs a change type.");
     if (!draft.platform.trim()) errors.push("The pack needs a platform.");
-    for (const spec of [...draft.pre, ...draft.post]) {
-      for (const err of checkSpecErrors(spec, draft.parameters)) {
+    for (const [phase, specs] of [["pre", draft.pre], ["post", draft.post]] as const) {
+      for (const spec of specs) {
+      for (const err of checkSpecErrors(spec, draft.parameters, phase)) {
         errors.push(`${spec.name || "(unnamed check)"}: ${err}`);
+      }
       }
     }
     return errors;
@@ -964,9 +982,9 @@ export function CheckPackEditor({
           ) : null}
 
           <div style={{ marginTop: 20 }}>
-            <Card title="Test before publish">
+            <Card title="Test on device — before publish">
               <p className="form-note">
-                Pick a lab CI (the Drones router is the standing lab target), fill in sample parameters, and run the pack read-only through the Relay. Each check shows expected vs observed, live.
+                Step: test on device. Pick a lab CI (the Drones router is the standing lab target — lab by default, D-V9; a named production CI needs a change delegation and never counts as the publish gate), fill in sample parameters, and run <code>checks.pack.test</code> read-only. Each check shows expected vs observed and evidence ids, live, before you publish.
               </p>
               {isNew ? (
                 <p className="form-note">Save the draft first — a test runs against a stored pack version.</p>
@@ -976,7 +994,7 @@ export function CheckPackEditor({
                     <div style={{ minWidth: 240, flex: "1 1 240px" }}>
                       <TextField
                         id="test-target-ci"
-                        label="Lab CI id"
+                        label="Lab device / CI id"
                         hint="The CMDB configuration item to test against."
                         value={testTargetCiId}
                         onChange={(e) => setTestTargetCiId(e.target.value)}
@@ -1001,7 +1019,7 @@ export function CheckPackEditor({
                   {testError ? <p className="form-error">{testError}</p> : null}
                   <p style={{ marginTop: 12 }}>
                     <Button onClick={() => void runTest()} disabled={testBusy || !testTargetCiId.trim()}>
-                      {testBusy ? "Running test…" : "Run pack test"}
+                      {testBusy ? "Testing on device…" : "Test on device"}
                     </Button>
                   </p>
                   {testResult ? (
@@ -1033,6 +1051,17 @@ export function CheckPackEditor({
                         <p className="form-error" style={{ marginTop: 8 }}>
                           Publish is blocked: blocking check(s) failed — {blocking.join(", ")}. Fix the pack and re-test.
                         </p>
+                      ) : (
+                        <p className="form-note" style={{ marginTop: 8 }} role="status">
+                          Publish gate: {testResult.verdict === "pass" ? "satisfied by this passing lab test (the engine re-checks on publish)." : "not yet satisfied — a passing lab test is required for block/halt packs."}
+                        </p>
+                      )}
+                      {testResult.parseDebug ? (
+                        <div style={{ marginTop: 12 }}>
+                          <h4>Redacted parse debug</h4>
+                          <p className="form-note">Fields/lines that failed to match, secrets removed — raw secret-bearing output is never shown.</p>
+                          <pre style={{ whiteSpace: "pre-wrap", overflowX: "auto" }}>{typeof testResult.parseDebug === "string" ? testResult.parseDebug : JSON.stringify(testResult.parseDebug, null, 2)}</pre>
+                        </div>
                       ) : null}
                     </>
                   ) : null}

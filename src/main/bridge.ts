@@ -188,7 +188,10 @@ function stopHeartbeat(): void {
  * crashed/stale workflow instances are recovered while the app
  * runs, not only at startup. The tick classifies/quarantines only
  * — it never advances, never fires timers, never dispatches the
- * outbox (the W4 recovery path guarantees that). It authenticates
+ * outbox (the W4 recovery path guarantees that); the one addition
+ * is the checks engine's due-soak sweep (verify loop D-V7, leased
+ * and idempotent) run by the engine after the recovery pass. It
+ * authenticates
  * with the per-launch maintenance token (OD-18), actor
  * `system:maintenance`; no Admin needs to be logged in. A failure
  * is logged and retried on the next tick; a tick already in flight

@@ -1123,6 +1123,8 @@ export type MoleculeMethod =
   | "checks.pack.retire"
   | "checks.pack.test"
   | "checks.precheck.run"
+  | "checks.verify.run"
+  | "checks.rollback.execute"
   | "checks.run.get"
   | "checks.run.list"
   | "textfsm.template.create"
@@ -1625,6 +1627,11 @@ export interface MoleculeApi {
   retireCheckPack(req: { sessionId: string; packId: string; version: number; reason?: string }): Promise<ApiResult<CheckPack>>;
   testCheckPack(req: { sessionId: string; packId: string; version: number; targetCiId: string; parameters?: Record<string, unknown> }): Promise<ApiResult<CheckPackTestResult>>;
   runPrecheck(req: { sessionId: string; packId: string; packVersion: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }): Promise<ApiResult<CheckRun>>;
+  /** #22/#1 verify loop: post/soak phase. `mode` defaults to
+   *  device-health in the UI; change-linked requires changeId. */
+  runVerify(req: { sessionId: string; packId: string; packVersion?: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string; preRunId?: string; phase?: "post" | "soak"; mode: CheckVerifyMode }): Promise<ApiResult<CheckRun>>;
+  /** Restore pre-change configuration for ALL devices on the change. */
+  executeCheckRollback(req: { sessionId: string; changeId: string; runId?: string; targetCiIds?: string[] }): Promise<ApiResult<CheckRollbackResult>>;
   getCheckRun(req: { sessionId: string; runId: string }): Promise<ApiResult<CheckRun>>;
   listCheckRuns(req: { sessionId: string; changeId?: string; packId?: string; limit?: number; offset?: number }): Promise<ApiResult<CheckRun[]>>;
   createTextFsmTemplate(req: { sessionId: string; name: string; platform: string; command: string; scope: TextFsmTemplateScope; scopeId?: string; body: string; baseBuiltinVersion?: number }): Promise<ApiResult<TextFsmTemplate>>;
@@ -3875,7 +3882,12 @@ export type CheckResultStatus = "pass" | "fail" | "skip" | "unevaluated";
 
 /** Check phase: `pre` runs at change creation and immediately
  *  before apply; `post` / `soak` are `verify.run` (Step 18). */
-export type CheckPhase = "pre" | "post" | "soak";
+export type CheckPhase = "pre" | "post" | "soak" | "test";
+export type CheckVerifyMode = "change-linked" | "device-health";
+export type CheckDimension = "configuration" | "operational";
+export type CheckDimensionState = "pass" | "fail" | "unevaluated" | "not-applicable" | "not_applicable";
+export type CheckRollbackState = "offered" | "authorized" | "executing" | "executed" | "verified" | "failed" | "not-required" | "not_required";
+export type CheckRestoreOutcome = "fully-restored" | "partially-restored" | "not-restored" | "fully_restored" | "partially_restored" | "not_restored";
 
 /** Phase verdict. `unevaluated` means at least one check could
  *  not be judged; `all_pass` treats it as not-ok. */
@@ -3923,6 +3935,8 @@ export interface CheckSpec {
   wait_up_to?: number;
   timeout?: number;
   sensitive?: boolean;
+  /** D-V14 dimension; absent = engine/pack classification. */
+  dimension?: CheckDimension;
 }
 
 /** One immutable pack version (design §11 `check_pack_versions`).
@@ -3964,6 +3978,30 @@ export interface CheckPack {
  *  the machine-readable unevaluated reason (`no_template`,
  *  `parse_failed`, `collection_failed`,
  *  `template_hash_mismatch`) when the status is `unevaluated`. */
+export interface CheckDiffRow {
+  key?: string;
+  change?: "added" | "removed" | "changed" | string;
+  kind?: string;
+  field?: string;
+  pre?: unknown;
+  post?: unknown;
+  before?: unknown;
+  after?: unknown;
+  row?: Record<string, unknown>;
+  fields?: Array<{ field: string; pre?: unknown; post?: unknown; before?: unknown; after?: unknown }>;
+}
+export interface CheckCompareDiff {
+  parsed?: CheckDiffRow[] | { added?: unknown[]; removed?: unknown[]; changed?: unknown[]; rows?: CheckDiffRow[] };
+  parsedRows?: CheckDiffRow[];
+  rowsAdded?: unknown[];
+  rowsRemoved?: unknown[];
+  rowsChanged?: unknown[];
+  raw?: string | null;
+  rawDiff?: string | null;
+  rawUnavailableReason?: string | null;
+  rawComparisonUnavailable?: boolean;
+  sensitive?: boolean;
+}
 export interface CheckResult {
   checkName: string;
   status: CheckResultStatus;
@@ -3972,12 +4010,53 @@ export interface CheckResult {
   observed?: unknown;
   evidenceIds?: string[];
   durationMs?: number | null;
+  dimension?: CheckDimension | string | null;
+  targetCiId?: string | null;
+  soakDueAt?: string | null;
+  soakState?: string | null;
+  soakRunId?: string | null;
+  mandatory?: boolean;
+  diff?: CheckCompareDiff | null;
+  parsedDiff?: CheckCompareDiff["parsed"];
+  rawDiff?: string | null;
+  rawUnavailableReason?: string | null;
+  parseDebug?: unknown;
+  debug?: unknown;
 }
 
-/** One phase run (design §11 `check_runs` + the
- *  `checks.precheck.run` return shape in the Step 17 brief:
- *  `{ runId, verdict, results }`). `id` is tolerated as an
- *  alias for `runId` if the engine returns it. */
+export interface CheckRollbackDevice {
+  ciId?: string;
+  id?: string;
+  name?: string;
+  targetCiId?: string;
+  outcome?: string;
+  state?: string;
+  message?: string | null;
+}
+export interface CheckRollbackInfo {
+  state?: CheckRollbackState | string | null;
+  status?: string | null;
+  lifecycle?: string | null;
+  offeredAt?: string | null;
+  authorizedAt?: string | null;
+  executedAt?: string | null;
+  verifiedAt?: string | null;
+  outcome?: CheckRestoreOutcome | string | null;
+  restoreOutcome?: CheckRestoreOutcome | string | null;
+  devices?: CheckRollbackDevice[];
+  targetCiIds?: string[];
+  message?: string | null;
+}
+export interface CheckRollbackResult extends CheckRollbackInfo {
+  changeId?: string;
+  runId?: string;
+  verdict?: CheckVerdict | string;
+}
+
+/** One phase run. Verify fields are optional/tolerant: older
+ *  pre/test runs omit them, and the UI must never invent a final
+ *  verdict, dimension, soak, or rollback state the engine did
+ *  not return. Snake-case aliases are tolerated at render time. */
 export interface CheckRun {
   runId: string;
   id?: string;
@@ -3993,6 +4072,25 @@ export interface CheckRun {
   startedAt?: string;
   finishedAt?: string | null;
   message?: string | null;
+  mode?: CheckVerifyMode | string | null;
+  parentRunId?: string | null;
+  preRunId?: string | null;
+  immediateVerdict?: CheckVerdict | string | null;
+  immediateRunId?: string | null;
+  finalVerdict?: CheckVerdict | string | null;
+  finalRunId?: string | null;
+  verificationFailureReason?: string | { kind?: string; code?: string; message?: string } | null;
+  failureReason?: string | { kind?: string; code?: string; message?: string } | null;
+  dimensions?: Partial<Record<CheckDimension, CheckDimensionState | string>> | Array<{ dimension: string; state?: string; verdict?: string; applicable?: boolean }> | null;
+  configurationVerdict?: string | null;
+  operationalVerdict?: string | null;
+  pendingSoaks?: Array<{ checkName?: string; dueAt?: string | null; soakDueAt?: string | null; state?: string; mandatory?: boolean; targetCiId?: string }>;
+  soakState?: string | null;
+  rollback?: CheckRollbackInfo | null;
+  rollbackState?: string | null;
+  restoreOutcome?: CheckRestoreOutcome | string | null;
+  devices?: CheckRollbackDevice[];
+  diff?: CheckCompareDiff | null;
 }
 
 /** `checks.pack.test` result: the draft pack run read-only
@@ -4004,6 +4102,10 @@ export interface CheckPackTestResult {
   verdict: CheckVerdict;
   results: CheckResult[];
   message?: string | null;
+  runId?: string;
+  phase?: string;
+  publishGate?: { satisfied?: boolean; blockedBy?: string[]; message?: string } | null;
+  parseDebug?: unknown;
 }
 
 /** Template scope (design §7.3). Resolution order at job
@@ -4725,6 +4827,10 @@ export interface CreateChangeRequest {
   /** Inline approval policy object (single/sequential/parallel). */
   policy?: ChangeApprovalPolicy;
   steps?: ChangeStepDraft[];
+  /** #22: published check pack pinned at creation; engine runs pre phase. */
+  checkPackId?: string;
+  checkPackVersion?: number;
+  checkParameters?: Record<string, unknown>;
 }
 
 export interface CreateChangeFromIncidentRequest {
@@ -4759,6 +4865,9 @@ export interface CreateChangeFromIncidentRequest {
   steps?: ChangeStepDraft[];
   linkedProblemIds?: string[];
   linkedRequestIds?: string[];
+  checkPackId?: string;
+  checkPackVersion?: number;
+  checkParameters?: Record<string, unknown>;
 }
 
 export interface UpdateChangeRequest {

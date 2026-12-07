@@ -230,6 +230,11 @@ export function unevaluatedReasonLabel(reason: string | null | undefined): strin
       return "Template hash mismatch — the worker refused the template (envelope hash check).";
     case "no_raw_text":
       return "No raw text — the raw output was withheld because the command can return secrets; only parsed rows were judged.";
+    case "no_baseline":
+      return "No baseline — no pinned pre-run snapshot exists for this compare test.";
+    case "sensitive-output-protection":
+    case "sensitive_output_protection":
+      return "Raw comparison unavailable — sensitive output protection";
     case "parser-runtime-not-installed":
       return "Parser runtime missing — TextFSM is not installed in the worker.";
     default:
@@ -369,7 +374,7 @@ export function undeclaredReferences(
  *  `no_row` expectations require `parse: textfsm`, and every
  *  `{{ }}` reference must name a declared parameter. Returns
  *  human-readable messages (empty = no error). */
-export function checkSpecErrors(spec: CheckSpec, declared: CheckParameter[]): string[] {
+export function checkSpecErrors(spec: CheckSpec, declared: CheckParameter[], phase?: "pre" | "post"): string[] {
   const errors: string[] = [];
   if (!spec.name || !/^[a-z][a-z0-9_]{1,63}$/.test(spec.name)) {
     errors.push(
@@ -382,9 +387,9 @@ export function checkSpecErrors(spec: CheckSpec, declared: CheckParameter[]): st
       `Test "${spec.test}" needs parsed rows, so it requires parse: textfsm — pick a template or use the "assertion" test on raw output instead.`,
     );
   }
-  if (spec.test && isCompareTest(spec.test)) {
+  if (spec.test && isCompareTest(spec.test) && phase === "pre") {
     errors.push(
-      `Test "${spec.test}" is a pre/post compare test for verify.run (Step 18) — it cannot run in a Step 17 pre-check.`,
+      `Test "${spec.test}" is a compare test — compare tests are post-only: they run under checks.verify.run against the pinned pre-run baseline, so move this check to the post phase.`,
     );
   }
   if (!spec.on_fail) {
@@ -588,6 +593,7 @@ export function packVersionToYaml(draft: PackDraft, version?: number): string {
         if (spec.wait_up_to !== undefined) map.wait_up_to = spec.wait_up_to;
         if (spec.timeout !== undefined) map.timeout = spec.timeout;
         if (spec.sensitive !== undefined) map.sensitive = spec.sensitive;
+        if (spec.dimension) map.dimension = spec.dimension;
         const entries = yamlMapLines(map, "    ");
         lines.push(`  - ${entries[0].trimStart()}`);
         lines.push(...entries.slice(1));
@@ -725,6 +731,7 @@ export function parsePackYaml(text: string): PackDraft {
     if (m.wait_up_to !== undefined) spec.wait_up_to = Number(m.wait_up_to);
     if (m.timeout !== undefined) spec.timeout = Number(m.timeout);
     if (m.sensitive !== undefined) spec.sensitive = m.sensitive === true;
+    if (m.dimension === "configuration" || m.dimension === "operational") spec.dimension = m.dimension;
     return spec;
   };
 
@@ -824,4 +831,68 @@ export function runSummary(run: CheckRun): { pass: number; fail: number; skip: n
     if (r.status in counts) counts[r.status as CheckResultStatus] += 1;
   }
   return counts;
+}
+
+/** #22 verify-loop presentation helpers. */
+export function isMethodUnavailable(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return /method.*(not found|unavailable|not implemented)|not available in this build|unknown method|no such method|not exposed|capability.*(unavailable|not supported)|not implemented|unsupported capability/i.test(message);
+}
+export function verifyModeLabel(mode: string | null | undefined): string {
+  if (mode === "change-linked") return "Change-linked";
+  if (mode === "device-health") return "Device-health";
+  return mode ? mode : "Device-health (default)";
+}
+export function dimensionLabel(dimension: string): string {
+  return dimension === "configuration" ? "Configuration" : dimension === "operational" ? "Operational" : dimension;
+}
+export function dimensionStateLabel(state: string | null | undefined): string {
+  switch ((state ?? "").toLowerCase().replace(/_/g, "-")) {
+    case "pass": case "passed": return "Pass";
+    case "fail": case "failed": return "Fail";
+    case "not-applicable": return "Not applicable";
+    case "unevaluated": return "Unevaluated";
+    default: return state ? state : "Not reported";
+  }
+}
+export function failureReasonLabel(reason: unknown): string | null {
+  if (!reason) return null;
+  if (typeof reason === "string") {
+    const known: Record<string,string> = {
+      check: "Check failure", collection: "Collection failure", parse: "Parse failure",
+      "template-hash": "Template hash mismatch", template_hash: "Template hash mismatch",
+      baseline: "Missing baseline", no_baseline: "Missing baseline",
+      unreachable: "Device unreachable", soak: "Soak failure",
+    };
+    return known[reason] ? `${known[reason]} (${reason})` : reason;
+  }
+  if (typeof reason === "object") {
+    const r = reason as Record<string, unknown>;
+    const kind = String(r.kind ?? r.code ?? r.reason ?? "");
+    const msg = typeof r.message === "string" ? r.message : "";
+    return [kind ? failureReasonLabel(kind) : null, msg].filter(Boolean).join(" — ") || null;
+  }
+  return String(reason);
+}
+export function restoreOutcomeLabel(outcome: string | null | undefined): string | null {
+  switch ((outcome ?? "").toLowerCase().replace(/_/g, "-")) {
+    case "fully-restored": case "fully": return "Fully restored";
+    case "partially-restored": case "partial": case "partially": return "Partially restored";
+    case "not-restored": case "none": return "Not restored";
+    default: return outcome ? outcome : null;
+  }
+}
+
+/** Standalone Verify entry points (U6): Change detail opens
+ *  change-linked, CI detail opens device-health. In-memory only,
+ *  consumed once by the Checks page. */
+export interface PendingVerifyContext {
+  mode: "change-linked" | "device-health";
+  changeId?: string;
+  ciId?: string;
+}
+let pendingVerify: PendingVerifyContext | null = null;
+export function setPendingVerifyContext(ctx: PendingVerifyContext): void { pendingVerify = ctx; }
+export function takePendingVerifyContext(): PendingVerifyContext | null {
+  const ctx = pendingVerify; pendingVerify = null; return ctx;
 }

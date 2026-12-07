@@ -32,6 +32,8 @@ import {
   renderValue,
   runSummary,
   severityLabel,
+  takePendingVerifyContext,
+  type PendingVerifyContext,
   templateScopeLabel,
   unevaluatedReasonLabel,
   verdictLabel,
@@ -43,10 +45,12 @@ import type {
   TextFsmCoverage,
 } from "../../shared/ipc";
 import { CheckPackEditor } from "./CheckPackEditor";
+import { AttachPanel, TestLabPanel, VerifyPanel, VerifyRunDetail } from "./ChecksVerify";
 
 /**
- * Checks (ITSM Step 17) — check packs, pre-check runs, and the
- * TextFSM coverage view (design §§4, 7.7, 8).
+ * Checks — the #22 pre/post check module (plan U1–U6, D-V8):
+ * packs, Test Lab, Attach, Verify, runs, and TextFSM coverage,
+ * elevated from the Step 17 page instead of a second checks page.
  *
  * What this page shows, honestly:
  * - Everything comes from the engine (`checks.pack.*`,
@@ -65,9 +69,11 @@ import { CheckPackEditor } from "./CheckPackEditor";
  * - The coverage view lists commands used by check packs with
  *   template coverage at each scope (device / group / global /
  *   built-in) and the gaps. A gap is listed, never hidden.
- * - `verify.run` (post-checks, Step 18) is not offered by
- *   this build — the Runs tab shows pre-check runs only, and
- *   the page says so.
+ * - Verify (post/soak) runs through `checks.verify.run`;
+ *   immediate, pending soak and final verdicts are distinct,
+ *   configuration/operational dimensions are separate, and a
+ *   partial restore is never shown as verified. If the engine
+ *   method is unavailable, the Verify tab says so plainly.
  */
 
 function verdictBadge(verdict: string) {
@@ -344,6 +350,12 @@ export function ChecksPage() {
   const canPublish = isDesignPreview || hasPermission(PERM_CHECKS_PUBLISH);
 
   const [tab, setTab] = useState("packs");
+  const [focusPackId, setFocusPackId] = useState<string | undefined>(undefined);
+  const [verifyContext, setVerifyContext] = useState<PendingVerifyContext | null>(null);
+  useEffect(() => {
+    const ctx = takePendingVerifyContext();
+    if (ctx) { setVerifyContext(ctx); setTab("verify"); }
+  }, []);
   const [packs, setPacks] = useState<CheckPack[]>([]);
   const [packsError, setPacksError] = useState<string | null>(null);
   const [runs, setRuns] = useState<CheckRun[]>([]);
@@ -531,7 +543,7 @@ export function ChecksPage() {
         <PageHeader
           drawingNo="MOL-CK-001"
           title="Checks"
-          description="Check packs, pre-check runs, and TextFSM template coverage."
+          description="Pre/post check module: write, test on a device, attach to a workflow, and verify after a change."
         />
         <EmptyState
           title="No checks permission"
@@ -629,7 +641,7 @@ export function ChecksPage() {
       <PageHeader
         drawingNo="MOL-CK-001"
         title="Checks"
-        description="Check packs (pre/post assertions as data), pre-check runs, and TextFSM template coverage. Step 17 — verify.run post-checks are Step 18 and are not offered by this build."
+        description="Pre/post check module — write a pack, test it on a device, attach the pinned version to a workflow, then verify the change landed and the device is healthy."
         meta={
           <span>
             {packs.length} pack{packs.length === 1 ? "" : "s"} · {runs.length} run
@@ -652,6 +664,9 @@ export function ChecksPage() {
       <Tabs
         tabs={[
           { id: "packs", label: "Check packs" },
+          { id: "test-lab", label: "Test Lab" },
+          { id: "attach", label: "Attach" },
+          { id: "verify", label: "Verify" },
           { id: "runs", label: "Runs" },
           { id: "coverage", label: "Coverage" },
         ]}
@@ -683,11 +698,29 @@ export function ChecksPage() {
         </div>
       ) : null}
 
+      {tab === "test-lab" ? (
+        <div style={{ marginTop: 16 }}>
+          <TestLabPanel packs={packs} canManage={canManage} initialPackId={focusPackId} onRan={() => void load()} />
+        </div>
+      ) : null}
+
+      {tab === "attach" ? (
+        <div style={{ marginTop: 16 }}>
+          <AttachPanel packs={packs} canManage={canManage} initialPackId={focusPackId} />
+        </div>
+      ) : null}
+
+      {tab === "verify" ? (
+        <div style={{ marginTop: 16 }}>
+          <VerifyPanel packs={packs} runs={runs} canManage={canManage} initialPackId={focusPackId} initialMode={verifyContext?.mode} initialChangeId={verifyContext?.changeId} initialCiId={verifyContext?.ciId} onRan={() => void load()} />
+        </div>
+      ) : null}
+
       {tab === "runs" ? (
         <div style={{ marginTop: 16 }}>
-          <Card title="Check runs — pre-checks only">
+          <Card title="Check runs">
             <p className="form-note">
-              Pre-check runs (`checks.precheck.run`). Post-check runs under `verify.run` are Step 18 and are not listed here — this build offers no post-check run.
+              All phases: pre (`checks.precheck.run`), test (`checks.pack.test`), and post/soak (`checks.verify.run`, labelled change-linked or device-health). Open a post/soak run for immediate vs pending-soak vs final verdicts, dimensions, diffs and rollback state.
             </p>
             {runsError ? (
               <ErrorState title="Could not load check runs" description={runsError} onRetry={() => void load()} />
@@ -699,7 +732,7 @@ export function ChecksPage() {
                 searchPlaceholder="Search runs"
                 searchText={(r) => `${r.runId} ${r.packId} ${r.phase} ${r.verdict} ${r.changeId ?? ""}`}
                 emptyTitle="No check runs"
-                emptyDescription="The engine returned no check runs. Run a pre-check from a pack’s detail view to create one."
+                emptyDescription="The engine returned no check runs. Use Test Lab, a pack detail pre-check, or Verify device to create one."
               />
             )}
           </Card>
@@ -843,7 +876,14 @@ export function ChecksPage() {
               <h3 style={{ marginTop: 16 }}>Post-checks</h3>
               <CheckSpecTable title="Post-checks" checks={detailVersion.post} />
               <p className="form-note">
-                Post-checks run under <code>verify.run</code> (Step 18) — authored here, not runnable from this build.
+                Post-checks run under <code>checks.verify.run</code> — compare tests judge
+                them against the pinned pre-run baseline; immediate, pending soak and
+                final verdicts stay distinct.
+              </p>
+              <p style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <Button onClick={() => { setFocusPackId(packDetail.id); setSelectedPack(null); setPackDetail(null); setTab("test-lab"); }}>Test Lab</Button>
+                <Button onClick={() => { setFocusPackId(packDetail.id); setSelectedPack(null); setPackDetail(null); setTab("attach"); }}>Attach to workflow</Button>
+                <Button onClick={() => { setFocusPackId(packDetail.id); setSelectedPack(null); setPackDetail(null); setTab("verify"); }}>Verify device</Button>
               </p>
 
               <h3 style={{ marginTop: 16 }}>Run a pre-check (read-only, lab CI)</h3>
@@ -946,7 +986,11 @@ export function ChecksPage() {
           ) : runDetailError ? (
             <ErrorState title="Could not load run" description={runDetailError} onRetry={() => void loadRunDetail(selectedRun)} />
           ) : runDetail ? (
-            <RunResults run={runDetail} />
+            runDetail.phase === "post" || runDetail.phase === "soak" ? (
+              <VerifyRunDetail run={runDetail} related={runs} canManage={canManage} onChanged={() => void load()} />
+            ) : (
+              <RunResults run={runDetail} />
+            )
           ) : null}
         </Dialog>
       ) : null}

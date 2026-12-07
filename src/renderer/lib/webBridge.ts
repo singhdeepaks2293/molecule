@@ -118,6 +118,8 @@ const METHOD_MAP: Record<
   retireCheckPack: "checks.pack.retire",
   testCheckPack: "checks.pack.test",
   runPrecheck: "checks.precheck.run",
+  runVerify: "checks.verify.run",
+  executeCheckRollback: "checks.rollback.execute",
   getCheckRun: "checks.run.get",
   listCheckRuns: "checks.run.list",
   createTextFsmTemplate: "textfsm.template.create",

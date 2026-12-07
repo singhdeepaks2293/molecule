@@ -18,6 +18,7 @@ import {
 } from "../components/feedback";
 import { hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
+import { setPendingVerifyContext } from "../lib/step17";
 import {
   combineValidators,
   maxLength,
@@ -594,9 +595,14 @@ export function CiDetailPage({ number }: { number: string }) {
         title={`CI ${number}`}
         description={ci.displayName ?? ci.name}
         actions={
-          <Button variant="secondary" onClick={() => navigate("/app/cmdb")}>
-            Back to CMDB
-          </Button>
+          <>
+            <Button onClick={() => { setPendingVerifyContext({ mode: "device-health", ciId: ci.id }); navigate("/app/checks"); }}>
+              Verify device (device-health)
+            </Button>
+            <Button variant="secondary" onClick={() => navigate("/app/cmdb")}>
+              Back to CMDB
+            </Button>
+          </>
         }
       />
       {isDesignPreview ? (
