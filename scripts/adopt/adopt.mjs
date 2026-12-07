@@ -43,8 +43,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   APP_IMAGE_REPO, APP_SERVICE, CANONICAL_REMOTE, GID_RPC, UID_ENGINE,
   UID_WEB, VOLUMES, adoptionTags, canonicalPathCheck, classifyEvidence,
-  commit12, decryptBundle, dekFormatCheck, detectExistingAdoption,
-  isCommit, ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
+  commit12, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
+  detectExistingAdoption, isCommit, ownershipApplyArgs,
+  ownershipEnumerateArgs, ownershipPlan, parseDbSchemaVersionOutput,
+  peerCredAssessment,
   privilegeAssessment, renderedConfigMirror, seedRepoScript,
   sentinelAssessment, sha256Hex, transformCompose,
   unifiedDiff, verifyInventory,
@@ -458,10 +460,10 @@ async function cmdOwnership(opts) {
   const project = composeProjectName(opts, projectDir);
   const dataVolume = resolveVolume(VOLUMES.data, project);
   const helperImage = opts["helper-image"] ?? "molecule-helper:bundled";
-  const listing = runChecked(["docker", "run", "--rm", "--network", "none", "--read-only",
-    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-    "-v", `${dataVolume}:/data:ro`, "--entrypoint", "find", helperImage,
-    "/data", "-mindepth", "1", "-printf", "%y %p\n"]);
+  // Root one-off, read-only: a legacy root-owned 0700 volume root is
+  // not traversable by the helper's engine UID, so enumeration as
+  // that UID cannot even list what it would migrate.
+  const listing = runChecked(ownershipEnumerateArgs(dataVolume, helperImage));
   const entries = listing.split("\n").filter(Boolean).map((line) => {
     const [type, ...rest] = line.split(" ");
     return { type: type === "d" ? "dir" : "file", path: rest.join(" ").replace(/^\/data\//, "") };
@@ -475,14 +477,10 @@ async function cmdOwnership(opts) {
   if (plan.refuseApply && !opts["acknowledge-unknown"]) {
     throw new Error(`unknown files present (${plan.reportUnknown.join(", ")}): review them, then re-run with --acknowledge-unknown. Unknown files are never chowned.`);
   }
-  if (!(await confirm(opts, `Chown known Molecule files in ${dataVolume} to ${UID_ENGINE} (0600)? Unknown files untouched.`))) return plan;
+  if (!(await confirm(opts, `Chown data dir (0700) and known Molecule files (0600) in ${dataVolume} to ${UID_ENGINE}? Unknown files untouched.`))) return plan;
   for (const item of plan.chown) {
-    runChecked(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
-      "-v", `${dataVolume}:/data`, "--entrypoint", "chown", helperImage,
-      `${item.uid}:${item.gid}`, `/data/${item.path}`]);
-    runChecked(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
-      "-v", `${dataVolume}:/data`, "--entrypoint", "chmod", helperImage,
-      item.mode, `/data/${item.path}`]);
+    runChecked(ownershipApplyArgs(dataVolume, helperImage, item, "chown"));
+    runChecked(ownershipApplyArgs(dataVolume, helperImage, item, "chmod"));
   }
   console.log("Known files chowned. Unknown files reported above were not touched.");
   return plan;
@@ -690,32 +688,43 @@ async function cmdAdopt(opts) {
   // entrypoint (same route as instance_id below) if that fails.
   let schemaVersion = schemaOut.status === 0
     ? parseDbSchemaVersionOutput(schemaOut.stdout) : null;
+  let schemaFallback = null;
   if (schemaVersion === null) {
-    const q = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+    schemaFallback = run(["docker", "run", "--rm", "--network", "none", "--read-only",
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "-v", `${dataVolume}:/data:ro`, "--entrypoint", "sqlite3", helper.helperImageId,
       "-readonly", "-batch", "-noheader", "/data/molecule.db",
       "SELECT COALESCE(MAX(version),0) FROM schema_migrations;"]);
-    schemaVersion = q.status === 0 ? parseDbSchemaVersionOutput(q.stdout) : null;
+    schemaVersion = schemaFallback.status === 0
+      ? parseDbSchemaVersionOutput(schemaFallback.stdout) : null;
   }
   if (schemaVersion === null) {
     throw new Error(
       "could not read database schema version " +
       `(engine: status=${schemaOut.status} stdout=${schemaOut.stdout.trim().slice(0, 200)} ` +
-      `stderr=${schemaOut.stderr.trim().slice(0, 200)}); ` +
-      "the first attestation must bind real database evidence, not null");
+      `stderr=${schemaOut.stderr.trim().slice(0, 200)}; ` +
+      `sqlite3 fallback: status=${schemaFallback?.status} ` +
+      `stdout=${(schemaFallback?.stdout ?? "").trim().slice(0, 200)} ` +
+      `stderr=${(schemaFallback?.stderr ?? "").trim().slice(0, 200)}); ` +
+      "the first attestation must bind real database evidence, not null." +
+      dbEvidenceOwnershipHint(schemaOut.stdout, schemaOut.stderr,
+        schemaFallback?.stdout, schemaFallback?.stderr));
   }
   let instanceId = opts["instance-id"] ?? null;
+  let instanceQuery = null;
   if (!instanceId) {
-    const q = run(["docker", "run", "--rm", "--network", "none", "--read-only",
+    instanceQuery = run(["docker", "run", "--rm", "--network", "none", "--read-only",
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "-v", `${dataVolume}:/data:ro`, "--entrypoint", "sqlite3", helper.helperImageId,
       "-readonly", "-batch", "-noheader", "/data/molecule.db",
       "SELECT value FROM settings WHERE key='instance_id';"]);
-    instanceId = q.status === 0 ? q.stdout.trim() : null;
+    instanceId = instanceQuery.status === 0 ? instanceQuery.stdout.trim() : null;
   }
   if (!instanceId) {
-    throw new Error("could not read instance_id from the existing database; supply --instance-id (from the app status) — the first attestation must bind real database evidence");
+    throw new Error(
+      "could not read instance_id from the existing database; supply --instance-id " +
+      "(from the app status) — the first attestation must bind real database evidence." +
+      dbEvidenceOwnershipHint(instanceQuery?.stdout, instanceQuery?.stderr));
   }
   const dbEvidence = {
     operationId: null, operationState: "none", operationTerminal: true,

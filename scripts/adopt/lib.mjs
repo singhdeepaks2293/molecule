@@ -349,20 +349,76 @@ export function classifyDataInventory(entries) {
 
 /**
  * Ownership migration plan: known files -> engine UID 0600, data dir
- * itself 0700 engine-owned. Unknown files are reported, never chowned.
+ * itself (".") 0700 engine-owned. The root entry is essential, not
+ * cosmetic: a legacy root-owned 0700 volume root blocks the helper /
+ * engine UID from even traversing to the chowned files inside.
+ * Unknown files are reported, never chowned.
  */
 export function ownershipPlan(entries) {
   const { known, unknown } = classifyDataInventory(entries);
   return {
-    chown: known
-      .filter((e) => KNOWN_DATA_FILES.includes(e.path))
-      .map((e) => ({ path: e.path, uid: UID_ENGINE, gid: UID_ENGINE, mode: "0600" })),
+    chown: [
+      { path: ".", uid: UID_ENGINE, gid: UID_ENGINE, mode: "0700" },
+      ...known
+        .filter((e) => KNOWN_DATA_FILES.includes(e.path))
+        .map((e) => ({ path: e.path, uid: UID_ENGINE, gid: UID_ENGINE, mode: "0600" })),
+    ],
     reportUnknown: unknown.map((e) => e.path),
     refuseApply: unknown.length > 0,
     note: unknown.length
       ? "unknown files present: reported, not chowned; --apply requires --acknowledge-unknown after operator review"
       : "all entries are known Molecule files",
   };
+}
+
+/**
+ * Docker argv for ownership enumeration. Runs as root (0:0) on
+ * purpose: a legacy deployment's data volume is root-owned 0700, so
+ * the helper image's engine UID (10002) cannot even traverse /data to
+ * list it — the chicken-and-egg that blocked live adoption. Operator
+ * Docker access is already root-equivalent; the run stays read-only
+ * in every other respect (volume :ro, --read-only rootfs, no network,
+ * all capabilities dropped, no-new-privileges). Root as owner of the
+ * 0700 legacy tree needs no DAC_OVERRIDE for find to traverse it.
+ */
+export function ownershipEnumerateArgs(dataVolume, helperImage) {
+  return ["docker", "run", "--rm", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--user", "0:0",
+    "-v", `${dataVolume}:/data:ro`, "--entrypoint", "find", helperImage,
+    "/data", "-mindepth", "1", "-printf", "%y %p\n"];
+}
+
+/**
+ * Docker argv for one ownership-apply step (chown or chmod of a
+ * single known path, or "." for the volume root). Root one-off:
+ * chowning root-owned legacy files to the engine UID needs
+ * CAP_CHOWN, so capabilities are NOT dropped here; no network and
+ * no-new-privileges still apply, and only allowlisted known paths
+ * from ownershipPlan() are ever passed in.
+ */
+export function ownershipApplyArgs(dataVolume, helperImage, item, tool) {
+  const value = tool === "chown" ? `${item.uid}:${item.gid}` : item.mode;
+  return ["docker", "run", "--rm", "--network", "none",
+    "--security-opt", "no-new-privileges", "--user", "0:0",
+    "-v", `${dataVolume}:/data`, "--entrypoint", tool, helperImage,
+    value, item.path === "." ? "/data" : `/data/${item.path}`];
+}
+
+/**
+ * If a database-evidence read failed on permissions (legacy
+ * root-owned volume, helper UID cannot open molecule.db), the error
+ * must point at the ownership step instead of leaving the operator
+ * to guess. Returns "" for unrelated failures.
+ */
+export function dbEvidenceOwnershipHint(...texts) {
+  const joined = texts.filter(Boolean).join("\n");
+  if (!/permission denied|unable to open database file/i.test(joined)) return "";
+  return " This looks like a legacy root-owned data volume the helper UID cannot read: " +
+    "run `adopt.mjs ownership --project-dir <dir>` to enumerate it, review the " +
+    "known/unknown list, then `adopt.mjs ownership --project-dir <dir> --apply` " +
+    "(chowns the data dir itself 0700 and known files 0600 to the engine UID; " +
+    "unknown files are never chowned), and re-run adopt.";
 }
 
 /**

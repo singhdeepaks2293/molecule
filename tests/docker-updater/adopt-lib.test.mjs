@@ -4,7 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   adoptionTags, canonicalPathCheck, classifyDataInventory,
-  classifyEvidence, dekFormatCheck, detectExistingAdoption,
+  classifyEvidence, dbEvidenceOwnershipHint, dekFormatCheck,
+  detectExistingAdoption, ownershipApplyArgs, ownershipEnumerateArgs,
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
   renderedConfigMirror, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
@@ -116,11 +117,46 @@ test("ownership plan chowns known files only, reports unknown", () => {
     { path: "evidence/x.bin", type: "file" },
     { path: "mystery.txt", type: "file" },
   ]);
-  assert.deepEqual(plan.chown.map((c) => c.path).sort(), ["dek.key", "molecule.db"]);
+  // "." (volume root, 0700) first: without it the engine UID cannot
+  // traverse a legacy root-owned 0700 root to reach the known files.
+  assert.deepEqual(plan.chown.map((c) => c.path), [".", "molecule.db", "dek.key"]);
+  assert.deepEqual(plan.chown[0], { path: ".", uid: 10002, gid: 10002, mode: "0700" });
+  assert.ok(plan.chown.slice(1).every((c) => c.mode === "0600" && c.uid === 10002));
   assert.deepEqual(plan.reportUnknown, ["mystery.txt"]);
   assert.equal(plan.refuseApply, true);
   const clean = ownershipPlan([{ path: "molecule.db-wal", type: "file" }]);
   assert.equal(clean.refuseApply, false);
+  assert.deepEqual(clean.chown.map((c) => c.path), [".", "molecule.db-wal"]);
+});
+
+test("ownership enumeration runs root read-only; apply chowns root one-off", () => {
+  const args = ownershipEnumerateArgs("molecule_molecule-data", "molecule-helper:bundled");
+  // Legacy root-owned 0700 volume: engine UID cannot traverse /data,
+  // so enumeration must be root — but read-only in every other way.
+  assert.ok(args.includes("--user") && args[args.indexOf("--user") + 1] === "0:0");
+  assert.ok(args.includes("molecule_molecule-data:/data:ro"));
+  assert.ok(args.includes("--read-only") && args.includes("--network"));
+  assert.equal(args[args.indexOf("--cap-drop") + 1], "ALL");
+  assert.equal(args[args.indexOf("--entrypoint") + 1], "find");
+
+  const root = ownershipApplyArgs("vol", "img",
+    { path: ".", uid: 10002, gid: 10002, mode: "0700" }, "chown");
+  assert.equal(root[root.indexOf("--user") + 1], "0:0");
+  assert.deepEqual(root.slice(-2), ["10002:10002", "/data"]);
+  const file = ownershipApplyArgs("vol", "img",
+    { path: "dek.key", uid: 10002, gid: 10002, mode: "0600" }, "chmod");
+  assert.deepEqual(file.slice(-2), ["0600", "/data/dek.key"]);
+  assert.ok(file.includes("vol:/data"));
+});
+
+test("db evidence permission failure points at the ownership step", () => {
+  const hint = dbEvidenceOwnershipHint(
+    '{"error":"cannot open /data/molecule.db read-only: unable to open database file: file:/data/molecule.db?mode=ro","ok":false}');
+  assert.match(hint, /ownership --project-dir/);
+  assert.match(hint, /--apply/);
+  assert.match(dbEvidenceOwnershipHint("find: '/data': Permission denied"), /ownership/);
+  assert.equal(dbEvidenceOwnershipHint("no such table: schema_migrations"), "");
+  assert.equal(dbEvidenceOwnershipHint(null, undefined, ""), "");
 });
 
 test("inventory classification separates known and unknown", () => {

@@ -125,6 +125,16 @@ node scripts/adopt/adopt.mjs compose-diff \
 #    database integrity AND full-volume inventory + dek correspondence).
 node scripts/adopt/adopt.mjs backup-verify --backup-dir /path/to/backup
 
+# 2b. Ownership migration, BEFORE adopt: adopt reads database
+#     evidence as the helper/engine UID, which cannot open a legacy
+#     root-owned 0700/0600 data volume. Enumerate first (root
+#     read-only one-off), review known vs unknown, then --apply
+#     (chowns the data dir itself 0700 + known files 0600 to the
+#     engine UID; unknown files are never chowned and --apply
+#     refuses until they are reviewed / --acknowledge-unknown).
+node scripts/adopt/adopt.mjs ownership --project-dir /path/to/project
+node scripts/adopt/adopt.mjs ownership --project-dir /path/to/project --apply
+
 # 3. Adopt (asks before each mutating step; --yes to pre-confirm).
 node scripts/adopt/adopt.mjs adopt \
   --project-dir /path/to/project \
@@ -197,10 +207,18 @@ What `adopt` does, in D10 order:
    not deferred.
 
 Ownership: the app entrypoint chowns only known paths (rpc dir,
-data dir, `molecule.db{,-wal,-shm}`, `dek.key`). Run
-`adopt.mjs ownership --project-dir ...` to enumerate the data volume:
-known files are listed for chown, unknown files are reported and
-never recursed into silently.
+data dir, `molecule.db{,-wal,-shm}`, `dek.key`) at recreate — but
+adoption reads database evidence (schema version, instance_id) as
+the helper/engine UID *before* any recreate, so a legacy root-owned
+data volume must be migrated first (step 2b above). Enumeration
+runs as a root read-only one-off (`--user 0:0`, volume `:ro`,
+`--read-only`, no network, all capabilities dropped) because the
+engine UID cannot even traverse a root-owned 0700 volume root to
+list it. `--apply` chowns only the data dir itself (0700) and the
+known files (0600) to the engine UID via root one-offs; unknown
+files are reported, never chowned, and block `--apply` until
+reviewed. If `adopt` still hits a permission error reading the
+database, its error message points back at this step.
 
 ## Unavailable states (honest, never degraded)
 
