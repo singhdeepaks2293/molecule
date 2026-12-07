@@ -1,6 +1,17 @@
 # Molecule — Docker web serving (browser access) + updater sidecar
 #
-# One command serves the whole app in a browser:
+# Fresh install (one time): four volumes below are external:true
+# (adoption pre-creates and seeds them before Compose ever runs, so
+# Compose must not claim ownership — otherwise every `up` warns
+# "volume already exists but was not created by Docker Compose").
+# External volumes must exist before the first `up`; create them
+# once (prefix = Compose project name, default "molecule"; set
+# COMPOSE_PROJECT_NAME first if your project name differs):
+#   for v in molecule-repo molecule-updater-keys \
+#            molecule-updater-journal molecule-updater-control; do
+#     docker volume create "molecule_$v"; done
+# Adoption (docs/docker-updater-adoption.md) creates and seeds
+# these itself — adopted deployments need no manual step. Then:
 #   docker compose -f docker-compose.web.yml up --build
 # then open http://localhost:8080
 #
@@ -12,7 +23,10 @@
 # (molecule-rpc group 10003) — never by the web-server. Data
 # persists in the named molecule-data volume, so the first-admin
 # account survives container restarts; reset it with
-# `docker compose -f docker-compose.web.yml down -v`.
+# `docker compose -f docker-compose.web.yml down -v` (external
+# volumes survive down -v by design: keys/journal/control/repo
+# are adoption-owned state, removed only by explicit
+# `docker volume rm`).
 #
 # Loopback-only by design (D-18): the port is mapped to 127.0.0.1 on
 # the host, never 0.0.0.0. The server binds 0.0.0.0 inside the
@@ -221,16 +235,37 @@ networks:
   molecule-internal:
     internal: true
 
-# Volume names are project-prefixed by Compose (e.g.
-# <project>_molecule-data); the plan's names are the logical names
-# below. molecule-data keeps its pre-adapter name so existing
-# deployments keep their data across adoption.
+# Volume names are project-prefixed (e.g. <project>_molecule-data);
+# the plan's names are the logical names below. molecule-data keeps
+# its pre-adapter name so existing deployments keep their data
+# across adoption.
+#
+# repo/keys/journal/control are external with explicit names:
+# adoption creates and seeds them (docker run -v ...) BEFORE the
+# first Compose recreate, so they carry no Compose labels and a
+# plain declaration made every `up` warn "already exists but was
+# not created by Docker Compose" (live #35). external:true is the
+# truthful ownership: Compose uses them, never creates/removes
+# them. Fresh installs create them once (header above); adoption
+# creates them itself. The explicit name pins the exact
+# project-prefixed volume adoption seeded — if COMPOSE_PROJECT_NAME
+# is set it must match the adoption project, same assumption the
+# MOLECULE_*_VOLUME env above already makes. data/backups/build/rpc
+# are Compose-created and stay plain declarations.
 volumes:
   molecule-data:
   molecule-repo:
+    external: true
+    name: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-repo"
   molecule-updater-keys:
+    external: true
+    name: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-updater-keys"
   molecule-updater-journal:
+    external: true
+    name: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-updater-journal"
   molecule-updater-backups:
   molecule-updater-control:
+    external: true
+    name: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-updater-control"
   molecule-updater-build:
   molecule-updater-rpc:

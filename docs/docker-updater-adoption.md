@@ -20,7 +20,18 @@ and is unit-tested in `tests/docker-updater/`.
 - Volumes split by security domain (plan D1): signing keys, journal,
   backups, build checkout (sidecar-only); control (sidecar RW, app
   RO); repo (shared); rpc (engine listen / sidecar connect, web UID
-  cannot traverse); data (app RW, sidecar RO).
+  cannot traverse); data (app RW, sidecar RO). Repo/keys/journal/
+  control are declared `external: true` with explicit
+  project-prefixed names in `docker-compose.web.yml`: adoption
+  creates and seeds them before the first Compose recreate, so they
+  carry no Compose labels and a plain declaration warned "already
+  exists but was not created by Docker Compose" on every `up`
+  (live #35). Compose therefore uses but never creates/removes
+  them (`down -v` leaves them; removal is explicit
+  `docker volume rm`). Adopted deployments need no manual step —
+  adoption creates them. A fresh non-adoption install must create
+  the four once before its first `up` (exact commands in the
+  compose file header; prefix is the Compose project name).
 - The trusted helper image, built into the sidecar image as
   `/opt/helper.tar`, loaded via the Docker API at adoption and pinned
   by exact image ID in the adoption record/journal and

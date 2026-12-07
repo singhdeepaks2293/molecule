@@ -36,6 +36,30 @@ export const VOLUMES = Object.freeze({
   rpc: "molecule-updater-rpc",
 });
 
+// Volumes adoption creates and seeds itself (docker run -v ...)
+// BEFORE the first Compose recreate. They carry no Compose labels,
+// so a plain top-level declaration made every `compose up` warn
+// "already exists but was not created by Docker Compose" (live
+// #35). They are declared external with the explicit
+// project-prefixed name adoption seeded; Compose uses them but
+// never creates/removes them (down -v leaves them). Fresh
+// non-adoption installs must create them once before first `up`
+// (docker-compose.web.yml header); data/backups/build/rpc are
+// Compose-created and stay plain.
+export const EXTERNAL_VOLUMES = Object.freeze([
+  VOLUMES.repo, VOLUMES.keys, VOLUMES.journal, VOLUMES.control,
+]);
+
+/** Top-level Compose declaration lines for one logical volume. */
+export function volumeDeclarationLines(name) {
+  if (!EXTERNAL_VOLUMES.includes(name)) return [`  ${name}:`];
+  return [
+    `  ${name}:`,
+    `    external: true`,
+    `    name: "\${COMPOSE_PROJECT_NAME:-molecule}_${name}"`,
+  ];
+}
+
 // Known data-volume files (plan D2 entrypoint contract). Adoption's
 // ownership migration chowns ONLY these; anything else is reported as
 // unknown and never recursed into silently.
@@ -869,19 +893,34 @@ export function transformCompose(text, { projectDir, sentinelDir } = {}) {
   else lines.push(...block);
   changes.push(`service ${UPDATER_SERVICE} added under profile "updater"`);
 
-  // 6. top-level volumes + network declarations.
+  // 6. top-level volumes + network declarations. Adoption-seeded
+  // volumes are external with explicit names (EXTERNAL_VOLUMES);
+  // a pre-existing bare declaration of one is upgraded in place,
+  // an already-external one is left untouched.
   const volNames = [VOLUMES.repo, VOLUMES.keys, VOLUMES.journal, VOLUMES.backups, VOLUMES.control, VOLUMES.build, VOLUMES.rpc];
   const lines2 = lines;
   const volIdx = lines2.findIndex((l) => /^volumes:\s*$/.test(l));
   if (volIdx >= 0) {
     const missing = volNames.filter((v) => !lines2.some((l) => new RegExp(`^\\s{2}${v}:`).test(l)));
     if (missing.length) {
-      lines2.splice(volIdx + 1, 0, ...missing.map((v) => `  ${v}:`));
-      changes.push(`top-level volumes declared: ${missing.join(", ")}`);
+      lines2.splice(volIdx + 1, 0, ...missing.flatMap(volumeDeclarationLines));
+      changes.push(`top-level volumes declared: ${missing.join(", ")} (external: ${missing.filter((v) => EXTERNAL_VOLUMES.includes(v)).join(", ") || "none"})`);
+    }
+    for (const v of EXTERNAL_VOLUMES) {
+      const i = lines2.findIndex((l) => new RegExp(`^\\s{2}${v}:\\s*$`).test(l));
+      if (i < 0) continue;
+      const alreadyExternal = lines2.slice(i + 1, i + 4).some((l) => /^\s{4}external:\s*true\s*$/.test(l));
+      const bare = lines2[i + 1] == null || /^\s*$/.test(lines2[i + 1]) || /^\s{0,2}\S/.test(lines2[i + 1]) || /^\s*#/.test(lines2[i + 1]);
+      if (!alreadyExternal && !bare) {
+        warnings.push(`volume ${v} declared with options; mark it external:true with explicit name by hand (adoption-created volume)`);
+      } else if (!alreadyExternal) {
+        lines2.splice(i + 1, 0, ...volumeDeclarationLines(v).slice(1));
+        changes.push(`volume ${v} -> external with explicit project-prefixed name (adoption-created)`);
+      }
     }
   } else {
-    lines2.push("volumes:", ...volNames.map((v) => `  ${v}:`));
-    changes.push("top-level volumes block added");
+    lines2.push("volumes:", ...volNames.flatMap(volumeDeclarationLines));
+    changes.push("top-level volumes block added (repo/keys/journal/control external, adoption-created)");
   }
   if (!lines2.some((l) => /^networks:\s*$/.test(l))) {
     lines2.push("networks:", "  molecule-internal:", "    internal: true");

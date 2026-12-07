@@ -59,7 +59,11 @@ simulated.
 npm install && npm run build && npm start
 ```
 
-Docker (web): `docker compose -f docker-compose.web.yml up --build` →
+Docker (web): first create the four external volumes once
+(adoption normally creates/seeds them; see the
+`docker-compose.web.yml` header for the exact `docker volume
+create` commands), then
+`docker compose -f docker-compose.web.yml up --build` →
 http://localhost:8080 (loopback-only, named volume `molecule-data`).
 First run is first-admin setup; login supports MFA (TOTP + recovery codes).
 
