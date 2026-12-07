@@ -2,6 +2,9 @@
 //   node --test tests/docker-updater/adopt-lib.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   BACKUP_SCRATCH_FILES, adoptionTags, assessResumeEvidence,
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
@@ -13,7 +16,7 @@ import {
   transformCompose, unifiedDiff, verifyInventory,
   unwrapRpc, sessionFromLogin, operationFromStatus, decideUpdateRun, sidecarExecArgs, isBootstrapWitnessFailure,
   gatedRecoveryDecision, isGatedLoginError,
-  bootstrapUpArgs, bootstrapComposeEnv,
+  bootstrapUpArgs, bootstrapComposeEnv, updaterServiceBlock, writeEnvPreservingOwnership,
 } from "../../scripts/adopt/lib.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -538,4 +541,23 @@ test("gated login after re-attestation promotes newer HEAD, never loops", () => 
   // Non-gated login failure is not a recovery trigger.
   assert.equal(gatedRecoveryDecision(
     { loginError: "invalid credentials", headCommit: OTHER, promotedCandidate: COMMIT }).action, "error");
+});
+
+test("host .env write preserves owner, group 10003 mode 0640 or host-readable", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adopt-env-"));
+  const envPath = path.join(dir, ".env");
+  fs.writeFileSync(envPath, "PORT=7689\n");
+  try { fs.chownSync(envPath, 1000, 1000); } catch { /* non-root test host */ }
+  const before = fs.statSync(envPath);
+  const r = writeEnvPreservingOwnership(envPath, "PORT=7689\nMOLECULE_IMAGE=x\n");
+  const st = fs.statSync(envPath);
+  assert.equal(st.uid, before.uid, "existing owner preserved");
+  if (r.fallback === null) {
+    assert.equal(st.gid, 10003);
+    assert.equal(st.mode & 0o777, 0o640);
+  } else {
+    assert.ok((st.mode & 0o444) !== 0, "host-readable fallback");
+  }
+  assert.match(String(updaterServiceBlock({ projectDir: "/p", sentinelDir: "/s" })),
+    /cap_add: \["CHOWN"\]/, "sidecar gets CHOWN to preserve .env owner");
 });

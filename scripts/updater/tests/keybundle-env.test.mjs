@@ -131,3 +131,25 @@ test('.env CAS honours advisory lock and refuses persistent churn', () => {
     hooks: { beforeRename() { fs.writeFileSync(envPath, `A=${++n}\n`); } },
   }), /kept changing/);
 });
+
+test('.env CAS preserves host owner, group 10003, mode 0640 across rewrites', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\nPORT=7689\n');
+  // Host operator owns .env (uid 1000); sidecar rewrites managed keys.
+  try { fs.chownSync(envPath, 1000, 1000); } catch { /* non-root test host */ }
+  const before = fs.statSync(envPath);
+  for (const image of ['molecule-web:new1', 'molecule-web:new2']) {
+    const r = updateEnvCas(envPath, { MOLECULE_IMAGE: image });
+    const st = fs.statSync(envPath);
+    assert.equal(st.uid, before.uid, 'existing owner preserved, never sidecar-owned');
+    if (r.ownership.fallback === null) {
+      assert.equal(st.gid, 10003);
+      assert.equal(st.mode & 0o777, 0o640);
+    } else {
+      // No effective CAP_CHOWN: host-readable, never 0600 lockout.
+      assert.ok((st.mode & 0o444) !== 0, 'host-readable fallback');
+      assert.notEqual(st.mode & 0o777, 0o600);
+    }
+  }
+});

@@ -2,13 +2,14 @@
 // (issue #35 Phase 2, plan D1/D10/Testing).
 //
 // Everything in this file is deterministic and side-effect free except
-// canonicalPathCheck(), which only stats. The operator CLI in adopt.mjs
+// canonicalPathCheck() (stats only) and writeEnvPreservingOwnership()
+// (the one .env write both host tools share). The operator CLI in adopt.mjs
 // owns all Docker/Compose invocation (argv arrays only, never shell
 // strings). Node stdlib only — same rule as scripts/web-server.mjs and
 // the sidecar.
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, parse, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -706,6 +707,28 @@ export function dekFormatCheck(text) {
 
 export const MANAGED_ENV_KEYS = Object.freeze(["MOLECULE_IMAGE", "MOLECULE_START_MAINTENANCE"]);
 
+/**
+ * Host-side .env write preserving the ownership contract the
+ * sidecar honours (envfile.mjs): existing owner, group GID_RPC
+ * (10003), mode 0640 — host compose (owner) and sidecar (group)
+ * both read it. Where chown/chgrp is refused (operator not in
+ * group 10003), fall back to host-readable 0644 instead of
+ * stranding either side. Truncating write preserves the inode,
+ * so an existing owner is never replaced by the writer.
+ */
+export function writeEnvPreservingOwnership(envPath, text) {
+  const ownerUid = existsSync(envPath) ? statSync(envPath).uid : null;
+  writeFileSync(envPath, text);
+  try {
+    chownSync(envPath, ownerUid ?? -1, GID_RPC);
+    chmodSync(envPath, 0o640);
+    return { uid: ownerUid, gid: GID_RPC, mode: 0o640, fallback: null };
+  } catch { /* operator may not be able to chgrp to 10003 */ }
+  chmodSync(envPath, 0o644);
+  const st = statSync(envPath);
+  return { uid: st.uid, gid: st.gid, mode: 0o644, fallback: "host-readable" };
+}
+
 export function parseEnvManaged(text) {
   const values = {};
   for (const line of String(text ?? "").split(/\r?\n/)) {
@@ -754,6 +777,10 @@ export function updaterServiceBlock({ projectDir, sentinelDir }) {
     `    restart: unless-stopped`,
     `    read_only: true`,
     `    cap_drop: ["ALL"]`,
+    `    # CHOWN: preserve host .env owner (mode 0640, group 10003)`,
+    `    # across managed-key rewrites; envfile falls back to`,
+    `    # host-readable 0644 where the cap is ineffective.`,
+    `    cap_add: ["CHOWN"]`,
     `    security_opt: ["no-new-privileges:true"]`,
     `    # No published ports. Internal network only, shared with the app.`,
     `    networks: ["molecule-internal"]`,

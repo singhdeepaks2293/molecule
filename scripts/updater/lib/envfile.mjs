@@ -14,6 +14,41 @@ import { randomBytes } from 'node:crypto';
 
 export const MANAGED_KEYS = ['MOLECULE_IMAGE', 'MOLECULE_START_MAINTENANCE'];
 export const ENV_LOCK_FILE = '.molecule-updater.lock';
+// Ownership contract: the project .env belongs to the host operator
+// (e.g. uid 1000), who runs host-side `docker compose` against it.
+// The sidecar (10003:10003) must never rename a 10003:10003 0600
+// temp over it — that locked the operator out of their own .env
+// (live #35: host compose "permission denied"). Every write lands
+// as <existing owner>:10003 mode 0640; where the sidecar cannot
+// chown (non-root, no effective CAP_CHOWN) it falls back to
+// host-readable 0644 rather than stranding the operator.
+export const ENV_FILE_GID = 10003;
+export const ENV_FILE_MODE = 0o640;
+export const ENV_FILE_FALLBACK_MODE = 0o644;
+
+export function applyEnvOwnership(file, ownerUid, { gid = ENV_FILE_GID, journal = null, operationId = null } = {}) {
+  fs.chmodSync(file, ENV_FILE_MODE);
+  try {
+    fs.chownSync(file, ownerUid ?? -1, gid);
+    return { uid: ownerUid ?? null, gid, mode: ENV_FILE_MODE, fallback: null };
+  } catch { /* non-root sidecar: try preserving owner alone */ }
+  if (ownerUid !== null && ownerUid !== undefined) {
+    try {
+      fs.chownSync(file, ownerUid, -1);
+      const st = fs.statSync(file);
+      if (st.uid === ownerUid) {
+        return { uid: ownerUid, gid: st.gid, mode: ENV_FILE_MODE, fallback: 'group' };
+      }
+    } catch { /* fall through to host-readable */ }
+  }
+  fs.chmodSync(file, ENV_FILE_FALLBACK_MODE);
+  const st = fs.statSync(file);
+  if (journal) journal.observation('env-ownership-fallback', {
+    operationId, wantedUid: ownerUid ?? null, wantedGid: gid,
+    actualUid: st.uid, actualGid: st.gid, mode: ENV_FILE_FALLBACK_MODE,
+  });
+  return { uid: st.uid, gid: st.gid, mode: ENV_FILE_FALLBACK_MODE, fallback: 'host-readable' };
+}
 
 const lineKey = (line) => {
   const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
@@ -85,9 +120,11 @@ export function updateEnvCas(envPath, updates, { maxRetries = 5, hooks = {}, jou
       newContentHash: sha256hex(after),
       attempt,
     }) : null;
+    const ownerUid = fs.existsSync(envPath) ? fs.statSync(envPath).uid : null;
     const tmp = path.join(dir, `.env.tmp-${randomBytes(6).toString('hex')}`);
-    const fd = fs.openSync(tmp, 'w', 0o600);
+    const fd = fs.openSync(tmp, 'w', ENV_FILE_MODE);
     try { fs.writeSync(fd, after); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    let ownership = applyEnvOwnership(tmp, ownerUid, { journal, operationId });
     try {
       if (hooks.beforeRename) hooks.beforeRename(attempt);
       const current = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
@@ -99,6 +136,10 @@ export function updateEnvCas(envPath, updates, { maxRetries = 5, hooks = {}, jou
         });
         continue; // retry from the operator's new content
       }
+      // Owner may have changed without content changing; re-apply
+      // against the live owner so the rename never steals the file.
+      const liveUid = fs.existsSync(envPath) ? fs.statSync(envPath).uid : null;
+      if (liveUid !== ownerUid) ownership = applyEnvOwnership(tmp, liveUid, { journal, operationId });
       fs.renameSync(tmp, envPath);
       fsyncDir(dir);
     } catch (e) {
@@ -110,12 +151,12 @@ export function updateEnvCas(envPath, updates, { maxRetries = 5, hooks = {}, jou
     if (journal) journal.outcome('env-update', {
       operationId, intentSeq: intent.seq, attempt,
       managed: parseManaged(final), unmanagedPreserved: unmanagedOk,
-      contentHash: sha256hex(final),
+      contentHash: sha256hex(final), ownership,
     });
     if (!unmanagedOk) {
       throw new EnvCasError('.env unmanaged content changed across rename; journaled for reconciliation');
     }
-    return { attempts: attempt, managed: parseManaged(final), contentHash: sha256hex(final) };
+    return { attempts: attempt, managed: parseManaged(final), contentHash: sha256hex(final), ownership };
   }
   throw new EnvCasError(`.env kept changing across ${maxRetries} CAS attempts; refusing to force`);
 }

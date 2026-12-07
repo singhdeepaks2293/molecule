@@ -210,6 +210,12 @@ services:
       # placeholder until adoption sets it.
       - "${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:ro"
     cap_drop: [ALL]
+    # CHOWN: preserve the host operator's .env ownership (existing
+    # owner, group 10003, mode 0640) across managed-key rewrites —
+    # renaming a 10003:10003 0600 temp over it locked host-side
+    # compose out (live #35). envfile.mjs falls back to
+    # host-readable 0644 where the cap is ineffective non-root.
+    cap_add: [CHOWN]
     security_opt:
       - no-new-privileges:true
     read_only: true

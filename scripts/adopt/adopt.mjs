@@ -56,7 +56,7 @@ import {
   bootstrapComposeEnv, bootstrapUpArgs,
   decideUpdateRun, gatedRecoveryDecision, isBootstrapWitnessFailure, isGatedLoginError,
   operationFromStatus, transformCompose, unwrapRpc,
-  unifiedDiff, verifyInventory,
+  unifiedDiff, verifyInventory, writeEnvPreservingOwnership,
 } from "./lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1102,7 +1102,7 @@ async function finishAdoption(opts, ctx) {
         const re = new RegExp(`^${k}=.*$`, "m");
         text = re.test(text) ? text.replace(re, `${k}=${v}`) : text + `${k}=${v}\n`;
       }
-      writeFileSync(envPath, text);
+      writeEnvPreservingOwnership(envPath, text);
       console.log("Operator .env keys written.");
     }
   } else {
@@ -1649,7 +1649,7 @@ async function bootstrapPromote(opts, projectDir, webUrl, op,
       text = re.test(text) ? text.replace(re, `${k}=${v}`) : text + `${k}=${v}
 `;
     }
-    writeFileSync(envPath, text);
+    writeEnvPreservingOwnership(envPath, text);
   };
   // Force-recreate is mandatory (see bootstrapUpArgs): retag alone
   // restarts the old container/image. MOLECULE_IMAGE selects exact tag.
