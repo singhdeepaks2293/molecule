@@ -187,7 +187,21 @@ What `adopt` does, in D10 order:
    `docker-compose.override.yml` (operator-owned; never edited).
    Operator `.env` keys (`MOLECULE_HELPER_IMAGE_ID`,
    `MOLECULE_PROJECT_DIR`, `MOLECULE_SENTINEL_DIR`,
-   `DOCKER_SOCKET_GID`) are written only with `--apply-env`. The
+   `DOCKER_SOCKET_GID`) are written only with `--apply-env`.
+   `DOCKER_SOCKET_GID` is the GID that owns the Docker socket
+   itself, stat'ed by adoption (symlinks followed) — never
+   `getent group docker`: the owning group need not be named
+   "docker" (live host: socket gid 992, no docker group; omitting
+   the key left the compose 999 placeholder and the sidecar got
+   EACCES on the socket). Adoption fails closed if the socket
+   cannot be stat'ed, and `verify` proves the sidecar's
+   `group_add` contains that GID. The sentinel is bind-mounted
+   read-only at its identical host path
+   (`${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}` on both
+   sides, `MOLECULE_DAEMON_SENTINEL_DIR` pointing at the same
+   value); `verify` checks the mirrored mount and statvfs at that
+   path — a fixed `/sentinel`/`/daemon-sentinel` target is not
+   where anything looks. The
    sidecar itself writes only its two managed keys
    (`MOLECULE_IMAGE`, `MOLECULE_START_MAINTENANCE`). No update secret
    is added anywhere.
@@ -288,6 +302,47 @@ adoption record; or disk preflight cannot measure the daemon
 filesystem. The adapter never degrades into a weaker in-container
 mechanism. Manual path: `git pull` + `docker compose up --build`,
 operator-run.
+
+## Old-image recreate: engine may stay down until promotion
+
+Adopting a deployment whose running image predates the
+UID-separation entrypoint (engine 10002 / web 10001) has a sharp
+edge at the step-8 recreate: the recreated app still runs the
+**old** image (`molecule-web:current` = the adopted image), which
+does not know the new entrypoint contract, control/RPC volumes,
+or internal RPC socket. The engine can therefore be down after
+the recreate — health failing, `verify` UID/peer-cred checks
+failing — and it only comes right when the first candidate update
+promotes a new image carrying the UID-separation entrypoint.
+
+**That update cannot be triggered while the engine is down.**
+There is no sidecar CLI or operator endpoint that creates an
+operation or an approval. The only trigger path is, with the
+engine up:
+
+1. UI Settings → Updates: check + prepare (engine
+   `update.check`/`update.prepare` create the operation row and
+   manifest, state `verifying`).
+2. "Update now" → web-server `app.updateRun` → sidecar
+   `POST /approval {operationId, candidateCommit, sessionToken}`
+   (sidecar witnesses it via engine `auth.me` over the internal
+   socket and checks the operation is `verifying` with a matching
+   candidate), then sidecar `POST /run {operationId}`
+   (`acceptRun` re-reads signed engine status and requires a
+   valid, unexpired, unconsumed witnessed approval).
+
+Every step needs the live engine (operation creation, `auth.me`,
+signed status). With the engine down, `/approval` and `/run`
+refuse — by design; the sidecar never invents approval evidence.
+So: if the old-image recreate leaves the engine down, do not wait
+for the sidecar to rescue it. Either the recreate must be planned
+so the old image still serves (verify health + Updates tab before
+ending the maintenance window), or the operator takes the manual
+path (`git pull` + `docker compose up --build`, or restore the
+pre-adoption compose/image) to get a new-entrypoint image running,
+after which the normal Update-now path works. Treat
+engine-down-after-recreate as a failed adoption acceptance, not a
+state to update out of.
 
 ## After adoption
 

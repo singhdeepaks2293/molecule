@@ -34,7 +34,7 @@ export function loadConfig(env = process.env) {
     buildDir: env.MOLECULE_UPDATER_BUILD_DIR || '/build',
     repoDir: env.MOLECULE_REPO_DIR || '/repo',
     projectDirectory: env.MOLECULE_PROJECT_DIR || null, // host-identical bind path
-    sentinelDir: env.MOLECULE_DAEMON_SENTINEL_DIR || '/daemon-sentinel',
+    sentinelDir: env.MOLECULE_DAEMON_SENTINEL_DIR || env.MOLECULE_SENTINEL_DIR || '/var/lib/molecule-sentinel',
     rpcSocket: env.MOLECULE_ENGINE_RPC_SOCKET || '/rpc/engine.sock',
     dataDir: env.MOLECULE_UPDATER_DATA_DIR || '/data', // RO mount in sidecar (D1)
     dataVolumeName: env.MOLECULE_DATA_VOLUME || 'molecule-data',

@@ -7,7 +7,7 @@ import {
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyDataInventory,
   classifyEvidence, composeFileList, dbEvidenceOwnershipHint, dekFormatCheck,
-  detectExistingAdoption, ownershipApplyArgs, ownershipEnumerateArgs,
+  detectExistingAdoption, dockerSocketGidFromStat, ownershipApplyArgs, ownershipEnumerateArgs,
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
   renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
@@ -349,7 +349,8 @@ test("compose transform adds updater service, mounts, env, network", () => {
     'profiles: ["updater"]',
     "/var/run/docker.sock:/var/run/docker.sock",
     "/srv/molecule:/srv/molecule",
-    "/var/lib/docker/sentinel:/sentinel:ro",
+    '"${MOLECULE_SENTINEL_DIR:-/var/lib/docker/sentinel}:${MOLECULE_SENTINEL_DIR:-/var/lib/docker/sentinel}:ro"',
+    'MOLECULE_DAEMON_SENTINEL_DIR: "${MOLECULE_SENTINEL_DIR:-/var/lib/docker/sentinel}"',
     "molecule-internal:",
     "internal: true",
   ]) {
@@ -439,4 +440,30 @@ test("seed script: resume-idempotent at anchor, refuses other commit/dirty", asy
     r = seed(anchor); // dirty at anchor: refuse
     assert.equal(r.status, 5); assert.match(r.stderr, /dirty/);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("docker socket GID comes from socket stat, never a group name", () => {
+  // Live kiri host: socket gid 992, no "docker" group — getent
+  // returned nothing and the 999 compose placeholder EACCESed.
+  assert.equal(dockerSocketGidFromStat({ gid: 992 }), 992);
+  assert.equal(dockerSocketGidFromStat({ gid: 0 }), 0);
+  assert.equal(dockerSocketGidFromStat({ gid: -1 }), null);
+  assert.equal(dockerSocketGidFromStat({ gid: 99.5 }), null);
+  assert.equal(dockerSocketGidFromStat({}), null);
+  assert.equal(dockerSocketGidFromStat(null), null);
+});
+
+test("repo compose: sentinel mirrored, socket GID from .env", async () => {
+  const { readFileSync } = await import("node:fs");
+  const compose = readFileSync(new URL("../../docker-compose.web.yml", import.meta.url), "utf8");
+  assert.ok(compose.includes(
+    '"${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:ro"'));
+  assert.ok(compose.includes(
+    'MOLECULE_DAEMON_SENTINEL_DIR: "${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}"'));
+  assert.ok(!compose.includes("/daemon-sentinel"));
+  assert.ok(compose.includes('"${DOCKER_SOCKET_GID:-999}"'));
+  const adopt = readFileSync(new URL("../../scripts/adopt/adopt.mjs", import.meta.url), "utf8");
+  assert.ok(!adopt.includes('getent", "group", "docker"'),
+    "adoption must stat the socket, not look up a group name");
+  assert.ok(adopt.includes("dockerSocketGidFromStat(statSync(socketPath))"));
 });

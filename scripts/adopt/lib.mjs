@@ -694,6 +694,20 @@ export function parseEnvManaged(text) {
 // The operator applies the printed diff; --apply is explicit.
 // ---------------------------------------------------------------------------
 
+/**
+ * Host Docker socket GID from the socket itself (stat, symlinks
+ * followed by the caller). NEVER `getent group docker`: socket
+ * ownership need not come from a group named "docker" — live kiri
+ * host: socket gid 992, no docker group at all, so getent returned
+ * nothing, DOCKER_SOCKET_GID was omitted, and the compose 999
+ * default gave the sidecar EACCES on the socket. Returns null for
+ * anything that is not a plausible gid; caller fails closed.
+ */
+export function dockerSocketGidFromStat(stat) {
+  const gid = stat?.gid;
+  return Number.isSafeInteger(gid) && gid >= 0 ? gid : null;
+}
+
 export function updaterServiceBlock({ projectDir, sentinelDir }) {
   return [
     `  ${UPDATER_SERVICE}:`,
@@ -728,7 +742,7 @@ export function updaterServiceBlock({ projectDir, sentinelDir }) {
     `      MOLECULE_UPDATER_BACKUPS_DIR: "/backups"`,
     `      MOLECULE_UPDATER_BUILD_DIR: "/build"`,
     `      MOLECULE_PROJECT_DIR: "${projectDir}"`,
-    `      MOLECULE_DAEMON_SENTINEL_DIR: "/sentinel"`,
+    `      MOLECULE_DAEMON_SENTINEL_DIR: "\${MOLECULE_SENTINEL_DIR:-${sentinelDir}}",`,
     `      # Exact helper image ID, written by adoption after loading`,
     `      # /opt/helper.tar; empty until then, sidecar refuses runs.`,
     `      MOLECULE_HELPER_IMAGE_ID: "\${MOLECULE_HELPER_IMAGE_ID:-}"`,
@@ -754,8 +768,11 @@ export function updaterServiceBlock({ projectDir, sentinelDir }) {
     `      # bind paths against this path on both sides.`,
     `      - ${projectDir}:${projectDir}`,
     `      # Empty sentinel dir on the daemon filesystem, read-only,`,
-    `      # statvfs only (plan D1 correction 8).`,
-    `      - ${sentinelDir}:/sentinel:ro`,
+    `      # statvfs only (plan D1 correction 8). Mirrored at its host`,
+    `      # path (same both sides) so MOLECULE_SENTINEL_DIR from .env`,
+    `      # names the mount inside the sidecar too; a fixed /sentinel`,
+    `      # target disagreed with the compose file + verify checks.`,
+    `      - "\${MOLECULE_SENTINEL_DIR:-${sentinelDir}}:\${MOLECULE_SENTINEL_DIR:-${sentinelDir}}:ro"`,
     `    pids_limit: 256`,
     `    mem_limit: 1g`,
     `    cpus: 1.0`,

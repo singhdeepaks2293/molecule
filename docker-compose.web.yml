@@ -114,10 +114,13 @@ services:
     image: molecule-updater:current
     restart: unless-stopped
     # Non-root: UID/GID 10003 (molecule-rpc, so it can connect to the
-    # engine's internal socket). Socket access needs the host docker
-    # group's GID — set DOCKER_SOCKET_GID from `getent group docker`
-    # on the host during adoption; 999 is only a common default and
-    # adoption verifies it live rather than trusting it.
+    # engine's internal socket). Socket access needs the GID that
+    # owns the host socket — adoption stats the socket itself
+    # (following symlinks) and writes DOCKER_SOCKET_GID to .env.
+    # Never derive it from `getent group docker`: the owning group
+    # need not be named "docker" (live kiri host: socket gid 992, no
+    # docker group; the 999 default below then EACCESes). 999 is a
+    # pre-adoption placeholder only; verify checks it live.
     user: "10003:10003"
     group_add:
       - "${DOCKER_SOCKET_GID:-999}"
@@ -149,7 +152,7 @@ services:
       MOLECULE_COMPOSE_FILES: "${MOLECULE_COMPOSE_FILES:-}"
       # Empty host directory on the Docker data-root filesystem,
       # mounted read-only for statvfs free-space measurement only.
-      MOLECULE_DAEMON_SENTINEL_DIR: "/daemon-sentinel"
+      MOLECULE_DAEMON_SENTINEL_DIR: "${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}"
     volumes:
       # Root-equivalent — see the warning above. Sidecar only.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -176,8 +179,13 @@ services:
       # Project directory at its mirrored host path (see env note).
       # The sidecar writes only the two managed .env keys.
       - "${MOLECULE_PROJECT_DIR:-.}:${MOLECULE_PROJECT_DIR:-/project}"
-      # Daemon-filesystem sentinel (empty dir, statvfs only).
-      - "${MOLECULE_SENTINEL_DIR:-./.molecule-sentinel}:/daemon-sentinel:ro"
+      # Daemon-filesystem sentinel (empty dir, statvfs only),
+      # mirrored at its host path: adoption writes the real
+      # MOLECULE_SENTINEL_DIR (on the daemon filesystem) to .env and
+      # the same value names the mount inside the sidecar, where
+      # MOLECULE_DAEMON_SENTINEL_DIR points. The default is only a
+      # placeholder until adoption sets it.
+      - "${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:${MOLECULE_SENTINEL_DIR:-/var/lib/molecule-sentinel}:ro"
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true

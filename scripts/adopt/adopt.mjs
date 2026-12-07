@@ -47,7 +47,7 @@ import {
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyEvidence,
   commit12, composeFileList, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
-  detectExistingAdoption, isCommit, ownershipApplyArgs,
+  detectExistingAdoption, dockerSocketGidFromStat, isCommit, ownershipApplyArgs,
   ownershipEnumerateArgs, ownershipPlan, parseDbSchemaVersionOutput,
   peerCredAssessment,
   privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
@@ -1061,13 +1061,23 @@ async function finishAdoption(opts, ctx) {
   // Operator .env keys adoption owns (helper pin, project dir, socket
   // GID). The sidecar itself writes only its two managed keys.
   const envPath = join(projectDir, ".env");
-  const dockerGid = run(["getent", "group", "docker"]).stdout.split(":")[2] ?? "";
+  // Socket GID from the socket itself, never `getent group docker`
+  // (owning group need not be named "docker"; omitting the key left
+  // the compose 999 default and the sidecar EACCESed live). Fail
+  // closed: an adopted sidecar that cannot open the socket is not
+  // adopted. statSync follows symlinks (/var/run -> /run).
+  const socketPath = opts["docker-socket"] ?? "/var/run/docker.sock";
+  let dockerGid = null;
+  try { dockerGid = dockerSocketGidFromStat(statSync(socketPath)); } catch { /* below */ }
+  if (dockerGid === null) {
+    throw new Error(`could not stat Docker socket ${socketPath} for its owning GID; DOCKER_SOCKET_GID must come from the socket itself, never a guessed default — fix socket access and resume with adopt --resume`);
+  }
   const operatorEnv = {
     MOLECULE_HELPER_IMAGE_ID: helper.helperImageId,
     MOLECULE_PROJECT_DIR: projectDir,
     MOLECULE_SENTINEL_DIR: sentinel.path,
     MOLECULE_COMPOSE_FILES: composeFiles(opts, projectDir).join(":"),
-    ...(dockerGid ? { DOCKER_SOCKET_GID: dockerGid } : {}),
+    DOCKER_SOCKET_GID: String(dockerGid),
   };
   console.log("Operator .env keys for adoption:", operatorEnv);
   if (opts["apply-env"]) {
@@ -1192,6 +1202,29 @@ async function cmdVerify(opts) {
   add("app control mount is read-only", controlMount != null && controlMount.rw === false,
     JSON.stringify(controlMount ?? null));
   add("sidecar has docker socket", sidecarMounts.some((m) => m.dest === "/var/run/docker.sock"));
+  // Socket GID: sidecar supplementary groups must include the GID
+  // that actually owns the host socket (stat, symlinks followed) —
+  // the compose 999 placeholder EACCESed live where the socket gid
+  // was 992 with no "docker" group. Adoption writes the stat value
+  // to .env DOCKER_SOCKET_GID; verify proves it reached the sidecar.
+  let hostSocketGid = null;
+  try { hostSocketGid = dockerSocketGidFromStat(statSync(opts["docker-socket"] ?? "/var/run/docker.sock")); } catch { /* check fails below */ }
+  const groupAdd = (sidecar?.HostConfig?.GroupAdd ?? []).map(String);
+  add("sidecar group_add includes host docker socket GID",
+    hostSocketGid !== null && groupAdd.includes(String(hostSocketGid)),
+    `socket gid ${hostSocketGid}, group_add ${JSON.stringify(groupAdd)}`);
+  // Sentinel: mirrored bind (host path == sidecar path), read-only,
+  // at the path adoption recorded / .env names. A fixed /sentinel or
+  // /daemon-sentinel target is the old disagreement — fail it.
+  const envText = existsSync(join(projectDir, ".env")) ? readFileSync(join(projectDir, ".env"), "utf8") : "";
+  const sentinelDir = record?.sentinel?.path
+    ?? envText.match(/^MOLECULE_SENTINEL_DIR=(.*)$/m)?.[1]?.trim()
+    ?? process.env.MOLECULE_SENTINEL_DIR ?? "/var/lib/molecule-sentinel";
+  const sentinelMount = sidecarMounts.find((m) => m.dest === sentinelDir);
+  add("sidecar sentinel bind mirrored read-only at MOLECULE_SENTINEL_DIR",
+    sentinelMount != null && sentinelMount.source === sentinelDir && sentinelMount.rw === false,
+    JSON.stringify(sentinelMount ?? { expected: sentinelDir, mounts: sidecarMounts }));
+  add("app has no sentinel mount", !appMounts.some((m) => m.dest === sentinelDir));
   const sidecarPorts = sidecar?.NetworkSettings?.Ports ?? {};
   add("sidecar publishes no ports", Object.values(sidecarPorts).every((v) => !v),
     JSON.stringify(sidecarPorts));
@@ -1227,7 +1260,7 @@ async function cmdVerify(opts) {
   if (sidecar) {
     const statvfs = run(["docker", "exec", sidecar.Id, "python3", "-c",
       "import os,sys; st=os.statvfs(sys.argv[1]); print(st.f_bavail*st.f_frsize)",
-      process.env.MOLECULE_SENTINEL_DIR ?? "/sentinel"]);
+      sentinelDir]);
     add("sentinel statvfs readable in sidecar", statvfs.status === 0 && Number(statvfs.stdout.trim()) >= 0,
       statvfs.stdout.trim() || statvfs.stderr.trim());
   }
