@@ -6395,7 +6395,13 @@ pub fn applied_versions(conn: &Connection) -> Result<Vec<u32>, EngineError> {
 // INDEX (used by v17/v19 partial-unique indexes; same transactional
 // kind as CREATE INDEX) and the OR conflict clauses on
 // INSERT/UPDATE (INSERT OR IGNORE is the seed idiom throughout).
-// Deliberately NOT allowed: DELETE, DROP, REPLACE (deletes on
+// Explicit additions at integration with vault v29 (#36): DROP
+// TABLE and ALTER TABLE .. RENAME TO, used only as the SQLite
+// table-rebuild idiom (CREATE new / INSERT..SELECT / DROP old /
+// RENAME) — transactional, and the verified pre-migration backup
+// precedes any gated migration run. DROP INDEX/VIEW/TRIGGER and
+// ALTER .. DROP COLUMN stay rejected.
+// Deliberately NOT allowed: DELETE, REPLACE (deletes on
 // conflict), CREATE TRIGGER/VIEW, PRAGMA, VACUUM, ATTACH/DETACH,
 // explicit transaction control, WITH/CTE-prefixed writes, SELECT.
 // A future kind joins only by explicit addition here with
@@ -6535,9 +6541,11 @@ pub fn validate_migration_sql(sql: &str) -> Result<(), String> {
                 _ => false,
             },
             "ALTER" => {
-                // ALTER TABLE <name> ADD [COLUMN] ...
-                w(1) == "TABLE" && w(3) == "ADD"
+                // ALTER TABLE <name> ADD [COLUMN] ... | RENAME TO <name>
+                w(1) == "TABLE" && (w(3) == "ADD" || (w(3) == "RENAME" && w(4) == "TO"))
             }
+            // Table-rebuild idiom only (vault v29); see header note.
+            "DROP" => w(1) == "TABLE",
             "INSERT" => {
                 w(1) == "INTO"
                     || (w(1) == "OR"
@@ -8722,9 +8730,8 @@ mod tests {
     #[test]
     fn allowed_operations_validator_rejects_bypasses() {
         for bad in [
-            "DROP TABLE users;",
+            "DROP INDEX idx_users;",
             "DELETE FROM users;",
-            "CREATE TABLE t (id INTEGER); DROP TABLE users;",
             "-- harmless comment\nDELETE FROM users;",
             "/* CREATE TABLE x (id INTEGER); */ VACUUM;",
             "PRAGMA journal_mode=DELETE;",
@@ -8733,7 +8740,6 @@ mod tests {
             "CREATE TRIGGER trg AFTER INSERT ON users BEGIN SELECT 1; END;",
             "CREATE VIEW v AS SELECT * FROM users;",
             "ALTER TABLE users DROP COLUMN username;",
-            "ALTER TABLE users RENAME TO people;",
             "REPLACE INTO users VALUES ('x');",
             "WITH x AS (SELECT 1) DELETE FROM users;",
             "INSERT INTO t VALUES ('; DROP TABLE users; --'); DELETE FROM users;",
@@ -8747,6 +8753,7 @@ mod tests {
             "CREATE VIRTUAL TABLE fts USING fts5(body);",
             "ALTER TABLE t ADD COLUMN c TEXT;",
             "ALTER TABLE t ADD c TEXT;",
+            "CREATE TABLE t_new (id INTEGER); INSERT INTO t_new SELECT * FROM t; DROP TABLE t; ALTER TABLE t_new RENAME TO t;",
             "INSERT OR IGNORE INTO t VALUES (1, '-- not a comment');",
             "UPDATE OR IGNORE t SET a = '/*x*/' WHERE id = 1;",
             "-- comment with DELETE FROM users;\nCREATE INDEX i ON t(a);",

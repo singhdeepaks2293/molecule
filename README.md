@@ -9,7 +9,7 @@ over SSH/Netmiko. No cloud service, no external database, no hosted AI and
 no broker is required to run it.
 
 > **Status — 2026-12-07: Automation Studio Phase 2 W11 done; vault
-> Phase 1 (#36) integrated.** Schema v29, 458 JSON-RPC methods, 436
+> Phase 1 (#36) integrated; Docker update adapter (#35) integrated.** Schema v29, 459 JSON-RPC methods, 436
 > registered event types, 20 Kafka topics, 561-entry event catalogue, 56
 > permissions. **Step 18 (`verify.run`) is gated — it does not start
 > without explicit approval.**

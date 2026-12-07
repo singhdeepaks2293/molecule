@@ -1090,3 +1090,11 @@ Anything in this section was **not** documented (or only partially) because the 
 > (`vault:admin` or `vault:use`). No method returns a secret value
 > or wrapped DEK. Key-backup export/import is CLI-only
 > (`vault-key-export` / `vault-key-import`); no RPC takes a passphrase.
+
+> Docker adapter amendment (2026-12-07, issue #35): **459** distinct
+> names in `KNOWN_METHODS` (458 + `update.reconstruct`, signed
+> maintenance only). `app.updateRun`/`app.updaterStatus` are web-bridge
+> methods, not engine RPCs. Every known method is classified exactly
+> once Read/Write/Update for the durable gate (`docker_gate.rs`);
+> all `vault.*` methods classify Write (refused while gated — vault
+> reads can audit, so none are gate-safe reads).

@@ -239,7 +239,7 @@ impl Fixture {
                 "operationId": operation_id,
                 "operationState": operation_state,
                 "operationTerminal": terminal,
-                "schemaVersion": 28,
+                "schemaVersion": 29,
                 "instanceId": self.instance_id,
                 "source": "signed-status",
                 "observedAt": "2026-12-07T00:00:00Z"
@@ -615,7 +615,7 @@ fn full_maintenance_cycle_ungates_only_on_attestation_b() {
     engine.ok("update.set_stage", p);
     let p = fx.signed(
         "update.health",
-        json!({"operationId": "op-1", "expectedCommit": "testcommit123", "expectedSchema": 28}),
+        json!({"operationId": "op-1", "expectedCommit": "testcommit123", "expectedSchema": 29}),
         Some("op-1"),
         "migrating",
     );
@@ -743,7 +743,7 @@ fn cli_modes_backup_schema_evidence_rollback() {
         String::from_utf8_lossy(&out.stdout)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["schemaVersion"], json!(28));
+    assert_eq!(v["schemaVersion"], json!(29));
     assert_eq!(v["sha256"].as_str().unwrap().len(), 64);
     assert!(v["sizeBytes"].as_u64().unwrap() > 0);
     // Refuses overwrite.
@@ -762,7 +762,7 @@ fn cli_modes_backup_schema_evidence_rollback() {
         .output()
         .unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["schemaVersion"], json!(28));
+    assert_eq!(v["schemaVersion"], json!(29));
 
     let out = Command::new(bin)
         .args(["--db-operation-evidence", backup.to_str().unwrap()])
