@@ -1,5 +1,22 @@
 # Gate 1 — Execution-State Schema
 
+> **Gate 1 Revision 10 (R10) — Windows overlapped-I/O cancellation,
+> 2026-12-07 (issue #28).** ChatGPT R9 review: AGREE WITH CHANGES — one
+> TOCTOU remained: an atomic-flag check does not prevent a synchronous
+> `ReadFile` issued after the check. Qwen R9 review: AGREE. R10 replaces
+> the synchronous reader-thread cancellation claim with the overlapped-I/O
+> design in doc A §7.1 steps 1 and 4 (named pipe created
+> `FILE_FLAG_OVERLAPPED` — `CreatePipe` cannot request overlapped
+> operation — targeted `CancelIoEx`, completion waited before freeing,
+> bounded grace, defined non-continuable termination). [Withdrawn in
+> R10: "the cancellation state already prevents any next blocking read"
+> and every equivalent flag-prevents-read claim.] OD-18/OD-19/OD-22
+> approvals are unchanged. Windows remains contract-only, not compiled
+> or run; no Windows verification claimed. R10 is documentation only;
+> closure of #28 follows the reviewers' agreement on this R10 text.
+> Base: R9 `260e325`.
+
+
 > **Gate 1 Revision 9 (R9) — final-review reconciliation, 2026-12-07
 > (issue #28).** Owner instruction (2026-12-07): "Whatever qwen chatgpt n
 > you agree together" — recorded as the owner delegating/approving the
@@ -297,20 +314,19 @@ ALTER TABLE workflow_instances
 -- the 32nd byte — any extra byte is a malformed / duplicate delivery;
 -- R8: the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32
 -- bytes + EOF on Windows, 32 bytes + EOF on POSIX — one deadline,
--- monotonic clock; the Windows read is done on a dedicated reader
--- thread with `WaitForSingleObject` and the full cancellation contract
--- — overlapped I/O withdrawn; the bootstrap parser must not consume
+-- monotonic clock; the Windows read is overlapped I/O on named pipes created
+-- `FILE_FLAG_OVERLAPPED` with targeted `CancelIoEx` (R10; synchronous
+-- reader thread withdrawn); the bootstrap parser must not consume
 -- NDJSON bytes),
 -- closes the descriptor/handle immediately after reading, and holds
 -- the token in memory only. POSIX form: the read end is inherited as
 -- an extra stdio fd (fd 3), both pipe ends close-on-exec, main closes
 -- its read-end copy after spawn, and the engine closes fd 3 before
--- spawning relay workers. Windows form: a dedicated anonymous pipe (or
--- equivalent secure inherited-handle mechanism); `CreatePipe` makes
--- both ends inheritable initially, so main clears
--- `HANDLE_FLAG_INHERIT` on the token pipe's write handle with
--- `SetHandleInformation` (abort on failure, R7) and only the read
--- end remains inheritable; the engine is created with an explicit
+-- spawning relay workers. Windows form (R10): dedicated named pipes created
+-- `FILE_FLAG_OVERLAPPED` (`CreatePipe` cannot request overlapped
+-- operation), random per-launch names, current-user DACL, inheritable
+-- server/read ends; client/write ends opened non-inheritable after
+-- spawn; the engine is created with an explicit
 -- inherit list `{ hStdInput, hStdOutput, hStdError, hRead }` (R8: stdio
 -- handles must be BOTH listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
 -- AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES`; the list
