@@ -12,6 +12,7 @@ import {
   renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
   unwrapRpc, sessionFromLogin, operationFromStatus, decideUpdateRun, sidecarExecArgs, isBootstrapWitnessFailure,
+  gatedRecoveryDecision, isGatedLoginError,
   bootstrapUpArgs, bootstrapComposeEnv,
 } from "../../scripts/adopt/lib.mjs";
 
@@ -520,4 +521,21 @@ test("bootstrap promotion force-recreates exact candidate image", async () => {
   assert.ok(adopt.includes("runStreamed"),"build/compose output streamed live");
   assert.ok(adopt.includes('captureLogs("candidate failure (before rollback)")'));
   assert.ok(adopt.includes("health +${elapsed}s"),"health poll progress printed");
+});
+
+test("gated login after re-attestation promotes newer HEAD, never loops", () => {
+  // Live 2026-12-07: attestationSeq 2 absent/schema30/promoted, login
+  // still gated — running 72aff1f predates the instance-binding fix.
+  const gated = "MAINTENANCE_MODE: The engine is gated for a self-update (durable gate set); 'auth.login' is refused";
+  assert.ok(isGatedLoginError(gated));
+  assert.deepEqual(
+    gatedRecoveryDecision({ loginError: gated, headCommit: OTHER, promotedCandidate: COMMIT }),
+    { action: "manual-promote", candidateCommit: OTHER });
+  // HEAD == running candidate: nothing newer to promote; surface, don't loop.
+  const same = gatedRecoveryDecision({ loginError: gated, headCommit: COMMIT, promotedCandidate: COMMIT });
+  assert.equal(same.action, "error");
+  assert.match(same.reason, /pull a newer main/);
+  // Non-gated login failure is not a recovery trigger.
+  assert.equal(gatedRecoveryDecision(
+    { loginError: "invalid credentials", headCommit: OTHER, promotedCandidate: COMMIT }).action, "error");
 });

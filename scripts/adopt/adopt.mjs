@@ -54,7 +54,8 @@ import {
   privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
   sentinelAssessment, sessionFromLogin, sha256Hex, sidecarExecArgs,
   bootstrapComposeEnv, bootstrapUpArgs,
-  decideUpdateRun, isBootstrapWitnessFailure, operationFromStatus, transformCompose, unwrapRpc,
+  decideUpdateRun, gatedRecoveryDecision, isBootstrapWitnessFailure, isGatedLoginError,
+  operationFromStatus, transformCompose, unwrapRpc,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
 
@@ -1512,7 +1513,7 @@ async function cmdUpdateRun(opts) {
     // obtained. The operator terminal + docker exec into the sidecar
     // is the trust boundary here (internal endpoint, explicit ack):
     // complete the promotion attestation, then retry login once.
-    if (!opts.bootstrap || !/MAINTENANCE_MODE|gated for a self-update/.test(e.message)) throw e;
+    if (!opts.bootstrap || !isGatedLoginError(e.message)) throw e;
     console.error(`Login gated (${e.message}); completing bootstrap promotion attestation via sidecar operator endpoint`);
     if (!await confirm(opts, "Complete bootstrap promotion attestation (record promoted + fresh attestation)?"))
       throw new Error("not confirmed");
@@ -1520,7 +1521,34 @@ async function cmdUpdateRun(opts) {
     if (rec.status >= 400 || rec.status === 0)
       throw new Error(`bootstrap-promoted recovery refused: ${rec.body?.error || rec.status} (is the updater image rebuilt with this endpoint? rebuild molecule-updater and recreate it first)`);
     printJson({ bootstrapPromotedRecovery: rec.body });
-    login = await webRpc(webUrl, "auth.login", { username, password });
+    try {
+      login = await webRpc(webUrl, "auth.login", { username, password });
+    } catch (e2) {
+      // Still gated after a valid absent attestation: the RUNNING
+      // engine predates a gate-evaluate fix (live 2026-12-07:
+      // candidate 72aff1f required marker.deploymentId == database
+      // instance_id; attestationSeq 2 could never ungate it, restart
+      // included). No gate-file deletion exists or helps — the exit
+      // is promoting an engine containing the fix. Bootstrap manual
+      // promotion to checkout HEAD (backup, ownership, force-
+      // recreate, health, rollback), then re-attest the terminal
+      // operation on fresh evidence and retry login.
+      if (!isGatedLoginError(e2.message)) throw e2;
+      const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
+      const decision = gatedRecoveryDecision({
+        loginError: e2.message, headCommit: head,
+        promotedCandidate: rec.body.candidateCommit,
+      });
+      if (decision.action !== "manual-promote")
+        throw new Error(`${decision.reason}; engine gate: ${JSON.stringify(rec.body.engineGate ?? null)}`);
+      console.error(`Login still gated after re-attestation (running engine predates the gate fix); bootstrap-promoting checkout HEAD ${head.slice(0, 12)}`);
+      if (!await confirm(opts, `Bootstrap-promote ${head.slice(0, 12)} over gated ${String(rec.body.candidateCommit).slice(0, 12)} (backup, recreate, health-check, rollback on failure)?`))
+        throw new Error("not confirmed");
+      await bootstrapPromote(opts, projectDir, webUrl,
+        { operationId: rec.body.operationId, candidateCommit: head },
+        { container, reattestOnly: true, rollbackOwnership: "engine" });
+      login = await webRpc(webUrl, "auth.login", { username, password });
+    }
   }
   const sessionId = sessionFromLogin(login);
   const me = await webRpc(webUrl, "auth.me", { sessionId });
@@ -1580,7 +1608,8 @@ async function cmdUpdateRun(opts) {
   throw new Error("poll timeout; check updater logs / update.status");
 }
 
-async function bootstrapPromote(opts, projectDir, webUrl, op, { sessionId = null, container = null } = {}) {
+async function bootstrapPromote(opts, projectDir, webUrl, op,
+  { sessionId = null, container = null, reattestOnly = false, rollbackOwnership = "root" } = {}) {
   const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
   if (head !== op.candidateCommit)
     throw new Error(`bootstrap requires checkout at candidate: HEAD ${head} != ${op.candidateCommit}; git pull first`);
@@ -1649,33 +1678,50 @@ async function bootstrapPromote(opts, projectDir, webUrl, op, { sessionId = null
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 5_000));
       const elapsed = Math.round((Date.now() - started) / 1000);
+      let h;
       try {
-        const h = await (await fetch(`${webUrl}/health`)).json();
-        console.log(`health +${elapsed}s ${JSON.stringify(h)}`);
-        if (h.ok && h.engine === "up") {
-          // Health alone is not promotion: without the sidecar
-          // re-attestation the candidate engine is gated-inconsistent
-          // (attestation schema/operation lag) and refuses writes
-          // incl. auth.login. Complete it now, witnessed by the
-          // pre-promotion Admin session.
-          const rec = sidecarPost(container || `${project}-molecule-updater-1`,
-            "/operator/bootstrap-promoted",
-            { acknowledge: true, operationId: op.operationId, candidateCommit: op.candidateCommit, sessionToken: sessionId });
-          if (rec.status >= 400 || rec.status === 0)
-            throw new Error(`bootstrap-promoted attestation refused: ${rec.body?.error || rec.status}`);
-          printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir, attestation: rec.body });
-          return;
-        }
-      } catch (e) { console.log(`health +${elapsed}s unreachable: ${e.cause?.code || e.message}`); }
+        h = await (await fetch(`${webUrl}/health`)).json();
+      } catch (e) {
+        console.log(`health +${elapsed}s unreachable: ${e.cause?.code || e.message}`);
+        continue;
+      }
+      console.log(`health +${elapsed}s ${JSON.stringify(h)}`);
+      if (h.ok && h.engine === "up") {
+        // Health alone is not promotion: without the sidecar
+        // re-attestation the candidate engine is gated-inconsistent
+        // (attestation schema/operation lag) and refuses writes
+        // incl. auth.login. Complete it now, witnessed by the
+        // pre-promotion Admin session. reattestOnly: terminal
+        // operation already promoted, newer engine manually promoted
+        // over it (gated-login recovery); fresh attestation binds
+        // terminal operation + fresh DB evidence. Attestation
+        // refusal is fatal (rollback), never a health retry.
+        const rec = sidecarPost(container || `${project}-molecule-updater-1`,
+          "/operator/bootstrap-promoted",
+          reattestOnly
+            ? { acknowledge: true, operationId: op.operationId, reattestOnly: true }
+            : { acknowledge: true, operationId: op.operationId, candidateCommit: op.candidateCommit, sessionToken: sessionId });
+        if (rec.status >= 400 || rec.status === 0)
+          throw new Error(`bootstrap-promoted attestation refused: ${rec.body?.error || rec.status}`);
+        printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir, attestation: rec.body });
+        return;
+      }
     }
     throw new Error("candidate health timeout");
   } catch (e) {
     captureLogs("candidate failure (before rollback)");
-    console.error(`Bootstrap failed (${e.message}); rolling back to molecule-web:previous, restoring root ownership`);
+    // Rollback ownership must match the PREVIOUS image: pre-adapter
+    // root engine needs root-owned data; an adapter-era previous
+    // (gated-login recovery over a promoted candidate) needs
+    // engine ownership or its entrypoint/engine cannot read data.
+    console.error(`Bootstrap failed (${e.message}); rolling back to molecule-web:previous, restoring ${rollbackOwnership} ownership`);
     run(["docker", "tag", "molecule-web:previous", "molecule-web:current"]);
     if (stopped) run(composeArgv(opts, projectDir, ["stop", APP_SERVICE], { profile: true }), { cwd: projectDir, env: hostComposeEnv() });
     run(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`, "-v", `${project}_molecule-repo:/repo`,
-      "alpine:3.19", "sh", "-c", "chown -R 0:0 /data /repo"]);
+      "-v", `${project}_molecule-updater-rpc:/rpc`, "alpine:3.19", "sh", "-c",
+      rollbackOwnership === "engine"
+        ? "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo && chmod 2770 /repo && chown 10002:10003 /rpc && chmod 2710 /rpc"
+        : "chown -R 0:0 /data /repo"]);
     composeUp("molecule-web:previous");
     throw e;
   }

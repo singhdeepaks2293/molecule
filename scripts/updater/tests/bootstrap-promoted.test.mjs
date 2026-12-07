@@ -21,7 +21,10 @@ function fakeSc({ runningCommit = 'cand123', state = 'verifying' } = {}) {
       authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
       status: async () => ({
         operation: { operationId: 'op1', state: opState, candidateCommit: 'cand123' },
-        deployment: { commit: runningCommit, schemaVersion: 30, instanceId: 'instance-uuid' },
+        deployment: { commit: runningCommit, schemaVersion: 30, instanceId: 'instance-uuid',
+          gate: { decision: opState === 'promoted' ? 'normal' : 'gated-inconsistent',
+            gated: opState !== 'promoted', gatePresent: false,
+            reasons: opState === 'promoted' ? [] : ['database instance_id does not match adoption marker deploymentId'] } },
       }),
       recordOutcome: async (id, outcome, expected) => {
         calls.push(['recordOutcome', id, outcome, expected]);
@@ -53,6 +56,36 @@ test('bootstrapPromoted records promoted + issues fresh absent attestation', asy
   assert.equal(issue.gateState, 'absent');
   assert.equal(issue.dbOperationEvidence.instanceId, 'instance-uuid');
   assert.equal(sc.needsOperator, false);
+  assert.equal(res.engineGate.gated, false);
+  assert.equal(res.engineGate.decision, 'normal');
+});
+
+test('bootstrapPromoted reattestOnly over newer manually-promoted engine', async () => {
+  // Live 2026-12-07: promoted candidate 72aff1f predated the
+  // instance-binding gate fix; attestationSeq 2 left login gated.
+  // Operator manually promotes newer HEAD, then re-attests the
+  // terminal operation on fresh evidence (running commit differs).
+  const { sc, calls } = fakeSc({ runningCommit: 'newer456', state: 'promoted' });
+  const res = await bootstrapPromoted(sc, {
+    acknowledge: true, operationId: 'op1', reattestOnly: true,
+  });
+  assert.equal(res.promoted, true);
+  assert.equal(res.candidateCommit, 'cand123');
+  assert.equal(res.runningCommit, 'newer456');
+  assert.ok(!calls.some((c) => c[0] === 'recordOutcome'), 'terminal outcome not re-recorded');
+  const issue = calls.find((c) => c[0] === 'issue')[1];
+  assert.equal(issue.gateState, 'absent');
+  assert.equal(issue.operationState, 'promoted');
+  // Without reattestOnly the running-commit proof still refuses.
+  const { sc: sc2 } = fakeSc({ runningCommit: 'newer456', state: 'promoted' });
+  await assert.rejects(
+    bootstrapPromoted(sc2, { acknowledge: true, operationId: 'op1' }),
+    /running deployment commit/);
+  // reattestOnly never attests a non-terminal operation.
+  const { sc: sc3 } = fakeSc({ runningCommit: 'newer456', state: 'verifying' });
+  await assert.rejects(
+    bootstrapPromoted(sc3, { acknowledge: true, operationId: 'op1', reattestOnly: true }),
+    /reattestOnly requires a promoted operation/);
 });
 
 test('bootstrapPromoted refuses when running commit is not the candidate', async () => {

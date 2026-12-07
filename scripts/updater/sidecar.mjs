@@ -277,8 +277,19 @@ export async function bootstrapPromoted(sc, body = {}) {
   if (!candidateCommit || op.candidateCommit !== candidateCommit)
     throw new Error(`candidate mismatch: operation candidate ${op.candidateCommit} != ${candidateCommit}`);
   const runningCommit = status.deployment?.commit;
-  if (runningCommit !== candidateCommit)
+  // reattestOnly: the terminal promoted operation is already recorded
+  // and a newer engine image was manually promoted over it (the
+  // running engine predated a gate-evaluate fix, so re-attestation
+  // alone could not ungate it — live 2026-12-07, candidate 72aff1f).
+  // Fresh attestation binds the terminal operation + fresh DB
+  // evidence (schema/instance/latest); running-commit equality is
+  // the one check that cannot hold here, and evaluate() never
+  // required it. Every other proof (gate absent, marker, journal,
+  // terminal evidence below) still applies.
+  if (!body.reattestOnly && runningCommit !== candidateCommit)
     throw new Error(`running deployment commit ${runningCommit} != candidate ${candidateCommit}; refusing to attest a promotion that is not running`);
+  if (body.reattestOnly && op.state !== 'promoted')
+    throw new Error(`reattestOnly requires a promoted operation; operation is ${op.state}`);
   let state = op.state;
   if (state !== 'promoted') {
     if (['rolled_back', 'recovery', 'failed', 'cancelled'].includes(state))
@@ -302,8 +313,21 @@ export async function bootstrapPromoted(sc, body = {}) {
   });
   sc.needsOperator = false;
   if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+  // Report the engine's own gate decision after issuance: a running
+  // engine predating a gate-evaluate fix stays gated-inconsistent
+  // despite a valid absent attestation, and the operator tool must
+  // see the reasons instead of declaring recovery complete.
+  let engineGate = null;
+  try {
+    const after = await sc.engine.status(op.operationId, 'promoted');
+    const gate = after.deployment?.gate;
+    if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
+      gatePresent: gate.gatePresent, reasons: gate.reasons };
+  } catch { /* gate report is diagnostic; attestation already issued */ }
   return { promoted: true, operationId: op.operationId, candidateCommit,
-    attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion };
+    runningCommit: runningCommit ?? null,
+    attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
+    engineGate };
 }
 
 export function statusReport(sc) {

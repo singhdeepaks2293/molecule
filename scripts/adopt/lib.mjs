@@ -1162,6 +1162,27 @@ export function sidecarExecArgs(container, path) {
 export function isBootstrapWitnessFailure(msg) {
   return /engine\.sock|peercred|SO_PEERCRED|auth\.me|nonce|ENOENT|ECONNREFUSED/i.test(String(msg));
 }
+export function isGatedLoginError(msg) {
+  return /MAINTENANCE_MODE|gated for a self-update/.test(String(msg));
+}
+// Gated-login recovery decision (live 2026-12-07): re-attestation
+// alone cannot ungate a running engine that predates a gate-evaluate
+// fix — candidate 72aff1f still required marker.deploymentId ==
+// database instance_id (distinct UUIDs), so attestationSeq 2
+// (gateState absent, schema 30, promoted) left login gated even
+// after restart. The only exit is promoting an engine that contains
+// the fix: bootstrap manual promotion to the checkout HEAD, then
+// re-attest the terminal operation on fresh evidence. If HEAD is
+// the already-running candidate there is nothing newer to promote
+// and recovery must surface the gate reasons instead of looping.
+export function gatedRecoveryDecision({ loginError, headCommit, promotedCandidate }) {
+  if (!isGatedLoginError(loginError)) return { action: "error", reason: String(loginError) };
+  if (!isCommit(headCommit))
+    return { action: "error", reason: `checkout HEAD ${headCommit} is not a full commit; git pull first` };
+  if (headCommit === promotedCandidate)
+    return { action: "error", reason: "login still gated after re-attestation and checkout HEAD is the running candidate; pull a newer main containing the gate fix, then re-run update-run --bootstrap" };
+  return { action: "manual-promote", candidateCommit: headCommit };
+}
 // Bootstrap promotion compose args. MUST force-recreate: retagging
 // molecule-web:current does not change the compose config hash, so
 // plain `stop` + `up -d` restarts the EXISTING container on the OLD

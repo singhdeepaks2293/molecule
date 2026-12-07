@@ -390,5 +390,16 @@ already promoted without re-attesting (sign-in gated), rebuild +
 recreate the updater image, then re-run `update-run --bootstrap`:
 login failure with `MAINTENANCE_MODE` triggers the same operator
 recovery endpoint (acknowledged, internal-only via `docker exec`),
-then login is retried. Subsequent updates use the UI button
-normally.
+then login is retried. If login is **still** gated after a valid
+`gateState: absent` attestation, the running engine predates a
+gate-evaluate fix (live 2026-12-07: candidate `72aff1f` required
+marker `deploymentId` == database `instance_id`, distinct UUIDs;
+attestationSeq 2 + restart could never ungate it — there is no
+gate file to delete, and deleting one would not help). Pull newer
+main, re-run `update-run --bootstrap`, confirm the attestation,
+then confirm bootstrap-promoting checkout HEAD over the gated
+candidate (backup, force-recreate, health poll, rollback to the
+adapter-era previous image with engine ownership restored); the
+terminal operation is re-attested on fresh DB evidence
+(`reattestOnly`) and login retried. Subsequent updates use the UI
+button normally.
