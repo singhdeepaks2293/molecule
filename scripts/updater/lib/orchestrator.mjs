@@ -531,7 +531,8 @@ export class UpdateOrchestrator {
     if (!Number.isSafeInteger(parsed.totalBytes) || parsed.totalBytes < 0) {
       throw new Error(`db size helper returned invalid totalBytes ${parsed.totalBytes}; refusing before build`);
     }
-    const bytes = Math.ceil((parsed.totalBytes * 11) / 10);
+    // Quiesced-copy holds db+wal copy AND backup output on backups vol.
+    const bytes = Math.ceil((parsed.totalBytes * 22) / 10);
     this.journal.observation('backup-size-estimate', {
       operationId, dbBytes: parsed.db, walBytes: parsed['-wal'] ?? 0, backupBytes: bytes,
     });
@@ -1160,6 +1161,28 @@ export class UpdateOrchestrator {
     return verdict;
   }
 
+  // Promotion tail does `git checkout --detach candidate` in /repo;
+  // a dirty checkout there fails AFTER promotion and sets
+  // needsOperator. Prove clean pre-gate instead.
+  async probeRepoClean(operationId) {
+    if (!fs.existsSync(path.join(this.cfg.repoDir, '.git'))) {
+      this.journal.observation('repo-clean-preflight', { operationId, clean: null, note: 'no .git in repo volume; advance tail will surface' });
+      return { clean: null };
+    }
+    const r = await this.runner(
+      ['git', '-c', `safe.directory=${this.cfg.repoDir}`, 'status', '--porcelain'],
+      { cwd: this.cfg.repoDir, timeoutMs: 60000 });
+    if (r.code !== 0) {
+      throw new Error(`/repo preflight: git status failed (${r.code}): ${(r.stderr || r.stdout || '').slice(0, 300)}; refusing before gate`);
+    }
+    const dirty = (r.stdout || '').trim();
+    if (dirty) {
+      throw new Error(`/repo preflight: checkout is dirty, promotion-tail checkout would fail; refusing before gate: ${dirty.slice(0, 300)}`);
+    }
+    this.journal.observation('repo-clean-preflight', { operationId, clean: true });
+    return { clean: true };
+  }
+
   async execute(operationId, op, approval) {
     const cfg = this.cfg;
     const candidateCommit = op.candidateCommit;
@@ -1275,7 +1298,13 @@ export class UpdateOrchestrator {
       // revision label) is reused, not rebuilt: no build means no
       // image-sized disk demand in either preflight.
       phase = 'preflight';
-      await this.setStage(operationId, 'preflight', { tolerantOrder: true });
+      // Engine order is verifying->building->preflight and acceptRun
+      // already claimed building. Do NOT set preflight before the
+      // build (then building is refused and the GUI shows
+      // "Preflight checks" for the whole build — live op13d0).
+      // Disk preflight runs under building; preflight stage is set
+      // post-build below.
+      this.liveLog.setStage('building');
       await this.diskPreflightWithPruneRetry(operationId, {
         currentImageSize: deployed.imageSize, phase: 'pre-build',
         buildRequired: !existing.reuse, backupBytes,
@@ -1283,7 +1312,7 @@ export class UpdateOrchestrator {
 
       // ---- Step 3: clone already done; build candidate -----------
       phase = 'building';
-      await this.setStage(operationId, 'building', { tolerantOrder: true });
+      this.liveLog.setStage('building');
       let candidateImage;
       if (existing.reuse) {
         candidateImageId = existing.imageId;
@@ -1365,6 +1394,7 @@ export class UpdateOrchestrator {
       });
       // /repo tail write proven pre-gate, not discovered in tail.
       this.probeRepoWritable(operationId);
+      await this.probeRepoClean(operationId);
       // Re-probe after the long build: backups drift discovered
       // after gate/stop strands the deployment.
       await this.ensureBackupsWritable(operationId);
@@ -1573,7 +1603,7 @@ export class UpdateOrchestrator {
       if (!finalHealth.passed || finalSchemaFailure) {
         return await this.rollback({
           operationId, op, deployed, candidateImageId, backup,
-          lastHealth, gateObservedUnset: finalHealth.gateObservedUnset,
+          lastHealth, gateObservedUnset,
           reason: `post-recreate health failed: ${finalSchemaFailure || finalHealth.reason}`, envSnapshotImage,
         });
       }
@@ -1626,6 +1656,8 @@ export class UpdateOrchestrator {
       if (repoAdvance && !repoAdvance.ok) {
         tailErrors.push({ step: 'advance-repo', error: repoAdvance.error || 'repo advance failed' });
         this.liveLog.push(`repo volume advance failed: ${repoAdvance.error}`);
+      } else if (repoAdvance && repoAdvance.groupWritable === false) {
+        tailErrors.push({ step: 'advance-repo-group-writable', error: repoAdvance.groupWritableError || '.git not group-writable; next engine fetch may EACCES' });
       }
       const postUngate = await tail('post-ungate-health', async () => {
         const deadline = new Date(this.clock().getTime() +
@@ -1635,7 +1667,7 @@ export class UpdateOrchestrator {
             startedAt: promotedContainer.State?.StartedAt || null, requireCommit: true });
       });
       const postUngateHealth = {
-        passed: !!postUngate?.passed,
+        passed: !!postUngate?.passed && postUngate?.report?.gated === false,
         gatePresent: this.gate.gatePresent(),
         ...(postUngate?.passed ? {} : { reason: postUngate?.reason || 'post-ungate health not verified' }),
       };
@@ -1651,7 +1683,7 @@ export class UpdateOrchestrator {
         // the promoted release is unverified/unhealthy ungated.
         this.needsOperator = true;
       }
-      if (tailErrors.length) this.needsOperator = true;
+      if (tailErrors.length) { this.needsOperator = true; this.needsOperatorCause = `promotion tail degraded: ${tailErrors.map((t) => t.step).join(', ')}`; }
       this.journal.observation('final-steady-state', {
         operationId, currentImageId: candidateImageId, previousImageId: deployed.imageId,
         graceDeadline: new Date(finalAt.getTime() + 5 * 60 * 1000).toISOString(),
@@ -1672,7 +1704,7 @@ export class UpdateOrchestrator {
       // re-enter rollback/recovery against a terminal operation.
       const terminal = this.terminalJournalOutcome(operationId);
       if (terminal) {
-        this.needsOperator = this.gate.gatePresent();
+        this.needsOperator = true; this.needsOperatorCause = `terminal ${terminal.outcome} but post-terminal step failed: ${e.message}; attestation/gate reconcile required`;
         this.journal.observation('terminal-gate-reconcile-required', {
           operationId, outcome: terminal.outcome, phase, error: e.message,
           gatePresent: this.gate.gatePresent(),
@@ -2341,7 +2373,7 @@ export class UpdateOrchestrator {
       this.journal.observation('final-steady-state', {
         operationId, currentImageId: candidateImageId, previousImageId: deployedImageId,
         resumed: true, tailErrors,
-        postUngateHealth: { passed: !!postUngate?.passed, gatePresent: this.gate.gatePresent() },
+        postUngateHealth: { passed: !!postUngate?.passed && postUngate?.report?.gated === false, gatePresent: this.gate.gatePresent() },
       });
     }
     if (tailErrors.length) {

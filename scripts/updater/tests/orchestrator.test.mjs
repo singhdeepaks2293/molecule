@@ -185,7 +185,7 @@ class FakeEngine {
         { name: 'gate', passed: false, detail: 'gated-inconsistent: attestation lags database' },
         { name: 'version', passed: true, detail: 'ok' }] };
     }
-    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? this.candidateSchema : 28,
+    return { passed: true, gated: false, schemaVersion: expectedCommit === CANDIDATE ? this.candidateSchema : 28,
       commit: expectedCommit, layers: [] };
   }
   async recordOutcome(opId, outcome) {
@@ -976,12 +976,12 @@ test('disk backup sizing via helper db-size; backups need includes backup bytes'
   fs.writeFileSync(path.join(s.cfg.dataDir, 'molecule.db'), Buffer.alloc(5000));
   fs.writeFileSync(path.join(s.cfg.dataDir, 'molecule.db-wal'), Buffer.alloc(1000));
   s.docker.dbBytes = 5000; s.docker.walBytes = 1000;
-  assert.equal(await s.orchestrator.estimateBackupBytes('op1'), 6600);
+  assert.equal(await s.orchestrator.estimateBackupBytes('op1'), 13200);
   s.orchestrator.diskPreflight({
-    currentImageSize: 0, phase: 'test', buildRequired: false, backupBytes: 6600,
+    currentImageSize: 0, phase: 'test', buildRequired: false, backupBytes: 13200,
   });
   const rec = s.journal.last((r) => r.action === 'disk-preflight' && r.phase === 'test');
-  assert.equal(rec.checks.find((c) => c.fs === 'backups').need, 1024 + 6600);
+  assert.equal(rec.checks.find((c) => c.fs === 'backups').need, 1024 + 13200);
 });
 
 test('retention: expired not breach, run-refused blocks, prune skips aliased + continues', async () => {

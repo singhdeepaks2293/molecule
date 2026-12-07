@@ -368,6 +368,12 @@ test('/repo preflight: writable passes, missing repo refuses, truthful groupWrit
   assert.equal(adv.ok, true);
   assert.equal(adv.groupWritable, true);
   assert.equal(adv.groupWritableBasis, 'already-group-writable');
+
+  // Dirty /repo refused pre-gate (tail checkout would fail post-promotion).
+  orch.runner = async () => ({ code: 0, stdout: ' M src/main.rs\n' });
+  await assert.rejects(() => orch.probeRepoClean('op1'), /checkout is dirty.*refusing before gate/);
+  orch.runner = async () => ({ code: 0, stdout: '' });
+  assert.deepEqual(await orch.probeRepoClean('op1'), { clean: true });
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
