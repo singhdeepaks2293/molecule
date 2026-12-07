@@ -3442,6 +3442,16 @@ export interface WorkflowDefinitionStep {
   params: Record<string, unknown>;
   maxAttempts: number;
   actionVersion?: string;
+  condition?: Record<string, unknown> | null;
+  then?: WorkflowDefinitionStep[];
+  else?: WorkflowDefinitionStep[];
+  items?: unknown;
+  count?: number;
+  body?: WorkflowDefinitionStep[];
+  branches?: Array<{ key: string; steps: WorkflowDefinitionStep[] }>;
+  failFast?: boolean;
+  name?: string;
+  value?: unknown;
 }
 
 /** One workflow definition (latest version per id from

@@ -1,0 +1,1033 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button } from "../components/primitives";
+import { Dialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { useToast } from "../lib/toast";
+import { navigate } from "../lib/router";
+import { formatDateTime } from "../lib/itsm";
+import {
+  PERM_WORKFLOW_MANAGE,
+  PERM_WORKFLOW_READ,
+  PERM_WORKFLOW_SIGNAL,
+  actionCapabilityNote,
+  actionTypeLabel,
+  instanceStatusLabel,
+  isNeverActionType,
+  neverListReason,
+  stepStatusLabel,
+} from "../lib/step14";
+import {
+  STUDIO_TEMPLATES,
+  childLists,
+  cloneSteps,
+  countSteps,
+  findStep,
+  isControlType,
+  layoutGraph,
+  newStep,
+  schemaFields,
+  simulate,
+  uniqueKey,
+  validateDraft,
+  walkSteps,
+  type SimTraceEntry,
+  type StudioStep,
+} from "../lib/studio";
+import type {
+  GenericApproval,
+  WorkflowCatalog,
+  WorkflowDefinition,
+  WorkflowInstance,
+  WorkflowInstanceDetail,
+} from "../../shared/ipc";
+import type { EventSchemaEntry } from "../lib/step5";
+import "../styles/studio.css";
+
+/**
+ * Automation Studio — top-level workspace (Builder / Approvals /
+ * Runs), rebuilt to the unified POC. One canonical draft drives the
+ * visual canvas, step builder and definition JSON. The Rust engine
+ * owns catalogue, validation, execution, approvals and audit; this
+ * page only authors and observes through existing RPCs. Simulation
+ * is local and honest: no RPC, device, ticket or audit record.
+ */
+
+export type StudioView = "builder" | "approvals" | "runs";
+type EditorTab = "visual" | "steps" | "definition";
+
+interface Draft {
+  id: string;
+  name: string;
+  triggerEventType: string;
+  conditionText: string;
+  steps: StudioStep[];
+  compensation: StudioStep[];
+  isNew: boolean;
+  version: number | null;
+  enabled: boolean;
+}
+
+const emptyDraft = (): Draft => ({
+  id: "",
+  name: "Untitled workflow",
+  triggerEventType: "",
+  conditionText: "",
+  steps: [],
+  compensation: [],
+  isNew: true,
+  version: null,
+  enabled: false,
+});
+
+function draftFromDefinition(def: WorkflowDefinition): Draft {
+  return {
+    id: def.id,
+    name: def.name,
+    triggerEventType: def.triggerEventType,
+    conditionText: def.condition ? JSON.stringify(def.condition, null, 2) : "",
+    steps: cloneSteps(def.steps),
+    compensation: cloneSteps(def.compensation),
+    isNew: false,
+    version: def.version,
+    enabled: def.enabled,
+  };
+}
+
+function parseObject(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const t = text.trim();
+  if (!t) return { ok: true, value: {} };
+  try {
+    const v: unknown = JSON.parse(t);
+    if (!v || typeof v !== "object" || Array.isArray(v)) return { ok: false, error: "must be a JSON object" };
+    return { ok: true, value: v as Record<string, unknown> };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "invalid JSON" };
+  }
+}
+
+export function AutomationStudioPage({ view }: { view: StudioView }) {
+  const { notify } = useToast();
+  const canRead = isDesignPreview || hasPermission(PERM_WORKFLOW_READ);
+  const canManage = isDesignPreview || hasPermission(PERM_WORKFLOW_MANAGE);
+  const canSignal = isDesignPreview || hasPermission(PERM_WORKFLOW_SIGNAL);
+
+  const [definitions, setDefinitions] = useState<WorkflowDefinition[]>([]);
+  const [catalogue, setCatalogue] = useState<WorkflowCatalog | null>(null);
+  const [schemas, setSchemas] = useState<EventSchemaEntry[]>([]);
+  const [instances, setInstances] = useState<WorkflowInstance[]>([]);
+  const [approvals, setApprovals] = useState<GenericApproval[]>([]);
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [dirty, setDirty] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [tab, setTab] = useState<EditorTab>("visual");
+  const [zoom, setZoom] = useState(1);
+  const [offsets, setOffsets] = useState<Record<string, { x: number; y: number }>>({});
+  const [busy, setBusy] = useState(false);
+  const [showJson, setShowJson] = useState(false);
+  const [showVersions, setShowVersions] = useState(false);
+  const [versions, setVersions] = useState<WorkflowDefinition["versions"]>(undefined);
+  const [defJsonText, setDefJsonText] = useState("");
+  const [simInput, setSimInput] = useState("{}");
+  const [simTrace, setSimTrace] = useState<SimTraceEntry[] | null>(null);
+  const [showSim, setShowSim] = useState(false);
+  const [paletteSearch, setPaletteSearch] = useState("");
+  const [runDetail, setRunDetail] = useState<WorkflowInstanceDetail | null>(null);
+  const [startInput, setStartInput] = useState("{}");
+  const [delegation, setDelegation] = useState({ executor: "", changeId: "", expiresAt: "" });
+  const [signalName, setSignalName] = useState("");
+  const [approvalReason, setApprovalReason] = useState("");
+  const dragRef = useRef<{ key: string; dx: number; dy: number } | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const [defs, cat, inst] = await Promise.all([
+      getApi().listWorkflowDefinitions(),
+      getApi().getWorkflowCatalog(),
+      getApi().listWorkflowInstances({ limit: 100 }),
+    ]);
+    setLoading(false);
+    if (!defs.ok) { setError(defs.error.message); return; }
+    setDefinitions(defs.data);
+    if (cat.ok) setCatalogue(cat.data);
+    if (inst.ok) setInstances(inst.data);
+    void getApi().listEventSchemas().then((r) => { if (r.ok) setSchemas(r.data); }).catch(() => undefined);
+    void getApi().listGenericApprovals({})
+      .then((r) => {
+        if (r.ok) setApprovals(r.data);
+        else setApprovalsError(r.error.message);
+      })
+      .catch((e: unknown) => setApprovalsError(e instanceof Error ? e.message : "approvals unavailable"));
+  }, []);
+
+  useEffect(() => { if (canRead) void load(); }, [canRead, load]);
+
+  const issues = useMemo(
+    () => validateDraft(draft, catalogue, draft.isNew),
+    [draft, catalogue],
+  );
+  const errors = issues.filter((i) => i.level === "error");
+  const selectedLoc = selectedKey ? findStep(draft.steps, selectedKey) ?? findStep(draft.compensation, selectedKey) : null;
+  const waiting = instances.filter((i) => i.status === "waiting");
+  const pendingApprovals = approvals.filter((a) => a.state === "pending");
+
+  const mutate = (fn: (d: Draft) => Draft) => {
+    setDraft((d) => fn(JSON.parse(JSON.stringify(d)) as Draft));
+    setDirty(true);
+    setSimTrace(null);
+  };
+
+  const openDefinition = async (id: string, version?: number) => {
+    const res = await getApi().getWorkflowDefinition(id, version);
+    if (!res.ok) { notify("error", res.error.message); return; }
+    setDraft(draftFromDefinition(res.data));
+    setVersions(res.data.versions);
+    setDirty(false);
+    setOffsets({});
+    setSelectedKey(res.data.steps[0]?.key ?? null);
+    setSimTrace(null);
+  };
+
+  const loadTemplate = (key: string) => {
+    const t = STUDIO_TEMPLATES.find((x) => x.key === key);
+    if (!t) return;
+    const made = t.make();
+    // Pin catalogue action versions where the catalogue is loaded.
+    const pin = (steps: StudioStep[]) => walkSteps(steps, (l) => {
+      const a = catalogue?.actions.find((x) => x.type === l.step.type);
+      if (a) l.step.actionVersion = a.version;
+    });
+    pin(made.steps); pin(made.compensation);
+    setDraft({
+      id: made.id, name: made.name, triggerEventType: made.triggerEventType,
+      conditionText: "", steps: made.steps, compensation: made.compensation,
+      isNew: !definitions.some((d) => d.id === made.id), version: null, enabled: false,
+    });
+    setSimInput(JSON.stringify(made.sampleInput, null, 2));
+    setDirty(true);
+    setOffsets({});
+    setSelectedKey(made.steps[0]?.key ?? null);
+    notify("success", `Template "${t.name}" loaded as a draft — save to create a version.`);
+  };
+
+  const addStep = (type: string) => {
+    if (isNeverActionType(type, catalogue)) return;
+    mutate((d) => {
+      const step = newStep(type, [...d.steps, ...d.compensation], catalogue);
+      const loc = selectedKey ? findStep(d.steps, selectedKey) : null;
+      const children = loc ? childLists(loc.step) : [];
+      if (loc && children.length > 0) {
+        // Add into the selected container's first branch.
+        const target = children[0].list;
+        if (loc.step.type === "control.condition") loc.step.then = [...(loc.step.then ?? []), step];
+        else if (loc.step.type === "control.loop") loc.step.body = [...(loc.step.body ?? []), step];
+        else if (loc.step.type === "control.parallel" && loc.step.branches?.[0]) loc.step.branches[0].steps = [...target, step];
+      } else if (loc) {
+        loc.list.splice(loc.index + 1, 0, step);
+      } else {
+        d.steps.push(step);
+      }
+      setSelectedKey(step.key);
+      return d;
+    });
+  };
+
+  const save = async (publish: boolean) => {
+    if (errors.length > 0) { notify("error", `Fix ${errors.length} validation error(s) first.`); return; }
+    const cond = parseObject(draft.conditionText);
+    if (!cond.ok) { notify("error", `Trigger condition: ${cond.error}`); return; }
+    setBusy(true);
+    const payload = {
+      name: draft.name.trim(),
+      trigger: {
+        eventType: draft.triggerEventType.trim(),
+        condition: draft.conditionText.trim() ? cond.value : null,
+      },
+      steps: draft.steps,
+      compensation: draft.compensation,
+    };
+    const res = draft.isNew
+      ? await getApi().createWorkflowDefinition({ id: draft.id.trim(), ...payload })
+      : await getApi().updateWorkflowDefinition({ id: draft.id, ...payload });
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
+    let saved = res.data;
+    if (publish && !saved.enabled) {
+      const en = await getApi().enableWorkflowDefinition(saved.id);
+      if (en.ok) saved = en.data;
+      else notify("error", en.error.message);
+    }
+    setBusy(false);
+    setDraft(draftFromDefinition(saved));
+    setDirty(false);
+    setDefinitions((prev) => {
+      const rest = prev.filter((d) => d.id !== saved.id);
+      return [...rest, saved].sort((a, b) => a.id.localeCompare(b.id));
+    });
+    notify("success", publish
+      ? `"${saved.id}" published (v${saved.version}, enabled).`
+      : `"${saved.id}" saved as version ${saved.version}.`);
+    void load();
+  };
+
+  const runSimulation = () => {
+    const input = parseObject(simInput);
+    if (!input.ok) { notify("error", `Sample input: ${input.error}`); return; }
+    setSimTrace(simulate(draft.steps, input.value, catalogue));
+    setShowSim(true);
+  };
+
+  const startRun = async () => {
+    if (draft.isNew) { notify("error", "Save the definition before starting a run."); return; }
+    const input = parseObject(startInput);
+    if (!input.ok) { notify("error", `Input: ${input.error}`); return; }
+    const filled = delegation.executor || delegation.changeId || delegation.expiresAt;
+    if (filled && !(delegation.executor && delegation.changeId && delegation.expiresAt)) {
+      notify("error", "Delegation needs executor, changeId and expiresAt.");
+      return;
+    }
+    setBusy(true);
+    const res = await getApi().startWorkflow({
+      definitionId: draft.id,
+      ...(startInput.trim() !== "{}" ? { input: input.value } : {}),
+      ...(filled ? { delegation } : {}),
+    });
+    setBusy(false);
+    if (!res.ok) { notify("error", res.error.message); return; }
+    notify("success", `Run ${res.data.id.slice(0, 8)}… started (${res.data.status}).`);
+    await load();
+    navigate("/app/studio/runs");
+  };
+
+  if (!canRead) {
+    return (
+      <EmptyState
+        title="No workflow permission"
+        description="Automation Studio needs workflow:read. Your role holds no workflow permission — this is a permission state, not an empty studio."
+      />
+    );
+  }
+  if (loading) return <LoadingState label="Loading Automation Studio…" />;
+  if (error) return <ErrorState title="Could not load Automation Studio" description={error} onRetry={() => void load()} />;
+
+  const simStatus = new Map((simTrace ?? []).map((t) => [t.key, t.status]));
+  const graphNodes = layoutGraph(draft.steps);
+  const graphHeight = Math.max(360, graphNodes.length * 118 + 60);
+  const graphWidth = Math.max(640, ...graphNodes.map((n) => n.x + (offsets[n.loc.step.key]?.x ?? 0) + 280));
+
+  const paletteGroups = new Map<string, NonNullable<WorkflowCatalog["actions"]>>();
+  for (const a of catalogue?.actions ?? []) {
+    if (paletteSearch && !`${a.type} ${a.displayName}`.toLowerCase().includes(paletteSearch.toLowerCase())) continue;
+    const list = paletteGroups.get(a.category) ?? [];
+    list.push(a);
+    paletteGroups.set(a.category, list);
+  }
+
+  return (
+    <div className="studio">
+      <header className="studio-topbar">
+        <div>
+          <strong>Automation Studio</strong>
+          <span className="studio-crumb"> {draft.name}{draft.version ? ` · v${draft.version}` : " · draft"}{dirty ? " · unsaved" : ""}</span>
+        </div>
+        <div className="studio-top-actions">
+          <Button variant="ghost" onClick={() => notify(errors.length ? "error" : "success", errors.length ? `${errors.length} error(s), ${issues.length - errors.length} warning(s)` : "Draft is valid (engine re-validates at save).")}>Validate</Button>
+          <Button variant="ghost" onClick={() => setShowJson(true)}>View JSON</Button>
+          <Button variant="ghost" onClick={() => { if (!draft.isNew) void openDefinition(draft.id).then(() => setShowVersions(true)); }} disabled={draft.isNew}>Versions</Button>
+          <Button onClick={runSimulation}>Run simulation</Button>
+        </div>
+      </header>
+
+      <div className="studio-workspace">
+        <aside className="studio-sidebar">
+          <div className="studio-side-title">Studio</div>
+          <button type="button" className={`studio-navitem${view === "builder" ? " active" : ""}`} onClick={() => navigate("/app/studio")}>Builder</button>
+          <button type="button" className={`studio-navitem${view === "approvals" ? " active" : ""}`} onClick={() => navigate("/app/studio/approvals")}>
+            Approvals {(waiting.length + pendingApprovals.length) > 0 ? <span className="studio-count">{waiting.length + pendingApprovals.length}</span> : null}
+          </button>
+          <button type="button" className={`studio-navitem${view === "runs" ? " active" : ""}`} onClick={() => navigate("/app/studio/runs")}>Runs</button>
+
+          <div className="studio-divider" />
+          <div className="studio-side-title">Definitions</div>
+          <select
+            aria-label="Open definition"
+            className="studio-select"
+            value={draft.isNew ? "" : draft.id}
+            onChange={(e) => { if (e.target.value) void openDefinition(e.target.value); }}
+          >
+            <option value="">— open definition —</option>
+            {definitions.map((d) => (
+              <option key={d.id} value={d.id}>{d.id} · v{d.version}{d.enabled ? "" : " (disabled)"}</option>
+            ))}
+          </select>
+          <button type="button" className="studio-navitem" onClick={() => { setDraft(emptyDraft()); setDirty(false); setSelectedKey(null); }}>+ New workflow</button>
+
+          <div className="studio-divider" />
+          <div className="studio-side-title">Starter templates</div>
+          {STUDIO_TEMPLATES.map((t) => (
+            <button key={t.key} type="button" className="studio-template" onClick={() => loadTemplate(t.key)}>
+              <strong>{t.name}</strong>
+              <span>{t.desc}</span>
+            </button>
+          ))}
+
+          <div className="studio-divider" />
+          <div className="studio-side-title">Action catalogue</div>
+          <p className="studio-sub">One catalogue drives palette, property forms and validation. Locked = NEVER list; greyed = permission your role lacks or unsupported.</p>
+          <input
+            className="studio-search"
+            placeholder="Search actions…"
+            value={paletteSearch}
+            onChange={(e) => setPaletteSearch(e.target.value)}
+            aria-label="Search actions"
+          />
+          <div className="studio-palette-group">Control</div>
+          {(catalogue?.controlSteps ?? []).filter((c) => isControlType(c.type)).map((c) => (
+            <button key={c.type} type="button" className="studio-palette-item" disabled={!canManage} onClick={() => addStep(c.type)} title={c.description}>
+              <span>{c.displayName}</span><code>{c.type}</code>
+            </button>
+          ))}
+          {[...paletteGroups.entries()].sort().map(([cat, actions]) => (
+            <div key={cat}>
+              <div className="studio-palette-group">{cat}</div>
+              {actions.map((a) => {
+                const lacking = a.requiredPermissions.filter((p) => !isDesignPreview && !hasPermission(p));
+                const greyed = lacking.length > 0 || !a.supported;
+                return (
+                  <button
+                    key={a.type}
+                    type="button"
+                    className={`studio-palette-item${greyed ? " greyed" : ""}`}
+                    disabled={!canManage}
+                    onClick={() => addStep(a.type)}
+                    title={`${a.description}${a.supportNote ? ` — ${a.supportNote}` : ""}${lacking.length ? ` — needs ${lacking.join(", ")}` : ""}`}
+                  >
+                    <span>{a.displayName}</span>
+                    <code>{a.type}</code>
+                    {a.requiredPermissions.map((p) => <span key={p} className="studio-perm">{p}</span>)}
+                    {!a.supported ? <span className="studio-perm">unsupported</span> : null}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+          <div className="studio-palette-group">NEVER list</div>
+          {(catalogue?.neverList ?? []).map((n) => (
+            <button key={n.type} type="button" className="studio-palette-item locked" disabled title={n.reason}>
+              <span>Locked</span><code>{n.type}</code>
+            </button>
+          ))}
+          {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}
+        </aside>
+        <main className="studio-main">
+          {view === "builder" ? (
+            <>
+              <div className="studio-heading">
+                <div>
+                  <h1>{draft.name}</h1>
+                  <div className="studio-sub">
+                    <code>{draft.id || "new-definition"}</code> · trigger <code>{draft.triggerEventType || "—"}</code>
+                    {draft.version ? ` · v${draft.version}` : ""}
+                  </div>
+                </div>
+                <div className="studio-heading-right">
+                  <Badge tone={draft.enabled ? "ok" : "muted"}>{draft.enabled ? "Published" : "Draft"}</Badge>
+                  <Button variant="ghost" disabled={!canManage || busy} onClick={() => void save(false)}>Save version</Button>
+                  <Button variant="primary" disabled={!canManage || busy} onClick={() => void save(true)}>Publish</Button>
+                </div>
+              </div>
+              {!canManage ? <p className="studio-banner">Read-only: authoring needs workflow:manage (Admin). You can inspect, validate and simulate.</p> : null}
+              {waiting.filter((i) => i.definitionId === draft.id).map((i) => (
+                <div key={i.id} className="studio-waitbar">
+                  <span>Run <code>{i.id.slice(0, 8)}…</code> is waiting at step <code>{i.currentStep ?? "—"}</code>.</span>
+                  <Button variant="ghost" onClick={() => navigate("/app/studio/approvals")}>Open approvals</Button>
+                </div>
+              ))}
+              <div className="studio-tabs" role="tablist">
+                {(["visual", "steps", "definition"] as EditorTab[]).map((t) => (
+                  <button key={t} type="button" role="tab" aria-selected={tab === t}
+                    className={`studio-tab${tab === t ? " active" : ""}`}
+                    onClick={() => {
+                      setTab(t);
+                      if (t === "definition") setDefJsonText(JSON.stringify({ id: draft.id, name: draft.name, triggerEventType: draft.triggerEventType, steps: draft.steps, compensation: draft.compensation }, null, 2));
+                    }}>
+                    {t === "visual" ? "Visual builder" : t === "steps" ? "Step builder" : "Definition"}
+                  </button>
+                ))}
+              </div>
+              {issues.length > 0 ? (
+                <ul className="studio-issues">
+                  {issues.map((i, k) => (
+                    <li key={k} className={i.level}>
+                      {i.stepKey ? <button type="button" className="link-button" onClick={() => setSelectedKey(i.stepKey!)}>{i.message}</button> : i.message}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              {tab === "visual" ? (
+                <div className="studio-canvas-wrap">
+                  <div className="studio-canvas-toolbar">
+                    <span>VISUAL CANVAS</span>
+                    <Button variant="ghost" onClick={() => setOffsets({})}>Auto arrange</Button>
+                    <span style={{ flex: 1 }} />
+                    <Button variant="ghost" onClick={() => setZoom((z) => Math.max(0.5, z - 0.1))} aria-label="Zoom out">−</Button>
+                    <span>{Math.round(zoom * 100)}%</span>
+                    <Button variant="ghost" onClick={() => setZoom((z) => Math.min(1.6, z + 0.1))} aria-label="Zoom in">+</Button>
+                  </div>
+                  <div className="studio-graph" style={{ height: graphHeight }}>
+                    <div style={{ transform: `scale(${zoom})`, transformOrigin: "0 0", width: graphWidth, height: graphHeight, position: "relative" }}>
+                      <svg className="studio-edges" width={graphWidth} height={graphHeight}>
+                        {graphNodes.map((n, i) => {
+                          const pos = (m: typeof n) => ({
+                            x: m.x + (offsets[m.loc.step.key]?.x ?? 0),
+                            y: m.y + (offsets[m.loc.step.key]?.y ?? 0),
+                          });
+                          const p = pos(n);
+                          const parent = n.loc.parentKey ? graphNodes.find((g) => g.loc.step.key === n.loc.parentKey) : null;
+                          const prev = i > 0 ? graphNodes[i - 1] : null;
+                          const from = parent ?? prev;
+                          if (!from) return null;
+                          const f = pos(from);
+                          return (
+                            <g key={n.loc.step.key}>
+                              <path d={`M ${f.x + 110} ${f.y + 84} C ${f.x + 110} ${f.y + 108}, ${p.x + 110} ${p.y - 24}, ${p.x + 110} ${p.y}`} className="studio-edge" />
+                              {n.loc.branchLabel ? (
+                                <text x={(f.x + p.x) / 2 + 116} y={(f.y + p.y) / 2 + 44} className="studio-edge-label">{n.loc.branchLabel}</text>
+                              ) : null}
+                            </g>
+                          );
+                        })}
+                      </svg>
+                      {graphNodes.map((n) => {
+                        const s = n.loc.step;
+                        const off = offsets[s.key] ?? { x: 0, y: 0 };
+                        const status = simStatus.get(s.key);
+                        return (
+                          <div
+                            key={s.key}
+                            className={`studio-node${selectedKey === s.key ? " selected" : ""}${status ? ` sim-${status}` : ""}${isControlType(s.type) ? " control" : ""}`}
+                            style={{ left: n.x + off.x, top: n.y + off.y }}
+                            onClick={() => setSelectedKey(s.key)}
+                            onPointerDown={(e) => {
+                              dragRef.current = { key: s.key, dx: e.clientX / zoom - off.x, dy: e.clientY / zoom - off.y };
+                              (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+                            }}
+                            onPointerMove={(e) => {
+                              const d = dragRef.current;
+                              if (!d || d.key !== s.key) return;
+                              setOffsets((prev) => ({ ...prev, [s.key]: { x: e.clientX / zoom - d.dx, y: e.clientY / zoom - d.dy } }));
+                            }}
+                            onPointerUp={() => { dragRef.current = null; }}
+                          >
+                            <span className="studio-port in" />
+                            <div className="studio-node-head">
+                              <strong>{actionTypeLabel(s.type, catalogue)}</strong>
+                              <span className={`studio-dot${status ? ` ${status}` : ""}`} />
+                            </div>
+                            <code>{s.key}</code>
+                            <div className="studio-node-type">{s.type}</div>
+                            <div className="studio-sub">{n.loc.path}{n.loc.branchLabel ? ` · ${n.loc.branchLabel}` : ""}</div>
+                            <span className="studio-port out" />
+                          </div>
+                        );
+                      })}
+                      {graphNodes.length === 0 ? (
+                        <div className="studio-canvas-empty">Add steps from the action catalogue, or load a starter template.</div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {tab === "steps" ? (
+                <div className="studio-step-view">
+                  <StepList steps={draft.steps} catalogue={catalogue} selectedKey={selectedKey}
+                    onSelect={setSelectedKey} canManage={canManage}
+                    onMutate={(fn) => mutate((d) => { fn(d.steps); return d; })} />
+                  <h3>Compensation</h3>
+                  <StepList steps={draft.compensation} catalogue={catalogue} selectedKey={selectedKey}
+                    onSelect={setSelectedKey} canManage={canManage}
+                    onMutate={(fn) => mutate((d) => { fn(d.compensation); return d; })} />
+                </div>
+              ) : null}
+
+              {tab === "definition" ? (
+                <div className="studio-definition">
+                  <textarea rows={24} value={defJsonText} onChange={(e) => setDefJsonText(e.target.value)} aria-label="Definition JSON" />
+                  <div className="studio-row">
+                    <Button disabled={!canManage} onClick={() => {
+                      const parsed = parseObject(defJsonText);
+                      if (!parsed.ok) { notify("error", parsed.error); return; }
+                      const v = parsed.value as Partial<Draft>;
+                      if (!Array.isArray(v.steps)) { notify("error", "steps must be an array"); return; }
+                      mutate((d) => ({
+                        ...d,
+                        id: typeof v.id === "string" && d.isNew ? v.id : d.id,
+                        name: typeof v.name === "string" ? v.name : d.name,
+                        triggerEventType: typeof v.triggerEventType === "string" ? v.triggerEventType : d.triggerEventType,
+                        steps: v.steps as StudioStep[],
+                        compensation: Array.isArray(v.compensation) ? (v.compensation as StudioStep[]) : d.compensation,
+                      }));
+                      notify("success", "Definition JSON applied to draft.");
+                    }}>Apply JSON to draft</Button>
+                    <span className="studio-sub">Engine validates the canonical molecule-flow/1 definition at save.</span>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {view === "approvals" ? (
+            <section className="studio-page">
+              <h1>Approvals queue</h1>
+              <p className="studio-sub">A workflow can wait for approval, but deciding is on the NEVER list — a workflow can never approve itself. Waiting runs are signalled by a human; generic approvals are decided here through the engine.</p>
+              <h2>Waiting runs ({waiting.length})</h2>
+              {waiting.length === 0 ? <p className="studio-sub">No runs are waiting.</p> : waiting.map((i) => (
+                <div key={i.id} className="studio-card">
+                  <strong><code>{i.id.slice(0, 8)}…</code></strong> · {i.definitionId} v{i.definitionVersion} · step <code>{i.currentStep ?? "—"}</code>
+                  <div className="studio-sub">Started by {i.startedBy} · {formatDateTime(i.createdAt)} · trigger <code>{i.triggerEventId}</code></div>
+                  <div className="studio-row">
+                    <input placeholder="signal name (e.g. change-decision)" value={signalName} onChange={(e) => setSignalName(e.target.value)} aria-label="Signal name" />
+                    <Button disabled={!canSignal || !signalName.trim()} onClick={async () => {
+                      const res = await getApi().signalWorkflow({ instanceId: i.id, name: signalName.trim() });
+                      if (!res.ok) notify("error", res.error.message);
+                      else { notify("success", `Signal delivered; run is ${res.data.status}.`); void load(); }
+                    }}>Deliver signal</Button>
+                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
+                      const res = await getApi().cancelWorkflow({ instanceId: i.id, reason: "cancelled from Automation Studio approvals" });
+                      if (!res.ok) notify("error", res.error.message);
+                      else { notify("success", "Run cancelled."); void load(); }
+                    }}>Cancel run</Button>
+                  </div>
+                </div>
+              ))}
+              <h2>Generic approvals ({pendingApprovals.length} pending)</h2>
+              {approvalsError ? <p className="studio-sub">Generic approvals unavailable: {approvalsError}</p> : null}
+              {pendingApprovals.length === 0 && !approvalsError ? <p className="studio-sub">No pending generic approvals.</p> : null}
+              {pendingApprovals.map((a) => (
+                <div key={a.id} className="studio-card">
+                  <strong>{a.recordType} {a.recordNumber ?? a.recordId}</strong> · {a.policyType} · step {a.currentStep}
+                  <div className="studio-sub">Requested by {a.requestedBy} · {formatDateTime(a.requestedAt)}{a.expiresAt ? ` · expires ${formatDateTime(a.expiresAt)}` : ""}</div>
+                  <div className="studio-row">
+                    <input placeholder="decision reason (required)" value={approvalReason} onChange={(e) => setApprovalReason(e.target.value)} aria-label="Decision reason" />
+                    {(["approve", "reject"] as const).map((decision) => (
+                      <Button key={decision} variant={decision === "approve" ? "primary" : "ghost"} disabled={!approvalReason.trim()}
+                        onClick={async () => {
+                          const res = await getApi().decideGenericApproval({ approvalId: a.id, decision, reason: approvalReason.trim() });
+                          if (!res.ok) notify("error", res.error.message);
+                          else { notify("success", `Approval ${decision}d.`); setApprovalReason(""); void load(); }
+                        }}>{decision === "approve" ? "Approve" : "Reject"}</Button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </section>
+          ) : null}
+
+          {view === "runs" ? (
+            <section className="studio-page">
+              <h1>Runs</h1>
+              <p className="studio-sub">Real engine instances. Start the open definition, or inspect a run's steps, timers and signals.</p>
+              <div className="studio-card">
+                <strong>Start run — {draft.id || "no definition open"}</strong>
+                <label className="studio-field"><span>Input (JSON)</span>
+                  <textarea rows={3} value={startInput} onChange={(e) => setStartInput(e.target.value)} />
+                </label>
+                <div className="studio-row">
+                  <input placeholder="delegation executor" value={delegation.executor} onChange={(e) => setDelegation({ ...delegation, executor: e.target.value })} aria-label="Delegation executor" />
+                  <input placeholder="delegation change id" value={delegation.changeId} onChange={(e) => setDelegation({ ...delegation, changeId: e.target.value })} aria-label="Delegation change id" />
+                  <input placeholder="expiresAt RFC3339" value={delegation.expiresAt} onChange={(e) => setDelegation({ ...delegation, expiresAt: e.target.value })} aria-label="Delegation expiry" />
+                  <Button variant="primary" disabled={!canManage || busy || draft.isNew} onClick={() => void startRun()}>Start run</Button>
+                </div>
+                <p className="studio-sub">Relay steps run only under a human delegation for one change until expiry; absent/mismatched/expired delegation fails closed.</p>
+              </div>
+              <table className="studio-table">
+                <thead><tr><th>Run</th><th>Workflow</th><th>Started</th><th>By</th><th>Result</th><th /></tr></thead>
+                <tbody>
+                  {instances.map((i) => (
+                    <tr key={i.id} className={runDetail?.id === i.id ? "selected" : ""}>
+                      <td><code>{i.id.slice(0, 8)}…</code></td>
+                      <td>{i.definitionId} v{i.definitionVersion}</td>
+                      <td>{formatDateTime(i.createdAt)}</td>
+                      <td>{i.startedBy}</td>
+                      <td><Badge tone={i.status === "completed" ? "ok" : i.status === "failed" || i.status === "cancelled" ? "danger" : "muted"}>{instanceStatusLabel(i.status)}</Badge></td>
+                      <td><Button variant="ghost" onClick={async () => {
+                        const res = await getApi().describeWorkflow(i.id);
+                        if (!res.ok) notify("error", res.error.message);
+                        else setRunDetail(res.data);
+                      }}>Inspect</Button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {instances.length === 0 ? <p className="studio-sub">No runs yet.</p> : null}
+              {runDetail ? (
+                <div className="studio-card">
+                  <strong>Run <code>{runDetail.id}</code></strong> · {instanceStatusLabel(runDetail.status)} · current step <code>{runDetail.currentStep ?? "—"}</code>
+                  <div className="studio-row">
+                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
+                      const res = await getApi().advanceWorkflow(runDetail.id);
+                      if (!res.ok) notify("error", res.error.message);
+                      else { notify("success", `Advanced; run is ${res.data.status}.`); void load(); }
+                    }}>Advance</Button>
+                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
+                      const res = await getApi().cancelWorkflow({ instanceId: runDetail.id, reason: "cancelled from Automation Studio runs" });
+                      if (!res.ok) notify("error", res.error.message);
+                      else { notify("success", "Run cancelled."); void load(); }
+                    }}>Cancel</Button>
+                  </div>
+                  <h3>Steps</h3>
+                  <ol className="studio-trace">
+                    {runDetail.steps.map((s) => (
+                      <li key={s.id}>
+                        <code>{s.stepKey}</code> — {stepStatusLabel(s.status)} · attempt {s.attempt}/{s.maxAttempts}
+                        {s.errorCode ? <> · <code>{s.errorCode}</code></> : null}
+                        {s.outputRef ? <> · output <code>{s.outputRef}</code></> : null}
+                        {s.status === "state-check" && canManage ? (
+                          <> {(["completed", "failed", "retry"] as const).map((outcome) => (
+                            <Button key={outcome} variant="ghost" onClick={async () => {
+                              const res = await getApi().checkWorkflowStep({ instanceId: runDetail.id, stepKey: s.stepKey, outcome });
+                              if (!res.ok) notify("error", res.error.message);
+                              else { notify("success", `Step checked: ${outcome}.`); void load(); }
+                            }}>{outcome}</Button>
+                          ))}</>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ol>
+                  <h3>Timers / signals</h3>
+                  <p className="studio-sub">
+                    {runDetail.timers.length ? runDetail.timers.map((t) => `${t.purpose} @ ${formatDateTime(t.fireAt)}${t.fired ? " (fired)" : ""}`).join(" · ") : "No timers."}
+                    {" — "}
+                    {runDetail.signals.length ? runDetail.signals.map((s) => `${s.name}${s.consumed ? " (consumed)" : ""}`).join(" · ") : "No signals."}
+                  </p>
+                  <details><summary>Run state</summary><pre className="studio-json">{JSON.stringify(runDetail.state, null, 2)}</pre></details>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+        </main>
+
+        <aside className="studio-inspector">
+          <div className="studio-side-title">Properties</div>
+          {selectedLoc ? (
+            <Inspector
+              step={selectedLoc.step}
+              catalogue={catalogue}
+              canManage={canManage}
+              onChange={(patch) => mutate((d) => {
+                const loc = findStep(d.steps, selectedLoc.step.key) ?? findStep(d.compensation, selectedLoc.step.key);
+                if (loc) Object.assign(loc.step, patch);
+                return d;
+              })}
+              onRename={(key) => { setSelectedKey(key); }}
+              onDelete={() => mutate((d) => {
+                const loc = findStep(d.steps, selectedLoc.step.key) ?? findStep(d.compensation, selectedLoc.step.key);
+                if (loc) loc.list.splice(loc.index, 1);
+                setSelectedKey(null);
+                return d;
+              })}
+              onMove={(dir) => mutate((d) => {
+                const loc = findStep(d.steps, selectedLoc.step.key) ?? findStep(d.compensation, selectedLoc.step.key);
+                if (loc) {
+                  const j = loc.index + dir;
+                  if (j >= 0 && j < loc.list.length) {
+                    const [item] = loc.list.splice(loc.index, 1);
+                    loc.list.splice(j, 0, item);
+                  }
+                }
+                return d;
+              })}
+            />
+          ) : <p className="studio-sub">Select a step on the canvas or in the step builder.</p>}
+          <div className="studio-divider" />
+          <div className="studio-side-title">Workflow</div>
+          <label className="studio-field"><span>Definition id</span>
+            <input value={draft.id} disabled={!draft.isNew || !canManage}
+              onChange={(e) => mutate((d) => ({ ...d, id: e.target.value }))} />
+          </label>
+          <label className="studio-field"><span>Name (rename)</span>
+            <input value={draft.name} disabled={!canManage}
+              onChange={(e) => mutate((d) => ({ ...d, name: e.target.value }))} />
+          </label>
+          <label className="studio-field"><span>Trigger event type</span>
+            {schemas.length > 0 ? (
+              <select value={draft.triggerEventType} disabled={!canManage}
+                onChange={(e) => mutate((d) => ({ ...d, triggerEventType: e.target.value }))}>
+                <option value="">— select trigger —</option>
+                {schemas.map((s) => <option key={s.eventType} value={s.eventType}>{s.eventType}</option>)}
+              </select>
+            ) : (
+              <input value={draft.triggerEventType} disabled={!canManage}
+                onChange={(e) => mutate((d) => ({ ...d, triggerEventType: e.target.value }))} />
+            )}
+          </label>
+          <label className="studio-field"><span>Trigger condition (JSON, optional)</span>
+            <textarea rows={3} value={draft.conditionText} disabled={!canManage}
+              onChange={(e) => mutate((d) => ({ ...d, conditionText: e.target.value }))} />
+          </label>
+          <dl className="studio-kv">
+            <dt>Status</dt><dd>{draft.enabled ? "Published (enabled)" : "Draft / disabled"}</dd>
+            <dt>Version</dt><dd>{draft.version ? `v${draft.version}` : "unsaved"}</dd>
+            <dt>Steps</dt><dd>{countSteps(draft.steps)}</dd>
+          </dl>
+          {draft.enabled && canManage ? (
+            <Button variant="ghost" onClick={async () => {
+              const res = await getApi().disableWorkflowDefinition(draft.id);
+              if (!res.ok) notify("error", res.error.message);
+              else { setDraft(draftFromDefinition(res.data)); notify("success", "Definition disabled."); void load(); }
+            }}>Disable (unpublish)</Button>
+          ) : null}
+        </aside>
+
+      </div>
+      <footer className="studio-statusbar">
+        <span>{errors.length ? `${errors.length} validation error(s)` : "Valid draft"}</span>
+        <span>{countSteps(draft.steps)} step(s) · {countSteps(draft.compensation)} compensation</span>
+        <span>{waiting.length} waiting run(s) · {pendingApprovals.length} pending approval(s)</span>
+        <span className="studio-status-right">Molecule Automation Studio · molecule-flow/1{catalogue ? ` · catalogue v${catalogue.catalogueVersion}` : ""}</span>
+      </footer>
+      {showJson ? (
+        <Dialog title="Definition JSON" onClose={() => setShowJson(false)} size="large">
+          <pre className="studio-json">{JSON.stringify({ format: "molecule-flow/1", id: draft.id, name: draft.name, trigger: { eventType: draft.triggerEventType }, steps: draft.steps, compensation: draft.compensation }, null, 2)}</pre>
+        </Dialog>
+      ) : null}
+      {showVersions ? (
+        <Dialog title={`Versions — ${draft.id}`} onClose={() => setShowVersions(false)}>
+          {(versions ?? []).length === 0 ? <p>No version history returned.</p> : (
+            <ul className="studio-version-list">
+              {(versions ?? []).map((v) => (
+                <li key={v.version}>
+                  v{v.version} · schema v{v.schemaVersion} · {v.createdBy} · {formatDateTime(v.createdAt)}{v.enabled ? "" : " · disabled"}{" "}
+                  <Button variant="ghost" onClick={() => { setShowVersions(false); void openDefinition(draft.id, v.version); }}>Load</Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="studio-sub">Loading an old version puts it in the draft; saving mints a new version — history is never mutated.</p>
+        </Dialog>
+      ) : null}
+      {showSim ? (
+        <Dialog title="Simulation (local only)" onClose={() => setShowSim(false)} size="large">
+          <p className="studio-sub">No device is contacted, no ticket created, no evidence or audit record written. Catalogue actions are traced, not executed.</p>
+          <label className="studio-field"><span>Sample input (JSON)</span>
+            <textarea rows={5} value={simInput} onChange={(e) => setSimInput(e.target.value)} />
+          </label>
+          <Button onClick={runSimulation}>Re-run simulation</Button>
+          <ol className="studio-trace">
+            {(simTrace ?? []).map((t, i) => (
+              <li key={i} className={`studio-trace-${t.status}`}>
+                <code>{t.path}</code> <strong>{t.key}</strong> <code>{t.type}</code> — {t.status}: {t.detail}
+              </li>
+            ))}
+          </ol>
+        </Dialog>
+      ) : null}
+    </div>
+  );
+}
+
+function StepList({
+  steps, catalogue, selectedKey, onSelect, canManage, onMutate,
+}: {
+  steps: StudioStep[];
+  catalogue: WorkflowCatalog | null;
+  selectedKey: string | null;
+  onSelect: (key: string) => void;
+  canManage: boolean;
+  onMutate: (fn: (steps: StudioStep[]) => void) => void;
+}) {
+  const rows: Array<{ step: StudioStep; path: string; depth: number; branch: string | null }> = [];
+  walkSteps(steps, (l) => rows.push({ step: l.step, path: l.path, depth: l.depth, branch: l.branchLabel }));
+  if (rows.length === 0) return <p className="studio-sub">No steps yet — add from the catalogue.</p>;
+  return (
+    <ol className="studio-step-list">
+      {rows.map(({ step, path, depth, branch }) => (
+        <li key={step.key} style={{ marginLeft: depth * 28 }}
+          className={`studio-step-row${selectedKey === step.key ? " selected" : ""}`}>
+          <button type="button" className="studio-step-main" onClick={() => onSelect(step.key)}>
+            <code>{path}</code>
+            <strong>{actionTypeLabel(step.type, catalogue)}</strong>
+            <code>{step.key}</code>
+            <span className="studio-sub">{step.type}{branch ? ` · ${branch}` : ""}</span>
+          </button>
+          {canManage ? (
+            <span className="studio-step-actions">
+              <button type="button" aria-label="Move up" onClick={() => onMutate((root) => {
+                const loc = findStep(root, step.key);
+                if (loc && loc.index > 0) { const [x] = loc.list.splice(loc.index, 1); loc.list.splice(loc.index - 1, 0, x); }
+              })}>↑</button>
+              <button type="button" aria-label="Move down" onClick={() => onMutate((root) => {
+                const loc = findStep(root, step.key);
+                if (loc && loc.index < loc.list.length - 1) { const [x] = loc.list.splice(loc.index, 1); loc.list.splice(loc.index + 1, 0, x); }
+              })}>↓</button>
+              <button type="button" aria-label="Delete step" onClick={() => onMutate((root) => {
+                const loc = findStep(root, step.key);
+                if (loc) loc.list.splice(loc.index, 1);
+              })}>✕</button>
+            </span>
+          ) : null}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function Inspector({
+  step, catalogue, canManage, onChange, onRename, onDelete, onMove,
+}: {
+  step: StudioStep;
+  catalogue: WorkflowCatalog | null;
+  canManage: boolean;
+  onChange: (patch: Partial<StudioStep>) => void;
+  onRename: (key: string) => void;
+  onDelete: () => void;
+  onMove: (dir: -1 | 1) => void;
+}) {
+  const action = catalogue?.actions.find((a) => a.type === step.type) ?? null;
+  const fields = schemaFields(action);
+  const note = actionCapabilityNote(step.type, catalogue);
+  const never = neverListReason(step.type, catalogue);
+  const setParam = (name: string, value: unknown) =>
+    onChange({ params: { ...(step.params ?? {}), [name]: value } });
+
+  return (
+    <div className="studio-inspector-body">
+      <strong>{actionTypeLabel(step.type, catalogue)}</strong>
+      <div className="studio-sub"><code>{step.type}</code>{step.actionVersion ? ` · action v${step.actionVersion}` : ""}</div>
+      {action?.description ? <p className="studio-sub">{action.description}</p> : null}
+      {note ? <p className="studio-banner">{note}</p> : null}
+      {never ? <p className="studio-banner">NEVER list: {never}</p> : null}
+      {action && action.requiredPermissions.length > 0 ? (
+        <p className="studio-sub">Requires: {action.requiredPermissions.join(", ")}{action.requiresDelegation ? " · delegation" : ""}</p>
+      ) : null}
+
+      <label className="studio-field"><span>Step key</span>
+        <input value={step.key} disabled={!canManage}
+          onChange={(e) => { onChange({ key: e.target.value }); onRename(e.target.value); }} />
+      </label>
+      <label className="studio-field"><span>Max attempts (1–10)</span>
+        <input type="number" min={1} max={10} value={step.maxAttempts} disabled={!canManage}
+          onChange={(e) => onChange({ maxAttempts: Number(e.target.value) })} />
+      </label>
+
+      {step.type === "control.condition" ? (
+        <>
+          <label className="studio-field"><span>Condition field</span>
+            <input value={String((step.condition as Record<string, unknown> | null)?.field ?? "")} disabled={!canManage}
+              onChange={(e) => onChange({ condition: { ...(step.condition ?? {}), field: e.target.value } })} />
+          </label>
+          <label className="studio-field"><span>Operator</span>
+            <select value={String((step.condition as Record<string, unknown> | null)?.op ?? "is_true")} disabled={!canManage}
+              onChange={(e) => onChange({ condition: { ...(step.condition ?? {}), op: e.target.value } })}>
+              {(catalogue?.expressionOperators.map((o) => o.symbol) ?? ["==", "!=", "is_true", "is_false", "exists", "missing"]).map((op) => (
+                <option key={op} value={op}>{op}</option>
+              ))}
+            </select>
+          </label>
+          <label className="studio-field"><span>Condition value (JSON or text)</span>
+            <input value={JSON.stringify((step.condition as Record<string, unknown> | null)?.value ?? "")} disabled={!canManage}
+              onChange={(e) => {
+                let v: unknown = e.target.value;
+                try { v = JSON.parse(e.target.value); } catch { /* keep text */ }
+                onChange({ condition: { ...(step.condition ?? {}), value: v } });
+              }} />
+          </label>
+          <p className="studio-sub">Then: {(step.then ?? []).length} step(s) · Else: {(step.else ?? []).length} step(s). Select this node, then click a catalogue action to add into “then”.</p>
+        </>
+      ) : null}
+      {step.type === "control.loop" ? (
+        <>
+          <label className="studio-field"><span>Items expression</span>
+            <input value={typeof step.items === "string" ? step.items : JSON.stringify(step.items ?? "")} disabled={!canManage}
+              onChange={(e) => onChange({ items: e.target.value, count: undefined })} />
+          </label>
+          <label className="studio-field"><span>Or repeat count</span>
+            <input type="number" min={0} value={step.count ?? ""} disabled={!canManage}
+              onChange={(e) => onChange({ count: e.target.value === "" ? undefined : Number(e.target.value), items: e.target.value === "" ? step.items : undefined })} />
+          </label>
+          <p className="studio-sub">Body: {(step.body ?? []).length} step(s). Select this node, then click a catalogue action to add into the body.</p>
+        </>
+      ) : null}
+      {step.type === "control.parallel" ? (
+        <>
+          <label className="studio-field studio-check"><span>Fail fast</span>
+            <input type="checkbox" checked={step.failFast !== false} disabled={!canManage}
+              onChange={(e) => onChange({ failFast: e.target.checked })} />
+          </label>
+          <p className="studio-sub">Branches: {(step.branches ?? []).map((b) => `${b.key} (${b.steps.length})`).join(" · ")}</p>
+          <Button variant="ghost" disabled={!canManage} onClick={() => {
+            const branches = [...(step.branches ?? [])];
+            branches.push({ key: `branch-${branches.length + 1}`, steps: [] });
+            onChange({ branches });
+          }}>Add branch</Button>
+        </>
+      ) : null}
+      {step.type === "control.set_variable" ? (
+        <>
+          <label className="studio-field"><span>Variable name</span>
+            <input value={String(step.params?.name ?? "")} disabled={!canManage}
+              onChange={(e) => setParam("name", e.target.value)} />
+          </label>
+          <label className="studio-field"><span>Value</span>
+            <input value={typeof step.params?.value === "string" ? step.params.value : JSON.stringify(step.params?.value ?? "")} disabled={!canManage}
+              onChange={(e) => setParam("value", e.target.value)} />
+          </label>
+        </>
+      ) : null}
+
+      {!isControlType(step.type) ? (
+        <>
+          {fields.map((f) => (
+            <label key={f.name} className="studio-field">
+              <span>{f.name}{f.required ? " *" : ""}</span>
+              {f.kind === "select" ? (
+                <select value={String(step.params?.[f.name] ?? "")} disabled={!canManage}
+                  onChange={(e) => setParam(f.name, e.target.value)}>
+                  <option value="">—</option>
+                  {(f.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
+                </select>
+              ) : f.kind === "boolean" ? (
+                <input type="checkbox" checked={step.params?.[f.name] === true} disabled={!canManage}
+                  onChange={(e) => setParam(f.name, e.target.checked)} />
+              ) : f.kind === "json" ? (
+                <textarea rows={3} disabled={!canManage}
+                  value={JSON.stringify(step.params?.[f.name] ?? null, null, 2)}
+                  onChange={(e) => {
+                    try { setParam(f.name, JSON.parse(e.target.value)); } catch { /* keep editing */ }
+                  }} />
+              ) : (
+                <input type={f.kind === "number" ? "number" : "text"} disabled={!canManage}
+                  value={String(step.params?.[f.name] ?? "")}
+                  onChange={(e) => setParam(f.name, f.kind === "number" ? Number(e.target.value) : e.target.value)} />
+              )}
+              {f.description ? <span className="studio-sub">{f.description}</span> : null}
+            </label>
+          ))}
+          <label className="studio-field"><span>Params (JSON, advanced)</span>
+            <textarea rows={4} disabled={!canManage}
+              value={JSON.stringify(step.params ?? {}, null, 2)}
+              onChange={(e) => {
+                const parsed = parseObject(e.target.value);
+                if (parsed.ok) onChange({ params: parsed.value });
+              }} />
+          </label>
+          <p className="studio-sub">Params resolve $input.&lt;path&gt; and {"{{…}}"} expressions at run time. Secret references use $secretRef — values never enter the definition.</p>
+        </>
+      ) : null}
+
+      {canManage ? (
+        <div className="studio-row">
+          <Button variant="ghost" onClick={() => onMove(-1)}>Move up</Button>
+          <Button variant="ghost" onClick={() => onMove(1)}>Move down</Button>
+          <Button variant="ghost" onClick={onDelete}>Delete step</Button>
+        </div>
+      ) : null}
+      <span hidden>{uniqueKey([], step.key)}</span>
+    </div>
+  );
+}

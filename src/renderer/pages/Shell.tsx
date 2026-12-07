@@ -73,6 +73,29 @@ const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    title: "Automation Studio",
+    items: [
+      {
+        path: "/app/studio",
+        label: "Builder",
+        icon: "flow",
+        permission: "workflow:read",
+      },
+      {
+        path: "/app/studio/approvals",
+        label: "Approvals",
+        icon: "checkCircle",
+        permission: "workflow:read",
+      },
+      {
+        path: "/app/studio/runs",
+        label: "Runs",
+        icon: "play",
+        permission: "workflow:read",
+      },
+    ],
+  },
+  {
     title: "ITSM",
     items: [
       { path: "/app/incidents", label: "Incidents", icon: "flag" },
@@ -91,18 +114,6 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/events", label: "Event Stream", icon: "activity" },
       { path: "/app/eca-rules", label: "Automation Rules", icon: "bolt" },
       { path: "/app/integrations", label: "Integrations", icon: "link" },
-      {
-        path: "/app/workflows",
-        label: "Workflows",
-        icon: "flow",
-        permission: "workflow:read",
-      },
-      {
-        path: "/app/workflow-instances",
-        label: "Workflow Instances",
-        icon: "play",
-        permission: "workflow:read",
-      },
       {
         path: "/app/relay",
         label: "Relay",

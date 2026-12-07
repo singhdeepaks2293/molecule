@@ -1,0 +1,80 @@
+// Studio model tests: compile lib/studio.ts (+deps) to /tmp, then assert.
+import { execSync } from "node:child_process";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const out = mkdtempSync(join(tmpdir(), "studio-test-"));
+execSync(
+  `./node_modules/.bin/tsc src/renderer/lib/studio.ts --outDir ${out} --module nodenext --target es2022 --moduleResolution nodenext --skipLibCheck`,
+  { stdio: "pipe" },
+);
+const studio = await import(join(out, "renderer/lib/studio.js"));
+
+const catalogue = {
+  format: "molecule-flow/1", catalogueVersion: 4, notes: [],
+  actions: [{
+    type: "notification.send", version: "1", versions: ["1"], displayName: "Send notification",
+    category: "notification", description: "", inputSchema: { type: "object", required: ["to"], properties: { to: { type: "array" } } },
+    outputSchema: {}, requiredPermissions: [], requiresDelegation: false, supported: true,
+    supportNote: null, simulation: { supported: true, note: "" },
+  }],
+  neverList: [{ type: "secrets.read", reason: "never" }],
+  controlSteps: [], triggerTypes: [], expressionOperators: [], relayCapabilities: [],
+};
+
+test("templates use real actions and validate clean-ish", () => {
+  for (const t of studio.STUDIO_TEMPLATES) {
+    const made = t.make();
+    assert.ok(made.steps.length > 0, t.key);
+    const issues = studio.validateDraft({ ...made, compensation: made.compensation }, null, true);
+    assert.equal(issues.filter((i) => i.level === "error").length, 0, `${t.key}: ${JSON.stringify(issues)}`);
+  }
+});
+
+test("nested walk/find/count with branch labels", () => {
+  const made = studio.STUDIO_TEMPLATES[0].make();
+  assert.equal(studio.countSteps(made.steps), 5);
+  const loc = studio.findStep(made.steps, "notify-ok");
+  assert.equal(loc.branchLabel, "else");
+  assert.equal(loc.depth, 1);
+});
+
+test("validation refuses NEVER and duplicate keys", () => {
+  const issues = studio.validateDraft({
+    id: "x", name: "x", triggerEventType: "itsm.incident.created",
+    steps: [
+      { key: "a", type: "secrets.read", params: {}, maxAttempts: 1 },
+      { key: "a", type: "notification.send", params: {}, maxAttempts: 1 },
+    ],
+    compensation: [],
+  }, catalogue, true);
+  assert.ok(issues.some((i) => i.message.includes("NEVER")));
+  assert.ok(issues.some((i) => i.message.includes("duplicate")));
+  assert.ok(issues.some((i) => i.message.includes('"to" is required')));
+});
+
+test("simulation traces branch taken, skips other, honest labels", () => {
+  const made = studio.STUDIO_TEMPLATES[0].make();
+  const trace = studio.simulate(made.steps, made.sampleInput, catalogue);
+  const byKey = Object.fromEntries(trace.map((t) => [t.key, t.status]));
+  assert.equal(byKey["notify-oncall"], "simulated");
+  assert.equal(byKey["notify-ok"], "skipped");
+  assert.ok(trace.every((t) => !/executed|delivered/i.test(t.detail)));
+});
+
+test("simulation loop + set_variable + wait", () => {
+  const made = studio.STUDIO_TEMPLATES[1].make();
+  const trace = studio.simulate(made.steps, made.sampleInput, catalogue);
+  assert.equal(trace.filter((t) => t.key === "mark-device").length, 2);
+  const change = studio.STUDIO_TEMPLATES[2].make();
+  const t2 = studio.simulate(change.steps, change.sampleInput, null);
+  assert.equal(t2.find((t) => t.key === "wait-decision").status, "waiting");
+});
+
+test("schema fields from catalogue inputSchema", () => {
+  const fields = studio.schemaFields(catalogue.actions[0]);
+  assert.deepEqual(fields.map((f) => [f.name, f.kind, f.required]), [["to", "json", true]]);
+});

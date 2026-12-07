@@ -64,8 +64,7 @@ import { OutboxPage } from "./pages/Outbox";
 import { EventsPage } from "./pages/Events";
 import { IntegrationsPage } from "./pages/Integrations";
 import { EcaRulesPage } from "./pages/EcaRules";
-import { WorkflowsPage } from "./pages/Workflows";
-import { WorkflowInstancesPage } from "./pages/WorkflowInstances";
+import { AutomationStudioPage } from "./pages/AutomationStudio";
 import { RelayPage } from "./pages/Relay";
 import { ChecksPage } from "./pages/Checks";
 import { TextFsmTemplatesPage } from "./pages/TextFsmTemplates";
@@ -138,8 +137,12 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/events": () => <EventsPage />,
   "/app/integrations": () => <IntegrationsPage />,
   "/app/eca-rules": () => <EcaRulesPage />,
-  "/app/workflows": () => <WorkflowsPage />,
-  "/app/workflow-instances": () => <WorkflowInstancesPage />,
+  "/app/studio": () => <AutomationStudioPage view="builder" />,
+  "/app/studio/approvals": () => <AutomationStudioPage view="approvals" />,
+  "/app/studio/runs": () => <AutomationStudioPage view="runs" />,
+  // Legacy paths land in the Studio (nav lives under Automation Studio).
+  "/app/workflows": () => <AutomationStudioPage view="builder" />,
+  "/app/workflow-instances": () => <AutomationStudioPage view="runs" />,
   "/app/relay": () => <RelayPage />,
   "/app/checks": () => <ChecksPage />,
   "/app/textfsm-templates": () => <TextFsmTemplatesPage />,
