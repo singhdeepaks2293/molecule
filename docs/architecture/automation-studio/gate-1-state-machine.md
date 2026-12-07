@@ -1,5 +1,29 @@
 # Gate 1 — State Machines
 
+> **Gate 1 Revision 11 (R11) — deadline revalidation, ConnectNamedPipe
+> lifecycle, cross-platform table correction, 2026-12-07 (issue #28).**
+> ChatGPT R10 review: AGREE WITH CHANGES, unconditional AGREE promised
+> after three fixes; Qwen R10 review: AGREE. R11 makes exactly those
+> fixes in doc A §7.1 (summaries in docs B–E aligned): (1) the 5 s
+> deadline is revalidated at EVERY completion — immediate `ReadFile`
+> completion consumes its returned byte count directly,
+> `GetOverlappedResult` is used only for operations that were pending,
+> and any completion observed after the deadline is discarded as
+> `TOKEN_READ_TIMEOUT`, never accepted late; tests cover immediate
+> completion after the deadline and a pending operation signalled after
+> it. (2) The `ConnectNamedPipe` lifecycle for both named pipes is
+> specified: main opens both client ends after spawn before writing
+> anything; the engine confirms both connections (overlapped
+> `ConnectNamedPipe`, `ERROR_IO_PENDING` waited inside the same
+> deadline, `ERROR_PIPE_CONNECTED` as already-connected completion)
+> before its first read, with the same cancellation/grace/timeout
+> contract. (3) The stale cross-platform table's Windows column now
+> says named pipe (`CreateNamedPipeW`, `FILE_FLAG_OVERLAPPED`), not
+> anonymous pipe / `CreatePipe`. OD approvals unchanged. Windows
+> remains contract-only, not compiled or run; no Windows verification
+> claimed. R11 is documentation only; closure of #28 follows the
+> reviewers' agreement on this R11 text. Base: R10 `5d085f4`.
+
 > **Gate 1 Revision 10 (R10) — Windows overlapped-I/O cancellation,
 > 2026-12-07 (issue #28).** ChatGPT R9 review: AGREE WITH CHANGES — one
 > TOCTOU remained: an atomic-flag check does not prevent a synchronous
@@ -679,7 +703,8 @@ are process-local, inheritance is opt-in per handle, and none of the
 POSIX fd numbering (fd 3) applies. Main creates dedicated named pipes `FILE_FLAG_OVERLAPPED`
 (R10; `CreatePipe` cannot request overlapped operation), random
 per-launch names, current-user DACL, inheritable server/read ends;
-client/write ends opened non-inheritable after spawn; the child's
+client/write ends opened non-inheritable after spawn, both before
+anything is written (R11); the child's
 stdout/stderr handles ARE the write ends of the parent's
 stdout/stderr pipes and MUST be inherited, per-handle table in doc A
 §7.1 step 2); creates the
@@ -698,7 +723,12 @@ verifies EOF within the bounded policy (R7: whole sequence 5 s; R8: the
 one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`; the read
 is overlapped I/O on `FILE_FLAG_OVERLAPPED` named pipes with
 targeted `CancelIoEx` and completion wait — R10, synchronous reader
-thread withdrawn; the bootstrap
+thread withdrawn; R11: both connections confirmed via overlapped
+`ConnectNamedPipe` before the first read inside the same deadline,
+deadline revalidated at every completion, immediate completion
+consumes its byte count directly (`GetOverlappedResult`
+pending-only), late completion discarded `TOKEN_READ_TIMEOUT`; the
+bootstrap
 parser must not consume NDJSON bytes, R8),
 closes the handle immediately after reading (before any spawn or RPC),
 spawns relay workers with inheritance disabled for the token handle,

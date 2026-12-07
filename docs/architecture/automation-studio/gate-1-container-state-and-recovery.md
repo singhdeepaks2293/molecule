@@ -1,5 +1,29 @@
 # Gate 1 — Container-State and Recovery Contract
 
+> **Gate 1 Revision 11 (R11) — deadline revalidation, ConnectNamedPipe
+> lifecycle, cross-platform table correction, 2026-12-07 (issue #28).**
+> ChatGPT R10 review: AGREE WITH CHANGES, unconditional AGREE promised
+> after three fixes; Qwen R10 review: AGREE. R11 makes exactly those
+> fixes in doc A §7.1 (summaries in docs B–E aligned): (1) the 5 s
+> deadline is revalidated at EVERY completion — immediate `ReadFile`
+> completion consumes its returned byte count directly,
+> `GetOverlappedResult` is used only for operations that were pending,
+> and any completion observed after the deadline is discarded as
+> `TOKEN_READ_TIMEOUT`, never accepted late; tests cover immediate
+> completion after the deadline and a pending operation signalled after
+> it. (2) The `ConnectNamedPipe` lifecycle for both named pipes is
+> specified: main opens both client ends after spawn before writing
+> anything; the engine confirms both connections (overlapped
+> `ConnectNamedPipe`, `ERROR_IO_PENDING` waited inside the same
+> deadline, `ERROR_PIPE_CONNECTED` as already-connected completion)
+> before its first read, with the same cancellation/grace/timeout
+> contract. (3) The stale cross-platform table's Windows column now
+> says named pipe (`CreateNamedPipeW`, `FILE_FLAG_OVERLAPPED`), not
+> anonymous pipe / `CreatePipe`. OD approvals unchanged. Windows
+> remains contract-only, not compiled or run; no Windows verification
+> claimed. R11 is documentation only; closure of #28 follows the
+> reviewers' agreement on this R11 text. Base: R10 `5d085f4`.
+
 > **Gate 1 Revision 10 (R10) — Windows overlapped-I/O cancellation,
 > 2026-12-07 (issue #28).** ChatGPT R9 review: AGREE WITH CHANGES — one
 > TOCTOU remained: an atomic-flag check does not prevent a synchronous
@@ -1807,14 +1831,24 @@ security guarantees through native Windows mechanisms:
    therefore uses overlapped reads for the life of the process (a
    synchronous `ReadFile` on an overlapped handle is not used).
    Stdout/stderr pipes remain ordinary anonymous pipes. After spawn
-   (step 2), main opens each client end with `CreateFileW(name,
+   (step 2), main opens BOTH client ends — stdin pipe first, then
+   token pipe — with `CreateFileW(name,
    GENERIC_WRITE, 0, NULL /* not inheritable */, OPEN_EXISTING,
-   FILE_ATTRIBUTE_NORMAL, NULL)`; the client handles (`hWrite` for
-   the token pipe, the stdin writer) are never inheritable and never
-   listed. If a client open fails — including because another
-   process connected first and the single instance is busy — main
-   aborts startup and writes nothing: the token is never written to
-   a pipe whose client end main did not itself open. [Superseded
+   FILE_ATTRIBUTE_NORMAL, NULL)`, and writes NOTHING (no `HANDLE:`
+   line, no token) until both opens have succeeded; the client
+   handles (`hWrite` for the token pipe, the stdin writer) are never
+   inheritable and never listed. If a client open fails — including
+   because another process connected first and the single instance
+   is busy — main aborts startup and writes nothing: the token is
+   never written to a pipe whose client end main did not itself
+   open. Main does NOT call `ConnectNamedPipe`: after both client
+   opens succeed it closes its own server-end copies (step 9; the
+   engine's inherited copies keep both instances alive) and holds
+   only the client ends; confirming the connections is the engine's job,
+   on its inherited server ends, before its first read (step 4,
+   R11). A client that connects before the engine calls
+   `ConnectNamedPipe` is the normal case here, not an error — see
+   `ERROR_PIPE_CONNECTED` in step 4. [Superseded
    R6–R9: `CreatePipe` creation and `SetHandleInformation(hWrite,
    HANDLE_FLAG_INHERIT, 0)` flag-clearing — there is no inheritable
    write handle to clear in R10; the write end is opened
@@ -1920,18 +1954,78 @@ security guarantees through native Windows mechanisms:
    thread issues every read itself as overlapped I/O on handles
    created `FILE_FLAG_OVERLAPPED` (step 1: token pipe `hRead` and
    stdin `hStdInput`), so every outstanding read is individually
-   addressable for cancellation:
+   addressable for cancellation. **Connection confirmation first
+   (R11):** before its first read on either pipe, the engine
+   confirms BOTH named-pipe connections, stdin pipe first, then
+   token pipe, inside the same single 5 s deadline (the deadline
+   starts when the handshake starts, before connection
+   confirmation; connection time is handshake time, never extra).
+   For each pipe the engine issues overlapped
+   `ConnectNamedPipe(server_handle, &overlapped)` with its own
+   fresh manual-reset event and heap-pinned `OVERLAPPED` (same
+   ownership rule as (a): not freed until completion is observed):
+   `TRUE` is immediate confirmed connection, and
+   `FALSE` + `ERROR_PIPE_CONNECTED` means main's client end
+   connected before the call — that too IS confirmed connection,
+   an already-completed operation: no wait, and in neither case
+   `GetOverlappedResult` (that call reports only operations that
+   were pending); `FALSE` + `ERROR_IO_PENDING` means outstanding —
+   the coordinator waits `WaitForSingleObject(event,
+   remaining_deadline)`; signalled in time, it reaps with
+   `GetOverlappedResult(handle, &overlapped, &bytes, FALSE)` and
+   success confirms the connection; any other error is a startup
+   failure (`TOKEN_READ_FAILED`). The deadline is revalidated when
+   each connection confirmation completes, exactly as for reads in
+   (b): a connection confirmed only after the deadline is
+   `TOKEN_READ_TIMEOUT`, not a usable connection. On deadline
+   expiry with a connect outstanding, cancellation is the read
+   contract of (e)–(g) unchanged: targeted `CancelIoEx`, 2 s grace
+   completion wait, discard, `TOKEN_READ_TIMEOUT`; grace expiry is
+   the non-continuable whole-process termination of (g). No read
+   is issued on a pipe whose connection is unconfirmed, and the
+   `HANDLE:` line is not consumed until both connections are
+   confirmed. Required tests add: client connected before
+   `ConnectNamedPipe` (`ERROR_PIPE_CONNECTED` path, both pipes);
+   client connects after the call (`ERROR_IO_PENDING` → signalled);
+   connect still pending at deadline (cancel + grace +
+   `TOKEN_READ_TIMEOUT`); connection confirmed after deadline
+   (discarded, timeout).
    (a) each read is issued with its own `OVERLAPPED` structure whose
    `hEvent` is a fresh manual-reset event; the buffer and the
    `OVERLAPPED` structure are heap-pinned by ownership (boxed) and
    are NOT freed, moved, or reused until that operation's completion
    has been observed — completion, not cancellation request, is what
    releases them;
-   (b) `ReadFile(handle, buf, n, NULL, &overlapped)` returning
-   `TRUE` is immediate completion (bytes via `GetOverlappedResult`);
-   `FALSE` + `ERROR_IO_PENDING` means outstanding — the coordinator
-   waits `WaitForSingleObject(event, remaining_deadline)`;
-   any other error is a startup failure with the matching code;
+   (b) `ReadFile(handle, buf, n, &bytes_read, &overlapped)` —
+   `bytes_read` is storage distinct from the variable later passed
+   to `GetOverlappedResult`, so a fast asynchronous completion
+   cannot race the count. Returning `TRUE` is immediate
+   completion: the coordinator consumes `bytes_read` DIRECTLY and
+   does NOT call `GetOverlappedResult`, which reports only
+   operations that were pending, never one that completed before
+   `ReadFile` returned. `FALSE` + `ERROR_IO_PENDING` means
+   outstanding — the coordinator waits
+   `WaitForSingleObject(event, remaining_deadline)`; signalled, it
+   reaps the pending operation with
+   `GetOverlappedResult(handle, &overlapped, &transferred, FALSE)`
+   and consumes `transferred` only if the deadline revalidation
+   below passes — a late reap, success or error, is discarded as
+   `TOKEN_READ_TIMEOUT`. Any other error is a startup
+   failure with the matching code. **Deadline revalidation at
+   every completion (R11):** whichever way an operation completes
+   — immediate `TRUE`, pending-then-signalled, immediate error
+   (including `ERROR_BROKEN_PIPE` on the EOF read), or connection
+   confirmation above — the coordinator re-checks the monotonic
+   clock against the single deadline BEFORE consuming any byte or
+   acting on the result. A completion observed after the deadline
+   is late: its bytes/result are DISCARDED and startup fails
+   `TOKEN_READ_TIMEOUT`, even if the data is exactly right and
+   even if the event signalled before the coordinator woke. There
+   is no stage — `HANDLE:` line, token bytes, EOF, connection —
+   whose late completion is accepted; the pause in (d) therefore
+   cannot smuggle a late-but-complete handshake past the bound,
+   whether the read it issues completes immediately or pends and
+   signals after the deadline.
    (c) reads are issued one at a time, exactly sized where the size
    is known: `HANDLE:` line byte-at-a-time overlapped reads on
    stdin (stopping exactly after `\n`, consuming no NDJSON byte —
@@ -1993,22 +2087,43 @@ security guarantees through native Windows mechanisms:
    `TOKEN_READ_TIMEOUT` inside grace); completion-wins race (bytes
    discarded); `ERROR_NOT_FOUND` race; grace expiry (whole-process
    termination, parent confirms exit, token invalidated, no RPC
-   served, no authority).
+   served, no authority); immediate completion after the deadline
+   (data already buffered, coordinator released after the deadline,
+   `ReadFile` returns `TRUE` — byte count consumed only to be
+   discarded, no `GetOverlappedResult` call, `TOKEN_READ_TIMEOUT`);
+   pending operation signalled after the deadline (event signals,
+   coordinator wakes past the deadline, result reaped and
+   discarded, `TOKEN_READ_TIMEOUT`); the `ConnectNamedPipe` cases
+   listed in the connection-confirmation paragraph above.
    The token is held in `Zeroizing<[u8; 32]>` and zeroized on drop.
    Reference sketch (specification, not compiled code):
 
    ```rust
-   // R10 sketch: one overlapped read, bounded, cancellable.
-   // `handle` was created FILE_FLAG_OVERLAPPED (step 1).
+   // R11 sketch: one overlapped read, bounded, cancellable,
+   // deadline revalidated at every completion.
+   // `handle` was created FILE_FLAG_OVERLAPPED (step 1) and its
+   // connection already confirmed (step 4, R11).
    fn overlapped_read(handle: RawHandle, buf: &mut [u8],
                       deadline: Instant) -> Result<usize, StartupError> {
        let mut ov = Box::new(OVERLAPPED::with_manual_reset_event());
+       let mut bytes_read: u32 = 0; // distinct from transferred
        // buf + ov stay alive until completion is observed (f).
-       match unsafe { ReadFile(handle, buf, null_mut(), &mut *ov) } {
-           Ok(()) => get_overlapped_result(handle, &ov), // immediate
+       match unsafe { ReadFile(handle, buf, &mut bytes_read, &mut *ov) } {
+           // Immediate completion: consume bytes_read directly.
+           // GetOverlappedResult reports pending operations only.
+           Ok(()) => if Instant::now() > deadline {
+                         Err(TokenReadTimeout) // discard bytes
+                     } else { Ok(bytes_read as usize) },
            Err(ERROR_IO_PENDING) => {
                match WaitForSingleObject(ov.event, deadline.remaining()) {
-                   Signalled => get_overlapped_result(handle, &ov),
+                   Signalled => {
+                       // Pending op: reap, then revalidate deadline
+                       // before consuming — late = discard + timeout.
+                       let r = get_overlapped_result(handle, &ov);
+                       if Instant::now() > deadline {
+                           Err(TokenReadTimeout) // late: discard
+                       } else { r }
+                   }
                    Timeout => {
                        // Targeted cancel; ERROR_NOT_FOUND = already
                        // completed (race), decided by completion wait.
@@ -2021,7 +2136,11 @@ security guarantees through native Windows mechanisms:
                    }
                }
            }
-           Err(e) => Err(map_read_error(e)),
+           // Immediate error (incl. ERROR_BROKEN_PIPE = EOF):
+           // revalidate deadline before acting on it (R11).
+           Err(e) => if Instant::now() > deadline {
+                         Err(TokenReadTimeout)
+                     } else { Err(map_read_error(e)) },
        }
    }
    ```
@@ -2069,6 +2188,8 @@ security guarantees through native Windows mechanisms:
    |---|---|---|
    | `CreateNamedPipeW` fails (incl. squatted name — `FILE_FLAG_FIRST_PIPE_INSTANCE`) | Win32 call returns failure | Abort startup before any spawn; no engine process exists; no token is delivered; main reports the failure without token material (R10) |
    | Client-end open fails (`CreateFileW` on token/stdin pipe, incl. single instance already busy) | Win32 call returns failure (R10) | Abort startup, write nothing, close server ends, terminate/confirm child if spawned — the token is never written to a pipe whose client end main did not itself open |
+   | Connection not confirmed (`ConnectNamedPipe` on stdin/token server end errors, or still pending at the deadline, or confirmed only after it) | Step 4 connection confirmation (R11): other error → `TOKEN_READ_FAILED`; pending at deadline → targeted `CancelIoEx` + 2 s grace completion wait; late confirmation discarded | Abort startup (`TOKEN_READ_TIMEOUT` for pending/late), no read issued on the unconfirmed pipe, no maintenance authority; grace expiry is the non-continuable termination of step 4 (g). `ERROR_PIPE_CONNECTED` is NOT this row — it is confirmed connection (client connected first) |
+   | Completion observed after the deadline (immediate `ReadFile` `TRUE`, or pending operation signalled late, at any stage incl. EOF) | Deadline revalidation at every completion, step 4 (b) (R11) | Bytes/result discarded, abort startup `TOKEN_READ_TIMEOUT` — a late-but-correct handshake is never accepted |
    | DACL construction for the named pipes fails | Win32 call returns failure (R10) | Abort startup before spawn; never fall back to the default DACL |
    | Attribute-list initialisation fails (`InitializeProcThreadAttributeList`) | Win32 call returns failure | Close both pipe handles, destroy the attribute list if created, abort startup, do not spawn |
    | Allowlist add fails (`UpdateProcThreadAttribute` for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) | Win32 call returns failure | Close both pipe handles, destroy the attribute list, abort startup, do not spawn |
@@ -2132,9 +2253,12 @@ native-addon/helper-binary prerequisite for `STARTUPINFOEX` spawn is
 outstanding, and no Windows verification is claimed. Before any Windows
 support claim, required evidence: actual Windows process creation via
 the chosen native mechanism, exact handle inheritance + stdio
-operation, token delivery + EOF verification, timeout/cancellation
+operation, token delivery + EOF verification, `ConnectNamedPipe` lifecycle
+(both pipes: `ERROR_PIPE_CONNECTED` and `ERROR_IO_PENDING` paths,
+connect pending/late at deadline), timeout/cancellation
 behaviour per step 4 (pause-after-check injection, completion race,
-`ERROR_NOT_FOUND`, grace expiry + parent exit confirmation),
+immediate completion after deadline, signalled-after-deadline
+discard, `ERROR_NOT_FOUND`, grace expiry + parent exit confirmation),
 and confirmation relay children do not inherit the token handle.
 
 **Additional threats (R7 — controls vs residual risks; R8 whole-handshake bound).** Parent
@@ -2209,16 +2333,16 @@ verified; no new dependency. Alternative considered: manual zeroization
 with `std::ptr::write_volatile` — rejected: `Zeroizing` is already the
 engine's zeroization mechanism.
 
-**Cross-platform comparison (R5, Correction A; Windows column corrected in R6, R7 and R8).** One table; the
+**Cross-platform comparison (R5, Correction A; Windows column corrected in R6, R7, R8, R10 and R11).** One table; the
 guarantees are equivalent even where the OS mechanisms differ. The
 platforms do not share identical primitives.
 
 | Step | POSIX | Windows |
 |---|---|---|
-| Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated anonymous pipe (or equivalent secure inherited-handle mechanism); `CreatePipe` makes both ends inheritable initially — main MUST clear `HANDLE_FLAG_INHERIT` on the token pipe's write handle with `SetHandleInformation` (abort on failure, R7), so only the read end remains inheritable; used only for the token. R8 precision: only the TOKEN pipe's write end is cleared — the child's stdout/stderr handles ARE the write ends of the parent's stdout/stderr pipes and MUST be inherited (per-handle table, step 2) |
+| Pipe / handle creation | Dedicated anonymous pipe, both ends close-on-exec (`O_CLOEXEC` / `FD_CLOEXEC`); used only for the token | Dedicated NAMED pipes (token + stdin) created `CreateNamedPipeW` with `FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE`, random per-launch names, current-user DACL, inheritable server/read ends (R10/R11 — `CreatePipe` anonymous pipes cannot request overlapped operation; the R6–R9 anonymous-pipe/`SetHandleInformation` wording is superseded); client/write ends opened non-inheritable by main after spawn, both before anything is written; engine confirms both connections via overlapped `ConnectNamedPipe` before its first read (R11). R8 precision stands: the child's stdout/stderr handles ARE the write ends of the parent's stdout/stderr pipes and MUST be inherited (per-handle table, step 2) |
 | Child process inheritance | Read end inherited explicitly as fd 3 via the spawn configuration; write end never inherited by the engine | Engine created with `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` = `{ hStdInput, hStdOutput, hStdError, hRead }` (R8: stdio handles must be BOTH listed AND assigned via `STARTUPINFO` with `STARTF_USESTDHANDLES`; the list is the complete inheritance boundary); unrelated handles not inherited |
 | Rust startup input | fd 3, fixed by the startup contract (stdin 0, stdout 1, stderr 2) | Inherited read handle; handle value delivered as the first stdin line `HANDLE:<value>` before the JSON-RPC stream (R6 exact contract — the R5 "documented startup parameter" deferral is withdrawn). R8: the `HANDLE:` line read is inside the 5 s whole-handshake deadline, and the bootstrap parser must not consume NDJSON bytes |
-| Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — 32-byte token + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`) | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`. Overlapped I/O + targeted `CancelIoEx` + completion wait, step 4 (R10); synchronous reader thread withdrawn) |
+| Exact-length read | Loop until exactly 32 bytes accumulated; short/interrupted reads retried; bounded read after the 32nd byte must see EOF — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — 32-byte token + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`) | Loop until exactly 32 bytes accumulated; short reads retried; bounded read after the 32nd byte must see end-of-stream — extra bytes are malformed (R7: whole sequence bounded to 5 s; R8: the 5 s bound covers the WHOLE handshake — `HANDLE:` line + 32 bytes + EOF — one deadline, monotonic clock; expiry → `TOKEN_READ_TIMEOUT`. Overlapped I/O + targeted `CancelIoEx` + completion wait, step 4 (R10); synchronous reader thread withdrawn. Deadline revalidated at every completion; immediate completion consumes its byte count directly, `GetOverlappedResult` pending-only; late completion discarded `TOKEN_READ_TIMEOUT` (R11)) |
 | Close after read | Engine closes fd 3 immediately after reading, before any spawn and before serving RPCs | Engine closes the handle immediately after reading, before any spawn and before serving RPCs |
 | Relay worker isolation | fd 3 closed before any spawn; relay spawns use close-on-exec / explicit descriptor lists; token never in any child environment | Handle closed before any spawn; relay/other children spawned with inheritance disabled for the token handle (or an explicit inherit list excluding it); token never in any child environment or command line |
 | Startup failure | Missing / malformed / truncated / unreadable fd 3, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process | Missing / invalid / truncated / unreadable handle, or any read error → startup aborts before any RPC is served; no maintenance authority established; no retry of delivery to the same process |
@@ -2782,19 +2906,22 @@ are:
     maintenance attempt above leaves no state change and no recovery
     side effect; (n) audit attribution — the tick path is audited as
     actor `system:maintenance` with the `maintenance_tick` marker, and
-    the on-demand path as the Admin user's id; (o) Windows transport and
-    startup failure (R5, Correction A; exact contract specified in R6) —
-    on Windows the token is delivered via the inherited anonymous-pipe
-    handle (never argv/env); the handle value is passed as the first
+    the on-demand path as the Admin user's id;     (o) Windows transport and
+    startup failure (R5, Correction A; exact contract specified in R6,
+    named-pipe overlapped form R10/R11) —
+    on Windows the token is delivered via the inherited named-pipe
+    server handle (never argv/env); the handle value is passed as the first
     stdin line `HANDLE:<value>` before the JSON-RPC stream; the parent
     closes hWrite immediately after writing the 32 bytes (the close
     delivers the EOF the engine checks for — the R6 correction of the
     first draft, which wrongly kept hWrite open); the engine validates
     the handle type (`GetFileType` → `FILE_TYPE_PIPE`) and verifies EOF
-    within the bounded token-read policy (R7: whole sequence 5 s;
-    expiry → `TOKEN_READ_TIMEOUT`); main clears `HANDLE_FLAG_INHERIT` on the
-    write handle with `SetHandleInformation` at pipe creation (R7 — see
-    §7.1 step 1); if the handle is
+        within the bounded token-read policy (R7: whole sequence 5 s;
+    expiry → `TOKEN_READ_TIMEOUT`; R11: connection confirmation for
+    both pipes inside the same deadline, deadline revalidated at
+    every completion, late completion discarded); client/write ends
+    are opened non-inheritable after spawn (§7.1 step 1, R10/R11);
+    if the handle is
     missing, invalid, truncated, or unreadable, engine startup aborts
     before any RPC is served, no maintenance authority is established,
     and both pipe ends are closed; a fresh spawn mints a fresh token.
