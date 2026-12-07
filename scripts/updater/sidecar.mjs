@@ -30,7 +30,7 @@ import { ApprovalStore } from './lib/approval.mjs';
 import { Retention, commitTag } from './lib/retention.mjs';
 import { UpdateOrchestrator } from './lib/orchestrator.mjs';
 import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle } from './lib/adoption.mjs';
-import { reconcileDecision } from './lib/reconcile.mjs';
+import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO } from './lib/canonical.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
@@ -323,9 +323,75 @@ export async function reconcileOnStartup(sc) {
   const attNow = gateResult.attestation || att;
   const ungatedActions = ['consistent-ungated', 'completed-clear-issued-b'];
   if (attNow && (ungatedActions.includes(gateResult.action) ||
-      gateResult.action === 'consistent-gated')) {
+      gateResult.action === 'consistent-gated' ||
+      gateResult.action === 'completed-set')) {
     try {
       const ev = await sc.orchestrator.dbEvidence(null);
+      if (ev?.operationId && !ev.operationTerminal) {
+        // Crash-step invariants (Sonnet round-2): a nonterminal
+        // latest operation at sidecar startup means the previous
+        // sidecar died mid-run (or a fresh GUI check prepared one).
+        // Fresh pre-building with no run-accepted journal record is
+        // the normal check state. Anything else is classified by
+        // stage: gated stages stay gated + operator; a pre-gate
+        // building/preflight crash is failed closed ONLY on proof
+        // the deployed release is still running ungated.
+        const records = sc.journal.records || [];
+        const runAccepted = records.some((r) => r.kind === 'run-accepted' &&
+          r.operationId === ev.operationId);
+        const journalTerminal = records.some((r) => r.kind === 'terminal' &&
+          r.operationId === ev.operationId);
+        const preBuilding = ['requested', 'fetching', 'verifying'].includes(ev.operationState);
+        if (preBuilding && !runAccepted && !sc.gate.gatePresent()) {
+          report.steps.push({ step: 'crash-stage-check', ok: true,
+            operationId: ev.operationId, operationState: ev.operationState,
+            note: 'fresh prepared operation, never accepted; normal' });
+        } else if (['building', 'preflight'].includes(ev.operationState) &&
+            runAccepted && !journalTerminal && !sc.gate.gatePresent()) {
+          try {
+            const status = await statusForOperation(sc, null);
+            const runningCommit = status.deployment?.commit || null;
+            const deployedCommit = sc.orchestrator.latestDeployedCommit?.()
+              ?? sc.adoption?.deployedCommit ?? null;
+            if (!runningCommit || !deployedCommit || runningCommit !== deployedCommit)
+              throw new Error(`running ${runningCommit} != deployed ${deployedCommit}; cannot prove pre-gate crash`);
+            const reason = `sidecar restarted during ${ev.operationState} before the gate was set; deployed release still running, operation failed by startup reconciliation`;
+            await sc.engine.recordOutcome(ev.operationId, 'failed', ev.operationState, reason);
+            sc.journal.append('terminal', { operationId: ev.operationId,
+              outcome: 'failed', reason, via: 'startup-crash-recovery' });
+            const freshEv = await sc.orchestrator.dbEvidence(ev.operationId);
+            if (freshEv.operationState !== 'failed' || !freshEv.operationTerminal)
+              throw new Error(`fresh evidence ${freshEv.operationState} after recording failed; attestation deferred to next reconciliation`);
+            const issued = sc.gate.issue({
+              operationId: ev.operationId, operationState: 'failed',
+              operationTerminal: true, dbOperationEvidence: freshEv, gateState: 'absent',
+            });
+            sc.journal.observation('startup-crash-recovered', {
+              operationId: ev.operationId, fromState: ev.operationState,
+              attestationSeq: issued.attestationSeq, runningCommit,
+            });
+            report.steps.push({ step: 'crash-stage-recovery', ok: true,
+              operationId: ev.operationId, fromState: ev.operationState,
+              outcome: 'failed', attestationSeq: issued.attestationSeq });
+          } catch (e) {
+            needsOperator = true;
+            report.steps.push({ step: 'crash-stage-recovery', ok: false,
+              operationId: ev.operationId, operationState: ev.operationState,
+              error: e.message });
+          }
+        } else {
+          needsOperator = true;
+          const recovery = recoveryByStage(ev.operationState);
+          sc.journal.observation('startup-crash-stage', {
+            operationId: ev.operationId, operationState: ev.operationState,
+            gatePresent: sc.gate.gatePresent(), runAccepted, recovery,
+          });
+          report.steps.push({ step: 'crash-stage-recovery', ok: false,
+            operationId: ev.operationId, operationState: ev.operationState,
+            gatePresent: sc.gate.gatePresent(), recovery,
+            error: 'nonterminal operation from an interrupted run; gated/operator recovery required, never auto-advanced' });
+        }
+      }
       if (ev?.operationId && ev.operationTerminal) {
         if (gateResult.action === 'consistent-gated') {
           // Gate held for a terminal operation: only the operator

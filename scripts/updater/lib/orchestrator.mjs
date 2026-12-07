@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJSON, sha256hex, nowISO, atomicWriteFile } from './canonical.mjs';
 import { buildSnapshot, checkDrift, composeFilesReferenceManagedVar, openSnapshot, normalizedRenderedHash, runArgv } from './compose.mjs';
-import { updateEnvCas, parseManaged } from './envfile.mjs';
+import { updateEnvCas, parseManaged, unmanagedHash } from './envfile.mjs';
 import { freshCloneAndVerify, deployedCommitFromRecords } from './provenance.mjs';
 import { commitTag, aliasTag, IMAGE_REPO } from './retention.mjs';
 import { verifyBackupFile } from './backup.mjs';
@@ -377,14 +377,16 @@ export class UpdateOrchestrator {
   // Fail here, before anything is gated or stopped.
   verifyEnvReadable(operationId) {
     const file = envFilePath(this.cfg);
-    let st;
+    let st, content;
     try {
       fs.accessSync(file, fs.constants.R_OK | fs.constants.W_OK);
       st = fs.statSync(file);
+      content = fs.readFileSync(file, 'utf8');
     } catch (e) {
       throw new Error(`.env preflight: ${file} not readable/writable by updater (${e.message}); refusing before gate`);
     }
-    const verdict = envReadableVerdict(st);
+    const verdict = { ...envReadableVerdict(st),
+      contentHash: sha256hex(content), unmanagedHash: unmanagedHash(content) };
     this.journal.observation('env-preflight', { operationId, ...verdict });
     if (!verdict.hostReadable) {
       throw new Error(`.env preflight: ${file} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} is not host-readable (operator cannot run docker compose against it); refusing before gate — chown it to the operator or chmod 0644`);
@@ -392,18 +394,103 @@ export class UpdateOrchestrator {
     return verdict;
   }
 
+  // Sonnet round-2: .env is read at preflight but consumed by
+  // compose at container-create time, minutes later (build). An
+  // operator edit in between must not silently change what the
+  // candidate starts with: unmanaged content must still hash to
+  // the preflight baseline before we write managed keys / gate.
+  assertEnvUnmanagedUnchanged(operationId, baseline, label) {
+    if (!baseline?.unmanagedHash) return;
+    const content = fs.readFileSync(envFilePath(this.cfg), 'utf8');
+    const current = unmanagedHash(content);
+    if (current !== baseline.unmanagedHash) {
+      this.journal.observation('env-changed-since-preflight', {
+        operationId, label, baselineUnmanagedHash: baseline.unmanagedHash,
+        currentUnmanagedHash: current,
+      });
+      throw new Error(`.env unmanaged content changed since preflight (${label}); refusing to start a container with unreviewed config — re-run the update`);
+    }
+  }
+
+  // Exact-hash check between our managed-key CAS write and the
+  // compose up that consumes it: any change in that window (even
+  // managed keys) refuses the create.
+  assertEnvContentHash(operationId, expectedHash, label) {
+    if (!expectedHash) return;
+    const content = fs.readFileSync(envFilePath(this.cfg), 'utf8');
+    const current = sha256hex(content);
+    if (current !== expectedHash) {
+      this.journal.observation('env-changed-before-create', {
+        operationId, label, expectedHash, currentHash: current,
+      });
+      throw new Error(`.env changed between managed-key write and container create (${label}); refusing create`);
+    }
+  }
+
+  // Published-port ownership: no OTHER running container may
+  // publish a host port this container publishes, or HTTP health
+  // could be answered by the leftover owner of the port.
+  async assertPortOwnership(container, label) {
+    const bindings = container.NetworkSettings?.Ports || {};
+    const mine = [];
+    for (const [portProto, list] of Object.entries(bindings)) {
+      for (const b of list || []) {
+        if (b.HostPort) mine.push({
+          ip: b.HostIp || '0.0.0.0', port: String(b.HostPort),
+          proto: portProto.split('/')[1] || 'tcp',
+        });
+      }
+    }
+    const describe = (m) => `${m.ip}:${m.port}/${m.proto}`;
+    if (!mine.length || typeof this.docker.listContainers !== 'function')
+      return mine.map(describe);
+    const running = await this.docker.listContainers({ all: false }).catch(() => null);
+    if (!running) return mine.map(describe);
+    const wildcard = (ip) => !ip || ip === '0.0.0.0' || ip === '::';
+    for (const other of running) {
+      if (other.Id === container.Id) continue;
+      for (const p of other.Ports || []) {
+        if (!p.PublicPort) continue;
+        const clash = mine.find((m) => m.port === String(p.PublicPort) &&
+          m.proto === (p.Type || 'tcp') &&
+          (wildcard(m.ip) || wildcard(p.IP) || m.ip === p.IP));
+        if (clash) {
+          throw new Error(`${label} container ${container.Id} publishes ${describe(clash)} but running container ${other.Id} also publishes it; health could be answered by the wrong container`);
+        }
+      }
+    }
+    return mine.map(describe);
+  }
+
   // Capture the app container compose just (re)created and prove it
   // is running the expected image ID (digest), so health polling
   // can bind to this exact container instead of whatever answers
   // on the port (old container still draining, wrong recreate).
-  async captureAppContainer(operationId, expectedImageId, label) {
+  // notContainerId proves the recreate actually replaced the prior
+  // container; notBefore + StartedAt proves it started for THIS
+  // create, not a leftover started earlier.
+  async captureAppContainer(operationId, expectedImageId, label,
+      { notContainerId = null, notBefore = null } = {}) {
     const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service);
     if (!container) throw new Error(`${label} container not found after compose up`);
     if (expectedImageId && container.Image !== expectedImageId) {
       throw new Error(`${label} container image ${container.Image} != expected ${expectedImageId}`);
     }
+    if (notContainerId && container.Id === notContainerId) {
+      throw new Error(`${label} container ${container.Id} is the previous container; compose did not recreate it`);
+    }
+    const startedAt = container.State?.StartedAt || null;
+    if (notBefore && startedAt) {
+      const startedMs = Date.parse(startedAt);
+      // Docker StartedAt has second precision; 2s skew allowance.
+      if (Number.isFinite(startedMs) && startedMs < notBefore.getTime() - 2000) {
+        throw new Error(`${label} container ${container.Id} started at ${startedAt}, before this create (${notBefore.toISOString()}); refusing leftover container`);
+      }
+    }
+    const publishedPorts = await this.assertPortOwnership(container, label);
     this.journal.observation(`${label}-container`, {
       operationId, containerId: container.Id, imageId: container.Image,
+      startedAt, publishedPorts,
     });
     return container;
   }
@@ -481,15 +568,21 @@ export class UpdateOrchestrator {
   // terminal outcome).
   async ungatedRestartPrevious(operationId, deployed) {
     try {
-      await this.act('env-clear-maintenance-rollback', operationId, {}, async () =>
+      const gatedContainer = await this.docker.findAppContainer(
+        this.cfg.projectName, this.cfg.service).catch(() => null);
+      const envWrite = await this.act('env-clear-maintenance-rollback', operationId, {}, async () =>
         updateEnvCas(envFilePath(this.cfg), { MOLECULE_START_MAINTENANCE: '0' },
           { journal: this.journal, operationId }));
+      this.assertEnvContentHash(operationId, envWrite?.contentHash, 'previous-ungated');
+      const upStartedAt = this.clock();
       await this.act('compose-recreate-previous-ungated', operationId, {},
         () => this.compose.upService());
-      const container = await this.captureAppContainer(operationId, deployed.imageId, 'previous-ungated');
+      const container = await this.captureAppContainer(operationId, deployed.imageId,
+        'previous-ungated', { notContainerId: gatedContainer?.Id || null, notBefore: upStartedAt });
       const deadline = new Date(this.clock().getTime() + 120000);
       const health = await this.pollHealth(operationId, deployed.commit, deadline,
-        { containerId: container.Id, imageId: deployed.imageId });
+        { containerId: container.Id, imageId: deployed.imageId,
+          startedAt: container.State?.StartedAt || null });
       if (!health.passed) {
         this.journal.observation('rollback-ungated-restart-unhealthy', {
           operationId, reason: health.reason,
@@ -538,7 +631,7 @@ export class UpdateOrchestrator {
       // Helper pinned image verified pre-gate/pre-stop (item: never
       // discover a missing helper with the old container stopped).
       await this.verifyHelperImage(operationId);
-      this.verifyEnvReadable(operationId);
+      const envBaseline = this.verifyEnvReadable(operationId);
 
       const rendered = await this.act('compose-config-render', operationId, {},
         () => this.compose.renderConfig());
@@ -577,6 +670,14 @@ export class UpdateOrchestrator {
         operationId, candidateCommit, tag: existing.tag,
         reused: existing.reuse, imageId: existing.imageId || null,
         ...(existing.reuse ? {} : { reason: existing.reason }),
+      });
+      // Expired retained images are deletion-eligible (D5): prune
+      // before disk preflight so they cannot fail the build, never
+      // touching deployed/candidate or current/staged/previous.
+      await this.retention.pruneEligible(operationId, {
+        protectedIds: [deployed.imageId, existing.imageId].filter(Boolean),
+      }).catch((e) => {
+        this.journal.observation('retention-prune-failed', { operationId, error: e.message });
       });
       const backupBytes = this.estimateBackupBytes();
       await this.diskPreflightWithPruneRetry(operationId, {
@@ -679,6 +780,7 @@ export class UpdateOrchestrator {
 
       // ---- Step 5: maintenance + drain, durably gated ------------
       phase = 'maintenance';
+      this.assertEnvUnmanagedUnchanged(operationId, envBaseline, 'before-gate');
       const drainDeadline = new Date(this.clock().getTime() + cfg.drainTimeoutMs);
       this.journal.observation('drain-deadline', { operationId, deadline: drainDeadline.toISOString() });
       let deployedSchema = null;
@@ -799,19 +901,23 @@ export class UpdateOrchestrator {
 
       // ---- Step 8: start candidate -------------------------------
       phase = 'candidate-start';
-      await this.act('env-set-candidate', operationId, {}, async () =>
+      this.assertEnvUnmanagedUnchanged(operationId, envBaseline, 'before-candidate-env');
+      const candidateEnvWrite = await this.act('env-set-candidate', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), {
           MOLECULE_IMAGE: commitTag(candidateCommit), MOLECULE_START_MAINTENANCE: '1',
         }, { journal: this.journal, operationId }));
       envSetCandidate = true;
       await this.verifyLifecycleRefs(operationId, deployed, candidateImageId);
+      this.assertEnvContentHash(operationId, candidateEnvWrite?.contentHash, 'candidate');
       // Candidate MAY have started once compose up is issued, even
       // if it throws: route any failure from here to rollback.
       candidateStarted = true;
+      const candidateUpStartedAt = this.clock();
       await this.act('compose-up-candidate', operationId, { service: cfg.service },
         () => this.compose.upService());
       const candidateContainer = await this.captureAppContainer(
-        operationId, candidateImageId, 'candidate');
+        operationId, candidateImageId, 'candidate',
+        { notContainerId: appContainer.Id, notBefore: candidateUpStartedAt });
       await this.docker.assertSoleDataWriter(cfg.dataVolumeName, candidateContainer.Id);
       await this.setStage(operationId, 'migrating', { tolerantOrder: true });
       // Health deadline starts AFTER compose up, so a slow recreate
@@ -825,7 +931,8 @@ export class UpdateOrchestrator {
       // ---- Step 9: health gate -----------------------------------
       phase = 'health';
       const health = await this.pollHealth(operationId, candidateCommit, healthDeadline,
-        { containerId: candidateContainer.Id, imageId: candidateImageId });
+        { containerId: candidateContainer.Id, imageId: candidateImageId,
+          startedAt: candidateContainer.State?.StartedAt || null, requireCommit: true });
       lastHealth = health.report;
       gateObservedUnset = health.gateObservedUnset;
       const schemaFailure = health.passed
@@ -840,17 +947,21 @@ export class UpdateOrchestrator {
 
       // ---- Step 10: provisional -> final promotion ---------------
       phase = 'promotion';
-      await this.act('env-clear-maintenance', operationId, {}, async () =>
+      const promotedEnvWrite = await this.act('env-clear-maintenance', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), { MOLECULE_START_MAINTENANCE: '0' },
           { journal: this.journal, operationId }));
+      this.assertEnvContentHash(operationId, promotedEnvWrite?.contentHash, 'promoted');
+      const promotedUpStartedAt = this.clock();
       await this.act('compose-recreate-promoted', operationId, { service: cfg.service },
         () => this.compose.upService());
       const promotedContainer = await this.captureAppContainer(
-        operationId, candidateImageId, 'promoted');
+        operationId, candidateImageId, 'promoted',
+        { notContainerId: candidateContainer.Id, notBefore: promotedUpStartedAt });
       const finalDeadline = new Date(this.clock().getTime() +
         (manifest.longStartup ? 120000 : 60000));
       const finalHealth = await this.pollHealth(operationId, candidateCommit, finalDeadline,
-        { containerId: promotedContainer.Id, imageId: candidateImageId });
+        { containerId: promotedContainer.Id, imageId: candidateImageId,
+          startedAt: promotedContainer.State?.StartedAt || null, requireCommit: true });
       lastHealth = finalHealth.report;
       gateObservedUnset = gateObservedUnset || finalHealth.gateObservedUnset;
       const finalSchemaFailure = finalHealth.passed
@@ -915,7 +1026,8 @@ export class UpdateOrchestrator {
         const deadline = new Date(this.clock().getTime() +
           (manifest.longStartup ? 120000 : 60000));
         return this.pollHealth(operationId, candidateCommit, deadline,
-          { containerId: promotedContainer.Id, imageId: candidateImageId });
+          { containerId: promotedContainer.Id, imageId: candidateImageId,
+            startedAt: promotedContainer.State?.StartedAt || null, requireCommit: true });
       });
       const postUngateHealth = {
         passed: !!postUngate?.passed,
@@ -994,10 +1106,11 @@ export class UpdateOrchestrator {
           // up: env may point at the candidate (envSetCandidate) and
           // a bare up would restart the candidate, not previous.
           await this.tagDeployedForRollback(operationId, deployed);
-          await this.act('env-set-previous-recovery', operationId, {}, async () =>
+          const recoveryEnvWrite = await this.act('env-set-previous-recovery', operationId, {}, async () =>
             updateEnvCas(envFilePath(cfg), {
               MOLECULE_IMAGE: commitTag(deployed.commit), MOLECULE_START_MAINTENANCE: '1',
             }, { journal: this.journal, operationId }));
+          this.assertEnvContentHash(operationId, recoveryEnvWrite?.contentHash, 'previous-recovery');
           await this.act('compose-up-previous-recovery', operationId, {},
             () => this.compose.upService());
           const recoveryContainer = await this.captureAppContainer(
@@ -1038,6 +1151,7 @@ export class UpdateOrchestrator {
     let httpOk = null;
     let resyncs = 0;
     let containerMismatch = null;
+    let identityMismatch = null;
     while (this.clock() <= deadline) {
       if (!this.gate.gatePresent()) gateObservedUnset = true;
       // Bind health to the exact container compose created: a
@@ -1048,9 +1162,11 @@ export class UpdateOrchestrator {
         const c = await this.docker.findAppContainer(
           this.cfg.projectName, this.cfg.service).catch(() => null);
         containerOk = !!c && c.Id === expectedContainer.containerId &&
-          (!expectedContainer.imageId || c.Image === expectedContainer.imageId);
+          (!expectedContainer.imageId || c.Image === expectedContainer.imageId) &&
+          (!expectedContainer.startedAt ||
+            (c.State?.StartedAt || null) === expectedContainer.startedAt);
         containerMismatch = containerOk ? null
-          : `app container ${c?.Id ?? 'absent'}/${c?.Image ?? 'absent'} != expected ${expectedContainer.containerId}/${expectedContainer.imageId ?? 'any'}`;
+          : `app container ${c?.Id ?? 'absent'}/${c?.Image ?? 'absent'}/started ${c?.State?.StartedAt ?? 'absent'} != expected ${expectedContainer.containerId}/${expectedContainer.imageId ?? 'any'}/started ${expectedContainer.startedAt ?? 'any'}`;
         if (c && c.Id === expectedContainer.containerId &&
             c.State?.Running === false && c.State?.Status === 'exited') {
           return { passed: false, report, gateObservedUnset,
@@ -1060,8 +1176,19 @@ export class UpdateOrchestrator {
       try {
         report = await this.engine.health(operationId, candidateCommit, this.opState);
         if (this.opState === 'migrating') this.opState = 'validating';
+        // Build identity baked into the image (MOLECULE_COMMIT,
+        // reported by the engine itself): a passing report from a
+        // different build never counts. Required for candidate
+        // health; previous-release health tolerates an old engine
+        // that predates the field, but never a mismatched one.
+        identityMismatch = null;
+        if (report.commit && report.commit !== candidateCommit) {
+          identityMismatch = `health commit ${report.commit} != expected ${candidateCommit}`;
+        } else if (expectedContainer?.requireCommit && !report.commit) {
+          identityMismatch = `health report carries no build commit; expected ${candidateCommit}`;
+        }
         httpOk = await this.fetchHealth().catch(() => false);
-        if (report.passed === true && httpOk && containerOk) {
+        if (report.passed === true && httpOk && containerOk && !identityMismatch) {
           return { passed: true, report, gateObservedUnset };
         }
         // passed-but-HTTP-down or layer failure: keep polling until
@@ -1092,7 +1219,7 @@ export class UpdateOrchestrator {
       await this.sleep(this.cfg.pollMs);
     }
     return { passed: false, report, gateObservedUnset,
-      reason: `health deadline expired; last health: ${healthFailureReason(report, httpOk)}${containerMismatch ? `; container: ${containerMismatch}` : ''}` };
+      reason: `health deadline expired; last health: ${healthFailureReason(report, httpOk)}${containerMismatch ? `; container: ${containerMismatch}` : ''}${identityMismatch ? `; identity: ${identityMismatch}` : ''}` };
   }
 
   // Clear the gate after a conclusive terminal outcome, with one
@@ -1132,6 +1259,8 @@ export class UpdateOrchestrator {
       logTail: this.liveLog.snapshot().lines,
     });
     await this.setStage(operationId, 'rolling_back', { tolerantOrder: true }).catch(() => {});
+    const candidateContainerBeforeStop = await this.docker.findAppContainer(
+      cfg.projectName, cfg.service).catch(() => null);
     await this.act('compose-stop-candidate', operationId, {}, () => this.compose.stopService(30));
     await this.confirmAppExited(operationId);
 
@@ -1203,14 +1332,18 @@ export class UpdateOrchestrator {
     if (decision === 'restore_backup_then_restart_previous') {
       // Re-verify backup before touching the live DB.
       const backupName = `backup-${operationId}.db`;
-      await this.act('backup-reverify', operationId, { backupName },
+      const reverified = await this.act('backup-reverify', operationId, { backupName },
         () => this.backupVerifyFn(path.join(cfg.backupsDir, backupName),
           { sqliteBin: cfg.sqliteBin, expectedHash: backup.sha256 }));
+      if (reverified.schemaVersion !== backup.schemaVersion) {
+        throw new Error(`backup schema ${reverified.schemaVersion} != verified backup schema ${backup.schemaVersion}; refusing restore`);
+      }
       const restoreRun = await this.helperOneOff(operationId, 'restore-backup', {
         entrypoint: ['node'],
         cmd: ['/opt/updater/restore.mjs',
           '--backup', `/backups/${backupName}`, '--data-dir', '/data',
-          '--expected-sha256', backup.sha256, '--owner-uid', String(cfg.expectedEngineUid)],
+          '--expected-sha256', backup.sha256, '--owner-uid', String(cfg.expectedEngineUid),
+          '--expected-schema-version', String(backup.schemaVersion)],
         mounts: [
           { Type: 'volume', Source: cfg.dataVolumeName, Target: '/data', ReadOnly: false },
           { Type: 'volume', Source: cfg.backupsVolumeName, Target: '/backups', ReadOnly: true },
@@ -1236,16 +1369,21 @@ export class UpdateOrchestrator {
       // Tag exact deployed image under its commit tag first (adopted
       // images may lack it), then env points at a resolvable ref.
       await this.tagDeployedForRollback(operationId, deployed);
-      await this.act('env-set-previous', operationId, {}, async () =>
+      const previousEnvWrite = await this.act('env-set-previous', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), {
           MOLECULE_IMAGE: commitTag(deployed.commit), MOLECULE_START_MAINTENANCE: '1',
         }, { journal: this.journal, operationId }));
+      this.assertEnvContentHash(operationId, previousEnvWrite?.contentHash, 'previous');
+      const previousUpStartedAt = this.clock();
       await this.act('compose-up-previous', operationId, {}, () => this.compose.upService());
       const previousContainer = await this.captureAppContainer(
-        operationId, deployed.imageId, 'previous');
+        operationId, deployed.imageId, 'previous',
+        { notContainerId: candidateContainerBeforeStop?.Id || null,
+          notBefore: previousUpStartedAt });
       const deadline = new Date(this.clock().getTime() + 120000);
       const health = await this.pollHealth(operationId, deployed.commit, deadline,
-        { containerId: previousContainer.Id, imageId: deployed.imageId });
+        { containerId: previousContainer.Id, imageId: deployed.imageId,
+          startedAt: previousContainer.State?.StartedAt || null });
       if (!health.passed) {
         const recoveryReason = `candidate failed: ${reason}; previous release failed health after rollback: ${health.reason}`;
         this.liveLog.push(`rollback recovery: ${recoveryReason}; gate stays set, operator reconcile required`);

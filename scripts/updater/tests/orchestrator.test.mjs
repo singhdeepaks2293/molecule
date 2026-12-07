@@ -32,6 +32,9 @@ class FakeDocker {
     this.onPrune = null;
     this.running = true;
     this.backupsDir = null;
+    this.containerSeq = 1;
+    this.containerId = 'app-container-1';
+    this.startedAt = new Date().toISOString();
   }
   async inspectImage(ref) {
     const id = this.tags.get(ref) || ref;
@@ -53,7 +56,14 @@ class FakeDocker {
   async findAppContainer() {
     const managed = parseManaged(fs.readFileSync(this.envPath, 'utf8'));
     const imageId = this.tags.get(managed.MOLECULE_IMAGE) || DEPLOYED_ID;
-    return { Id: 'app-container', Image: imageId, State: { Running: this.running, Status: this.running ? 'running' : 'exited' } };
+    return { Id: this.containerId, Image: imageId,
+      State: { Running: this.running, Status: this.running ? 'running' : 'exited',
+        StartedAt: this.startedAt },
+      NetworkSettings: { Ports: { '8080/tcp': [{ HostIp: '0.0.0.0', HostPort: '7689' }] } } };
+  }
+  async listContainers() {
+    return [{ Id: this.containerId,
+      Ports: [{ PrivatePort: 8080, PublicPort: 7689, Type: 'tcp' }] }];
   }
   async assertSoleDataWriter() { return []; }
   async pruneBuildCache() { this.pruneCalls++; if (this.onPrune) this.onPrune(); return { SpaceReclaimed: 4096 }; }
@@ -99,7 +109,11 @@ class FakeCompose {
   }
   contextRecord() { return { projectName: 'mol', projectDirectory: '/proj' }; }
   async stopService() { this.calls.push('stop'); this.docker.running = false; }
-  async upService() { this.calls.push('up'); this.docker.running = true; }
+  async upService() {
+    this.calls.push('up'); this.docker.running = true;
+    this.docker.containerId = `app-container-${++this.docker.containerSeq}`;
+    this.docker.startedAt = new Date(Date.now() + 3600e3 + this.docker.containerSeq * 1000).toISOString(); // ahead of fake-clock jumps in tests
+  }
   async buildCandidate({ candidateCommit }) {
     this.calls.push('build');
     this.docker.images.set(CANDIDATE_ID, {
@@ -138,11 +152,12 @@ class FakeEngine {
   async health(opId, expectedCommit) {
     if (this.state === 'migrating') this.state = 'validating';
     if (expectedCommit === CANDIDATE && this.healthFailsForCandidate) {
-      return { passed: false, schemaVersion: 29, layers: [
+      return { passed: false, schemaVersion: 29, commit: expectedCommit, layers: [
         { name: 'gate', passed: false, detail: 'gated-inconsistent: attestation lags database' },
         { name: 'version', passed: true, detail: 'ok' }] };
     }
-    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? 29 : 28, layers: [] };
+    return { passed: true, schemaVersion: expectedCommit === CANDIDATE ? 29 : 28,
+      commit: expectedCommit, layers: [] };
   }
   async recordOutcome(opId, outcome) {
     this.state = outcome; this.outcome = outcome;
@@ -645,9 +660,9 @@ test('pollHealth bound to expected container ID+image; wrong container never pas
   const bad = await s.orchestrator.pollHealth('op1', DEPLOYED,
     new Date(Date.now() + 30), { containerId: 'other-container', imageId: DEPLOYED_ID });
   assert.equal(bad.passed, false);
-  assert.match(bad.reason, /container: app container app-container/);
+  assert.match(bad.reason, /container: app container app-container-1/);
   const good = await s.orchestrator.pollHealth('op1', DEPLOYED,
-    new Date(Date.now() + 60000), { containerId: 'app-container', imageId: DEPLOYED_ID });
+    new Date(Date.now() + 60000), { containerId: s.docker.containerId, imageId: DEPLOYED_ID });
   assert.equal(good.passed, true);
 });
 
@@ -798,4 +813,110 @@ test('E2E simulation: direct backup RO failure -> fallback -> promotion ungated;
   assert.equal(renv.MOLECULE_IMAGE, commitTag(DEPLOYED));
   assert.equal(renv.MOLECULE_START_MAINTENANCE, '0');
   assert.equal(r.docker.running, true);
+});
+
+test('env hash: unmanaged edit during build refuses before gate; exact-hash create guard', async () => {
+  const s = setup();
+  const realBuild = s.compose.buildCandidate.bind(s.compose);
+  s.compose.buildCandidate = async (args) => {
+    const r = await realBuild(args);
+    fs.appendFileSync(s.envPath, 'OPERATOR_NEW=surprise\n');
+    return r;
+  };
+  await approve(s);
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'failed');
+  assert.match(s.orchestrator.lastResult.error, /unmanaged content changed since preflight/);
+  assert.equal(s.gate.gatePresent(), false, 'refused before gate');
+  assert.ok(!s.compose.calls.includes('stop'), 'old container untouched');
+  assert.ok(s.journal.last((r) => r.action === 'env-changed-since-preflight'));
+  const preflight = s.journal.last((r) => r.action === 'env-preflight');
+  assert.match(preflight.contentHash, /^[0-9a-f]{64}$/);
+  assert.match(preflight.unmanagedHash, /^[0-9a-f]{64}$/);
+
+  const s2 = setup();
+  const baseline = s2.orchestrator.verifyEnvReadable('op1');
+  s2.orchestrator.assertEnvContentHash('op1', baseline.contentHash, 'candidate');
+  fs.appendFileSync(s2.envPath, 'X=1\n');
+  assert.throws(
+    () => s2.orchestrator.assertEnvContentHash('op1', baseline.contentHash, 'candidate'),
+    /changed between managed-key write and container create/);
+  assert.ok(s2.journal.last((r) => r.action === 'env-changed-before-create'));
+});
+
+test('pollHealth build identity: mismatched/missing commit never passes candidate health', async () => {
+  const s = setup();
+  s.orchestrator.opState = 'validating';
+  s.engine.health = async () => ({
+    passed: true, schemaVersion: 29, commit: 'd'.repeat(40), layers: [],
+  });
+  const bad = await s.orchestrator.pollHealth('op1', CANDIDATE,
+    new Date(Date.now() + 30),
+    { containerId: s.docker.containerId, imageId: DEPLOYED_ID, requireCommit: true });
+  assert.equal(bad.passed, false);
+  assert.match(bad.reason, /identity: health commit d+ != expected c+/);
+
+  s.engine.health = async () => ({ passed: true, schemaVersion: 29, layers: [] });
+  const missing = await s.orchestrator.pollHealth('op1', CANDIDATE,
+    new Date(Date.now() + 30),
+    { containerId: s.docker.containerId, imageId: DEPLOYED_ID, requireCommit: true });
+  assert.equal(missing.passed, false);
+  assert.match(missing.reason, /no build commit/);
+  // Previous-release health tolerates a pre-identity engine.
+  const prev = await s.orchestrator.pollHealth('op1', DEPLOYED,
+    new Date(Date.now() + 60000),
+    { containerId: s.docker.containerId, imageId: DEPLOYED_ID });
+  assert.equal(prev.passed, true);
+});
+
+test('captureAppContainer: same-container, stale StartedAt and port-owner conflicts refused', async () => {
+  const s = setup();
+  await assert.rejects(
+    s.orchestrator.captureAppContainer('op1', DEPLOYED_ID, 'candidate',
+      { notContainerId: s.docker.containerId }),
+    /is the previous container; compose did not recreate/);
+  s.docker.startedAt = new Date(Date.now() - 3600e3).toISOString();
+  await assert.rejects(
+    s.orchestrator.captureAppContainer('op1', DEPLOYED_ID, 'candidate',
+      { notBefore: new Date() }),
+    /before this create .*refusing leftover/);
+  s.docker.startedAt = new Date().toISOString();
+  s.docker.listContainers = async () => [
+    { Id: s.docker.containerId, Ports: [{ PublicPort: 7689, Type: 'tcp' }] },
+    { Id: 'leftover', Ports: [{ PublicPort: 7689, Type: 'tcp' }] },
+  ];
+  await assert.rejects(
+    s.orchestrator.captureAppContainer('op1', DEPLOYED_ID, 'candidate'),
+    /also publishes it; health could be answered by the wrong container/);
+});
+
+test('retention prune: previous alias and explicit protected IDs never pruned', async () => {
+  const past = new Date(Date.now() - 1000).toISOString();
+  const s = setup();
+  s.docker.images.set(CANDIDATE_ID, { Id: CANDIDATE_ID, Size: 1, Config: { Labels: {} } });
+  s.docker.tags.set('molecule-web:previous', DEPLOYED_ID);
+  await s.retention.recordRetained({ imageId: DEPLOYED_ID, role: 'rollback', deadlineISO: past });
+  await s.retention.recordRetained({ imageId: CANDIDATE_ID, role: 'staged', deadlineISO: past });
+  const deleted = await s.retention.pruneEligible('op1', { protectedIds: [CANDIDATE_ID] });
+  assert.deepEqual(deleted, []);
+  assert.ok(s.docker.images.has(DEPLOYED_ID), 'previous-aliased rollback target protected');
+  assert.ok(s.docker.images.has(CANDIDATE_ID), 'explicitly protected candidate kept');
+  assert.ok(s.journal.last((r) => r.action === 'image-prune-skipped-aliased'));
+  assert.ok(s.journal.last((r) => r.action === 'image-prune-skipped-protected'));
+});
+
+test('backup verify: hash + integrity + schema + fsync durability record', async () => {
+  const { verifyBackupFile } = await import('../lib/backup.mjs');
+  const s = setup();
+  const file = path.join(s.cfg.backupsDir, 'backup-op1.db');
+  execFileSync('sqlite3', [file,
+    'CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES (30);']);
+  const verified = await verifyBackupFile(file, { sqliteBin: 'sqlite3' });
+  assert.equal(verified.schemaVersion, 30);
+  assert.equal(verified.integrity, 'ok');
+  assert.equal(verified.fsynced, true);
+  assert.match(verified.sha256, /^[0-9a-f]{64}$/);
+  await assert.rejects(
+    verifyBackupFile(file, { sqliteBin: 'sqlite3', expectedHash: 'f'.repeat(64) }),
+    /backup hash .* != journaled/);
 });

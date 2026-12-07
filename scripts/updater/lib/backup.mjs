@@ -5,6 +5,8 @@
 // proves; consistency/currency come from the Backup API method and
 // the no-writer precondition.
 import fs from 'node:fs';
+import path from 'node:path';
+import { fsyncDir } from './canonical.mjs';
 import { runArgv } from './compose.mjs';
 import { sha256File } from './canonical.mjs';
 
@@ -28,5 +30,13 @@ export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = r
   const schema = await runner([sqliteBin, '-readonly', uri,
     'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'], { timeoutMs: 30000 });
   const schemaVersion = schema.code === 0 ? Number(schema.stdout.trim()) : null;
-  return { path: file, sha256: hash, size: stat.size, schemaVersion, integrity: 'ok', foreignKeys: 'ok' };
+  // Durability before the journal calls this backup verified: the
+  // helper fsyncs on create, but the sidecar re-fsyncs file + dir
+  // so a host crash after backup-verified cannot lose the artifact
+  // the journal (itself fsynced) claims exists.
+  const fd = fs.openSync(file, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fsyncDir(path.dirname(file));
+  return { path: file, sha256: hash, size: stat.size, schemaVersion,
+    integrity: 'ok', foreignKeys: 'ok', fsynced: true };
 }

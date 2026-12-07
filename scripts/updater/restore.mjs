@@ -33,16 +33,30 @@ function fsyncDir(dir) {
   const fd = fs.openSync(dir, 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
-function sqliteCheck(file) {
+function sqliteSchemaVersion(file) {
+  const uri = `file:${file}?mode=ro`;
+  const r = spawnSync('sqlite3', ['-readonly', uri,
+    'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'],
+    { encoding: 'utf8', timeout: 30000 });
+  if (r.status !== 0) throw new Error(`schema read failed on ${file}: ${r.stdout} ${r.stderr}`);
+  return Number(r.stdout.trim());
+}
+function sqliteCheck(file, expectedSchemaVersion = null) {
   const uri = `file:${file}?mode=ro`;
   for (const pragma of ['PRAGMA integrity_check;', 'PRAGMA foreign_key_check;']) {
     const r = spawnSync('sqlite3', ['-readonly', uri, pragma], { encoding: 'utf8', timeout: 120000 });
     const ok = pragma.includes('integrity') ? r.stdout.trim() === 'ok' : r.stdout.trim() === '';
     if (r.status !== 0 || !ok) throw new Error(`${pragma} failed on ${file}: ${r.stdout} ${r.stderr}`);
   }
+  if (expectedSchemaVersion !== null && expectedSchemaVersion !== undefined) {
+    const schema = sqliteSchemaVersion(file);
+    if (schema !== Number(expectedSchemaVersion)) {
+      throw new Error(`schema version ${schema} != expected ${expectedSchemaVersion} on ${file}`);
+    }
+  }
 }
 
-export function restoreDb({ backup, dataDir, expectedSha256, ownerUid = null, ownerGid = null }) {
+export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersion = null, ownerUid = null, ownerGid = null }) {
   if (!expectedSha256 || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
     throw new Error('expected backup sha256 required; refusing unverified restore');
   }
@@ -50,7 +64,7 @@ export function restoreDb({ backup, dataDir, expectedSha256, ownerUid = null, ow
   if (backupHash !== expectedSha256) {
     throw new Error(`backup hash ${backupHash} != expected ${expectedSha256}; live DB untouched`);
   }
-  sqliteCheck(backup);
+  sqliteCheck(backup, expectedSchemaVersion);
   const live = path.join(dataDir, 'molecule.db');
   const tmp = path.join(dataDir, `.molecule.db.restore-tmp`);
   // Idempotent: a leftover temp from a crashed restore is discarded.
@@ -60,7 +74,7 @@ export function restoreDb({ backup, dataDir, expectedSha256, ownerUid = null, ow
     fs.unlinkSync(tmp);
     throw new Error('temp copy hash mismatch; live DB untouched');
   }
-  sqliteCheck(tmp);
+  sqliteCheck(tmp, expectedSchemaVersion);
   fs.chmodSync(tmp, 0o600);
   if (ownerUid !== null) {
     try { fs.chownSync(tmp, ownerUid, ownerGid ?? ownerUid); }
@@ -73,8 +87,9 @@ export function restoreDb({ backup, dataDir, expectedSha256, ownerUid = null, ow
     try { fs.unlinkSync(live + suffix); } catch { /* absent */ }
   }
   fsyncDir(dataDir);
-  sqliteCheck(live);
-  return { restored: live, sha256: sha256File(live) };
+  sqliteCheck(live, expectedSchemaVersion);
+  return { restored: live, sha256: sha256File(live),
+    schemaVersion: sqliteSchemaVersion(live) };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -83,6 +98,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const result = restoreDb({
       backup: args.backup, dataDir: args['data-dir'] || '/data',
       expectedSha256: args['expected-sha256'],
+      expectedSchemaVersion: args['expected-schema-version']
+        ? Number(args['expected-schema-version']) : null,
       ownerUid: args['owner-uid'] ? Number(args['owner-uid']) : null,
       ownerGid: args['owner-gid'] ? Number(args['owner-gid']) : null,
     });

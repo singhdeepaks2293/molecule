@@ -107,16 +107,26 @@ export class Retention {
 
   // Delete only exact journaled IDs whose deadline has elapsed.
   // Never by tag, never broad membership, never a global prune.
-  async pruneEligible(operationId = null) {
+  async pruneEligible(operationId = null, { protectedIds = [] } = {}) {
     const deleted = [];
+    const protectedSet = new Set(protectedIds.filter(Boolean));
     for (const rec of this.retainedImages()) {
       if (!this.isEligible(rec)) continue;
       if (rec.role === 'current') continue; // serving image is never pruned here
-      // Never prune an image an alias still names as current/staged,
-      // whatever the latest retention role says (roles are per-record,
-      // aliases are live pointers).
+      // Explicit references (deployed/rollback target, candidate)
+      // are never pruned, whatever the deadline says.
+      if (protectedSet.has(rec.imageId)) {
+        this.journal.observation('image-prune-skipped-protected', {
+          operationId, imageId: rec.imageId, role: rec.role,
+        });
+        continue;
+      }
+      // Never prune an image an alias still names as
+      // current/staged/previous, whatever the latest retention
+      // role says (roles are per-record, aliases are live pointers;
+      // previous is the rollback target after a promotion).
       let aliased = false;
-      for (const alias of ['current', 'staged']) {
+      for (const alias of ['current', 'staged', 'previous']) {
         if (await this.docker.imageIdOf(aliasTag(alias)).catch(() => null) === rec.imageId) {
           aliased = true; break;
         }

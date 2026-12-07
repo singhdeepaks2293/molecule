@@ -509,7 +509,8 @@ test('reconcileTerminalGate: gateState absent allowed after proofs; null proof a
 });
 
 function fakeStartupSc({ action, att, ev, runningCommit = 'prev123', deployedCommit = 'prev123',
-    candidateCommit = 'cand123', helperError = null } = {}) {
+    candidateCommit = 'cand123', helperError = null, journalRecords = [],
+    freshEv = null } = {}) {
   const calls = [];
   const sc = {
     journalError: null, needsOperator: false, reconciled: false, reconcileReport: null,
@@ -520,7 +521,7 @@ function fakeStartupSc({ action, att, ev, runningCommit = 'prev123', deployedCom
     marker: { deploymentId: 'dep1', adoptionRecordHash: 'hash1', controlVolumeId: 'vol1',
       publicKeyFingerprint: 'fp1' },
     keys: { fingerprint: 'fp1' },
-    journal: { records: [], byteSize: 0, seq: 1,
+    journal: { records: journalRecords, byteSize: 0, seq: 1,
       stats: () => ({ records: 1 }), danglingIntents: () => [],
       find: () => [], head: () => ({ seq: 1, headHash: 'h' }), last: () => null,
       observation: (a, d) => calls.push(['observation', a, d]),
@@ -534,10 +535,10 @@ function fakeStartupSc({ action, att, ev, runningCommit = 'prev123', deployedCom
     engine: { status: async () => ({
       operation: { operationId: ev.operationId, state: ev.operationState, candidateCommit },
       deployment: { commit: runningCommit },
-    }) },
+    }), recordOutcome: async (...a) => calls.push(['recordOutcome', ...a]) },
     orchestrator: { runningOperationId: null, needsOperator: false,
       latestDeployedCommit: () => deployedCommit,
-      dbEvidence: async () => ev },
+      dbEvidence: async (opId) => (opId && freshEv ? freshEv : ev) },
     retention: { verifyRetained: async () => [] },
   };
   return { sc, calls };
@@ -692,4 +693,54 @@ test('operator recovery is idempotent: second run re-attests, never re-records o
   assert.equal(second.reattestedTerminalDeployed, true);
   assert.equal(second.engineGate.gated, false);
   assert.ok(!calls.some((c) => c[0] === 'recordOutcome'));
+});
+
+test('startup crash-stage: building crash failed closed, gated migrating needs operator, fresh verifying normal', async () => {
+  const { reconcileOnStartup } = await import('../sidecar.mjs');
+  const att = { attestationSeq: 3, gateState: 'absent', operationId: 'opOld',
+    operationState: 'promoted', operationTerminal: true, journalSeq: 1 };
+  const baseEv = { operationId: 'opNew', schemaVersion: 30,
+    instanceId: 'instance-uuid', source: 'signed-status',
+    observedAt: '2026-12-07T00:00:00Z' };
+
+  // Crash during building (pre-gate, run accepted, deployed still
+  // running): recorded failed + fresh attestation, no operator.
+  const building = fakeStartupSc({ action: 'consistent-ungated', att,
+    ev: { ...baseEv, operationState: 'building', operationTerminal: false },
+    freshEv: { ...baseEv, operationState: 'failed', operationTerminal: true },
+    journalRecords: [{ kind: 'run-accepted', operationId: 'opNew' }] });
+  const r1 = await reconcileOnStartup(building.sc);
+  assert.equal(r1.needsOperator, false, JSON.stringify(r1.steps));
+  assert.ok(building.calls.some((c) => c[0] === 'recordOutcome' && c[2] === 'failed'));
+  assert.ok(building.calls.some((c) => c[0] === 'issue' && c[1].operationState === 'failed'));
+  assert.ok(r1.steps.some((x) => x.step === 'crash-stage-recovery' && x.ok));
+
+  // Same crash but running != deployed: proof fails, operator.
+  const unproven = fakeStartupSc({ action: 'consistent-ungated', att,
+    ev: { ...baseEv, operationState: 'building', operationTerminal: false },
+    runningCommit: 'other999',
+    journalRecords: [{ kind: 'run-accepted', operationId: 'opNew' }] });
+  const r2 = await reconcileOnStartup(unproven.sc);
+  assert.equal(r2.needsOperator, true);
+  assert.ok(!unproven.calls.some((c) => c[0] === 'recordOutcome'));
+
+  // Crash during migrating (gate consistent-gated): stays gated,
+  // operator flagged with stage recovery, never auto-advanced.
+  const migrating = fakeStartupSc({ action: 'consistent-gated',
+    att: { ...att, gateState: 'set', operationId: 'opNew', operationState: 'migrating',
+      operationTerminal: false },
+    ev: { ...baseEv, operationState: 'migrating', operationTerminal: false },
+    journalRecords: [{ kind: 'run-accepted', operationId: 'opNew' }] });
+  const r3 = await reconcileOnStartup(migrating.sc);
+  assert.equal(r3.needsOperator, true);
+  const crashStep = r3.steps.find((x) => x.step === 'crash-stage-recovery');
+  assert.equal(crashStep.operationState, 'migrating');
+  assert.match(crashStep.recovery.action, /resume-health-gate/);
+
+  // Fresh verifying (GUI check, never accepted): normal, no operator.
+  const fresh = fakeStartupSc({ action: 'consistent-ungated', att,
+    ev: { ...baseEv, operationState: 'verifying', operationTerminal: false } });
+  const r4 = await reconcileOnStartup(fresh.sc);
+  assert.equal(r4.needsOperator, false, JSON.stringify(r4.steps));
+  assert.ok(r4.steps.some((x) => x.step === 'crash-stage-check' && x.ok));
 });

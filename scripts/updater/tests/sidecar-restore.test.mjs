@@ -117,3 +117,22 @@ test('restore.mjs atomic restore, stale WAL removal, hash refusal', () => {
   // Idempotent re-run.
   assert.equal(restoreDb({ backup, dataDir, expectedSha256: hash }).sha256, hash);
 });
+
+test('restore.mjs schema-version refusal leaves live DB untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-restore-schema-'));
+  const backup = path.join(dir, 'backup-op1.db');
+  execFileSync('sqlite3', [backup,
+    'CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES (28);']);
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir);
+  fs.writeFileSync(path.join(dataDir, 'molecule.db'), 'live-db');
+  const hash = sha256File(backup);
+  assert.throws(() => restoreDb({
+    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 30,
+  }), /schema version 28 != expected 30/);
+  assert.equal(fs.readFileSync(path.join(dataDir, 'molecule.db'), 'utf8'), 'live-db');
+  const result = restoreDb({
+    backup, dataDir, expectedSha256: hash, expectedSchemaVersion: 28,
+  });
+  assert.equal(result.schemaVersion, 28);
+});

@@ -1292,6 +1292,13 @@ pub struct HealthReport {
     pub layers: Vec<HealthLayer>,
     pub schema_version: u32,
     pub app_version: String,
+    /// Build identity baked into the image (MOLECULE_COMMIT) or the
+    /// release manifest commit: the updater requires this to equal
+    /// the candidate before promotion, so a health answer from a
+    /// different build never counts. None on builds that carry
+    /// neither (pre-identity engines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// Verify a SQLite file's integrity (Q3): open it read-only and
@@ -1529,11 +1536,23 @@ pub fn health_report(
         push(&mut layers, &mut passed, "gate", ok, detail);
     }
 
+    let commit = std::env::var("MOLECULE_COMMIT")
+        .ok()
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            repo_dir.and_then(|dir| {
+                std::fs::read_to_string(dir.join("release-manifest.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<ReleaseManifest>(&text).ok())
+                    .map(|m| m.commit)
+            })
+        });
     HealthReport {
         passed,
         layers,
         schema_version: engine.schema_version,
         app_version: crate::engine::APP_VERSION.to_string(),
+        commit,
     }
 }
 
