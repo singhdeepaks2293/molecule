@@ -40,7 +40,7 @@
  * Dockerfile.web) with --reuid/--regid/--groups (or --clear-groups),
  * --no-new-privs, and empty inheritable/ambient/bounding capability
  * sets. The entrypoint itself runs with cap_drop: [ALL] except
- * SETUID/SETGID/CHOWN/KILL (docker-compose.web.yml); those
+ * SETUID/SETGID/CHOWN/FOWNER/KILL (docker-compose.web.yml); those
  * capabilities are NOT inherited by the children — setpriv drops the
  * bounding set before exec, so a child cannot regain them.
  *
@@ -113,13 +113,56 @@ function warn(msg) {
   console.error(`molecule-entrypoint: ${msg}`);
 }
 
+/**
+ * Set exact owner/mode on one known path, verifying the result.
+ *
+ * Live failure (#35 bootstrap): compose drops ALL caps except
+ * SETUID/SETGID/CHOWN/KILL. chmod(2) needs ownership or CAP_FOWNER,
+ * so chown-then-chmod on /rpc (owner becomes engine 10002) died with
+ * EPERM and the candidate restart-looped — while the same image ran
+ * fine isolated under Docker's default caps (which include FOWNER).
+ * Compose now also grants FOWNER to this entrypoint (children drop
+ * the bounding set), but path prep must not depend on it:
+ *  - already exact owner/mode: touch nothing (a pre-chowned volume
+ *    from bootstrap/orchestrator needs no chmod at all);
+ *  - otherwise chmod best-effort, chown, chmod again — tolerating
+ *    EPERM at each step — then verify the final stat is exact.
+ *    (chmod before chown alone is insufficient: chown clears the
+ *    setgid bit without CAP_FSETID, so 2710 must be re-applied or
+ *    already present after the chown.)
+ *  - fail only when the final owner/mode is actually wrong, i.e.
+ *    the socket/data dir would be unusable or over-permissive.
+ */
+function ensureOwnerMode(path, uid, gid, mode) {
+  const exact = () => {
+    const st = statSync(path);
+    return st.uid === uid && st.gid === gid && (st.mode & 0o7777) === mode;
+  };
+  if (exact()) return;
+  const attempt = (fn) => {
+    try {
+      fn();
+    } catch (err) {
+      if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+    }
+  };
+  attempt(() => chmodSync(path, mode));
+  if (!exact()) attempt(() => chownSync(path, uid, gid));
+  if (!exact()) attempt(() => chmodSync(path, mode));
+  if (!exact()) {
+    const st = statSync(path);
+    throw new Error(
+      `${path} owner/mode ${st.uid}:${st.gid} ${(st.mode & 0o7777).toString(8)} ` +
+        `!= required ${uid}:${gid} ${mode.toString(8)} (entrypoint needs CAP_FOWNER ` +
+        `or a pre-chowned volume)`,
+    );
+  }
+}
+
 /** Create dir if absent; when root, set exact owner/mode. Never recurses. */
 function prepareDir(path, uid, gid, mode) {
   mkdirSync(path, { recursive: true, mode });
-  if (IS_ROOT) {
-    chownSync(path, uid, gid);
-    chmodSync(path, mode);
-  }
+  if (IS_ROOT) ensureOwnerMode(path, uid, gid, mode);
 }
 
 /** Chown/chmod one known file if it exists. Never follows into trees. */
@@ -134,10 +177,7 @@ function prepareKnownFile(path, uid, gid, mode) {
     warn(`known path ${path} exists but is not a regular file; leaving it untouched.`);
     return true;
   }
-  if (IS_ROOT) {
-    chownSync(path, uid, gid);
-    chmodSync(path, mode);
-  }
+  if (IS_ROOT) ensureOwnerMode(path, uid, gid, mode);
   return true;
 }
 

@@ -1605,9 +1605,14 @@ async function bootstrapPromote(opts, projectDir, webUrl, op) {
     runStreamed(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data:ro`,
       "-v", `${resolve(backupDir)}:/backup`, "alpine:3.19", "sh", "-c", "cp -a /data/. /backup/ && ls -la /backup"]);
     console.log(`Backup: ${backupDir}`);
+    // Pre-chown every volume the candidate entrypoint prepares, rpc
+    // included: /rpc must arrive 10002:10003 mode 2710, otherwise
+    // entrypoint chmod after chown needs CAP_FOWNER and a candidate
+    // under cap_drop ALL restart-loops on EPERM chmod '/rpc'.
     runStreamed(["docker", "run", "--rm", "-v", `${project}_molecule-data:/data`,
-      "-v", `${project}_molecule-repo:/repo`, "alpine:3.19", "sh", "-c",
-      "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo && ls -lan /data /repo | head -20"]);
+      "-v", `${project}_molecule-repo:/repo`,
+      "-v", `${project}_molecule-updater-rpc:/rpc`, "alpine:3.19", "sh", "-c",
+      "chown -R 10002:10002 /data && chmod 700 /data && chown -R 10002:10003 /repo && chmod 2770 /repo && chown 10002:10003 /rpc && chmod 2710 /rpc && ls -lan /data /repo /rpc | head -20"]);
     composeUp(tag);
     const started = Date.now();
     const deadline = started + Number(opts["health-timeout-sec"] || 300) * 1000;

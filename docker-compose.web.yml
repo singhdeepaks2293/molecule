@@ -72,10 +72,13 @@ services:
       - molecule-updater-rpc:/rpc
     # Root entrypoint drops to per-child UIDs via setpriv
     # (no_new_privs, empty capability sets). The entrypoint itself
-    # keeps only the four capabilities it needs; children inherit
-    # none of them.
+    # keeps only the capabilities it needs; children inherit none.
+    # FOWNER is required for chmod on paths the entrypoint has just
+    # chowned to the engine UID (e.g. /rpc 2710): without it the
+    # candidate died EPERM on chmod '/rpc' under compose while the
+    # same image was healthy isolated (default caps include FOWNER).
     cap_drop: [ALL]
-    cap_add: [SETUID, SETGID, CHOWN, KILL]
+    cap_add: [SETUID, SETGID, CHOWN, FOWNER, KILL]
     security_opt:
       - no-new-privileges:true
     read_only: true
