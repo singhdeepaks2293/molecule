@@ -48,7 +48,19 @@ export type IconName =
   | "sparkle"
   | "clipboard"
   | "close"
-  | "menu";
+  | "menu"
+  | "command"
+  | "sun"
+  | "moon"
+  | "rows"
+  | "panelLeft"
+  | "undo"
+  | "redo"
+  | "maximize"
+  | "keyboard"
+  | "chevronRight"
+  | "arrowLeft"
+  | "external";
 
 const PATHS: Record<IconName, ReactNode> = {
   grid: (
@@ -278,6 +290,79 @@ const PATHS: Record<IconName, ReactNode> = {
   menu: (
     <>
       <path d="M4 6.5h16M4 12h16M4 17.5h16" />
+    </>
+  ),
+  command: (
+    <>
+      <path d="M9 9V6a3 3 0 1 0-3 3h3z" />
+      <path d="M15 9h3a3 3 0 1 0-3-3v3z" />
+      <path d="M15 15v3a3 3 0 1 0 3-3h-3z" />
+      <path d="M9 15H6a3 3 0 1 0 3 3v-3z" />
+      <path d="M9 9h6v6H9z" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2L19 19M19 5l-1.8 1.8M6.8 17.2L5 19" />
+    </>
+  ),
+  moon: (
+    <>
+      <path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z" />
+    </>
+  ),
+  rows: (
+    <>
+      <path d="M4 5.5h16M4 12h16M4 18.5h16" />
+      <path d="M4 8.8h10M4 15.2h10" />
+    </>
+  ),
+  panelLeft: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="1.5" />
+      <path d="M9.5 4.5v15" />
+    </>
+  ),
+  undo: (
+    <>
+      <path d="M8 5L4 9l4 4" />
+      <path d="M4 9h10a5 5 0 0 1 0 10h-3" />
+    </>
+  ),
+  redo: (
+    <>
+      <path d="M16 5l4 4-4 4" />
+      <path d="M20 9H10a5 5 0 0 0 0 10h3" />
+    </>
+  ),
+  maximize: (
+    <>
+      <path d="M8.5 3.5h-5v5M15.5 3.5h5v5M8.5 20.5h-5v-5M15.5 20.5h5v-5" />
+    </>
+  ),
+  keyboard: (
+    <>
+      <rect x="2.5" y="6" width="19" height="12" rx="1.5" />
+      <path d="M6 9.5h.01M10 9.5h.01M14 9.5h.01M18 9.5h.01M6 13h.01M18 13h.01M9 15.5h6" />
+    </>
+  ),
+  chevronRight: (
+    <>
+      <path d="M9 5l7 7-7 7" />
+    </>
+  ),
+  arrowLeft: (
+    <>
+      <path d="M20 12H5" />
+      <path d="M11 6l-6 6 6 6" />
+    </>
+  ),
+  external: (
+    <>
+      <path d="M14 4h6v6" />
+      <path d="M20 4L11 13" />
+      <path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V8a1.5 1.5 0 0 1 1.5-1.5H12" />
     </>
   ),
 };

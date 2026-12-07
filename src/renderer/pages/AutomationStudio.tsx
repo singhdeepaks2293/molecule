@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Badge, Button } from "../components/primitives";
 import { Dialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
@@ -19,6 +19,12 @@ import {
 import {
   STUDIO_TEMPLATES,
   childLists,
+  clampPaneWidth,
+  emptyHistory,
+  historyRecord,
+  historyRedo,
+  historyUndo,
+  minimapScale,
   cloneSteps,
   countSteps,
   findStep,
@@ -30,6 +36,7 @@ import {
   uniqueKey,
   validateDraft,
   walkSteps,
+  type EditHistory,
   type SimTraceEntry,
   type StudioStep,
 } from "../lib/studio";
@@ -79,6 +86,34 @@ const emptyDraft = (): Draft => ({
   enabled: false,
 });
 
+/* Resizable palette/inspector columns. Widths + collapsed state
+ * persist locally (authoring chrome only, never sent to engine). */
+const PALETTE_DEFAULT = 280, PALETTE_MIN = 200, PALETTE_MAX = 440;
+const INSPECTOR_DEFAULT = 320, INSPECTOR_MIN = 240, INSPECTOR_MAX = 520;
+const PANES_KEY = "molecule.studio.panes.v1";
+interface PanePrefs { paletteWidth: number; inspectorWidth: number; paletteCollapsed: boolean; inspectorCollapsed: boolean; }
+function readPanePrefs(): PanePrefs {
+  const dflt: PanePrefs = { paletteWidth: PALETTE_DEFAULT, inspectorWidth: INSPECTOR_DEFAULT, paletteCollapsed: false, inspectorCollapsed: false };
+  try {
+    const raw = window.localStorage.getItem(PANES_KEY);
+    if (!raw) return dflt;
+    const v = JSON.parse(raw) as Partial<PanePrefs>;
+    return {
+      paletteWidth: clampPaneWidth(Number(v.paletteWidth), PALETTE_MIN, PALETTE_MAX, PALETTE_DEFAULT),
+      inspectorWidth: clampPaneWidth(Number(v.inspectorWidth), INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT),
+      paletteCollapsed: v.paletteCollapsed === true,
+      inspectorCollapsed: v.inspectorCollapsed === true,
+    };
+  } catch { return dflt; }
+}
+
+/** True while the user is typing — global shortcuts must not steal
+ *  keys (native text undo, Delete, "?"…) from form fields. */
+function isTypingTarget(t: EventTarget | null): boolean {
+  if (!(t instanceof HTMLElement)) return false;
+  return t.isContentEditable || !!t.closest('input, textarea, select, [contenteditable="true"]');
+}
+
 function draftFromDefinition(def: WorkflowDefinition): Draft {
   return {
     id: def.id,
@@ -121,7 +156,17 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [error, setError] = useState<string | null>(null);
 
   const [draft, setDraft] = useState<Draft>(emptyDraft);
-  const [dirty, setDirty] = useState(false);
+  // Dirty is derived against the last loaded/saved snapshot, so
+  // undoing back to it reads clean again. null = never saved
+  // (template draft), always dirty until first save.
+  const [baseline, setBaseline] = useState<string | null>(() => JSON.stringify(emptyDraft()));
+  const [history, setHistory] = useState<EditHistory<Draft>>(emptyHistory);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [initialPanes] = useState(readPanePrefs);
+  const [paletteWidth, setPaletteWidth] = useState(initialPanes.paletteWidth);
+  const [inspectorWidth, setInspectorWidth] = useState(initialPanes.inspectorWidth);
+  const [paletteCollapsed, setPaletteCollapsed] = useState(initialPanes.paletteCollapsed);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(initialPanes.inspectorCollapsed);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [tab, setTab] = useState<EditorTab>("visual");
   const [zoom, setZoom] = useState(1);
@@ -141,6 +186,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [signalName, setSignalName] = useState("");
   const [approvalReason, setApprovalReason] = useState("");
   const dragRef = useRef<{ key: string; dx: number; dy: number } | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const lastEditRef = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -172,21 +220,73 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   );
   const errors = issues.filter((i) => i.level === "error");
   const selectedLoc = selectedKey ? findStep(draft.steps, selectedKey) ?? findStep(draft.compensation, selectedKey) : null;
+  const dirty = baseline === null || JSON.stringify(draft) !== baseline;
   const waiting = instances.filter((i) => i.status === "waiting");
   const pendingApprovals = approvals.filter((a) => a.state === "pending");
 
+  // Every draft edit funnels through mutate, so history hooks in
+  // here. Edits within 800ms coalesce into one undo step (typing
+  // in the inspector); the pre-burst snapshot is what undo restores.
   const mutate = (fn: (d: Draft) => Draft) => {
-    setDraft((d) => fn(JSON.parse(JSON.stringify(d)) as Draft));
-    setDirty(true);
+    const prev = draftRef.current;
+    const next = fn(JSON.parse(JSON.stringify(prev)) as Draft);
+    if (JSON.stringify(next) === JSON.stringify(prev)) return;
+    const now = Date.now();
+    if (now - lastEditRef.current > 800) {
+      setHistory((h) => historyRecord(h, prev));
+    }
+    lastEditRef.current = now;
+    draftRef.current = next;
+    setDraft(next);
     setSimTrace(null);
+  };
+
+  const resetHistory = () => { setHistory(emptyHistory()); lastEditRef.current = 0; };
+
+  const applyRestored = (next: Draft) => {
+    draftRef.current = next;
+    setDraft(next);
+    setSimTrace(null);
+    lastEditRef.current = 0; // next edit snapshots afresh
+    if (selectedKey && !findStep(next.steps, selectedKey) && !findStep(next.compensation, selectedKey)) {
+      setSelectedKey(null);
+    }
+    if (tab === "definition") {
+      setDefJsonText(JSON.stringify({ id: next.id, name: next.name, triggerEventType: next.triggerEventType, steps: next.steps, compensation: next.compensation }, null, 2));
+    }
+  };
+  const undo = () => {
+    const r = historyUndo(history, draftRef.current);
+    if (!r.restored) return;
+    setHistory(r.history);
+    applyRestored(r.restored);
+  };
+  const redo = () => {
+    const r = historyRedo(history, draftRef.current);
+    if (!r.restored) return;
+    setHistory(r.history);
+    applyRestored(r.restored);
+  };
+  const deleteSelected = () => {
+    if (!selectedKey) return;
+    const key = selectedKey;
+    mutate((d) => {
+      const loc = findStep(d.steps, key) ?? findStep(d.compensation, key);
+      if (loc) loc.list.splice(loc.index, 1);
+      return d;
+    });
+    setSelectedKey(null);
   };
 
   const openDefinition = async (id: string, version?: number) => {
     const res = await getApi().getWorkflowDefinition(id, version);
     if (!res.ok) { notify("error", res.error.message); return; }
-    setDraft(draftFromDefinition(res.data));
+    const loaded = draftFromDefinition(res.data);
+    draftRef.current = loaded;
+    setDraft(loaded);
+    setBaseline(JSON.stringify(loaded));
+    resetHistory();
     setVersions(res.data.versions);
-    setDirty(false);
     setOffsets({});
     setSelectedKey(res.data.steps[0]?.key ?? null);
     setSimTrace(null);
@@ -202,13 +302,16 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       if (a) l.step.actionVersion = a.version;
     });
     pin(made.steps); pin(made.compensation);
-    setDraft({
+    const templateDraft: Draft = {
       id: made.id, name: made.name, triggerEventType: made.triggerEventType,
       conditionText: "", steps: made.steps, compensation: made.compensation,
       isNew: !definitions.some((d) => d.id === made.id), version: null, enabled: false,
-    });
+    };
+    draftRef.current = templateDraft;
+    setDraft(templateDraft);
     setSimInput(JSON.stringify(made.sampleInput, null, 2));
-    setDirty(true);
+    setBaseline(null); // unsaved until first save mints a version
+    resetHistory();
     setOffsets({});
     setSelectedKey(made.steps[0]?.key ?? null);
     notify("success", `Template "${t.name}" loaded as a draft — save to create a version.`);
@@ -261,8 +364,13 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       else notify("error", en.error.message);
     }
     setBusy(false);
-    setDraft(draftFromDefinition(saved));
-    setDirty(false);
+    const savedDraft = draftFromDefinition(saved);
+    draftRef.current = savedDraft;
+    setDraft(savedDraft);
+    setBaseline(JSON.stringify(savedDraft));
+    // Undo across a first create would resurrect isNew and re-create;
+    // across later saves it is a feature (revert + save new version).
+    if (draft.isNew) resetHistory();
     setDefinitions((prev) => {
       const rest = prev.filter((d) => d.id !== saved.id);
       return [...rest, saved].sort((a, b) => a.id.localeCompare(b.id));
@@ -302,6 +410,48 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     navigate("/app/studio/runs");
   };
 
+  /* Keyboard shortcuts. One listener delegating to the latest
+   * render's handler via ref, so it never sees stale state. */
+  const onShortcut = (e: KeyboardEvent) => {
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
+    const typing = isTypingTarget(e.target);
+    if (mod && key === "s") {
+      e.preventDefault();
+      if (view === "builder" && canManage && !busy) void save(false);
+      return;
+    }
+    if (mod && key === "z" && !typing) {
+      e.preventDefault();
+      if (e.shiftKey) redo(); else undo();
+      return;
+    }
+    if (mod && key === "y" && !typing) { e.preventDefault(); redo(); return; }
+    if (e.key === "Escape" && (showShortcuts || showJson || showVersions || showSim)) {
+      setShowShortcuts(false); setShowJson(false); setShowVersions(false); setShowSim(false);
+      return;
+    }
+    if (typing || mod || e.altKey) return;
+    if (e.key === "Escape") { setSelectedKey(null); return; }
+    if (e.key === "?") { e.preventDefault(); setShowShortcuts(true); return; }
+    if (e.key === "Delete" && view === "builder" && canManage && selectedKey) {
+      e.preventDefault();
+      deleteSelected();
+    }
+  };
+  const shortcutRef = useRef(onShortcut);
+  shortcutRef.current = onShortcut;
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => shortcutRef.current(e);
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PANES_KEY, JSON.stringify({ paletteWidth, inspectorWidth, paletteCollapsed, inspectorCollapsed }));
+    } catch { /* storage unavailable: widths just don't persist */ }
+  }, [paletteWidth, inspectorWidth, paletteCollapsed, inspectorCollapsed]);
+
   if (!canRead) {
     return (
       <EmptyState
@@ -317,6 +467,21 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const graphNodes = layoutGraph(draft.steps);
   const graphHeight = Math.max(360, graphNodes.length * 118 + 60);
   const graphWidth = Math.max(640, ...graphNodes.map((n) => n.x + (offsets[n.loc.step.key]?.x ?? 0) + 280));
+  // One edge list drives both the canvas SVG and the minimap, so
+  // the overview can never disagree with the canvas.
+  const nodePos = (n: (typeof graphNodes)[number]) => ({
+    x: n.x + (offsets[n.loc.step.key]?.x ?? 0),
+    y: n.y + (offsets[n.loc.step.key]?.y ?? 0),
+  });
+  const graphEdges = graphNodes.flatMap((n, i) => {
+    const parent = n.loc.parentKey ? graphNodes.find((g) => g.loc.step.key === n.loc.parentKey) : null;
+    const from = parent ?? (i > 0 ? graphNodes[i - 1] : null);
+    if (!from) return [];
+    const f = nodePos(from);
+    const p = nodePos(n);
+    return [{ key: n.loc.step.key, label: n.loc.branchLabel, x1: f.x + 110, y1: f.y + 84, x2: p.x + 110, y2: p.y }];
+  });
+  const miniScale = minimapScale(graphWidth, graphHeight, 184, 124);
 
   const paletteGroups = new Map<string, NonNullable<WorkflowCatalog["actions"]>>();
   for (const a of catalogue?.actions ?? []) {
@@ -334,6 +499,11 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           <span className="studio-crumb"> {draft.name}{draft.version ? ` · v${draft.version}` : " · draft"}{dirty ? " · unsaved" : ""}</span>
         </div>
         <div className="studio-top-actions">
+          <Button variant="ghost" disabled={history.past.length === 0} onClick={undo} title="Undo draft edit (Ctrl/Cmd+Z)" aria-label="Undo draft edit">Undo</Button>
+          <Button variant="ghost" disabled={history.future.length === 0} onClick={redo} title="Redo draft edit (Shift+Ctrl/Cmd+Z)" aria-label="Redo draft edit">Redo</Button>
+          <Button variant="ghost" aria-pressed={!paletteCollapsed} onClick={() => setPaletteCollapsed((c) => !c)} title="Show or hide the palette column">{paletteCollapsed ? "Show palette" : "Hide palette"}</Button>
+          <Button variant="ghost" aria-pressed={!inspectorCollapsed} onClick={() => setInspectorCollapsed((c) => !c)} title="Show or hide the inspector column">{inspectorCollapsed ? "Show inspector" : "Hide inspector"}</Button>
+          <Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)">Shortcuts</Button>
           <Button variant="ghost" onClick={() => notify(errors.length ? "error" : "success", errors.length ? `${errors.length} error(s), ${issues.length - errors.length} warning(s)` : "Draft is valid (engine re-validates at save).")}>Validate</Button>
           <Button variant="ghost" onClick={() => setShowJson(true)}>View JSON</Button>
           <Button variant="ghost" onClick={() => { if (!draft.isNew) void openDefinition(draft.id).then(() => setShowVersions(true)); }} disabled={draft.isNew}>Versions</Button>
@@ -341,8 +511,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         </div>
       </header>
 
-      <div className="studio-workspace">
-        <aside className="studio-sidebar">
+      <div
+        className="studio-workspace"
+        style={{
+          "--studio-palette-w": `${paletteCollapsed ? 0 : paletteWidth}px`,
+          "--studio-inspector-w": `${inspectorCollapsed ? 0 : inspectorWidth}px`,
+        } as CSSProperties}
+      >
+        <aside className={`studio-sidebar${paletteCollapsed ? " collapsed" : ""}`} aria-hidden={paletteCollapsed || undefined}>
           <div className="studio-side-title">Studio</div>
           <button type="button" className={`studio-navitem${view === "builder" ? " active" : ""}`} onClick={() => navigate("/app/studio")}>Builder</button>
           <button type="button" className={`studio-navitem${view === "approvals" ? " active" : ""}`} onClick={() => navigate("/app/studio/approvals")}>
@@ -363,7 +539,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               <option key={d.id} value={d.id}>{d.id} · v{d.version}{d.enabled ? "" : " (disabled)"}</option>
             ))}
           </select>
-          <button type="button" className="studio-navitem" onClick={() => { setDraft(emptyDraft()); setDirty(false); setSelectedKey(null); }}>+ New workflow</button>
+          <button type="button" className="studio-navitem" onClick={() => { const fresh = emptyDraft(); draftRef.current = fresh; setDraft(fresh); setBaseline(JSON.stringify(fresh)); resetHistory(); setSelectedKey(null); setOffsets({}); setSimTrace(null); }}>+ New workflow</button>
 
           <div className="studio-divider" />
           <div className="studio-side-title">Starter templates</div>
@@ -422,6 +598,13 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           ))}
           {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}
         </aside>
+        <PaneSeparator
+          label="Resize palette column"
+          value={paletteCollapsed ? 0 : paletteWidth}
+          min={PALETTE_MIN} max={PALETTE_MAX} collapsed={paletteCollapsed}
+          onResize={(w) => { setPaletteWidth(clampPaneWidth(w, PALETTE_MIN, PALETTE_MAX, PALETTE_DEFAULT)); setPaletteCollapsed(false); }}
+          onReset={() => { setPaletteWidth(PALETTE_DEFAULT); setPaletteCollapsed(false); }}
+        />
         <main className="studio-main">
           {view === "builder" ? (
             <>
@@ -481,26 +664,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                   <div className="studio-graph" style={{ height: graphHeight }}>
                     <div style={{ transform: `scale(${zoom})`, transformOrigin: "0 0", width: graphWidth, height: graphHeight, position: "relative" }}>
                       <svg className="studio-edges" width={graphWidth} height={graphHeight}>
-                        {graphNodes.map((n, i) => {
-                          const pos = (m: typeof n) => ({
-                            x: m.x + (offsets[m.loc.step.key]?.x ?? 0),
-                            y: m.y + (offsets[m.loc.step.key]?.y ?? 0),
-                          });
-                          const p = pos(n);
-                          const parent = n.loc.parentKey ? graphNodes.find((g) => g.loc.step.key === n.loc.parentKey) : null;
-                          const prev = i > 0 ? graphNodes[i - 1] : null;
-                          const from = parent ?? prev;
-                          if (!from) return null;
-                          const f = pos(from);
-                          return (
-                            <g key={n.loc.step.key}>
-                              <path d={`M ${f.x + 110} ${f.y + 84} C ${f.x + 110} ${f.y + 108}, ${p.x + 110} ${p.y - 24}, ${p.x + 110} ${p.y}`} className="studio-edge" />
-                              {n.loc.branchLabel ? (
-                                <text x={(f.x + p.x) / 2 + 116} y={(f.y + p.y) / 2 + 44} className="studio-edge-label">{n.loc.branchLabel}</text>
-                              ) : null}
-                            </g>
-                          );
-                        })}
+                        {graphEdges.map((e) => (
+                          <g key={e.key}>
+                            <path d={`M ${e.x1} ${e.y1} C ${e.x1} ${e.y1 + 24}, ${e.x2} ${e.y2 - 24}, ${e.x2} ${e.y2}`} className="studio-edge" />
+                            {e.label ? (
+                              <text x={(e.x1 + e.x2) / 2 + 6} y={(e.y1 + e.y2) / 2 + 2} className="studio-edge-label">{e.label}</text>
+                            ) : null}
+                          </g>
+                        ))}
                       </svg>
                       {graphNodes.map((n) => {
                         const s = n.loc.step;
@@ -540,6 +711,34 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                       ) : null}
                     </div>
                   </div>
+                  {graphNodes.length > 0 ? (
+                    <div className="studio-minimap" role="group" aria-label="Canvas minimap — click a step to select it">
+                      <svg width={Math.ceil(graphWidth * miniScale)} height={Math.ceil(graphHeight * miniScale)}>
+                        {graphEdges.map((e) => (
+                          <g key={e.key}>
+                            <line x1={e.x1 * miniScale} y1={e.y1 * miniScale} x2={e.x2 * miniScale} y2={e.y2 * miniScale} className="studio-minimap-edge" />
+                            <circle cx={e.x2 * miniScale} cy={e.y2 * miniScale} r={1.6} className="studio-minimap-dot" />
+                          </g>
+                        ))}
+                        {graphNodes.map((n) => {
+                          const pos = nodePos(n);
+                          const status = simStatus.get(n.loc.step.key);
+                          return (
+                            <rect
+                              key={n.loc.step.key}
+                              x={pos.x * miniScale} y={pos.y * miniScale}
+                              width={Math.max(4, 220 * miniScale)} height={Math.max(3, 84 * miniScale)}
+                              rx={2}
+                              className={`studio-minimap-node${selectedKey === n.loc.step.key ? " selected" : ""}${status ? ` sim-${status}` : ""}${isControlType(n.loc.step.type) ? " control" : ""}`}
+                              onClick={() => setSelectedKey(n.loc.step.key)}
+                            >
+                              <title>{`${n.loc.step.key} (${n.loc.step.type})`}</title>
+                            </rect>
+                          );
+                        })}
+                      </svg>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -711,8 +910,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             </section>
           ) : null}
         </main>
-
-        <aside className="studio-inspector">
+        <PaneSeparator
+          label="Resize inspector column"
+          value={inspectorCollapsed ? 0 : inspectorWidth}
+          min={INSPECTOR_MIN} max={INSPECTOR_MAX} collapsed={inspectorCollapsed} invert
+          onResize={(w) => { setInspectorWidth(clampPaneWidth(w, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT)); setInspectorCollapsed(false); }}
+          onReset={() => { setInspectorWidth(INSPECTOR_DEFAULT); setInspectorCollapsed(false); }}
+        />
+        <aside className={`studio-inspector${inspectorCollapsed ? " collapsed" : ""}`} aria-hidden={inspectorCollapsed || undefined}>
           <div className="studio-side-title">Properties</div>
           {selectedLoc ? (
             <Inspector
@@ -725,12 +930,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                 return d;
               })}
               onRename={(key) => { setSelectedKey(key); }}
-              onDelete={() => mutate((d) => {
-                const loc = findStep(d.steps, selectedLoc.step.key) ?? findStep(d.compensation, selectedLoc.step.key);
-                if (loc) loc.list.splice(loc.index, 1);
-                setSelectedKey(null);
-                return d;
-              })}
+              onDelete={deleteSelected}
               onMove={(dir) => mutate((d) => {
                 const loc = findStep(d.steps, selectedLoc.step.key) ?? findStep(d.compensation, selectedLoc.step.key);
                 if (loc) {
@@ -779,14 +979,20 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             <Button variant="ghost" onClick={async () => {
               const res = await getApi().disableWorkflowDefinition(draft.id);
               if (!res.ok) notify("error", res.error.message);
-              else { setDraft(draftFromDefinition(res.data)); notify("success", "Definition disabled."); void load(); }
+              else { const loaded = draftFromDefinition(res.data); draftRef.current = loaded; setDraft(loaded); setBaseline(JSON.stringify(loaded)); notify("success", "Definition disabled."); void load(); }
             }}>Disable (unpublish)</Button>
           ) : null}
         </aside>
 
       </div>
       <footer className="studio-statusbar">
+        <span className="studio-statusbar-item">
+          <span className="studio-statusbar-dot" data-state={dirty ? "waiting" : "ok"} />
+          {dirty ? "Unsaved changes" : "Saved"}
+        </span>
         <span>{errors.length ? `${errors.length} validation error(s)` : "Valid draft"}</span>
+        <span>Zoom {Math.round(zoom * 100)}%</span>
+        <span>{selectedKey ? <>Selected <code>{selectedKey}</code></> : "No step selected"}</span>
         <span>{countSteps(draft.steps)} step(s) · {countSteps(draft.compensation)} compensation</span>
         <span>{waiting.length} waiting run(s) · {pendingApprovals.length} pending approval(s)</span>
         <span className="studio-status-right">Molecule Automation Studio · molecule-flow/1{catalogue ? ` · catalogue v${catalogue.catalogueVersion}` : ""}</span>
@@ -827,7 +1033,77 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           </ol>
         </Dialog>
       ) : null}
+      {showShortcuts ? (
+        <Dialog title="Keyboard shortcuts" onClose={() => setShowShortcuts(false)}>
+          <table className="studio-shortcuts">
+            <tbody>
+              <tr><td><kbd>Ctrl/Cmd+K</kbd></td><td>Command palette (shell)</td></tr>
+              <tr><td><kbd>Ctrl/Cmd+S</kbd></td><td>Save version (Builder)</td></tr>
+              <tr><td><kbd>Ctrl/Cmd+Z</kbd></td><td>Undo draft edit</td></tr>
+              <tr><td><kbd>Shift+Ctrl/Cmd+Z</kbd> / <kbd>Ctrl+Y</kbd></td><td>Redo draft edit</td></tr>
+              <tr><td><kbd>Delete</kbd></td><td>Delete selected step (not while typing)</td></tr>
+              <tr><td><kbd>?</kbd></td><td>This shortcuts list</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Close dialog, or clear step selection</td></tr>
+              <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Resize a focused column separator (Home/End = min/max, double-click resets)</td></tr>
+            </tbody>
+          </table>
+          <p className="studio-sub">Undo/redo cover draft edits in this session only; saving still mints a new engine version.</p>
+        </Dialog>
+      ) : null}
     </div>
+  );
+}
+
+/** Draggable/keyboard column separator (WAI-ARIA window splitter).
+ *  Dragging or arrowing a collapsed column reopens it at min width. */
+function PaneSeparator({
+  label, value, min, max, collapsed, invert = false, onResize, onReset,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  collapsed: boolean;
+  invert?: boolean;
+  onResize: (width: number) => void;
+  onReset: () => void;
+}) {
+  const drag = useRef<{ startX: number; startWidth: number } | null>(null);
+  return (
+    <div
+      className="studio-separator"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuemin={collapsed ? 0 : min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      tabIndex={0}
+      title={`${label} — drag, arrow keys, double-click to reset`}
+      onDoubleClick={onReset}
+      onPointerDown={(e) => {
+        drag.current = { startX: e.clientX, startWidth: collapsed ? min : value };
+        if (collapsed) onResize(min);
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        const dx = (e.clientX - d.startX) * (invert ? -1 : 1);
+        onResize(d.startWidth + dx);
+      }}
+      onPointerUp={() => { drag.current = null; }}
+      onPointerCancel={() => { drag.current = null; }}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 64 : 16;
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          const dir = (e.key === "ArrowRight" ? 1 : -1) * (invert ? -1 : 1);
+          onResize((collapsed ? min : value) + dir * step);
+        } else if (e.key === "Home") { e.preventDefault(); onResize(min); }
+        else if (e.key === "End") { e.preventDefault(); onResize(max); }
+      }}
+    />
   );
 }
 

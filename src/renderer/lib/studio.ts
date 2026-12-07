@@ -495,3 +495,74 @@ export function layoutGraph(steps: StudioStep[]): GraphNode[] {
   });
   return nodes;
 }
+
+/* ---------------- editor chrome: history, pane widths, minimap ---------------- */
+
+/** Undo/redo stacks for draft snapshots. `present` lives in the
+ *  page (the live draft); these helpers only move snapshots
+ *  between stacks. Pure so the grouping/cap rules are testable. */
+export interface EditHistory<T> {
+  past: T[];
+  future: T[];
+}
+
+export const HISTORY_LIMIT = 50;
+
+export function emptyHistory<T>(): EditHistory<T> {
+  return { past: [], future: [] };
+}
+
+/** Record the pre-edit snapshot. A new edit invalidates redo. */
+export function historyRecord<T>(
+  h: EditHistory<T>,
+  previous: T,
+  limit: number = HISTORY_LIMIT,
+): EditHistory<T> {
+  const past = [...h.past, previous];
+  return { past: past.slice(Math.max(0, past.length - limit)), future: [] };
+}
+
+/** Pop the last snapshot; current draft becomes redoable. */
+export function historyUndo<T>(
+  h: EditHistory<T>,
+  current: T,
+): { history: EditHistory<T>; restored: T | null } {
+  if (h.past.length === 0) return { history: h, restored: null };
+  return {
+    history: { past: h.past.slice(0, -1), future: [current, ...h.future] },
+    restored: h.past[h.past.length - 1],
+  };
+}
+
+export function historyRedo<T>(
+  h: EditHistory<T>,
+  current: T,
+): { history: EditHistory<T>; restored: T | null } {
+  if (h.future.length === 0) return { history: h, restored: null };
+  return {
+    history: { past: [...h.past, current], future: h.future.slice(1) },
+    restored: h.future[0],
+  };
+}
+
+/** Clamp a persisted/dragged pane width; non-finite → fallback. */
+export function clampPaneWidth(
+  width: number,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (!Number.isFinite(width)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(width)));
+}
+
+/** Uniform scale fitting the whole graph into the minimap box. */
+export function minimapScale(
+  graphWidth: number,
+  graphHeight: number,
+  boxWidth: number,
+  boxHeight: number,
+): number {
+  if (graphWidth <= 0 || graphHeight <= 0) return 1;
+  return Math.min(boxWidth / graphWidth, boxHeight / graphHeight);
+}

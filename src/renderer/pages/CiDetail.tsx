@@ -591,20 +591,31 @@ export function CiDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader drawingNo={number}
-        title={`CI ${number}`}
-        description={ci.displayName ?? ci.name}
-        actions={
-          <>
+      <header className="detail-header">
+        <div className="detail-header-main">
+          <button type="button" className="detail-back" onClick={() => navigate("/app/cmdb")}>
+            Back to CMDB
+          </button>
+          <p className="detail-eyebrow">{number}</p>
+          <div className="detail-title-row">
+            <h1 className="detail-title">{`CI ${number}`}</h1>
+            <span className="detail-state">
+              <Badge tone={lifecycleTone(state)}>{ciLifecycleLabel(state)}</Badge>
+            </span>
+          </div>
+          {(ci.displayName ?? ci.name) ? (
+            <p className="detail-description">{ci.displayName ?? ci.name}</p>
+          ) : null}
+        </div>
+        <div className="detail-meta">
+          <span className="mono">{ci.ciClass}</span>
+          <div className="detail-actions">
             <Button onClick={() => { setPendingVerifyContext({ mode: "device-health", ciId: ci.id }); navigate("/app/checks"); }}>
               Verify device (device-health)
             </Button>
-            <Button variant="secondary" onClick={() => navigate("/app/cmdb")}>
-              Back to CMDB
-            </Button>
-          </>
-        }
-      />
+          </div>
+        </div>
+      </header>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -668,8 +679,9 @@ export function CiDetailPage({ number }: { number: string }) {
         </p>
       </Card>
 
-      <div className="card-grid" style={{ marginTop: 20 }}>
-        <Card title="Details">
+      <div className="detail-grid" style={{ marginTop: 20 }}>
+        <div className="detail-main">
+        <Card className="detail-panel" title="Details">
           <dl className="kv-list">
             <div><dt>Number</dt><dd className="mono">{ci.number}</dd></div>
             <div><dt>Name</dt><dd className="mono">{ci.name}</dd></div>
@@ -684,7 +696,7 @@ export function CiDetailPage({ number }: { number: string }) {
             <div><dt>Asset tag</dt><dd className="mono">{ci.assetTag ?? "—"}</dd></div>
           </dl>
         </Card>
-        <Card title="Ownership & provenance">
+        <Card className="detail-panel" title="Ownership & provenance">
           <dl className="kv-list">
             <div><dt>Owner</dt><dd>{ci.ownerId ?? "Unassigned"}</dd></div>
             <div><dt>Owner group</dt><dd>{ci.ownerGroup ?? "—"}</dd></div>
@@ -705,11 +717,13 @@ export function CiDetailPage({ number }: { number: string }) {
             ) : null}
           </dl>
         </Card>
-        <Card title="Typed attributes">
+        </div>
+        <aside className="detail-aside">
+        <Card className="detail-panel" title="Typed attributes">
           {Object.keys(ci.attributes).length === 0 ? (
             <p className="form-note">No attributes recorded for this CI.</p>
           ) : (
-            <dl className="kv-list">
+            <dl className="meta-list">
               {Object.entries(ci.attributes).map(([key, value]) => (
                 <div key={key}>
                   <dt className="mono">{key}</dt>
@@ -724,6 +738,7 @@ export function CiDetailPage({ number }: { number: string }) {
             absent — never inferred.
           </p>
         </Card>
+        </aside>
       </div>
 
       <div style={{ marginTop: 20 }}>

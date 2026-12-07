@@ -78,3 +78,35 @@ test("schema fields from catalogue inputSchema", () => {
   const fields = studio.schemaFields(catalogue.actions[0]);
   assert.deepEqual(fields.map((f) => [f.name, f.kind, f.required]), [["to", "json", true]]);
 });
+
+test("edit history: record/undo/redo, redo invalidated, cap", () => {
+  let h = studio.emptyHistory();
+  assert.equal(studio.historyUndo(h, "a").restored, null);
+  h = studio.historyRecord(h, "v0");
+  h = studio.historyRecord(h, "v1");
+  let r = studio.historyUndo(h, "v2");
+  assert.equal(r.restored, "v1");
+  r = studio.historyUndo(r.history, r.restored);
+  assert.equal(r.restored, "v0");
+  r = studio.historyRedo(r.history, r.restored);
+  assert.equal(r.restored, "v1");
+  // a fresh edit after undo clears the redo stack
+  h = studio.historyRecord(r.history, "v1");
+  assert.equal(h.future.length, 0);
+  assert.equal(studio.historyRedo(h, "vx").restored, null);
+  // cap keeps the newest snapshots
+  let big = studio.emptyHistory();
+  for (let i = 0; i < 60; i++) big = studio.historyRecord(big, i);
+  assert.equal(big.past.length, studio.HISTORY_LIMIT);
+  assert.equal(big.past[big.past.length - 1], 59);
+});
+
+test("pane width clamp + minimap scale", () => {
+  assert.equal(studio.clampPaneWidth(100, 200, 440, 280), 200);
+  assert.equal(studio.clampPaneWidth(999, 200, 440, 280), 440);
+  assert.equal(studio.clampPaneWidth(300.6, 200, 440, 280), 301);
+  assert.equal(studio.clampPaneWidth(Number.NaN, 200, 440, 280), 280);
+  assert.equal(studio.minimapScale(640, 360, 184, 124), 184 / 640);
+  assert.equal(studio.minimapScale(640, 2000, 184, 124), 124 / 2000);
+  assert.equal(studio.minimapScale(0, 0, 184, 124), 1);
+});

@@ -1,46 +1,52 @@
 /**
- * Molecule design tokens — the Blueprint world (DESIGN.md).
+ * Molecule design tokens — graphite ink, navy structure.
  *
- * The interface is a drawing office: a warm-white paper sheet, deep
- * ink-blue structure, hairline rules instead of shadows, and a
- * committed deep-blueprint rail. Light is the default; the dark
- * variant is a true blueprint (deep blue ground, white ink lines).
+ * Light: graphite ink on neutral paper, with navy carrying the
+ * primary actions and the committed navigation rail. Dark: a
+ * graphite-navy ground (neutral graphite first, navy as the tint —
+ * never a pure-blue sheet) with pale ink lines. Themes are real,
+ * separate token sets — never a colour inversion. `data-theme` on
+ * <html> is set by src/renderer/lib/theme.ts; `system` resolves in
+ * JS via prefers-color-scheme, so the CSS only carries the two
+ * concrete themes.
  *
- * Revision (whole-UI elevation): the Blueprint identity is unchanged
- * (paper #FAF9F6, ink #1B2A41, primary #1E40AF, committed rail).
- * What is new is the interaction layer borrowed from the owner's
- * VireoNet frontend (src/styles/tokens.css, Breeze-inspired framed
- * views): a highlight / highlight-soft selection pair, a framed-view
- * shadow, dense sticky table headers, precise focus rings, and thin
- * scrollbars — re-tuned to Blueprint blue, never Breeze cyan, so
- * every text pairing still passes WCAG AA by construction (measured
- * by contrast computation, not eyeballed; see DESIGN.md revision).
- * The old defect (white on #3686D8 at 3.78:1) stays gone: the
- * primary blue is #1E40AF (white on it 8.72:1), links #1D4ED8
- * (6.37:1 on paper), and the danger *fill* is now its own token
- * (--danger-solid) because white on the dark theme's danger *text*
- * colour (#E57373) measured only 2.99:1.
+ * Every text/background pairing below was checked by contrast
+ * computation against WCAG AA (4.5:1 for text), not eyeballed.
+ * Reference points: light ink on paper 14.52:1, ink-muted 7.05:1,
+ * ink-faint 5.44:1, link on paper 7.38:1, white on primary navy
+ * 11.27:1, rail-muted on rail 8.34:1, rail-faint on rail 6.86:1;
+ * dark ink on sheet 14.30:1, ink-muted 9.20:1, ink-faint 6.91:1,
+ * link on sheet 9.28:1, white on primary 6.70:1 (hover 5.85:1),
+ * rail-muted on rail 9.46:1. State text on its own tint and the
+ * white-on-danger-solid fill also pass in both themes — the danger
+ * *fill* stays its own token (--danger-solid) because the dark
+ * theme's danger *text* colour is too light to carry white labels.
  *
- * Type is a system workhorse stack (Liberation Sans / Liberation
- * Mono) because the product is offline-first — no webfont fetch.
- * Themes are real, separate token sets — never a color inversion.
- * `data-theme` on <html> is set by src/renderer/lib/theme.ts.
- * `system` resolves in JS via prefers-color-scheme; the CSS only
- * carries the two concrete themes.
+ * Type: Inter first for UI text and JetBrains Mono first for code,
+ * each followed by the existing offline system fallbacks. The
+ * product is offline-first and no webfont is fetched (no @font-face,
+ * no font URL): where Inter / JetBrains Mono are installed locally
+ * they are used, otherwise the stack falls through to Liberation /
+ * Noto / DejaVu and the platform UI fonts exactly as before.
+ *
+ * Density: `data-density="compact" | "comfortable"` on <html> (set
+ * and persisted by Shell.tsx, mirrored on the .shell element)
+ * retunes control heights and the spacing rhythm. Comfortable is
+ * the default and matches the pre-density metrics; compact tightens
+ * controls, fields, nav items, table rows and workspace padding.
+ * The 44px mobile touch targets in components.css still win at
+ * phone widths in both densities.
  *
  * Legacy names (--accent, --shell-bg, --text, ...) are aliases kept
  * for the existing component CSS; new code uses the canonical names.
- * --border / --surface-muted are defined here too: Settings.tsx
- * already referenced them with light-only fallbacks, which broke
- * dark parity; the aliases fix that without a logic change.
  */
 
 :root {
-  --font-ui: "Liberation Sans", "Noto Sans", "DejaVu Sans",
+  --font-ui: Inter, "Liberation Sans", "Noto Sans", "DejaVu Sans",
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial,
     sans-serif;
-  --font-mono: "Liberation Mono", "DejaVu Sans Mono", ui-monospace,
-    SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --font-mono: "JetBrains Mono", "Liberation Mono", "DejaVu Sans Mono",
+    ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius-sm: 4px;
   --radius-md: 6px;
@@ -59,10 +65,23 @@
   --font-size-xl: 20px;
   --font-size-2xl: 24px;
 
-  /* Control rhythm (Operate density): one height for buttons and
-   * fields so toolbars align on the 4px baseline grid. */
+  /* Control rhythm (comfortable density, the default): one height
+   * family for buttons and fields so toolbars align on the 4px
+   * baseline grid. The density blocks below retune these. */
   --control-h: 34px;
   --control-h-sm: 28px;
+  --control-pad-y: 6px;
+  --control-pad-x: 14px;
+  --field-h: 36px;
+  --field-pad-y: 8px;
+  --nav-item-h: 36px;
+  --nav-pad-y: 7px;
+  --tab-h: 36px;
+  --row-pad-y: 8px;
+  --header-pad-y: 9px;
+  --topbar-h: 56px;
+  --statusbar-h: 30px;
+  --workspace-pad: 24px;
 
   /* Motion: one authored ease, exponential ease-out, short. Every
    * transition in components.css uses these; reduced-motion zeroes
@@ -72,103 +91,151 @@
   --duration: 180ms;
 }
 
+/* --- Density -------------------------------------------------------
+ * Applied on <html> by Shell.tsx (and mirrored on .shell so the
+ * attribute is inspectable on the shell itself). Both selectors are
+ * listed so the tokens hold wherever the attribute lands. */
+
+:root[data-density="comfortable"],
+.shell[data-density="comfortable"] {
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --control-h: 34px;
+  --control-h-sm: 28px;
+  --control-pad-y: 6px;
+  --control-pad-x: 14px;
+  --field-h: 36px;
+  --field-pad-y: 8px;
+  --nav-item-h: 36px;
+  --nav-pad-y: 7px;
+  --tab-h: 36px;
+  --row-pad-y: 8px;
+  --header-pad-y: 9px;
+  --topbar-h: 56px;
+  --statusbar-h: 30px;
+  --workspace-pad: 24px;
+}
+
+:root[data-density="compact"],
+.shell[data-density="compact"] {
+  --space-3: 10px;
+  --space-4: 12px;
+  --space-5: 18px;
+  --space-6: 24px;
+  --control-h: 30px;
+  --control-h-sm: 26px;
+  --control-pad-y: 4px;
+  --control-pad-x: 10px;
+  --field-h: 32px;
+  --field-pad-y: 6px;
+  --nav-item-h: 32px;
+  --nav-pad-y: 5px;
+  --tab-h: 32px;
+  --row-pad-y: 6px;
+  --header-pad-y: 7px;
+  --topbar-h: 48px;
+  --statusbar-h: 26px;
+  --workspace-pad: 16px;
+}
+
 :root[data-theme="light"] {
   /* Native controls follow the light scheme. */
   color-scheme: light;
 
-  /* --- Blueprint world: paper sheet --- */
-  --sheet: #faf9f6;
-  --sheet-2: #f1eee7;
+  /* --- Graphite ink on neutral paper --- */
+  --sheet: #f7f7f5;
+  --sheet-2: #eceef0;
   --surface: #ffffff;
-  --surface-2: #f1eee7;
-  --surface-border: #c9d4e3;
-  --ink: #1b2a41;
-  --ink-muted: #4a5a6e;
-  --ink-faint: #5b6b7e;
-  --rule: #c9d4e3;
-  --rule-strong: #9fb0c6;
+  --surface-2: #eef0f2;
+  --surface-border: #c3cad3;
+  --ink: #20242b;
+  --ink-muted: #4b5563;
+  --ink-faint: #5c6672;
+  --rule: #c3cad3;
+  --rule-strong: #97a3b1;
 
-  /* --- Committed blue rail --- */
-  --rail: #1e3a5f;
-  --rail-2: #24486f;
-  --rail-3: #2a5078;
-  --rail-text: #dce6f2;
-  --rail-muted: #a9bcd4;
-  --rail-faint: #8fa6c2;
+  /* --- Committed navy rail --- */
+  --rail: #14263e;
+  --rail-2: #1b324f;
+  --rail-3: #23405f;
+  --rail-text: #e6edf5;
+  --rail-muted: #b3c1d3;
+  --rail-faint: #9db0c5;
   --rail-border: rgba(255, 255, 255, 0.12);
-  /* Active nav item frame (VireoNet Places-panel selection, on rail):
-   * a full hairline frame plus tint, never colour alone. */
+  /* Active nav item frame: a full hairline frame plus tint, never
+   * colour alone. */
   --rail-active-border: rgba(255, 255, 255, 0.28);
   --rail-focus: #ffffff;
 
-  /* --- Actions and links --- */
-  --primary: #1e40af;
-  --primary-hover: #1a3694;
-  --primary-active: #162c7a;
-  --link: #1d4ed8;
+  /* --- Actions and links: navy primary --- */
+  --primary: #1b3a6b;
+  --primary-hover: #17325c;
+  --primary-active: #12284a;
+  --link: #1e4f9c;
 
-  /* --- Highlight: selection and focus (VireoNet Breeze pair,
-   * re-tuned to Blueprint). --highlight is a non-text accent
-   * (borders, markers); text on --highlight-soft is --ink
-   * (11.96:1) or --link (5.55:1). --- */
-  --highlight: #2563eb;
-  --highlight-soft: #e2eafb;
-  --highlight-border: #93b4e8;
-  --row-hover: #f4f6fa;
+  /* --- Highlight: selection and focus. --highlight is a non-text
+   * accent (borders, markers); text on --highlight-soft is --ink
+   * (12.95:1) or --link (6.58:1). --- */
+  --highlight: #2563a8;
+  --highlight-soft: #e3ebf5;
+  --highlight-border: #8fb0d6;
+  --row-hover: #f1f3f6;
   --row-selected: var(--highlight-soft);
-  --header-bg: #f1eee7;
+  --header-bg: #eceef0;
 
   /* --- State --- */
   --ok: #166534;
-  --ok-bg: #e3efe6;
+  --ok-bg: #e2efe5;
   --warning: #92400e;
-  --warning-bg: #f7ecd2;
+  --warning-bg: #f6ecd4;
   --danger: #b91c1c;
   --danger-bg: #fbe3e1;
   --danger-solid: #b91c1c;
   --danger-solid-hover: #991b1b;
-  --info: #1d4ed8;
-  --info-bg: #e2eafb;
+  --info: #1e4f9c;
+  --info-bg: #e3ebf5;
 
-  /* --- Diff (VireoNet DiffViewer semantics, Blueprint tints).
-   * Sign (+/-) always accompanies the tint; never colour alone. --- */
-  --diff-add-bg: #e3efe6;
+  /* --- Diff tints. Sign (+/-) always accompanies the tint; never
+   * colour alone. --- */
+  --diff-add-bg: #e2efe5;
   --diff-add-text: #166534;
   --diff-remove-bg: #fbe3e1;
   --diff-remove-text: #b91c1c;
 
   /* --- Inputs and focus --- */
   --input-bg: #ffffff;
-  --input-border: #b9c4d0;
-  --input-border-hover: #8fa6c2;
-  --focus-ring: #1d4ed8;
-  --focus-halo: rgba(37, 99, 235, 0.16);
+  --input-border: #aeb8c4;
+  --input-border-hover: #7d8a99;
+  --focus-ring: #1e4f9c;
+  --focus-halo: rgba(30, 79, 156, 0.16);
 
   /* --- Browser surfaces (selection, caret, scrollbars) --- */
-  --selection-bg: #c7d7f8;
-  --selection-text: #1b2a41;
-  --scrollbar-thumb: #b9c4d0;
-  --scrollbar-thumb-hover: #8fa6c2;
-  --overlay: rgba(14, 30, 51, 0.55);
-  --code-bg: #f1eee7;
+  --selection-bg: #c9daf0;
+  --selection-text: #20242b;
+  --scrollbar-thumb: #aeb8c4;
+  --scrollbar-thumb-hover: #7d8a99;
+  --overlay: rgba(18, 24, 33, 0.55);
+  --code-bg: #eef0f2;
 
   /* --- Depth: hairline rules carry structure. --shadow-frame is
-   * the framed-view lift (VireoNet .frame): a 1px ink-tinted edge
-   * plus a soft offset blur, on cards/tables/title block only.
-   * --shadow is for truly floating elements (dialogs, menus,
-   * toasts). Never a zero-offset halo, never a hard offset block. */
-  --shadow-frame: 0 1px 2px rgba(27, 42, 65, 0.06),
-    0 0 0 1px rgba(27, 42, 65, 0.03);
-  --shadow: 0 2px 8px rgba(27, 42, 65, 0.1), 0 8px 24px rgba(27, 42, 65, 0.08);
-  --shadow-dialog: 0 4px 16px rgba(14, 30, 51, 0.16),
-    0 16px 48px rgba(14, 30, 51, 0.18);
+   * the framed-view lift: a 1px graphite-tinted edge plus a soft
+   * offset blur, on cards/tables/title block only. --shadow is for
+   * truly floating elements (dialogs, menus, toasts, the command
+   * palette). Never a zero-offset halo, never a hard offset block. */
+  --shadow-frame: 0 1px 2px rgba(32, 36, 43, 0.06),
+    0 0 0 1px rgba(32, 36, 43, 0.03);
+  --shadow: 0 2px 8px rgba(32, 36, 43, 0.1), 0 8px 24px rgba(32, 36, 43, 0.08);
+  --shadow-dialog: 0 4px 16px rgba(18, 24, 33, 0.16),
+    0 16px 48px rgba(18, 24, 33, 0.18);
 
   /* --- Legacy aliases --- */
   --accent: var(--primary);
   --accent-hover: var(--primary-hover);
   --accent-active: var(--primary-active);
   --accent-text: #ffffff;
-  --accent-subtle: rgba(30, 64, 175, 0.08);
+  --accent-subtle: rgba(27, 58, 107, 0.08);
   --shell-bg: var(--rail);
   --shell-bg-2: var(--rail-2);
   --shell-bg-3: var(--rail-3);
@@ -187,78 +254,78 @@
   /* Native controls follow the dark scheme. */
   color-scheme: dark;
 
-  /* --- Blueprint-dark: deep blue ground, white ink lines --- */
-  --sheet: #0e1e33;
-  --sheet-2: #16283f;
-  --surface: #16283f;
-  --surface-2: #1e3250;
-  --surface-border: #2a3f5c;
-  --ink: #eaf0f7;
-  --ink-muted: #a9bcd4;
-  --ink-faint: #8fa6c2;
-  --rule: #2a3f5c;
-  --rule-strong: #3d5a80;
+  /* --- Graphite-navy ground: graphite first, navy as tint --- */
+  --sheet: #171c24;
+  --sheet-2: #1e242e;
+  --surface: #1e242e;
+  --surface-2: #262e3a;
+  --surface-border: #39424f;
+  --ink: #e8ebef;
+  --ink-muted: #b6bfca;
+  --ink-faint: #9aa6b4;
+  --rule: #39424f;
+  --rule-strong: #4d5a6b;
 
-  /* --- Committed blue rail, darker --- */
-  --rail: #0a1726;
-  --rail-2: #12233a;
-  --rail-3: #1b3049;
-  --rail-text: #dce6f2;
-  --rail-muted: #a9bcd4;
-  --rail-faint: #8fa6c2;
+  /* --- Navy rail, darker than the sheet --- */
+  --rail: #10151d;
+  --rail-2: #171f2a;
+  --rail-3: #202b3a;
+  --rail-text: #e2e8f0;
+  --rail-muted: #aebccb;
+  --rail-faint: #93a5ba;
   --rail-border: rgba(255, 255, 255, 0.1);
   --rail-active-border: rgba(255, 255, 255, 0.24);
   --rail-focus: #ffffff;
 
   /* --- Actions and links --- */
-  --primary: #2b5cb8;
-  --primary-hover: #1d4ed8;
-  --primary-active: #1e40af;
-  --link: #93c5fd;
+  --primary: #2f5aa6;
+  --primary-hover: #3563b3;
+  --primary-active: #274e8f;
+  --link: #9ec1f5;
 
-  /* --- Highlight pair, blueprint-dark: --ink on --highlight-soft
-   * 11.44:1, --link on it 7.28:1. --- */
-  --highlight: #7fb3f7;
-  --highlight-soft: #1d3247;
-  --highlight-border: #3d5a80;
-  --row-hover: #1a2c44;
+  /* --- Highlight pair: --ink on --highlight-soft 10.85:1,
+   * --link on it 7.04:1. --- */
+  --highlight: #8ab6f0;
+  --highlight-soft: #233247;
+  --highlight-border: #46586e;
+  --row-hover: #212935;
   --row-selected: var(--highlight-soft);
-  --header-bg: #1e3250;
+  --header-bg: #262e3a;
 
   /* --- State --- */
-  --ok: #7bc8a4;
-  --ok-bg: #183c35;
-  --warning: #d9a441;
-  --warning-bg: #3a2f10;
-  --danger: #e57373;
-  --danger-bg: #471b18;
+  --ok: #8fd0ae;
+  --ok-bg: #1d3329;
+  --warning: #e0b15c;
+  --warning-bg: #38301d;
+  --danger: #f09a94;
+  --danger-bg: #3d2321;
   /* Fill is darker than the text colour so white label text passes
-   * AA (white on #C62828 = 5.62:1; on #E57373 it was 2.99:1). */
-  --danger-solid: #c62828;
-  --danger-solid-hover: #b3261e;
-  --info: #93c5fd;
-  --info-bg: #1d3247;
+   * AA (white on #B3261E = 6.54:1). */
+  --danger-solid: #b3261e;
+  --danger-solid-hover: #9e211b;
+  --info: #9ec1f5;
+  --info-bg: #233247;
 
   /* --- Diff --- */
-  --diff-add-bg: #183c35;
-  --diff-add-text: #7bc8a4;
-  --diff-remove-bg: #471b18;
-  --diff-remove-text: #e57373;
+  --diff-add-bg: #1d3329;
+  --diff-add-text: #8fd0ae;
+  --diff-remove-bg: #3d2321;
+  --diff-remove-text: #f09a94;
 
   /* --- Inputs and focus --- */
-  --input-bg: #141f2e;
-  --input-border: #2f435c;
-  --input-border-hover: #3d5a80;
-  --focus-ring: #93c5fd;
-  --focus-halo: rgba(147, 197, 253, 0.22);
+  --input-bg: #141920;
+  --input-border: #414c5a;
+  --input-border-hover: #5a6a7d;
+  --focus-ring: #9ec1f5;
+  --focus-halo: rgba(158, 193, 245, 0.22);
 
   /* --- Browser surfaces --- */
-  --selection-bg: #2b5cb8;
-  --selection-text: #eaf0f7;
-  --scrollbar-thumb: #2f435c;
-  --scrollbar-thumb-hover: #3d5a80;
-  --overlay: rgba(4, 10, 18, 0.66);
-  --code-bg: #101f33;
+  --selection-bg: #2f5aa6;
+  --selection-text: #e8ebef;
+  --scrollbar-thumb: #414c5a;
+  --scrollbar-thumb-hover: #5a6a7d;
+  --overlay: rgba(5, 8, 12, 0.68);
+  --code-bg: #12161d;
 
   /* --- Depth --- */
   --shadow-frame: 0 1px 3px rgba(0, 0, 0, 0.35),
@@ -272,7 +339,7 @@
   --accent-hover: var(--primary-hover);
   --accent-active: var(--primary-active);
   --accent-text: #ffffff;
-  --accent-subtle: rgba(147, 197, 253, 0.12);
+  --accent-subtle: rgba(158, 193, 245, 0.12);
   --shell-bg: var(--rail);
   --shell-bg-2: var(--rail-2);
   --shell-bg-3: var(--rail-3);

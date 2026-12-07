@@ -42,7 +42,7 @@ button {
   font-family: var(--font-ui);
   font-size: var(--font-size-base);
   min-height: var(--control-h);
-  padding: 6px 14px;
+  padding: var(--control-pad-y) var(--control-pad-x);
   border-radius: var(--radius-sm);
   border: 1px solid var(--input-border);
   background: var(--surface);
@@ -156,8 +156,8 @@ button[data-variant="ghost"]:active:not(:disabled) {
 }
 .field-input {
   width: 100%;
-  min-height: 36px;
-  padding: 8px 10px;
+  min-height: var(--field-h);
+  padding: var(--field-pad-y) 10px;
   border: 1px solid var(--input-border);
   border-radius: var(--radius-sm);
   background: var(--input-bg);
@@ -221,7 +221,7 @@ select.field-input option {
   min-width: 0;
 }
 .field-toggle {
-  min-height: 36px;
+  min-height: var(--field-h);
   padding: 6px 10px;
   border: 1px solid var(--input-border);
   background: var(--surface);
@@ -520,7 +520,7 @@ select.field-input option {
   color: var(--ink-muted);
   font-weight: 600;
   padding: 8px 14px;
-  min-height: 36px;
+  min-height: var(--tab-h);
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
@@ -692,7 +692,7 @@ select.field-input option {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--ink-muted);
-  padding: 9px 12px;
+  padding: var(--header-pad-y) 12px;
   border-bottom: 2px solid var(--rule-strong);
   background: var(--header-bg);
   white-space: nowrap;
@@ -703,7 +703,7 @@ select.field-input option {
   box-shadow: inset 0 -2px 0 var(--link);
 }
 .data-table tbody td {
-  padding: 8px 12px;
+  padding: var(--row-pad-y) 12px;
   border-bottom: 1px solid var(--rule);
   vertical-align: top;
   line-height: 1.45;
@@ -1113,7 +1113,7 @@ select.field-input option {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 7px 10px;
+  padding: var(--nav-pad-y) 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -1121,7 +1121,7 @@ select.field-input option {
   font-size: var(--font-size-base);
   text-align: left;
   white-space: nowrap;
-  min-height: 36px;
+  min-height: var(--nav-item-h);
   margin-bottom: 1px;
 }
 .nav-item:hover {
@@ -1196,7 +1196,7 @@ select.field-input option {
   align-items: center;
   gap: var(--space-3);
   padding: 0 var(--space-5);
-  min-height: 56px;
+  min-height: var(--topbar-h);
   background: var(--surface);
   border-bottom: 1px solid var(--surface-border);
   box-shadow: var(--shadow-frame);
@@ -1336,12 +1336,280 @@ select.field-input option {
 .workspace {
   flex: 1;
   overflow-y: auto;
-  padding: var(--space-5);
+  padding: var(--workspace-pad);
   scrollbar-gutter: stable;
 }
 .workspace-inner {
   max-width: 1180px;
   margin: 0 auto;
+}
+
+/* ---------- Shell modes, collapsed rail, status bar, palette ------
+ * data-mode / data-density / data-collapsed are set by Shell.tsx.
+ * Workbench is the reading sheet above; immersive (Studio routes)
+ * is full-bleed: no reading-width cap, minimal padding, so the
+ * canvas owns the workspace. The collapsed rail is the persisted
+ * icons-only state (labels already leave the DOM in Shell.tsx);
+ * the transient narrow mode in app.css mirrors it. */
+
+.shell[data-mode="immersive"] .workspace {
+  padding: var(--space-2);
+}
+.shell[data-mode="immersive"] .workspace-inner {
+  max-width: none;
+  margin: 0;
+}
+.shell[data-collapsed="true"] {
+  grid-template-columns: 64px 1fr;
+}
+.shell[data-collapsed="true"] .sidebar-brand {
+  justify-content: center;
+  padding: var(--space-4) 0;
+}
+.shell[data-collapsed="true"] .nav-section {
+  padding: var(--space-4) var(--space-2) var(--space-2);
+}
+.shell[data-collapsed="true"] .nav-item {
+  justify-content: center;
+  padding: var(--nav-pad-y) 0;
+}
+.shell[data-collapsed="true"] .nav-item[data-active="true"]::before {
+  display: none;
+}
+
+/* Keyboard hint chip (top bar, command palette). */
+.kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.topbar-command-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+.topbar-command-button:hover:not(:disabled) {
+  color: var(--ink);
+}
+.topbar-density-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: var(--control-h);
+  padding: var(--control-pad-y) 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-muted);
+}
+.topbar-density-button:hover:not(:disabled) {
+  background: var(--highlight-soft);
+  border-color: transparent;
+  color: var(--ink);
+}
+.topbar-density-button[aria-pressed="true"] {
+  background: var(--highlight-soft);
+  border-color: var(--highlight-border);
+  color: var(--ink);
+}
+
+/* Status bar: shell-known facts only (section/route, theme,
+ * density, local-first, session user/role) — no engine claim. */
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--statusbar-h);
+  padding: 0 var(--space-4);
+  background: var(--surface);
+  border-top: 1px solid var(--surface-border);
+  color: var(--ink-muted);
+  font-size: var(--font-size-sm);
+  flex-shrink: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.status-bar-item {
+  flex-shrink: 0;
+}
+.status-bar-route {
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-bar-sep {
+  color: var(--ink-faint);
+  margin: 0 6px;
+  font-weight: 400;
+}
+.status-bar-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-bar-spacer {
+  flex: 1;
+}
+
+/* Command palette (Ctrl/Cmd+K): a floating dialog over the shell,
+ * listbox semantics in Shell.tsx, selection is the highlight-soft
+ * tint plus a full hairline frame — never colour alone. */
+.command-palette-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh 16px 16px;
+  z-index: 70;
+  animation: overlay-in var(--duration) var(--ease-out);
+}
+.command-palette {
+  width: 100%;
+  max-width: 640px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  animation: dialog-in var(--duration) var(--ease-out);
+}
+.command-palette-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink-muted);
+}
+.command-palette-search:focus-within {
+  box-shadow: inset 0 -2px 0 var(--highlight);
+  color: var(--ink);
+}
+.command-palette-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-lg);
+  padding: 4px 0;
+}
+.command-palette-input::placeholder {
+  color: var(--ink-faint);
+  opacity: 1;
+}
+/* The search row carries the focus indicator (inset rule above),
+ * so the input itself takes no second outline. */
+.command-palette-input:focus,
+.command-palette-input:focus-visible {
+  outline: none;
+}
+.command-palette-list {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2);
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+}
+.command-palette-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--nav-pad-y) 10px;
+  min-height: var(--nav-item-h);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.command-palette-option[data-active="true"] {
+  background: var(--highlight-soft);
+  box-shadow: inset 0 0 0 1px var(--highlight-border);
+}
+.command-palette-option-icon {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+}
+.command-palette-option[data-active="true"] .command-palette-option-icon {
+  color: var(--ink);
+}
+.command-palette-option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.command-palette-option-hint {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: var(--font-size-sm);
+}
+.command-palette-empty {
+  margin: 0;
+  padding: var(--space-4);
+  color: var(--ink-muted);
+}
+.command-palette-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--rule);
+  background: var(--sheet);
+  color: var(--ink-muted);
+  font-size: var(--font-size-sm);
+}
+
+@media (max-width: 1100px) {
+  /* The hint button keeps its icon + shortcut; the word goes. */
+  .topbar-command-label {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .status-bar-path,
+  .status-bar-optional {
+    display: none;
+  }
+}
+@media (max-width: 640px) {
+  .topbar-command-button .kbd,
+  .topbar-density-button {
+    display: none;
+  }
+  .topbar-command-button {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+    padding: 8px;
+  }
+  .command-palette-overlay {
+    padding: 24px 12px 12px;
+  }
+  .status-bar {
+    gap: var(--space-3);
+    padding: 0 var(--space-3);
+  }
 }
 
 /* ---------- Preview banner ---------- */
@@ -1932,5 +2200,214 @@ select.field-input option {
   .search-field {
     width: 100%;
     max-width: none;
+  }
+}
+
+/* ---------- Detail pages (shared pattern) ----------
+ * One record, read closely: a header carrying the way back, the
+ * record's title, its state (an existing .badge / .state-chip —
+ * text plus mark, never colour alone), and a quiet meta column;
+ * then a main column for the record itself beside a narrower
+ * aside for provenance/ownership facts. Panels are existing
+ * .card frames with .detail-panel as a modifier (the grid owns
+ * the spacing, so the card's own bottom margin goes away), and
+ * .meta-list is the aside's definition list: one hairline-ruled
+ * row per fact, key left, value right, sized for a narrow column
+ * where .kv-list's 180px key track would squeeze the value.
+ * Compose, don't fork: .detail-header sits in the .page-header
+ * family (same frame, same 3px primary rule) and adds the back
+ * link + state slot a list page doesn't need. Loading / error /
+ * create branches keep plain .page-header — there is no record
+ * (hence no state or meta) to show yet. */
+
+.detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--rule-strong);
+  border-top: 3px solid var(--primary);
+  box-shadow: var(--shadow-frame);
+  padding: var(--space-4) var(--space-5);
+  margin-bottom: var(--space-5);
+}
+.detail-header-main {
+  min-width: 0;
+}
+/* Back link: a text link, not a button — leaving the record is
+ * navigation, not an action on it. Same treatment as .link-button
+ * (24px minimum target; inline-link exemption at phone widths). */
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 2px 0;
+  min-height: 24px;
+  margin-bottom: var(--space-2);
+  color: var(--link);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.detail-back:hover:not(:disabled) {
+  color: var(--primary-hover);
+}
+.detail-back:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* Drawing number / record number, as .page-drawing-no. */
+.detail-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  margin: 0 0 4px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
+}
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+.detail-title {
+  font-size: var(--font-size-2xl);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  margin: 0;
+  line-height: 1.2;
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+/* State slot: holds an existing .badge or .state-chip; the slot
+ * itself only keeps it from shrinking or wrapping mid-label. */
+.detail-state {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.detail-description {
+  color: var(--ink-muted);
+  margin: 6px 0 0;
+  font-size: var(--font-size-base);
+  line-height: 1.55;
+  max-width: 72ch;
+  overflow-wrap: break-word;
+}
+/* Meta column: quiet facts (version, class, …) and any header
+ * actions that act on the record rather than leave it. */
+.detail-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: var(--font-size-sm);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.detail-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* Main + aside. The aside is a fixed reading column; the main
+ * column takes the rest and may shrink below its content's
+ * intrinsic width (long ids, pre-wrapped bodies) instead of
+ * pushing the aside off the sheet. */
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: var(--space-4);
+  align-items: start;
+}
+.detail-main,
+.detail-aside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+/* Modifier on .card: inside the grid, gap owns the spacing. */
+.detail-panel {
+  min-width: 0;
+}
+.card.detail-panel {
+  margin-bottom: 0;
+}
+/* Aside panels read as the margin notes of the sheet: same frame,
+ * tinted header rule so main vs. aside is legible at a glance. */
+.detail-aside .detail-panel .card-header {
+  background: var(--surface-2);
+}
+
+/* Meta list: <dl> of <div><dt><dd> rows (the markup detail pages
+ * already emit). Hairline between facts, none after the last. */
+.meta-list {
+  margin: 0;
+  font-size: var(--font-size-base);
+  line-height: 1.5;
+}
+.meta-list > div {
+  display: grid;
+  grid-template-columns: minmax(88px, 38%) minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--rule);
+}
+.meta-list > div:first-child {
+  padding-top: 0;
+}
+.meta-list > div:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.meta-list dt {
+  color: var(--ink-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  overflow-wrap: break-word;
+}
+.meta-list dd {
+  margin: 0;
+  overflow-wrap: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .detail-header {
+    padding: var(--space-4);
+  }
+  /* Aside drops below the main column; facts stay readable
+   * full-width rather than squeezed beside the record. */
+  .detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .detail-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .detail-title {
+    font-size: var(--font-size-xl);
+  }
+  .detail-meta {
+    align-items: flex-start;
+    text-align: left;
+  }
+  .detail-actions {
+    justify-content: flex-start;
   }
 }

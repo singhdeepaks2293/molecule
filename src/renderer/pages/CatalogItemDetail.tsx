@@ -487,15 +487,24 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
 
   return (
     <div>
-      <PageHeader drawingNo={id}
-        title={item.name}
-        description={item.description}
-        actions={
-          <Button variant="secondary" onClick={() => navigate("/app/catalog")}>
+      <header className="detail-header">
+        <div className="detail-header-main">
+          <button type="button" className="detail-back" onClick={() => navigate("/app/catalog")}>
             Back to catalog
-          </Button>
-        }
-      />
+          </button>
+          <p className="detail-eyebrow">{id}</p>
+          <div className="detail-title-row">
+            <h1 className="detail-title">{item.name}</h1>
+            <span className="detail-state">
+              {item.active ? <Badge tone="ok">Active</Badge> : <Badge tone="muted">Inactive</Badge>}
+            </span>
+          </div>
+          {item.description ? <p className="detail-description">{item.description}</p> : null}
+        </div>
+        <div className="detail-meta">
+          <span>v{item.version}</span>
+        </div>
+      </header>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -582,8 +591,9 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
         </p>
       </Card>
 
-      <div className="card-grid" style={{ marginTop: 20 }}>
-        <Card title="Request form (rendered from the item's field definitions)">
+      <div className="detail-grid" style={{ marginTop: 20 }}>
+        <div className="detail-main">
+        <Card className="detail-panel" title="Request form (rendered from the item's field definitions)">
           {item.formFields.length === 0 ? (
             <p className="form-note">This item defines no form fields.</p>
           ) : (
@@ -601,7 +611,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
             </dl>
           )}
         </Card>
-        <Card title="Fulfilment checklist template">
+        <Card className="detail-panel" title="Fulfilment checklist template">
           {item.fulfilmentTasks.length === 0 ? (
             <p className="form-note">No fulfilment tasks defined.</p>
           ) : (
@@ -615,8 +625,10 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
             </ol>
           )}
         </Card>
-        <Card title="Ownership & visibility">
-          <dl className="kv-list">
+        </div>
+        <aside className="detail-aside">
+        <Card className="detail-panel" title="Ownership & visibility">
+          <dl className="meta-list">
             <div><dt>Category</dt><dd className="mono">{item.category}{item.subcategory ? ` / ${item.subcategory}` : ""}</dd></div>
             <div><dt>Owner group</dt><dd>{item.ownerGroup ?? "—"}</dd></div>
             <div><dt>Support group</dt><dd>{item.supportGroup ?? "—"}</dd></div>
@@ -625,6 +637,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
             <div><dt>Updated</dt><dd>{formatDateTime(item.updatedAt)}</dd></div>
           </dl>
         </Card>
+        </aside>
       </div>
 
       {orderOpen ? (

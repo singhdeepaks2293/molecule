@@ -551,15 +551,26 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
 
   return (
     <div>
-      <PageHeader drawingNo={number}
-        title={`${article.number} — ${article.revision.title}`}
-        description={article.revision.summary}
-        actions={
-          <Button variant="secondary" onClick={() => navigate("/app/knowledge")}>
+      <header className="detail-header">
+        <div className="detail-header-main">
+          <button type="button" className="detail-back" onClick={() => navigate("/app/knowledge")}>
             Back to knowledge
-          </Button>
-        }
-      />
+          </button>
+          <p className="detail-eyebrow">{number}</p>
+          <div className="detail-title-row">
+            <h1 className="detail-title">{`${article.number} — ${article.revision.title}`}</h1>
+            <span className="detail-state">
+              <Badge tone={stateTone(state)}>{knowledgeStateLabel(state)}</Badge>
+            </span>
+          </div>
+          {article.revision.summary ? (
+            <p className="detail-description">{article.revision.summary}</p>
+          ) : null}
+        </div>
+        <div className="detail-meta">
+          <span>v{article.currentVersion}</span>
+        </div>
+      </header>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -718,12 +729,15 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
       </div>
 
       {tab === "article" ? (
-        <div className="card-grid" style={{ marginTop: 20 }}>
-          <Card title={`Article (v${article.currentVersion})`}>
-            <div style={{ whiteSpace: "pre-wrap" }}>{article.revision.body}</div>
-          </Card>
-          <Card title="Details">
-            <dl className="kv-list">
+        <div className="detail-grid" style={{ marginTop: 20 }}>
+          <div className="detail-main">
+            <Card className="detail-panel" title={`Article (v${article.currentVersion})`}>
+              <div style={{ whiteSpace: "pre-wrap" }}>{article.revision.body}</div>
+            </Card>
+          </div>
+          <aside className="detail-aside">
+          <Card className="detail-panel" title="Details">
+            <dl className="meta-list">
               <div><dt>Number</dt><dd className="mono">{article.number}</dd></div>
               <div><dt>State</dt><dd><Badge tone={stateTone(state)}>{knowledgeStateLabel(state)}</Badge></dd></div>
               <div><dt>Visibility</dt><dd>{knowledgeVisibilityLabel(article.revision.visibility)}</dd></div>
@@ -749,6 +763,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
               <div><dt>Updated</dt><dd>{formatDateTime(article.updatedAt)} by {article.updatedBy}</dd></div>
             </dl>
           </Card>
+          </aside>
         </div>
       ) : null}
 

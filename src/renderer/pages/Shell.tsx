@@ -7,9 +7,25 @@ import { GlobalSearchBox } from "../components/GlobalSearchBox";
 import { Icon, NavIcon, type IconName } from "../components/icons";
 import { getApi } from "../lib/api";
 import { navigate } from "../lib/router";
-import type { Theme } from "../lib/theme";
+import { resolveTheme, type Theme } from "../lib/theme";
 
 const COLLAPSED_KEY = "molecule-nav-collapsed";
+const DENSITY_KEY = "molecule-density";
+
+/** Shell density: comfortable is the default rhythm; compact
+ *  tightens controls/rows via the density tokens in tokens.css.
+ *  Persisted as a local UI preference only. */
+export type Density = "compact" | "comfortable";
+
+function readDensity(): Density {
+  try {
+    return localStorage.getItem(DENSITY_KEY) === "compact"
+      ? "compact"
+      : "comfortable";
+  } catch {
+    return "comfortable";
+  }
+}
 
 interface NavItem {
   path: string;
@@ -186,6 +202,43 @@ function titleForRoute(rawRoute: string): string {
   return "Molecule";
 }
 
+/** Nav section a route belongs to (status bar). Exact nav matches
+ *  win; detail routes fall back to the longest nav path they sit
+ *  under (e.g. /app/incidents/INC-000001 → ITSM). */
+function sectionForRoute(rawRoute: string): string {
+  const route = rawRoute.split("?")[0];
+  let best: { title: string; path: string } | null = null;
+  for (const section of NAV_SECTIONS) {
+    for (const item of section.items) {
+      if (item.path === route) return section.title;
+      if (
+        route.startsWith(`${item.path}/`) &&
+        (best === null || item.path.length > best.path.length)
+      ) {
+        best = { title: section.title, path: item.path };
+      }
+    }
+  }
+  return best?.title ?? "Molecule";
+}
+
+/** One command-palette entry. Every entry is a real capability:
+ *  a permission-filtered nav destination, a global-search submit,
+ *  or a shell preference toggle. Nothing is listed that the shell
+ *  cannot actually do. */
+interface ShellCommand {
+  id: string;
+  label: string;
+  hint: string;
+  icon: IconName;
+  keywords: string;
+  /** The search-with-query entry always shows: its label is built
+   *  from the typed query, so filtering it out would hide the one
+   *  action that uses the query verbatim. */
+  alwaysShow?: boolean;
+  run: () => void;
+}
+
 /** Width at/below which the sidebar collapses to icons automatically.
  *  This is a transient layout mode only — it never overwrites the
  *  user's persisted collapsed preference (Phase B §29.1). */
@@ -222,7 +275,16 @@ export function Shell({
   /** At <=640px the global search is a toggle: closed it is a
    *  44px icon button; open it takes the top bar (audit M-2). */
   const [searchOpen, setSearchOpen] = useState(false);
+  const [density, setDensity] = useState<Density>(readDensity);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIndex, setPaletteIndex] = useState(0);
   const navRef = useRef<HTMLElement | null>(null);
+  const paletteInputRef = useRef<HTMLInputElement | null>(null);
+  const paletteListRef = useRef<HTMLUListElement | null>(null);
+  /** Element focused before the palette opened, so closing returns
+   *  focus where the user left it. */
+  const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
   /** B-D1: true once the engine reports this user has enrolled MFA.
    *  The banner stays until then (login is deliberately not blocked
    *  — flag, don't block — per the Phase C decision). */
@@ -262,6 +324,63 @@ export function Shell({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  // Density lives on <html> (tokens.css keys off it, so dialogs and
+  // other root-level surfaces follow too) and is mirrored on the
+  // .shell element in the markup below. Persisted like the theme
+  // and collapsed preferences; storage failure is non-fatal.
+  useEffect(() => {
+    document.documentElement.setAttribute("data-density", density);
+    try {
+      localStorage.setItem(DENSITY_KEY, density);
+    } catch {
+      // Density is a preference only; ignore storage failures.
+    }
+  }, [density]);
+
+  // Ctrl/Cmd+K toggles the command palette from anywhere in the
+  // shell, including while typing in a field (the palette is the
+  // shell's own shortcut, not a text-editing key).
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Palette focus: capture the previously focused element, focus
+  // the query input on open, and restore focus on close.
+  useEffect(() => {
+    if (paletteOpen) {
+      paletteReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setPaletteQuery("");
+      setPaletteIndex(0);
+      paletteInputRef.current?.focus();
+    } else if (paletteReturnFocusRef.current) {
+      paletteReturnFocusRef.current.focus();
+      paletteReturnFocusRef.current = null;
+    }
+  }, [paletteOpen]);
+
+  // A new query starts from the first match again.
+  useEffect(() => {
+    setPaletteIndex(0);
+  }, [paletteQuery]);
+
+  // Keep the keyboard-active palette row in view.
+  useEffect(() => {
+    if (!paletteOpen) return;
+    paletteListRef.current
+      ?.querySelector<HTMLElement>(`[data-palette-index="${paletteIndex}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [paletteOpen, paletteIndex]);
+
   // Arrow-key navigation between sidebar items (Phase B §29.1).
   // Tab order is unchanged (DOM order); arrows are an addition.
   const onNavKeyDown = (e: KeyboardEvent<HTMLElement>) => {
@@ -299,6 +418,134 @@ export function Shell({
     });
   };
 
+  const toggleDensity = () =>
+    setDensity((current) =>
+      current === "compact" ? "comfortable" : "compact",
+    );
+
+  const resolvedTheme = resolveTheme(theme);
+  const nextTheme: Theme = resolvedTheme === "dark" ? "light" : "dark";
+  const trimmedPaletteQuery = paletteQuery.trim();
+
+  // Command palette entries, rebuilt per render so labels always
+  // name the action that will actually run (next theme, next
+  // density, collapse vs expand). Nav entries use the same
+  // permission filter as the sidebar.
+  const paletteCommands: ShellCommand[] = [
+    ...(trimmedPaletteQuery
+      ? [
+          {
+            id: "action-search-query",
+            label: `Search for “${trimmedPaletteQuery}”`,
+            hint: "Global search",
+            icon: "search" as IconName,
+            keywords: "search find records",
+            alwaysShow: true,
+            run: () =>
+              navigate(
+                `/app/search?q=${encodeURIComponent(trimmedPaletteQuery)}`,
+              ),
+          },
+        ]
+      : [
+          {
+            id: "action-search",
+            label: "Go to Search",
+            hint: "Global search",
+            icon: "search" as IconName,
+            keywords: "search find records",
+            run: () => navigate("/app/search"),
+          },
+        ]),
+    {
+      id: "action-theme",
+      label: `Switch to ${nextTheme} theme`,
+      hint: `Theme: ${theme}`,
+      icon: nextTheme === "dark" ? "moon" : "sun",
+      keywords: "theme dark light appearance",
+      run: () => onThemeChange(nextTheme),
+    },
+    {
+      id: "action-density",
+      label: `Switch to ${density === "compact" ? "comfortable" : "compact"} density`,
+      hint: `Density: ${density}`,
+      icon: "rows",
+      keywords: "density compact comfortable spacing rows",
+      run: toggleDensity,
+    },
+    {
+      id: "action-nav",
+      label: collapsed ? "Expand navigation" : "Collapse navigation",
+      hint: "Sidebar",
+      icon: "panelLeft",
+      keywords: "sidebar navigation collapse expand panel",
+      run: toggleCollapsed,
+    },
+    ...NAV_SECTIONS.flatMap((section) =>
+      section.items
+        .filter(
+          (item) =>
+            !item.permission ||
+            session.preview ||
+            session.permissions.includes(item.permission),
+        )
+        .map((item) => ({
+          id: `nav-${item.path}`,
+          label: item.label,
+          hint: section.title,
+          icon: item.icon,
+          keywords: `${section.title} ${item.path}`,
+          run: () => navigate(item.path),
+        })),
+    ),
+  ];
+
+  const paletteTokens = trimmedPaletteQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const visibleCommands = paletteCommands.filter((command) => {
+    if (command.alwaysShow || paletteTokens.length === 0) return true;
+    const haystack =
+      `${command.label} ${command.hint} ${command.keywords}`.toLowerCase();
+    return paletteTokens.every((token) => haystack.includes(token));
+  });
+  const activeCommand =
+    visibleCommands[
+      Math.min(paletteIndex, Math.max(visibleCommands.length - 1, 0))
+    ];
+
+  const runCommand = (command: ShellCommand | undefined) => {
+    if (!command) return;
+    setPaletteOpen(false);
+    command.run();
+  };
+
+  const onPaletteKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (visibleCommands.length === 0) return;
+      setPaletteIndex((index) => {
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        return (
+          (index + delta + visibleCommands.length) % visibleCommands.length
+        );
+      });
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setPaletteIndex(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setPaletteIndex(Math.max(visibleCommands.length - 1, 0));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      runCommand(activeCommand);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setPaletteOpen(false);
+    }
+  };
+
   const role = session.roles.length > 0 ? session.roles[0] : "No role assigned";
   // Search routes carry a query string (/app/search?q=foo); match nav
   // and titles on the path part, and feed the query to the header box.
@@ -310,9 +557,24 @@ export function Shell({
       return "";
     }
   })();
+  // The Studio is an immersive canvas surface: full-bleed workspace
+  // with minimal padding (components.css). Every other route is the
+  // standard workbench sheet with its reading-width column.
+  const mode =
+    routePath === "/app/studio" || routePath.startsWith("/app/studio/")
+      ? "immersive"
+      : "workbench";
+  const isMac =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 
   return (
-    <div className="shell" data-collapsed={collapsed} data-narrow={narrow}>
+    <div
+      className="shell"
+      data-collapsed={collapsed}
+      data-narrow={narrow}
+      data-density={density}
+      data-mode={mode}
+    >
       <aside className="sidebar" aria-label="Primary navigation">
         <div className="sidebar-brand">
           <LogoMark size={32} />
@@ -403,7 +665,29 @@ export function Shell({
             <Icon name={searchOpen ? "close" : "search"} size={20} />
           </button>
           <GlobalSearchBox currentQuery={currentQuery} />
+          <button
+            type="button"
+            className="topbar-command-button"
+            aria-label={`Open command palette (${isMac ? "Command" : "Control"} K)`}
+            aria-keyshortcuts="Control+K Meta+K"
+            aria-haspopup="dialog"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Icon name="command" size={16} />
+            <span className="topbar-command-label">Commands</span>
+            <kbd className="kbd">{isMac ? "Cmd K" : "Ctrl K"}</kbd>
+          </button>
           <span className="topbar-spacer" />
+          <button
+            type="button"
+            className="topbar-density-button"
+            aria-label={`Switch to ${density === "compact" ? "comfortable" : "compact"} density`}
+            aria-pressed={density === "compact"}
+            title={`Density: ${density}`}
+            onClick={toggleDensity}
+          >
+            <Icon name="rows" size={18} />
+          </button>
           <span className="topbar-theme">
             <label htmlFor="theme-select">Theme</label>{" "}
             <select
@@ -458,7 +742,119 @@ export function Shell({
           ) : null}
           <div className="workspace-inner">{children}</div>
         </main>
+
+        {/* Status bar: only facts the shell actually knows — where
+            you are, the shell preferences in force, and who the
+            session says you are. No engine-health claim: the shell
+            holds no live engine signal, so it invents none. */}
+        <footer className="status-bar" aria-label="Shell status">
+          <span className="status-bar-item status-bar-route">
+            {sectionForRoute(route)}
+            <span className="status-bar-sep" aria-hidden="true">
+              ·
+            </span>
+            {titleForRoute(route)}
+          </span>
+          <span className="status-bar-item status-bar-path">{routePath}</span>
+          <span className="status-bar-spacer" />
+          <span className="status-bar-item status-bar-optional">
+            Theme: {theme}
+          </span>
+          <span className="status-bar-item status-bar-optional">
+            Density: {density}
+          </span>
+          <span className="status-bar-item status-bar-optional">
+            Local-first
+          </span>
+          <span className="status-bar-item">
+            {session.preview
+              ? "Design preview"
+              : `${session.displayName} · ${role}`}
+          </span>
+        </footer>
       </div>
+
+      {paletteOpen ? (
+        <div
+          className="command-palette-overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPaletteOpen(false);
+          }}
+        >
+          <div
+            className="command-palette"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Command palette"
+          >
+            <div className="command-palette-search">
+              <Icon name="command" size={18} />
+              <input
+                ref={paletteInputRef}
+                className="command-palette-input"
+                type="text"
+                value={paletteQuery}
+                onChange={(e) => setPaletteQuery(e.target.value)}
+                onKeyDown={onPaletteKeyDown}
+                placeholder="Go to a page, search, or run a shell action…"
+                aria-label="Command palette"
+                role="combobox"
+                aria-expanded="true"
+                aria-controls="command-palette-listbox"
+                aria-activedescendant={
+                  activeCommand
+                    ? `command-palette-option-${activeCommand.id}`
+                    : undefined
+                }
+                autoComplete="off"
+              />
+              <kbd className="kbd">Esc</kbd>
+            </div>
+            {visibleCommands.length > 0 ? (
+              <ul
+                ref={paletteListRef}
+                id="command-palette-listbox"
+                className="command-palette-list"
+                role="listbox"
+                aria-label="Commands"
+              >
+                {visibleCommands.map((command, index) => (
+                  <li
+                    key={command.id}
+                    id={`command-palette-option-${command.id}`}
+                    className="command-palette-option"
+                    role="option"
+                    aria-selected={command === activeCommand}
+                    data-active={command === activeCommand}
+                    data-palette-index={index}
+                    onMouseEnter={() => setPaletteIndex(index)}
+                    onClick={() => runCommand(command)}
+                  >
+                    <span className="command-palette-option-icon" aria-hidden="true">
+                      <Icon name={command.icon} size={17} />
+                    </span>
+                    <span className="command-palette-option-label">
+                      {command.label}
+                    </span>
+                    <span className="command-palette-option-hint">
+                      {command.hint}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="command-palette-empty">
+                No matching page or action.
+              </p>
+            )}
+            <div className="command-palette-footer">
+              <span>Up / Down to move</span>
+              <span>Enter to run</span>
+              <span>Esc to close</span>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {showNotifications ? (
         <Dialog
@@ -519,6 +915,24 @@ export function Shell({
               <p className="field-hint">
                 The theme control also lives in the top bar on wider
                 screens; at narrow widths it is here.
+              </p>
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="density-select-dialog">
+                Density
+              </label>
+              <select
+                id="density-select-dialog"
+                className="field-input"
+                value={density}
+                onChange={(e) => setDensity(e.target.value as Density)}
+              >
+                <option value="comfortable">Comfortable</option>
+                <option value="compact">Compact</option>
+              </select>
+              <p className="field-hint">
+                Compact tightens controls and rows. The top bar and the
+                command palette ({isMac ? "Cmd" : "Ctrl"}+K) toggle it too.
               </p>
             </div>
             <Button variant="ghost" onClick={() => {

@@ -180,3 +180,19 @@ All prior pairings stand. New pairings measured by computation: ink on highlight
 ### Verification
 
 Selector/token diff against the pre-revision CSS: no class or variable removed (8 classes and 28 tokens added, all listed above). `vite build` passes. Visual verification at shipping sizes (light/dark, 1440/1024/390) is still owed by the parent before this is called done — in particular the framed table's internal scroll height and the toast frame change.
+
+### ChatGPT UI ideas revision (operations workbench + immersive Studio)
+
+- Two shell modes: `data-mode="workbench"` for module pages (framed, padded)
+  and `data-mode="immersive"` for `/app/studio*` (full-bleed workspace).
+- Graphite/navy tokens both themes (light graphite ink on neutral paper,
+  navy rail/primary; dark graphite-navy ground). Inter / JetBrains Mono
+  lead the font stacks with offline system fallbacks — no webfont fetch;
+  self-hosting the faces is owed when network access allows fetching them.
+- Ctrl/Cmd+K command palette (permission-filtered nav + real actions),
+  shell status bar (section/route/theme/density/session, no invented
+  engine health), comfortable/compact density persisted per user.
+- Studio: resizable/collapsible palette+inspector (persisted), minimap,
+  undo/redo draft history, keyboard shortcuts with a real shortcuts list.
+- Module detail pattern: `.detail-header/.detail-grid/.detail-panel/
+  .meta-list`, applied to Catalog item, Knowledge, and CI detail.
