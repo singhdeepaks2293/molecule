@@ -379,5 +379,16 @@ migrated to 10002, compose **force-recreate** with override and
 live health-timeout root cause), health poll with progress,
 candidate logs captured before rollback to
 `molecule-web:previous` + root ownership on failure. Build and
-compose output stream live. Subsequent updates use the UI button
+compose output stream live. On health pass bootstrap completes the
+promotion through the sidecar `/operator/bootstrap-promoted`
+endpoint (record `promoted` outcome + fresh `gateState: absent`
+attestation on fresh DB evidence, witnessed by the pre-promotion
+Admin session) — health alone leaves the candidate gated-inconsistent
+(attestation schema/operation lag) and sign-in refused
+(`MAINTENANCE_MODE`, `auth.login` is a write). If a prior bootstrap
+already promoted without re-attesting (sign-in gated), rebuild +
+recreate the updater image, then re-run `update-run --bootstrap`:
+login failure with `MAINTENANCE_MODE` triggers the same operator
+recovery endpoint (acknowledged, internal-only via `docker exec`),
+then login is retried. Subsequent updates use the UI button
 normally.

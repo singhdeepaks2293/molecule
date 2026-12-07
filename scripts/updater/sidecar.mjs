@@ -8,6 +8,7 @@
 //   POST /run {operationId}            idempotent acceptance
 //   GET  /status
 //   POST /operator/reconcile-clear {acknowledge, operationId, operationState}
+//   POST /operator/bootstrap-promoted {acknowledge, operationId?, candidateCommit?, sessionToken?}
 //   POST /operator/acknowledge-breach {imageId}
 //   POST /operator/adopt {...}         adoption primitives (D10 agent drives)
 //   POST /operator/rotate-keys {}
@@ -229,6 +230,74 @@ export async function reconcileOnStartup(sc) {
   return done(needsOperator);
 }
 
+// Bootstrap/manual promotion completion (#35): the operator promoted
+// a candidate outside the orchestrator (pre-adapter engine could not
+// be witnessed), so no gate clear / re-attestation ever ran and the
+// candidate engine starts gated-inconsistent (attestation schema /
+// operation lag the database; auth.login is a write and is refused).
+// This operator path completes the transition with the same evidence
+// the orchestrator's promotion would: signed engine status must show
+// the operation's candidate == the running deployment commit, gate
+// absent, marker/journal intact. It records the promoted outcome
+// (signed maintenance RPC) if non-terminal, journals the terminal
+// record, and issues a fresh gateState:absent attestation on fresh
+// DB evidence. Internal endpoint only (docker exec / internal net),
+// explicit acknowledge required; a live Admin session, when supplied,
+// is additionally witnessed for update:admin.
+export async function bootstrapPromoted(sc, body = {}) {
+  if (body.acknowledge !== true) throw new Error('operator acknowledgement required');
+  if (!sc.gate || !sc.orchestrator || sc.journalError) throw new Error('not adopted / journal unavailable');
+  if (sc.gate.gatePresent()) throw new Error('gate file present; bootstrap-promoted only completes a gate-absent manual promotion (reconcile first)');
+  const att = sc.gate.readAttestation();
+  if (!att) throw new Error('no valid attestation; refusing');
+  if (body.sessionToken) {
+    const me = await sc.engine.authMe(body.sessionToken);
+    if (!(me.permissions || []).includes('update:admin'))
+      throw new Error(`approver ${me.username} lacks update:admin`);
+  }
+  const status = await sc.engine.status(body.operationId || null, 'none').catch(async () => {
+    // expectedState 'none' may mismatch; retry with the live state
+    // discovered via helper evidence.
+    const ev = await sc.orchestrator.dbEvidence(body.operationId || null);
+    return sc.engine.status(ev.operationId, ev.operationState);
+  });
+  const op = status.operation;
+  if (!op) throw new Error('no update operation in database');
+  if (body.operationId && op.operationId !== body.operationId)
+    throw new Error(`operation mismatch: ${op.operationId} != ${body.operationId}`);
+  const candidateCommit = body.candidateCommit || op.candidateCommit;
+  if (!candidateCommit || op.candidateCommit !== candidateCommit)
+    throw new Error(`candidate mismatch: operation candidate ${op.candidateCommit} != ${candidateCommit}`);
+  const runningCommit = status.deployment?.commit;
+  if (runningCommit !== candidateCommit)
+    throw new Error(`running deployment commit ${runningCommit} != candidate ${candidateCommit}; refusing to attest a promotion that is not running`);
+  let state = op.state;
+  if (state !== 'promoted') {
+    if (['rolled_back', 'recovery', 'failed', 'cancelled'].includes(state))
+      throw new Error(`operation is terminal ${state}; refusing`);
+    await sc.engine.recordOutcome(op.operationId, 'promoted', state);
+    state = 'promoted';
+    sc.journal.append('terminal', {
+      operationId: op.operationId, outcome: 'promoted', candidateCommit,
+      via: 'operator-bootstrap-promoted',
+    });
+  }
+  sc.journal.append('operator-acknowledge', {
+    action: 'bootstrap-promoted', operationId: op.operationId, candidateCommit,
+  });
+  const ev = await sc.orchestrator.dbEvidence(op.operationId);
+  if (ev.operationId !== op.operationId || ev.operationState !== 'promoted' || !ev.operationTerminal)
+    throw new Error(`fresh DB evidence is not terminal promoted: ${JSON.stringify(ev)}`);
+  const issued = sc.gate.issue({
+    operationId: op.operationId, operationState: 'promoted',
+    operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
+  });
+  sc.needsOperator = false;
+  if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+  return { promoted: true, operationId: op.operationId, candidateCommit,
+    attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion };
+}
+
 export function statusReport(sc) {
   return {
     adopted: !!sc.adoption,
@@ -308,6 +377,10 @@ export function createHttpServer(sc) {
           sc.needsOperator = false;
           if (sc.orchestrator) sc.orchestrator.needsOperator = false;
           return send(res, 200, { cleared: true, attestationSeq: result.attestationB.attestationSeq });
+        }
+        case '/operator/bootstrap-promoted': {
+          const result = await bootstrapPromoted(sc, body);
+          return send(res, 200, result);
         }
         case '/operator/acknowledge-breach': {
           if (!body.imageId) return send(res, 400, { error: 'imageId required' });

@@ -49,7 +49,7 @@ test('sidecar startup reconcile + internal HTTP endpoints', async () => {
         operationId: 'op1', state: 'verifying', candidateCommit: CANDIDATE,
         previousCommit: 'a'.repeat(40),
         manifest: { commit: CANDIDATE, previousCommit: 'a'.repeat(40) },
-      }, schemaVersion: 28 };
+      }, deployment: { schemaVersion: 28, instanceId: 'db-instance-1' } };
     },
   };
   const sc = buildSidecar(cfg, { docker: fakeDocker, engine: fakeEngine });

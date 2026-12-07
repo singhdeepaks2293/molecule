@@ -1267,7 +1267,14 @@ async function cmdVerify(opts) {
   }
   if (record?.deployedCommit) {
     const currentId = inspectJson(["docker", "image", "inspect", `${APP_IMAGE_REPO}:current`])?.Id;
-    add("current alias resolves to adopted image", currentId === record.deployedImageId, currentId ?? "");
+    // Post-promotion current legitimately points at the promoted
+    // candidate, not the adopted baseline. The invariant is that
+    // current resolves to the image actually running (or the adopted
+    // image pre-promotion), never a third image.
+    const runningId = app?.Image ?? null;
+    add("current alias resolves to adopted or running promoted image",
+      !!currentId && (currentId === record.deployedImageId || currentId === runningId),
+      `current=${currentId ?? ""} adopted=${record.deployedImageId ?? ""} running=${runningId ?? ""}`);
   }
 
   // Sentinel statvfs from inside the sidecar.
@@ -1288,7 +1295,7 @@ async function cmdVerify(opts) {
       "/rpc/engine.sock"]);
     if (stat.status === 0) {
       const [gid, mode] = stat.stdout.trim().split(/\s+/);
-      socketGid = Number(gid); socketMode = Number.parseInt(mode, 8);
+      socketGid = Number(gid); socketMode = Number.parseInt(mode.replace(/^0o/, ""), 8);
     }
     const peer = run(["docker", "exec", sidecar.Id, "python3", "-c", PEERCRED_PY, "/rpc/engine.sock"]);
     if (peer.status === 0) peerUid = Number(peer.stdout.trim());
@@ -1316,6 +1323,10 @@ async function cmdVerify(opts) {
   const scratchVolume = `molecule-adopt-fake-${randomUUID().slice(0, 8)}`;
   try {
     runChecked(["docker", "volume", "create", scratchVolume]);
+    // Volume root is root-owned 0755: the wrong-UID listener cannot
+    // bind in it until ownership is handed over.
+    run(["docker", "run", "--rm", "-v", `${scratchVolume}:/rpc`,
+      "--entrypoint", "chown", updaterImage, `${UID_WEB}:${UID_WEB}`, "/rpc"]);
     const listener = run(["docker", "run", "-d", "--rm", "--network", "none",
       "--user", String(UID_WEB), "-v", `${scratchVolume}:/rpc`,
       "--entrypoint", "python3", updaterImage, "-c",
@@ -1491,7 +1502,26 @@ async function cmdUpdateRun(opts) {
     username = (await new Promise((r) => rl.question("Admin username: ", r))).trim(); rl.close();
   }
   const password = process.env.MOLECULE_ADMIN_PASSWORD || await promptHidden(`Password for ${username} (hidden): `);
-  const login = await webRpc(webUrl, "auth.login", { username, password });
+  let login;
+  try {
+    login = await webRpc(webUrl, "auth.login", { username, password });
+  } catch (e) {
+    // Already-promoted-but-gated recovery: a prior bootstrap promoted
+    // the candidate but never re-attested, so the engine refuses
+    // auth.login (write) with MAINTENANCE_MODE and no session can be
+    // obtained. The operator terminal + docker exec into the sidecar
+    // is the trust boundary here (internal endpoint, explicit ack):
+    // complete the promotion attestation, then retry login once.
+    if (!opts.bootstrap || !/MAINTENANCE_MODE|gated for a self-update/.test(e.message)) throw e;
+    console.error(`Login gated (${e.message}); completing bootstrap promotion attestation via sidecar operator endpoint`);
+    if (!await confirm(opts, "Complete bootstrap promotion attestation (record promoted + fresh attestation)?"))
+      throw new Error("not confirmed");
+    const rec = sidecarPost(container, "/operator/bootstrap-promoted", { acknowledge: true });
+    if (rec.status >= 400 || rec.status === 0)
+      throw new Error(`bootstrap-promoted recovery refused: ${rec.body?.error || rec.status} (is the updater image rebuilt with this endpoint? rebuild molecule-updater and recreate it first)`);
+    printJson({ bootstrapPromotedRecovery: rec.body });
+    login = await webRpc(webUrl, "auth.login", { username, password });
+  }
   const sessionId = sessionFromLogin(login);
   const me = await webRpc(webUrl, "auth.me", { sessionId });
   if (!(me.permissions || []).includes("update:admin"))
@@ -1529,7 +1559,7 @@ async function cmdUpdateRun(opts) {
     const msg = approval.body?.error || `HTTP ${approval.status}`;
     if (opts.bootstrap && isBootstrapWitnessFailure(msg)) {
       console.error(`Sidecar witness unavailable (pre-adapter engine): ${msg}`);
-      return bootstrapPromote(opts, projectDir, webUrl, op);
+      return bootstrapPromote(opts, projectDir, webUrl, op, { sessionId, container });
     }
     throw new Error(`approval refused: ${msg}${isBootstrapWitnessFailure(msg) ? " — pre-adapter engine cannot be witnessed; re-run with --bootstrap for documented manual promotion" : ""}`);
   }
@@ -1550,7 +1580,7 @@ async function cmdUpdateRun(opts) {
   throw new Error("poll timeout; check updater logs / update.status");
 }
 
-async function bootstrapPromote(opts, projectDir, webUrl, op) {
+async function bootstrapPromote(opts, projectDir, webUrl, op, { sessionId = null, container = null } = {}) {
   const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
   if (head !== op.candidateCommit)
     throw new Error(`bootstrap requires checkout at candidate: HEAD ${head} != ${op.candidateCommit}; git pull first`);
@@ -1622,7 +1652,20 @@ async function bootstrapPromote(opts, projectDir, webUrl, op) {
       try {
         const h = await (await fetch(`${webUrl}/health`)).json();
         console.log(`health +${elapsed}s ${JSON.stringify(h)}`);
-        if (h.ok && h.engine === "up") { printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir }); return; }
+        if (h.ok && h.engine === "up") {
+          // Health alone is not promotion: without the sidecar
+          // re-attestation the candidate engine is gated-inconsistent
+          // (attestation schema/operation lag) and refuses writes
+          // incl. auth.login. Complete it now, witnessed by the
+          // pre-promotion Admin session.
+          const rec = sidecarPost(container || `${project}-molecule-updater-1`,
+            "/operator/bootstrap-promoted",
+            { acknowledge: true, operationId: op.operationId, candidateCommit: op.candidateCommit, sessionToken: sessionId });
+          if (rec.status >= 400 || rec.status === 0)
+            throw new Error(`bootstrap-promoted attestation refused: ${rec.body?.error || rec.status}`);
+          printJson({ bootstrapped: true, candidateCommit: op.candidateCommit, backupDir, attestation: rec.body });
+          return;
+        }
       } catch (e) { console.log(`health +${elapsed}s unreachable: ${e.cause?.code || e.message}`); }
     }
     throw new Error("candidate health timeout");

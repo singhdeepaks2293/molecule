@@ -127,7 +127,7 @@ class FakeEngine {
     };
   }
   async authMe() { return { username: 'admin', permissions: ['update:admin'] }; }
-  async status() { return { operation: this.op(), schemaVersion: 28 }; }
+  async status() { return { operation: this.op(), deployment: { schemaVersion: 28, instanceId: 'db-instance-1', commit: CANDIDATE } }; }
   async setStage(opId, stage) { this.state = stage; return { operation: this.op() }; }
   async beginMaintenance() { this.state = 'maintenance'; return {}; }
   async handover() { return { drained: true }; }

@@ -66,8 +66,8 @@ export class UpdateOrchestrator {
         operationId: op.operationId ?? operationId,
         operationState: op.state,
         operationTerminal: isTerminal(op.state),
-        schemaVersion: op.schemaVersion ?? status.schemaVersion ?? null,
-        instanceId: this.identity.deploymentId,
+        schemaVersion: op.schemaVersion ?? status.deployment?.schemaVersion ?? status.schemaVersion ?? null,
+        instanceId: status.deployment?.instanceId ?? op.instanceId ?? null,
         source: 'signed-status',
         observedAt: nowISO(this.clock()),
       };

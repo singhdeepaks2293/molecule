@@ -1242,12 +1242,12 @@ fn evaluate(
             "adopted deployment has no database".to_string(),
             &mut bindings_ok,
         );
-    } else if let Some(instance_id) = &db.instance_id {
-        bind(
-            instance_id == &marker.deployment_id,
-            "database instance_id does not match adoption marker deploymentId".to_string(),
-            &mut bindings_ok,
-        );
+    } else if db.instance_id.is_some() {
+        // deploymentId (adoption identity) and instance_id (database
+        // identity) are distinct UUIDs on an adopted pre-existing
+        // deployment; conflating them gated every adopted engine.
+        // The binding that matters is attestation dbOperationEvidence
+        // instanceId == database instance_id, checked below.
     } else if db.error.is_none() {
         bind(
             false,
@@ -2059,5 +2059,64 @@ mod tests {
         assert!(parse_attestation(raw.as_bytes(), Some(&public2)).is_err());
         // No key.
         assert!(parse_attestation(raw.as_bytes(), None).is_err());
+    }
+    #[test]
+    fn evaluate_normal_when_deployment_and_instance_ids_differ() {
+        // Adopted pre-existing deployment: deploymentId (adoption)
+        // != instance_id (database). Conflating them gated the engine
+        // and refused auth.login after bootstrap promotion.
+        let fingerprint = "c".repeat(64);
+        let marker = Marker {
+            deployment_id: "deploy-uuid".into(),
+            adoption_record_hash: "a".repeat(64),
+            public_key_fingerprint: fingerprint.clone(),
+            control_volume_id: "vol-1".into(),
+        };
+        let attestation = Attestation {
+            attestation_seq: 2,
+            deployment_id: "deploy-uuid".into(),
+            adoption_record_hash: "a".repeat(64),
+            public_key_fingerprint: fingerprint.clone(),
+            control_volume_id: "vol-1".into(),
+            journal_seq: 9,
+            journal_head_hash: "b".repeat(64),
+            operation_id: Some("op-1".into()),
+            operation_state: "promoted".into(),
+            operation_terminal: true,
+            db_evidence: DbOperationEvidence {
+                operation_id: Some("op-1".into()),
+                operation_state: "promoted".into(),
+                operation_terminal: true,
+                schema_version: 30,
+                instance_id: "instance-uuid".into(),
+                source: "signed-status".into(),
+                observed_at: "2026-12-07T00:00:00Z".into(),
+            },
+            gate_state: "absent".into(),
+            issued_at: "2026-12-07T00:00:00Z".into(),
+            raw: json!({}),
+        };
+        let control = ControlEvidence {
+            dir: None,
+            dir_error: None,
+            gate_present: Some(false),
+            gate_operation_id: None,
+            marker: Some(marker),
+            attestation: Some(attestation),
+            public_key: Some([0u8; 32]),
+            fingerprint: Some(fingerprint),
+            any_evidence: true,
+            errors: Vec::new(),
+        };
+        let db = DbEvidence {
+            present: true,
+            instance_id: Some("instance-uuid".into()),
+            schema_version: Some(30),
+            latest_operation_id: Some("op-1".into()),
+            latest_operation_state: Some("promoted".into()),
+            error: None,
+        };
+        let state = evaluate(control, true, db, true);
+        assert_eq!(state.decision, GateDecision::Normal, "{:?}", state.reasons);
     }
 }

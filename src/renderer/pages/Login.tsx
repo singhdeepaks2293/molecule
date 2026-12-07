@@ -94,6 +94,12 @@ export function mapAuthError(code: ErrorCode): {
         message:
           "Your password must be changed before you can sign in. You will be asked to choose a new password now.",
       };
+    case "MAINTENANCE_MODE":
+      return {
+        state: "auth-service-unavailable",
+        message:
+          "The engine is gated for a self-update; sign-in is refused until the update completes and the gate is cleared. If this persists, run the operator recovery (adopt.mjs update-run --bootstrap) from the server terminal.",
+      };
     case "MFA_REQUIRED":
       return {
         state: "mfa-required",
