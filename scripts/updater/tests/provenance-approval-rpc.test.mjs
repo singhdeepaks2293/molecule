@@ -191,3 +191,55 @@ test('peercred helper verifies SO_PEERCRED uid against a real unix socket', asyn
   assert.throws(() => new EngineRpc({ allowUncheckedPeer: true, env: { MOLECULE_PRODUCTION: '1' } }),
     /refused in production/);
 });
+
+test('witness on failed operation: binds live state, clear re-prepare error', async () => {
+  // Live 2026-12-07 GUI retry: prepared op had transitioned to
+  // failed; witness signed expectedState 'verifying' and surfaced
+  // the raw maintenanceAuth mismatch. Now statusLive re-signs with
+  // the actual state and witness refuses with a re-prepare message.
+  const dir = tmp();
+  const journal = new Journal(path.join(dir, 'journal.jsonl')).load();
+  const store = new ApprovalStore({ journal, keys: KeyMaterial.generate() });
+  const candidate = 'c'.repeat(40);
+  const seenExpected = [];
+  const engine = {
+    async authMe() { return { username: 'admin', permissions: ['update:admin'] }; },
+    async status(operationId, expectedState) {
+      seenExpected.push(expectedState);
+      if (expectedState !== 'failed') {
+        throw new Error(`Signed maintenance auth refused: maintenanceAuth.expectedState '${expectedState}' does not match current state 'failed'`);
+      }
+      return { operation: { operationId, state: 'failed', candidateCommit: candidate,
+        manifest: { commit: candidate } } };
+    },
+  };
+  // statusLive helper path (fake has no statusLive method).
+  const { statusLive } = await import('../lib/engine-rpc.mjs');
+  engine.statusLive = (id, hint) => statusLive({ status: engine.status }, id, hint);
+  await assert.rejects(store.witness({
+    operationId: 'op-failed', candidateCommit: candidate,
+    sessionToken: 'session-token', engine,
+  }), /is failed, not verifying; it cannot be approved or retried — check for updates again to prepare a fresh operation/);
+  assert.deepEqual(seenExpected, ['verifying', 'failed']);
+});
+
+test('EngineRpc.statusLive re-signs with live state on mismatch', async () => {
+  const dir = tmp();
+  const keys = KeyMaterial.generate();
+  const seen = [];
+  const engine = new EngineRpc({
+    keys, sequenceStore: new SequenceStore(path.join(dir, 'seq.json')),
+    transport: async (req) => {
+      seen.push(req.params.maintenanceAuth.expectedState);
+      if (req.params.maintenanceAuth.expectedState !== 'failed') {
+        return JSON.stringify({ id: req.id, error: { code: 'DENIED',
+          message: "Signed maintenance auth refused: maintenanceAuth.expectedState 'verifying' does not match current state 'failed'" } });
+      }
+      return JSON.stringify({ id: req.id, result: { apiVersion: 1, ok: true,
+        data: { operation: { operationId: 'op1', state: 'failed' } } } });
+    },
+  });
+  const status = await engine.statusLive('op1', 'verifying');
+  assert.equal(status.operation.state, 'failed');
+  assert.deepEqual(seen, ['verifying', 'failed']);
+});

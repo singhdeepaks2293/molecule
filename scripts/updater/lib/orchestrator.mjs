@@ -13,6 +13,7 @@ import { commitTag, aliasTag } from './retention.mjs';
 import { verifyBackupFile } from './backup.mjs';
 import { envFilePath, snapshotFile } from './config.mjs';
 import { isTerminal } from './attestation.mjs';
+import { statusLive } from './engine-rpc.mjs';
 
 const sleepDefault = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -60,7 +61,7 @@ export class UpdateOrchestrator {
 
   async dbEvidence(operationId) {
     try {
-      const status = await this.engine.status(operationId, this.opState || 'none');
+      const status = await statusLive(this.engine, operationId, this.opState || 'none');
       const op = status.operation || status;
       return {
         operationId: op.operationId ?? operationId,
@@ -117,10 +118,12 @@ export class UpdateOrchestrator {
       err.terminalState = terminal.outcome;
       throw err;
     }
-    const status = await this.engine.status(operationId, 'verifying');
+    const status = await statusLive(this.engine, operationId, 'verifying');
     const op = status.operation || status;
     if (op.state !== 'verifying' || !op.manifest) {
-      throw new Error(`operation ${operationId} is ${op.state}${op.manifest ? '' : ' without manifest'}; refusing run`);
+      const err = new Error(`operation ${operationId} is ${op.state}${op.manifest ? '' : ' without manifest'}; refusing run — check for updates again to prepare a fresh operation`);
+      if (isTerminal(op.state)) err.terminalState = op.state;
+      throw err;
     }
     const approval = this.approvals.findValid(operationId, op.candidateCommit);
     if (!approval) throw new Error('no valid unexpired unconsumed sidecar-witnessed approval for this operation/candidate');
@@ -729,14 +732,30 @@ export class UpdateOrchestrator {
     }
   }
 
+  // Deployed truth, latest journal record wins: an orchestrator
+  // promotion (terminal promoted) OR an operator bootstrap
+  // re-attestation over a manually promoted newer engine
+  // (operator-acknowledge bootstrap-promoted with runningCommit —
+  // live 2026-12-07: 7b384d2 manually promoted over terminal
+  // 72aff1f; without this the next GUI run refused provenance
+  // because the image label disagreed with the stale terminal).
+  latestDeployedRecord() {
+    let deployed = null;
+    for (const r of this.journal.records || []) {
+      if (r.kind === 'terminal' && r.outcome === 'promoted' && r.candidateCommit) {
+        deployed = { commit: r.candidateCommit, imageId: r.candidateImageId || null };
+      } else if (r.kind === 'operator-acknowledge' && r.action === 'bootstrap-promoted' && r.runningCommit) {
+        deployed = { commit: r.runningCommit, imageId: r.runningImageId || null };
+      }
+    }
+    return deployed;
+  }
   latestDeployedCommit() {
-    const t = this.journal.last((r) => r.kind === 'terminal' && r.outcome === 'promoted');
-    if (t) return t.candidateCommit;
-    return this.adoption?.deployedCommit || null;
+    return this.latestDeployedRecord()?.commit || this.adoption?.deployedCommit || null;
   }
   latestDeployedImageId() {
-    const t = this.journal.last((r) => r.kind === 'terminal' && r.outcome === 'promoted');
-    if (t) return t.candidateImageId;
+    const rec = this.latestDeployedRecord();
+    if (rec) return rec.imageId;
     return this.adoption?.deployedImageId || null;
   }
 

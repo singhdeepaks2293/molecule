@@ -1555,6 +1555,21 @@ async function cmdUpdateRun(opts) {
   if (!(me.permissions || []).includes("update:admin"))
     throw new Error(`user ${me.username} lacks update:admin; refusing`);
   console.log(`Admin verified: ${me.username} (update:admin)`);
+  if (opts["reattest-deployed"]) {
+    // Operator recovery after a manual/bootstrap promotion (or a
+    // GUI run that failed on stale deployed records): re-attest
+    // the terminal promoted operation, journal the running commit
+    // as deployed truth, and advance the repo volume to it, so a
+    // fresh GUI check/prepare/update can proceed.
+    if (!await confirm(opts, "Re-attest deployed running commit (journal deployed truth + advance repo volume)?"))
+      throw new Error("not confirmed");
+    const rec = sidecarPost(container, "/operator/bootstrap-promoted",
+      { acknowledge: true, reattestOnly: true, sessionToken: sessionId });
+    if (rec.status >= 400 || rec.status === 0)
+      throw new Error(`reattest-deployed refused: ${rec.body?.error || rec.status}`);
+    printJson({ reattestDeployed: rec.body });
+    return;
+  }
   // Check FIRST: a verifying operation from an earlier check is
   // stale the moment origin moves. Reuse it only when its
   // candidate exactly matches the fresh check candidate;

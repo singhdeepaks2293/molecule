@@ -6,6 +6,7 @@
 // 30-minute expiry, single-use (consumption journaled at acceptance).
 import { canonicalJSON, sha256hex, nowISO, randomId } from './canonical.mjs';
 import { verifyWithRawPublic } from './keybundle.mjs';
+import { statusLive } from './engine-rpc.mjs';
 
 export const APPROVAL_TTL_MS = 30 * 60 * 1000;
 const APPROVAL_FIELDS = ['approvalId', 'operationId', 'candidateCommit', 'previousCommit',
@@ -36,9 +37,9 @@ export class ApprovalStore {
     if (!permissions.includes('update:admin')) {
       throw new Error(`approver ${me.username} lacks update:admin`);
     }
-    const status = await engine.status(operationId, 'verifying');
+    const status = await statusLive(engine, operationId, 'verifying');
     const op = status.operation || status;
-    if (op.state !== 'verifying') throw new Error(`operation ${operationId} is ${op.state}, not verifying`);
+    if (op.state !== 'verifying') throw new Error(`operation ${operationId} is ${op.state}, not verifying; it cannot be approved or retried — check for updates again to prepare a fresh operation`);
     if (!op.manifest) throw new Error(`operation ${operationId} has no manifest`);
     if (op.candidateCommit !== candidateCommit || op.manifest.commit !== candidateCommit) {
       throw new Error('candidate commit does not match operation/manifest');

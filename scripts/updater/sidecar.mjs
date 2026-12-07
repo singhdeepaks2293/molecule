@@ -263,16 +263,22 @@ export async function bootstrapPromoted(sc, body = {}) {
     if (!(me.permissions || []).includes('update:admin'))
       throw new Error(`approver ${me.username} lacks update:admin`);
   }
-  const status = await sc.engine.status(body.operationId || null, 'none').catch(async () => {
+  // reattestOnly without an operationId targets the attested
+  // terminal operation — NOT the latest operation, which may be a
+  // later failed GUI attempt (live 2026-12-07).
+  const targetOperationId = body.operationId || (body.reattestOnly ? att.operationId : null);
+  const status = await (sc.engine.statusLive
+    ? sc.engine.statusLive(targetOperationId, 'none')
+    : sc.engine.status(targetOperationId, 'none')).catch(async () => {
     // expectedState 'none' may mismatch; retry with the live state
     // discovered via helper evidence.
-    const ev = await sc.orchestrator.dbEvidence(body.operationId || null);
+    const ev = await sc.orchestrator.dbEvidence(targetOperationId);
     return sc.engine.status(ev.operationId, ev.operationState);
   });
   const op = status.operation;
   if (!op) throw new Error('no update operation in database');
-  if (body.operationId && op.operationId !== body.operationId)
-    throw new Error(`operation mismatch: ${op.operationId} != ${body.operationId}`);
+  if (targetOperationId && op.operationId !== targetOperationId)
+    throw new Error(`operation mismatch: ${op.operationId} != ${targetOperationId}`);
   const candidateCommit = body.candidateCommit || op.candidateCommit;
   if (!candidateCommit || op.candidateCommit !== candidateCommit)
     throw new Error(`candidate mismatch: operation candidate ${op.candidateCommit} != ${candidateCommit}`);
@@ -301,9 +307,28 @@ export async function bootstrapPromoted(sc, body = {}) {
       via: 'operator-bootstrap-promoted',
     });
   }
+  // Journal the RUNNING deployment as deployed truth: a manually
+  // promoted newer engine (reattestOnly) otherwise leaves the
+  // journal's latest promoted candidate stale, and the next GUI
+  // run's provenance refuses the image-label disagreement.
+  let runningImageId = body.runningImageId || null;
+  if (!runningImageId && sc.docker?.findAppContainer && sc.cfg) {
+    try {
+      const c = await sc.docker.findAppContainer(sc.cfg.projectName, sc.cfg.service);
+      runningImageId = c?.Image || null;
+    } catch { /* image id is cross-check evidence, not the proof */ }
+  }
   sc.journal.append('operator-acknowledge', {
     action: 'bootstrap-promoted', operationId: op.operationId, candidateCommit,
+    runningCommit: runningCommit ?? null, runningImageId,
   });
+  // Advance the repo volume to the running commit so the next
+  // update.prepare manifests previousCommit == deployed (a stale
+  // repo HEAD made manifest.previousCommit disagree with the
+  // independently verified deployed commit at provenance).
+  if (runningCommit && sc.orchestrator.advanceRepoVolume) {
+    await sc.orchestrator.advanceRepoVolume(op.operationId, runningCommit);
+  }
   const ev = await sc.orchestrator.dbEvidence(op.operationId);
   if (ev.operationId !== op.operationId || ev.operationState !== 'promoted' || !ev.operationTerminal)
     throw new Error(`fresh DB evidence is not terminal promoted: ${JSON.stringify(ev)}`);

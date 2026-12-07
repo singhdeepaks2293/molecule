@@ -37,6 +37,32 @@ export class EngineRpcError extends Error {
 export function maintenanceSigningString({ method, operationId, sequence, expectedState, expiresAt, payloadHash }) {
   return [method, operationId, String(sequence), expectedState ?? '', expiresAt, payloadHash].join('\n');
 }
+// The engine binds expectedState to the operation's CURRENT state
+// and refuses (without consuming the sequence) on mismatch, naming
+// the live state. A caller that guessed the state (approval witness
+// assumed 'verifying' for an operation that had since failed) must
+// re-sign against the actual state and then judge that state
+// itself — never surface the raw maintenanceAuth mismatch as the
+// user-facing error (live 2026-12-07 GUI retry).
+export function parseExpectedStateMismatch(message) {
+  const m = /expectedState '([^']+)' does not match current state '([^']+)'/.exec(message || '');
+  return m ? { expected: m[1], current: m[2] } : null;
+}
+// Signed status bound to the operation's actual current state:
+// try the caller's hint, on mismatch retry once signed with the
+// live state the engine reported. Falls back to plain status for
+// injected fakes without statusLive.
+export async function statusLive(engine, operationId, hint = null) {
+  if (engine.statusLive) return engine.statusLive(operationId, hint);
+  try {
+    return await engine.status(operationId, hint ?? 'none');
+  } catch (e) {
+    const mismatch = parseExpectedStateMismatch(e.message);
+    if (!mismatch || mismatch.current === hint) throw e;
+    return engine.status(operationId, mismatch.current);
+  }
+}
+
 export function payloadHashOf(params) {
   const { maintenanceAuth, ...rest } = params;
   return sha256hex(canonicalJSON(rest));
@@ -179,6 +205,15 @@ export class EngineRpc {
   status(operationId, expectedState = null) {
     return this.signedCall('update.status', operationId ? { operationId } : {},
       { operationId: operationId || 'none', expectedState });
+  }
+  async statusLive(operationId, hint = null) {
+    try {
+      return await this.status(operationId, hint ?? 'none');
+    } catch (e) {
+      const mismatch = parseExpectedStateMismatch(e.message);
+      if (!mismatch || mismatch.current === hint) throw e;
+      return this.status(operationId, mismatch.current);
+    }
   }
   setStage(operationId, stage, expectedState, result = null) {
     const params = { operationId, stage };

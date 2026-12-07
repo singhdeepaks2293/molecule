@@ -99,3 +99,36 @@ test('bootstrapPromoted requires acknowledgement', async () => {
   const { sc } = fakeSc();
   await assert.rejects(bootstrapPromoted(sc, {}), /acknowledgement/);
 });
+
+test('reattestOnly journals running commit as deployed + advances repo', async () => {
+  const { sc, calls } = fakeSc({ runningCommit: 'newer456', state: 'promoted' });
+  sc.orchestrator.advanceRepoVolume = async (op, commit) => calls.push(['advanceRepo', op, commit]);
+  sc.docker = { findAppContainer: async () => ({ Image: 'sha256:img-newer' }) };
+  sc.cfg = { projectName: 'molecule', service: 'molecule-web' };
+  // No operationId: defaults to the attested operation, not latest.
+  sc.gate.readAttestation = () => ({ attestationSeq: 3, gateState: 'absent', operationId: 'op1' });
+  const res = await bootstrapPromoted(sc, { acknowledge: true, reattestOnly: true });
+  assert.equal(res.runningCommit, 'newer456');
+  const ack = calls.find((c) => c[0] === 'journal' && c[1] === 'operator-acknowledge')[2];
+  assert.equal(ack.runningCommit, 'newer456');
+  assert.equal(ack.runningImageId, 'sha256:img-newer');
+  assert.ok(calls.some((c) => c[0] === 'advanceRepo' && c[2] === 'newer456'));
+});
+
+test('latestDeployedRecord: bootstrap running commit supersedes stale terminal', async () => {
+  const { UpdateOrchestrator } = await import('../lib/orchestrator.mjs');
+  const orch = Object.create(UpdateOrchestrator.prototype);
+  orch.adoption = { deployedCommit: 'adopted0', deployedImageId: 'img0' };
+  orch.journal = { records: [
+    { kind: 'terminal', outcome: 'promoted', candidateCommit: '72aff1f', candidateImageId: null },
+    { kind: 'operator-acknowledge', action: 'bootstrap-promoted', runningCommit: '7b384d2', runningImageId: 'img7' },
+    { kind: 'terminal', outcome: 'failed', candidateCommit: '0f30ba7' },
+  ] };
+  assert.equal(orch.latestDeployedCommit(), '7b384d2');
+  assert.equal(orch.latestDeployedImageId(), 'img7');
+  // A later orchestrator promotion wins again.
+  orch.journal.records.push(
+    { kind: 'terminal', outcome: 'promoted', candidateCommit: 'next999', candidateImageId: 'img9' });
+  assert.equal(orch.latestDeployedCommit(), 'next999');
+  assert.equal(orch.latestDeployedImageId(), 'img9');
+});

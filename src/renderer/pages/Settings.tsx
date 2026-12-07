@@ -230,6 +230,14 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
       if (op && TERMINAL_STATES.has(op.state)) {
         if (runningRef.current) {
           setRunning(false);
+          if (op.state === "failed" || op.state === "cancelled") {
+            // The prepared operation is terminal: retrying must
+            // re-prepare a fresh operation, never re-approve this
+            // one (live 2026-12-07: witness bound expectedState
+            // 'verifying' against the failed row).
+            setNeedsReconfirm(true);
+            setError(op.failureReason ?? "The update attempt failed before it ran.");
+          }
           if (op.state === "promoted") notify("success", "Update promoted — running the new release.");
           else if (op.state === "rolled_back")
             notify("error", "The candidate failed health and was rolled back to the previous release.");
@@ -298,9 +306,46 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     setError(null);
     setRunResult(null);
     setDockerRun(null);
+    let operationId = preparedOpId;
+    let candidateCommit = manifest?.commit ?? null;
+    if (needsReconfirm || (lastOp && TERMINAL_STATES.has(lastOp.state) && lastOp.operationId === preparedOpId)) {
+      // Retry after a refused/failed attempt: the old operation is
+      // terminal (or its approval consumed), so prepare a FRESH
+      // operation first. Only proceed when the fresh candidate is
+      // exactly the one the Admin just re-confirmed; a moved
+      // candidate is shown for a new confirmation, never run.
+      const prep = await getApi().updatePrepare();
+      if (!prep.ok) {
+        setUpdating(false);
+        setError(prep.error.message);
+        return;
+      }
+      if (!prep.data.available) {
+        setUpdating(false);
+        setNeedsReconfirm(false);
+        setManifest(null);
+        setPreparedOpId(null);
+        setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
+        return;
+      }
+      setManifest(prep.data.manifest);
+      setPreparedOpId(prep.data.operation.operationId);
+      setLastOp(prep.data.operation);
+      if (candidateCommit && prep.data.manifest.commit !== candidateCommit) {
+        setUpdating(false);
+        setNeedsReconfirm(true);
+        setError(
+          `The candidate changed to ${prep.data.manifest.commit} since the last attempt. ` +
+          "Review the new candidate below and confirm again — it was not approved or run.",
+        );
+        return;
+      }
+      operationId = prep.data.operation.operationId;
+      candidateCommit = prep.data.manifest.commit;
+    }
     const res = await getApi().updateRun({
-      ...(preparedOpId ? { operationId: preparedOpId } : {}),
-      ...(manifest ? { candidateCommit: manifest.commit } : {}),
+      ...(operationId ? { operationId } : {}),
+      ...(candidateCommit ? { candidateCommit } : {}),
     });
     setUpdating(false);
     if (!res.ok) {
