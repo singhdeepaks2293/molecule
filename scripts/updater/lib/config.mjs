@@ -21,8 +21,19 @@ export function discoverComposeFiles(env, exists = fs.existsSync) {
     .filter((f) => exists(f));
 }
 
+// Compose project-prefixes named volumes (<project>_molecule-data);
+// the logical name alone names a DIFFERENT, empty volume that Docker
+// silently creates on first helper mount (live #35: db-evidence
+// helper exit 1, /data/molecule.db absent). Explicit env wins;
+// otherwise derive from the project name.
+export function volumeName(explicit, projectName, logical) {
+  if (explicit) return explicit;
+  return projectName ? `${projectName}_${logical}` : logical;
+}
+
 export function loadConfig(env = process.env) {
   const num = (name, dflt) => (env[name] ? Number(env[name]) : dflt);
+  const projectName = env.COMPOSE_PROJECT_NAME || env.MOLECULE_COMPOSE_PROJECT || null;
   return {
     production: env.MOLECULE_PRODUCTION === '1',
     // Mounts (D1 table)
@@ -37,10 +48,10 @@ export function loadConfig(env = process.env) {
     sentinelDir: env.MOLECULE_DAEMON_SENTINEL_DIR || env.MOLECULE_SENTINEL_DIR || '/var/lib/molecule-sentinel',
     rpcSocket: env.MOLECULE_ENGINE_RPC_SOCKET || '/rpc/engine.sock',
     dataDir: env.MOLECULE_UPDATER_DATA_DIR || '/data', // RO mount in sidecar (D1)
-    dataVolumeName: env.MOLECULE_DATA_VOLUME || 'molecule-data',
-    backupsVolumeName: env.MOLECULE_BACKUPS_VOLUME || 'molecule-updater-backups',
+    dataVolumeName: volumeName(env.MOLECULE_DATA_VOLUME, projectName, 'molecule-data'),
+    backupsVolumeName: volumeName(env.MOLECULE_BACKUPS_VOLUME, projectName, 'molecule-updater-backups'),
     // Deployment identity (adoption record mirrors these)
-    projectName: env.COMPOSE_PROJECT_NAME || env.MOLECULE_COMPOSE_PROJECT || null,
+    projectName,
     composeFiles: discoverComposeFiles(env),
     envFiles: (env.MOLECULE_COMPOSE_ENV_FILES || '').split(':').filter(Boolean),
     profiles: ['updater'],

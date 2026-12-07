@@ -19,6 +19,7 @@ export function auditHelperSpec(spec, { helperImageId }) {
   if (!helperImageId || spec.Image !== helperImageId) {
     problems.push(`one-off image must be the exact pinned helper image ID (${helperImageId}), got ${spec.Image}`);
   }
+  if (spec.User !== HELPER_USER) problems.push(`one-off user must be engine ${HELPER_USER}, got ${spec.User}`);
   const host = spec.HostConfig || {};
   if (host.NetworkMode !== 'none') problems.push('one-off network must be none');
   if (host.ReadonlyRootfs !== true) problems.push('one-off rootfs must be read-only');
@@ -47,9 +48,14 @@ export function auditHelperSpec(spec, { helperImageId }) {
   return true;
 }
 
+// Engine UID:GID — data volume is 10002:10002 mode 0700 after
+// ownership migration; explicit, never image-default-dependent.
+export const HELPER_USER = '10002:10003';
+
 export function helperSpec({ helperImageId, cmd, mounts = [], labels = {}, env = [], entrypoint = null }) {
   return {
     Image: helperImageId,
+    User: HELPER_USER,
     ...(entrypoint ? { Entrypoint: entrypoint } : {}),
     Cmd: cmd,
     Env: env,
@@ -63,6 +69,23 @@ export function helperSpec({ helperImageId, cmd, mounts = [], labels = {}, env =
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
     },
   };
+}
+
+// Docker multiplexed log stream: 8-byte frame headers
+// [stream,0,0,0,len32be]. Strip them; plain text passes through.
+export function demuxDockerLogs(buf) {
+  if (!buf || !buf.length) return '';
+  if (!Buffer.isBuffer(buf)) return String(buf);
+  const out = [];
+  let off = 0;
+  while (off + 8 <= buf.length && (buf[off] === 1 || buf[off] === 2)
+      && buf[off + 1] === 0 && buf[off + 2] === 0 && buf[off + 3] === 0) {
+    const len = buf.readUInt32BE(off + 4);
+    if (off + 8 + len > buf.length) break;
+    out.push(buf.subarray(off + 8, off + 8 + len).toString('utf8'));
+    off += 8 + len;
+  }
+  return out.length && off === buf.length ? out.join('') : buf.toString('utf8');
 }
 
 export class DockerClient {
@@ -201,8 +224,24 @@ export class DockerClient {
     finally { this.timeoutMs = prev; }
   }
   async containerLogs(id) {
-    const raw = await this.request('GET', `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1`);
-    return typeof raw === 'string' ? raw : '';
+    const apiPath = `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1`;
+    if (this.transport) {
+      const raw = await this.request('GET', apiPath);
+      return demuxDockerLogs(typeof raw === 'string' ? Buffer.from(raw, 'binary') : raw);
+    }
+    const buf = await new Promise((resolve, reject) => {
+      const req = http.request({ socketPath: this.socketPath, path: apiPath, method: 'GET', timeout: this.timeoutMs }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => (res.statusCode >= 400
+          ? reject(new DockerError(`Docker API GET ${apiPath} -> ${res.statusCode}`, res.statusCode))
+          : resolve(Buffer.concat(chunks))));
+      });
+      req.on('timeout', () => req.destroy(new DockerError(`Docker API GET ${apiPath} timed out`)));
+      req.on('error', reject);
+      req.end();
+    });
+    return demuxDockerLogs(buf);
   }
   removeContainer(id) { return this.request('DELETE', `/containers/${encodeURIComponent(id)}?force=true&v=false`); }
   stopContainer(id, graceSec = 30) {

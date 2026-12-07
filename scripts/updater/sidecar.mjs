@@ -17,7 +17,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, journalFile, sequenceFile } from './lib/config.mjs';
+import { loadConfig, journalFile, sequenceFile, volumeName } from './lib/config.mjs';
 import { Journal, JournalError } from './lib/journal.mjs';
 import { KeyMaterial } from './lib/keybundle.mjs';
 import { GateManager, MARKER_FILE } from './lib/attestation.mjs';
@@ -36,6 +36,14 @@ export function buildSidecar(cfg, overrides = {}) {
   let journalError = null;
   try { journal.load(); } catch (e) { journalError = e; }
   const adoption = readAdoption(cfg);
+  // Deployments adopted before compose passed the project name:
+  // adoption record's compose context is authoritative for the
+  // project, hence for project-prefixed volume names.
+  if (!cfg.projectName && adoption?.composeContext?.projectName) {
+    cfg.projectName = adoption.composeContext.projectName;
+    cfg.dataVolumeName = volumeName(cfg.env?.MOLECULE_DATA_VOLUME, cfg.projectName, 'molecule-data');
+    cfg.backupsVolumeName = volumeName(cfg.env?.MOLECULE_BACKUPS_VOLUME, cfg.projectName, 'molecule-updater-backups');
+  }
   const marker = readMarker(cfg.controlDir);
   const keys = overrides.keys ||
     (KeyMaterial.existsIn(cfg.keysDir) ? KeyMaterial.loadFrom(cfg.keysDir) : null);

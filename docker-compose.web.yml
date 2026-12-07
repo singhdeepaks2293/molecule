@@ -139,6 +139,12 @@ services:
       MOLECULE_UPDATER_DATA_DIR: "/data"
       MOLECULE_APP_HEALTH_URL: "http://molecule-web:8080/health"
       MOLECULE_ENGINE_UID: "10002"
+      # Compose project + ACTUAL (project-prefixed) volume names for
+      # helper one-offs: the logical name alone mounts a different,
+      # empty volume (live #35 db-evidence failure).
+      MOLECULE_COMPOSE_PROJECT: "${COMPOSE_PROJECT_NAME:-molecule}"
+      MOLECULE_DATA_VOLUME: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-data"
+      MOLECULE_BACKUPS_VOLUME: "${COMPOSE_PROJECT_NAME:-molecule}_molecule-updater-backups"
       MOLECULE_HELPER_IMAGE_ID: "${MOLECULE_HELPER_IMAGE_ID:-}"
       # Project directory, bind-mounted at its canonicalized host
       # absolute path (path mirroring, plan D1 Q-1): adoption sets

@@ -79,7 +79,10 @@ export class UpdateOrchestrator {
         cmd: ['--db-operation-evidence', '/data/molecule.db'],
         mounts: [{ Type: 'volume', Source: this.cfg.dataVolumeName, Target: '/data', ReadOnly: true }],
       });
-      if (run.exitCode !== 0) throw new Error(`db evidence helper exit ${run.exitCode}`);
+      if (run.exitCode !== 0) {
+        const tail = String(run.logs || '').trim().split('\n').slice(-5).join(' | ').slice(0, 1000);
+        throw new Error(`db evidence helper exit ${run.exitCode} (volume ${this.cfg.dataVolumeName}:/data ro, user 10002:10003; engine status: ${e.message})${tail ? `: ${tail}` : ' (no helper output)'}`);
+      }
       const ev = JSON.parse(run.logs.trim().split('\n').pop());
       return {
         operationId: ev.operationId ?? null,
