@@ -85,18 +85,25 @@ export function buildSidecar(cfg, overrides = {}) {
 // attestation against journal/deployment, reconcile gate transitions
 // on journal proof only, verify retained images, surface dangling
 // intents. No new runs until reconciled to terminal/gated state.
-// Load the bundled trusted-helper tar via the Docker API when no
-// exact helper ID is pinned yet; verify against /opt/helper.json.
+// Load the bundled trusted-helper tar via the Docker API and pin its
+// exact ID; verify against /opt/helper.json. The helper runs scripts
+// (backup-fallback, restore) baked into its image, so a pin frozen at
+// adoption silently freezes those scripts too — live op 0d2bbee1 ran
+// the adoption-era fallback without the partial-destination discard
+// even though the sidecar had been rebuilt. The bundled tar ships in
+// the updater image itself (same trust as the sidecar code), so when
+// its ID differs from the pinned one, load it and advance the pin.
 export async function ensureHelperImage(sc) {
-  if (sc.cfg.helperImageId) {
+  const meta = fs.existsSync(sc.cfg.helperMeta)
+    ? JSON.parse(fs.readFileSync(sc.cfg.helperMeta, 'utf8')) : null;
+  const expected = meta?.imageId || null;
+  if (sc.cfg.helperImageId && (!expected || expected === sc.cfg.helperImageId)) {
     const img = await sc.docker.inspectImage(sc.cfg.helperImageId).catch(() => null);
     if (img) return sc.cfg.helperImageId;
   }
-  if (!fs.existsSync(sc.cfg.helperTar)) return null;
-  const meta = fs.existsSync(sc.cfg.helperMeta)
-    ? JSON.parse(fs.readFileSync(sc.cfg.helperMeta, 'utf8')) : null;
+  if (!fs.existsSync(sc.cfg.helperTar)) return sc.cfg.helperImageId || null;
+  const previous = sc.cfg.helperImageId || null;
   await sc.docker.loadImageTar(fs.readFileSync(sc.cfg.helperTar));
-  const expected = meta?.imageId || null;
   if (expected) {
     const img = await sc.docker.inspectImage(expected);
     if (!img) throw new Error(`loaded helper image ${expected} not found after load; refusing`);
@@ -104,8 +111,20 @@ export async function ensureHelperImage(sc) {
   } else if (meta?.repoTag) {
     sc.cfg.helperImageId = await sc.docker.imageIdOf(meta.repoTag);
   }
-  if (sc.cfg.helperImageId && !sc.journalError) {
-    sc.journal.observation('helper-image-loaded', { helperImageId: sc.cfg.helperImageId });
+  if (sc.cfg.helperImageId && sc.cfg.helperImageId !== previous) {
+    // Persist the advanced pin so the next sidecar start agrees;
+    // best-effort — ensure re-derives it from the bundled tar anyway.
+    try {
+      if (sc.cfg.projectDirectory) {
+        updateEnvCas(envFilePath(sc.cfg),
+          { MOLECULE_HELPER_IMAGE_ID: sc.cfg.helperImageId },
+          { journal: sc.journalError ? null : sc.journal });
+      }
+    } catch { /* runtime pin above still applies */ }
+    if (!sc.journalError) {
+      sc.journal.observation(previous ? 'helper-image-updated' : 'helper-image-loaded',
+        { helperImageId: sc.cfg.helperImageId, previousHelperImageId: previous });
+    }
   }
   return sc.cfg.helperImageId;
 }

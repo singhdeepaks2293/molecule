@@ -1,5 +1,5 @@
 // .env managed-key compare-and-swap protocol (plan D3, v0.4 corr. 7).
-// Only two managed keys are ever written; all other content is
+// Only the managed keys below are ever written; all other content is
 // preserved byte-for-byte. Protocol: read+hash -> apply managed keys
 // -> temp+fsync -> re-read, hash must match the start hash (else
 // discard temp and retry from new content, bounded) -> rename ->
@@ -12,7 +12,10 @@ import path from 'node:path';
 import { sha256hex, fsyncDir } from './canonical.mjs';
 import { randomBytes } from 'node:crypto';
 
-export const MANAGED_KEYS = ['MOLECULE_IMAGE', 'MOLECULE_START_MAINTENANCE'];
+// MOLECULE_HELPER_IMAGE_ID: written at adoption, advanced by the
+// sidecar when its bundled trusted-helper image changes (the helper
+// runs baked-in scripts; a frozen pin freezes them — live op 0d2bbee1).
+export const MANAGED_KEYS = ['MOLECULE_IMAGE', 'MOLECULE_START_MAINTENANCE', 'MOLECULE_HELPER_IMAGE_ID'];
 export const ENV_LOCK_FILE = '.molecule-updater.lock';
 // Ownership contract: the project .env belongs to the host operator
 // (e.g. uid 1000), who runs host-side `docker compose` against it.
