@@ -258,3 +258,31 @@ test('EngineRpc.statusLive re-signs with live state on mismatch', async () => {
   assert.equal(status.operation.state, 'failed');
   assert.deepEqual(seen, ['verifying', 'failed']);
 });
+
+test('findValid: latest approval only, older never resurrects', async () => {
+  const dir = tmp();
+  const journal = new Journal(path.join(dir, 'journal.jsonl')).load();
+  const keys = KeyMaterial.generate();
+  const store = new ApprovalStore({ journal, keys });
+  const candidate = 'c'.repeat(40);
+  const older = await store.witness({
+    operationId: 'op1', candidateCommit: candidate,
+    sessionToken: 'session-token', engine: fakeEngine({ candidate }),
+  });
+  const newer = await store.witness({
+    operationId: 'op1', candidateCommit: candidate,
+    sessionToken: 'session-token', engine: fakeEngine({ candidate }),
+  });
+  assert.equal(store.findValid('op1', candidate).approvalId, newer.approvalId);
+  store.consume(newer);
+  assert.equal(store.findValid('op1', candidate), null,
+    'consumed latest must not fall back to older unconsumed approval');
+  assert.ok(older.approvalId !== newer.approvalId);
+  // Latest naming another candidate also blocks the older one.
+  const other = 'e'.repeat(40);
+  await store.witness({
+    operationId: 'op1', candidateCommit: other,
+    sessionToken: 'session-token', engine: fakeEngine({ candidate: other }),
+  });
+  assert.equal(store.findValid('op1', candidate), null);
+});

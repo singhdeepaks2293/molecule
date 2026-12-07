@@ -55,6 +55,7 @@ import {
   sentinelAssessment, sessionFromLogin, sha256Hex, sidecarExecArgs,
   bootstrapComposeEnv, bootstrapUpArgs,
   decideUpdateRun, gatedRecoveryDecision, isBootstrapWitnessFailure, isGatedLoginError,
+  loginWithRestartPoll,
   operationFromStatus, transformCompose, unwrapRpc,
   unifiedDiff, verifyInventory, writeEnvPreservingOwnership,
 } from "./lib.mjs";
@@ -1513,16 +1514,28 @@ async function cmdUpdateRun(opts) {
     // obtained. The operator terminal + docker exec into the sidecar
     // is the trust boundary here (internal endpoint, explicit ack):
     // complete the promotion attestation, then retry login once.
-    if (!opts.bootstrap || !isGatedLoginError(e.message)) throw e;
+    if ((!opts.bootstrap && !opts["reattest-deployed"]) || !isGatedLoginError(e.message)) throw e;
     console.error(`Login gated (${e.message}); completing operator gate recovery via sidecar endpoint (bootstrap promotion attestation, or terminal-gate reconcile after a rollback)`);
     if (!await confirm(opts, "Complete operator gate recovery (promotion attestation / terminal-gate reconcile + fresh attestation)?"))
       throw new Error("not confirmed");
-    const rec = sidecarPost(container, "/operator/bootstrap-promoted", { acknowledge: true });
+    // --reattest-deployed routes on the DB latest terminal
+    // operation in the sidecar (promoted, failed, rolled_back,
+    // cancelled, or recovery), not the attested older operation.
+    const rec = sidecarPost(container, "/operator/bootstrap-promoted",
+      opts["reattest-deployed"] ? { acknowledge: true, reattestOnly: true } : { acknowledge: true });
     if (rec.status >= 400 || rec.status === 0)
       throw new Error(`bootstrap-promoted recovery refused: ${rec.body?.error || rec.status} (is the updater image rebuilt with this endpoint? rebuild molecule-updater and recreate it first)`);
     printJson({ bootstrapPromotedRecovery: rec.body });
     try {
-      login = await webRpc(webUrl, "auth.login", { username, password });
+      // Terminal-gate reconcile recreates the app ungated: poll
+      // login through the container swap instead of failing on
+      // the first connection-refused / still-gated answer from
+      // the old container.
+      login = await loginWithRestartPoll(
+        () => webRpc(webUrl, "auth.login", { username, password }),
+        { timeoutMs: Number(opts["login-timeout-sec"] || 120) * 1000,
+          restartExpected: !!(rec.body.ungatedRestart?.ok || rec.body.reconciledTerminalGate),
+          onRetry: (err) => console.log(`login retry after restart: ${err.message}`) });
     } catch (e2) {
       // Still gated after a valid absent attestation: the RUNNING
       // engine predates a gate-evaluate fix (live 2026-12-07:
@@ -1534,22 +1547,30 @@ async function cmdUpdateRun(opts) {
       // recreate, health, rollback), then re-attest the terminal
       // operation on fresh evidence and retry login.
       if (!isGatedLoginError(e2.message)) throw e2;
-      if (rec.body.reconciledTerminalGate || rec.body.reattestedTerminalDeployed || !rec.body.candidateCommit)
-        throw new Error(`login still gated after terminal-gate reconcile; engine gate: ${JSON.stringify(rec.body.engineGate ?? null)}`);
+      // Still gated after re-attestation, terminal reconcile
+      // included: manual promotion helps exactly when checkout
+      // HEAD differs from the RUNNING commit (the running engine
+      // predates the gate fix). HEAD == running has nothing newer
+      // to promote and surfaces the gate reasons instead.
       const head = runChecked(["git", "-C", projectDir, "rev-parse", "HEAD"]).trim();
       const decision = gatedRecoveryDecision({
         loginError: e2.message, headCommit: head,
-        promotedCandidate: rec.body.candidateCommit,
+        runningCommit: rec.body.runningCommit || null,
+        promotedCandidate: rec.body.candidateCommit || null,
       });
       if (decision.action !== "manual-promote")
         throw new Error(`${decision.reason}; engine gate: ${JSON.stringify(rec.body.engineGate ?? null)}`);
       console.error(`Login still gated after re-attestation (running engine predates the gate fix); bootstrap-promoting checkout HEAD ${head.slice(0, 12)}`);
-      if (!await confirm(opts, `Bootstrap-promote ${head.slice(0, 12)} over gated ${String(rec.body.candidateCommit).slice(0, 12)} (backup, recreate, health-check, rollback on failure)?`))
+      if (!await confirm(opts, `Bootstrap-promote ${head.slice(0, 12)} over gated running ${String(rec.body.runningCommit || rec.body.candidateCommit).slice(0, 12)} (backup, recreate, health-check, rollback on failure)?`))
         throw new Error("not confirmed");
       await bootstrapPromote(opts, projectDir, webUrl,
         { operationId: rec.body.operationId, candidateCommit: head },
         { container, reattestOnly: true, rollbackOwnership: "engine" });
-      login = await webRpc(webUrl, "auth.login", { username, password });
+      login = await loginWithRestartPoll(
+        () => webRpc(webUrl, "auth.login", { username, password }),
+        { timeoutMs: Number(opts["login-timeout-sec"] || 120) * 1000,
+          restartExpected: true,
+          onRetry: (err) => console.log(`login retry after restart: ${err.message}`) });
     }
   }
   const sessionId = sessionFromLogin(login);
@@ -1560,9 +1581,11 @@ async function cmdUpdateRun(opts) {
   if (opts["reattest-deployed"]) {
     // Operator recovery after a manual/bootstrap promotion (or a
     // GUI run that failed on stale deployed records): re-attest
-    // the terminal promoted operation, journal the running commit
-    // as deployed truth, and advance the repo volume to it, so a
-    // fresh GUI check/prepare/update can proceed.
+    // the DB latest terminal operation (promoted or
+    // failed/rolled_back/cancelled/recovery — the sidecar routes
+    // on latest), journal the running commit as deployed truth
+    // where it proves one, and advance the repo volume to it, so
+    // a fresh GUI check/prepare/update can proceed.
     if (!await confirm(opts, "Re-attest deployed running commit (journal deployed truth + advance repo volume)?"))
       throw new Error("not confirmed");
     const rec = sidecarPost(container, "/operator/bootstrap-promoted",
@@ -1716,7 +1739,11 @@ async function bootstrapPromote(opts, projectDir, webUrl, op,
         const rec = sidecarPost(container || `${project}-molecule-updater-1`,
           "/operator/bootstrap-promoted",
           reattestOnly
-            ? { acknowledge: true, operationId: op.operationId, reattestOnly: true }
+            // candidateCommit names the manually promoted running
+            // commit (checkout HEAD); the sidecar proves
+            // running == candidateCommit and routes on the latest
+            // terminal operation, promoted or not.
+            ? { acknowledge: true, operationId: op.operationId, reattestOnly: true, candidateCommit: op.candidateCommit }
             : { acknowledge: true, operationId: op.operationId, candidateCommit: op.candidateCommit, sessionToken: sessionId });
         if (rec.status >= 400 || rec.status === 0)
           throw new Error(`bootstrap-promoted attestation refused: ${rec.body?.error || rec.status}`);

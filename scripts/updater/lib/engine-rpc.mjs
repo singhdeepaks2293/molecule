@@ -139,8 +139,14 @@ export class EngineRpc {
       ], { stdio: ['pipe', 'pipe', 'pipe'] });
       let out = '', err = '';
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new EngineRpcError('engine RPC timed out')); }, this.timeoutMs + 5000);
-      child.stdout.on('data', (d) => { out += d; });
-      child.stderr.on('data', (d) => { err += d; });
+      child.stdout.on('data', (d) => {
+        out += d;
+        if (out.length > 4 * 1024 * 1024) {
+          clearTimeout(timer); child.kill('SIGKILL');
+          reject(new EngineRpcError('engine RPC response exceeded 4 MiB cap; refusing'));
+        }
+      });
+      child.stderr.on('data', (d) => { err = (err + d).slice(-65536); });
       child.on('error', (e) => { clearTimeout(timer); reject(new EngineRpcError(`peercred helper unavailable: ${e.message} (refusing unverified peer)`)); });
       child.on('close', (code) => {
         clearTimeout(timer);
@@ -164,6 +170,11 @@ export class EngineRpc {
       sock.on('connect', () => sock.write(JSON.stringify(request) + '\n'));
       sock.on('data', (d) => {
         buf += d;
+        if (buf.length > 4 * 1024 * 1024) {
+          sock.destroy();
+          reject(new EngineRpcError('engine RPC response exceeded 4 MiB cap; refusing'));
+          return;
+        }
         if (buf.includes('\n')) { sock.end(); resolve(buf.split('\n')[0]); }
       });
       sock.on('error', reject);

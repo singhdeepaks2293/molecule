@@ -183,6 +183,17 @@ function stageLabel(state: string | null | undefined): string {
   return STAGE_LABELS[state] ?? state;
 }
 
+/** A lost/timed-out response (as opposed to a structured refusal):
+ *  the server-side effect may still have happened, so recovery is
+ *  to re-read status and adopt what exists, never to blindly retry
+ *  a prepare/witness. */
+function isTimeoutish(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === "AUTH_SERVICE_UNAVAILABLE" ||
+    /timed? ?out|timeout|fetch failed|unavailable|HTTP 50[234]/i.test(error.message ?? "")
+  );
+}
+
 function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const { notify } = useToast();
   const [lastOp, setLastOp] = useState<UpdateOperation | null>(null);
@@ -194,19 +205,29 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const [updater, setUpdater] = useState<UpdaterStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [running, setRunning] = useState(false);
+  const [trackedOpId, setTrackedOpId] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [needsReconfirm, setNeedsReconfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // Synchronous click guards: React state (checking/updating/
+  // running) only disables the buttons after a re-render, so a
+  // fast double-click could otherwise start two check/prepare/
+  // witness flows (live 2026-12-07). Refs flip before any await.
+  const checkingRef = useRef(false);
+  const updatingRef = useRef(false);
+  const trackedRef = useRef<string | null>(null);
+  const preparedRef = useRef<string | null>(null);
   const runningRef = useRef(false);
-  runningRef.current = running;
+  const loadInFlightRef = useRef<Promise<{
+    op: UpdateOperation | null;
+    updater: UpdaterStatus | null;
+  }> | null>(null);
+  const loadGenRef = useRef(0);
+  const notifiedTerminalRef = useRef<Set<string>>(new Set());
+  const hasCheckedRef = useRef(false);
   const logPaneRef = useRef<HTMLPreElement | null>(null);
   const logLines = updater?.logTail ?? [];
-  // Keep the live log pinned to the newest line while it streams.
-  useEffect(() => {
-    const el = logPaneRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [logLines.length, running]);
 
   /** Backend-driven permission: the engine enforces `update:admin`
    *  for every `update.*` method and for `app.updateRun`. */
@@ -218,60 +239,162 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const approval = dockerRun?.approval ?? updater?.approval ?? null;
   const approvalExpired =
     approval?.expiresAt !== undefined && Date.parse(approval.expiresAt) <= Date.now();
+  // Current commit is deployed truth (sidecar journal, else the
+  // check result) — never lastOp.previousCommit, which is the
+  // pre-update commit and masks both a promotion and a manifest
+  // previousCommit mismatch.
   const currentCommit =
-    updater?.currentCommit ?? check?.currentCommit ?? lastOp?.previousCommit ?? null;
-  const liveStage = updater?.stage ?? updater?.state ?? lastOp?.state ?? null;
+    updater?.currentCommit ?? updater?.deployedCommit ?? check?.currentCommit ?? null;
+  const previousMismatch =
+    !!manifest?.previousCommit &&
+    !!currentCommit &&
+    manifest.previousCommit !== currentCommit;
+  const runningOperationId = updater?.runningOperationId ?? null;
+  // "Running" is derived, not a latch: the sidecar executing an
+  // operation, an accepted operation still in `verifying` whose
+  // approval is already consumed, the tracked operation not yet
+  // terminal, or an engine row past `verifying`. The old latch
+  // stayed false throughout `verifying`, leaving "Update now"
+  // clickable during provenance verification.
+  const verifyingConsumed =
+    lastOp?.state === "verifying" &&
+    approval?.consumed === true &&
+    approval.operationId === lastOp.operationId;
+  const trackedOp =
+    lastOp && trackedOpId && lastOp.operationId === trackedOpId ? lastOp : null;
+  const running =
+    !!runningOperationId ||
+    verifyingConsumed ||
+    (!!trackedOp && !TERMINAL_STATES.has(trackedOp.state)) ||
+    (!!lastOp && !TERMINAL_STATES.has(lastOp.state) && lastOp.state !== "verifying");
+  runningRef.current = running;
+  trackedRef.current = trackedOpId;
+  preparedRef.current = preparedOpId;
+  // Terminal engine state wins over a stale sidecar stage (the
+  // live stage must settle on promoted/failed/…, not stick at
+  // "Verifying provenance").
+  const liveStage =
+    lastOp && TERMINAL_STATES.has(lastOp.state) && !runningOperationId
+      ? lastOp.state
+      : (updater?.stage ?? updater?.state ?? lastOp?.state ?? null);
   const provisional =
     liveStage === "provisional" || updater?.provisional === true;
+  const showLiveCard =
+    running ||
+    reconnecting ||
+    (!!trackedOp && TERMINAL_STATES.has(trackedOp.state));
+  const approvalRelevant =
+    !!approval &&
+    (!approval.operationId ||
+      approval.operationId === preparedOpId ||
+      approval.operationId === trackedOpId ||
+      approval.operationId === runningOperationId ||
+      approval.operationId === lastOp?.operationId);
 
-  const loadStatus = useCallback(async () => {
-    const [statusRes, updaterRes] = await Promise.allSettled([
-      getApi().updateStatus(),
-      getApi().updaterStatus(),
-    ]);
-    let reachable = false;
-    if (statusRes.status === "fulfilled" && statusRes.value.ok) {
-      reachable = true;
-      const op = statusRes.value.data.operation;
-      setLastOp(op);
-      if (op && TERMINAL_STATES.has(op.state)) {
-        if (runningRef.current) {
-          setRunning(false);
-          if (op.state === "failed" || op.state === "cancelled") {
-            // The prepared operation is terminal: retrying must
-            // re-prepare a fresh operation, never re-approve this
-            // one (live 2026-12-07: witness bound expectedState
-            // 'verifying' against the failed row).
-            setNeedsReconfirm(true);
-            setError(op.failureReason ?? "The update attempt failed before it ran.");
-          }
-          if (op.state === "promoted") notify("success", "Update promoted — running the new release.");
-          else if (op.state === "rolled_back")
-            notify("error", "The candidate failed health and was rolled back to the previous release.");
-          else if (op.state === "recovery")
-            notify("error", "Manual recovery is required — the deployment remains gated.");
-        } else if ((op.state === "failed" || op.state === "cancelled") && op.failureReason) {
-          // Page load after a failed attempt: show the execute
-          // failure reason, not just a witness/refusal error from
-          // a later retry click (live 2026-12-07).
-          setNeedsReconfirm(true);
-          setError((prev) => prev ?? op.failureReason);
+  // Keep the live log pinned to the newest line while it streams.
+  useEffect(() => {
+    const el = logPaneRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logLines.length, running]);
+
+  const loadStatus = useCallback(
+    (opts?: { operationId?: string; force?: boolean }) => {
+      if (loadInFlightRef.current && !opts?.force) return loadInFlightRef.current;
+      const gen = ++loadGenRef.current;
+      const promise = (async (): Promise<{
+        op: UpdateOperation | null;
+        updater: UpdaterStatus | null;
+      }> => {
+        // Poll the specific operation we are tracking/running,
+        // not whichever row happens to be latest (a retry's fresh
+        // prepare must not hijack the live stage).
+        const specificId = opts?.operationId ?? trackedRef.current ?? undefined;
+        const [statusRes, updaterRes] = await Promise.allSettled([
+          getApi().updateStatus(specificId ? { operationId: specificId } : undefined),
+          getApi().updaterStatus(),
+        ]);
+        const updaterData =
+          updaterRes.status === "fulfilled" && updaterRes.value.ok
+            ? updaterRes.value.data
+            : null;
+        let op =
+          statusRes.status === "fulfilled" && statusRes.value.ok
+            ? statusRes.value.data.operation
+            : null;
+        const reachable =
+          statusRes.status === "fulfilled" && statusRes.value.ok;
+        const sidecarRunningId = updaterData?.runningOperationId ?? null;
+        if (sidecarRunningId && op?.operationId !== sidecarRunningId) {
+          // Adopt the actually-running operation and fetch ITS row.
+          const specific = await getApi()
+            .updateStatus({ operationId: sidecarRunningId })
+            .catch(() => null);
+          if (specific?.ok && specific.data.operation) op = specific.data.operation;
         }
-      } else if (op && !TERMINAL_STATES.has(op.state) && op.state !== "verifying") {
-        // A run is in flight (possibly started before this page load).
-        setRunning(true);
-      }
-    }
-    if (updaterRes.status === "fulfilled" && updaterRes.value.ok) {
-      setUpdater(updaterRes.value.data);
-      const execFail = (updaterRes.value.data as { lastExecuteFailure?: { error?: string } })
-        .lastExecuteFailure;
-      if (execFail?.error) setError((prev) => prev ?? execFail.error!);
-    }
-    // During the container swap the API is briefly unreachable:
-    // that is an expected stage, not an error.
-    setReconnecting(runningRef.current && !reachable);
-  }, [notify]);
+        if (gen !== loadGenRef.current) return { op, updater: updaterData };
+        if (updaterData) setUpdater(updaterData);
+        if (sidecarRunningId && trackedRef.current !== sidecarRunningId) {
+          trackedRef.current = sidecarRunningId;
+          setTrackedOpId(sidecarRunningId);
+        }
+        if (op) {
+          setLastOp(op);
+          if (TERMINAL_STATES.has(op.state)) {
+            const isOurs =
+              op.operationId === trackedRef.current ||
+              op.operationId === preparedRef.current ||
+              runningRef.current;
+            const key = `${op.operationId}:${op.state}`;
+            if (isOurs && !notifiedTerminalRef.current.has(key)) {
+              notifiedTerminalRef.current.add(key);
+              if (op.state === "promoted")
+                notify("success", "Update promoted — running the new release.");
+              else if (op.state === "rolled_back")
+                notify("error", "The candidate failed health and was rolled back to the previous release.");
+              else if (op.state === "recovery")
+                notify("error", "Manual recovery is required — the deployment remains gated.");
+            }
+            if (op.state === "failed" || op.state === "cancelled") {
+              // Page load after a failed attempt shows its reason;
+              // after a fresh check an old terminal row must not
+              // resurface as a new error/re-confirm demand.
+              if (isOurs || !hasCheckedRef.current) {
+                // Retry must re-prepare a fresh operation, never
+                // re-approve this terminal one.
+                setNeedsReconfirm(true);
+                if (op.failureReason) setError((prev) => prev ?? op.failureReason);
+              }
+            } else if (op.state === "promoted" && isOurs) {
+              setNeedsReconfirm(false);
+              setManifest(null);
+              setPreparedOpId(null);
+              setCheck(null);
+            }
+          }
+        }
+        const execFail = updaterData?.lastExecuteFailure;
+        if (
+          execFail?.error &&
+          (!execFail.operationId || execFail.operationId === op?.operationId) &&
+          (op?.operationId === trackedRef.current ||
+            op?.operationId === preparedRef.current ||
+            !hasCheckedRef.current)
+        ) {
+          setError((prev) => prev ?? execFail.error!);
+        }
+        // During the container swap the API is briefly unreachable:
+        // that is an expected stage, not an error.
+        setReconnecting(runningRef.current && !reachable);
+        return { op, updater: updaterData };
+      })();
+      loadInFlightRef.current = promise;
+      void promise.catch(() => undefined).finally(() => {
+        if (loadInFlightRef.current === promise) loadInFlightRef.current = null;
+      });
+      return promise;
+    },
+    [notify],
+  );
 
   useEffect(() => {
     void loadStatus();
@@ -283,124 +406,303 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     return () => clearInterval(timer);
   }, [running, loadStatus]);
 
+  const adoptRunning = useCallback(
+    async (runningId: string | null, sameOperation: boolean) => {
+      // Already running is not a failure and never needs
+      // re-confirm/re-prepare: adopt the running operation and
+      // show its live stage.
+      if (runningId) {
+        trackedRef.current = runningId;
+        setTrackedOpId(runningId);
+      }
+      setNeedsReconfirm(false);
+      setError(null);
+      setNotice(
+        sameOperation
+          ? "That update is already running — showing its live stage. It was not approved or run again."
+          : `Update operation ${runningId ?? ""} is already running — showing its live stage. This candidate was not approved or run; wait for the running update to finish.`,
+      );
+      await loadStatus({
+        operationId: runningId ?? undefined,
+        force: true,
+      });
+    },
+    [loadStatus],
+  );
+
+  /**
+   * Timeout recovery for check/prepare: the request may have
+   * completed server-side (a prepared `verifying` operation
+   * exists) while the response was lost. Adopt the latest
+   * verifying operation for review — never auto-run it.
+   */
+  const adoptLatestVerifying = useCallback(async (): Promise<boolean> => {
+    const [statusRes, updaterRes] = await Promise.allSettled([
+      getApi().updateStatus(),
+      getApi().updaterStatus(),
+    ]);
+    const updaterData =
+      updaterRes.status === "fulfilled" && updaterRes.value.ok
+        ? updaterRes.value.data
+        : null;
+    if (updaterData) setUpdater(updaterData);
+    if (updaterData?.runningOperationId) {
+      await adoptRunning(updaterData.runningOperationId, false);
+      return true;
+    }
+    const op =
+      statusRes.status === "fulfilled" && statusRes.value.ok
+        ? statusRes.value.data.operation
+        : null;
+    if (!op || op.state !== "verifying" || !op.manifest) return false;
+    setLastOp(op);
+    setManifest(op.manifest);
+    setPreparedOpId(op.operationId);
+    preparedRef.current = op.operationId;
+    setCheck({
+      checked: true,
+      available: true,
+      currentCommit: updaterData?.currentCommit ?? updaterData?.deployedCommit ?? undefined,
+      candidateCommit: op.manifest.commit,
+    });
+    setNeedsReconfirm(false);
+    setError(null);
+    setNotice(
+      "The check/prepare response timed out, but a prepared operation exists — " +
+        "recovered it below for review. Nothing was approved or run.",
+    );
+    return true;
+  }, [adoptRunning]);
+
   const handleCheck = async () => {
+    if (checkingRef.current || updatingRef.current) return;
+    if (runningRef.current || runningOperationId) {
+      await adoptRunning(runningOperationId ?? trackedRef.current, true);
+      return;
+    }
+    checkingRef.current = true;
+    hasCheckedRef.current = true;
     setChecking(true);
     setError(null);
+    setNotice(null);
     setCheck(null);
     setManifest(null);
     setPreparedOpId(null);
     setRunResult(null);
     setDockerRun(null);
+    setTrackedOpId(null);
+    trackedRef.current = null;
     setNeedsReconfirm(false);
-    const res = await getApi().updateCheck();
-    if (!res.ok) {
-      setError(res.error.message);
-      setChecking(false);
-      return;
-    }
-    setCheck(res.data);
-    if (res.data.available) {
-      // Prepare the candidate so the classification + restart
-      // requirements show before the user confirms the update.
-      const prep = await getApi().updatePrepare();
-      if (!prep.ok) {
-        setError(prep.error.message);
-      } else if (prep.data.available) {
-        setManifest(prep.data.manifest);
-        setPreparedOpId(prep.data.operation.operationId);
-        setLastOp(prep.data.operation);
-      } else {
-        setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
+    try {
+      const res = await getApi().updateCheck();
+      if (!res.ok) {
+        if (isTimeoutish(res.error) && (await adoptLatestVerifying())) return;
+        setError(res.error.message);
+        return;
       }
+      setCheck(res.data);
+      if (res.data.available) {
+        // Prepare the candidate so the classification + restart
+        // requirements show before the user confirms the update.
+        const prep = await getApi().updatePrepare();
+        if (!prep.ok) {
+          if (isTimeoutish(prep.error) && (await adoptLatestVerifying())) return;
+          setError(prep.error.message);
+        } else if (prep.data.available) {
+          setManifest(prep.data.manifest);
+          setPreparedOpId(prep.data.operation.operationId);
+          preparedRef.current = prep.data.operation.operationId;
+          setLastOp(prep.data.operation);
+        } else {
+          setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
+        }
+      }
+    } finally {
+      checkingRef.current = false;
+      setChecking(false);
+      void loadStatus({ force: true });
     }
-    setChecking(false);
-    void loadStatus();
   };
 
   const handleUpdateNow = async () => {
+    if (updatingRef.current || checkingRef.current) return;
+    updatingRef.current = true;
     setUpdating(true);
-    setError(null);
-    setRunResult(null);
-    setDockerRun(null);
-    let operationId = preparedOpId;
-    let candidateCommit = manifest?.commit ?? null;
-    if (needsReconfirm || (lastOp && TERMINAL_STATES.has(lastOp.state) && lastOp.operationId === preparedOpId)) {
-      // Retry after a refused/failed attempt: the old operation is
-      // terminal (or its approval consumed), so prepare a FRESH
-      // operation first. Only proceed when the fresh candidate is
-      // exactly the one the Admin just re-confirmed; a moved
-      // candidate is shown for a new confirmation, never run.
-      const prep = await getApi().updatePrepare();
-      if (!prep.ok) {
-        setUpdating(false);
-        setError(prep.error.message);
+    try {
+      // Already running (known state): adopt it — no witness, no
+      // re-prepare, no re-confirm.
+      if (runningRef.current || runningOperationId) {
+        await adoptRunning(
+          runningOperationId ?? trackedRef.current ?? lastOp?.operationId ?? preparedOpId,
+          (runningOperationId ?? trackedRef.current ?? lastOp?.operationId) === preparedOpId,
+        );
         return;
       }
-      if (!prep.data.available) {
-        setUpdating(false);
-        setNeedsReconfirm(false);
-        setManifest(null);
-        setPreparedOpId(null);
-        setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
-        return;
-      }
-      setManifest(prep.data.manifest);
-      setPreparedOpId(prep.data.operation.operationId);
-      setLastOp(prep.data.operation);
-      if (candidateCommit && prep.data.manifest.commit !== candidateCommit) {
-        setUpdating(false);
-        setNeedsReconfirm(true);
+      if (previousMismatch) {
         setError(
-          `The candidate changed to ${prep.data.manifest.commit} since the last attempt. ` +
-          "Review the new candidate below and confirm again — it was not approved or run.",
+          `Candidate previous commit ${manifest?.previousCommit} does not match the ` +
+            `current deployed commit ${currentCommit}. The update is blocked — ` +
+            "check for updates again to prepare a candidate against the current deployment.",
         );
         return;
       }
-      operationId = prep.data.operation.operationId;
-      candidateCommit = prep.data.manifest.commit;
-    }
-    const res = await getApi().updateRun({
-      ...(operationId ? { operationId } : {}),
-      ...(candidateCommit ? { candidateCommit } : {}),
-    });
-    setUpdating(false);
-    if (!res.ok) {
-      setError(res.error.message);
-      setNeedsReconfirm(true);
-      return;
-    }
-    if ("accepted" in res.data) {
-      // Docker/web: asynchronous acceptance; poll the operation.
-      setDockerRun(res.data);
-      if (res.data.accepted) {
-        setNeedsReconfirm(false);
-        setRunning(true);
-        notify(
-          "success",
-          res.data.alreadyRunning
-            ? "That update is already running — showing its live stage."
-            : "Update accepted — approval recorded; the updater is running it.",
-        );
-        void loadStatus();
-      } else {
-        // Refused/unavailable/expired approval: retrying always
-        // means re-confirming — approval is single-use and is
-        // never silently re-issued.
-        setNeedsReconfirm(true);
-        setError(res.data.reason ?? "The updater refused the run request.");
-        void loadStatus();
+      setError(null);
+      setNotice(null);
+      setRunResult(null);
+      setDockerRun(null);
+      let operationId = preparedOpId;
+      let candidateCommit = manifest?.commit ?? null;
+      if (
+        needsReconfirm ||
+        (lastOp && TERMINAL_STATES.has(lastOp.state) && lastOp.operationId === preparedOpId)
+      ) {
+        // Before re-preparing, make sure a run did not start in
+        // the meantime (another click/tab): re-preparing then
+        // would abandon/duplicate operations.
+        const fresh = await loadStatus({ force: true });
+        const freshRunningId = fresh.updater?.runningOperationId ?? null;
+        if (freshRunningId) {
+          await adoptRunning(freshRunningId, freshRunningId === operationId);
+          return;
+        }
+        setError(null);
+        // Retry after a refused/failed attempt: the old operation
+        // is terminal (or its approval consumed), so prepare a
+        // FRESH operation first. Only proceed when the fresh
+        // candidate is exactly the one the Admin just
+        // re-confirmed; a moved candidate is shown for a new
+        // confirmation, never run.
+        const prep = await getApi().updatePrepare();
+        if (!prep.ok) {
+          if (isTimeoutish(prep.error) && (await adoptLatestVerifying())) {
+            // Recovered prepared operation is shown for review;
+            // the next click runs it directly (no re-prepare).
+            return;
+          }
+          setError(prep.error.message);
+          return;
+        }
+        if (!prep.data.available) {
+          setNeedsReconfirm(false);
+          setManifest(null);
+          setPreparedOpId(null);
+          setCheck({ checked: true, available: false, currentCommit: prep.data.currentCommit, candidateCommit: prep.data.candidateCommit });
+          return;
+        }
+        setManifest(prep.data.manifest);
+        setPreparedOpId(prep.data.operation.operationId);
+        preparedRef.current = prep.data.operation.operationId;
+        setLastOp(prep.data.operation);
+        setError(null);
+        if (candidateCommit && prep.data.manifest.commit !== candidateCommit) {
+          setNeedsReconfirm(true);
+          setError(
+            `The candidate changed to ${prep.data.manifest.commit} since the last attempt. ` +
+            "Review the new candidate below and confirm again — it was not approved or run.",
+          );
+          return;
+        }
+        const knownCurrent =
+          fresh.updater?.currentCommit ?? fresh.updater?.deployedCommit ?? currentCommit;
+        if (
+          prep.data.manifest.previousCommit &&
+          knownCurrent &&
+          prep.data.manifest.previousCommit !== knownCurrent
+        ) {
+          setNeedsReconfirm(false);
+          setError(
+            `Candidate previous commit ${prep.data.manifest.previousCommit} does not match the ` +
+            `current deployed commit ${knownCurrent}. The update is blocked — ` +
+            "check for updates again to prepare a candidate against the current deployment.",
+          );
+          return;
+        }
+        operationId = prep.data.operation.operationId;
+        candidateCommit = prep.data.manifest.commit;
       }
-      return;
-    }
-    // Electron: blocking terminal outcome.
-    setRunResult(res.data);
-    setLastOp(res.data.operation);
-    if (res.data.outcome === "promoted") {
-      notify("success", "Update installed — the app is restarting from the new release.");
-    } else if (res.data.outcome === "rolled_back") {
-      notify("error", "The candidate failed health and was rolled back to the previous release.");
-    } else if (res.data.outcome === "recovery") {
-      notify("error", "The update could not be rolled back safely — manual recovery is required.");
+      if (!operationId || !candidateCommit) {
+        setError("Check for updates and prepare a candidate before running an update.");
+        return;
+      }
+      const res = await getApi().updateRun({ operationId, candidateCommit });
+      if (!res.ok) {
+        if (res.error.code === "CONFLICT" || /already running/i.test(res.error.message)) {
+          // Electron supervisor conflict: no operation id is
+          // reported, so adopt whatever status shows as latest.
+          await adoptRunning(null, true);
+          return;
+        }
+        if (isTimeoutish(res.error)) {
+          // The approval/run may have been accepted while the
+          // response was lost: recover from status instead of
+          // demanding a re-confirm that would re-witness.
+          const fresh = await loadStatus({ operationId, force: true });
+          const freshRunningId = fresh.updater?.runningOperationId ?? null;
+          if (freshRunningId) {
+            await adoptRunning(freshRunningId, freshRunningId === operationId);
+            return;
+          }
+          if (
+            fresh.op?.operationId === operationId &&
+            fresh.op.state === "verifying" &&
+            fresh.updater?.approval?.consumed &&
+            fresh.updater.approval.operationId === operationId
+          ) {
+            trackedRef.current = operationId;
+            setTrackedOpId(operationId);
+            setNeedsReconfirm(false);
+            setNotice("The run request timed out, but the approval was consumed — the update is running; showing its live stage.");
+            return;
+          }
+        }
+        setError(res.error.message);
+        setNeedsReconfirm(true);
+        return;
+      }
+      if ("accepted" in res.data) {
+        // Docker/web: asynchronous acceptance; poll the operation.
+        setDockerRun(res.data);
+        if (res.data.alreadyRunning || res.data.code === "ALREADY_RUNNING") {
+          const runningId = res.data.runningOperationId ?? res.data.operationId ?? null;
+          await adoptRunning(runningId, res.data.accepted && runningId === operationId);
+          if (res.data.accepted)
+            notify("success", "That update is already running — showing its live stage.");
+          return;
+        }
+        if (res.data.accepted) {
+          trackedRef.current = operationId;
+          setTrackedOpId(operationId);
+          setNeedsReconfirm(false);
+          notify("success", "Update accepted — approval recorded; the updater is running it.");
+          void loadStatus({ operationId, force: true });
+        } else {
+          // Refused/unavailable/expired approval: retrying always
+          // means re-confirming — approval is single-use and is
+          // never silently re-issued.
+          setNeedsReconfirm(true);
+          setError(res.data.reason ?? "The updater refused the run request.");
+          void loadStatus({ force: true });
+        }
+        return;
+      }
+      // Electron: blocking terminal outcome.
+      setRunResult(res.data);
+      setLastOp(res.data.operation);
+      trackedRef.current = res.data.operation.operationId;
+      setTrackedOpId(res.data.operation.operationId);
+      setNeedsReconfirm(
+        res.data.outcome === "failed" || res.data.outcome === "cancelled",
+      );
+      if (res.data.outcome === "promoted") {
+        notify("success", "Update installed — the app is restarting from the new release.");
+      } else if (res.data.outcome === "rolled_back") {
+        notify("error", "The candidate failed health and was rolled back to the previous release.");
+      } else if (res.data.outcome === "recovery") {
+        notify("error", "The update could not be rolled back safely — manual recovery is required.");
+      }
+    } finally {
+      updatingRef.current = false;
+      setUpdating(false);
     }
   };
 
@@ -459,7 +761,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         <dd className="mono" style={{ wordBreak: "break-all" }}>
           {updater?.publicKeyFingerprint ?? "— (not adopted / sidecar unavailable)"}
         </dd>
-        {approval && (
+        {approvalRelevant && approval && (
           <>
             <dt>Approval</dt>
             <dd>
@@ -475,10 +777,15 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || checking || updating || running} onClick={() => void handleCheck()}>
           Check for updates
         </Button>
-        <Button variant="ghost" type="button" disabled={checking || updating} onClick={() => void loadStatus()}>
+        <Button variant="ghost" type="button" disabled={checking || updating} onClick={() => void loadStatus({ force: true })}>
           Refresh status
         </Button>
       </div>
+      {notice && (
+        <p className="form-note" role="status" style={{ marginTop: 12 }}>
+          {notice}
+        </p>
+      )}
       {error && <ErrorState title="Update failed" description={error} onRetry={() => void handleCheck()} />}
       {check && check.checked && !check.available && (
         <p className="form-note" style={{ marginTop: 12 }}>
@@ -490,19 +797,19 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           Couldn’t check for updates{check.reason ? `: ${check.reason}` : "."} Try again.
         </p>
       )}
-      {(running || reconnecting) && (
-        <Card title="Update running">
+      {showLiveCard && (
+        <Card title={running || reconnecting ? "Update running" : "Update finished"}>
           <dl className="kv-list">
             <dt>Stage</dt>
             <dd>
-              {reconnecting
+              {reconnecting && running
                 ? "Restarting — reconnecting…"
-                : provisional
+                : provisional && running
                   ? "Candidate healthy — restarting to finish"
                   : stageLabel(liveStage)}
             </dd>
             <dt>Operation</dt>
-            <dd className="mono">{lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
+            <dd className="mono">{runningOperationId ?? trackedOpId ?? lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
           </dl>
           <pre
             ref={logPaneRef}
@@ -530,13 +837,15 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
                 ? "Restarting — reconnecting…"
                 : "Waiting for updater output…"}
           </pre>
-          <p className="form-note">
-            The container restarts twice during an update (candidate
-            start, then final promotion), so this page will briefly
-            lose contact each time and reconnect on its own. Ordinary
-            writes are refused while the deployment is gated for the
-            update.
-          </p>
+          {running && (
+            <p className="form-note">
+              The container restarts twice during an update (candidate
+              start, then final promotion), so this page will briefly
+              lose contact each time and reconnect on its own. Ordinary
+              writes are refused while the deployment is gated for the
+              update.
+            </p>
+          )}
         </Card>
       )}
       {check?.available && manifest && (
@@ -548,7 +857,11 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             </dd>
             <dt>Previous commit</dt>
             <dd className="mono" style={{ wordBreak: "break-all" }}>
-              {manifest.previousCommit || currentCommit || "—"}
+              {manifest.previousCommit || "—"}
+            </dd>
+            <dt>Current commit</dt>
+            <dd className="mono" style={{ wordBreak: "break-all" }}>
+              {currentCommit ?? "—"}
             </dd>
             <dt>Version</dt>
             <dd className="mono">{manifest.version}</dd>
@@ -559,6 +872,17 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             <dt>Longer startup</dt>
             <dd>{manifest.longStartup ? "Yes (120 s health deadline)" : "No (60 s health deadline)"}</dd>
           </dl>
+          {previousMismatch && (
+            <p className="form-note" role="alert">
+              <strong>Previous-commit mismatch — update blocked.</strong>{" "}
+              The candidate was prepared against previous commit{" "}
+              <span className="mono">{manifest.previousCommit}</span>, but the
+              current deployed commit is{" "}
+              <span className="mono">{currentCommit}</span>. Approving it would
+              not be the fast-forward shown here. Check for updates again to
+              prepare a candidate against the current deployment.
+            </p>
+          )}
           <p className="form-note">
             This manifest comes from the local checkout; execution
             re-verifies the candidate independently before anything
@@ -572,7 +896,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
               approve a commit you trust.
             </strong>
           </p>
-          {needsReconfirm && (
+          {needsReconfirm && !running && (
             <p className="form-note">
               The previous attempt did not run (refused, expired, or
               the updater was unreachable). Approval is single-use and
@@ -586,10 +910,14 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
               variant="primary"
               type="button"
               loading={updating}
-              disabled={!canUpdate || updating || running || updaterUnavailable}
+              disabled={!canUpdate || updating || checking || running || updaterUnavailable || previousMismatch}
               onClick={() => void handleUpdateNow()}
             >
-              {needsReconfirm ? "Re-confirm and retry update" : "Update now"}
+              {running
+                ? "Update running…"
+                : needsReconfirm
+                  ? "Re-confirm and retry update"
+                  : "Update now"}
             </Button>
           </div>
           {updaterUnavailable && (
@@ -656,7 +984,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           )}
         </Card>
       )}
-      {updater?.gated && (!lastOp || TERMINAL_STATES.has(lastOp.state)) && !running && (
+      {updater?.gated && !running && (!lastOp || TERMINAL_STATES.has(lastOp.state)) && (
         <p className="form-note" role="alert">
           The deployment is gated but no update operation is running.
           That is an operator error state: ordinary writes stay refused

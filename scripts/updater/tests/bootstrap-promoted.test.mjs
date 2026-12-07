@@ -102,7 +102,7 @@ test('bootstrapPromoted gate-absent terminal failed/rolled_back re-attests deplo
   // attestation operation != DB latest (failed candidate 047175b,
   // running/deployed 7b384d2) -> gated-inconsistent, sign-in
   // refused, and recovery dead-ended on running != candidate.
-  for (const state of ['failed', 'rolled_back']) {
+  for (const state of ['failed', 'rolled_back', 'cancelled', 'recovery']) {
     const { sc, calls } = fakeSc({ runningCommit: 'prev123', state, deployedCommit: 'prev123',
       journalRecords: [{ kind: 'terminal', operationId: 'op1', outcome: state, reason: 'backup destination already exists' }] });
     const res = await bootstrapPromoted(sc, { acknowledge: true });
@@ -145,8 +145,9 @@ test('reattestOnly journals running commit as deployed + advances repo', async (
   sc.orchestrator.advanceRepoVolume = async (op, commit) => calls.push(['advanceRepo', op, commit]);
   sc.docker = { findAppContainer: async () => ({ Image: 'sha256:img-newer' }) };
   sc.cfg = { projectName: 'molecule', service: 'molecule-web' };
-  // No operationId: defaults to the attested operation, not latest.
-  sc.gate.readAttestation = () => ({ attestationSeq: 3, gateState: 'absent', operationId: 'op1' });
+  // No operationId: routes on the DB latest operation (op1 from
+  // signed status), NOT the attested older operation.
+  sc.gate.readAttestation = () => ({ attestationSeq: 3, gateState: 'absent', operationId: 'opOld' });
   const res = await bootstrapPromoted(sc, { acknowledge: true, reattestOnly: true });
   assert.equal(res.runningCommit, 'newer456');
   const ack = calls.find((c) => c[0] === 'journal' && c[1] === 'operator-acknowledge')[2];
@@ -322,4 +323,307 @@ test('reconcileTerminalGate refuses non-terminal without journal terminal; boots
   };
   await assert.rejects(reconcileTerminalGate(sc, { acknowledge: true }), /non-terminal/);
   await assert.rejects(bootstrapPromoted(sc, { acknowledge: true }), /non-terminal/);
+});
+
+test('terminal branch: null deployed proof fails closed; manual-promote candidate routes above mismatch', async () => {
+  // Deployed truth unknown: running alone proves nothing.
+  const noDeployed = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: null });
+  await assert.rejects(bootstrapPromoted(noDeployed.sc, { acknowledge: true }), /!= deployed null/);
+  assert.ok(!noDeployed.calls.some((c) => c[0] === 'issue'));
+  // Still-gated manual promotion over a terminal operation:
+  // candidateCommit = checkout HEAD = running, differing from the
+  // failed candidate; branch must run before candidate mismatch.
+  const manual = fakeSc({ runningCommit: 'head999', state: 'recovery', deployedCommit: 'prev123' });
+  const res = await bootstrapPromoted(manual.sc,
+    { acknowledge: true, reattestOnly: true, candidateCommit: 'head999' });
+  assert.equal(res.manualPromoted, true);
+  assert.equal(res.operationState, 'recovery');
+  assert.equal(res.runningCommit, 'head999');
+  const ack = manual.calls.find((c) => c[0] === 'journal' && c[1] === 'operator-acknowledge')[2];
+  assert.equal(ack.action, 'bootstrap-promoted');
+  assert.equal(ack.runningCommit, 'head999');
+  // A candidateCommit that is neither the operation candidate nor
+  // the running manual-promotion commit still refuses.
+  const wrong = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: 'prev123' });
+  await assert.rejects(
+    bootstrapPromoted(wrong.sc, { acknowledge: true, reattestOnly: true, candidateCommit: 'wrong999' }),
+    /candidate mismatch/);
+  assert.ok(!wrong.calls.some((c) => c[0] === 'issue'));
+});
+
+test('latest-op binding: explicit superseded operation refused; reattestOnly routes latest terminal', async () => {
+  const latestFailed = {
+    operation: { operationId: 'op2', state: 'failed', candidateCommit: 'cand222' },
+    deployment: { commit: 'prev123', schemaVersion: 30, instanceId: 'instance-uuid',
+      gate: { decision: 'gated-inconsistent', gated: true, gatePresent: false, reasons: [] } },
+  };
+  // Explicit older operation, promoted branch: refused.
+  const old = fakeSc({ runningCommit: 'cand123', state: 'promoted' });
+  const origStatus = old.sc.engine.status;
+  old.sc.engine.status = async (id, hint) => (id === null ? latestFailed : origStatus(id, hint));
+  await assert.rejects(
+    bootstrapPromoted(old.sc, { acknowledge: true, operationId: 'op1', reattestOnly: true }),
+    /not the latest operation op2/);
+  assert.ok(!old.calls.some((c) => c[0] === 'issue'));
+  // reattestOnly without operationId routes the latest terminal
+  // (failed op2), not the attested promoted op1.
+  const routed = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: 'prev123' });
+  routed.sc.gate.readAttestation = () => ({ attestationSeq: 4, gateState: 'absent', operationId: 'op1' });
+  routed.sc.engine.status = async (id, hint) => (id === 'op2'
+    ? { ...latestFailed, deployment: { ...latestFailed.deployment,
+        gate: { decision: 'normal', gated: false, gatePresent: false, reasons: [] } } }
+    : latestFailed);
+  routed.sc.orchestrator.dbEvidence = async (operationId) => ({
+    operationId, operationState: 'failed', operationTerminal: true,
+    schemaVersion: 30, instanceId: 'instance-uuid', source: 'signed-status',
+    observedAt: '2026-12-07T00:00:00Z',
+  });
+  const res = await bootstrapPromoted(routed.sc, { acknowledge: true, reattestOnly: true });
+  assert.equal(res.operationId, 'op2');
+  assert.equal(res.operationState, 'failed');
+  assert.equal(res.reattestedTerminalDeployed, true);
+});
+
+test('bootstrap gate-absent attState set: ambiguous without clear proof, proven clear proceeds; in-flight guard', async () => {
+  const amb = fakeSc({ runningCommit: 'cand123', state: 'promoted' });
+  amb.sc.gate.readAttestation = () => ({ attestationSeq: 5, gateState: 'set',
+    operationId: 'op1', operationState: 'promoted', operationTerminal: true });
+  const recoveries = [];
+  amb.sc.gate.enterRecovery = async (opId, reason) => recoveries.push([opId, reason]);
+  await assert.rejects(bootstrapPromoted(amb.sc, { acknowledge: true }), /ambiguous gate loss/);
+  assert.equal(recoveries.length, 1);
+  assert.equal(amb.sc.needsOperator, true);
+  assert.ok(!amb.calls.some((c) => c[0] === 'issue'));
+
+  const proven = fakeSc({ runningCommit: 'cand123', state: 'promoted',
+    journalRecords: [
+      { kind: 'intent', action: 'gate-clear', operationId: 'op1', attestationSeqA: 5, seq: 10 },
+      { kind: 'outcome', action: 'gate-cleared', intentSeq: 10, seq: 11 },
+    ] });
+  proven.sc.gate.readAttestation = () => ({ attestationSeq: 5, gateState: 'set',
+    operationId: 'op1', operationState: 'promoted', operationTerminal: true });
+  const res = await bootstrapPromoted(proven.sc, { acknowledge: true, operationId: 'op1' });
+  assert.equal(res.promoted, true);
+
+  const inflight = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: 'prev123' });
+  inflight.sc.orchestrator.runningOperationId = 'opRunning';
+  await assert.rejects(bootstrapPromoted(inflight.sc, { acknowledge: true }), /still running/);
+  assert.ok(!inflight.calls.some((c) => c[0] === 'issue'));
+});
+
+test('reconcileTerminalGate: gateState absent allowed after proofs; null proof and superseded op fail closed', async () => {
+  const { reconcileTerminalGate } = await import('../sidecar.mjs');
+  const mk = ({ attGateState = 'absent', runningCommit = 'prev123', deployedCommit = 'prev123' } = {}) => {
+    const calls = [];
+    return { calls, sc: {
+      journalError: null, needsOperator: true, cfg: {},
+      journal: { records: [
+        { kind: 'terminal', operationId: 'op1', outcome: 'rolled_back', reason: 'health' },
+      ], append: (k, r) => calls.push(['journal', k, r]), observation: () => {} },
+      gate: { gatePresent: () => true,
+        readAttestation: () => ({ attestationSeq: 9, gateState: attGateState, operationId: 'op0' }),
+        operatorReconcileClear: async (a) => { calls.push(['clear', a]); return { attestationB: { attestationSeq: 12 } }; } },
+      engine: { status: async () => ({
+        operation: { operationId: 'op1', state: 'rolled_back', candidateCommit: 'cand123' },
+        deployment: { commit: runningCommit },
+      }) },
+      orchestrator: { runningOperationId: null, latestDeployedCommit: () => deployedCommit,
+        dbEvidence: async () => ({}) },
+    } };
+  };
+  // Attestation lags (op0) and gateState absent: latest-op proofs
+  // still clear, attested state journaled.
+  const ok = mk();
+  const res = await reconcileTerminalGate(ok.sc, { acknowledge: true });
+  assert.equal(res.cleared, true);
+  assert.equal(res.operationId, 'op1');
+  const ack = ok.calls.find((c) => c[0] === 'journal')[2];
+  assert.equal(ack.attestedGateState, 'absent');
+  assert.equal(ack.attestedOperationId, 'op0');
+  // Null deployed / null running proof fails closed, no clear.
+  for (const opts of [{ deployedCommit: null }, { runningCommit: null }]) {
+    const bad = mk(opts);
+    await assert.rejects(reconcileTerminalGate(bad.sc, { acknowledge: true }),
+      /refusing to clear the gate/);
+    assert.ok(!bad.calls.some((c) => c[0] === 'clear'));
+  }
+  // Explicit superseded operation refused.
+  const sup = mk({ attGateState: 'set' });
+  await assert.rejects(
+    reconcileTerminalGate(sup.sc, { acknowledge: true, operationId: 'op0' }),
+    /not the latest operation op1/);
+});
+
+function fakeStartupSc({ action, att, ev, runningCommit = 'prev123', deployedCommit = 'prev123',
+    candidateCommit = 'cand123', helperError = null } = {}) {
+  const calls = [];
+  const sc = {
+    journalError: null, needsOperator: false, reconciled: false, reconcileReport: null,
+    helperError,
+    cfg: { journalWarnBytes: Number.MAX_SAFE_INTEGER, helperImageId: 'img' },
+    adoption: { deployedCommit, baselineUnverified: false },
+    identity: { deploymentId: 'dep1', adoptionRecordHash: 'hash1', controlVolumeId: 'vol1' },
+    marker: { deploymentId: 'dep1', adoptionRecordHash: 'hash1', controlVolumeId: 'vol1',
+      publicKeyFingerprint: 'fp1' },
+    keys: { fingerprint: 'fp1' },
+    journal: { records: [], byteSize: 0, seq: 1,
+      stats: () => ({ records: 1 }), danglingIntents: () => [],
+      find: () => [], head: () => ({ seq: 1, headHash: 'h' }), last: () => null,
+      observation: (a, d) => calls.push(['observation', a, d]),
+      append: (k, r) => calls.push(['journal', k, r]) },
+    gate: { gatePresent: () => action === 'consistent-gated',
+      readAttestation: () => att,
+      reconcileGate: async () => ({ action, attestation: att,
+        requiresOperator: action === 'recovery' }),
+      issue: (a) => { calls.push(['issue', a]); return { attestationSeq: 7, ...a }; },
+      enterRecovery: async () => { calls.push(['enterRecovery']); } },
+    engine: { status: async () => ({
+      operation: { operationId: ev.operationId, state: ev.operationState, candidateCommit },
+      deployment: { commit: runningCommit },
+    }) },
+    orchestrator: { runningOperationId: null, needsOperator: false,
+      latestDeployedCommit: () => deployedCommit,
+      dbEvidence: async () => ev },
+    retention: { verifyRetained: async () => [] },
+  };
+  return { sc, calls };
+}
+
+test('startup reconcile: latest-op lag heal, unproven lag and consistent-gated terminal need operator', async () => {
+  const { reconcileOnStartup } = await import('../sidecar.mjs');
+  const att = { attestationSeq: 3, gateState: 'absent', operationId: 'opOld',
+    operationState: 'promoted', operationTerminal: true, journalSeq: 1 };
+  const ev = { operationId: 'opNew', operationState: 'failed', operationTerminal: true,
+    schemaVersion: 30, instanceId: 'instance-uuid', source: 'signed-status',
+    observedAt: '2026-12-07T00:00:00Z' };
+  const healed = fakeStartupSc({ action: 'consistent-ungated', att, ev });
+  const report = await reconcileOnStartup(healed.sc);
+  assert.equal(report.needsOperator, false);
+  assert.equal(healed.sc.needsOperator, false);
+  const issue = healed.calls.find((c) => c[0] === 'issue')[1];
+  assert.equal(issue.operationId, 'opNew');
+  assert.equal(issue.operationState, 'failed');
+  assert.ok(report.steps.some((x) => x.step === 'attestation-lag-heal' && x.ok));
+
+  const unproven = fakeStartupSc({ action: 'consistent-ungated', att, ev, runningCommit: 'other999' });
+  const report2 = await reconcileOnStartup(unproven.sc);
+  assert.equal(report2.needsOperator, true);
+  assert.ok(!unproven.calls.some((c) => c[0] === 'issue'));
+
+  const gated = fakeStartupSc({ action: 'consistent-gated',
+    att: { ...att, gateState: 'set', operationId: 'opNew', operationState: 'failed' }, ev });
+  const report3 = await reconcileOnStartup(gated.sc);
+  assert.equal(report3.needsOperator, true);
+  assert.ok(report3.steps.some((x) => x.step === 'consistent-gated-terminal'));
+
+  // Helper failure survives reconciliation as needsOperator.
+  const helper = fakeStartupSc({ action: 'consistent-ungated',
+    att: { ...att, operationId: 'opNew', operationState: 'failed' }, ev,
+    helperError: 'bundled helper tar absent' });
+  const report4 = await reconcileOnStartup(helper.sc);
+  assert.equal(report4.needsOperator, true);
+  assert.equal(report4.helperError, 'bundled helper tar absent');
+});
+
+test('ensureHelperImage: tar absent with expected mismatch fails closed, status surfaces helperError', async () => {
+  const { ensureHelperImage, statusReport } = await import('../sidecar.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'helper-absent-'));
+  try {
+    const meta = path.join(dir, 'helper.json');
+    const bundled = 'sha256:' + 'b'.repeat(64);
+    const stale = 'sha256:' + 'a'.repeat(64);
+    fs.writeFileSync(meta, JSON.stringify({ imageId: bundled }));
+    const sc = {
+      cfg: { helperImageId: stale, helperTar: path.join(dir, 'missing.tar'), helperMeta: meta },
+      docker: { inspectImage: async (id) => ({ Id: id }) },
+      journal: { records: [], stats: () => ({}), observation: () => {} },
+      journalError: null, adoption: {}, reconciled: true, needsOperator: false,
+      reconcileReport: null, keys: null, gate: null, approvals: null, orchestrator: null,
+    };
+    await assert.rejects(ensureHelperImage(sc), /refusing stale helper pin/);
+    assert.equal(sc.needsOperator, true);
+    assert.match(sc.helperError, /stale helper pin/);
+    const status = statusReport(sc);
+    assert.match(status.helperError, /stale helper pin/);
+    assert.equal(status.needsOperator, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('statusReport: lastExecuteFailure and approval scoped to latest/max seq', async () => {
+  const { statusReport } = await import('../sidecar.mjs');
+  const base = {
+    adoption: {}, reconciled: true, needsOperator: false, journalError: null,
+    cfg: { helperImageId: 'img' }, keys: null, gate: null, approvals: null,
+    orchestrator: { runningOperationId: null, lastResult: null, latestDeployedCommit: () => 'prev123' },
+  };
+  const future = new Date(Date.now() + 600_000).toISOString();
+  const past = new Date(Date.now() - 600_000).toISOString();
+  // Later promotion (higher seq, earlier in array) supersedes failure.
+  let r = statusReport({ ...base, journal: { stats: () => ({}), records: [
+    { kind: 'terminal', operationId: 'op2', outcome: 'promoted', seq: 5 },
+    { kind: 'observation', action: 'execute-failure', operationId: 'op1', error: 'old', seq: 3 },
+    { kind: 'approval', approvalId: 'a1', operationId: 'op1', candidateCommit: 'c1', approver: 'admin', issuedAt: past, expiresAt: future, seq: 2 },
+    { kind: 'approval-consumed', approvalId: 'a1', operationId: 'op1', seq: 4 },
+  ] } });
+  assert.equal(r.lastExecuteFailure, null);
+  assert.equal(r.approval, null);
+  // Failure detail after its terminal record wins; live approval shows.
+  r = statusReport({ ...base, journal: { stats: () => ({}), records: [
+    { kind: 'terminal', operationId: 'op1', outcome: 'failed', reason: 'bare', seq: 3 },
+    { kind: 'observation', action: 'execute-failure', operationId: 'op1', phase: 'build', error: 'detail', seq: 4 },
+    { kind: 'approval', approvalId: 'a2', operationId: 'op3', candidateCommit: 'c3', approver: 'admin', issuedAt: past, expiresAt: future, seq: 5 },
+  ] } });
+  assert.equal(r.lastExecuteFailure.error, 'detail');
+  assert.equal(r.approval.operationId, 'op3');
+  // Expired approval is not current state.
+  r = statusReport({ ...base, journal: { stats: () => ({}), records: [
+    { kind: 'approval', approvalId: 'a3', operationId: 'op4', candidateCommit: 'c4', approver: 'admin', issuedAt: past, expiresAt: past, seq: 1 },
+  ] } });
+  assert.equal(r.approval, null);
+});
+
+test('adopt gated recovery: manual-promote decision is head != running; login polls after restart', async () => {
+  const { gatedRecoveryDecision, loginWithRestartPoll } = await import('../../adopt/lib.mjs');
+  const head = 'a'.repeat(40);
+  const running = 'b'.repeat(40);
+  const gated = 'MAINTENANCE_MODE: gated for a self-update';
+  // Terminal reconcile: candidate differs, running is deployed prev.
+  assert.equal(gatedRecoveryDecision({ loginError: gated, headCommit: head,
+    runningCommit: running, promotedCandidate: 'c'.repeat(40) }).action, 'manual-promote');
+  // Head is the running commit: nothing newer, even though the
+  // failed candidate differs.
+  const no = gatedRecoveryDecision({ loginError: gated, headCommit: head,
+    runningCommit: head, promotedCandidate: 'c'.repeat(40) });
+  assert.equal(no.action, 'error');
+  assert.match(no.reason, /HEAD is the running commit/);
+
+  let attempts = 0;
+  const login = await loginWithRestartPoll(async () => {
+    attempts++;
+    if (attempts === 1) throw new Error('fetch failed');
+    if (attempts === 2) throw new Error(gated);
+    return { sessionId: 's1' };
+  }, { timeoutMs: 10_000, intervalMs: 1, restartExpected: true, sleep: async () => {} });
+  assert.equal(login.sessionId, 's1');
+  assert.equal(attempts, 3);
+  // Credential failures are never polled.
+  let credAttempts = 0;
+  await assert.rejects(loginWithRestartPoll(async () => {
+    credAttempts++;
+    throw new Error('invalid credentials');
+  }, { timeoutMs: 10_000, intervalMs: 1, restartExpected: true, sleep: async () => {} }),
+  /invalid credentials/);
+  assert.equal(credAttempts, 1);
+  // Gated without an expected restart surfaces immediately.
+  let gatedAttempts = 0;
+  await assert.rejects(loginWithRestartPoll(async () => {
+    gatedAttempts++;
+    throw new Error(gated);
+  }, { timeoutMs: 10_000, intervalMs: 1, sleep: async () => {} }), /MAINTENANCE_MODE/);
+  assert.equal(gatedAttempts, 1);
 });

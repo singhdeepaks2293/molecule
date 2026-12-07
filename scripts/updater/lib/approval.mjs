@@ -73,19 +73,22 @@ export class ApprovalStore {
       expired: Date.parse(r.expiresAt) <= this.clock().getTime() };
   }
 
+  // Latest approval for the operation ONLY: an older approval never
+  // becomes valid again because the newest one expired, was
+  // consumed, names another candidate, or fails signature checks.
+  // Falling back would resurrect a superseded approval.
   findValid(operationId, candidateCommit) {
-    const consumed = new Set(this.journal.find((r) => r.kind === 'approval-consumed')
-      .map((r) => r.approvalId));
-    const now = this.clock().getTime();
-    const candidates = this.journal.find((r) => r.kind === 'approval' &&
-      r.operationId === operationId && r.candidateCommit === candidateCommit &&
-      !consumed.has(r.approvalId));
-    for (const rec of candidates.reverse()) {
-      if (!verifyApprovalRecord(rec, this.keys.rawPublic)) continue;
-      if (Date.parse(rec.expiresAt) <= now) continue;
-      return rec;
-    }
-    return null;
+    const recs = this.journal.find((r) => r.kind === 'approval' &&
+      r.operationId === operationId);
+    if (!recs.length) return null;
+    const rec = recs[recs.length - 1];
+    if (rec.candidateCommit !== candidateCommit) return null;
+    const consumed = this.journal.find((r) => r.kind === 'approval-consumed' &&
+      r.approvalId === rec.approvalId).length > 0;
+    if (consumed) return null;
+    if (!verifyApprovalRecord(rec, this.keys.rawPublic)) return null;
+    if (Date.parse(rec.expiresAt) <= this.clock().getTime()) return null;
+    return rec;
   }
 
   // Acceptance consumes the approval (journaled before execution).

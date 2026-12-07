@@ -7,7 +7,7 @@ import {
   KeyMaterial, createKeyBundle, restoreKeyBundle, generatePassphrase,
   BUNDLE_KDF,
 } from '../lib/keybundle.mjs';
-import { updateEnvCas, parseManaged, unmanagedHash, ENV_LOCK_FILE } from '../lib/envfile.mjs';
+import { updateEnvCas, parseManaged, unmanagedHash, ENV_LOCK_FILE, applyEnvOwnership } from '../lib/envfile.mjs';
 import { Journal } from '../lib/journal.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'updater-test-'));
@@ -152,4 +152,16 @@ test('.env CAS preserves host owner, group 10003, mode 0640 across rewrites', ()
       assert.notEqual(st.mode & 0o777, 0o600);
     }
   }
+});
+
+test('.env owner is sidecar uid 10003: host-readable 0644 fallback, never 0640 lockout', () => {
+  const dir = tmp();
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'MOLECULE_IMAGE=molecule-web:old\n');
+  const r = applyEnvOwnership(envPath, 10003, {});
+  assert.equal(r.fallback, 'host-readable');
+  assert.equal(fs.statSync(envPath).mode & 0o777, 0o644);
+  const r2 = applyEnvOwnership(envPath, null, {});
+  assert.equal(r2.fallback, 'host-readable');
+  assert.equal(fs.statSync(envPath).mode & 0o777, 0o644);
 });

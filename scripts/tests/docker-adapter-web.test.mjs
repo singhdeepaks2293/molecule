@@ -253,14 +253,14 @@ test("web-server Docker mode: health, passthrough, updater probe, approval→run
   assert.equal(run.body.result.data.approval.approvedBy, "admin");
   assert.deepEqual(
     sidecarCalls.map((c) => c.url),
-    ["/approval", "/run"],
+    ["/status", "/approval", "/run"],
   );
-  assert.deepEqual(sidecarCalls[0].body, {
+  assert.deepEqual(sidecarCalls[1].body, {
     operationId: "op-1",
     candidateCommit: CANDIDATE,
     sessionToken: ADMIN,
   });
-  assert.deepEqual(sidecarCalls[1].body, { operationId: "op-1" });
+  assert.deepEqual(sidecarCalls[2].body, { operationId: "op-1" });
 });
 
 test("web-server: structured unavailable when sidecar is down; refused approval surfaced", async (t) => {
@@ -309,7 +309,7 @@ test("web-server: structured unavailable when sidecar is down; refused approval 
   assert.equal(refused.body.result.data.code, "APPROVAL_EXPIRED");
   assert.deepEqual(
     sidecarCalls.map((c) => c.url),
-    ["/approval"],
+    ["/status", "/approval", "/status"],
   );
 });
 

@@ -151,7 +151,7 @@ impl Fixture {
         cmd.env("MOLECULE_DATA_DIR", &self.data)
             .env("MOLECULE_DEPLOYMENT_MODE", "docker-web")
             .env("MOLECULE_CONTROL_DIR", &self.control)
-            .env("MOLECULE_COMMIT", "testcommit123")
+            .env("MOLECULE_COMMIT", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             .env("MOLECULE_LOG", "error")
             .env_remove("MOLECULE_INTERNAL_RPC_SOCKET")
             .env_remove("MOLECULE_APP_RPC_SOCKET")
@@ -360,7 +360,7 @@ fn fresh_then_adopted_normal_startup() {
         status["deployment"]["publicKeyFingerprint"],
         fx.fingerprint()
     );
-    assert_eq!(status["deployment"]["commit"], "testcommit123");
+    assert_eq!(status["deployment"]["commit"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     engine.kill();
 }
 
@@ -615,7 +615,7 @@ fn full_maintenance_cycle_ungates_only_on_attestation_b() {
     engine.ok("update.set_stage", p);
     let p = fx.signed(
         "update.health",
-        json!({"operationId": "op-1", "expectedCommit": "testcommit123", "expectedSchema": 30}),
+        json!({"operationId": "op-1", "expectedCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expectedSchema": 30}),
         Some("op-1"),
         "migrating",
     );

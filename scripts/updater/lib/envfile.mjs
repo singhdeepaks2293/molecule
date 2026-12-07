@@ -30,6 +30,20 @@ export const ENV_FILE_MODE = 0o640;
 export const ENV_FILE_FALLBACK_MODE = 0o644;
 
 export function applyEnvOwnership(file, ownerUid, { gid = ENV_FILE_GID, journal = null, operationId = null } = {}) {
+  // Owner is the sidecar itself (10003) or unknown (new file the
+  // sidecar just created): 10003:10003 mode 0640 would lock the host
+  // operator out of their own .env, so go straight to the
+  // host-readable 0644 fallback instead of "preserving" ourselves.
+  if (ownerUid === null || ownerUid === undefined || ownerUid === ENV_FILE_GID) {
+    fs.chmodSync(file, ENV_FILE_FALLBACK_MODE);
+    const st = fs.statSync(file);
+    if (journal) journal.observation('env-ownership-fallback', {
+      operationId, wantedUid: ownerUid ?? null, wantedGid: gid,
+      actualUid: st.uid, actualGid: st.gid, mode: ENV_FILE_FALLBACK_MODE,
+      reason: ownerUid === ENV_FILE_GID ? 'owner-is-sidecar-uid' : 'owner-unknown',
+    });
+    return { uid: st.uid, gid: st.gid, mode: ENV_FILE_FALLBACK_MODE, fallback: 'host-readable' };
+  }
   fs.chmodSync(file, ENV_FILE_MODE);
   try {
     fs.chownSync(file, ownerUid ?? -1, gid);

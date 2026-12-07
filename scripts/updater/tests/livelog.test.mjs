@@ -80,3 +80,23 @@ test('statusReport: stage + bounded logTail exposed for GUI poll', () => {
   assert.ok(report.logTail.some((l) => l.includes('cargo build')));
   assert.ok(!report.logTail.join('\n').includes('should-not-appear'));
 });
+
+test('runArgv: output tail-capped with truncation reported; upService no-build/pull-never', async () => {
+  const r = await runArgv(
+    [process.execPath, '-e', "process.stdout.write('x'.repeat(10000) + 'TAIL')"],
+    { maxOutputBytes: 100 });
+  assert.equal(r.stdout.length, 100);
+  assert.ok(r.stdout.endsWith('TAIL'));
+  assert.equal(r.stdoutTruncated, true);
+  assert.ok(r.stdoutDroppedBytes > 9000);
+
+  let seen = null;
+  const driver = new ComposeDriver({
+    projectName: 'molecule', projectDirectory: '/tmp',
+    runner: async (argv) => { seen = argv; return { code: 0, stdout: '', stderr: '' }; },
+  });
+  await driver.upService();
+  assert.ok(seen.includes('--no-build'));
+  assert.deepEqual(seen.slice(seen.indexOf('--pull'), seen.indexOf('--pull') + 2),
+    ['--pull', 'never']);
+});

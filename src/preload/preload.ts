@@ -277,7 +277,7 @@ const api: MoleculeApi = {
     invoke<UpdateRollbackDecisionResult>("update.rollback_decision", { ...req }),
   updateRecordOutcome: (req: { sessionId: string; operationId: string; outcome: string; failureReason?: string }) =>
     invoke<{ operation: UpdateOperation }>("update.record_outcome", { ...req }),
-  updateRun: (req: { sessionId: string; tag?: string; operationId?: string }) =>
+  updateRun: (req: { sessionId: string; tag?: string; operationId?: string; candidateCommit?: string }) =>
     invoke<UpdateRunResult>("app.updateRun", { ...req }),
   login: (req: LoginRequest) =>
     invoke<LoginResponse>("auth.login", { ...req }),

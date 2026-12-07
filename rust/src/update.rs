@@ -586,6 +586,119 @@ pub fn supersede_stale_operations(
     Ok(ids)
 }
 
+/// Non-terminal states beyond `verifying`: an update is actually
+/// in flight (building or later). `update.check`/`update.prepare`
+/// must refuse while one exists — a second candidate must never be
+/// prepared (or advertised) over the top of a running update.
+/// Pre-building states (requested/fetching/verifying) do not block:
+/// prepare reuses or supersedes them.
+pub fn is_beyond_verifying(state: &str) -> bool {
+    matches!(
+        state,
+        "building" | "preflight" | "maintenance" | "migrating" | "validating" | "rolling_back"
+    )
+}
+
+/// The oldest operation still in flight beyond `verifying`, if any.
+pub fn blocking_operation(
+    conn: &rusqlite::Connection,
+) -> Result<Option<UpdateOperation>, ApiError> {
+    conn.query_row(
+        &format!(
+            "SELECT {OPERATION_COLS} FROM update_operations \
+             WHERE state IN ('building', 'preflight', 'maintenance', 'migrating', 'validating', 'rolling_back') \
+             ORDER BY created_at ASC, rowid ASC LIMIT 1"
+        ),
+        [],
+        row_to_operation,
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Refuse `method` (check/prepare) while an update is in flight
+/// beyond `verifying`. The in-flight operation is left untouched.
+pub fn refuse_if_update_in_flight(
+    conn: &rusqlite::Connection,
+    method: &str,
+) -> Result<(), ApiError> {
+    if let Some(op) = blocking_operation(conn)? {
+        return Err(ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            format!(
+                "{method} refused: update operation '{}' is already in flight (state '{}'); wait for it to reach a terminal state",
+                op.operation_id, op.state
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn same_remote(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches(".git").to_string();
+    norm(a) == norm(b)
+}
+
+/// Whether an existing operation can be reused for a fresh prepare
+/// of exactly this candidate from exactly this previous commit:
+/// still `verifying`, same candidate + previous + tag + remote +
+/// branch, and a stored manifest for the same pair at the current
+/// schema version. Anything else is superseded by a fresh prepare
+/// (never reused on a partial match).
+pub fn operation_reusable_for(
+    op: &UpdateOperation,
+    candidate: &str,
+    previous: &str,
+    tag: Option<&str>,
+    remote_url: &str,
+    schema_version: u32,
+) -> bool {
+    if op.state != "verifying"
+        || op.candidate_commit.as_deref() != Some(candidate)
+        || op.previous_commit.as_deref() != Some(previous)
+        || op.tag.as_deref() != tag
+        || op.branch != CANONICAL_BRANCH
+        || !same_remote(&op.remote_url, remote_url)
+    {
+        return false;
+    }
+    match &op.manifest {
+        Some(m) => {
+            m.commit == candidate
+                && m.previous_commit == previous
+                && m.min_compatible_schema == schema_version
+                && m.max_rollback_schema == schema_version
+        }
+        None => false,
+    }
+}
+
+/// The newest reusable `verifying` operation for this
+/// candidate/previous pair, if one exists.
+pub fn reusable_verifying_operation(
+    conn: &rusqlite::Connection,
+    candidate: &str,
+    previous: &str,
+    tag: Option<&str>,
+    remote_url: &str,
+    schema_version: u32,
+) -> Result<Option<UpdateOperation>, ApiError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {OPERATION_COLS} FROM update_operations \
+             WHERE state = 'verifying' ORDER BY created_at DESC, rowid DESC"
+        ))
+        .map_err(ApiError::from)?;
+    let ops: Vec<UpdateOperation> = stmt
+        .query_map([], row_to_operation)
+        .map_err(ApiError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(ApiError::from)?;
+    Ok(ops.into_iter().find(|op| {
+        operation_reusable_for(op, candidate, previous, tag, remote_url, schema_version)
+    }))
+}
+
 /// Move an operation to a new state, enforcing the state machine.
 /// Also refreshes `updated_at`. Returns the updated row.
 pub fn transition_operation(
@@ -867,13 +980,37 @@ pub fn parse_deployed_commit(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Current/previous commit for check+prepare: deployed (baked)
-/// commit when present, else checkout HEAD.
-pub fn current_or_deployed_commit(repo_dir: &Path) -> Result<String, ApiError> {
-    match deployed_commit() {
+/// Resolve the current/previous commit from the baked
+/// `MOLECULE_COMMIT` value. In Docker mode the baked commit is the
+/// only truth: a missing/invalid value fails closed and NEVER
+/// falls back to the shared checkout HEAD (which is stale by
+/// design — see `deployed_commit`). Native/Electron builds carry
+/// no baked commit and fall back to the checkout.
+pub fn resolve_current_commit(
+    docker_mode: bool,
+    raw_deployed: Option<&str>,
+    repo_head: impl FnOnce() -> Result<String, ApiError>,
+) -> Result<String, ApiError> {
+    match parse_deployed_commit(raw_deployed) {
         Some(c) => Ok(c),
-        None => current_commit(repo_dir),
+        None if docker_mode => Err(ApiError::validation(
+            "MOLECULE_COMMIT is missing or not a full 40-hex commit in docker-web mode; refusing to fall back to the checkout HEAD",
+        )),
+        None => repo_head(),
     }
+}
+
+/// Current/previous commit for check+prepare. Docker detection is
+/// the union of the engine's captured gate mode and the
+/// `MOLECULE_DEPLOYMENT_MODE` env helper, so either signal fails
+/// closed on an invalid baked commit.
+pub fn current_or_deployed_commit(engine: &Engine, repo_dir: &Path) -> Result<String, ApiError> {
+    let docker_mode = engine.is_docker_mode() || crate::docker_gate::is_docker_mode();
+    resolve_current_commit(
+        docker_mode,
+        std::env::var("MOLECULE_COMMIT").ok().as_deref(),
+        || current_commit(repo_dir),
+    )
 }
 
 /// The candidate commit on the canonical remote, without touching
@@ -1553,6 +1690,57 @@ pub fn require_update_auth(
     Ok((ctx.username, "session"))
 }
 
+/// Pure binding rules for a signed envelope's operation id:
+/// - a `params.operationId`, when present, must be a non-empty
+///   string exactly equal to the envelope's operation id (a null
+///   envelope never authorises a params operation);
+/// - a null envelope is only for the read methods that may run
+///   with no operation yet (status/health/rollback_decision —
+///   the status-none case);
+/// - check/prepare never accept signed proof.
+/// Existence of a named operation is checked separately, after
+/// signature verification (see `unknown_signed_operation_allowed`).
+pub fn validate_signed_operation_binding(
+    method: &str,
+    envelope_operation_id: Option<&str>,
+    params_operation_id: Option<&Value>,
+) -> Result<(), String> {
+    if matches!(method, "update.check" | "update.prepare") {
+        return Err(
+            "signed maintenance auth is not accepted for update.check/update.prepare".to_string(),
+        );
+    }
+    if let Some(param_op) = params_operation_id {
+        let param_op = param_op
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "params.operationId is not a non-empty string".to_string())?;
+        if envelope_operation_id != Some(param_op) {
+            return Err(
+                "maintenanceAuth.operationId does not match params.operationId".to_string(),
+            );
+        }
+    }
+    if envelope_operation_id.is_none()
+        && !matches!(
+            method,
+            "update.status" | "update.health" | "update.rollback_decision"
+        )
+    {
+        return Err("maintenanceAuth.operationId is required".to_string());
+    }
+    Ok(())
+}
+
+/// Whether a signed envelope may name an operation that does not
+/// exist yet. Only reconstruction creates the operation record
+/// (expectedState `none` after a backup restore); every other
+/// method naming an unknown operation is denied, so a signed
+/// envelope cannot be replayed against a fabricated id.
+pub fn unknown_signed_operation_allowed(method: &str) -> bool {
+    method == "update.reconstruct"
+}
+
 /// Signed maintenance envelope verification (D2, correction 9).
 ///
 /// Envelope: `maintenanceAuth {alg, operationId, method, sequence,
@@ -1611,29 +1799,15 @@ fn verify_signed_maintenance(
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => return Err(deny(engine, "maintenanceAuth.operationId missing")),
     };
-    if let Some(param_op) = params.get("operationId").and_then(|v| v.as_str()) {
-        if operation_id.as_deref() != Some(param_op) {
-            return Err(deny(
-                engine,
-                "maintenanceAuth.operationId does not match params.operationId",
-            ));
-        }
-    }
-    // Signed proof never creates an operation: check/prepare are
-    // Admin-session methods (approval witnessing is separate, D2).
-    if matches!(method, "update.check" | "update.prepare") {
-        return Err(deny(
-            engine,
-            "signed maintenance auth is not accepted for update.check/update.prepare",
-        ));
-    }
-    if operation_id.is_none()
-        && !matches!(
-            method,
-            "update.status" | "update.health" | "update.rollback_decision"
-        )
-    {
-        return Err(deny(engine, "maintenanceAuth.operationId is required"));
+    // Params/envelope operation binding (incl. signed proof never
+    // creating an operation via check/prepare — Admin-session
+    // methods, approval witnessing is separate, D2).
+    if let Err(reason) = validate_signed_operation_binding(
+        method,
+        operation_id.as_deref(),
+        params.get("operationId"),
+    ) {
+        return Err(deny(engine, &reason));
     }
     let sequence = env
         .get("sequence")
@@ -1711,18 +1885,40 @@ fn verify_signed_maintenance(
         ));
     }
     // Expected-state binding against the operation's current
-    // state ("none" when the operation does not exist yet —
-    // reconstruction after backup restore, or no operation).
-    let current_state = match &operation_id {
-        Some(id) => match get_operation(&engine.conn, id) {
-            Ok(op) => op.state,
-            Err(_) => "none".to_string(),
-        },
-        None => match get_latest_operation(&engine.conn)? {
-            Some(op) => op.state,
-            None => "none".to_string(),
-        },
-    };
+    // state. An envelope naming an unknown operation is denied
+    // (after signature verification, without consuming the
+    // sequence) — except reconstruction, which creates the record
+    // and binds to expectedState "none". A null envelope binds to
+    // the latest operation, or "none" when there is none
+    // (status-none).
+    let current_state =
+        match &operation_id {
+            Some(id) => {
+                let state: Option<String> = engine
+                    .conn
+                    .query_row(
+                        "SELECT state FROM update_operations WHERE operation_id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(ApiError::from)?;
+                match state {
+                    Some(state) => state,
+                    None if unknown_signed_operation_allowed(method) => "none".to_string(),
+                    None => return Err(deny(
+                        engine,
+                        &format!(
+                            "maintenanceAuth.operationId '{id}' is not a known update operation"
+                        ),
+                    )),
+                }
+            }
+            None => match get_latest_operation(&engine.conn)? {
+                Some(op) => op.state,
+                None => "none".to_string(),
+            },
+        };
     if expected_state != current_state {
         return Err(deny(
             engine,
@@ -1787,12 +1983,40 @@ fn candidate_version(repo_dir: &Path, candidate: &str) -> Result<String, ApiErro
         .ok_or_else(|| ApiError::unknown("The candidate's package.json has no version"))
 }
 
+/// Availability verdict for `update.check`: an update is
+/// available ONLY when the candidate differs from current AND is
+/// a fast-forward descendant of it. A diverged/rewritten candidate
+/// is reported unavailable with the reason (prepare would refuse
+/// it, so check must never advertise it).
+pub fn check_availability(
+    current: &str,
+    candidate: &str,
+    fast_forward: bool,
+) -> (bool, Option<String>) {
+    if candidate == current {
+        (false, None)
+    } else if fast_forward {
+        (true, None)
+    } else {
+        (
+            false,
+            Some(format!(
+                "Candidate {candidate} is not a fast-forward descendant of {current} (history rewritten or force-pushed) — refusing"
+            )),
+        )
+    }
+}
+
 /// `update.check` — lightweight availability check (notification
-/// mechanism, open item 4). `git ls-remote` only: no local state
-/// changes, no operation row. Returns `{checked, available,
-/// currentCommit, candidateCommit, reason?}`. A remote that cannot
-/// be reached is a `{checked: false}` answer, not an error, so the
-/// UI can show "couldn't check" instead of failing the page.
+/// mechanism, open item 4). No operation row. `git ls-remote`
+/// first; a differing candidate is fetched (remote-tracking refs
+/// only, working tree untouched) so availability is only ever
+/// advertised for a verified fast-forward. Refused while an
+/// update is in flight beyond `verifying`. Returns `{checked,
+/// available, currentCommit, candidateCommit, reason?}`. A remote
+/// that cannot be reached is a `{checked: false}` answer, not an
+/// error, so the UI can show "couldn't check" instead of failing
+/// the page.
 pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.check")?;
     if engine.is_gated() {
@@ -1800,6 +2024,7 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "update.check is refused while the engine is gated for a self-update",
         ));
     }
+    refuse_if_update_in_flight(&engine.conn, "update.check")?;
     let repo_dir = match resolve_repo_dir(p_opt_str(params, "repoDir")) {
         Ok(d) => d,
         Err(e) => {
@@ -1817,7 +2042,7 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "reason": e.message,
         }));
     }
-    let current = match current_or_deployed_commit(&repo_dir) {
+    let current = match current_or_deployed_commit(engine, &repo_dir) {
         Ok(c) => c,
         Err(e) => {
             return Ok(json!({
@@ -1827,7 +2052,7 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             }));
         }
     };
-    let candidate = match ls_remote_candidate(&repo_dir) {
+    let mut candidate = match ls_remote_candidate(&repo_dir) {
         Ok(c) => c,
         Err(e) => {
             return Ok(json!({
@@ -1838,29 +2063,70 @@ pub fn check(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             }));
         }
     };
+    let mut fast_forward = candidate == current;
+    if candidate != current {
+        // Fetch so the ancestry test has the candidate's objects;
+        // origin may have moved since ls-remote, so the fetched
+        // head is the candidate that gets judged and reported.
+        candidate = match fetch_candidate(&repo_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(json!({
+                    "checked": false,
+                    "available": false,
+                    "currentCommit": current,
+                    "reason": e.message,
+                }));
+            }
+        };
+        fast_forward = candidate == current
+            || match is_fast_forward(&repo_dir, &current, &candidate) {
+                Ok(ff) => ff,
+                Err(e) => {
+                    return Ok(json!({
+                        "checked": false,
+                        "available": false,
+                        "currentCommit": current,
+                        "candidateCommit": candidate,
+                        "reason": e.message,
+                    }));
+                }
+            };
+    }
+    let (available, reason) = check_availability(&current, &candidate, fast_forward);
     let _ = engine.audit(
         &actor,
         "update.check",
         "update.check",
         "success",
-        &format!("checked for updates: current {current}, candidate {candidate}"),
+        &format!(
+            "checked for updates: current {current}, candidate {candidate}, available {available}{}",
+            reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+        ),
     );
-    Ok(json!({
+    let mut out = json!({
         "checked": true,
-        "available": candidate != current,
+        "available": available,
         "currentCommit": current,
         "candidateCommit": candidate,
-    }))
+    });
+    if let Some(reason) = reason {
+        out["reason"] = json!(reason);
+    }
+    Ok(out)
 }
 
 /// `update.prepare` — fetch + verify + classify a candidate and
-/// record the operation (Q7). Creates the operation row, then runs
-/// fetch → verify → classify, transitioning the row as it goes.
-/// On failure the row is left in `failed` with the reason (the
-/// attempt is auditable, never silent). Returns the operation +
-/// the release manifest. Does NOT build the candidate (the
-/// supervisor builds in `staged`) and does NOT touch the running
-/// release.
+/// record the operation (Q7). Refused while an update is in
+/// flight beyond `verifying`. The candidate is fetched before a
+/// row is created so an existing `verifying` operation for the
+/// exact same candidate + previous commit is reused instead of
+/// duplicated; a non-matching pre-building operation is
+/// superseded by the fresh one. A fetch/verify failure still
+/// records a durable `failed` operation (the attempt is
+/// auditable, never silent). Returns the operation + the release
+/// manifest. Does NOT build the candidate (the supervisor builds
+/// in `staged`) and does NOT touch the running release.
 pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.prepare")?;
     if engine.is_gated() {
@@ -1868,73 +2134,65 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             "update.prepare is refused while the engine is gated for a self-update",
         ));
     }
+    refuse_if_update_in_flight(&engine.conn, "update.prepare")?;
     let repo_dir = resolve_repo_dir(p_opt_str(params, "repoDir"))?;
     let tag = p_opt_str(params, "tag");
     if let Some(t) = tag {
         validate_tag(t)?;
     }
-    // The operation is created first so every attempt is durable
-    // and recoverable, even one that fails at fetch.
-    let operation_id = create_operation(
-        &engine.conn,
-        &actor,
-        &canonical_remote(),
-        CANONICAL_BRANCH,
-        tag,
-    )?;
-    let fail_op = |conn: &rusqlite::Connection, id: &str, reason: &str| {
-        let _ = transition_operation(conn, id, "failed", Some(reason));
-    };
-    // fetching: verify the remote, then fetch the candidate.
-    transition_operation(&engine.conn, &operation_id, "fetching", None)?;
-    let remote_url = match verify_remote(&repo_dir) {
-        Ok(u) => u,
+    // Fetch phase (no row yet): verify the remote, fetch the
+    // candidate, resolve the previous commit. Previous =
+    // running/deployed commit (baked MOLECULE_COMMIT, fail-closed
+    // in Docker mode), never the stale shared-repo HEAD; resolved
+    // after the fetch so the deployed object is present locally
+    // for the fast-forward/diff checks below.
+    let fetched = (|| -> Result<(String, String, String), ApiError> {
+        let remote_url = verify_remote(&repo_dir)?;
+        let candidate = if let Some(t) = tag {
+            // Tag pinning (Q7): fetch the tag, then resolve it.
+            run_git(
+                &repo_dir,
+                &["fetch", "--quiet", "--no-progress", "origin", "tag", t],
+                GIT_TIMEOUT_SECS,
+            )?;
+            resolve_tag(&repo_dir, t)?
+        } else {
+            fetch_candidate(&repo_dir)?
+        };
+        let current = current_or_deployed_commit(engine, &repo_dir)?;
+        Ok((remote_url, candidate, current))
+    })();
+    let (remote_url, candidate, current) = match fetched {
+        Ok(v) => v,
         Err(e) => {
-            fail_op(&engine.conn, &operation_id, &e.message);
-            return Err(e);
-        }
-    };
-    let candidate = if let Some(t) = tag {
-        // Tag pinning (Q7): fetch the tag, then resolve it.
-        if let Err(e) = run_git(
-            &repo_dir,
-            &["fetch", "--quiet", "--no-progress", "origin", "tag", t],
-            GIT_TIMEOUT_SECS,
-        ) {
-            fail_op(&engine.conn, &operation_id, &e.message);
-            return Err(e);
-        }
-        match resolve_tag(&repo_dir, t) {
-            Ok(c) => c,
-            Err(e) => {
-                fail_op(&engine.conn, &operation_id, &e.message);
-                return Err(e);
+            // The failed attempt is durable even though no row
+            // existed during the fetch.
+            if let Ok(id) = create_operation(
+                &engine.conn,
+                &actor,
+                &canonical_remote(),
+                CANONICAL_BRANCH,
+                tag,
+            ) {
+                let _ = transition_operation(&engine.conn, &id, "fetching", None);
+                let _ = transition_operation(&engine.conn, &id, "failed", Some(&e.message));
             }
-        }
-    } else {
-        match fetch_candidate(&repo_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                fail_op(&engine.conn, &operation_id, &e.message);
-                return Err(e);
-            }
-        }
-    };
-    // Previous = running/deployed commit (baked MOLECULE_COMMIT),
-    // never the stale shared-repo HEAD (see deployed_commit).
-    // Resolved after the fetch so the deployed object is present
-    // locally for the fast-forward/diff checks below.
-    let current = match current_or_deployed_commit(&repo_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            fail_op(&engine.conn, &operation_id, &e.message);
             return Err(e);
         }
     };
+    // An update may have moved beyond verifying during the fetch.
+    refuse_if_update_in_flight(&engine.conn, "update.prepare")?;
     if candidate == current {
-        // No update: the operation is a no-op. Record it as
-        // cancelled (nothing to do) rather than leaving a dangling
-        // `fetching` row.
+        // No update: record the no-op as cancelled rather than
+        // leaving a dangling row.
+        let operation_id = create_operation(
+            &engine.conn,
+            &actor,
+            &canonical_remote(),
+            CANONICAL_BRANCH,
+            tag,
+        )?;
+        transition_operation(&engine.conn, &operation_id, "fetching", None)?;
         let _ = transition_operation(
             &engine.conn,
             &operation_id,
@@ -1945,12 +2203,82 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         let superseded = supersede_stale_operations(&engine.conn, &operation_id)?;
         return Ok(json!({
             "available": false,
+            "reused": false,
             "currentCommit": current,
             "candidateCommit": candidate,
             "supersededOperationIds": superseded,
             "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
         }));
     }
+    // Reuse an existing verifying operation for exactly this
+    // candidate + previous commit (double check/prepare, retry
+    // after a refused approval) instead of duplicating it. The
+    // fast-forward and clean-tree checks are re-run: a candidate
+    // that is no longer a fast-forward is not reused (the fresh
+    // path below refuses it and supersedes the stale row), and a
+    // dirty tree refuses now but leaves the operation reusable
+    // once the tree is clean.
+    if let Some(existing) = reusable_verifying_operation(
+        &engine.conn,
+        &candidate,
+        &current,
+        tag,
+        &remote_url,
+        engine.schema_version,
+    )? {
+        match is_fast_forward(&repo_dir, &current, &candidate) {
+            Ok(true) => {
+                match is_clean_tree(&repo_dir) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(ApiError::denied(
+                            "Working tree has uncommitted changes — refusing to update (no safe preservation process exists in Phase 1)",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+                let paths = changed_paths(&repo_dir, &current, &candidate)?;
+                let manifest = existing
+                    .manifest
+                    .clone()
+                    .expect("reusable operation carries a manifest");
+                let superseded = supersede_stale_operations(&engine.conn, &existing.operation_id)?;
+                let _ = engine.audit(
+                    &actor,
+                    "update.prepare",
+                    &existing.operation_id,
+                    "success",
+                    &format!(
+                        "reused verifying update operation {} -> {} (tag {:?})",
+                        current, candidate, tag
+                    ),
+                );
+                return Ok(json!({
+                    "available": true,
+                    "reused": true,
+                    "operation": operation_json(&get_operation(&engine.conn, &existing.operation_id)?),
+                    "manifest": manifest,
+                    "changedPaths": paths,
+                    "supersededOperationIds": superseded,
+                }));
+            }
+            Ok(false) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Fresh operation: durable from here, transitioning as the
+    // verification/classification stages complete.
+    let operation_id = create_operation(
+        &engine.conn,
+        &actor,
+        &canonical_remote(),
+        CANONICAL_BRANCH,
+        tag,
+    )?;
+    let fail_op = |conn: &rusqlite::Connection, id: &str, reason: &str| {
+        let _ = transition_operation(conn, id, "failed", Some(reason));
+    };
+    transition_operation(&engine.conn, &operation_id, "fetching", None)?;
     // verifying: fast-forward + clean tree + classification.
     transition_operation(&engine.conn, &operation_id, "verifying", None)?;
     let verification = json!({
@@ -1968,6 +2296,9 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             );
             set_operation_result(&engine.conn, &operation_id, "verification", &verification)?;
             fail_op(&engine.conn, &operation_id, &reason);
+            // The stale pre-building rows (incl. a verifying row
+            // for this now-refused candidate) must not be reused.
+            let _ = supersede_stale_operations(&engine.conn, &operation_id);
             return Err(ApiError::denied(reason));
         }
         Err(e) => {
@@ -2040,6 +2371,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     );
     Ok(json!({
         "available": true,
+        "reused": false,
         "operation": operation_json(&get_operation(&engine.conn, &operation_id)?),
         "manifest": manifest,
         "changedPaths": paths,
@@ -2054,7 +2386,9 @@ pub fn status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let gate = engine.gate_state();
     let info = json!({
         "deploymentMode": gate.deployment_mode,
-        "commit": std::env::var("MOLECULE_COMMIT").ok().filter(|v| !v.is_empty()),
+        // Validated: only a full 40-hex baked commit is reported;
+        // a missing/invalid MOLECULE_COMMIT is null, never echoed.
+        "commit": deployed_commit(),
         "publicKeyFingerprint": gate.public_key_fingerprint,
         "gate": gate.status_json(engine.denied_write_count()),
         "maintenance": engine.is_maintenance_mode(),
@@ -2296,13 +2630,41 @@ pub fn rollback_decision_rpc(engine: &Engine, params: &Value) -> Result<Value, A
     }))
 }
 
+/// What `update.record_outcome` should do for a current state +
+/// requested terminal outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOutcomeDecision {
+    /// Non-terminal: apply the transition.
+    Apply,
+    /// Already terminal in exactly this state: idempotent replay,
+    /// succeed without moving the state or overwriting the record.
+    AlreadyRecorded,
+    /// Already terminal in a different state: refuse — a terminal
+    /// outcome is never rewritten.
+    RefuseDifferentTerminal,
+}
+
+pub fn record_outcome_decision(current_state: &str, outcome: &str) -> RecordOutcomeDecision {
+    if current_state == outcome && is_terminal_state(outcome) {
+        RecordOutcomeDecision::AlreadyRecorded
+    } else if is_terminal_state(current_state) {
+        RecordOutcomeDecision::RefuseDifferentTerminal
+    } else {
+        RecordOutcomeDecision::Apply
+    }
+}
+
 /// `update.record_outcome` — record the terminal outcome (Q7) and
 /// leave maintenance mode. `outcome` is one of `promoted`,
 /// `rolled_back`, `recovery`, `failed`, `cancelled`. The state
-/// machine is enforced. On `promoted` / `rolled_back` the
-/// activation result is recorded; on `recovery` / `failed` the
-/// failure reason is recorded (never claim rollback is safe just
-/// because the old binary exists — the reason says why).
+/// machine is enforced, except that recording the SAME terminal
+/// outcome again is an idempotent no-op success (signed replay
+/// under a fresh sequence, supervisor retry after a lost
+/// response); a different terminal outcome is refused. On
+/// `promoted` / `rolled_back` the activation result is recorded;
+/// on `recovery` / `failed` the failure reason is recorded (never
+/// claim rollback is safe just because the old binary exists —
+/// the reason says why).
 pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (actor, _) = require_update_auth(engine, params, "update.record_outcome")?;
     let operation_id = p_str(params, "operationId")?;
@@ -2313,18 +2675,45 @@ pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError
         )));
     }
     let failure_reason = p_opt_str(params, "failureReason");
-    let op = transition_operation(&engine.conn, operation_id, outcome, failure_reason)?;
-    if matches!(outcome, "promoted" | "rolled_back") {
-        let result = json!({
-            "outcome": outcome,
-            "failureReason": failure_reason,
-        });
-        set_operation_result(&engine.conn, operation_id, "activation", &result)?;
-    }
+    let current = get_operation(&engine.conn, operation_id)?;
+    let already_recorded = match record_outcome_decision(&current.state, outcome) {
+        RecordOutcomeDecision::Apply => false,
+        RecordOutcomeDecision::AlreadyRecorded => true,
+        RecordOutcomeDecision::RefuseDifferentTerminal => {
+            return Err(ApiError::validation(format!(
+                "Update operation '{}' is already terminal in state '{}'; outcome '{}' refused",
+                operation_id, current.state, outcome
+            )));
+        }
+    };
+    let op = if already_recorded {
+        // Fill a missing activation result (crash between the
+        // transition and recording it), never overwrite one.
+        if matches!(outcome, "promoted" | "rolled_back") && current.activation_result.is_none() {
+            let result = json!({
+                "outcome": outcome,
+                "failureReason": current.failure_reason,
+            });
+            set_operation_result(&engine.conn, operation_id, "activation", &result)?;
+            get_operation(&engine.conn, operation_id)?
+        } else {
+            current
+        }
+    } else {
+        let op = transition_operation(&engine.conn, operation_id, outcome, failure_reason)?;
+        if matches!(outcome, "promoted" | "rolled_back") {
+            let result = json!({
+                "outcome": outcome,
+                "failureReason": failure_reason,
+            });
+            set_operation_result(&engine.conn, operation_id, "activation", &result)?;
+        }
+        op
+    };
     // Docker adapter #35 (D6): recording the outcome does NOT
     // ungate in docker-web mode — the gate file + attestation B
     // govern maintenance exit (dispatch recheck). Electron mode
-    // leaves maintenance here, unchanged.
+    // leaves maintenance here, unchanged (also on replay).
     if !engine.is_docker_mode() {
         engine.set_maintenance_mode(false);
     }
@@ -2334,13 +2723,21 @@ pub fn record_outcome(engine: &Engine, params: &Value) -> Result<Value, ApiError
         operation_id,
         "success",
         &format!(
-            "update outcome: {outcome}{}",
+            "update outcome: {outcome}{}{}",
             failure_reason
                 .map(|r| format!(" ({r})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if already_recorded {
+                " (idempotent replay, already recorded)"
+            } else {
+                ""
+            }
         ),
     );
-    Ok(json!({ "operation": operation_json(&op) }))
+    Ok(json!({
+        "operation": operation_json(&op),
+        "alreadyRecorded": already_recorded,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -3167,11 +3564,294 @@ mod tests {
     fn deployed_commit_parse_requires_full_hex() {
         let full = "7b384d29e2e6662ec8e3550405170cedd5472701";
         assert_eq!(parse_deployed_commit(Some(full)).as_deref(), Some(full));
-        assert_eq!(parse_deployed_commit(Some(" 7B384D29E2E6662EC8E3550405170CEDD5472701 ")).as_deref(), Some(full));
+        assert_eq!(
+            parse_deployed_commit(Some(" 7B384D29E2E6662EC8E3550405170CEDD5472701 ")).as_deref(),
+            Some(full)
+        );
         assert_eq!(parse_deployed_commit(Some("78b3a62")), None);
         assert_eq!(parse_deployed_commit(Some("")), None);
         assert_eq!(parse_deployed_commit(None), None);
-        assert_eq!(parse_deployed_commit(Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")), None);
+        assert_eq!(
+            parse_deployed_commit(Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            None
+        );
+    }
+
+    fn operations_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE update_operations (operation_id TEXT PRIMARY KEY, state TEXT NOT NULL, \
+             requested_by TEXT NOT NULL, requested_at TEXT NOT NULL, remote_url TEXT NOT NULL, \
+             branch TEXT NOT NULL, previous_commit TEXT, candidate_commit TEXT, tag TEXT, \
+             verification_result TEXT, build_result TEXT, preflight_result TEXT, \
+             migration_result TEXT, handover_result TEXT, health_result TEXT, \
+             activation_result TEXT, failure_reason TEXT, manifest_json TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn walk_to(conn: &rusqlite::Connection, id: &str, state: &str) {
+        let path: &[&str] = match state {
+            "requested" => &[],
+            "fetching" => &["fetching"],
+            "verifying" => &["fetching", "verifying"],
+            "building" => &["fetching", "verifying", "building"],
+            "preflight" => &["fetching", "verifying", "building", "preflight"],
+            "failed" => &["failed"],
+            _ => unreachable!(),
+        };
+        for s in path {
+            transition_operation(conn, id, s, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn beyond_verifying_blocks_check_and_prepare_only_when_in_flight() {
+        for s in [
+            "building",
+            "preflight",
+            "maintenance",
+            "migrating",
+            "validating",
+            "rolling_back",
+        ] {
+            assert!(is_beyond_verifying(s), "{s} should block");
+        }
+        for s in [
+            "requested",
+            "fetching",
+            "verifying",
+            "promoted",
+            "rolled_back",
+            "recovery",
+            "failed",
+            "cancelled",
+            "bogus",
+        ] {
+            assert!(!is_beyond_verifying(s), "{s} should not block");
+        }
+        let conn = operations_conn();
+        let verifying =
+            create_operation(&conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &verifying, "verifying");
+        assert!(blocking_operation(&conn).unwrap().is_none());
+        assert!(refuse_if_update_in_flight(&conn, "update.check").is_ok());
+        let building =
+            create_operation(&conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &building, "building");
+        assert_eq!(
+            blocking_operation(&conn).unwrap().unwrap().operation_id,
+            building
+        );
+        for method in ["update.check", "update.prepare"] {
+            let err = refuse_if_update_in_flight(&conn, method).unwrap_err();
+            assert!(err.message.contains(&building), "{}", err.message);
+            assert!(err.message.contains("building"), "{}", err.message);
+        }
+        // The in-flight operation is untouched by the refusal.
+        assert_eq!(get_operation(&conn, &building).unwrap().state, "building");
+    }
+
+    #[test]
+    fn reusable_verifying_requires_exact_candidate_previous_and_manifest() {
+        let conn = operations_conn();
+        let candidate = "a".repeat(40);
+        let previous = "b".repeat(40);
+        let manifest = ReleaseManifest {
+            version: "0.1.0".to_string(),
+            commit: candidate.clone(),
+            previous_commit: previous.clone(),
+            components: vec!["engine".to_string()],
+            build_targets: vec!["cargo".to_string()],
+            engine_restart: true,
+            electron_restart: false,
+            renderer_reload: false,
+            migration_required: false,
+            min_compatible_schema: 30,
+            max_rollback_schema: 30,
+            long_startup: false,
+        };
+        let id = create_operation(&conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &id, "verifying");
+        // No manifest yet (crash window): not reusable.
+        assert!(reusable_verifying_operation(
+            &conn,
+            &candidate,
+            &previous,
+            None,
+            CANONICAL_REMOTE_URL_BARE,
+            30
+        )
+        .unwrap()
+        .is_none());
+        set_operation_manifest(&conn, &id, &manifest).unwrap();
+        // Exact match (bare remote form counts as the same remote).
+        let found = reusable_verifying_operation(
+            &conn,
+            &candidate,
+            &previous,
+            None,
+            CANONICAL_REMOTE_URL_BARE,
+            30,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.operation_id, id);
+        // Any mismatch refuses reuse.
+        for (cand, prev, tag, schema) in [
+            ("c".repeat(40), previous.clone(), None, 30),
+            (candidate.clone(), "c".repeat(40), None, 30),
+            (candidate.clone(), previous.clone(), Some("v1"), 30),
+            (candidate.clone(), previous.clone(), None, 31),
+        ] {
+            assert!(reusable_verifying_operation(
+                &conn,
+                &cand,
+                &prev,
+                tag,
+                CANONICAL_REMOTE_URL,
+                schema
+            )
+            .unwrap()
+            .is_none());
+        }
+        // Once it moves beyond verifying it is in flight, not reusable.
+        transition_operation(&conn, &id, "building", None).unwrap();
+        assert!(reusable_verifying_operation(
+            &conn,
+            &candidate,
+            &previous,
+            None,
+            CANONICAL_REMOTE_URL,
+            30
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn resolve_current_commit_docker_invalid_fails_closed_no_repo_fallback() {
+        let full = "7b384d29e2e6662ec8e3550405170cedd5472701";
+        // Docker + valid baked commit: used, repo never consulted.
+        assert_eq!(
+            resolve_current_commit(true, Some(full), || panic!("repo fallback consulted")).unwrap(),
+            full
+        );
+        // Docker + missing/invalid: error, repo never consulted.
+        for raw in [None, Some(""), Some("78b3a62"), Some("testcommit123")] {
+            let err = resolve_current_commit(true, raw, || panic!("repo fallback consulted"))
+                .unwrap_err();
+            assert!(err.message.contains("MOLECULE_COMMIT"), "{}", err.message);
+        }
+        // Native + valid baked commit wins; native + absent/invalid
+        // falls back to the checkout HEAD.
+        assert_eq!(
+            resolve_current_commit(false, Some(full), || Ok("repo".to_string())).unwrap(),
+            full
+        );
+        assert_eq!(
+            resolve_current_commit(false, None, || Ok("repo".to_string())).unwrap(),
+            "repo"
+        );
+        assert_eq!(
+            resolve_current_commit(false, Some("junk"), || Ok("repo".to_string())).unwrap(),
+            "repo"
+        );
+    }
+
+    #[test]
+    fn check_availability_only_fast_forward_different_candidate() {
+        let cur = "a".repeat(40);
+        let cand = "b".repeat(40);
+        assert_eq!(check_availability(&cur, &cur, true), (false, None));
+        assert_eq!(check_availability(&cur, &cur, false), (false, None));
+        assert_eq!(check_availability(&cur, &cand, true), (true, None));
+        let (available, reason) = check_availability(&cur, &cand, false);
+        assert!(!available);
+        assert!(reason.unwrap().contains("not a fast-forward"));
+    }
+
+    #[test]
+    fn record_outcome_decision_idempotent_same_terminal_only() {
+        for outcome in ["promoted", "rolled_back", "recovery", "failed", "cancelled"] {
+            assert_eq!(
+                record_outcome_decision(outcome, outcome),
+                RecordOutcomeDecision::AlreadyRecorded
+            );
+            assert_eq!(
+                record_outcome_decision("validating", outcome),
+                RecordOutcomeDecision::Apply
+            );
+        }
+        assert_eq!(
+            record_outcome_decision("promoted", "failed"),
+            RecordOutcomeDecision::RefuseDifferentTerminal
+        );
+        assert_eq!(
+            record_outcome_decision("failed", "promoted"),
+            RecordOutcomeDecision::RefuseDifferentTerminal
+        );
+    }
+
+    #[test]
+    fn signed_operation_binding_params_must_match_envelope() {
+        let op = json!("op-1");
+        // Matching params + envelope.
+        assert!(validate_signed_operation_binding(
+            "update.record_outcome",
+            Some("op-1"),
+            Some(&op)
+        )
+        .is_ok());
+        // Mismatched params operation.
+        assert!(validate_signed_operation_binding(
+            "update.record_outcome",
+            Some("op-2"),
+            Some(&op)
+        )
+        .is_err());
+        // Null envelope never authorises a params operation.
+        assert!(validate_signed_operation_binding("update.status", None, Some(&op)).is_err());
+        assert!(validate_signed_operation_binding("update.health", None, Some(&op)).is_err());
+        // Non-string / empty params operation.
+        assert!(
+            validate_signed_operation_binding("update.status", Some("op-1"), Some(&json!(42)))
+                .is_err()
+        );
+        assert!(validate_signed_operation_binding(
+            "update.status",
+            Some("op-1"),
+            Some(&Value::Null)
+        )
+        .is_err());
+        // Status-none: null envelope, no params operation.
+        assert!(validate_signed_operation_binding("update.status", None, None).is_ok());
+        assert!(validate_signed_operation_binding("update.health", None, None).is_ok());
+        assert!(validate_signed_operation_binding("update.rollback_decision", None, None).is_ok());
+        // Null envelope refused for state-changing methods.
+        assert!(validate_signed_operation_binding("update.set_stage", None, None).is_err());
+        assert!(validate_signed_operation_binding("update.record_outcome", None, None).is_err());
+        assert!(validate_signed_operation_binding("update.reconstruct", None, None).is_err());
+        // Signed proof never for check/prepare, even bound.
+        assert!(
+            validate_signed_operation_binding("update.check", Some("op-1"), Some(&op)).is_err()
+        );
+        assert!(validate_signed_operation_binding("update.prepare", None, None).is_err());
+        // Unknown operation: only reconstruction may create it.
+        assert!(unknown_signed_operation_allowed("update.reconstruct"));
+        for m in [
+            "update.status",
+            "update.health",
+            "update.set_stage",
+            "update.begin_maintenance",
+            "update.handover",
+            "update.record_outcome",
+            "update.rollback_decision",
+        ] {
+            assert!(!unknown_signed_operation_allowed(m), "{m}");
+        }
     }
 
     #[test]

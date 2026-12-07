@@ -77,7 +77,7 @@ export function buildSidecar(cfg, overrides = {}) {
   return {
     cfg, journal, journalError, adoption, marker, keys, identity,
     docker, compose, engine, gate, approvals, retention, orchestrator,
-    reconciled: false, needsOperator: false, reconcileReport: null,
+    reconciled: false, needsOperator: false, reconcileReport: null, helperError: null,
   };
 }
 
@@ -94,6 +94,23 @@ export function buildSidecar(cfg, overrides = {}) {
 // the updater image itself (same trust as the sidecar code), so when
 // its ID differs from the pinned one, load it and advance the pin.
 export async function ensureHelperImage(sc) {
+  try {
+    const id = await ensureHelperImageInner(sc);
+    sc.helperError = null;
+    return id;
+  } catch (e) {
+    // A helper that cannot be loaded/pinned is operator-visible
+    // state, not a log line: runs would refuse or, worse, execute
+    // stale helper scripts. Surface it in /status and keep
+    // needsOperator set until a later ensure succeeds.
+    sc.helperError = e.message;
+    sc.needsOperator = true;
+    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+    throw e;
+  }
+}
+
+async function ensureHelperImageInner(sc) {
   const meta = fs.existsSync(sc.cfg.helperMeta)
     ? JSON.parse(fs.readFileSync(sc.cfg.helperMeta, 'utf8')) : null;
   const expected = meta?.imageId || null;
@@ -101,7 +118,18 @@ export async function ensureHelperImage(sc) {
     const img = await sc.docker.inspectImage(sc.cfg.helperImageId).catch(() => null);
     if (img) return sc.cfg.helperImageId;
   }
-  if (!fs.existsSync(sc.cfg.helperTar)) return sc.cfg.helperImageId || null;
+  if (!fs.existsSync(sc.cfg.helperTar)) {
+    // Fail closed: a pin that disagrees with the bundled helper
+    // (or names a missing image) must never silently keep running
+    // stale helper scripts just because the tar is absent.
+    if (expected && sc.cfg.helperImageId !== expected)
+      throw new Error(`bundled helper tar absent and pinned helper ${sc.cfg.helperImageId || 'none'} != bundled ${expected}; refusing stale helper pin`);
+    if (expected)
+      throw new Error(`bundled helper tar absent and expected helper image ${expected} not present; refusing`);
+    if (sc.cfg.helperImageId)
+      throw new Error(`bundled helper tar absent and pinned helper image ${sc.cfg.helperImageId} not present; refusing`);
+    throw new Error('bundled helper tar absent and no helper image pinned; refusing');
+  }
   const previous = sc.cfg.helperImageId || null;
   await sc.docker.loadImageTar(fs.readFileSync(sc.cfg.helperTar));
   if (expected) {
@@ -110,8 +138,12 @@ export async function ensureHelperImage(sc) {
     sc.cfg.helperImageId = expected;
   } else if (meta?.repoTag) {
     sc.cfg.helperImageId = await sc.docker.imageIdOf(meta.repoTag);
+    if (!sc.cfg.helperImageId)
+      throw new Error(`loaded helper image tag ${meta.repoTag} did not resolve to an image ID; refusing`);
   }
-  if (sc.cfg.helperImageId && sc.cfg.helperImageId !== previous) {
+  if (!sc.cfg.helperImageId)
+    throw new Error('bundled helper loaded but its image ID could not be established; refusing');
+  if (sc.cfg.helperImageId !== previous) {
     // Persist the advanced pin so the next sidecar start agrees;
     // best-effort — ensure re-derives it from the bundled tar anyway.
     try {
@@ -129,9 +161,45 @@ export async function ensureHelperImage(sc) {
   return sc.cfg.helperImageId;
 }
 
+// Clearing needsOperator after a recovery must not mask an
+// unrelated helper failure still outstanding.
+function clearNeedsOperator(sc) {
+  sc.needsOperator = !!sc.helperError;
+  if (sc.orchestrator) sc.orchestrator.needsOperator = !!sc.helperError;
+}
+
+// Signed status for one operation (or the latest when operationId
+// is null), tolerating the expectedState 'none' mismatch by
+// re-evidence through the orchestrator.
+async function statusForOperation(sc, operationId) {
+  return (sc.engine.statusLive
+    ? sc.engine.statusLive(operationId, 'none')
+    : sc.engine.status(operationId, 'none')).catch(async () => {
+    const ev = await sc.orchestrator.dbEvidence(operationId);
+    return sc.engine.status(ev.operationId, ev.operationState);
+  });
+}
+
+// Attestations bind the DB latest operation; attesting a superseded
+// operation leaves the engine gated-inconsistent. Every recovery
+// branch therefore proves its operation is still the latest.
+async function assertLatestOperation(sc, operationId) {
+  const latest = await statusForOperation(sc, null);
+  const latestId = latest.operation?.operationId ?? null;
+  if (!latestId) throw new Error('no update operation in database; refusing');
+  if (latestId !== operationId)
+    throw new Error(`operation ${operationId} is not the latest operation ${latestId}; refusing to attest a superseded operation`);
+  return latest;
+}
+
 export async function reconcileOnStartup(sc) {
   const report = { at: nowISO(), steps: [] };
   const done = (needsOperator) => {
+    // A helper-ensure failure (main runs it before reconcile)
+    // stays operator-visible across reconciliation.
+    needsOperator = needsOperator || !!sc.helperError;
+    report.needsOperator = needsOperator;
+    if (sc.helperError) report.helperError = sc.helperError;
     sc.reconciled = true;
     sc.needsOperator = needsOperator;
     sc.reconcileReport = report;
@@ -243,6 +311,74 @@ export async function reconcileOnStartup(sc) {
   report.steps.push({ step: 'gate-reconcile', ...gateResult, attestation: undefined });
   let needsOperator = !!gateResult.requiresOperator;
 
+  // Latest-operation lag / consistent-gated terminal: the gate
+  // file and attestation can agree with each other while both lag
+  // the DB latest operation (live #35: gate cleared for an older
+  // operation, latest failed, engine gated-inconsistent, sign-in
+  // refused, status claiming no operator needed). A terminal
+  // latest operation the attestation does not bind is healed on
+  // the same running-release proof the operator paths require;
+  // anything unproven flags needsOperator instead of passing
+  // silently. A non-terminal latest (fresh GUI check) is normal.
+  const attNow = gateResult.attestation || att;
+  const ungatedActions = ['consistent-ungated', 'completed-clear-issued-b'];
+  if (attNow && (ungatedActions.includes(gateResult.action) ||
+      gateResult.action === 'consistent-gated')) {
+    try {
+      const ev = await sc.orchestrator.dbEvidence(null);
+      if (ev?.operationId && ev.operationTerminal) {
+        if (gateResult.action === 'consistent-gated') {
+          // Gate held for a terminal operation: only the operator
+          // terminal-gate reconcile may clear it.
+          needsOperator = true;
+          report.steps.push({ step: 'consistent-gated-terminal', ok: false,
+            operationId: ev.operationId, operationState: ev.operationState,
+            error: 'gate present for terminal latest operation; operator terminal-gate reconcile required' });
+        } else if (ev.operationId !== attNow.operationId ||
+            ev.operationState !== attNow.operationState || !attNow.operationTerminal) {
+          try {
+            const status = await statusForOperation(sc, null);
+            const op = status.operation;
+            if (!op || op.operationId !== ev.operationId || op.state !== ev.operationState)
+              throw new Error(`latest status ${op?.operationId}/${op?.state} != evidence ${ev.operationId}/${ev.operationState}`);
+            const runningCommit = status.deployment?.commit || null;
+            const deployedCommit = sc.orchestrator.latestDeployedCommit?.()
+              ?? sc.adoption?.deployedCommit ?? null;
+            const proofOk = ev.operationState === 'promoted'
+              ? !!runningCommit && !!op.candidateCommit && runningCommit === op.candidateCommit
+              : !!runningCommit && !!deployedCommit && runningCommit === deployedCommit;
+            if (!proofOk)
+              throw new Error(`running ${runningCommit} does not prove ${ev.operationState} (candidate ${op.candidateCommit ?? null}, deployed ${deployedCommit})`);
+            const journalTerminal = [...(sc.journal.records || [])].reverse().find(
+              (r) => r.kind === 'terminal' && r.operationId === ev.operationId) || null;
+            if (journalTerminal && journalTerminal.outcome !== ev.operationState)
+              throw new Error(`journal terminal ${journalTerminal.outcome} disagrees with database state ${ev.operationState}`);
+            const issued = sc.gate.issue({
+              operationId: ev.operationId, operationState: ev.operationState,
+              operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
+            });
+            sc.journal.observation('attestation-lag-healed', {
+              operationId: ev.operationId, operationState: ev.operationState,
+              previousOperationId: attNow.operationId ?? null,
+              attestationSeq: issued.attestationSeq, runningCommit, deployedCommit,
+            });
+            att = issued;
+            report.steps.push({ step: 'attestation-lag-heal', ok: true,
+              operationId: ev.operationId, operationState: ev.operationState,
+              attestationSeq: issued.attestationSeq });
+          } catch (e) {
+            needsOperator = true;
+            report.steps.push({ step: 'attestation-lag-heal', ok: false,
+              operationId: ev.operationId, operationState: ev.operationState, error: e.message });
+          }
+        }
+      }
+    } catch (e) {
+      needsOperator = true;
+      report.steps.push({ step: 'latest-operation-check', ok: false, error: e.message });
+    }
+  }
+
   const breaches = await sc.retention.verifyRetained().catch((e) => {
     report.steps.push({ step: 'retention-verify', ok: false, error: e.message });
     return [];
@@ -264,7 +400,9 @@ export async function reconcileOnStartup(sc) {
 // the gate file remained consistent-gated, sign-in refused, and
 // bootstrap-promoted dead-ended on "gate file present"). The exit
 // is evidence-bound, never a gate deletion:
-//   - attestation valid, gateState 'set', no run in flight;
+//   - attestation valid (gateState 'set', or 'absent' clearing
+//     only after every proof below passes), no run in flight;
+//   - operation is the DB latest operation;
 //   - fresh DB evidence for the attested/latest operation;
 //   - journal terminal record and/or DB terminal state agree on a
 //     conclusive outcome (promoted/rolled_back/failed/cancelled),
@@ -284,27 +422,28 @@ export async function reconcileTerminalGate(sc, body = {}) {
   if (sc.orchestrator.runningOperationId) throw new Error(`operation ${sc.orchestrator.runningOperationId} still running; refusing terminal-gate reconcile`);
   const att = sc.gate.readAttestation();
   if (!att) throw new Error('no valid attestation; refusing');
-  if (att.gateState !== 'set') throw new Error(`attestation gateState ${att.gateState} with gate present is not consistent-gated; refusing`);
+  // gateState 'absent' with the gate present (interrupted set /
+  // recovery gate written over an absent attestation) is not a
+  // dead end: it clears below only after every proof passes
+  // (latest operation, terminal agreement, running-release proof).
+  // The attested gateState is journaled with the acknowledgement.
   if (body.sessionToken) {
     const me = await sc.engine.authMe(body.sessionToken);
     if (!(me.permissions || []).includes('update:admin'))
       throw new Error(`approver ${me.username} lacks update:admin`);
   }
+  // Bind the DB latest operation: clearing against the attested
+  // (possibly lagging) operation would leave the engine
+  // gated-inconsistent. An explicit operationId must be latest.
+  const status = await statusForOperation(sc, null);
+  const op = status.operation;
+  if (!op?.operationId) throw new Error('no update operation in database; refusing');
+  const operationId = op.operationId;
+  if (body.operationId && body.operationId !== operationId)
+    throw new Error(`operation ${body.operationId} is not the latest operation ${operationId}; refusing to attest a superseded operation`);
   const records = sc.journal.records || [];
-  const lastTerminal = [...records].reverse().find((r) => r.kind === 'terminal') || null;
-  const operationId = body.operationId || att.operationId || lastTerminal?.operationId || null;
-  if (!operationId) throw new Error('no operation bound to the gate; refusing');
   const journalTerminal = [...records].reverse().find(
     (r) => r.kind === 'terminal' && r.operationId === operationId) || null;
-  const status = await (sc.engine.statusLive
-    ? sc.engine.statusLive(operationId, 'none')
-    : sc.engine.status(operationId, 'none')).catch(async () => {
-    const ev = await sc.orchestrator.dbEvidence(operationId);
-    return sc.engine.status(ev.operationId, ev.operationState);
-  });
-  const op = status.operation;
-  if (!op || op.operationId !== operationId)
-    throw new Error(`operation mismatch: ${op?.operationId} != ${operationId}`);
   const runningCommit = status.deployment?.commit || null;
   const deployedCommit = sc.orchestrator.latestDeployedCommit?.() ?? sc.adoption?.deployedCommit ?? null;
   const conclusive = ['promoted', 'rolled_back', 'failed', 'cancelled'];
@@ -324,13 +463,16 @@ export async function reconcileTerminalGate(sc, body = {}) {
       journalTerminal.outcome !== operationState) {
     throw new Error(`journal terminal ${journalTerminal.outcome} disagrees with database state ${operationState}; refusing`);
   }
-  // Running-release proof for the outcome being attested.
-  const expectedRunning = operationState === 'promoted' ? op.candidateCommit : deployedCommit;
-  if (expectedRunning && runningCommit && runningCommit !== expectedRunning) {
+  // Running-release proof for the outcome being attested. Null
+  // proof fails closed: an unknown running/deployed/candidate
+  // commit proves nothing about which release is serving.
+  const expectedRunning = operationState === 'promoted' ? (op.candidateCommit || null) : deployedCommit;
+  if (!runningCommit || !expectedRunning || runningCommit !== expectedRunning) {
     throw new Error(`running deployment commit ${runningCommit} != expected ${expectedRunning} for ${operationState}; refusing to clear the gate`);
   }
   sc.journal.append('operator-acknowledge', {
     action: 'reconcile-terminal-gate', operationId, operationState,
+    attestedGateState: att.gateState, attestedOperationId: att.operationId ?? null,
     runningCommit, deployedCommit,
     journalOutcome: journalTerminal?.outcome ?? null,
     reason: journalTerminal?.reason ?? null,
@@ -341,8 +483,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
     dbEvidenceProvider: () => sc.orchestrator.dbEvidence(operationId),
     healthEvidence: { runningCommit, deployedCommit, via: 'operator-reconcile-terminal-gate' },
   });
-  sc.needsOperator = false;
-  if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+  clearNeedsOperator(sc);
   // Reset managed env ungated + recreate app: a previous release
   // started MOLECULE_START_MAINTENANCE=1 keeps refusing sign-in
   // after gate clear until recreated with =0. Best-effort after
@@ -397,53 +538,85 @@ export async function bootstrapPromoted(sc, body = {}) {
     const reconciled = await reconcileTerminalGate(sc, body);
     return { promoted: false, ...reconciled };
   }
+  // In-flight guard for every gate-absent branch: a run executing
+  // in this sidecar owns the transition; re-attesting under it
+  // would bind a state the run is about to supersede.
+  if (sc.orchestrator.runningOperationId)
+    throw new Error(`operation ${sc.orchestrator.runningOperationId} still running; refusing bootstrap re-attestation`);
   const att = sc.gate.readAttestation();
   if (!att) throw new Error('no valid attestation; refusing');
+  if (att.gateState === 'set') {
+    // Gate absent but attestation says set: interrupted clear or
+    // unexplained gate loss. Only a durable gate-cleared outcome
+    // for this attestation proves an authorized removal; anything
+    // else is ambiguous and goes to gated recovery (gate recreated,
+    // operator terminal-gate reconcile exits it) — never papered
+    // over by issuing a fresh absent attestation here.
+    const records = sc.journal.records || [];
+    const intent = [...records].reverse().find((r) => r.kind === 'intent' &&
+      r.action === 'gate-clear' && r.operationId === att.operationId &&
+      r.attestationSeqA === att.attestationSeq) || null;
+    const outcome = intent && [...records].reverse().find((r) => r.kind === 'outcome' &&
+      r.action === 'gate-cleared' && r.intentSeq === intent.seq);
+    const proven = !!(intent && outcome && att.operationTerminal &&
+      att.operationState !== 'recovery');
+    if (!proven) {
+      sc.needsOperator = true;
+      if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+      if (sc.gate.enterRecovery) {
+        await sc.gate.enterRecovery(att.operationId,
+          'gate absent with gateState:set attestation and no durable gate-cleared proof (ambiguous gate loss)',
+          () => sc.orchestrator.dbEvidence(att.operationId)).catch(() => {});
+      }
+      throw new Error('ambiguous gate loss: gate absent with gateState:set attestation and no durable gate-cleared proof; entered gated recovery, operator terminal-gate reconcile required');
+    }
+  }
   if (body.sessionToken) {
     const me = await sc.engine.authMe(body.sessionToken);
     if (!(me.permissions || []).includes('update:admin'))
       throw new Error(`approver ${me.username} lacks update:admin`);
   }
-  // reattestOnly without an operationId targets the attested
-  // terminal operation — NOT the latest operation, which may be a
-  // later failed GUI attempt (live 2026-12-07).
-  const targetOperationId = body.operationId || (body.reattestOnly ? att.operationId : null);
-  const status = await (sc.engine.statusLive
-    ? sc.engine.statusLive(targetOperationId, 'none')
-    : sc.engine.status(targetOperationId, 'none')).catch(async () => {
-    // expectedState 'none' may mismatch; retry with the live state
-    // discovered via helper evidence.
-    const ev = await sc.orchestrator.dbEvidence(targetOperationId);
-    return sc.engine.status(ev.operationId, ev.operationState);
-  });
+  // Route on the DB latest operation in every branch, reattestOnly
+  // included: attesting the attested (older) operation while a
+  // later terminal operation exists leaves the engine
+  // gated-inconsistent. An explicit operationId must be latest.
+  const targetOperationId = body.operationId || null;
+  const status = await statusForOperation(sc, targetOperationId);
   const op = status.operation;
-  if (!op) throw new Error('no update operation in database');
+  if (!op?.operationId) throw new Error('no update operation in database');
   if (targetOperationId && op.operationId !== targetOperationId)
     throw new Error(`operation mismatch: ${op.operationId} != ${targetOperationId}`);
-  const candidateCommit = body.candidateCommit || op.candidateCommit;
-  if (!candidateCommit || op.candidateCommit !== candidateCommit)
-    throw new Error(`candidate mismatch: operation candidate ${op.candidateCommit} != ${candidateCommit}`);
-  const runningCommit = status.deployment?.commit;
-  // Gate-absent terminal failed/rolled_back/cancelled (live #35
-  // 2026-12-07 op 0d2bbee1 candidate 047175b, running 7b384d2):
-  // the gate was already cleared by terminal-gate reconcile, but
-  // the attestation binds an older operation than the DB latest,
-  // so the engine stays gated-inconsistent and refuses sign-in.
-  // This is NOT a promotion to attest — the candidate never
-  // deployed. Re-attest the deployed running release against the
-  // latest terminal operation on fresh DB evidence, with the
-  // same running-release proof reconcileTerminalGate requires
-  // (running == deployed truth; journal terminal must agree).
-  if (['failed', 'rolled_back', 'cancelled'].includes(op.state)) {
-    if (sc.orchestrator.runningOperationId)
-      throw new Error(`operation ${sc.orchestrator.runningOperationId} still running; refusing terminal re-attestation`);
-    if (!runningCommit) throw new Error('no running deployment commit in signed status; refusing');
+  if (targetOperationId) await assertLatestOperation(sc, op.operationId);
+  const candidateCommit = op.candidateCommit || null;
+  const runningCommit = status.deployment?.commit || null;
+  if (!runningCommit) throw new Error('no running deployment commit in signed status; refusing');
+  // Gate-absent terminal failed/rolled_back/cancelled/recovery
+  // (live #35 2026-12-07 op 0d2bbee1 candidate 047175b, running
+  // 7b384d2): the gate was already cleared, but the attestation
+  // binds an older operation than the DB latest, so the engine
+  // stays gated-inconsistent and refuses sign-in. This is NOT a
+  // promotion to attest — the candidate never deployed. Re-attest
+  // the deployed running release against the latest terminal
+  // operation on fresh DB evidence. This branch runs BEFORE the
+  // candidateCommit mismatch check: a still-gated manual promotion
+  // passes candidateCommit = checkout HEAD (the manually promoted
+  // running commit), which legitimately differs from the failed
+  // operation's candidate.
+  if (['failed', 'rolled_back', 'cancelled', 'recovery'].includes(op.state)) {
     const deployedCommit = sc.orchestrator.latestDeployedCommit?.()
       ?? sc.adoption?.deployedCommit ?? null;
-    if (deployedCommit && runningCommit !== deployedCommit)
+    // Manual-promote-over-terminal: operator promoted checkout
+    // HEAD over a still-gated deployed release and passes it as
+    // candidateCommit; running must be exactly that commit (and
+    // not the terminal operation's own candidate). The journal
+    // then records running as deployed truth (bootstrap-promoted
+    // acknowledgement), as in the promoted reattestOnly branch.
+    const manualPromoted = !!body.reattestOnly && !!body.candidateCommit &&
+      body.candidateCommit === runningCommit && runningCommit !== candidateCommit;
+    if (body.candidateCommit && body.candidateCommit !== candidateCommit && !manualPromoted)
+      throw new Error(`candidate mismatch: operation candidate ${candidateCommit} != ${body.candidateCommit} and running ${runningCommit} does not prove a manual promotion of it; refusing`);
+    if (!manualPromoted && (!deployedCommit || runningCommit !== deployedCommit))
       throw new Error(`running deployment commit ${runningCommit} != deployed ${deployedCommit} for ${op.state}; refusing to re-attest deployed`);
-    if (!deployedCommit && runningCommit === candidateCommit)
-      throw new Error(`running deployment commit ${runningCommit} is the ${op.state} candidate; refusing to re-attest deployed`);
     const journalTerminal = [...(sc.journal.records || [])].reverse().find(
       (r) => r.kind === 'terminal' && r.operationId === op.operationId) || null;
     if (journalTerminal && journalTerminal.outcome !== op.state)
@@ -452,8 +625,9 @@ export async function bootstrapPromoted(sc, body = {}) {
     if (ev.operationId !== op.operationId || ev.operationState !== op.state || !ev.operationTerminal)
       throw new Error(`fresh DB evidence is not terminal ${op.state}: ${JSON.stringify(ev)}`);
     sc.journal.append('operator-acknowledge', {
-      action: 'reattest-terminal-deployed', operationId: op.operationId,
-      operationState: op.state, candidateCommit, runningCommit, deployedCommit,
+      action: manualPromoted ? 'bootstrap-promoted' : 'reattest-terminal-deployed',
+      operationId: op.operationId, operationState: op.state,
+      candidateCommit, runningCommit, deployedCommit,
       reason: journalTerminal?.reason ?? null,
     });
     let repoAdvance = null;
@@ -463,8 +637,7 @@ export async function bootstrapPromoted(sc, body = {}) {
       operationId: op.operationId, operationState: op.state,
       operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
     });
-    sc.needsOperator = false;
-    if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+    clearNeedsOperator(sc);
     let engineGate = null;
     try {
       const after = await sc.engine.status(op.operationId, op.state);
@@ -473,29 +646,36 @@ export async function bootstrapPromoted(sc, body = {}) {
         gatePresent: gate.gatePresent, reasons: gate.reasons };
     } catch { /* diagnostic only; attestation already issued */ }
     return { promoted: false, cleared: true, reconciledTerminalGate: true,
-      reattestedTerminalDeployed: true, operationId: op.operationId,
-      operationState: op.state, candidateCommit, runningCommit, deployedCommit,
+      reattestedTerminalDeployed: true, manualPromoted,
+      operationId: op.operationId, operationState: op.state,
+      candidateCommit, runningCommit, deployedCommit,
       reason: journalTerminal?.reason ?? null,
       attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
       repoAdvance, engineGate };
   }
+  // Promoted / non-terminal branch. candidateCommit, when supplied,
+  // must be the operation candidate — except reattestOnly manual
+  // promotion, where it names the manually promoted running commit.
+  const manualTarget = !!body.reattestOnly && !!body.candidateCommit &&
+    body.candidateCommit === runningCommit;
+  if (!candidateCommit ||
+      (body.candidateCommit && body.candidateCommit !== candidateCommit && !manualTarget))
+    throw new Error(`candidate mismatch: operation candidate ${candidateCommit} != ${body.candidateCommit || candidateCommit}`);
   // reattestOnly: the terminal promoted operation is already recorded
   // and a newer engine image was manually promoted over it (the
   // running engine predated a gate-evaluate fix, so re-attestation
   // alone could not ungate it — live 2026-12-07, candidate 72aff1f).
-  // Fresh attestation binds the terminal operation + fresh DB
-  // evidence (schema/instance/latest); running-commit equality is
-  // the one check that cannot hold here, and evaluate() never
-  // required it. Every other proof (gate absent, marker, journal,
-  // terminal evidence below) still applies.
+  // Fresh attestation binds the latest terminal operation + fresh
+  // DB evidence (schema/instance/latest); running-commit equality
+  // with the candidate is the one check that cannot hold here, and
+  // evaluate() never required it. Every other proof (gate absent,
+  // marker, journal, terminal evidence below) still applies.
   if (!body.reattestOnly && runningCommit !== candidateCommit)
     throw new Error(`running deployment commit ${runningCommit} != candidate ${candidateCommit}; refusing to attest a promotion that is not running`);
   if (body.reattestOnly && op.state !== 'promoted')
     throw new Error(`reattestOnly requires a promoted operation; operation is ${op.state}`);
   let state = op.state;
   if (state !== 'promoted') {
-    if (['rolled_back', 'recovery', 'failed', 'cancelled'].includes(state))
-      throw new Error(`operation is terminal ${state}; refusing`);
     await sc.engine.recordOutcome(op.operationId, 'promoted', state);
     state = 'promoted';
     sc.journal.append('terminal', {
@@ -516,14 +696,14 @@ export async function bootstrapPromoted(sc, body = {}) {
   }
   sc.journal.append('operator-acknowledge', {
     action: 'bootstrap-promoted', operationId: op.operationId, candidateCommit,
-    runningCommit: runningCommit ?? null, runningImageId,
+    runningCommit, runningImageId,
   });
   // Advance the repo volume to the running commit so the next
   // update.prepare manifests previousCommit == deployed (a stale
   // repo HEAD made manifest.previousCommit disagree with the
   // independently verified deployed commit at provenance).
   let repoAdvance = null;
-  if (runningCommit && sc.orchestrator.advanceRepoVolume) {
+  if (sc.orchestrator.advanceRepoVolume) {
     repoAdvance = await sc.orchestrator.advanceRepoVolume(op.operationId, runningCommit);
   }
   const ev = await sc.orchestrator.dbEvidence(op.operationId);
@@ -533,8 +713,7 @@ export async function bootstrapPromoted(sc, body = {}) {
     operationId: op.operationId, operationState: 'promoted',
     operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
   });
-  sc.needsOperator = false;
-  if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+  clearNeedsOperator(sc);
   // Report the engine's own gate decision after issuance: a running
   // engine predating a gate-evaluate fix stays gated-inconsistent
   // despite a valid absent attestation, and the operator tool must
@@ -547,7 +726,7 @@ export async function bootstrapPromoted(sc, body = {}) {
       gatePresent: gate.gatePresent, reasons: gate.reasons };
   } catch { /* gate report is diagnostic; attestation already issued */ }
   return { promoted: true, operationId: op.operationId, candidateCommit,
-    runningCommit: runningCommit ?? null,
+    runningCommit,
     attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
     repoAdvance, engineGate };
 }
@@ -555,9 +734,51 @@ export async function bootstrapPromoted(sc, body = {}) {
 export function statusReport(sc) {
   const records = sc.journal?.records || [];
   const lastOf = (pred) => [...records].reverse().find(pred) || null;
-  const executeFailure = lastOf((r) => r.kind === 'observation' && r.action === 'execute-failure')
-    || lastOf((r) => r.kind === 'terminal' && ['failed', 'rolled_back', 'recovery'].includes(r.outcome));
+  // Scope lastExecuteFailure to the latest operation outcome by
+  // journal seq: an execute-failure for a superseded operation
+  // must not surface after a later promotion (or a newer run
+  // acceptance), and a failure detail recorded after its terminal
+  // record still wins over the bare terminal outcome.
+  const seqOf = (r, i) => (Number.isSafeInteger(r.seq) ? r.seq : i);
+  let executeFailure = null;
+  let outcomeSeq = -1;
+  records.forEach((r, i) => {
+    const seq = seqOf(r, i);
+    if (seq < outcomeSeq) return;
+    if (r.kind === 'terminal') {
+      outcomeSeq = seq;
+      executeFailure = ['failed', 'rolled_back', 'recovery'].includes(r.outcome) ? r : null;
+    } else if (r.kind === 'observation' && r.action === 'execute-failure') {
+      outcomeSeq = seq;
+      executeFailure = r;
+    } else if (r.kind === 'run-accepted' &&
+        executeFailure && r.operationId !== executeFailure.operationId) {
+      outcomeSeq = seq;
+      executeFailure = null;
+    }
+  });
   const repoAdvanceFailed = lastOf((r) => r.kind === 'observation' && r.action === 'repo-volume-advance-failed');
+  // Scope approval to the actionable one: highest-seq approval
+  // record, only while unconsumed, unexpired, and its operation
+  // has not reached a terminal record. A consumed/expired approval
+  // for a superseded operation is not current state.
+  let approval = null;
+  const approvalRecs = records.map((r, i) => ({ r, seq: seqOf(r, i) }))
+    .filter(({ r }) => r.kind === 'approval');
+  if (approvalRecs.length) {
+    const { r } = approvalRecs.reduce((a, b) => (b.seq >= a.seq ? b : a));
+    const consumed = records.some((x) => x.kind === 'approval-consumed' && x.approvalId === r.approvalId);
+    const expired = !(Date.parse(r.expiresAt) > Date.now());
+    const terminal = records.some((x) => x.kind === 'terminal' && x.operationId === r.operationId);
+    if (!consumed && !expired && !terminal) {
+      approval = { operationId: r.operationId, candidateCommit: r.candidateCommit,
+        approver: r.approver, issuedAt: r.issuedAt, expiresAt: r.expiresAt,
+        consumed: false, expired: false };
+    }
+  } else {
+    const latest = sc.approvals?.latest?.() ?? null;
+    approval = latest && !latest.consumed && !latest.expired ? latest : null;
+  }
   const deployedCommit = sc.orchestrator?.latestDeployedCommit?.()
     ?? sc.adoption?.deployedCommit ?? null;
   return {
@@ -590,7 +811,8 @@ export function statusReport(sc) {
     // tail + stage, polled while a run executes (#35).
     logTail: sc.orchestrator?.liveLog ? sc.orchestrator.liveLog.snapshot().lines : [],
     logOperationId: sc.orchestrator?.liveLog?.operationId ?? null,
-    approval: sc.approvals?.latest?.() ?? null,
+    approval,
+    helperError: sc.helperError ?? null,
     journal: sc.journalError ? { error: sc.journalError.message } : sc.journal.stats(),
     reconcileReport: sc.reconcileReport,
   };
@@ -653,8 +875,7 @@ export function createHttpServer(sc) {
             operationState: body.operationState,
             dbEvidenceProvider: () => sc.orchestrator.dbEvidence(body.operationId),
           });
-          sc.needsOperator = false;
-          if (sc.orchestrator) sc.orchestrator.needsOperator = false;
+          clearNeedsOperator(sc);
           return send(res, 200, { cleared: true, attestationSeq: result.attestationB.attestationSeq });
         }
         case '/operator/reconcile-terminal-gate': {

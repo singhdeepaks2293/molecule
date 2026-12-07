@@ -1246,13 +1246,49 @@ export function isGatedLoginError(msg) {
 // re-attest the terminal operation on fresh evidence. If HEAD is
 // the already-running candidate there is nothing newer to promote
 // and recovery must surface the gate reasons instead of looping.
-export function gatedRecoveryDecision({ loginError, headCommit, promotedCandidate }) {
+export function gatedRecoveryDecision({ loginError, headCommit, runningCommit = null, promotedCandidate = null }) {
   if (!isGatedLoginError(loginError)) return { action: "error", reason: String(loginError) };
   if (!isCommit(headCommit))
     return { action: "error", reason: `checkout HEAD ${headCommit} is not a full commit; git pull first` };
-  if (headCommit === promotedCandidate)
-    return { action: "error", reason: "login still gated after re-attestation and checkout HEAD is the running candidate; pull a newer main containing the gate fix, then re-run update-run --bootstrap" };
+  // The comparison that decides is HEAD vs the RUNNING commit:
+  // promoting HEAD only helps when it changes the running engine.
+  // (promotedCandidate is the fallback for callers that cannot
+  // report running; after a terminal reconcile running is the
+  // deployed previous release, not the failed candidate.)
+  const running = runningCommit || promotedCandidate;
+  if (!running)
+    return { action: "error", reason: "login still gated after re-attestation and the running commit is unknown; refusing to manual-promote blind" };
+  if (headCommit === running)
+    return { action: "error", reason: "login still gated after re-attestation and checkout HEAD is the running commit; pull a newer main containing the gate fix, then re-run update-run --bootstrap" };
   return { action: "manual-promote", candidateCommit: headCommit };
+}
+// Login polling after a restart (terminal-gate reconcile recreates
+// the app ungated; bootstrap promotion force-recreates it): the
+// first login attempt races container swap and fails transiently
+// (connection refused / fetch failed / proxy 502) or, while the old
+// gated container still answers, gated. Poll those; never poll a
+// credential/permission failure.
+export function isTransientLoginError(msg) {
+  return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|network|HTTP 50[234]/i.test(String(msg));
+}
+export async function loginWithRestartPoll(attempt, {
+  timeoutMs = 120_000, intervalMs = 3_000, restartExpected = false,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = () => Date.now(),
+  onRetry = null,
+} = {}) {
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    try {
+      return await attempt();
+    } catch (e) {
+      const retryable = isTransientLoginError(e.message) ||
+        (restartExpected && isGatedLoginError(e.message));
+      if (!retryable || now() + intervalMs > deadline) throw e;
+      if (onRetry) onRetry(e);
+      await sleep(intervalMs);
+    }
+  }
 }
 // Bootstrap promotion compose args. MUST force-recreate: retagging
 // molecule-web:current does not change the compose config hash, so

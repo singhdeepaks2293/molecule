@@ -217,3 +217,37 @@ test('reconciliation table + recovery by stage', () => {
   assert.equal(recoveryByStage('migrating', { persistedDeadline: 'x' }).deadline, 'x');
   assert.equal(recoveryByStage('building').oldContainer, 'serving');
 });
+
+test('setGate: alreadySet same-op only, beginMaintenance still runs, throw rolls back new gate', async () => {
+  const { gate, evidence } = setup();
+  await gate.setGate({
+    operationId: 'op1', cause: 'maintenance', operationState: 'maintenance',
+    operationTerminal: false, dbOperationEvidence: evidence('maintenance', false),
+  });
+  // Another operation cannot adopt the gate.
+  await assert.rejects(gate.setGate({
+    operationId: 'op2', cause: 'maintenance', operationState: 'maintenance',
+    operationTerminal: false, dbOperationEvidence: evidence('maintenance', false),
+  }), /gate already set for operation op1/);
+  // Same-operation retry still runs beginMaintenance.
+  let began = 0;
+  const again = await gate.setGate({
+    operationId: 'op1', cause: 'maintenance', operationState: 'maintenance',
+    operationTerminal: false, dbOperationEvidence: evidence('maintenance', false),
+    beginMaintenance: async () => { began++; },
+  });
+  assert.equal(again.alreadySet, true);
+  assert.equal(began, 1);
+  assert.equal(gate.gatePresent(), true);
+
+  // beginMaintenance throw after writing a NEW gate rolls it back.
+  const s2 = setup();
+  await assert.rejects(s2.gate.setGate({
+    operationId: 'op1', cause: 'maintenance', operationState: 'maintenance',
+    operationTerminal: false, dbOperationEvidence: s2.evidence('maintenance', false),
+    beginMaintenance: async () => { throw new Error('maintenance refused'); },
+  }), /maintenance refused/);
+  assert.equal(s2.gate.gatePresent(), false, 'new gate file rolled back');
+  const outcome = s2.journal.last((r) => r.kind === 'outcome' && r.action === 'gate-set');
+  assert.equal(outcome.gateRolledBack, true);
+});

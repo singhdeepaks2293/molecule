@@ -566,8 +566,10 @@ export interface UpdaterStatus {
   unavailable?: boolean;
   code?: string;
   reason?: string;
-  /** Deployed commit from the image (MOLECULE_COMMIT), if baked in. */
+  /** Deployed commit: sidecar journal truth when reported, else
+   *  the image-baked MOLECULE_COMMIT fallback. */
   currentCommit?: string | null;
+  deployedCommit?: string | null;
   /** Trusted Ed25519 public-key fingerprint, when adopted. */
   publicKeyFingerprint?: string | null;
   /** D10 Tier 3: permanent flag when provenance is unproven. */
@@ -576,7 +578,14 @@ export interface UpdaterStatus {
   /** Live stage/state while a run is executing, when reported. */
   stage?: string;
   state?: string;
-  operationId?: string;
+  operationId?: string | null;
+  /** Operation the sidecar is executing right now, if any. This
+   *  (not the engine row alone) is what makes the panel "running"
+   *  from acceptance, while the row is still `verifying`. */
+  runningOperationId?: string | null;
+  provisional?: boolean;
+  lastResult?: { operationId?: string; outcome?: string; error?: string } | null;
+  lastExecuteFailure?: { operationId?: string | null; phase?: string | null; error?: string | null } | null;
   gated?: boolean;
   /** Bounded scrubbed live log tail while a run executes (#35). */
   logTail?: string[];
@@ -591,11 +600,17 @@ export interface UpdaterStatus {
  */
 export interface DockerUpdateRunResult {
   accepted: boolean;
+  /** True when a run was already executing before witnessing:
+   *  accepted=true only when it is this same operation; a
+   *  different running operation is a structured 409 conflict
+   *  (code ALREADY_RUNNING, status 409) and nothing was witnessed. */
   alreadyRunning?: boolean;
   unavailable?: boolean;
   code?: string;
+  status?: number;
   reason?: string;
   operationId?: string;
+  runningOperationId?: string | null;
   candidateCommit?: string;
   approval?: UpdaterApproval | null;
   stage?: string;

@@ -73,6 +73,10 @@ export class Retention {
   async verifyRetained() {
     const breaches = [];
     for (const rec of this.retainedImages()) {
+      // Deadline elapsed = deletion-eligible: a missing/drifted
+      // expired image is expected, not a breach (current serving
+      // image excepted: its loss is gated recovery at any age).
+      if (rec.role !== 'current' && this.isEligible(rec)) continue;
       const img = await this.docker.inspectImage(rec.imageId);
       if (!img) {
         const consequence = rec.role === 'historical-retained' ? 'breach-ack-required'
@@ -108,6 +112,21 @@ export class Retention {
     for (const rec of this.retainedImages()) {
       if (!this.isEligible(rec)) continue;
       if (rec.role === 'current') continue; // serving image is never pruned here
+      // Never prune an image an alias still names as current/staged,
+      // whatever the latest retention role says (roles are per-record,
+      // aliases are live pointers).
+      let aliased = false;
+      for (const alias of ['current', 'staged']) {
+        if (await this.docker.imageIdOf(aliasTag(alias)).catch(() => null) === rec.imageId) {
+          aliased = true; break;
+        }
+      }
+      if (aliased) {
+        this.journal.observation('image-prune-skipped-aliased', {
+          operationId, imageId: rec.imageId, role: rec.role,
+        });
+        continue;
+      }
       const intent = this.journal.intent('image-delete', {
         operationId, imageId: rec.imageId, role: rec.role, deadline: rec.deadline,
       });
@@ -122,7 +141,16 @@ export class Retention {
           });
           this.journal.outcome('image-delete', { operationId, intentSeq: intent.seq, imageId: rec.imageId, alreadyAbsent: true });
           deleted.push(rec.imageId);
-        } else throw e;
+        } else {
+          // One undeletable image (e.g. still tagged/referenced)
+          // must not abort pruning of the rest; journal + continue.
+          this.journal.observation('image-delete-failed', {
+            operationId, intentSeq: intent.seq, imageId: rec.imageId, error: e.message,
+          });
+          this.journal.outcome('image-delete', {
+            operationId, intentSeq: intent.seq, imageId: rec.imageId, error: e.message,
+          });
+        }
       }
     }
     return deleted;

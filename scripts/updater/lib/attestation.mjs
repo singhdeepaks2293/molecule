@@ -158,17 +158,66 @@ export class GateManager {
     fsyncDir(this.controlDir);
   }
 
+  readGateFile() {
+    if (!this.gatePresent()) return null;
+    const gate = parseStrictObject(fs.readFileSync(this.gatePath(), 'utf8'), 'update gate');
+    if (gate.format !== 'molecule-update-gate' || gate.version !== 1 ||
+        !(gate.operationId === null || typeof gate.operationId === 'string')) {
+      throw new Error('update gate file malformed; refusing gate transition');
+    }
+    return gate;
+  }
+
   // Two-phase set. beginMaintenance (optional async callback) runs
   // after the gate file is durable, before the outcome/attestation.
+  // alreadySet is same-operation only: a gate naming another
+  // operation is never adopted/hijacked, and a same-operation retry
+  // still runs beginMaintenance (the engine may not have entered
+  // maintenance before the interruption) and re-attests. If
+  // beginMaintenance throws after THIS call wrote the gate file,
+  // the gate file is rolled back (removed + dir fsync, journaled)
+  // so a refused maintenance entry does not strand the deployment
+  // gated; a pre-existing gate is never removed here.
   async setGate({ operationId = null, cause, operationState, operationTerminal = false,
                   dbOperationEvidence, beginMaintenance = null }) {
     const att = this.safeReadAttestation();
-    if (this.gatePresent() && att && att.gateState === 'set') {
-      return { alreadySet: true, attestation: att };
+    if (this.gatePresent()) {
+      const gate = this.readGateFile();
+      if (gate.operationId !== operationId) {
+        throw new Error(`gate already set for operation ${gate.operationId}; refusing setGate for ${operationId}`);
+      }
+      if (att && att.gateState === 'set') {
+        if (att.operationId !== operationId) {
+          throw new Error(`gate attestation names operation ${att.operationId}; refusing setGate for ${operationId}`);
+        }
+        if (!beginMaintenance) return { alreadySet: true, attestation: att };
+        await beginMaintenance();
+        const issued = this.issue({
+          operationId, operationState, operationTerminal, dbOperationEvidence, gateState: 'set',
+        });
+        return { alreadySet: true, attestation: issued };
+      }
+      // Same-operation gate file but attestation not gateState:set:
+      // complete the interrupted set below (gate file already durable).
     }
     const intent = this.journal.intent('gate-set', { operationId, cause, operationState });
-    if (!this.gatePresent()) this.writeGateFile(operationId, cause);
-    if (beginMaintenance) await beginMaintenance();
+    let wroteGate = false;
+    if (!this.gatePresent()) { this.writeGateFile(operationId, cause); wroteGate = true; }
+    if (beginMaintenance) {
+      try {
+        await beginMaintenance();
+      } catch (e) {
+        let gateRolledBack = false;
+        if (wroteGate) {
+          try { this.removeGateFile(); gateRolledBack = true; } catch { /* surfaced below */ }
+        }
+        this.journal.outcome('gate-set', {
+          operationId, intentSeq: intent.seq, cause,
+          error: e.message, gateRolledBack,
+        });
+        throw e;
+      }
+    }
     this.journal.outcome('gate-set', { operationId, intentSeq: intent.seq, cause });
     const issued = this.issue({
       operationId, operationState, operationTerminal, dbOperationEvidence, gateState: 'set',

@@ -319,6 +319,7 @@ function unavailableData(extra = {}) {
     publicKeyFingerprint: null,
     baselineUnverified: false,
     approval: null,
+    runningOperationId: null,
     ...extra,
   };
 }
@@ -357,20 +358,33 @@ async function handleUpdaterStatus(params) {
       }),
     );
   }
+  // Deployed truth is the sidecar's journal-derived commit
+  // (currentCommit/deployedCommit): after a bootstrap/manual
+  // promotion it is NEWER than the image-baked MOLECULE_COMMIT,
+  // which would otherwise display a stale current commit and make
+  // a correct manifest previousCommit look mismatched (live
+  // 2026-12-07). The image commit is only a fallback.
+  const deployedCommit =
+    (typeof res.body.currentCommit === "string" && res.body.currentCommit) ||
+    (typeof res.body.deployedCommit === "string" && res.body.deployedCommit) ||
+    DEPLOYED_COMMIT;
+  const runningOperationId =
+    typeof res.body.runningOperationId === "string" && res.body.runningOperationId
+      ? res.body.runningOperationId
+      : null;
   return apiOk({
     available: true,
     unavailable: false,
-    currentCommit: DEPLOYED_COMMIT,
     publicKeyFingerprint: null,
     baselineUnverified: false,
     approval: null,
     ...res.body,
     // Normalised aliases for the panel (sidecar field names kept too).
     gated: res.body.gated ?? res.body.gatePresent ?? false,
-    operationId: res.body.operationId ?? res.body.runningOperationId ?? null,
-    // The image-baked commit is deployment truth; a sidecar value
-    // only fills in when the image carries none.
-    ...(DEPLOYED_COMMIT ? { currentCommit: DEPLOYED_COMMIT } : {}),
+    runningOperationId,
+    operationId: runningOperationId ?? res.body.operationId ?? null,
+    currentCommit: deployedCommit,
+    deployedCommit,
   });
 }
 
@@ -415,6 +429,61 @@ async function handleUpdateRun(params) {
     );
   }
 
+  // Already-running check BEFORE witnessing a new approval: a
+  // second click / retry while a run executes must never witness
+  // (the operation is no longer `verifying`, so witnessing refuses
+  // and the UI used to loop into re-prepare/re-confirm, live
+  // 2026-12-07 "operation ... already running"). Same operation:
+  // idempotent acceptance, show its live stage. Different
+  // operation: structured 409 conflict naming the running
+  // operation; nothing is witnessed or run.
+  const preStatus = await sidecarCall("GET", "/status");
+  if (!preStatus) {
+    return apiOk({ accepted: false, ...unavailableData(), operationId, candidateCommit });
+  }
+  const runningOperationId =
+    preStatus.status < 400 &&
+    typeof preStatus.body?.runningOperationId === "string" &&
+    preStatus.body.runningOperationId
+      ? preStatus.body.runningOperationId
+      : null;
+  if (runningOperationId) {
+    const stage =
+      typeof preStatus.body?.stage === "string" ? preStatus.body.stage : undefined;
+    const approval =
+      preStatus.body?.approval && typeof preStatus.body.approval === "object"
+        ? preStatus.body.approval
+        : null;
+    if (runningOperationId === operationId) {
+      return apiOk({
+        accepted: true,
+        alreadyRunning: true,
+        code: "ALREADY_RUNNING",
+        operationId,
+        runningOperationId,
+        candidateCommit:
+          approval?.operationId === operationId && typeof approval.candidateCommit === "string"
+            ? approval.candidateCommit
+            : candidateCommit,
+        approval: approval?.operationId === operationId ? approval : null,
+        ...(stage ? { stage, state: stage } : {}),
+      });
+    }
+    return apiOk({
+      accepted: false,
+      alreadyRunning: true,
+      code: "ALREADY_RUNNING",
+      status: 409,
+      operationId,
+      runningOperationId,
+      candidateCommit,
+      reason:
+        `Update operation ${runningOperationId} is already running; ` +
+        "this candidate was not approved or run. Wait for the running update to finish.",
+      ...(stage ? { stage, state: stage } : {}),
+    });
+  }
+
   const approvalRes = await sidecarCall("POST", "/approval", {
     operationId,
     candidateCommit,
@@ -424,15 +493,47 @@ async function handleUpdateRun(params) {
     return apiOk({ accepted: false, ...unavailableData() });
   }
   if (approvalRes.status >= 400) {
+    const reason = sidecarReason(
+      approvalRes.body,
+      "The updater refused the approval; re-confirm the update to try again.",
+    );
+    // Race: the run started between the pre-witness status check
+    // and witnessing, so the operation left `verifying`. Re-check
+    // status once and map to structured already-running instead
+    // of a witness refusal that would trigger re-prepare.
+    const recheck = await sidecarCall("GET", "/status");
+    const racedId =
+      typeof recheck?.body?.runningOperationId === "string" && recheck.body.runningOperationId
+        ? recheck.body.runningOperationId
+        : null;
+    if (racedId === operationId) {
+      return apiOk({
+        accepted: true,
+        alreadyRunning: true,
+        code: "ALREADY_RUNNING",
+        operationId,
+        runningOperationId: operationId,
+        candidateCommit,
+      });
+    }
+    if (racedId) {
+      return apiOk({
+        accepted: false,
+        alreadyRunning: true,
+        code: "ALREADY_RUNNING",
+        status: 409,
+        operationId,
+        runningOperationId: racedId,
+        candidateCommit,
+        reason: `Update operation ${racedId} is already running; this candidate was not approved or run.`,
+      });
+    }
     return apiOk({
       accepted: false,
       unavailable: approvalRes.status >= 500,
       code:
         typeof approvalRes.body?.code === "string" ? approvalRes.body.code : "APPROVAL_REFUSED",
-      reason: sidecarReason(
-        approvalRes.body,
-        "The updater refused the approval; re-confirm the update to try again.",
-      ),
+      reason,
       operationId,
       candidateCommit,
     });
@@ -456,11 +557,43 @@ async function handleUpdateRun(params) {
     });
   }
   if (runRes.status >= 400) {
+    const reason = sidecarReason(runRes.body, "The updater refused the run request.");
+    // Race: another run started between the pre-witness status
+    // check and /run. Map it to the same structured conflict so
+    // the UI adopts the running operation instead of re-confirming.
+    const racedRunningId =
+      typeof runRes.body?.runningOperationId === "string" && runRes.body.runningOperationId
+        ? runRes.body.runningOperationId
+        : /operation (\S+) already running/.exec(reason)?.[1] ?? null;
+    if (racedRunningId || /already running/i.test(reason)) {
+      if (racedRunningId === operationId) {
+        return apiOk({
+          accepted: true,
+          alreadyRunning: true,
+          code: "ALREADY_RUNNING",
+          operationId,
+          runningOperationId: operationId,
+          candidateCommit,
+          approval,
+        });
+      }
+      return apiOk({
+        accepted: false,
+        alreadyRunning: true,
+        code: "ALREADY_RUNNING",
+        status: 409,
+        operationId,
+        runningOperationId: racedRunningId,
+        candidateCommit,
+        approval,
+        reason,
+      });
+    }
     return apiOk({
       accepted: false,
       unavailable: runRes.status >= 500,
       code: typeof runRes.body?.code === "string" ? runRes.body.code : "RUN_REFUSED",
-      reason: sidecarReason(runRes.body, "The updater refused the run request."),
+      reason,
       approval,
       operationId,
       candidateCommit,
@@ -470,6 +603,7 @@ async function handleUpdateRun(params) {
   return apiOk({
     accepted: run.accepted !== false,
     alreadyRunning: run.alreadyRunning === true,
+    runningOperationId: operationId,
     operationId,
     candidateCommit,
     approval,
