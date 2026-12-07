@@ -938,3 +938,30 @@ test('backup verify: hash + integrity + schema + fsync durability record', async
     verifyBackupFile(file, { sqliteBin: 'sqlite3', expectedHash: 'f'.repeat(64) }),
     /backup hash .* != journaled/);
 });
+
+test('acceptRun claim failure terminalizes instead of stranding building row', async () => {
+  const s = setup();
+  await approve(s);
+  s.approvals.consume = () => { throw new Error('consume boom'); };
+  await assert.rejects(s.orchestrator.acceptRun('op1'), /consume boom/);
+  assert.equal(s.engine.state, 'failed');
+  assert.equal(s.orchestrator.runningOperationId, null);
+  assert.ok(s.journal.records.some((r) => r.kind === 'terminal' && r.outcome === 'failed'));
+});
+
+test('promotion record failure after final health: recovery, never rollback healthy candidate', async () => {
+  const s = setup();
+  await approve(s);
+  const orig = s.engine.recordOutcome.bind(s.engine);
+  s.engine.recordOutcome = async (opId, outcome, ...rest) => {
+    if (outcome === 'promoted') throw new Error('record promoted boom');
+    return orig(opId, outcome, ...rest);
+  };
+  await s.orchestrator.acceptRun('op1', { wait: true });
+  assert.equal(s.orchestrator.lastResult.outcome, 'recovery');
+  assert.match(s.orchestrator.lastResult.error, /promotion health passed/);
+  assert.equal(s.orchestrator.needsOperator, true);
+  // Env still points at healthy candidate; no backup restore ran.
+  assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_IMAGE, commitTag(CANDIDATE));
+  assert.ok(!s.docker.helperRuns.some((r) => r.cmd.join(' ').includes('restore.mjs')));
+});

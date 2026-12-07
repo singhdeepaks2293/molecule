@@ -254,6 +254,13 @@ export async function reconcileOnStartup(sc) {
     report.steps.push({ step: 'dangling-intents', count: dangling.length,
       actions: dangling.map((d) => ({ seq: d.seq, action: d.action, operationId: d.operationId })) });
     for (const d of dangling) {
+      // Observe each dangling intent once: re-observing on every
+      // startup grows the journal unboundedly across restarts and
+      // the observation itself resolves nothing.
+      const alreadyObserved = (sc.journal.records || []).some((r) =>
+        r.kind === 'observation' && r.action === 'dangling-intent-observed' &&
+        r.intentSeq === d.seq);
+      if (alreadyObserved) continue;
       sc.journal.observation('dangling-intent-observed', {
         operationId: d.operationId, intentSeq: d.seq, action: d.action,
         note: 'reconcile by inspection; not assumed done or not done',
@@ -1060,7 +1067,22 @@ export async function main(env = process.env) {
   const sc = buildSidecar(cfg);
   await ensureHelperImage(sc).catch((e) =>
     console.error(JSON.stringify({ msg: 'helper image load failed', error: e.message })));
-  const report = await reconcileOnStartup(sc);
+  // A reconcile throw must not crash-loop the sidecar (Docker
+  // restart policy would hide /status and every operator endpoint
+  // exactly when they are needed). Serve HTTP with needsOperator
+  // set: acceptRun refuses (reconciled stays false), operator
+  // endpoints remain reachable for recovery.
+  let report;
+  try {
+    report = await reconcileOnStartup(sc);
+  } catch (e) {
+    sc.needsOperator = true;
+    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+    report = { at: nowISO(), needsOperator: true,
+      steps: [{ step: 'reconcile', ok: false, error: e.message }] };
+    sc.reconcileReport = report;
+    console.error(JSON.stringify({ msg: 'updater reconciliation failed; serving operator endpoints', error: e.message }));
+  }
   console.log(JSON.stringify({ msg: 'updater reconciliation', needsOperator: sc.needsOperator, report }));
   const server = createHttpServer(sc);
   await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));

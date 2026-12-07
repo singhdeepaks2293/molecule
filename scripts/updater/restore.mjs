@@ -34,7 +34,7 @@ function fsyncDir(dir) {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function sqliteSchemaVersion(file) {
-  const uri = `file:${file}?mode=ro`;
+  const uri = `file:${file.split('/').map(encodeURIComponent).join('/')}?mode=ro`;
   const r = spawnSync('sqlite3', ['-readonly', uri,
     'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'],
     { encoding: 'utf8', timeout: 30000 });
@@ -42,7 +42,7 @@ function sqliteSchemaVersion(file) {
   return Number(r.stdout.trim());
 }
 function sqliteCheck(file, expectedSchemaVersion = null) {
-  const uri = `file:${file}?mode=ro`;
+  const uri = `file:${file.split('/').map(encodeURIComponent).join('/')}?mode=ro`;
   for (const pragma of ['PRAGMA integrity_check;', 'PRAGMA foreign_key_check;']) {
     const r = spawnSync('sqlite3', ['-readonly', uri, pragma], { encoding: 'utf8', timeout: 120000 });
     const ok = pragma.includes('integrity') ? r.stdout.trim() === 'ok' : r.stdout.trim() === '';
@@ -59,6 +59,17 @@ function sqliteCheck(file, expectedSchemaVersion = null) {
 export function restoreDb({ backup, dataDir, expectedSha256, expectedSchemaVersion = null, ownerUid = null, ownerGid = null }) {
   if (!expectedSha256 || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
     throw new Error('expected backup sha256 required; refusing unverified restore');
+  }
+  // Refuse symlink/traversal backups: the helper mounts /backups RO,
+  // but a planted symlink must not redirect restore to another file
+  // whose hash an attacker also controls via expected-sha256.
+  const lst = fs.lstatSync(backup);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`backup ${backup} is not a regular file (symlink/non-file refused); live DB untouched`);
+  }
+  if (!/^backup-[A-Za-z0-9][A-Za-z0-9._-]*\.db$/.test(path.basename(backup)) ||
+      path.basename(backup).includes('..')) {
+    throw new Error(`refusing unsafe backup name ${path.basename(backup)}; live DB untouched`);
   }
   const backupHash = sha256File(backup);
   if (backupHash !== expectedSha256) {

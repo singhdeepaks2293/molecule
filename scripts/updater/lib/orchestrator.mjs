@@ -10,7 +10,7 @@ import { buildSnapshot, checkDrift, composeFilesReferenceManagedVar, openSnapsho
 import { updateEnvCas, parseManaged, unmanagedHash } from './envfile.mjs';
 import { freshCloneAndVerify, deployedCommitFromRecords } from './provenance.mjs';
 import { commitTag, aliasTag, IMAGE_REPO } from './retention.mjs';
-import { verifyBackupFile } from './backup.mjs';
+import { verifyBackupFile, safeBackupPath, assertRegularBackupFile } from './backup.mjs';
 import { envFilePath, snapshotFile } from './config.mjs';
 import { isTerminal } from './attestation.mjs';
 import { statusLive, parseExpectedStateMismatch } from './engine-rpc.mjs';
@@ -248,14 +248,42 @@ export class UpdateOrchestrator {
         throw new Error('approval manifestHash does not match operation manifest; refusing run — approve again');
       }
       // Claim building before provenance/execute; consume only after.
+      // Any failure after the claim attempt (stage transition landed
+      // but consume/journal threw, or vice versa) must terminalize
+      // the operation: a fresh nonterminal 'building' row with no
+      // executor strands sign-in (attestation/latest mismatch) and
+      // blocks every later prepare until it goes stale.
       this.opState = 'verifying';
-      await this.setStage(operationId, 'building');
-      op.state = 'building';
-      this.approvals.consume(approval);
-      this.journal.append('run-accepted', {
-        operationId, candidateCommit: op.candidateCommit,
-        approver: approval.approver, approvalId: approval.approvalId,
-      });
+      try {
+        await this.setStage(operationId, 'building');
+        op.state = 'building';
+        this.approvals.consume(approval);
+        this.journal.append('run-accepted', {
+          operationId, candidateCommit: op.candidateCommit,
+          approver: approval.approver, approvalId: approval.approvalId,
+        });
+      } catch (claimErr) {
+        let recorded = false;
+        for (const expected of ['building', 'verifying']) {
+          try {
+            await this.engine.recordOutcome(operationId, 'failed', expected,
+              `acceptance claim failed: ${claimErr.message}`);
+            recorded = true; break;
+          } catch { /* try next expected state */ }
+        }
+        if (recorded) {
+          this.opState = 'failed';
+          this.journal.append('terminal', { operationId, outcome: 'failed',
+            reason: `acceptance claim failed: ${claimErr.message}` });
+        } else {
+          this.needsOperator = true;
+          this.journal.observation('accept-claim-stranded', {
+            operationId, error: claimErr.message,
+            note: 'claim may have landed but outcome could not be recorded; operator reconcile required',
+          });
+        }
+        throw claimErr;
+      }
       this.liveLog.begin(operationId);
       this.liveLog.push(`update accepted for candidate ${op.candidateCommit}`);
       executeStarted = true;
@@ -650,6 +678,24 @@ export class UpdateOrchestrator {
     }
   }
 
+  // Previous-release env ref for rollback/recovery: restore the
+  // pre-update MOLECULE_IMAGE snapshot ONLY if it still resolves to
+  // the exact deployed image ID; a stale snapshot (tag moved since)
+  // must never restart a different image — fall back to the commit
+  // tag, which tagDeployedForRollback binds to the exact ID.
+  async previousImageRef(deployed, envSnapshotImage = null) {
+    if (envSnapshotImage && envSnapshotImage !== commitTag(deployed.commit)) {
+      const resolved = await this.docker.imageIdOf(envSnapshotImage).catch(() => null);
+      if (resolved === deployed.imageId) return envSnapshotImage;
+      this.journal.observation('env-snapshot-stale', {
+        snapshotImage: envSnapshotImage, resolvedImageId: resolved,
+        deployedImageId: deployed.imageId,
+        note: 'snapshot ref no longer resolves to deployed image; using exact commit tag',
+      });
+    }
+    return commitTag(deployed.commit);
+  }
+
   async execute(operationId, op, approval) {
     const cfg = this.cfg;
     const candidateCommit = op.candidateCommit;
@@ -664,6 +710,8 @@ export class UpdateOrchestrator {
     let envSetCandidate = false;
     let gateObservedUnset = false;
     let lastHealth = null;
+    let envSnapshotImage = null;
+    let finalHealthPassed = false;
     try {
       // ---- Step 1: provenance + snapshot/drift -------------------
       const appContainer = await this.docker.findAppContainer(cfg.projectName, cfg.service);
@@ -682,6 +730,9 @@ export class UpdateOrchestrator {
       // discover a missing helper with the old container stopped).
       await this.verifyHelperImage(operationId);
       const envBaseline = this.verifyEnvReadable(operationId);
+      envSnapshotImage = parseManaged(
+        fs.existsSync(envFilePath(cfg)) ? fs.readFileSync(envFilePath(cfg), 'utf8') : '',
+      ).MOLECULE_IMAGE || null;
       this.ensureBackupsWritable(operationId);
 
       const rendered = await this.act('compose-config-render', operationId, {},
@@ -992,7 +1043,7 @@ export class UpdateOrchestrator {
         return await this.rollback({
           operationId, op, deployed, candidateImageId, backup,
           lastHealth, gateObservedUnset: health.gateObservedUnset,
-          reason: schemaFailure || health.reason,
+          reason: schemaFailure || health.reason, envSnapshotImage,
         });
       }
 
@@ -1021,9 +1072,10 @@ export class UpdateOrchestrator {
         return await this.rollback({
           operationId, op, deployed, candidateImageId, backup,
           lastHealth, gateObservedUnset: finalHealth.gateObservedUnset,
-          reason: `post-recreate health failed: ${finalSchemaFailure || finalHealth.reason}`,
+          reason: `post-recreate health failed: ${finalSchemaFailure || finalHealth.reason}`, envSnapshotImage,
         });
       }
+      finalHealthPassed = true;
       await this.engine.recordOutcome(operationId, 'promoted', this.opState);
       this.opState = 'promoted';
       this.journal.append('terminal', {
@@ -1122,11 +1174,22 @@ export class UpdateOrchestrator {
         return { operationId, outcome: terminal.outcome, reason: terminal.reason || e.message,
           error: e.message, gatePresent: this.gate.gatePresent() };
       }
+      if (phase === 'promotion' && finalHealthPassed) {
+        // Candidate is healthy and ungated-env recreated; a failure
+        // recording/clearing promotion is operator recovery, never a
+        // rollback that restores the backup over a healthy release.
+        this.needsOperator = true;
+        this.journal.observation('promotion-record-failed', {
+          operationId, phase, error: e.message,
+        });
+        return { operationId, outcome: 'recovery', phase,
+          error: `promotion health passed but recording failed: ${e.message}` };
+      }
       if (candidateStarted && backup) {
         try {
           return await this.rollback({
             operationId, op, deployed, candidateImageId, backup,
-            lastHealth, gateObservedUnset, reason: e.message,
+            lastHealth, gateObservedUnset, reason: e.message, envSnapshotImage,
           });
         } catch (rbErr) {
           this.needsOperator = true;
@@ -1157,9 +1220,10 @@ export class UpdateOrchestrator {
           // up: env may point at the candidate (envSetCandidate) and
           // a bare up would restart the candidate, not previous.
           await this.tagDeployedForRollback(operationId, deployed);
+          const recoveryImageRef = await this.previousImageRef(deployed, envSnapshotImage);
           const recoveryEnvWrite = await this.act('env-set-previous-recovery', operationId, {}, async () =>
             updateEnvCas(envFilePath(cfg), {
-              MOLECULE_IMAGE: commitTag(deployed.commit), MOLECULE_START_MAINTENANCE: '1',
+              MOLECULE_IMAGE: recoveryImageRef, MOLECULE_START_MAINTENANCE: '1',
             }, { journal: this.journal, operationId }));
           this.assertEnvContentHash(operationId, recoveryEnvWrite?.contentHash, 'previous-recovery');
           await this.act('compose-up-previous-recovery', operationId, {},
@@ -1190,9 +1254,20 @@ export class UpdateOrchestrator {
         const ungatedRestart = await this.ungatedRestartPrevious(operationId, deployed);
         return { operationId, outcome: 'failed', error: e.message, phase, ungatedRestart };
       }
-      await this.engine.recordOutcome(operationId, 'failed', this.opState, e.message).catch(() => {});
+      const recorded = await this.engine.recordOutcome(
+        operationId, 'failed', this.opState, e.message).then(() => true).catch(() => false);
       this.journal.append('terminal', { operationId, outcome: 'failed', reason: e.message, phase });
-      return { operationId, outcome: 'failed', error: e.message, phase };
+      if (!recorded) {
+        // Journal terminal but DB row still nonterminal: attestation
+        // will lag latest and strand sign-in unless operator/startup
+        // reconciliation heals it — surface, never report clean failed.
+        this.needsOperator = true;
+        this.journal.observation('outcome-record-failed', {
+          operationId, phase, error: e.message, opState: this.opState,
+        });
+      }
+      return { operationId, outcome: 'failed', error: e.message, phase,
+        ...(recorded ? {} : { outcomeRecorded: false }) };
     }
   }
 
@@ -1300,7 +1375,7 @@ export class UpdateOrchestrator {
   }
 
   // ---- Step 11: rollback ------------------------------------------
-  async rollback({ operationId, op, deployed, candidateImageId, backup, lastHealth, gateObservedUnset, reason }) {
+  async rollback({ operationId, op, deployed, candidateImageId, backup, lastHealth, gateObservedUnset, reason, envSnapshotImage = null }) {
     const cfg = this.cfg;
     const manifest = op.manifest;
     this.liveLog.setStage('rolling_back');
@@ -1420,9 +1495,10 @@ export class UpdateOrchestrator {
       // Tag exact deployed image under its commit tag first (adopted
       // images may lack it), then env points at a resolvable ref.
       await this.tagDeployedForRollback(operationId, deployed);
+      const previousImageRef = await this.previousImageRef(deployed, envSnapshotImage);
       const previousEnvWrite = await this.act('env-set-previous', operationId, {}, async () =>
         updateEnvCas(envFilePath(cfg), {
-          MOLECULE_IMAGE: commitTag(deployed.commit), MOLECULE_START_MAINTENANCE: '1',
+          MOLECULE_IMAGE: previousImageRef, MOLECULE_START_MAINTENANCE: '1',
         }, { journal: this.journal, operationId }));
       this.assertEnvContentHash(operationId, previousEnvWrite?.contentHash, 'previous');
       const previousUpStartedAt = this.clock();
@@ -1587,8 +1663,17 @@ export class UpdateOrchestrator {
     // promotion (D5/D7): remove backups of earlier operations.
     const priors = this.journal.find((r) => r.kind === 'backup-verified' && r.operationId !== operationId);
     for (const p of priors) {
-      const file = path.join(this.cfg.backupsDir, p.backupName);
-      if (!fs.existsSync(file)) continue;
+      let file;
+      try {
+        file = safeBackupPath(this.cfg.backupsDir, p.backupName);
+        assertRegularBackupFile(file);
+      } catch (e) {
+        if (e.code === 'ENOENT') continue;
+        this.journal.observation('backup-delete-refused-unsafe', {
+          operationId, backupName: p.backupName, error: e.message,
+        });
+        continue;
+      }
       await this.act('backup-delete-prior', operationId, { backupName: p.backupName }, async () => {
         fs.unlinkSync(file);
         return { deleted: p.backupName };

@@ -10,13 +10,35 @@ import { fsyncDir } from './canonical.mjs';
 import { runArgv } from './compose.mjs';
 import { sha256File } from './canonical.mjs';
 
+export const BACKUP_NAME_RE = /^backup-[A-Za-z0-9][A-Za-z0-9._-]*\.db$/;
+// Journal-supplied backup names are never trusted as paths: a
+// traversal name or a symlink planted in the backups volume must
+// not redirect verify/delete/restore outside the backups dir.
+export function safeBackupPath(backupsDir, backupName) {
+  if (typeof backupName !== 'string' || !BACKUP_NAME_RE.test(backupName) ||
+      backupName.includes('..')) {
+    throw new Error(`refusing unsafe backup name ${JSON.stringify(backupName)}`);
+  }
+  const dir = path.resolve(backupsDir);
+  const file = path.resolve(dir, backupName);
+  if (path.dirname(file) !== dir) throw new Error(`backup path escapes backups dir: ${backupName}`);
+  return file;
+}
+export function assertRegularBackupFile(file) {
+  const stat = fs.lstatSync(file);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`backup ${file} is not a regular file (symlink/non-file refused)`);
+  }
+  return stat;
+}
+
 export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = runArgv, expectedHash = null } = {}) {
-  const stat = fs.statSync(file);
+  const stat = assertRegularBackupFile(file);
   const hash = sha256File(file);
   if (expectedHash && hash !== expectedHash) {
     throw new Error(`backup hash ${hash} != journaled ${expectedHash}`);
   }
-  const uri = `file:${file}?mode=ro`;
+  const uri = `file:${file.split('/').map(encodeURIComponent).join('/')}?mode=ro`;
   const integrity = await runner([sqliteBin, '-readonly', uri, 'PRAGMA integrity_check;'],
     { timeoutMs: 120000 });
   if (integrity.code !== 0 || integrity.stdout.trim() !== 'ok') {

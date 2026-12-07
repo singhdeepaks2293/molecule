@@ -34,8 +34,15 @@ export class Retention {
   // Journal intent/outcome around every tag move; idempotent.
   async moveAlias(alias, imageId, operationId = null) {
     const intent = this.journal.intent('alias-move', { operationId, alias, imageId, ref: aliasTag(alias) });
-    await this.docker.tagImage(imageId, IMAGE_REPO, alias);
-    await this.docker.verifyTagResolvesTo(aliasTag(alias), imageId);
+    try {
+      await this.docker.tagImage(imageId, IMAGE_REPO, alias);
+      await this.docker.verifyTagResolvesTo(aliasTag(alias), imageId);
+    } catch (e) {
+      // Resolve the intent: a dangling alias-move is indistinguishable
+      // from a crash mid-move at startup reconciliation.
+      this.journal.outcome('alias-move', { operationId, intentSeq: intent.seq, alias, imageId, error: e.message });
+      throw e;
+    }
     this.journal.outcome('alias-move', { operationId, intentSeq: intent.seq, alias, imageId });
   }
 
@@ -44,7 +51,14 @@ export class Retention {
     const intent = this.journal.intent('retention-record', {
       operationId, imageId, role, deadline: deadlineISO, retentionTag: tag,
     });
-    await this.docker.tagImage(imageId, IMAGE_REPO, tag.split(':')[1]);
+    try {
+      await this.docker.tagImage(imageId, IMAGE_REPO, tag.split(':')[1]);
+    } catch (e) {
+      this.journal.outcome('retention-record', {
+        operationId, intentSeq: intent.seq, imageId, role, error: e.message,
+      });
+      throw e;
+    }
     this.journal.append('retention', {
       operationId, intentSeq: intent.seq, imageId, role,
       deadline: deadlineISO, retentionTag: tag,
@@ -54,9 +68,25 @@ export class Retention {
   // Latest retention record per image ID.
   retainedImages() {
     const byId = new Map();
+    const resolvedIntents = new Set();
+    for (const r of this.journal.records) {
+      if ((r.kind === 'outcome' || r.kind === 'observation' || r.kind === 'retention') &&
+          r.intentSeq != null) resolvedIntents.add(r.intentSeq);
+    }
     for (const r of this.journal.records) {
       if (r.kind === 'retention') byId.set(r.imageId, r);
-      if (r.kind === 'outcome' && r.action === 'image-delete') byId.delete(r.imageId);
+      // A dangling retention-record intent (crash after intent/tag,
+      // before the retention record) still protects the image: the
+      // intent carries role+deadline, so synthesize the record
+      // rather than leaving the image unprotected/unverified.
+      if (r.kind === 'intent' && r.action === 'retention-record' &&
+          !resolvedIntents.has(r.seq) && r.imageId && !byId.has(r.imageId)) {
+        byId.set(r.imageId, { ...r, kind: 'retention', danglingIntentSeq: r.seq });
+      }
+      // Only a successful (or already-absent) delete drops the
+      // record; an error outcome must stay eligible for retry and
+      // visible to verifyRetained, not silently forgotten.
+      if (r.kind === 'outcome' && r.action === 'image-delete' && !r.error) byId.delete(r.imageId);
     }
     return [...byId.values()];
   }
