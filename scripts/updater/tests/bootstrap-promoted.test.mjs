@@ -135,6 +135,60 @@ test('bootstrapPromoted gate-absent terminal failed/rolled_back re-attests deplo
   assert.ok(!disagree.calls.some((c) => c[0] === 'issue'));
 });
 
+test('bootstrapPromoted supersedes stale verifying duplicate, re-attests deployed', async () => {
+  // Live #35 2026-12-07: latest op verifying (duplicate prepare
+  // after conclusive failed op), gate absent inconsistent,
+  // recovery refused "reattestOnly requires a promoted operation".
+  const { sc, calls } = fakeSc({ runningCommit: 'prev123', state: 'verifying',
+    deployedCommit: 'prev123',
+    journalRecords: [{ kind: 'terminal', operationId: 'opPrev', outcome: 'failed', reason: 'backup collision' }] });
+  const res = await bootstrapPromoted(sc, { acknowledge: true, reattestOnly: true });
+  assert.equal(res.promoted, false);
+  assert.equal(res.reattestedTerminalDeployed, true);
+  assert.equal(res.operationState, 'cancelled');
+  assert.equal(res.supersededStaleOperation.state, 'verifying');
+  assert.equal(res.supersededStaleOperation.priorTerminalOperationId, 'opPrev');
+  assert.equal(res.supersededStaleOperation.priorTerminalOutcome, 'failed');
+  assert.ok(calls.some((c) => c[0] === 'recordOutcome' && c[1] === 'op1' &&
+    c[2] === 'cancelled' && c[3] === 'verifying'));
+  const term = calls.find((c) => c[0] === 'journal' && c[1] === 'terminal')[2];
+  assert.equal(term.via, 'operator-supersede-stale');
+  const issue = calls.find((c) => c[0] === 'issue')[1];
+  assert.equal(issue.operationId, 'op1');
+  assert.equal(issue.operationState, 'cancelled');
+  assert.equal(issue.gateState, 'absent');
+  assert.equal(res.engineGate.decision, 'normal');
+  // No conclusive prior terminal: still refuses, nothing recorded.
+  const noPrev = fakeSc({ runningCommit: 'prev123', state: 'verifying', deployedCommit: 'prev123' });
+  await assert.rejects(
+    bootstrapPromoted(noPrev.sc, { acknowledge: true, reattestOnly: true }),
+    /no conclusive prior terminal/);
+  assert.ok(!noPrev.calls.some((c) => c[0] === 'recordOutcome' || c[0] === 'issue'));
+  // Journal shows the verifying op executed: refuse supersede.
+  const ran = fakeSc({ runningCommit: 'prev123', state: 'verifying', deployedCommit: 'prev123',
+    journalRecords: [
+      { kind: 'terminal', operationId: 'opPrev', outcome: 'failed' },
+      { kind: 'run-accepted', operationId: 'op1' },
+    ] });
+  await assert.rejects(
+    bootstrapPromoted(ran.sc, { acknowledge: true, reattestOnly: true }),
+    /journal shows it executed/);
+  assert.ok(!ran.calls.some((c) => c[0] === 'recordOutcome' || c[0] === 'issue'));
+  // Running is not deployed truth: refuse.
+  const wrong = fakeSc({ runningCommit: 'other999', state: 'verifying', deployedCommit: 'prev123',
+    journalRecords: [{ kind: 'terminal', operationId: 'opPrev', outcome: 'failed' }] });
+  await assert.rejects(
+    bootstrapPromoted(wrong.sc, { acknowledge: true, reattestOnly: true }),
+    /!= deployed prev123/);
+  // Run in flight: refuse before anything.
+  const busy = fakeSc({ runningCommit: 'prev123', state: 'verifying', deployedCommit: 'prev123',
+    journalRecords: [{ kind: 'terminal', operationId: 'opPrev', outcome: 'failed' }] });
+  busy.sc.orchestrator.runningOperationId = 'op1';
+  await assert.rejects(
+    bootstrapPromoted(busy.sc, { acknowledge: true, reattestOnly: true }),
+    /still running/);
+});
+
 test('bootstrapPromoted requires acknowledgement', async () => {
   const { sc } = fakeSc();
   await assert.rejects(bootstrapPromoted(sc, {}), /acknowledgement/);

@@ -590,6 +590,49 @@ export async function bootstrapPromoted(sc, body = {}) {
   const candidateCommit = op.candidateCommit || null;
   const runningCommit = status.deployment?.commit || null;
   if (!runningCommit) throw new Error('no running deployment commit in signed status; refusing');
+  // Stale duplicate prepare (live #35 2026-12-07): latest op is
+  // pre-building 'verifying' (a duplicate check/prepare after the
+  // conclusive failed op), gate absent but attestation binds the
+  // older terminal op -> gated-inconsistent, and reattestOnly
+  // dead-ended on "requires a promoted operation". Operator
+  // recovery supersedes the stale op — evidence-bound, never a
+  // blind cancel: no run in flight (guarded above), journal's
+  // latest terminal is conclusive for a DIFFERENT operation, the
+  // stale op never executed (no run-accepted / approval-consumed /
+  // intent / terminal journal record), and the running release is
+  // exactly the deployed truth (candidate never deployed). Then
+  // fall through to the terminal re-attest-deployed branch.
+  let supersededStaleOperation = null;
+  if (body.reattestOnly && ['requested', 'fetching', 'verifying'].includes(op.state)) {
+    const records = sc.journal.records || [];
+    const prevTerminal = [...records].reverse().find((r) => r.kind === 'terminal') || null;
+    const executed = records.some((r) => r.operationId === op.operationId &&
+      ['run-accepted', 'approval-consumed', 'intent', 'terminal'].includes(r.kind));
+    const deployedCommit = sc.orchestrator.latestDeployedCommit?.()
+      ?? sc.adoption?.deployedCommit ?? null;
+    if (!prevTerminal || prevTerminal.operationId === op.operationId ||
+        !['promoted', 'rolled_back', 'failed', 'cancelled'].includes(prevTerminal.outcome))
+      throw new Error(`reattestOnly requires a promoted operation; operation is ${op.state} and journal has no conclusive prior terminal to supersede it against; refusing`);
+    if (executed)
+      throw new Error(`operation ${op.operationId} is ${op.state} but journal shows it executed; refusing to supersede`);
+    if (!deployedCommit || runningCommit !== deployedCommit || runningCommit === candidateCommit)
+      throw new Error(`running deployment commit ${runningCommit} != deployed ${deployedCommit} for stale ${op.state}; refusing to supersede`);
+    if (body.candidateCommit && body.candidateCommit !== candidateCommit)
+      throw new Error(`candidate mismatch: operation candidate ${candidateCommit} != ${body.candidateCommit}; refusing to supersede`);
+    const staleState = op.state;
+    const reason = `superseded stale ${staleState} operation by operator recovery; prior journal terminal ${prevTerminal.outcome} (${prevTerminal.operationId}), deployed ${deployedCommit} still running`;
+    await sc.engine.recordOutcome(op.operationId, 'cancelled', staleState, reason);
+    sc.journal.append('terminal', {
+      operationId: op.operationId, outcome: 'cancelled', candidateCommit,
+      via: 'operator-supersede-stale', reason,
+      priorTerminalOperationId: prevTerminal.operationId,
+      priorTerminalOutcome: prevTerminal.outcome,
+    });
+    supersededStaleOperation = { operationId: op.operationId, state: staleState,
+      priorTerminalOperationId: prevTerminal.operationId,
+      priorTerminalOutcome: prevTerminal.outcome };
+    op.state = 'cancelled';
+  }
   // Gate-absent terminal failed/rolled_back/cancelled/recovery
   // (live #35 2026-12-07 op 0d2bbee1 candidate 047175b, running
   // 7b384d2): the gate was already cleared, but the attestation
@@ -629,6 +672,7 @@ export async function bootstrapPromoted(sc, body = {}) {
       operationId: op.operationId, operationState: op.state,
       candidateCommit, runningCommit, deployedCommit,
       reason: journalTerminal?.reason ?? null,
+      supersededStaleOperation,
     });
     let repoAdvance = null;
     if (sc.orchestrator.advanceRepoVolume)
@@ -646,7 +690,7 @@ export async function bootstrapPromoted(sc, body = {}) {
         gatePresent: gate.gatePresent, reasons: gate.reasons };
     } catch { /* diagnostic only; attestation already issued */ }
     return { promoted: false, cleared: true, reconciledTerminalGate: true,
-      reattestedTerminalDeployed: true, manualPromoted,
+      reattestedTerminalDeployed: true, manualPromoted, supersededStaleOperation,
       operationId: op.operationId, operationState: op.state,
       candidateCommit, runningCommit, deployedCommit,
       reason: journalTerminal?.reason ?? null,
