@@ -9,7 +9,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { isAbsolute, parse, sep } from "node:path";
+import { isAbsolute, join, parse, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Constants (plan D1 mount inventory, D2 identity model)
@@ -316,14 +316,105 @@ export function canonicalPathCheck(path, lstat = lstatSync) {
   return { ok: problems.length === 0, path, problems };
 }
 
-/** Compare host-rendered vs sidecar-rendered `docker compose config`. */
+export const COMPOSE_BASE_FILE = "docker-compose.web.yml";
+export const COMPOSE_OVERRIDE_FILE = "docker-compose.override.yml";
+
+/**
+ * The exact -f list every compose invocation must use. Passing an
+ * explicit `-f docker-compose.web.yml` disables Compose's automatic
+ * override loading, so an operator docker-compose.override.yml (e.g.
+ * the 7689 port publish) would silently vanish from renders,
+ * recreates and updates unless it is listed explicitly after the
+ * base file. `exists` is injectable for tests.
+ */
+export function composeFileList(projectDir, { composeFile = null, exists = null } = {}) {
+  const check = exists ?? ((p) => { try { lstatSync(p); return true; } catch { return false; } });
+  const files = [composeFile ?? join(projectDir, COMPOSE_BASE_FILE)];
+  const override = join(projectDir, COMPOSE_OVERRIDE_FILE);
+  if (override !== files[0] && check(override)) files.push(override);
+  return files;
+}
+
+/**
+ * Environment variables that must never leak from the operator's
+ * shell into a compose render/recreate: they are build-time or
+ * .env-managed values. A shell-exported DOCKER_CLI_SHA256 /
+ * COMPOSE_CLI_SHA256 (exported for the sidecar build) or an empty
+ * MOLECULE_COMMIT otherwise renders differently host vs sidecar and
+ * breaks the mirror proof — and on recreate would silently win over
+ * the project .env. The sidecar one-off gets no shell env at all;
+ * the host render gets process.env minus these, so both sides read
+ * the same project .env.
+ */
+export const COMPOSE_ENV_SCRUB = Object.freeze([
+  "DOCKER_CLI_SHA256", "COMPOSE_CLI_SHA256", "MOLECULE_COMMIT",
+  "MOLECULE_IMAGE", "MOLECULE_PROJECT_DIR", "MOLECULE_SENTINEL_DIR",
+  "MOLECULE_HELPER_IMAGE_ID", "MOLECULE_COMPOSE_FILES",
+  "DOCKER_SOCKET_GID", "MOLECULE_START_MAINTENANCE",
+]);
+
+export function scrubComposeEnv(env) {
+  const out = { ...env };
+  for (const k of COMPOSE_ENV_SCRUB) delete out[k];
+  return out;
+}
+
+/**
+ * Semantic canonicalization of `docker compose config --format json`
+ * output. Host Compose (v5.x) and the pinned sidecar Compose (v2.32)
+ * render the same project with different key order, `bind: {}` vs
+ * `bind: {create_host_path: true}` (the default, spelled out), and
+ * empty-string build args present vs absent — raw-text hashing calls
+ * that a mismatch. Canonical form: recursively sorted keys, null
+ * values dropped, bind.create_host_path dropped when true (default)
+ * and an emptied bind object dropped, empty-string build args
+ * dropped (and an emptied args object dropped).
+ */
+export function canonicalizeRenderedConfig(value, key = null) {
+  if (Array.isArray(value)) return value.map((v) => canonicalizeRenderedConfig(v));
+  if (value === null || typeof value !== "object") return value;
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    let v = value[k];
+    if (v === null || v === undefined) continue;
+    if (k === "bind" && typeof v === "object" && !Array.isArray(v)) {
+      v = { ...v };
+      if (v.create_host_path === true) delete v.create_host_path;
+      if (Object.keys(v).length === 0) continue;
+    }
+    if (k === "args" && typeof v === "object" && !Array.isArray(v)) {
+      v = Object.fromEntries(Object.entries(v).filter(([, av]) => av !== ""));
+      if (Object.keys(v).length === 0) continue;
+    }
+    out[k] = canonicalizeRenderedConfig(v, k);
+  }
+  return out;
+}
+
+/** Canonical JSON string for a rendered config, or null if unparseable. */
+export function canonicalRenderedConfigText(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object") return null;
+    return JSON.stringify(canonicalizeRenderedConfig(parsed));
+  } catch { return null; }
+}
+
+/**
+ * Compare host-rendered vs sidecar-rendered `docker compose config
+ * --format json` semantically (see canonicalizeRenderedConfig).
+ * Unparseable output never matches: adoption fails closed.
+ */
 export function renderedConfigMirror(hostText, sidecarText) {
-  const hostHash = sha256Hex(hostText ?? "");
-  const sidecarHash = sha256Hex(sidecarText ?? "");
+  const hostCanon = canonicalRenderedConfigText(hostText ?? "");
+  const sidecarCanon = canonicalRenderedConfigText(sidecarText ?? "");
+  const hostHash = sha256Hex(hostCanon ?? hostText ?? "");
+  const sidecarHash = sha256Hex(sidecarCanon ?? sidecarText ?? "");
   return {
     hostHash,
     sidecarHash,
-    match: hostHash === sidecarHash && (hostText ?? "").length > 0,
+    canonical: hostCanon !== null && sidecarCanon !== null,
+    match: hostCanon !== null && hostCanon === sidecarCanon,
   };
 }
 
@@ -641,6 +732,10 @@ export function updaterServiceBlock({ projectDir, sentinelDir }) {
     `      # Exact helper image ID, written by adoption after loading`,
     `      # /opt/helper.tar; empty until then, sidecar refuses runs.`,
     `      MOLECULE_HELPER_IMAGE_ID: "\${MOLECULE_HELPER_IMAGE_ID:-}"`,
+    `      # Exact -f list (base + operator override when present),`,
+    `      # written to .env by adoption; explicit -f disables`,
+    `      # Compose's automatic override loading.`,
+    `      MOLECULE_COMPOSE_FILES: "\${MOLECULE_COMPOSE_FILES:-}"`,
     `    volumes:`,
     `      # ROOT-EQUIVALENT: Docker socket access can own the host. This`,
     `      # mount is the operator's explicit opt-in (plan D1). It exists`,

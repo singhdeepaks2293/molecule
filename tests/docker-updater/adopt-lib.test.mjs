@@ -6,10 +6,10 @@ import {
   BACKUP_SCRATCH_FILES, adoptionTags, assessResumeEvidence,
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyDataInventory,
-  classifyEvidence, dbEvidenceOwnershipHint, dekFormatCheck,
+  classifyEvidence, composeFileList, dbEvidenceOwnershipHint, dekFormatCheck,
   detectExistingAdoption, ownershipApplyArgs, ownershipEnumerateArgs,
   ownershipPlan, parseDbSchemaVersionOutput, peerCredAssessment,
-  renderedConfigMirror, seedRepoScript, sentinelAssessment,
+  renderedConfigMirror, scrubComposeEnv, seedRepoScript, sentinelAssessment,
   transformCompose, unifiedDiff, verifyInventory,
 } from "../../scripts/adopt/lib.mjs";
 
@@ -178,10 +178,55 @@ test("canonical path check refuses symlink components and relative paths", () =>
   assert.equal(canonicalPathCheck("relative/path", fakeLstat).ok, false);
 });
 
-test("rendered config mirror compares hashes", () => {
-  assert.equal(renderedConfigMirror("a: 1\n", "a: 1\n").match, true);
-  assert.equal(renderedConfigMirror("a: 1\n", "a: 2\n").match, false);
+test("rendered config mirror is semantic across Compose versions", () => {
+  // Host Compose v5.x shape vs pinned sidecar v2.32 shape of the
+  // same project: key order, bind {} vs bind.create_host_path
+  // (default spelled out), empty-string build args present/absent.
+  const host = JSON.stringify({ services: { web: {
+    image: "molecule-web:current",
+    build: { context: "/home/end/molecule", args: { MOLECULE_COMMIT: "" } },
+    volumes: [{ type: "bind", source: "/home/end/molecule", target: "/x", bind: {} }],
+    ports: [{ published: "7689", target: 8080 }],
+  } } });
+  const sidecar = JSON.stringify({ services: { web: {
+    ports: [{ target: 8080, published: "7689" }],
+    volumes: [{ bind: { create_host_path: true }, target: "/x", source: "/home/end/molecule", type: "bind" }],
+    build: { args: { DOCKER_CLI_SHA256: "" }, context: "/home/end/molecule" },
+    image: "molecule-web:current",
+  } } });
+  const m = renderedConfigMirror(host, sidecar);
+  assert.equal(m.canonical, true);
+  assert.equal(m.match, true);
+  assert.equal(m.hostHash, m.sidecarHash);
+  // Real differences still mismatch; unparseable never matches.
+  const diff = JSON.parse(sidecar);
+  diff.services.web.ports[0].published = "8080";
+  assert.equal(renderedConfigMirror(host, JSON.stringify(diff)).match, false);
+  assert.equal(renderedConfigMirror("a: 1\n", "a: 1\n").match, false);
   assert.equal(renderedConfigMirror("", "").match, false);
+  // Non-default bind options are semantic and kept.
+  const bindDiff = JSON.parse(sidecar);
+  bindDiff.services.web.volumes[0].bind = { create_host_path: false };
+  assert.equal(renderedConfigMirror(host, JSON.stringify(bindDiff)).match, false);
+});
+
+test("compose file list includes operator override when present", () => {
+  const present = new Set(["/home/end/molecule/docker-compose.override.yml"]);
+  assert.deepEqual(
+    composeFileList("/home/end/molecule", { exists: (p) => present.has(p) }),
+    ["/home/end/molecule/docker-compose.web.yml",
+     "/home/end/molecule/docker-compose.override.yml"]);
+  assert.deepEqual(
+    composeFileList("/home/end/molecule", { exists: () => false }),
+    ["/home/end/molecule/docker-compose.web.yml"]);
+});
+
+test("compose env scrub removes shell leakage, keeps the rest", () => {
+  const out = scrubComposeEnv({
+    PATH: "/usr/bin", DOCKER_CLI_SHA256: "x", COMPOSE_CLI_SHA256: "y",
+    MOLECULE_COMMIT: "", MOLECULE_IMAGE: "molecule-web:evil",
+  });
+  assert.deepEqual(out, { PATH: "/usr/bin" });
 });
 
 test("sentinel: non-empty or wrong filesystem refuses preflight", () => {

@@ -141,6 +141,12 @@ services:
       # hashes match. The ./:/project default is a placeholder that
       # adoption refuses as unmirrored.
       MOLECULE_PROJECT_DIR: "${MOLECULE_PROJECT_DIR:-/project}"
+      # Exact -f list (base + operator docker-compose.override.yml
+      # when present), written to .env by adoption. Explicit -f
+      # disables Compose's automatic override loading, so the
+      # sidecar must be told about the override or updates would
+      # silently drop operator overrides (e.g. the published port).
+      MOLECULE_COMPOSE_FILES: "${MOLECULE_COMPOSE_FILES:-}"
       # Empty host directory on the Docker data-root filesystem,
       # mounted read-only for statvfs free-space measurement only.
       MOLECULE_DAEMON_SENTINEL_DIR: "/daemon-sentinel"

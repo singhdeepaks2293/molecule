@@ -1,6 +1,25 @@
 // Sidecar configuration from environment (mounts per plan D1).
 // Defaults are the in-container paths; tests override every path.
+import fs from 'node:fs';
 import path from 'node:path';
+
+// Exact -f list for the Compose driver. Adoption records it in
+// MOLECULE_COMPOSE_FILES (base + operator override when present);
+// explicit -f disables Compose's automatic override loading, so
+// omitting docker-compose.override.yml would silently drop the
+// operator's overrides (e.g. published port) from every update
+// render/recreate. Fallback discovery covers deployments adopted
+// before the variable was recorded: the project directory is
+// bind-mounted at its host path, so existence checks are real.
+export function discoverComposeFiles(env, exists = fs.existsSync) {
+  const recorded = (env.MOLECULE_COMPOSE_FILES || '').split(':').filter(Boolean);
+  if (recorded.length) return recorded;
+  const dir = env.MOLECULE_PROJECT_DIR;
+  if (!dir) return [];
+  return ['docker-compose.web.yml', 'docker-compose.override.yml']
+    .map((f) => path.join(dir, f))
+    .filter((f) => exists(f));
+}
 
 export function loadConfig(env = process.env) {
   const num = (name, dflt) => (env[name] ? Number(env[name]) : dflt);
@@ -22,7 +41,7 @@ export function loadConfig(env = process.env) {
     backupsVolumeName: env.MOLECULE_BACKUPS_VOLUME || 'molecule-updater-backups',
     // Deployment identity (adoption record mirrors these)
     projectName: env.COMPOSE_PROJECT_NAME || env.MOLECULE_COMPOSE_PROJECT || null,
-    composeFiles: (env.MOLECULE_COMPOSE_FILES || '').split(':').filter(Boolean),
+    composeFiles: discoverComposeFiles(env),
     envFiles: (env.MOLECULE_COMPOSE_ENV_FILES || '').split(':').filter(Boolean),
     profiles: ['updater'],
     service: env.MOLECULE_APP_SERVICE || 'molecule-web',

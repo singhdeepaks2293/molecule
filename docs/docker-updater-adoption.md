@@ -202,8 +202,17 @@ What `adopt` does, in D10 order:
    correspondence to the backed-up database is format-checked only
    and reported as such — a recorded gap, not a silent pass.
 7. Path-mirroring proof: host-rendered vs sidecar-rendered
-   `docker compose config` hashes must match, or adoption fails
-   closed before any recreate.
+   `docker compose config --format json` must match semantically
+   (canonicalized: key order, `bind` defaults and empty build args
+   normalized across Compose versions; host shell env scrubbed of
+   build/.env-managed variables so both sides read the project
+   `.env`), or adoption fails closed before any recreate. Every
+   compose invocation in adoption and the sidecar lists
+   `docker-compose.override.yml` explicitly after the base file
+   when present — an explicit `-f` disables Compose's automatic
+   override loading, so omitting it would silently drop operator
+   overrides (e.g. the published port). Adoption records the list
+   in the compose context and as `MOLECULE_COMPOSE_FILES` in `.env`.
 8. One planned recreate (`--recreate`), then `verify`: containers
    running, mount inventory exact (app has no socket/keys/journal,
    control RO), sidecar publishes no ports, marker/attestation

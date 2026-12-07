@@ -46,11 +46,11 @@ import {
   GID_RPC, UID_ENGINE, UID_WEB, VOLUMES, adoptionTags, assessResumeEvidence,
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyEvidence,
-  commit12, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
+  commit12, composeFileList, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
   detectExistingAdoption, isCommit, ownershipApplyArgs,
   ownershipEnumerateArgs, ownershipPlan, parseDbSchemaVersionOutput,
   peerCredAssessment,
-  privilegeAssessment, renderedConfigMirror, seedRepoScript,
+  privilegeAssessment, renderedConfigMirror, scrubComposeEnv, seedRepoScript,
   sentinelAssessment, sha256Hex, transformCompose,
   unifiedDiff, verifyInventory,
 } from "./lib.mjs";
@@ -77,7 +77,7 @@ function parseOpts(argv) {
 function run(argv, { cwd = null, env = null, timeoutMs = 600_000, input = null } = {}) {
   const res = spawnSync(argv[0], argv.slice(1), {
     cwd: cwd ?? undefined,
-    env: env ? { ...process.env, ...env } : process.env,
+    env: env ?? process.env, // given env REPLACES (controlled), never merges shell leakage in
     encoding: "utf8",
     timeout: timeoutMs,
     input: input ?? undefined,
@@ -160,8 +160,8 @@ function inspectJson(argv) {
 
 function appContainerId(opts, projectDir) {
   if (opts.container) return opts.container;
-  const out = run(["docker", "compose", "-f", join(projectDir, "docker-compose.web.yml"),
-    "ps", "-q", APP_SERVICE], { cwd: projectDir });
+  const out = run(composeArgv(opts, projectDir, ["ps", "-q", APP_SERVICE]),
+    { cwd: projectDir, env: hostComposeEnv() });
   const id = out.stdout.trim().split("\n")[0];
   return id || null;
 }
@@ -272,6 +272,32 @@ async function cmdPlan(opts) {
 
 function composeFilePath(opts, projectDir) {
   return opts["compose-file"] ?? join(projectDir, "docker-compose.web.yml");
+}
+
+/**
+ * Exact -f list for EVERY compose invocation in this tool: base file
+ * plus operator docker-compose.override.yml when present (explicit
+ * -f disables Compose's automatic override loading; omitting it
+ * silently dropped the operator's port publish from renders,
+ * recreate and verify).
+ */
+function composeFiles(opts, projectDir) {
+  return composeFileList(projectDir, {
+    composeFile: opts["compose-file"] ?? null,
+    exists: existsSync,
+  });
+}
+
+function composeArgv(opts, projectDir, args, { profile = false } = {}) {
+  const argv = ["docker", "compose"];
+  for (const f of composeFiles(opts, projectDir)) argv.push("-f", f);
+  if (profile) argv.push("--profile", "updater");
+  return [...argv, ...args];
+}
+
+/** Host compose runs with shell leakage scrubbed (see lib COMPOSE_ENV_SCRUB). */
+function hostComposeEnv() {
+  return scrubComposeEnv(process.env);
 }
 
 async function cmdComposeDiff(opts) {
@@ -974,7 +1000,7 @@ async function cmdAdopt(opts) {
   if (!(await confirm(opts, "Generate signing keys, marker, journal genesis, key bundle and first attestation?"))) throw new Error("aborted");
   const composeContext = {
     projectName: project, projectDirectory: projectDir,
-    composeFiles: ["docker-compose.web.yml"], profiles: ["updater"],
+    composeFiles: composeFiles(opts, projectDir).map((f) => basename(f)), profiles: ["updater"],
     sentinelDir: sentinel.path, diskPreflightAvailable: sentinel.diskPreflightAvailable,
     evidenceTier: evidence.tier, baselineUnverified: evidence.baselineUnverified,
   };
@@ -1040,6 +1066,7 @@ async function finishAdoption(opts, ctx) {
     MOLECULE_HELPER_IMAGE_ID: helper.helperImageId,
     MOLECULE_PROJECT_DIR: projectDir,
     MOLECULE_SENTINEL_DIR: sentinel.path,
+    MOLECULE_COMPOSE_FILES: composeFiles(opts, projectDir).join(":"),
     ...(dockerGid ? { DOCKER_SOCKET_GID: dockerGid } : {}),
   };
   console.log("Operator .env keys for adoption:", operatorEnv);
@@ -1068,17 +1095,23 @@ async function finishAdoption(opts, ctx) {
 
   // Step 7: path-mirroring proof — host vs sidecar rendered config.
   console.log("Step 7: path-mirroring proof");
-  const hostRendered = runChecked(["docker", "compose", "-f", composeFilePath(opts, projectDir),
-    "--profile", "updater", "config"], { cwd: projectDir });
+  // Semantic compare: JSON both sides, host shell env scrubbed,
+  // sidecar one-off gets no shell env at all; both read the same
+  // project .env through the mirrored path. Raw-text hashing broke
+  // on Compose version differences (key order, bind defaults).
+  const hostRendered = runChecked(
+    composeArgv(opts, projectDir, ["config", "--format", "json"], { profile: true }),
+    { cwd: projectDir, env: hostComposeEnv() });
+  const sidecarCompose = composeArgv(opts, projectDir, ["config", "--format", "json"], { profile: true });
   const sidecarRendered = runChecked(["docker", "run", "--rm", "--read-only",
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "-v", "/var/run/docker.sock:/var/run/docker.sock",
     "-v", `${projectDir}:${projectDir}`,
     "-w", projectDir, "--entrypoint", "docker", updaterImage,
-    "compose", "-f", composeFilePath(opts, projectDir), "--profile", "updater", "config"]);
+    ...sidecarCompose.slice(1)]);
   const mirror = renderedConfigMirror(hostRendered, sidecarRendered);
   printJson({ renderedConfigMirror: mirror });
-  if (!mirror.match) throw new Error("rendered compose config hash mismatch host vs sidecar: path mirroring NOT proven, adoption fails closed before recreate");
+  if (!mirror.match) throw new Error("rendered compose config canonical hash mismatch host vs sidecar: path mirroring NOT proven, adoption fails closed before recreate");
 
   const record = {
     format: "molecule-adoption-operator-record", version: 1,
@@ -1093,6 +1126,7 @@ async function finishAdoption(opts, ctx) {
     adoptionCreatedAt: ctx.adoptionCreatedAt ?? null,
     resumed: ctx.resumed === true,
     sentinel, renderedConfigHash: mirror.hostHash,
+    composeFiles: composeFiles(opts, projectDir),
     createdAt: new Date().toISOString(),
   };
   if (opts["record-out"]) {
@@ -1107,11 +1141,11 @@ async function finishAdoption(opts, ctx) {
       throw new Error("--recreate requires a verified --backup-dir (or explicit --accept-no-backup)");
     }
     if (!(await confirm(opts, "Recreate app + start sidecar (the one planned interruption)?"))) throw new Error("aborted before recreate");
-    runChecked(["docker", "compose", "-f", composeFilePath(opts, projectDir),
-      "--profile", "updater", "up", "-d"], { cwd: projectDir, timeoutMs: 600_000 });
+    runChecked(composeArgv(opts, projectDir, ["up", "-d"], { profile: true }),
+      { cwd: projectDir, env: hostComposeEnv(), timeoutMs: 600_000 });
     await cmdVerify({ ...opts, "project-dir": projectDir, record: opts["record-out"] });
   } else {
-    console.log("Step 8 not run: recreate explicitly with --recreate, or run docker compose --profile updater up -d yourself, then `adopt.mjs verify`.");
+    console.log(`Step 8 not run: recreate explicitly with --recreate, or run ${composeArgv(opts, projectDir, ["up", "-d"], { profile: true }).join(" ")} yourself, then \`adopt.mjs verify\`.`);
   }
 }
 
@@ -1138,8 +1172,8 @@ async function cmdVerify(opts) {
   const checks = [];
   const add = (name, ok, detail = "") => checks.push({ name, ok, detail });
 
-  const psOut = run(["docker", "compose", "-f", composeFilePath(opts, projectDir),
-    "--profile", "updater", "ps", "-q"], { cwd: projectDir });
+  const psOut = run(composeArgv(opts, projectDir, ["ps", "-q"], { profile: true }),
+    { cwd: projectDir, env: hostComposeEnv() });
   const containerIds = psOut.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
   const containers = containerIds.map((id) => inspectJson(["docker", "inspect", id])).filter(Boolean);
   const app = containers.find((c) => c.Config?.Labels?.["com.docker.compose.service"] === APP_SERVICE);
