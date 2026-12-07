@@ -55,7 +55,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && groupadd -g 10003 molecule-rpc \
   && useradd -u 10002 -g 10003 -M -s /usr/sbin/nologin molecule-engine \
   && mkdir -p /opt/molecule-helper /data /backups \
-  && chown 10002:10003 /data /backups
+  && chown 10002:10003 /data /backups && chmod 2770 /backups
 COPY --from=engine-build /usr/local/bin/molecule-engine /usr/local/bin/molecule-engine
 COPY scripts/adopt/helper-restore.mjs /opt/molecule-helper/restore.mjs
 # Sidecar contract path for the restore one-off (scripts/updater/restore.mjs).

@@ -9,7 +9,7 @@ import { KeyMaterial } from '../lib/keybundle.mjs';
 import { GateManager } from '../lib/attestation.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { Retention, commitTag } from '../lib/retention.mjs';
-import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason, envReadableVerdict } from '../lib/orchestrator.mjs';
+import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason, envReadableVerdict, backupsWritableVerdict } from '../lib/orchestrator.mjs';
 import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
 import { parseManaged } from '../lib/envfile.mjs';
 
@@ -674,6 +674,24 @@ test('env preflight verdict: sidecar-owned 0640 is host lockout, operator/0644 p
   const s = setup();
   assert.equal(s.orchestrator.verifyEnvReadable('op1').hostReadable, true);
   assert.ok(s.journal.last((r) => r.action === 'env-preflight'));
+});
+
+test('backups preflight: seeded 10003:10003 0755 repaired group-writable for helper', () => {
+  // Live ea2d748a: volume seeded from sidecar image /backups
+  // 10003:10003 0755; helper 10002:10003 group r-x -> EACCES.
+  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 10003, mode: 0o755 }).helperWritable, false);
+  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 10003, mode: 0o2770 }).helperWritable, true);
+  assert.equal(backupsWritableVerdict({ uid: 10002, gid: 10003, mode: 0o700 }).helperWritable, true);
+  assert.equal(backupsWritableVerdict({ uid: 10003, gid: 1000, mode: 0o770 }).helperWritable, false);
+  const s = setup();
+  fs.chmodSync(s.cfg.backupsDir, 0o755);
+  const verdict = s.orchestrator.ensureBackupsWritable('op1');
+  assert.equal(verdict.helperWritable, true);
+  const st = fs.statSync(s.cfg.backupsDir);
+  assert.equal(st.mode & 0o7777, 0o2770);
+  assert.equal(st.gid, 10003);
+  const rec = s.journal.last((r) => r.action === 'backups-preflight');
+  assert.equal(rec.repaired, true);
 });
 
 test('promotion tail best-effort: advanceRepo failure surfaced, post-ungate verified', async () => {

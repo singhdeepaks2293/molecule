@@ -74,6 +74,24 @@ export function envReadableVerdict({ uid, gid, mode }) {
   return { hostReadable, uid, gid, mode: m };
 }
 
+// Backups-volume writability for the trusted helper (10002:10003,
+// docker.mjs HELPER_USER). The volume is Compose-created and seeded
+// from the SIDECAR image's /backups (10003:10003, default 0755), so
+// the helper's group had r-x only and backup-create died EACCES
+// opening /backups/backup-<op>.db — after gate set + old stopped
+// (live ea2d748a). Helper needs w+x on the directory: as owner
+// (10002), via group 10003, or other. Group-writable setgid 2770
+// is the fix: sidecar (10003) and helper (10002:10003) both write,
+// backups inherit group 10003 for sidecar verify/delete.
+export function backupsWritableVerdict({ uid, gid, mode }) {
+  const m = mode & 0o7777;
+  const helperWritable =
+    (uid === 10002 && (m & 0o300) === 0o300) ||
+    (gid === 10003 && (m & 0o030) === 0o030) ||
+    (m & 0o003) === 0o003;
+  return { helperWritable, uid, gid, mode: m };
+}
+
 export class UpdateOrchestrator {
   constructor({
     cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
@@ -394,6 +412,38 @@ export class UpdateOrchestrator {
     return verdict;
   }
 
+  // Backups preflight BEFORE build/gate/stop: prove the helper
+  // (10002:10003) can create backup-<op>.db in the backups volume,
+  // repairing group-writable setgid in place when the sidecar owns
+  // the directory (the live seeded 10003:10003 0755 case). Refuse
+  // here rather than EACCES after the old container is stopped.
+  ensureBackupsWritable(operationId) {
+    const dir = this.cfg.backupsDir;
+    let st;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      st = fs.statSync(dir);
+    } catch (e) {
+      throw new Error(`backups preflight: ${dir} not accessible by updater (${e.message}); refusing before gate`);
+    }
+    let verdict = backupsWritableVerdict(st);
+    let repaired = false;
+    if (!verdict.helperWritable) {
+      try {
+        if (st.gid !== 10003) fs.chownSync(dir, -1, 10003);
+        fs.chmodSync(dir, 0o2770);
+        repaired = true;
+        st = fs.statSync(dir);
+        verdict = backupsWritableVerdict(st);
+      } catch { /* verdict below names the operator fix */ }
+    }
+    this.journal.observation('backups-preflight', { operationId, dir, repaired, ...verdict });
+    if (!verdict.helperWritable) {
+      throw new Error(`backups preflight: ${dir} owner ${st.uid}:${st.gid} mode ${(st.mode & 0o7777).toString(8)} is not writable by helper 10002:10003; refusing before gate — fix volume ownership: docker run --rm -v ${this.cfg.backupsVolumeName}:/backups alpine sh -c 'chown 10003:10003 /backups && chmod 2770 /backups'`);
+    }
+    return verdict;
+  }
+
   // Sonnet round-2: .env is read at preflight but consumed by
   // compose at container-create time, minutes later (build). An
   // operator edit in between must not silently change what the
@@ -632,6 +682,7 @@ export class UpdateOrchestrator {
       // discover a missing helper with the old container stopped).
       await this.verifyHelperImage(operationId);
       const envBaseline = this.verifyEnvReadable(operationId);
+      this.ensureBackupsWritable(operationId);
 
       const rendered = await this.act('compose-config-render', operationId, {},
         () => this.compose.renderConfig());
