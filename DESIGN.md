@@ -144,3 +144,39 @@ Replaced (the look): the entire token set (dark-navy shell, `#3686D8` primary, c
 ## Craft-floor compliance (checked at build)
 
 No kicker/eyebrow above any heading (ban). No same-size icon+heading+text card grid as page structure. No hero-metric template. No gradient text, no decorative glass/blur, no one-sided bar on a rounded box, no hard offset shadows, no sparklines or progress rings standing in for content, no mono as costume, no unicode/emoji icons, no geometric masks. Light picked from the use scene (a lit drafting office / daytime operations; the dark blueprint variant covers night use). Contrast ≥4.5:1 on every text pairing by construction, verified by computation and by live measurement.
+
+## Revision — whole-UI elevation (2026-12-08)
+
+Refinement, not redesign: the Blueprint world above is preserved exactly (paper `#FAF9F6`, ink `#1B2A41`, primary `#1E40AF`, committed rail, title block, hairline rules). This revision elevates the interaction layer of the whole UI in CSS only (`tokens.css`, `components.css`, `app.css` — no markup, logic, or data changes; every existing class name and token still works, verified by selector/token diff).
+
+### Borrowed from VireoNet (owner's project, reuse authorized)
+
+Ideas taken from `vireonet/frontend` (`src/styles/tokens.css`, `components/layout/Nav.tsx`, `components/ui/DataTable.tsx`, `components/StateTimeline.tsx`, `components/DiffViewer.tsx`), re-tuned from Breeze cyan/grey to Blueprint blue/paper — the pattern is borrowed, the palette is not:
+
+- **Framed views** (Breeze `.frame`): cards, table wraps, readings, search results, login card, and the title block get `--shadow-frame` — a 1px ink-tinted edge plus soft offset blur. Structure is still hairline rules; the frame only lifts the sheet off the paper.
+- **Highlight-soft selection**: new `--highlight` / `--highlight-soft` / `--highlight-border` pair. Selection is always tint + full hairline frame, never colour alone: active nav item (Places-panel pattern: transparent frame at rest so nothing shifts), checked table rows (`tr:has(.col-select input:checked)`), selection toolbar, tabs, column-menu and search-result hover, ghost-button hover.
+- **Dense sticky-header tables** (DataTable/item view): the ledger scrolls inside its frame (`max-height: min(68vh, 760px)`, stable scrollbar gutter) under a genuinely sticky header on `--header-bg`; rows tighten to 8px vertical, figures are tabular, hover is `--row-hover`, the sorted column (`aria-sort`) takes link colour plus an inset rule, and pagination stays in reach below the frame.
+- **Precise focus**: fields take the Breeze pattern — highlight border + 3px soft halo (`--focus-halo`) — while keyboard focus keeps the 2px solid `--focus-ring` outline everywhere; on the rail the ring is white (`--rail-focus`) so it cannot vanish into the blue. Invalid fields halo in danger tint.
+- **Thin scrollbars**: `scrollbar-width: thin` plus WebKit thumb styling from the palette, both themes.
+- **State chips / timeline / diff vocabulary**: `.state-chip[data-state=done|current|failed]`, `.state-timeline`, and `.diff-view` / `.diff-table` / `.diff-line[data-type=add|remove]` are drawn in tokens (sign always accompanies diff tint) mirroring StateTimeline/DiffViewer semantics. No page emits these classes yet — they exist so the first change-state strip or config diff lands in the system instead of inline colour. The existing activity `.timeline` gains a ruled spine with revision-square nodes, echoing the nav marker.
+
+### Refinements within the world
+
+- Shell/nav/topbar: nav items carry the transparent-frame selection pattern with icon brightening on hover/active; topbar gets the frame lift and a 34px control rhythm (`--control-h`) shared with buttons and the search input.
+- Buttons: one transition system (`--ease-out`, 120–180ms, state change only); pressed state takes highlight-soft; danger uses the new `--danger-solid` fill (see contrast fix below) instead of a brightness filter.
+- Forms: hover border step, drawn SVG select chevron per theme (native arrow retired), placeholder stays `--ink-faint` (AA on both input grounds), checkbox/radio `accent-color`, search clear button no longer overlaps typed text.
+- Dialogs/toasts: deeper `--shadow-dialog`, one authored entrance (fade + 6px rise, exponential ease-out), dialog footer on paper tint; toasts drop the one-sided bar for a full tinted frame plus tone dot.
+- Badges/tabs: tabular figures, active tab sits on surface with a full frame meeting its rule; tabs scroll horizontally instead of crushing.
+- Browser surfaces: text selection, caret, scrollbars, underline offset, `code`/`pre` framing, balanced headings, 65–72ch measure on descriptions/notes/snippets.
+- `.skeleton` / `.spinner` (emitted by feedback.tsx, previously unstyled) are now drawn; empty/error state blocks get a dashed ruled frame on paper.
+- `--border` / `--surface-muted` aliases are defined: Settings.tsx already referenced them with light-only fallbacks, which broke dark parity.
+- Responsive: card grid cannot overflow below 280px, toasts go full-width at 640px, filter/search fields stack full-width, page title steps down, dialog padding tightens. All prior audit guards (1100px icon rail, 390px topbar collapse, 44px targets) are unchanged.
+- Reduced motion zeroes transitions/entrances (spinners slow rather than stop, so "working" still reads); forced-colours mode keeps frames and focus legible.
+
+### Contrast (measured, WCAG AA)
+
+All prior pairings stand. New pairings measured by computation: ink on highlight-soft 11.96:1 light / 11.44:1 dark; link on highlight-soft 5.55:1 / 7.28:1; ink-muted on table header ground 6.08:1 / 6.66:1; selection ink 9.97:1 / 5.50:1; diff add/remove text on tints 6.03:1 / 5.29:1 light, 6.13:1 / 4.89:1 dark. One defect fixed: white label text on the dark theme's danger fill measured 2.99:1 (it reused the danger *text* colour `#E57373`); `--danger-solid: #C62828` gives 5.62:1, hover `#B3261E` 6.54:1. Dark blueprint parity is by token construction — every new surface resolves through the same token names in both themes.
+
+### Verification
+
+Selector/token diff against the pre-revision CSS: no class or variable removed (8 classes and 28 tokens added, all listed above). `vite build` passes. Visual verification at shipping sizes (light/dark, 1440/1024/390) is still owed by the parent before this is called done — in particular the framed table's internal scroll height and the toast frame change.

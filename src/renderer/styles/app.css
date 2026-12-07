@@ -1,3 +1,12 @@
+/**
+ * Molecule base + layout — the Blueprint world (DESIGN.md).
+ *
+ * Browser surfaces are themed from the palette (selection, caret,
+ * thin scrollbars, focus ring, underline offset, tabular figures):
+ * the parts nobody drew still carry the design. Component styles
+ * live in components.css; layout guards live here.
+ */
+
 *,
 *::before,
 *::after {
@@ -14,14 +23,27 @@ body,
 body {
   font-family: var(--font-ui);
   font-size: var(--font-size-base);
+  line-height: 1.5;
   color: var(--ink);
   background: var(--sheet);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
 }
 
 a {
   color: var(--link);
   text-decoration: none;
+  text-underline-offset: 3px;
 }
 a:hover {
   text-decoration: underline;
@@ -42,15 +64,111 @@ textarea {
   font-family: inherit;
   font-size: var(--font-size-base);
   color: var(--ink);
+  caret-color: var(--highlight);
+}
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--primary);
 }
 
-/* Native selects must follow the theme — otherwise dark mode renders
-   light text on the browser-default white control. */
+/* Native selects follow the theme — otherwise dark mode renders
+ * light text on the browser-default white control. The chevron is
+ * a drawn inline SVG (one per theme, ink-muted stroke), so the
+ * control reads as part of the system in both themes. */
 select {
-  background: var(--input-bg);
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--input-bg);
   border: 1px solid var(--input-border);
   border-radius: var(--radius-sm);
-  padding: 6px 8px;
+  min-height: var(--control-h);
+  padding: 6px 30px 6px 10px;
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 10px 6px;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out);
+}
+:root[data-theme="light"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234A5A6E' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+:root[data-theme="dark"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23A9BCD4' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+select:hover:not(:disabled) {
+  border-color: var(--input-border-hover);
+}
+select:focus {
+  outline: none;
+  border-color: var(--highlight);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Code and measurement only — mono is never a costume. */
+code {
+  font-family: var(--font-mono);
+  font-size: 0.93em;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  padding: 0 4px;
+  overflow-wrap: break-word;
+}
+pre {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.55;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+pre code {
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+/* Text selection from the palette (ink on highlight tint, AA). */
+::selection {
+  background: var(--selection-bg);
+  color: var(--selection-text);
+}
+
+/* Thin scrollbars (VireoNet Breeze pattern, Blueprint thumb):
+ * standard properties plus the WebKit pseudo-elements Electron
+ * actually renders. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* Visible keyboard focus everywhere (spec §23). The audit's
@@ -60,6 +178,13 @@ select {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   border-radius: var(--radius-sm);
+}
+/* On the committed rail the blue ring would vanish; the rail
+ * carries its own white ring (see .nav-item in components.css,
+ * this covers brand/footer controls too). */
+.sidebar :focus-visible,
+.login-left :focus-visible {
+  outline-color: var(--rail-focus);
 }
 
 .visually-hidden {
@@ -78,11 +203,72 @@ select {
   z-index: 100;
   background: var(--primary);
   color: #fff;
+  font-weight: 600;
   padding: var(--space-2) var(--space-4);
   border-radius: 0 0 var(--radius-md) 0;
 }
 .skip-link:focus {
   left: 0;
+}
+
+/* Loading vocabulary (feedback.tsx emits these; they were
+ * previously unstyled). Spinner reuses the button-spinner motion;
+ * skeleton is a ruled sheet placeholder, not a shimmer gradient. */
+.spinner {
+  width: 22px;
+  height: 22px;
+  border: 2.5px solid var(--rule);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+.skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-frame);
+}
+
+/* Reduced motion: state changes become instant; loading spinners
+ * keep a slow, non-vestibular rotation so "working" still reads. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .spinner,
+  .button-spinner {
+    animation: spin 2.4s linear infinite !important;
+  }
+  .skeleton-line {
+    animation: none !important;
+  }
+}
+
+/* Forced colours (Windows high contrast): keep frames and focus
+ * legible when the palette is overridden by the OS. */
+@media (forced-colors: active) {
+  .card,
+  .table-wrap,
+  .page-header,
+  .dialog,
+  .toast,
+  .badge,
+  .state-chip {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
 
 /* ==================================================================
@@ -190,5 +376,8 @@ select {
    * components.css query shrinks the nav padding to match. */
   .shell[data-narrow="true"] {
     grid-template-columns: 80px 1fr;
+  }
+  .workspace {
+    padding: var(--space-3);
   }
 }
