@@ -112,16 +112,20 @@ export class ComposeDriver {
   }
   // Candidate build via the bundled docker CLI (argv only). Build args
   // carry commit/version only — never a credential.
+  // No --progress flag: the legacy builder rejects it (exit 125) and
+  // already streams plain step output; BuildKit gets plain progress
+  // via BUILDKIT_PROGRESS, which the legacy builder ignores.
   async buildCandidate({ checkoutDir, candidateCommit, version = null, timeoutMs = 30 * 60 * 1000, onLine = null }) {
     const tag = `molecule-web:${candidateCommit.slice(0, 12)}`;
-    const argv = [this.dockerBin, 'build', '--progress=plain',
+    const argv = [this.dockerBin, 'build',
       '-f', 'Dockerfile.web',
       '--build-arg', `MOLECULE_COMMIT=${candidateCommit}`];
     if (version) argv.push('--build-arg', `MOLECULE_VERSION=${version}`);
     argv.push('--label', 'molecule.update.managed=true',
       '--label', `org.opencontainers.image.revision=${candidateCommit}`,
       '-t', tag, '.');
-    const r = await this.runner(argv, { cwd: checkoutDir, env: this.env(), timeoutMs, onLine });
+    const env = { ...this.env(), BUILDKIT_PROGRESS: 'plain' };
+    const r = await this.runner(argv, { cwd: checkoutDir, env, timeoutMs, onLine });
     return { tag, outputTail: r.stdout.slice(-2000) };
   }
 

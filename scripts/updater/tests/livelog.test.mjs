@@ -41,7 +41,7 @@ test('runArgv: onLine streams split lines incl. \\r progress + partial tail', as
   assert.deepEqual(lines, ['#1 a', '#2 b', '#3 partial']);
 });
 
-test('buildCandidate: plain progress + onLine forwarded to runner', async () => {
+test('buildCandidate: no --progress flag (legacy builder), plain via env, onLine forwarded', async () => {
   let seen = null;
   const driver = new ComposeDriver({
     projectName: 'molecule', projectDirectory: '/tmp',
@@ -52,7 +52,9 @@ test('buildCandidate: plain progress + onLine forwarded to runner', async () => 
     checkoutDir: '/tmp', candidateCommit: 'a'.repeat(40),
     onLine: (l) => lines.push(l),
   });
-  assert.ok(seen.argv.includes('--progress=plain'));
+  assert.ok(!seen.argv.some((a) => a.startsWith('--progress')),
+    'legacy builder rejects --progress (exit 125)');
+  assert.equal(seen.opts.env.BUILDKIT_PROGRESS, 'plain');
   assert.deepEqual(lines, ['#1 building']);
   assert.equal(out.tag, `molecule-web:${'a'.repeat(12)}`);
 });
