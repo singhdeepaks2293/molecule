@@ -64,25 +64,50 @@ export function applyEnvOwnership(file, ownerUid, { gid = ENV_FILE_GID, operator
 // create a temp in the project dir, chown it to exact
 // operator:10003 0640, verify by lstat, and clean up. Any failure
 // refuses BEFORE build/gate. The probe never touches .env itself.
+//
+// Rename semantics (DeepSeek E2E audit A2): chown/unlink of a
+// self-owned temp does not prove the real CAS rename over the
+// operator-owned .env — in a sticky project directory a non-owner
+// sidecar can do the former yet EPERM on rename-over-non-owned.
+// So the probe also creates a target file, chowns IT to exact
+// operator:10003 0640 (owned like .env), and renames the temp
+// over it, verifying ownership after the rename.
 export function probeEnvWrite(envPath, { operatorUid = null, gid = ENV_FILE_GID } = {}) {
   const exactUid = assertExactOperatorUid(operatorUid);
   const dir = path.dirname(envPath);
-  const tmp = path.join(dir, `.env.probe-${randomBytes(6).toString('hex')}`);
+  const nonce = randomBytes(6).toString('hex');
+  const tmp = path.join(dir, `.env.probe-${nonce}`);
+  const target = path.join(dir, `.env.probe-target-${nonce}`);
   let fd;
   try {
+    // Target owned exactly like .env.
+    fd = fs.openSync(target, 'wx', ENV_FILE_MODE);
+    fs.writeSync(fd, 'molecule-env-write-probe-target\n');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    applyEnvOwnership(target, exactUid, { operatorUid: exactUid, gid });
     fd = fs.openSync(tmp, 'wx', ENV_FILE_MODE);
     fs.writeSync(fd, 'molecule-env-write-probe\n');
     fs.fsyncSync(fd);
     fs.closeSync(fd); fd = undefined;
     const ownership = applyEnvOwnership(tmp, exactUid, { operatorUid: exactUid, gid });
-    return { ...ownership, probe: true };
+    fs.renameSync(tmp, target);
+    fsyncDir(dir);
+    const st = fs.lstatSync(target);
+    if (st.uid !== exactUid || st.gid !== gid || (st.mode & 0o777) !== ENV_FILE_MODE) {
+      throw new EnvCasError(
+        `probe rename landed ${st.uid}:${st.gid} mode ${(st.mode & 0o777).toString(8)} != exact ${exactUid}:${gid} 0640`);
+    }
+    return { ...ownership, probe: true, renameVerified: true };
   } catch (e) {
     throw new EnvCasError(
       `.env write probe failed in ${dir}: ${e.message}; refusing before build/gate — ` +
-      'the sidecar needs effective CAP_CHOWN (ambient via entrypoint.sh; Compose cap_add alone with a non-root user: is ineffective)');
+      'the sidecar needs effective CAP_CHOWN (ambient via entrypoint.sh; Compose cap_add alone with a non-root user: is ineffective) ' +
+      'and rename-over-operator-owned-file rights in the project directory (sticky-bit directories refuse non-owner rename)');
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
-    try { fs.unlinkSync(tmp); } catch { /* never created / already gone */ }
+    try { fs.unlinkSync(tmp); } catch { /* renamed / never created */ }
+    try { fs.unlinkSync(target); } catch { /* never created / already gone */ }
     try { fsyncDir(dir); } catch { /* probe verdict already decided */ }
   }
 }

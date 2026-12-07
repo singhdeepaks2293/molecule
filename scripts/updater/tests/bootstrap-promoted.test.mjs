@@ -859,9 +859,9 @@ test('reconcileTerminalGate terminalizes execute-failed maintenance op on full p
 
   // Every proof failure refuses before recording/clearing.
   const refusals = [
-    [{ withFailure: false }, /no journal execute-failure/],
+    [{ withFailure: false }, /no journal execute-failure record and no run-accepted/],
     [{ candidateRunning: true }, /candidate container cand1 is still running/],
-    [{ containerImage: candImg, runningCommit: cand }, /running deployment commit/],
+    [{ containerImage: candImg, runningCommit: cand }, /refusing to finalize.*run-accepted/],
     [{ envImage: `molecule-web:${cand.slice(0, 12)}` }, /points at the candidate/],
     [{ maintenance: '1' }, /MOLECULE_START_MAINTENANCE=1/],
     [{ healthPassed: false }, /previous release health failed/],

@@ -281,11 +281,13 @@ import {
 import {
   createWebBridge,
   invokeUpdaterStatus,
+  invokeOperatorRecover,
   type DockerUpdateRunResult,
+  type OperatorRecoverResult,
   type UpdaterStatus,
 } from "./webBridge";
 
-export type { DockerUpdateRunResult, UpdaterApproval, UpdaterStatus } from "./webBridge";
+export type { DockerUpdateRunResult, OperatorRecoverResult, UpdaterApproval, UpdaterStatus } from "./webBridge";
 
 export const isDesignPreview: boolean =
   import.meta.env.VITE_DESIGN_PREVIEW === "1";
@@ -400,6 +402,9 @@ export interface RendererApi {
    *  NOT_WEB_MODE unavailable — the desktop supervisor needs no
    *  sidecar and must not be disabled by this probe. */
   updaterStatus(): Promise<ApiResult<UpdaterStatus>>;
+  /** Evidence-bound operator recovery for a gated/needsOperator
+   *  deployment (Docker/web only; update:admin verified server-side). */
+  operatorRecover(): Promise<ApiResult<OperatorRecoverResult>>;
   login(req: { username: string; password: string }): Promise<ApiResult<LoginResponse>>;
   mfaChallenge(req: Omit<MfaChallengeRequest, "sessionId"> & { sessionId?: string }): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
@@ -1606,6 +1611,21 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
                   publicKeyFingerprint: null,
                   baselineUnverified: false,
                   approval: null,
+                }),
+              ),
+      ),
+    operatorRecover: () =>
+      authed<OperatorRecoverResult>(
+        { recovered: false, unavailable: true, code: "UPDATER_UNAVAILABLE", reason: "No session." },
+        (s) =>
+          isWebBridge
+            ? invokeOperatorRecover(s)
+            : Promise.resolve(
+                ok<OperatorRecoverResult>({
+                  recovered: false,
+                  unavailable: true,
+                  code: "NOT_WEB_MODE",
+                  reason: "Desktop mode: no Docker updater sidecar recovery is involved.",
                 }),
               ),
       ),

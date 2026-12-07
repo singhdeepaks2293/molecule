@@ -587,6 +587,10 @@ export interface UpdaterStatus {
   lastResult?: { operationId?: string; outcome?: string; error?: string } | null;
   lastExecuteFailure?: { operationId?: string | null; phase?: string | null; error?: string | null } | null;
   gated?: boolean;
+  gatePresent?: boolean | null;
+  /** Operator recovery required (gated/crash/tail) + recorded cause. */
+  needsOperator?: boolean;
+  needsOperatorCause?: string | null;
   /** Bounded scrubbed live log tail while a run executes (#35). */
   logTail?: string[];
   logOperationId?: string | null;
@@ -624,5 +628,30 @@ export function invokeUpdaterStatus(
   return invokeWeb<UpdaterStatus>(
     "app.updaterStatus" as MoleculeMethod,
     { sessionId },
+  );
+}
+
+/** `app.operatorRecover` result: evidence-bound operator recovery
+ *  (terminalize crash-interrupted / finalize healthy candidate /
+ *  terminal-gate reconcile / bootstrap re-attest), proxied by the
+ *  web-server with update:admin verification. */
+export interface OperatorRecoverResult {
+  recovered: boolean;
+  unavailable?: boolean;
+  code?: string;
+  reason?: string;
+  operationId?: string;
+  operationState?: string;
+  finalizedHealthyCandidate?: boolean;
+  terminalizedCrashInterrupted?: boolean;
+  [key: string]: unknown;
+}
+
+export function invokeOperatorRecover(
+  sessionId: string,
+): Promise<ApiResult<OperatorRecoverResult>> {
+  return invokeWeb<OperatorRecoverResult>(
+    "app.operatorRecover" as MoleculeMethod,
+    { sessionId, acknowledge: true },
   );
 }

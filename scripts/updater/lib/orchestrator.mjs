@@ -62,6 +62,71 @@ export function imageEnvCommit(image) {
   return null;
 }
 
+// Candidate runtime contract (DeepSeek E2E audit A8): the app
+// entrypoint starts as root and setpriv-drops per child, chowning
+// /rpc, /repo, /app/data and chmod-ing after chown (needs FOWNER).
+// A candidate image with a non-root USER, a different entrypoint,
+// or a rendered service whose cap_add lost SETUID/SETGID/CHOWN/
+// FOWNER/KILL only fails at candidate start/health — after gate,
+// drain and old-stop. Verify post-build, refuse pre-gate.
+export const REQUIRED_APP_CAPS = Object.freeze(['SETUID', 'SETGID', 'CHOWN', 'FOWNER', 'KILL']);
+export function candidateContractVerdict({ image, rendered, service = 'molecule-web' }) {
+  const problems = [];
+  const user = image?.Config?.User ?? '';
+  if (user && !['root', '0', '0:0', 'root:root'].includes(String(user).trim()))
+    problems.push(`candidate image Config.User=${user} != root/empty (entrypoint must start as root to drop privileges)`);
+  const entrypoint = image?.Config?.Entrypoint || null;
+  const entryText = Array.isArray(entrypoint) ? entrypoint.join(' ') : String(entrypoint || '');
+  if (!entryText.includes('scripts/entrypoint.mjs'))
+    problems.push(`candidate image Entrypoint=${entryText || '(none)'} does not run scripts/entrypoint.mjs`);
+  const caps = renderedServiceCapAdd(rendered, service);
+  if (caps === null) {
+    problems.push(`rendered compose has no cap_add for service ${service}`);
+  } else {
+    const missing = REQUIRED_APP_CAPS.filter((c) => !caps.includes(c));
+    if (missing.length)
+      problems.push(`rendered cap_add for ${service} missing ${missing.join(', ')} (has ${caps.join(', ') || 'none'})`);
+  }
+  return { ok: problems.length === 0, problems, user: user || null,
+    entrypoint: entryText || null, capAdd: caps };
+}
+
+// Extract cap_add entries for one service from `compose config`
+// YAML (inline flow list or block list). Returns null when the
+// service or its cap_add is absent — never guesses.
+export function renderedServiceCapAdd(rendered, service = 'molecule-web') {
+  if (!rendered || typeof rendered !== 'string') return null;
+  const lines = rendered.split('\n');
+  let inServices = false, inService = false, serviceIndent = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^services:\s*$/.test(line)) { inServices = true; continue; }
+    if (!inServices) continue;
+    const svc = line.match(/^(\s+)([A-Za-z0-9_.-]+):\s*$/);
+    if (svc && (serviceIndent === null || svc[1].length <= serviceIndent)) {
+      serviceIndent = svc[1].length;
+      inService = svc[2] === service;
+      continue;
+    }
+    if (!inService) continue;
+    const inline = line.match(/^\s+cap_add:\s*\[(.*)\]\s*$/);
+    if (inline) {
+      return inline[1].split(',').map((c) => c.trim().replace(/^['"]|['"]$/g, '').toUpperCase()).filter(Boolean);
+    }
+    const block = line.match(/^(\s+)cap_add:\s*$/);
+    if (block) {
+      const caps = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const item = lines[j].match(/^\s+-\s*['"]?([A-Za-z_]+)['"]?\s*$/);
+        if (!item) break;
+        caps.push(item[1].toUpperCase());
+      }
+      return caps;
+    }
+  }
+  return null;
+}
+
 // .env verdict: exact operator uid, rpc gid, mode 0640, and the
 // sidecar can read the file + write the DIRECTORY (CAS renames a
 // temp over it; file W_OK is neither needed nor present at 0640
@@ -106,6 +171,7 @@ export class UpdateOrchestrator {
     this.runningOperationId = null;
     this.reconciled = false;
     this.needsOperator = false;
+    this.needsOperatorCause = null;
     this.reconcileReport = null;
     this.lastResult = null;
     this.opState = null;
@@ -206,7 +272,7 @@ export class UpdateOrchestrator {
     let executeStarted = false;
     try {
       if (!this.reconciled) throw new Error('sidecar not reconciled; refusing new runs (D6)');
-      if (this.needsOperator) throw new Error('operator reconciliation required; refusing new runs');
+      if (this.needsOperator) throw new Error(`operator reconciliation required; refusing new runs${this.needsOperatorCause ? `: ${this.needsOperatorCause}` : ''}`);
       if (this.gate?.gatePresent?.()) {
         throw new Error('update gate is present; refusing new runs until gated recovery/operator reconcile clears it');
       }
@@ -881,6 +947,64 @@ export class UpdateOrchestrator {
     }
   }
 
+  // Post-build candidate contract preflight (pre-gate): image
+  // USER/entrypoint + rendered cap_add. Refuses before gate/drain/
+  // old-stop instead of failing at candidate health.
+  async verifyCandidateContract(operationId, { candidateImage, candidateCommit }) {
+    const rendered = await this.compose.renderConfig();
+    const verdict = candidateContractVerdict({
+      image: candidateImage, rendered, service: this.cfg.service || 'molecule-web',
+    });
+    this.journal.observation('candidate-contract-preflight', {
+      operationId, candidateCommit, ...verdict,
+    });
+    if (!verdict.ok) {
+      throw new Error(`candidate contract preflight refused before gate: ${verdict.problems.join('; ')}`);
+    }
+    return verdict;
+  }
+
+  // /repo write preflight (pre-gate): advanceRepoVolume runs in
+  // the promotion tail; discovering /repo (or /repo/.git) is not
+  // sidecar-writable there sets needsOperator and blocks every
+  // future run. Prove create+unlink in both before the gate.
+  // groupWritable truthfulness: chmod -R g+rwX cannot succeed on
+  // adopted 10002-owned .git (sidecar 10003, no FOWNER); report
+  // whether .git is ALREADY group-writable instead of advertising
+  // a permanently-false success criterion.
+  probeRepoWritable(operationId) {
+    const repoDir = this.cfg.repoDir;
+    const dirs = [repoDir, path.join(repoDir, '.git')];
+    const checked = [];
+    for (const dir of dirs) {
+      let st;
+      try { st = fs.lstatSync(dir); } catch (e) {
+        if (dir.endsWith('.git')) { checked.push({ dir, present: false }); continue; }
+        throw new Error(`/repo preflight: ${dir} unavailable (${e.message}); refusing before gate — repo volume must be mounted and sidecar-writable for the promotion tail`);
+      }
+      if (st.isSymbolicLink() || !st.isDirectory())
+        throw new Error(`/repo preflight: ${dir} is not a real directory; refusing before gate`);
+      const probe = path.join(dir, `.molecule-repo-probe-${randomBytes(6).toString('hex')}`);
+      try {
+        const fd = fs.openSync(probe, 'wx', 0o600);
+        fs.writeSync(fd, 'molecule-repo-write-probe\n');
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fs.unlinkSync(probe);
+      } catch (e) {
+        try { fs.unlinkSync(probe); } catch { /* never created */ }
+        throw new Error(`/repo preflight: sidecar cannot create+unlink in ${dir} (${e.message}); refusing before gate — fix /repo ownership/group-write (rpc gid ${this.cfg.expectedRpcGid ?? 10003})`);
+      }
+      checked.push({ dir, present: true, uid: st.uid, gid: st.gid,
+        mode: st.mode & 0o7777, groupWritable: (st.mode & 0o020) !== 0 });
+    }
+    const gitDir = checked.find((c) => c.dir.endsWith('.git'));
+    const verdict = { repoDir, checked,
+      gitGroupWritable: gitDir?.present ? gitDir.groupWritable : null };
+    this.journal.observation('repo-write-preflight', { operationId, ...verdict });
+    return verdict;
+  }
+
   async execute(operationId, op, approval) {
     const cfg = this.cfg;
     const candidateCommit = op.candidateCommit;
@@ -1042,6 +1166,10 @@ export class UpdateOrchestrator {
         logTail: this.liveLog.snapshot().lines,
       });
 
+      // Candidate contract preflight: USER/entrypoint/cap_add
+      // proven now, not at candidate health after old-stop.
+      await this.verifyCandidateContract(operationId, { candidateImage, candidateCommit });
+
       // ---- Step 4: post-build preflight --------------------------
       // Candidate exists now: remaining writes are backup/journal,
       // covered by headroom. If even that is short, prune builder
@@ -1068,6 +1196,20 @@ export class UpdateOrchestrator {
       // ---- Step 5: maintenance + drain, durably gated ------------
       phase = 'maintenance';
       this.assertEnvUnmanagedUnchanged(operationId, envBaseline, 'before-gate');
+      // Re-run the full env preflight (incl. real chown+rename
+      // probe) immediately before gate-set: the pre-build probe
+      // goes stale across the long build, and env CAS is first
+      // exercised at candidate-start, after gate+drain+old-stop
+      // (DeepSeek E2E audit A1; live e0168488 class).
+      const envPreGate = this.verifyEnvReadable(operationId);
+      if (envPreGate.unmanagedHash !== envBaseline.unmanagedHash) {
+        throw new Error('.env unmanaged content changed during build; refusing before gate — re-check for updates');
+      }
+      this.journal.observation('env-pregate-reprobe-verified', {
+        operationId, renameVerified: !!envPreGate.writeProbe?.renameVerified,
+      });
+      // /repo tail write proven pre-gate, not discovered in tail.
+      this.probeRepoWritable(operationId);
       // Re-probe after the long build: backups drift discovered
       // after gate/stop strands the deployment.
       await this.ensureBackupsWritable(operationId);
@@ -2003,7 +2145,16 @@ export class UpdateOrchestrator {
         postUngateHealth: { passed: !!postUngate?.passed, gatePresent: this.gate.gatePresent() },
       });
     }
-    if (tailErrors.length) this.needsOperator = true;
+    if (tailErrors.length) {
+      this.needsOperator = true;
+      this.needsOperatorCause = `promotion tail degraded: ${tailErrors.map((t) => t.step).join(', ')}`;
+    } else if (!this.gate.gatePresent()) {
+      // Clean resumed tail on an ungated deployment auto-clears a
+      // tail-caused needsOperator instead of blocking future runs
+      // until shell recovery (DeepSeek E2E audit C4).
+      this.needsOperator = false;
+      this.needsOperatorCause = null;
+    }
     this.journal.observation('promotion-tail-resumed', {
       operationId, degraded: tailErrors.length > 0, tailErrors,
     });
@@ -2069,9 +2220,23 @@ export class UpdateOrchestrator {
         // result, not hidden, but does not undo a verified HEAD).
         const chmod = await this.runner(['chmod', '-R', 'g+rwX', path.join(this.cfg.repoDir, '.git')],
           { cwd: this.cfg.repoDir, timeoutMs: 120000 }).catch((e) => ({ code: 1, stderr: e.message }));
+        // Truthful groupWritable: on adopted repos .git is
+        // 10002-owned and the sidecar (10003, no FOWNER) cannot
+        // chmod it — but adoption seeds it group-writable, so
+        // verify the actual mode instead of reporting a
+        // permanently-false criterion. chmod success OR already
+        // group-writable (dir + HEAD) counts, with the basis named.
+        let alreadyGroupWritable = false;
+        try {
+          const gitSt = fs.lstatSync(path.join(this.cfg.repoDir, '.git'));
+          const headSt = fs.lstatSync(path.join(this.cfg.repoDir, '.git', 'HEAD'));
+          alreadyGroupWritable = (gitSt.mode & 0o020) !== 0 && (headSt.mode & 0o020) !== 0;
+        } catch { /* basis stays chmod-only */ }
+        const groupWritable = chmod.code === 0 || alreadyGroupWritable;
         return { advancedTo: candidateCommit, head: headCommit,
-          groupWritable: chmod.code === 0,
-          ...(chmod.code === 0 ? {} : { groupWritableError: (chmod.stderr || '').slice(0, 300) }) };
+          groupWritable,
+          groupWritableBasis: chmod.code === 0 ? 'chmod' : alreadyGroupWritable ? 'already-group-writable' : 'none',
+          ...(groupWritable ? {} : { groupWritableError: (chmod.stderr || '').slice(0, 300) }) };
       });
       return { ok: true, ...result };
     } catch (e) {

@@ -166,7 +166,42 @@ async function ensureHelperImageInner(sc) {
 // unrelated helper failure still outstanding.
 function clearNeedsOperator(sc) {
   sc.needsOperator = !!sc.helperError;
-  if (sc.orchestrator) sc.orchestrator.needsOperator = !!sc.helperError;
+  sc.needsOperatorCause = sc.helperError ? `helper: ${sc.helperError}` : null;
+  if (sc.orchestrator) {
+    sc.orchestrator.needsOperator = !!sc.helperError;
+    sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+  }
+}
+
+function setNeedsOperator(sc, cause) {
+  sc.needsOperator = true;
+  if (cause) sc.needsOperatorCause = cause;
+  if (sc.orchestrator) {
+    sc.orchestrator.needsOperator = true;
+    if (cause) sc.orchestrator.needsOperatorCause = cause;
+  }
+}
+
+// Engine gate decision with bounded retry: a transient status
+// failure right after gate clear / re-attestation must not strand
+// needsOperator (blocking every future run) when the deployment is
+// in fact ungated. Unknown after retries stays operator-visible.
+async function engineGateWithRetry(sc, operationId, operationState) {
+  const attempts = sc.cfg?.engineGateRetryAttempts ?? 3;
+  const delayMs = sc.cfg?.engineGateRetryMs ?? 1000;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const after = await sc.engine.status(operationId, operationState);
+      const gate = after.deployment?.gate;
+      if (gate) return { decision: gate.decision, gated: gate.gated,
+        gatePresent: gate.gatePresent, reasons: gate.reasons };
+    } catch { /* retry below */ }
+    if (attempt < attempts) {
+      if (typeof sc.orchestrator?.sleep === 'function') await sc.orchestrator.sleep(delayMs);
+      else await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return null;
 }
 
 // Signed status for one operation (or the latest when operationId
@@ -493,15 +528,28 @@ export async function reconcileOnStartup(sc) {
               error: e.message });
           }
         } else {
+          // Gated/candidate stages are never auto-advanced at
+          // startup: terminalize/finalize require explicit operator
+          // acknowledgement (GUI Recover / adopt CLI), which runs
+          // the evidence-bound proof. Startup executes only the
+          // safe pre-gate recovery above; here it journals the
+          // exact recovery plan + operator action so the GUI can
+          // offer it instead of a dead end.
           needsOperator = true;
           const recovery = recoveryByStage(ev.operationState);
+          const operatorAction = sc.gate.gatePresent()
+            ? 'operator-reconcile-terminal-gate'
+            : 'operator-bootstrap-promoted';
+          sc.needsOperatorCause =
+            `nonterminal ${ev.operationState} operation ${ev.operationId} from an interrupted run; ${operatorAction} required`;
+          if (sc.orchestrator) sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
           sc.journal.observation('startup-crash-stage', {
             operationId: ev.operationId, operationState: ev.operationState,
-            gatePresent: sc.gate.gatePresent(), runAccepted, recovery,
+            gatePresent: sc.gate.gatePresent(), runAccepted, recovery, operatorAction,
           });
           report.steps.push({ step: 'crash-stage-recovery', ok: false,
             operationId: ev.operationId, operationState: ev.operationState,
-            gatePresent: sc.gate.gatePresent(), recovery,
+            gatePresent: sc.gate.gatePresent(), recovery, operatorAction,
             error: 'nonterminal operation from an interrupted run; gated/operator recovery required, never auto-advanced' });
         }
       }
@@ -605,8 +653,12 @@ export async function reconcileOnStartup(sc) {
 // terminal-gate reconcile dead-ended on "non-terminal". This path
 // records terminal 'failed' ONLY on the full proof set, checked
 // before anything is recorded:
-//   - journal execute-failure for this operation, and no journal
-//     proof the candidate container ever started (no
+//   - journal execute-failure for this operation, OR (crash-
+//     interrupted: SIGKILL/OOM/host reboot after gate set, before
+//     the orchestrator catch could journal execute-failure —
+//     DeepSeek E2E audit C1) journal run-accepted + gate-set
+//     intent/outcome for this operation; and in both cases no
+//     journal proof the candidate container ever started (no
 //     compose-up-candidate / candidate-container record);
 //   - gate file + gateState:set attestation bind this operation
 //     and its DB state;
@@ -626,8 +678,26 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
   };
   const failure = [...records].reverse().find((r) =>
     r.kind === 'observation' && r.action === 'execute-failure' &&
-    r.operationId === operationId && r.error) || null;
-  if (!failure) refuse('no journal execute-failure record for this operation');
+    r.operationId === operationId) || null;
+  // Crash-interrupted sub-case: no execute-failure was ever
+  // journaled because the sidecar died. Require positive journal
+  // proof the run was accepted AND the gate was set for THIS
+  // operation; the full deployed-release proof below is unchanged.
+  let crashInterrupted = false;
+  let lastStageRecord = null;
+  if (!failure) {
+    const runAccepted = records.some((r) => r.kind === 'run-accepted' &&
+      r.operationId === operationId);
+    const gateSetProof = records.some((r) => r.operationId === operationId &&
+      ((r.kind === 'intent' && r.action === 'gate-set') ||
+       (r.kind === 'outcome' && r.action === 'gate-set') ||
+       (r.kind === 'intent' && r.action === 'gate-set-maintenance')));
+    if (!runAccepted || !gateSetProof)
+      refuse('no journal execute-failure record and no run-accepted + gate-set crash proof for this operation');
+    crashInterrupted = true;
+    lastStageRecord = [...records].reverse().find(
+      (r) => r.operationId === operationId) || null;
+  }
   const candidateStarted = records.some((r) => r.operationId === operationId &&
     ((r.kind === 'intent' && r.action === 'compose-up-candidate') ||
      (r.kind === 'observation' && r.action === 'candidate-container')));
@@ -723,21 +793,136 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
     refuse(`previous release health failed: ${health?.reason || 'no health report'}`);
   if (health.report?.commit && health.report.commit !== deployedCommit)
     refuse(`health commit ${health.report.commit} != deployed ${deployedCommit}`);
-  const reason = failure.error;
+  const reason = failure?.error || (crashInterrupted
+    ? `crash-interrupted gated operation terminalized by operator recovery: sidecar died after gate set (last journal record ${lastStageRecord?.kind ?? '?'}/${lastStageRecord?.action ?? '?'} seq ${lastStageRecord?.seq ?? '?'}), candidate never started, deployed release sole writer and healthy`
+    : 'execute-failure without error detail; terminalized by operator recovery on full deployed-release proof');
   await sc.engine.recordOutcome(operationId, 'failed', op.state, reason);
   sc.orchestrator.opState = 'failed';
   sc.journal.append('terminal', {
     operationId, outcome: 'failed', reason,
-    phase: failure.phase ?? null,
-    via: 'operator-terminalize-execute-failure',
-    executeFailureSeq: failure.seq ?? null,
+    phase: failure?.phase ?? null,
+    via: crashInterrupted
+      ? 'operator-terminalize-crash-interrupted'
+      : 'operator-terminalize-execute-failure',
+    crashInterrupted,
+    lastStageSeq: lastStageRecord?.seq ?? null,
+    lastStageAction: lastStageRecord?.action ?? lastStageRecord?.kind ?? null,
+    executeFailureSeq: failure?.seq ?? null,
     gateClearFailedSeq: gateClearFailed?.seq ?? null,
     candidateCommit, deployedCommit, deployedImageId: expectedImageId,
     runningCommit, containerId: container.Id,
     envImage: managed.MOLECULE_IMAGE,
   });
-  return { reason, phase: failure.phase ?? null, containerId: container.Id,
+  return { reason, phase: failure?.phase ?? null, crashInterrupted,
+    containerId: container.Id,
     deployedImageId: expectedImageId, healthReport: health.report ?? null };
+}
+
+
+// Success-side finalize for a healthy running candidate with the
+// gate still set and the DB row non-terminal (DeepSeek E2E audit
+// C2/C3: candidate started, final health passed, then
+// recordOutcome('promoted') failed or the sidecar crashed before
+// the terminal record — previously no evidence-bound exit existed
+// and a healthy promoted container stayed gated forever). Records
+// 'promoted' ONLY on the full proof set, checked before anything
+// is recorded:
+//   - gate file + gateState:set attestation bind this operation
+//     and its DB state; journal run-accepted for this operation;
+//   - running commit == candidate, != deployed truth;
+//   - .env MOLECULE_IMAGE resolves to the candidate image and
+//     MOLECULE_START_MAINTENANCE=0 (final, not provisional: a
+//     maintenance=1 candidate is not finalized here);
+//   - app container running the candidate image (revision label
+//     checked), sole RW data writer;
+//   - candidate health passes bound to that exact
+//     container/image/commit.
+// Any mismatch refuses with the gate untouched. The caller then
+// runs the same two-phase clear + ungated restart + promotion
+// tail as a normal promoted terminal.
+async function finalizeHealthyCandidate(sc, { op, att, records, runningCommit, deployedCommit }) {
+  const operationId = op.operationId;
+  const candidateCommit = op.candidateCommit || null;
+  const refuse = (why) => {
+    throw new Error(`operation ${operationId} is ${op.state} (non-terminal); refusing to finalize/clear the gate: ${why}`);
+  };
+  if (!candidateCommit || !deployedCommit || candidateCommit === deployedCommit)
+    refuse(`candidate ${candidateCommit} / deployed ${deployedCommit} identity unproven`);
+  if (!runningCommit || runningCommit !== candidateCommit)
+    refuse(`running deployment commit ${runningCommit} != candidate ${candidateCommit}`);
+  if (!records.some((r) => r.kind === 'run-accepted' && r.operationId === operationId))
+    refuse('no journal run-accepted record for this operation');
+  if (typeof sc.gate.readGateFile === 'function') {
+    const gateFile = sc.gate.readGateFile();
+    if (!gateFile || gateFile.operationId !== operationId)
+      refuse(`gate file names operation ${gateFile?.operationId ?? null}, not ${operationId}`);
+  }
+  if (att.gateState === 'set' && att.operationId !== operationId)
+    refuse(`gateState:set attestation binds operation ${att.operationId}, not ${operationId}`);
+  if (att.operationId === operationId &&
+      (att.operationState !== op.state ||
+       att.dbOperationEvidence?.operationId !== operationId ||
+       att.dbOperationEvidence?.operationState !== op.state))
+    refuse(`attestation state ${att.operationState}/${att.dbOperationEvidence?.operationState} != DB state ${op.state}`);
+  if (!sc.cfg?.projectDirectory) refuse('project directory unknown; .env proof unavailable');
+  const envPath = envFilePath(sc.cfg);
+  if (!fs.existsSync(envPath)) refuse('.env absent; env proof unavailable');
+  const managed = parseManaged(fs.readFileSync(envPath, 'utf8'));
+  if (managed.MOLECULE_START_MAINTENANCE !== '0')
+    refuse(`.env MOLECULE_START_MAINTENANCE=${managed.MOLECULE_START_MAINTENANCE ?? null} != 0 (provisional candidate is not finalized)`);
+  if (!managed.MOLECULE_IMAGE) refuse('.env MOLECULE_IMAGE unset');
+  const candidateImageId = typeof sc.docker?.imageIdOf === 'function'
+    ? await sc.docker.imageIdOf(commitTag(candidateCommit)).catch(() => null) : null;
+  if (!candidateImageId) refuse(`candidate image ${commitTag(candidateCommit)} does not resolve`);
+  const envImageId = await sc.docker.imageIdOf(managed.MOLECULE_IMAGE).catch(() => null);
+  if (envImageId !== candidateImageId && managed.MOLECULE_IMAGE !== commitTag(candidateCommit))
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} (${envImageId}) != candidate image ${candidateImageId}`);
+  if (typeof sc.docker?.findAppContainer !== 'function' ||
+      typeof sc.docker?.assertSoleDataWriter !== 'function')
+    refuse('docker container proof unavailable');
+  const container = await sc.docker.findAppContainer(
+    sc.cfg.projectName, sc.cfg.service || 'molecule-web').catch((e) => refuse(e.message));
+  if (!container) refuse('app container not found');
+  if (container.State && container.State.Running === false)
+    refuse(`app container ${container.Id} is not running`);
+  if (container.Image !== candidateImageId)
+    refuse(`app container image ${container.Image} != candidate image ${candidateImageId}`);
+  const revision = container.Config?.Labels?.['org.opencontainers.image.revision'] || null;
+  if (revision && revision !== candidateCommit)
+    refuse(`app container revision label ${revision} != candidate ${candidateCommit}`);
+  const writers = await sc.docker.assertSoleDataWriter(
+    sc.cfg.dataVolumeName, container.Id).catch((e) => refuse(e.message));
+  if (!Array.isArray(writers) || writers.length !== 1 || writers[0] !== container.Id)
+    refuse(`sole data writer proof failed: writers=${JSON.stringify(writers)} app=${container.Id}`);
+  if (typeof sc.orchestrator.pollHealth !== 'function')
+    refuse('candidate health proof unavailable');
+  sc.orchestrator.opState = op.state;
+  const health = await sc.orchestrator.pollHealth(operationId, candidateCommit,
+    new Date(Date.now() + 60000),
+    { containerId: container.Id, imageId: container.Image,
+      startedAt: container.State?.StartedAt || null, requireCommit: true });
+  if (!health?.passed)
+    refuse(`candidate health failed: ${health?.reason || 'no health report'}`);
+  if (health.report?.commit && health.report.commit !== candidateCommit)
+    refuse(`health commit ${health.report.commit} != candidate ${candidateCommit}`);
+  const deployedImageId = sc.orchestrator.latestDeployedImageId?.()
+    ?? sc.adoption?.deployedImageId ?? null;
+  const recordFailed = [...records].reverse().find((r) =>
+    r.kind === 'observation' && r.action === 'promotion-record-failed' &&
+    r.operationId === operationId) || null;
+  await sc.engine.recordOutcome(operationId, 'promoted', op.state);
+  sc.orchestrator.opState = 'promoted';
+  sc.journal.append('terminal', {
+    operationId, outcome: 'promoted',
+    via: 'operator-finalize-healthy-candidate',
+    candidateCommit, candidateImageId, deployedCommit, deployedImageId,
+    runningCommit, containerId: container.Id,
+    envImage: managed.MOLECULE_IMAGE,
+    promotionRecordFailedSeq: recordFailed?.seq ?? null,
+    healthEvidence: health.report ?? null,
+  });
+  return { candidateImageId, deployedImageId, containerId: container.Id,
+    healthReport: health.report ?? null };
 }
 
 // Operator reconcile for a gate-present TERMINAL operation (live
@@ -799,6 +984,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
   const conclusive = ['promoted', 'rolled_back', 'failed', 'cancelled'];
   let operationState = op.state;
   let terminalized = null;
+  let finalized = null;
   if (!conclusive.includes(operationState) && operationState !== 'recovery') {
     // DB row lagged the journal terminal (recordOutcome failed):
     // record the journaled conclusive outcome, then re-evidence.
@@ -808,11 +994,23 @@ export async function reconcileTerminalGate(sc, body = {}) {
       operationState = journalTerminal.outcome;
     } else if (journalTerminal) {
       throw new Error(`operation ${operationId} is ${operationState} (non-terminal) with journal terminal ${journalTerminal.outcome}; refusing to clear the gate`);
+    } else if (runningCommit && op.candidateCommit &&
+        runningCommit === op.candidateCommit) {
+      // Candidate is the running release but the row never
+      // terminalized (recordOutcome('promoted') failed after final
+      // health, or crash after candidate start): finalize
+      // 'promoted' on the full healthy-candidate proof, then
+      // clear + tail below. Never roll back a healthy candidate
+      // from here, and never terminalize it 'failed'.
+      finalized = await finalizeHealthyCandidate(sc, {
+        op, att, records, runningCommit, deployedCommit });
+      operationState = 'promoted';
     } else {
       // No terminal anywhere, but the run may have failed
       // conclusively before candidate start with its recovery
-      // clear throwing (live e0168488): terminalize 'failed' on
-      // the full evidence proof, then clear below.
+      // clear throwing (live e0168488), or crashed after gate set
+      // with no execute-failure journaled: terminalize 'failed'
+      // on the full evidence proof, then clear below.
       terminalized = await terminalizeExecuteFailedOperation(sc, {
         op, att, records, runningCommit, deployedCommit });
       operationState = 'failed';
@@ -833,10 +1031,13 @@ export async function reconcileTerminalGate(sc, body = {}) {
     action: 'reconcile-terminal-gate', operationId, operationState,
     attestedGateState: att.gateState, attestedOperationId: att.operationId ?? null,
     runningCommit, deployedCommit,
-    journalOutcome: journalTerminal?.outcome ?? (terminalized ? 'failed' : null),
+    journalOutcome: journalTerminal?.outcome ??
+      (finalized ? 'promoted' : terminalized ? 'failed' : null),
     reason: journalTerminal?.reason ?? terminalized?.reason ?? null,
     terminalizedExecuteFailure: !!terminalized,
+    terminalizedCrashInterrupted: !!terminalized?.crashInterrupted,
     terminalizedPhase: terminalized?.phase ?? null,
+    finalizedHealthyCandidate: !!finalized,
   });
   const cleared = await sc.gate.operatorReconcileClear({
     acknowledge: true, operationId, operationState,
@@ -860,25 +1061,36 @@ export async function reconcileTerminalGate(sc, body = {}) {
     ungatedRestart = { ok: false, reason: e.message };
     sc.journal.observation('terminal-gate-ungated-restart-failed', { operationId, error: e.message });
   }
-  let engineGate = null;
-  try {
-    const after = await sc.engine.status(operationId, operationState);
-    const gate = after.deployment?.gate;
-    if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
-      gatePresent: gate.gatePresent, reasons: gate.reasons };
-  } catch { /* diagnostic only; gate already cleared */ }
+  const engineGate = await engineGateWithRetry(sc, operationId, operationState);
+  // Finalized promotion still owes the post-promotion tail
+  // (aliases/retention/repo/health); resume it now the gate is
+  // clear. Degraded tail keeps needsOperator with its cause.
+  let promotionTail = null;
+  if (finalized && typeof sc.orchestrator.resumePromotionTail === 'function') {
+    promotionTail = await sc.orchestrator.resumePromotionTail(operationId)
+      .catch((e) => ({ resumed: false, degraded: true, tailErrors: [{ step: 'resume', error: e.message }] }));
+  }
   // Clear needsOperator only once the ungated restart succeeded
   // and the engine gate is known ungated; degraded/unknown stays
-  // operator-visible.
-  if (ungatedRestart.ok && engineGate && !engineGate.gated) {
+  // operator-visible with a recorded cause.
+  const tailDegraded = !!(promotionTail && promotionTail.degraded);
+  if (ungatedRestart.ok && engineGate && !engineGate.gated && !tailDegraded) {
     clearNeedsOperator(sc);
   } else {
-    sc.needsOperator = true;
-    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+    setNeedsOperator(sc, !ungatedRestart.ok
+      ? `ungated restart failed: ${ungatedRestart.reason || 'unknown'}`
+      : tailDegraded
+        ? `promotion tail degraded: ${(promotionTail.tailErrors || []).map((t) => t.step).join(', ')}`
+        : !engineGate
+          ? 'engine gate decision unknown after gate clear (status unreachable)'
+          : `engine still gated after clear: ${(engineGate.reasons || []).join('; ') || engineGate.decision}`);
   }
   return { cleared: true, reconciledTerminalGate: true, operationId, operationState,
     candidateCommit: op.candidateCommit ?? null, runningCommit,
     terminalizedExecuteFailure: !!terminalized,
+    terminalizedCrashInterrupted: !!terminalized?.crashInterrupted,
+    finalizedHealthyCandidate: !!finalized,
+    promotionTail,
     reason: journalTerminal?.reason ?? terminalized?.reason ?? null,
     attestationSeq: cleared.attestationB.attestationSeq,
     ungatedRestart, engineGate };
@@ -1051,14 +1263,14 @@ export async function bootstrapPromoted(sc, body = {}) {
       operationId: op.operationId, operationState: op.state,
       operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
     });
-    clearNeedsOperator(sc);
-    let engineGate = null;
-    try {
-      const after = await sc.engine.status(op.operationId, op.state);
-      const gate = after.deployment?.gate;
-      if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
-        gatePresent: gate.gatePresent, reasons: gate.reasons };
-    } catch { /* diagnostic only; attestation already issued */ }
+    const engineGate = await engineGateWithRetry(sc, op.operationId, op.state);
+    // Clear needsOperator only on a known-ungated engine decision;
+    // unknown/still-gated stays operator-visible with cause (a
+    // transient status failure is retried above, not stranded).
+    if (engineGate && !engineGate.gated) clearNeedsOperator(sc);
+    else setNeedsOperator(sc, !engineGate
+      ? 'engine gate decision unknown after re-attestation (status unreachable)'
+      : `engine still gated after re-attestation: ${(engineGate.reasons || []).join('; ') || engineGate.decision}`);
     return { promoted: false, cleared: true, reconciledTerminalGate: true,
       reattestedTerminalDeployed: true, manualPromoted, supersededStaleOperation,
       operationId: op.operationId, operationState: op.state,
@@ -1127,18 +1339,15 @@ export async function bootstrapPromoted(sc, body = {}) {
     operationId: op.operationId, operationState: 'promoted',
     operationTerminal: true, dbOperationEvidence: ev, gateState: 'absent',
   });
-  clearNeedsOperator(sc);
   // Report the engine's own gate decision after issuance: a running
   // engine predating a gate-evaluate fix stays gated-inconsistent
   // despite a valid absent attestation, and the operator tool must
   // see the reasons instead of declaring recovery complete.
-  let engineGate = null;
-  try {
-    const after = await sc.engine.status(op.operationId, 'promoted');
-    const gate = after.deployment?.gate;
-    if (gate) engineGate = { decision: gate.decision, gated: gate.gated,
-      gatePresent: gate.gatePresent, reasons: gate.reasons };
-  } catch { /* gate report is diagnostic; attestation already issued */ }
+  const engineGate = await engineGateWithRetry(sc, op.operationId, 'promoted');
+  if (engineGate && !engineGate.gated) clearNeedsOperator(sc);
+  else setNeedsOperator(sc, !engineGate
+    ? 'engine gate decision unknown after bootstrap promotion (status unreachable)'
+    : `engine still gated after bootstrap promotion: ${(engineGate.reasons || []).join('; ') || engineGate.decision}`);
   return { promoted: true, operationId: op.operationId, candidateCommit,
     runningCommit,
     attestationSeq: issued.attestationSeq, schemaVersion: ev.schemaVersion,
@@ -1199,6 +1408,13 @@ export function statusReport(sc) {
     adopted: !!sc.adoption,
     reconciled: sc.reconciled,
     needsOperator: !!(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError),
+    needsOperatorCause: (sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError)
+      ? (sc.helperError ? `helper: ${sc.helperError}`
+        : sc.needsOperatorCause || sc.orchestrator?.needsOperatorCause ||
+          (sc.gate?.gatePresent?.()
+            ? 'update gate present; operator recovery required (GUI Recover button or adopt.mjs update-run --bootstrap --reattest-deployed)'
+            : 'operator reconciliation required; see reconcileReport'))
+      : null,
     runningOperationId: sc.orchestrator?.runningOperationId ?? null,
     lastResult: sc.orchestrator?.lastResult ?? null,
     gatePresent: sc.gate ? sc.gate.gatePresent() : null,

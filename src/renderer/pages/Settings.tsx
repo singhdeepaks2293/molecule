@@ -204,6 +204,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const [dockerRun, setDockerRun] = useState<DockerUpdateRunResult | null>(null);
   const [updater, setUpdater] = useState<UpdaterStatus | null>(null);
   const [checking, setChecking] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [updating, setUpdating] = useState(false);
   // Until the first status load lands, `running` is unknown —
   // a page refresh during a build must not offer Check/Update
@@ -411,6 +412,34 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     const timer = setInterval(() => void loadStatus(), 2000);
     return () => clearInterval(timer);
   }, [running, loadStatus]);
+
+  const onOperatorRecover = useCallback(async () => {
+    if (recovering) return;
+    setRecovering(true);
+    setError(null);
+    try {
+      const res = await getApi().operatorRecover();
+      if (res.ok && res.data.recovered) {
+        notify("success", "Operator recovery complete — deployment ungated.");
+        setNotice(
+          `Recovery complete${res.data.operationState ? ` (${res.data.operationState})` : ""}` +
+            `${res.data.finalizedHealthyCandidate ? " — healthy candidate finalized as promoted" : ""}` +
+            `${res.data.terminalizedCrashInterrupted ? " — crash-interrupted operation terminalized" : ""}.`,
+        );
+      } else {
+        const reason = res.ok
+          ? (res.data.reason ?? "Operator recovery was refused.")
+          : res.error.message;
+        setError(reason);
+        notify("error", "Operator recovery refused — see the reason shown.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Operator recovery failed.");
+    } finally {
+      setRecovering(false);
+      await loadStatus({ force: true });
+    }
+  }, [recovering, loadStatus, notify]);
 
   const adoptRunning = useCallback(
     async (runningId: string | null, sameOperation: boolean) => {
@@ -1025,13 +1054,29 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           )}
         </Card>
       )}
-      {updater?.gated && !running && (!lastOp || TERMINAL_STATES.has(lastOp.state)) && (
-        <p className="form-note" role="alert">
-          The deployment is gated but no update operation is running.
-          That is an operator error state: ordinary writes stay refused
-          until the gate is reconciled through the documented recovery
-          procedure — never by deleting the gate file.
-        </p>
+      {(updater?.gated || updater?.needsOperator) && !running && canUpdate && (
+        <Card title="Operator recovery required">
+          <p className="form-note" role="alert">
+            {updater?.gated
+              ? "The deployment is gated but no update operation is running. Ordinary writes stay refused until the gate is reconciled — never by deleting the gate file."
+              : "The updater needs operator reconciliation before new updates can run."}
+            {updater?.needsOperatorCause ? <> Cause: {updater.needsOperatorCause}</> : null}
+          </p>
+          <p className="form-note">
+            Recovery is evidence-bound: it terminalizes a crash-interrupted
+            operation, finalizes a healthy running candidate, or reconciles
+            the terminal gate — only when container, environment, journal
+            and health proof all agree. It refuses otherwise.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={recovering}
+            onClick={() => void onOperatorRecover()}
+          >
+            {recovering ? "Recovering…" : "Recover deployment"}
+          </button>
+        </Card>
       )}
     </div>
   );

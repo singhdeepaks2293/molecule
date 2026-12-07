@@ -70,10 +70,19 @@ contains `/usr/local/bin/molecule-engine` with CLI modes
 **Internal HTTP** (internal network only, no published port):
 `POST /approval {operationId, candidateCommit, sessionToken}`,
 `POST /run {operationId}` (202, idempotent; 409 terminal),
-`GET /status`, `POST /operator/reconcile-clear {acknowledge,
-operationId, operationState}`, `POST /operator/acknowledge-breach
-{imageId}`, `POST /operator/adopt`, `POST /operator/rotate-keys`,
-`POST /operator/recover-bundle {bundleText, passphrase}`.
+`GET /status`, `POST /operator/reconcile-terminal-gate
+{acknowledge, operationId?, sessionToken?}` (evidence-bound:
+terminalize crash-interrupted/execute-failed, finalize healthy
+candidate, or terminal-gate reconcile), `POST
+/operator/bootstrap-promoted {acknowledge, operationId?,
+candidateCommit?, sessionToken?, reattestOnly?}`, `POST
+/operator/reconcile-clear {acknowledge, operationId}` (guarded
+alias delegating to reconcile-terminal-gate), `POST
+/operator/acknowledge-breach {acknowledge, imageId}`, `POST
+/operator/adopt`, `POST /operator/rotate-keys`, `POST
+/operator/recover-bundle {bundleText, passphrase}`. The GUI
+reaches reconcile/bootstrap via web-server `app.operatorRecover`
+(update:admin verified, explicit acknowledgement).
 
 **Key bundle** v1: JSON envelope, scrypt N=32768 r=8 p=1 keyLen=32
 (exact; deviation refuses before KDF work), 16-byte salt,

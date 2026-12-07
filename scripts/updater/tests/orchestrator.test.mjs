@@ -129,7 +129,8 @@ class FakeDocker {
 class FakeCompose {
   constructor(docker) { this.docker = docker; this.calls = []; }
   async renderConfig() {
-    return 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n';
+    return 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n' +
+      '    cap_add:\n      - SETUID\n      - SETGID\n      - CHOWN\n      - FOWNER\n      - KILL\n';
   }
   contextRecord() { return { projectName: 'mol', projectDirectory: '/proj' }; }
   async stopService() { this.calls.push('stop'); this.docker.running = false; }
@@ -143,7 +144,8 @@ class FakeCompose {
     this.docker.images.set(CANDIDATE_ID, {
       Id: CANDIDATE_ID, Size: 1100,
       Config: { Labels: { 'org.opencontainers.image.revision': candidateCommit },
-        Env: [`MOLECULE_COMMIT=${candidateCommit}`] },
+        Env: [`MOLECULE_COMMIT=${candidateCommit}`], User: '',
+        Entrypoint: ['node', 'scripts/entrypoint.mjs'] },
     });
     this.docker.tags.set(commitTag(candidateCommit), CANDIDATE_ID);
     return { tag: commitTag(candidateCommit), outputTail: '' };
@@ -394,7 +396,8 @@ test('disk: staged candidate image reused, no rebuild, headroom-only need', asyn
   s.docker.images.set(CANDIDATE_ID, {
     Id: CANDIDATE_ID, Size: 1100,
     Config: { Labels: { 'org.opencontainers.image.revision': CANDIDATE },
-      Env: [`MOLECULE_COMMIT=${CANDIDATE}`] },
+      Env: [`MOLECULE_COMMIT=${CANDIDATE}`], User: '',
+      Entrypoint: ['node', 'scripts/entrypoint.mjs'] },
   });
   s.docker.tags.set(commitTag(CANDIDATE), CANDIDATE_ID);
   s.docker.tags.set('molecule-web:staged', CANDIDATE_ID);
@@ -660,9 +663,10 @@ test('candidate compose up throws: may-started routes to rollback, deployed tagg
 test('compose drift after snapshot: decrypted compare refuses lifecycle, recovers previous', async () => {
   const s = setup();
   let renders = 0;
+  const caps = '    cap_add:\n      - SETUID\n      - SETGID\n      - CHOWN\n      - FOWNER\n      - KILL\n';
   s.compose.renderConfig = async () => (++renders === 1
-    ? 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n'
-    : 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n    privileged: true\n');
+    ? 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n' + caps
+    : 'services:\n  molecule-web:\n    image: molecule-web:aaaaaaaaaaaa\n    privileged: true\n' + caps);
   await approve(s);
   await s.orchestrator.acceptRun('op1', { wait: true });
   assert.equal(s.orchestrator.lastResult.outcome, 'failed');

@@ -31,6 +31,8 @@
  *    unavailable); the UI polls update.status. The session token is
  *    forwarded once for the sidecar's own auth.me verification over
  *    the internal channel; it is never stored or logged here.
+ *  - app.operatorRecover — evidence-bound operator recovery,
+ *    update:admin verified, explicit acknowledgement required.
  *  - app.updaterStatus — availability probe: auth.me-verified, then
  *    forwards the sidecar's GET /status (current commit, public-key
  *    fingerprint, baseline-unverified flag, approval state, stage).
@@ -386,6 +388,62 @@ async function handleUpdaterStatus(params) {
     currentCommit: deployedCommit,
     deployedCommit,
   });
+}
+
+
+/**
+ * app.operatorRecover — GUI operator recovery (DeepSeek E2E audit
+ * C5: recovery was shell-only while the UI showed the gated state).
+ * update:admin verified here via auth.me; the session token is
+ * forwarded so the sidecar witnesses it again. Explicit Admin
+ * acknowledgement is required in the request; the sidecar path is
+ * evidence-bound (terminalize crash-interrupted / finalize healthy
+ * candidate / terminal-gate reconcile when the gate is present,
+ * bootstrap re-attest when absent) and refuses on any proof
+ * mismatch — this proxy never deletes a gate or forces a state.
+ */
+async function handleOperatorRecover(params) {
+  const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+  const username = await verifyUpdateAdmin(sessionId);
+  if (username === null) {
+    return apiFail("PERMISSION_DENIED", "Only an Admin (update:admin) can run operator recovery.");
+  }
+  if (params.acknowledge !== true) {
+    return apiFail("VALIDATION_ERROR", "Operator recovery requires explicit acknowledgement.");
+  }
+  const statusRes = await sidecarCall("GET", "/status");
+  if (!statusRes || statusRes.status >= 400 || !statusRes.body) {
+    return apiOk({ recovered: false, ...unavailableData() });
+  }
+  if (statusRes.body.runningOperationId) {
+    return apiOk({
+      recovered: false, code: "ALREADY_RUNNING",
+      runningOperationId: statusRes.body.runningOperationId,
+      reason: `Update operation ${statusRes.body.runningOperationId} is still running; recovery refuses while a run executes.`,
+    });
+  }
+  const gatePresent = statusRes.body.gatePresent === true || statusRes.body.gated === true;
+  const payload = { acknowledge: true, sessionToken: sessionId };
+  let res = gatePresent
+    ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload)
+    : await sidecarCall("POST", "/operator/bootstrap-promoted", payload);
+  // Gate-absent stale duplicate prepare needs the reattestOnly
+  // supersede path; retry once with it when the first refusal
+  // names that state. Any other refusal stands.
+  if (!gatePresent && res && res.status >= 400 &&
+      /reattestOnly|stale|supersede/i.test(sidecarReason(res.body, ""))) {
+    res = await sidecarCall("POST", "/operator/bootstrap-promoted",
+      { ...payload, reattestOnly: true });
+  }
+  if (!res) return apiOk({ recovered: false, ...unavailableData() });
+  if (res.status >= 400) {
+    return apiOk({
+      recovered: false,
+      code: "RECOVERY_REFUSED",
+      reason: sidecarReason(res.body, "Operator recovery was refused; see updater journal."),
+    });
+  }
+  return apiOk({ recovered: true, ...res.body });
 }
 
 /**
@@ -747,11 +805,14 @@ const server = createServer(async (req, res) => {
       // Intercepted update methods: handled here, never forwarded
       // to the engine (plan D2). Result is the ApiResult envelope,
       // same shape the Electron bridge returns.
-      if (body.method === "app.updateRun" || body.method === "app.updaterStatus") {
+      if (body.method === "app.updateRun" || body.method === "app.updaterStatus" ||
+          body.method === "app.operatorRecover") {
         const result =
           body.method === "app.updateRun"
             ? await handleUpdateRun(params)
-            : await handleUpdaterStatus(params);
+            : body.method === "app.operatorRecover"
+              ? await handleOperatorRecover(params)
+              : await handleUpdaterStatus(params);
         const outcome = result.ok
           ? result.data?.accepted === false || result.data?.unavailable
             ? (result.data.code ?? "unavailable")
