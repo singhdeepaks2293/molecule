@@ -96,7 +96,9 @@ class FakeDocker {
         ok: true, db: this.dbBytes ?? 0, '-wal': this.walBytes ?? 0,
         '-shm': 0, totalBytes: (this.dbBytes ?? 0) + (this.walBytes ?? 0) }) };
     }
-    if (joined.includes('--backup-db')) {
+    if (joined.includes('backup-fallback.mjs')) {
+      // Primary quiesced-copy backup (direct RO --backup-db is gone:
+      // WAL + RO mount has no writable -shm, live op13d0dfd2).
       const name = cmd[cmd.length - 1].split('/').pop();
       const file = path.join(this.backupsDir, name);
       execFileSync('sqlite3', [file,
@@ -927,44 +929,32 @@ test('dbEvidence operation mismatch refused; confirmAppExited requires exited st
   } finally { Date.now = realNow; }
 });
 
-test('E2E simulation: direct backup RO failure -> fallback -> promotion ungated; health-fail -> rollback ungated', async () => {
-  // Success path with the live backup collision shape: direct
-  // --backup-db creates a partial destination then fails; the
-  // quiesced-copy fallback discards it and produces the backup.
+test('E2E simulation: quiesced-copy primary backup -> promotion ungated; health-fail -> rollback ungated', async () => {
+  // Success path, live op13d0dfd2 shape: backup is quiesced-copy
+  // from the start — no direct RO --backup-db attempt, no partial
+  // destination, method journaled explicitly (never silent).
   const s = setup();
-  const origRun = s.docker.runHelper.bind(s.docker);
-  let directTried = false;
-  s.docker.runHelper = async (args) => {
-    const joined = args.cmd.join(' ');
-    if (joined.includes('--backup-db') && !directTried) {
-      directTried = true;
-      const name = args.cmd[args.cmd.length - 1].split('/').pop();
-      fs.writeFileSync(path.join(s.cfg.backupsDir, name), 'partial');
-      s.docker.helperRuns.push({ cmd: args.cmd, mounts: args.mounts, image: args.helperImageId });
-      return { containerId: 'h', exitCode: 1, logs: '{"error":"backup failed: unable to open database file","ok":false}' };
-    }
-    if (joined.includes('backup-fallback')) {
-      const name = args.cmd[args.cmd.length - 1].split('/').pop();
-      const file = path.join(s.cfg.backupsDir, name);
-      fs.rmSync(file, { force: true }); // discard unverified partial
-      execFileSync('sqlite3', [file,
-        'CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES (28);']);
-      s.docker.helperRuns.push({ cmd: args.cmd, mounts: args.mounts, image: args.helperImageId });
-      return { containerId: 'h', exitCode: 0, logs: '{"removedUnverifiedPartial":"' + name + '"}' };
-    }
-    return origRun(args);
-  };
   await approve(s);
   await s.orchestrator.acceptRun('op1', { wait: true });
   assert.equal(s.orchestrator.lastResult.outcome, 'promoted', JSON.stringify(s.orchestrator.lastResult));
-  assert.equal(directTried, true);
-  assert.ok(s.journal.records.some((r) => r.action === 'backup-fallback'));
-  assert.ok(s.journal.records.some((r) => r.kind === 'backup-verified'));
+  const backupRuns = s.docker.helperRuns.filter((r) =>
+    r.cmd.join(' ').includes('backup-fallback.mjs'));
+  assert.equal(backupRuns.length, 1);
+  assert.ok(!s.docker.helperRuns.some((r) => r.cmd.includes('--backup-db')),
+    'no direct RO backup attempt');
+  const method = s.journal.records.find((r) => r.action === 'backup-method');
+  assert.equal(method?.method, 'quiesced-copy');
+  assert.ok(!s.journal.records.some((r) => r.action === 'backup-fallback'));
+  const verified = s.journal.records.find((r) => r.kind === 'backup-verified');
+  assert.equal(verified?.method, 'quiesced-copy');
+  assert.equal(verified?.schemaVersion, 28);
+  assert.equal(verified?.mode, 0o640);
   assert.equal(s.gate.gatePresent(), false);
   assert.equal(s.gate.readAttestation().gateState, 'absent');
   assert.equal(s.gate.readAttestation().operationId, 'op1');
   assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_START_MAINTENANCE, '0');
-  assert.ok(s.orchestrator.liveLog.snapshot().lines.length > 0);
+  assert.ok(s.orchestrator.liveLog.snapshot().lines
+    .some((l) => l.includes('quiesced-copy')));
 
   // Rollback path: candidate health fails after migration, backup
   // restored, previous serving ungated (sign-in not refused).

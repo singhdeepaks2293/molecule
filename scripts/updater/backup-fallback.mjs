@@ -1,13 +1,22 @@
 #!/usr/bin/env node
-// Quiesced-copy WAL fallback (plan D4 step 7, Q-2), run ONLY inside the
-// trusted helper one-off. Precondition proven by the sidecar before
-// invoking: old engine exited, gate set, sole-writer asserted, no
-// writer can start — so molecule.db + molecule.db-wal on the
-// read-only data mount are static files. Copies both (hashing each)
-// to a fresh mkdtemp workdir on the backups volume, then runs the
-// engine Online Backup API from that read-write copy. Consistency
-// comes from the no-writer precondition; the artifact is still
-// produced and verified via the Backup API, never a raw file copy.
+// Quiesced-copy WAL backup (plan D4 step 7, Q-2) — the PRIMARY
+// backup method, run ONLY inside the trusted helper one-off.
+// (Filename is historical: it began as a fallback, but direct
+// read-only --backup-db against the WAL database on the RO data
+// mount cannot create/recover the -shm wal-index and fails
+// "unable to open database file" — live op13d0dfd2. There is no
+// direct attempt any more, so no partial destination is ever
+// created or discarded here.)
+// Precondition proven by the sidecar before invoking: old engine
+// exited, gate set, sole-writer asserted, no writer can start —
+// so molecule.db + molecule.db-wal on the read-only data mount
+// are static files. Copies both (hashing each, never -shm: a
+// stale wal-index must not be replayed) to a fresh mkdtemp
+// workdir on the backups volume, then runs the engine Online
+// Backup API from that read-write copy, where WAL recovery can
+// create its own -shm. Consistency comes from the no-writer
+// precondition; the artifact is still produced and verified via
+// the Backup API, never a raw file copy.
 // A predictable .quiesced-<pid> dir is never reused: a stale WAL
 // from a crashed fallback must not be replayed into a later backup.
 // Usage: backup-fallback.mjs <srcDb> <dstBackup> [engineBin]
@@ -47,28 +56,23 @@ try {
     const st = lstatRegular(from, { required: suffix === '' });
     if (!st) continue;
     const data = fs.readFileSync(from);
-    if (data.length !== st.size) throw new Error(`${from} changed size during quiesced copy; refusing`);
+    const after = lstatRegular(from);
+    if (data.length !== st.size || after.size !== st.size ||
+        after.ino !== st.ino || after.mtimeMs !== st.mtimeMs) {
+      throw new Error(`${from} changed during quiesced copy; refusing (quiesced precondition violated)`);
+    }
     const hash = createHash('sha256').update(data).digest('hex');
     const fd = fs.openSync(copyDb + suffix, 'wx', 0o600);
     try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     console.log(JSON.stringify({ copied: path.basename(from), sha256: hash, size: data.length }));
   }
-  // The orchestrator invokes this fallback only after the direct backup
-  // failed and before any backup-verified journal record, so an existing
-  // destination is that attempt's unverified partial file (the engine
-  // creates dst, then fails, and --backup-db refuses to overwrite).
-  // Discard only a regular file proven by lstat; a symlink/non-file
-  // at the destination is refused, never unlinked-and-followed.
+  // No direct attempt precedes this any more, so an existing
+  // destination is never an unverified partial of ours to discard:
+  // refuse it (regular file, symlink, or sidecar) untouched.
   for (const suffix of ['', '-wal', '-shm']) {
-    const partial = dst + suffix;
     let st = null;
-    try { st = fs.lstatSync(partial); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    if (!st) continue;
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`partial backup ${partial} is not a regular file; refusing to discard`);
-    }
-    fs.unlinkSync(partial);
-    console.log(JSON.stringify({ removedUnverifiedPartial: path.basename(partial) }));
+    try { st = fs.lstatSync(dst + suffix); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    if (st) throw new Error(`backup destination ${dst + suffix} already exists; refusing to overwrite or discard`);
   }
   const r = spawnSync(engineBin, ['--backup-db', copyDb, dst], { encoding: 'utf8' });
   process.stdout.write(r.stdout || '');

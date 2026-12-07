@@ -1364,28 +1364,32 @@ export class UpdateOrchestrator {
       phase = 'backup';
       const backupName = `backup-${operationId}.db`;
       const backupPath = path.join(cfg.backupsDir, backupName);
+      // Primary method is quiesced-copy, NOT direct RO --backup-db:
+      // the live DB is WAL-mode and /data is mounted read-only, so
+      // SQLite cannot create/recover the -shm wal-index there and
+      // direct backup fails "unable to open database file" (live
+      // op13d0dfd2; immutable=1 would silently ignore the WAL and
+      // is never acceptable). Precondition is already proven above:
+      // gate set, old engine exited, sole-writer asserted — db+wal
+      // are static. The helper copies db+wal (never -shm) to a
+      // private RW workdir and runs the same Online Backup API
+      // from that copy; verification below is unchanged. The
+      // script keeps its historical backup-fallback.mjs name for
+      // helper-image compatibility.
+      this.journal.append('observation', { operationId, action: 'backup-method',
+        method: 'quiesced-copy',
+        reason: 'WAL database on read-only mount: direct RO backup cannot create/recover -shm; quiesced-copy is primary' });
+      this.liveLog.push('creating verified backup (quiesced-copy: WAL database, read-only data mount)…');
       const backupRun = await this.helperOneOff(operationId, 'backup-create', {
-        cmd: ['--backup-db', '/data/molecule.db', `/backups/${backupName}`],
+        entrypoint: ['node'],
+        cmd: ['/opt/updater/backup-fallback.mjs', '/data/molecule.db', `/backups/${backupName}`],
         mounts: [
           { Type: 'volume', Source: cfg.dataVolumeName, Target: '/data', ReadOnly: true },
           { Type: 'volume', Source: cfg.backupsVolumeName, Target: '/backups', ReadOnly: false },
         ],
       });
       if (backupRun.exitCode !== 0) {
-        // Q-2 quiesced-copy WAL fallback: RO WAL access may not permit
-        // Backup API incorporation. Old engine exited + gate set means
-        // db+wal are static; helper copies both and backs up from copy.
-        this.journal.append('observation', { operationId, action: 'backup-fallback',
-          reason: `direct RO backup exit ${backupRun.exitCode}; quiesced-copy fallback` });
-        const fb = await this.helperOneOff(operationId, 'backup-create-fallback', {
-          entrypoint: ['node'],
-          cmd: ['/opt/updater/backup-fallback.mjs', '/data/molecule.db', `/backups/${backupName}`],
-          mounts: [
-            { Type: 'volume', Source: cfg.dataVolumeName, Target: '/data', ReadOnly: true },
-            { Type: 'volume', Source: cfg.backupsVolumeName, Target: '/backups', ReadOnly: false },
-          ],
-        });
-        if (fb.exitCode !== 0) throw new Error(`backup helper exit ${backupRun.exitCode}: ${(backupRun.logs || '').slice(-300)}; fallback exit ${fb.exitCode}: ${fb.logs.slice(-500)}`);
+        throw new Error(`backup helper (quiesced-copy) exit ${backupRun.exitCode}: ${String(backupRun.logs || '').slice(-500)}`);
       }
       backup = await this.act('backup-verify', operationId, { backupName },
         () => this.backupVerifyFn(backupPath, { sqliteBin: cfg.sqliteBin,
@@ -1401,7 +1405,8 @@ export class UpdateOrchestrator {
         throw new Error(`backup schema ${backup.schemaVersion} != deployed schema ${deployedSchema} (maxRollback ${manifest.maxRollbackSchema}, minCompatible ${manifest.minCompatibleSchema}); refusing candidate start`);
       }
       this.journal.append('backup-verified', {
-        operationId, backupName, sha256: backup.sha256, size: backup.size,
+        operationId, backupName, method: 'quiesced-copy',
+        sha256: backup.sha256, size: backup.size,
         schemaVersion: backup.schemaVersion, sourceImageId: deployed.imageId,
         uid: backup.uid ?? null, gid: backup.gid ?? null, mode: backup.mode ?? null,
       });
