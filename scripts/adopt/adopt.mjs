@@ -42,8 +42,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  APP_IMAGE_REPO, APP_SERVICE, CANONICAL_REMOTE, GID_RPC, UID_ENGINE,
-  UID_WEB, VOLUMES, adoptionTags, assessResumeEvidence,
+  APP_IMAGE_REPO, APP_SERVICE, BACKUP_SCRATCH_FILES, CANONICAL_REMOTE,
+  GID_RPC, UID_ENGINE, UID_WEB, VOLUMES, adoptionTags, assessResumeEvidence,
   backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyEvidence,
   commit12, dbEvidenceOwnershipHint, decryptBundle, dekFormatCheck,
@@ -403,7 +403,8 @@ function sqliteStandaloneCheck(dbPath) {
  * cap-dropped root can traverse a bind mount of it (the live Step 6
  * failure), and the host may have no sqlite3 at all. So: copy
  * db+wal+shm+dek to a host scratch dir (0700), chown the copy to the
- * engine UID via a root one-off (CAP_CHOWN only), then run sqlite3
+ * engine UID via explicit-path root one-offs (CAP_CHOWN only; a
+ * recursive chown cannot read the 0700 scratch dir), then run sqlite3
  * pragmas and the engine checks as the engine UID on the disposable
  * copy. The backup is never mounted or modified. Claims stay
  * separate: inventory (host), database integrity (helper sqlite3 on
@@ -415,14 +416,21 @@ function helperScratchBackupCheck(backupDir, helperImage) {
   chmodSync(tmp, 0o700);
   const copied = [];
   try {
-    for (const name of ["molecule.db", "molecule.db-wal", "molecule.db-shm", "dek.key"]) {
+    for (const name of BACKUP_SCRATCH_FILES) {
       const src = join(backupDir, name);
       if (!existsSync(src)) continue;
       copyFileSync(src, join(tmp, name));
       chmodSync(join(tmp, name), 0o600);
       copied.push(name);
     }
-    const chown = run(backupScratchChownArgs(tmp, helperImage, UID_ENGINE, UID_ENGINE));
+    // Explicit-path chown sequence (dir to root, known files, dir to
+    // engine): `chown -R` cannot read the 0700 operator-owned
+    // scratch dir as cap-dropped root. Stop at the first failure.
+    let chown = { status: 0, stdout: "", stderr: "" };
+    for (const args of backupScratchChownArgs(tmp, helperImage, UID_ENGINE, UID_ENGINE, copied)) {
+      chown = run(args);
+      if (chown.status !== 0) break;
+    }
     if (chown.status !== 0) {
       const detail = (chown.stderr || chown.stdout).trim().slice(0, 300);
       return {
@@ -472,8 +480,16 @@ function helperScratchBackupCheck(backupDir, helperImage) {
   } finally {
     // Chown the copy back to the operator so host cleanup can remove
     // it; if that fails, still try (parent dir is operator-owned).
+    // Same explicit sequence, best-effort: pass every name the
+    // sqlite/engine runs may have created on the copy (wal/shm even
+    // if not copied, plus a rollback journal) — missing operands
+    // make that one chown exit non-zero but the rest still apply,
+    // and the final dir hand-over runs regardless.
     if (typeof process.getuid === "function") {
-      run(backupScratchChownArgs(tmp, helperImage, process.getuid(), process.getgid()));
+      const cleanupNames = [...BACKUP_SCRATCH_FILES, "molecule.db-journal"];
+      for (const args of backupScratchChownArgs(tmp, helperImage, process.getuid(), process.getgid(), cleanupNames)) {
+        run(args);
+      }
     }
     rmSync(tmp, { recursive: true, force: true });
   }

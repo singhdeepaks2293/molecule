@@ -3,8 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  adoptionTags, assessResumeEvidence, backupEngineHelpArgs,
-  backupScratchChownArgs, backupScratchEngineArgs,
+  BACKUP_SCRATCH_FILES, adoptionTags, assessResumeEvidence,
+  backupEngineHelpArgs, backupScratchChownArgs, backupScratchEngineArgs,
   backupScratchSqliteArgs, canonicalPathCheck, classifyDataInventory,
   classifyEvidence, dbEvidenceOwnershipHint, dekFormatCheck,
   detectExistingAdoption, ownershipApplyArgs, ownershipEnumerateArgs,
@@ -113,12 +113,43 @@ test("backup scratch: chown copy to engine UID, helper sqlite3/engine on copy", 
   // Backup dir is operator-owned 0700/0600: helper UID (and
   // cap-dropped root) cannot traverse it bind-mounted, and the host
   // may have no sqlite3. Scratch copy is chowned, backup untouched.
-  const chown = backupScratchChownArgs("/tmp/scratch", "helper:img", 10002, 10002);
-  assert.equal(chown[chown.indexOf("--user") + 1], "0:0");
-  assert.equal(chown[chown.indexOf("--cap-drop") + 1], "ALL");
-  assert.equal(chown[chown.indexOf("--cap-add") + 1], "CHOWN");
-  assert.ok(chown.includes("/tmp/scratch:/scratch"));
-  assert.deepEqual(chown.slice(-3), ["-R", "10002:10002", "/scratch"]);
+  // Explicit-path sequence, never `chown -R`: cap-dropped root
+  // (CHOWN only, no DAC_OVERRIDE) cannot READ the 0700
+  // operator-owned scratch dir to recurse, nor search it to reach
+  // the files. Dir to root first (root then owns the 0700 dir),
+  // known files explicitly, dir itself to the target UID last.
+  const copied = ["molecule.db", "dek.key"]; // wal/shm absent
+  const sequence = backupScratchChownArgs("/tmp/scratch", "helper:img", 10002, 10002, copied);
+  assert.equal(sequence.length, 3);
+  for (const chown of sequence) {
+    assert.equal(chown[chown.indexOf("--user") + 1], "0:0");
+    assert.equal(chown[chown.indexOf("--cap-drop") + 1], "ALL");
+    assert.equal(chown[chown.indexOf("--cap-add") + 1], "CHOWN");
+    assert.ok(!chown.includes("DAC_OVERRIDE"));
+    assert.ok(!chown.includes("-R"));
+    assert.ok(chown.includes("/tmp/scratch:/scratch"));
+    assert.equal(chown[chown.indexOf("--entrypoint") + 1], "chown");
+  }
+  assert.deepEqual(sequence[0].slice(-2), ["0:0", "/scratch"]);
+  assert.deepEqual(sequence[1].slice(-3),
+    ["10002:10002", "/scratch/molecule.db", "/scratch/dek.key"]);
+  assert.deepEqual(sequence[2].slice(-2), ["10002:10002", "/scratch"]);
+  // Default file list is the full known set; cleanup direction
+  // (back to the operator) is the same shape with operator IDs.
+  assert.deepEqual([...BACKUP_SCRATCH_FILES],
+    ["molecule.db", "molecule.db-wal", "molecule.db-shm", "dek.key"]);
+  const back = backupScratchChownArgs("/tmp/scratch", "helper:img", 1000, 1000);
+  assert.deepEqual(back[1].slice(-5),
+    ["1000:1000", ...BACKUP_SCRATCH_FILES.map((n) => `/scratch/${n}`)]);
+  assert.deepEqual(back[2].slice(-2), ["1000:1000", "/scratch"]);
+  // No files copied: dir hand-over only, no empty-operand chown.
+  assert.equal(backupScratchChownArgs("/tmp/scratch", "helper:img", 10002, 10002, []).length, 2);
+  // Names are basenames only — no escaping the scratch dir.
+  for (const bad of ["../dek.key", "sub/dek.key", ".", "..", ""]) {
+    assert.throws(
+      () => backupScratchChownArgs("/tmp/scratch", "helper:img", 10002, 10002, [bad]),
+      /plain basename/, bad);
+  }
 
   const sqlite = backupScratchSqliteArgs("/tmp/scratch", "helper:img", "integrity_check");
   assert.ok(!sqlite.includes("--user")); // engine UID, owner of the copy

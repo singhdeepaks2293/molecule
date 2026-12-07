@@ -481,26 +481,68 @@ export function verifyInventory(actualEntries, manifestEntries) {
  * and root with all capabilities dropped cannot either (root is not
  * the owner, so other-bits apply). The working shape: copy
  * db+wal+shm+dek to a host scratch dir, chown the copy to the engine
- * UID via a root one-off (CAP_CHOWN only), then run sqlite3 / the
+ * UID via root one-offs (CAP_CHOWN only), then run sqlite3 / the
  * engine as the engine UID against the disposable copy. The backup
  * itself is never mounted into a container and never modified; WAL
  * recovery/checkpointing happens on the copy, which is what makes
  * the integrity claim cover the WAL contents too.
  */
+
+/** The only files ever copied into the backup-verification scratch
+ * dir (wal/shm may be absent from the backup; db+dek are required
+ * by verifyInventory). Single source for the copy loop and for the
+ * explicit-path scratch chown below. */
+export const BACKUP_SCRATCH_FILES = Object.freeze([
+  "molecule.db", "molecule.db-wal", "molecule.db-shm", "dek.key",
+]);
 function backupScratchBase(scratchDir) {
   return ["docker", "run", "--rm", "--network", "none", "--read-only",
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--tmpfs", "/tmp", "-v", `${scratchDir}:/scratch`];
 }
 
-/** Root one-off chown of the scratch copy (to engine UID, or back to
- * the operator for cleanup). CAP_CHOWN is the only capability added. */
-export function backupScratchChownArgs(scratchDir, helperImage, uid, gid) {
-  return ["docker", "run", "--rm", "--network", "none", "--read-only",
+/**
+ * Root one-off chowns of the scratch copy (to the engine UID, or
+ * back to the operator for cleanup), as a SEQUENCE of docker argv
+ * arrays to run in order. CAP_CHOWN is the only capability added —
+ * deliberately no DAC_OVERRIDE, which is why this cannot be a
+ * single `chown -R /scratch`: recursion must READ the directory to
+ * enumerate it, and cap-dropped root is not the owner of the 0700
+ * operator-owned scratch dir, so other-bits (none) apply and the
+ * live run failed with "cannot read directory /scratch: Permission
+ * denied". Chowning the explicit files first fails too: resolving
+ * /scratch/<file> needs search (x) on /scratch, which root likewise
+ * lacks. The explicit sequence that works with CAP_CHOWN alone:
+ *   1. chown 0:0 /scratch        — resolving /scratch needs only x
+ *      on /, and CAP_CHOWN permits the ownership change; root now
+ *      OWNS the 0700 dir, so owner rwx applies to the next step.
+ *   2. chown uid:gid /scratch/<each known file> — explicit paths,
+ *      no directory read.
+ *   3. chown uid:gid /scratch    — hand the dir itself over last,
+ *      so the target UID ends up owning dir (0700) and files (0600).
+ * fileNames must be exactly the files present (the copy loop's
+ * list): a missing operand makes chown exit non-zero. For cleanup
+ * the caller passes every name sqlite/engine may have created and
+ * ignores the status (missing operands error but the rest are
+ * still chowned; step 3 still runs).
+ */
+export function backupScratchChownArgs(scratchDir, helperImage, uid, gid, fileNames = BACKUP_SCRATCH_FILES) {
+  for (const name of fileNames) {
+    if (typeof name !== "string" || !name || name.includes("/") || name === "." || name === "..") {
+      throw new Error(`backup scratch file name must be a plain basename: ${name}`);
+    }
+  }
+  const oneOff = (owner, paths) => ["docker", "run", "--rm", "--network", "none", "--read-only",
     "--cap-drop", "ALL", "--cap-add", "CHOWN",
     "--security-opt", "no-new-privileges", "--user", "0:0",
     "-v", `${scratchDir}:/scratch`, "--entrypoint", "chown", helperImage,
-    "-R", `${uid}:${gid}`, "/scratch"];
+    owner, ...paths];
+  const sequence = [oneOff("0:0", ["/scratch"])];
+  if (fileNames.length) {
+    sequence.push(oneOff(`${uid}:${gid}`, fileNames.map((name) => `/scratch/${name}`)));
+  }
+  sequence.push(oneOff(`${uid}:${gid}`, ["/scratch"]));
+  return sequence;
 }
 
 /** sqlite3 integrity/foreign-key pragma against the scratch copy,
