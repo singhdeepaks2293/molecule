@@ -525,6 +525,41 @@ pub fn create_operation(
     Ok(id)
 }
 
+/// Atomically create an operation only if no fresh non-terminal
+/// operation exists. The check and insert run under one
+/// `BEGIN IMMEDIATE` write transaction, closing the race between
+/// `refuse_if_fresh_nonterminal` and a concurrent prepare creating
+/// the duplicate row that broke the attestation/latest binding
+/// live (2026-12-07). This is the enforceable equivalent of a
+/// unique partial index on non-terminal rows: a literal index
+/// cannot express the stale-prebuilding exception, and creating
+/// one by migration would fail (or, if deduped by recency, cancel
+/// the actually-running operation) on a database that already
+/// holds a duplicate beside a running update.
+pub fn create_operation_if_no_fresh_nonterminal(
+    conn: &rusqlite::Connection,
+    requested_by: &str,
+    remote_url: &str,
+    branch: &str,
+    tag: Option<&str>,
+) -> Result<String, ApiError> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(ApiError::from)?;
+    let result = (|| -> Result<String, ApiError> {
+        refuse_if_fresh_nonterminal(conn, "update.prepare", None)?;
+        create_operation(conn, requested_by, remote_url, branch, tag)
+    })();
+    match result {
+        Ok(id) => {
+            conn.execute_batch("COMMIT").map_err(ApiError::from)?;
+            Ok(id)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 /// Load an operation by id.
 pub fn get_operation(
     conn: &rusqlite::Connection,
@@ -2274,7 +2309,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             if fresh_nonterminal_operation(&engine.conn, None)?.is_some() {
                 return Err(e);
             }
-            if let Ok(id) = create_operation(
+            if let Ok(id) = create_operation_if_no_fresh_nonterminal(
                 &engine.conn,
                 &actor,
                 &canonical_remote(),
@@ -2296,7 +2331,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         refuse_if_fresh_nonterminal(&engine.conn, "update.prepare", None)?;
         // No update: record the no-op as cancelled rather than
         // leaving a dangling row.
-        let operation_id = create_operation(
+        let operation_id = create_operation_if_no_fresh_nonterminal(
             &engine.conn,
             &actor,
             &canonical_remote(),
@@ -2399,7 +2434,7 @@ pub fn prepare(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     }
     // Fresh operation: durable from here, transitioning as the
     // verification/classification stages complete.
-    let operation_id = create_operation(
+    let operation_id = create_operation_if_no_fresh_nonterminal(
         &engine.conn,
         &actor,
         &canonical_remote(),
@@ -3861,6 +3896,26 @@ mod tests {
         // Terminal operations never block.
         transition_operation(&conn, &keep, "failed", Some("done")).unwrap();
         assert!(refuse_if_fresh_nonterminal(&conn, "update.prepare", None).is_ok());
+    }
+
+    #[test]
+    fn guarded_create_is_atomic_against_fresh_nonterminal() {
+        let conn = operations_conn();
+        let first = create_operation_if_no_fresh_nonterminal(
+            &conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap();
+        walk_to(&conn, &first, "verifying");
+        // A concurrent/duplicate prepare cannot insert a second
+        // non-terminal row; the refusal leaves exactly one row.
+        let err = create_operation_if_no_fresh_nonterminal(
+            &conn, "admin", CANONICAL_REMOTE_URL, "main", None).unwrap_err();
+        assert!(err.message.contains(&first), "{}", err.message);
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM update_operations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        // Once terminal, creation succeeds again.
+        transition_operation(&conn, &first, "cancelled", Some("done")).unwrap();
+        assert!(create_operation_if_no_fresh_nonterminal(
+            &conn, "admin", CANONICAL_REMOTE_URL, "main", None).is_ok());
     }
 
     #[test]

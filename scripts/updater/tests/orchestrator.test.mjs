@@ -9,7 +9,7 @@ import { KeyMaterial } from '../lib/keybundle.mjs';
 import { GateManager } from '../lib/attestation.mjs';
 import { ApprovalStore } from '../lib/approval.mjs';
 import { Retention, commitTag } from '../lib/retention.mjs';
-import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason } from '../lib/orchestrator.mjs';
+import { UpdateOrchestrator, isHandoverComplete, handoverWaitReason, healthFailureReason, envReadableVerdict } from '../lib/orchestrator.mjs';
 import { auditHelperSpec, helperSpec } from '../lib/docker.mjs';
 import { parseManaged } from '../lib/envfile.mjs';
 
@@ -636,6 +636,29 @@ test('pollHealth expectedState mismatch resyncs and retries', async () => {
   assert.equal(health.passed, true);
   assert.equal(s.orchestrator.opState, 'maintenance');
   assert.ok(s.journal.last((r) => r.action === 'health-expected-state-resync'));
+});
+
+test('pollHealth bound to expected container ID+image; wrong container never passes', async () => {
+  const s = setup();
+  s.orchestrator.opState = 'validating';
+  // Engine+HTTP pass, but the app container is not the captured one.
+  const bad = await s.orchestrator.pollHealth('op1', DEPLOYED,
+    new Date(Date.now() + 30), { containerId: 'other-container', imageId: DEPLOYED_ID });
+  assert.equal(bad.passed, false);
+  assert.match(bad.reason, /container: app container app-container/);
+  const good = await s.orchestrator.pollHealth('op1', DEPLOYED,
+    new Date(Date.now() + 60000), { containerId: 'app-container', imageId: DEPLOYED_ID });
+  assert.equal(good.passed, true);
+});
+
+test('env preflight verdict: sidecar-owned 0640 is host lockout, operator/0644 pass', () => {
+  assert.equal(envReadableVerdict({ uid: 10003, gid: 10003, mode: 0o640 }).hostReadable, false);
+  assert.equal(envReadableVerdict({ uid: 10003, gid: 10003, mode: 0o644 }).hostReadable, true);
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 10003, mode: 0o640 }).hostReadable, true);
+  assert.equal(envReadableVerdict({ uid: 1000, gid: 1000, mode: 0o600 }).hostReadable, true);
+  const s = setup();
+  assert.equal(s.orchestrator.verifyEnvReadable('op1').hostReadable, true);
+  assert.ok(s.journal.last((r) => r.action === 'env-preflight'));
 });
 
 test('promotion tail best-effort: advanceRepo failure surfaced, post-ungate verified', async () => {

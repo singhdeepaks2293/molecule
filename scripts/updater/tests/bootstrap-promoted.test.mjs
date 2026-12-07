@@ -681,3 +681,15 @@ test('adopt gated recovery: manual-promote decision is head != running; login po
   }, { timeoutMs: 10_000, intervalMs: 1, sleep: async () => {} }), /MAINTENANCE_MODE/);
   assert.equal(gatedAttempts, 1);
 });
+
+test('operator recovery is idempotent: second run re-attests, never re-records outcome', async () => {
+  const { sc, calls } = fakeSc({ runningCommit: 'prev123', state: 'failed', deployedCommit: 'prev123',
+    journalRecords: [{ kind: 'terminal', operationId: 'op1', outcome: 'failed', reason: 'x' }] });
+  const first = await bootstrapPromoted(sc, { acknowledge: true });
+  const second = await bootstrapPromoted(sc, { acknowledge: true });
+  assert.equal(first.cleared, true);
+  assert.equal(second.cleared, true);
+  assert.equal(second.reattestedTerminalDeployed, true);
+  assert.equal(second.engineGate.gated, false);
+  assert.ok(!calls.some((c) => c[0] === 'recordOutcome'));
+});
