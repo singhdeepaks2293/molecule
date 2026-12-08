@@ -5,7 +5,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { AccountingRecord, ApiError } from "../../shared/ipc";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilityLoad } from "./ObservabilityWorkspace";
 
 type Protocol = "tacacs" | "radius";
 
@@ -124,8 +124,10 @@ export function AccountingPage() {
   const [serviceDetail, setServiceDetail] = useState<string | null>(null);
 
   const [realRows, setRealRows] = useState<AccountingRecord[]>([]);
+  const loadState = useObservabilityLoad();
 
   const load = useCallback(async () => {
+    const ticket = loadState.begin();
     setLoading(true);
     setError(null);
     const api = getApi();
@@ -134,15 +136,12 @@ export function AccountingPage() {
       api.listHealth(),
       active === "tacacs" ? api.listTacacsAccounting() : api.listRadiusAccounting(),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
+    const failure = !statusRes.ok ? statusRes.error : !healthRes.ok ? healthRes.error : !accountingRes.ok ? accountingRes.error : null;
+    if (failure) {
+      if (!loadState.fail(ticket)) setError(failure);
+    } else if (statusRes.ok && healthRes.ok && accountingRes.ok && loadState.succeed(ticket)) {
       setBackendAvailable(statusRes.data.backendAvailable);
-      if (!healthRes.ok) {
-        setError(healthRes.error);
-      } else if (!accountingRes.ok) {
-        setError(accountingRes.error);
-      } else {
+      {
         const needle = active === "tacacs" ? "TACACS" : "RADIUS";
         const entry = healthRes.data.find((h) =>
           h.service.toUpperCase().includes(needle),
@@ -233,7 +232,7 @@ export function AccountingPage() {
         description="Accounting records from Molecule's TACACS+ and RADIUS services."
         actions={
           <Button
-            disabled={rows.length === 0}
+            disabled={rows.length === 0 || loading || !!loadState.staleSince}
             title={
               isDesignPreview
                 ? "Download the preview rows as CSV"
@@ -250,7 +249,7 @@ export function AccountingPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
-      <Tabs tabs={TABS} active={active} onChange={setActive} />
+      <Tabs tabs={TABS} active={active} onChange={(next) => { loadState.reset(); setRealRows([]); setActive(next); }} />
       <ObservabilitySecondary title={isTacacs ? "About TACACS+ accounting" : "About RADIUS accounting"}>
         <Card title={isTacacs ? "About TACACS+ accounting" : "About RADIUS accounting"}>
           <p style={{ marginTop: 0, lineHeight: 1.6 }}>
@@ -267,7 +266,7 @@ export function AccountingPage() {
           </p>
         </Card>
       </ObservabilitySecondary>
-      {loading ? (
+      {loading && !loadState.staleSince && realRows.length === 0 ? (
         <>
           <LoadingState label="Loading accounting records…" />
           <Skeleton lines={4} label="Loading accounting records" />
@@ -302,6 +301,7 @@ export function AccountingPage() {
               you can check service status on the Health page.
             </p>
           ) : null}
+          <ObservabilityStaleBanner staleSince={loadState.staleSince} />
           <DataTable<AccountingRecord>
             columns={columns}
             rows={rows}

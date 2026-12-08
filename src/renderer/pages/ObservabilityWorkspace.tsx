@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -219,5 +220,55 @@ export function ObservabilityWorkspace({
         {children}
       </ObservabilityFocusContext.Provider>
     </div>
+  );
+}
+
+/**
+ * Stale-load guard for observability lists. A reload that fails
+ * after a successful load must keep the last rows but label them
+ * stale (never present them as current, never silently empty);
+ * a late response from a superseded load (filter/tab changed)
+ * must never overwrite newer rows.
+ */
+export function useObservabilityLoad() {
+  const seq = useRef(0);
+  const loadedAt = useRef<string | null>(null);
+  const [staleSince, setStaleSince] = useState<string | null>(null);
+  return {
+    staleSince,
+    begin: () => ++seq.current,
+    /** True if this response is current and may be applied. */
+    succeed: (ticket: number) => {
+      if (ticket !== seq.current) return false;
+      loadedAt.current = new Date().toLocaleString();
+      setStaleSince(null);
+      return true;
+    },
+    /**
+     * True if stale rows should be kept (a prior load succeeded);
+     * false on first-load failure, where the caller shows its
+     * unavailable/error state instead of an empty list.
+     */
+    fail: (ticket: number) => {
+      if (ticket !== seq.current) return true;
+      if (!loadedAt.current) return false;
+      setStaleSince(loadedAt.current);
+      return true;
+    },
+    reset: () => {
+      seq.current++;
+      loadedAt.current = null;
+      setStaleSince(null);
+    },
+  };
+}
+
+export function ObservabilityStaleBanner({ staleSince }: { staleSince: string | null }) {
+  if (!staleSince) return null;
+  return (
+    <p className="form-note" role="alert">
+      Stale data — the last successful load was {staleSince} and the
+      latest refresh failed. Rows below may no longer be current.
+    </p>
   );
 }

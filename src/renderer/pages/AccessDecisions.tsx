@@ -4,7 +4,7 @@ import { ErrorState, LoadingState, Skeleton } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import type { AccessDecision as EngineAccessDecision, ApiError } from "../../shared/ipc";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilityLoad } from "./ObservabilityWorkspace";
 
 /** Engine decisions map onto the display shape: `actor` is the
  *  subject, `resource` is the resource, and the engine verdict
@@ -113,8 +113,10 @@ export function AccessDecisionsPage() {
   const [error, setError] = useState<ApiError | null>(null);
   const [backendAvailable, setBackendAvailable] = useState(true);
   const [realRows, setRealRows] = useState<AccessDecision[]>([]);
+  const loadState = useObservabilityLoad();
 
   const load = useCallback(async () => {
+    const ticket = loadState.begin();
     setLoading(true);
     setError(null);
     const api = getApi();
@@ -122,14 +124,15 @@ export function AccessDecisionsPage() {
       api.getStatus(),
       api.listAccessDecisions(),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
+    const failure = !statusRes.ok ? statusRes.error : !decisionsRes.ok ? decisionsRes.error : null;
+    if (failure) {
+      if (!loadState.fail(ticket)) setError(failure);
+    } else if (statusRes.ok && decisionsRes.ok && loadState.succeed(ticket)) {
       setBackendAvailable(statusRes.data.backendAvailable);
-      if (!decisionsRes.ok) setError(decisionsRes.error);
-      else setRealRows(decisionsRes.data.map(engineDecisionToRow));
+      setRealRows(decisionsRes.data.map(engineDecisionToRow));
     }
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -241,7 +244,7 @@ export function AccessDecisionsPage() {
         </Card>
       </div>
       </ObservabilitySecondary>
-      {loading ? (
+      {loading && !loadState.staleSince && realRows.length === 0 ? (
         <>
           <LoadingState label="Loading access decisions…" />
           <Skeleton lines={4} label="Loading access decisions" />
@@ -275,6 +278,7 @@ export function AccessDecisionsPage() {
               requests; you can check service status on the Health page.
             </p>
           ) : null}
+          <ObservabilityStaleBanner staleSince={loadState.staleSince} />
           <DataTable<AccessDecision>
             columns={columns}
             rows={rows}

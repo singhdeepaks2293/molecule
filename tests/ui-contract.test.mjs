@@ -950,3 +950,26 @@ test("observability #50: workspace subtabs, folds, focus, honest unknown", () =>
   assert.match(tail, /\.observability--scoped \.observability-fold>summary\{[^}]*min-height:44px/);
   assert.match(tail, /\.observability--scoped \.observability-subtab\{min-height:40px/);
 });
+
+test("observability P0: stale, severity vocab, audit chain fields", () => {
+  const shell = read("src/renderer/pages/ObservabilityWorkspace.tsx");
+  assert.match(shell, /useObservabilityLoad/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(shell, /ticket !== seq\.current/);
+  for (const f of ["Accounting.tsx","AuditLogs.tsx","SecurityEvents.tsx","AccessDecisions.tsx"]) {
+    const src = read(`src/renderer/pages/${f}`);
+    assert.match(src, /ObservabilityStaleBanner/, f);
+    assert.match(src, /loadState\.fail\(ticket\)/, f);
+  }
+  const security = read("src/renderer/pages/SecurityEvents.tsx");
+  assert.match(security, /e\.severity === "high"/);
+  assert.match(security, /e\.severity === "low"/);
+  assert.match(security, /"unknown",\n              \]\}/);
+  const audit = read("src/renderer/pages/AuditLogs.tsx");
+  assert.match(audit, /chain\.brokenAt/);
+  assert.match(audit, /setChain\(null\)/);
+  const handlers = read("rust/src/handlers.rs");
+  assert.match(handlers, /"brokenAt": first_bad/);
+  assert.match(handlers, /sanitize_service_config/);
+  assert.match(handlers, /check \+ delete \+ event in ONE transaction/);
+});

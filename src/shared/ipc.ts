@@ -287,7 +287,9 @@ export interface AuditFilters {
 export interface AuditChainVerification {
   valid: boolean;
   checked: number;
+  /** First bad record id (engine also sends it as firstBadId). */
   brokenAt?: string | null;
+  firstBadId?: string | null;
   detail: string;
 }
 
@@ -592,7 +594,10 @@ export interface AccessDecision {
 export interface SecurityEvent {
   id: string;
   eventType: string;
-  severity: "info" | "warning" | "critical";
+  /** Engine vocabulary: info/warning/critical, plus high from Relay
+   *  host-key events. Kept open (string) so an unrecognised value
+   *  reaches the UI as unknown instead of being type-erased. */
+  severity: "info" | "warning" | "critical" | "high" | (string & {});
   actor: string;
   detail: string;
   timestamp: string;

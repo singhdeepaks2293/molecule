@@ -468,11 +468,14 @@ export function Shell({
       }
     }
     if (eventsRes.status === "fulfilled" && eventsRes.value.ok) {
-      const rank = { critical: 0, warning: 1, info: 2 } as const;
+      // Full engine vocabulary incl. Relay "high"; unknown ranks
+      // above info, never benign.
+      const rank: Record<string, number> = { critical: 0, high: 1, warning: 2, medium: 2, low: 3, info: 4, informational: 4 };
+      const rankOf = (sev: string) => rank[sev] ?? 3;
       const unacknowledged = eventsRes.value.data
         .filter((event) => !event.acknowledgedBy && !event.acknowledgedAt)
         .sort((a, b) =>
-          rank[a.severity] - rank[b.severity] ||
+          rankOf(a.severity) - rankOf(b.severity) ||
           b.timestamp.localeCompare(a.timestamp));
       for (const event of unacknowledged) {
         next.push({
@@ -483,7 +486,7 @@ export function Shell({
           meta: `Security event · ${event.severity} · ${event.actor}`,
           when: formatWhen(event.timestamp),
           path: "/app/security-events",
-          tone: event.severity === "critical" ? "danger" : event.severity === "warning" ? "warning" : "info",
+          tone: event.severity === "critical" ? "danger" : event.severity === "warning" || event.severity === "high" || event.severity === "medium" ? "warning" : event.severity === "info" || event.severity === "informational" || event.severity === "low" ? "info" : "warning",
         });
       }
     }

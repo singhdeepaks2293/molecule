@@ -13,7 +13,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { ApiError, AuditChainVerification, AuditEvent } from "../../shared/ipc";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilityLoad } from "./ObservabilityWorkspace";
 
 const PREVIEW_AUDIT: AuditEvent[] = [
   {
@@ -108,10 +108,14 @@ export function AuditLogsPage() {
   const [actionFilter, setActionFilter] = useState("");
   const [chain, setChain] = useState<AuditChainVerification | null>(null);
   const [chainLoading, setChainLoading] = useState(false);
+  const loadState = useObservabilityLoad();
 
   const rows = isDesignPreview ? PREVIEW_AUDIT : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadState.begin();
+    // A prior chain verdict is stale once the list reloads.
+    setChain(null);
     setLoading(true);
     setError(null);
     const api = getApi();
@@ -128,12 +132,12 @@ export function AuditLogsPage() {
         to: toDate ? `${toDate}T23:59:59Z` : undefined,
       }),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
+    const failure = !statusRes.ok ? statusRes.error : !auditRes.ok ? auditRes.error : null;
+    if (failure) {
+      if (!loadState.fail(ticket)) setError(failure);
+    } else if (statusRes.ok && auditRes.ok && loadState.succeed(ticket)) {
       setBackendAvailable(statusRes.data.backendAvailable);
-      if (!auditRes.ok) setError(auditRes.error);
-      else setRealRows(auditRes.data);
+      setRealRows(auditRes.data);
     }
     setLoading(false);
   }, [actorFilter, actionFilter, fromDate, toDate]);
@@ -144,6 +148,8 @@ export function AuditLogsPage() {
     const res = await getApi().verifyAuditChain();
     setChainLoading(false);
     if (!res.ok) {
+      // Never leave a prior verdict standing after a failed verify.
+      setChain(null);
       notify("error", res.error.message);
       return;
     }
@@ -278,7 +284,7 @@ export function AuditLogsPage() {
               {chainLoading ? "Verifying…" : "Verify chain"}
             </Button>{" "}
             <Button
-              disabled={rows.length === 0}
+              disabled={rows.length === 0 || loading || !!loadState.staleSince}
               title={
                 isDesignPreview
                   ? "Download the preview rows as CSV"
@@ -330,7 +336,7 @@ export function AuditLogsPage() {
         </Card>
       </div>
       </ObservabilitySecondary>
-      {loading ? (
+      {loading && !loadState.staleSince && realRows.length === 0 ? (
         <>
           <LoadingState label="Loading audit logs…" />
           <Skeleton lines={4} label="Loading audit logs" />
@@ -406,6 +412,7 @@ export function AuditLogsPage() {
               onChange={(e) => setToDate(e.target.value)}
             />
           </FilterBar>
+          <ObservabilityStaleBanner staleSince={loadState.staleSince} />
           <DataTable<AuditEvent>
             columns={columns}
             rows={visibleRows}

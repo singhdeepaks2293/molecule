@@ -16,10 +16,12 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../shared/ipc";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilityLoad } from "./ObservabilityWorkspace";
 
-/** Engine events map onto the display shape. The engine classifies
- *  severity as info/warning/critical; `eventType` is the category and
+/** Engine events map onto the display shape. Engine severity
+ *  vocabulary is info/warning/critical plus high (Relay host-key
+ *  events) — every emitted value must map, only a truly unknown
+ *  value stays unknown. `eventType` is the category and
  *  `detail` is the human-readable summary. Step 13: an acknowledged
  *  event carries `acknowledgedBy`/`acknowledgedAt` and shows as
  *  Acknowledged. */
@@ -29,11 +31,15 @@ function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
     severity:
       e.severity === "critical"
         ? "critical"
-        : e.severity === "warning"
-          ? "medium"
-          : e.severity === "info" || e.severity === "informational"
-            ? "informational"
-            : "unknown",
+        : e.severity === "high"
+          ? "high"
+          : e.severity === "warning" || e.severity === "medium"
+            ? "medium"
+            : e.severity === "low"
+              ? "low"
+              : e.severity === "info" || e.severity === "informational"
+                ? "informational"
+                : "unknown",
     title: e.detail,
     source: e.actor ? `${e.eventType} · ${e.actor}` : e.eventType,
     timestamp: e.timestamp,
@@ -146,8 +152,10 @@ export function SecurityEventsPage() {
   const [severityFilter, setSeverityFilter] = useState("");
 
   const [realRows, setRealRows] = useState<SecurityEvent[]>([]);
+  const loadState = useObservabilityLoad();
 
   const load = useCallback(async () => {
+    const ticket = loadState.begin();
     setLoading(true);
     setError(null);
     const api = getApi();
@@ -155,14 +163,16 @@ export function SecurityEventsPage() {
       api.getStatus(),
       api.listSecurityEvents(),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
+    const failure = !statusRes.ok ? statusRes.error : !eventsRes.ok ? eventsRes.error : null;
+    if (failure) {
+      // Keep last rows labelled stale; first-load failure is unavailable.
+      if (!loadState.fail(ticket)) setError(failure);
+    } else if (statusRes.ok && eventsRes.ok && loadState.succeed(ticket)) {
       setBackendAvailable(statusRes.data.backendAvailable);
-      if (!eventsRes.ok) setError(eventsRes.error);
-      else setRealRows(eventsRes.data.map(engineEventToRow));
+      setRealRows(eventsRes.data.map(engineEventToRow));
     }
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -304,7 +314,7 @@ export function SecurityEventsPage() {
         </Card>
       </div>
       </ObservabilitySecondary>
-      {loading ? (
+      {loading && !loadState.staleSince && realRows.length === 0 ? (
         <>
           <LoadingState label="Loading security events…" />
           <Skeleton lines={4} label="Loading security events" />
@@ -338,6 +348,7 @@ export function SecurityEventsPage() {
               store events; you can check service status on the Health page.
             </p>
           ) : null}
+          <ObservabilityStaleBanner staleSince={loadState.staleSince} />
           <FilterBar
             hasActiveFilters={severityFilter !== ""}
             onClearAll={() => setSeverityFilter("")}
@@ -353,6 +364,7 @@ export function SecurityEventsPage() {
                 "medium",
                 "high",
                 "critical",
+                "unknown",
               ]}
             />
           </FilterBar>

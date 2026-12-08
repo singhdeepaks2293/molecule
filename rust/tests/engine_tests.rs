@@ -406,6 +406,9 @@ fn audit_chain_verify_and_tamper_detection() {
     let v = rpc2.ok("audit.verifyChain", json!({"sessionId": token2}));
     assert_eq!(v["valid"], false);
     assert!(v["firstBadId"].is_string());
+    // UI contract fields must be present and agree.
+    assert_eq!(v["brokenAt"], v["firstBadId"]);
+    assert!(v["detail"].as_str().unwrap().contains("broken"));
 }
 
 #[test]
@@ -481,6 +484,17 @@ fn tacacs_radius_config_clients_and_health_not_implemented() {
     assert_eq!(cfg["port"], 49);
     let got = rpc.ok("aaa.tacacs.getConfig", json!({"sessionId": admin}));
     assert_eq!(got["port"], 49);
+    // Flat request shape: sessionId and any secret keys must never
+    // be persisted in config_json or echoed by getConfig.
+    let flat = rpc.ok(
+        "aaa.tacacs.setConfig",
+        json!({"sessionId": admin, "enabled": true, "port": 50, "sharedSecret": "plaintext-never", "secret": "plaintext-never"}),
+    );
+    assert_eq!(flat["port"], 50);
+    assert!(flat.get("sessionId").is_none() && flat.get("sharedSecret").is_none() && flat.get("secret").is_none());
+    let got = rpc.ok("aaa.tacacs.getConfig", json!({"sessionId": admin}));
+    assert!(got.get("sessionId").is_none() && got.get("sharedSecret").is_none() && got.get("secret").is_none());
+    assert!(!got.to_string().contains("plaintext-never"));
     let client = rpc.ok(
         "aaa.tacacs.addClient",
         json!({"sessionId": admin, "name": "edge-01", "address": "10.0.0.1"}),

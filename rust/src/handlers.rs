@@ -837,7 +837,15 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             // D-OBS-2: verification must not write an audit row for
             // itself — it would mutate the log it verifies (and grow
             // `checked` by one on every call).
-            Ok(json!({"valid": valid, "checked": checked, "firstBadId": first_bad}))
+            let detail = if valid {
+                format!("Hash chain verified over {checked} record(s); no breaks found.")
+            } else {
+                format!(
+                    "Hash chain broken after {checked} verified record(s){}.",
+                    first_bad.as_deref().map(|id| format!("; first bad record {id}")).unwrap_or_default()
+                )
+            };
+            Ok(json!({"valid": valid, "checked": checked, "brokenAt": first_bad, "firstBadId": first_bad, "detail": detail}))
         }
 
         // ----- policies -----
@@ -3581,6 +3589,27 @@ fn approvals_decide(engine: &Engine, params: &Value, status: &str) -> Result<Val
 
 // ============================ TACACS+ / RADIUS ============================
 
+
+/// Only these config keys may be stored or returned. Anything else
+/// (sessionId from the flat request shape, sharedSecret/secret/
+/// password/token keys, arbitrary caller JSON) is secret-bearing or
+/// unknown and must never be persisted in config_json or echoed by
+/// getConfig to aaa.intent:read holders.
+fn sanitize_service_config(service: &str, config: &Value) -> Value {
+    let allowed: &[&str] = if service == "tacacs" {
+        &["enabled","port","timeoutSeconds","retries","singleConnection","serverGroups","protocolServer"]
+    } else {
+        &["enabled","port","authPort","accountingPort","timeoutSeconds","retries","serverGroups","protocolServer"]
+    };
+    let mut out = default_service_config(service);
+    if let (Some(dst), Some(src)) = (out.as_object_mut(), config.as_object()) {
+        for key in allowed {
+            if let Some(v) = src.get(*key) { dst.insert(key.to_string(), v.clone()); }
+        }
+    }
+    out
+}
+
 fn service_get_config(engine: &Engine, params: &Value, service: &str) -> Result<Value, ApiError> {
     let _ = engine.require_any(
         params,
@@ -3597,7 +3626,10 @@ fn service_get_config(engine: &Engine, params: &Value, service: &str) -> Result<
         .optional()
         .map_err(ApiError::from)?;
     match stored {
-        Some(v) => Ok(serde_json::from_str(&v).unwrap_or_else(|_| default_service_config(service))),
+        // Legacy rows may contain sessionId/secret keys stored by
+        // older builds: strip to the whitelist on every read so no
+        // plaintext secret is ever returned.
+        Some(v) => Ok(sanitize_service_config(service, &serde_json::from_str(&v).unwrap_or_else(|_| default_service_config(service)))),
         None => Ok(default_service_config(service)),
     }
 }
@@ -3615,6 +3647,10 @@ fn service_set_config(engine: &Engine, params: &Value, service: &str) -> Result<
     if !config.is_object() {
         return Err(ApiError::validation("config must be an object"));
     }
+    // Whitelist before storage: the flat request shape carries
+    // sessionId, and callers could add secret keys — neither may be
+    // persisted in plaintext config_json or echoed back.
+    let config = sanitize_service_config(service, &config);
     in_tx(engine, |engine| {
         let _ = engine.conn.execute(
             "INSERT INTO service_config(service, config_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(service) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
@@ -3755,7 +3791,8 @@ fn service_add_client(engine: &Engine, params: &Value, service: &str) -> Result<
             "Client already exists: {name}"
         )));
     }
-    let secret = p_opt_str(params, "secret")
+    let secret = p_opt_str(params, "sharedSecret")
+        .or_else(|| p_opt_str(params, "secret"))
         .map(|s| s.to_string())
         .unwrap_or_else(crypto::new_client_secret);
     let id = crypto::new_uuid();
@@ -4252,62 +4289,65 @@ fn json_references(value: &Value, needles: &[&str]) -> bool {
 fn groups_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "aaa.groups.delete", Some("service:admin"))?;
     let id = p_str(params, "id")?.to_string();
-    // In-use check: refuse while a service configuration or an AAA
-    // policy still references this group (by id or by name — config
-    // serverGroups entries are free text). Deleting first would
-    // silently strand the reference.
-    let group: Option<(String, String)> = engine
-        .conn
-        .query_row(
-            "SELECT name, service FROM server_groups WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(ApiError::from)?;
-    let Some((name, _service)) = group else {
-        return Err(ApiError::unknown(format!("Server group not found: {id}")));
-    };
-    let needles = [id.as_str(), name.as_str()];
-    let mut stmt = engine
-        .conn
-        .prepare("SELECT service, config_json FROM service_config")
-        .map_err(ApiError::from)?;
-    let configs = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(ApiError::from)?;
-    for row in configs {
-        let (service, config_json) = row.map_err(ApiError::from)?;
-        let config: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
-        let referenced = config
-            .get("serverGroups")
-            .map(|groups| json_references(groups, &needles))
-            .unwrap_or(false);
-        if referenced {
-            return Err(ApiError::conflict(format!(
-                "Server group {name} is in use by the {service} configuration; remove it there before deleting"
-            )));
-        }
-    }
-    drop(stmt);
-    let mut stmt = engine
-        .conn
-        .prepare("SELECT name, rules_json FROM aaa_policies")
-        .map_err(ApiError::from)?;
-    let policies = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(ApiError::from)?;
-    for row in policies {
-        let (policy_name, rules_json) = row.map_err(ApiError::from)?;
-        let rules: Value = serde_json::from_str(&rules_json).unwrap_or(Value::Null);
-        if json_references(&rules, &needles) {
-            return Err(ApiError::conflict(format!(
-                "Server group {name} is in use by AAA policy {policy_name}; remove it there before deleting"
-            )));
-        }
-    }
-    drop(stmt);
+    // In-use check + delete + event in ONE transaction: checking
+    // first and deleting later would let a config/policy reference
+    // be inserted between check and delete, stranding it.
     let changed = in_tx(engine, |engine| {
+        // In-use check: refuse while a service configuration or an AAA
+        // policy still references this group (by id or by name — config
+        // serverGroups entries are free text). Deleting first would
+        // silently strand the reference.
+        let group: Option<(String, String)> = engine
+            .conn
+            .query_row(
+                "SELECT name, service FROM server_groups WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(ApiError::from)?;
+        let Some((name, _service)) = group else {
+            return Err(ApiError::unknown(format!("Server group not found: {id}")));
+        };
+        let needles = [id.as_str(), name.as_str()];
+        let mut stmt = engine
+            .conn
+            .prepare("SELECT service, config_json FROM service_config")
+            .map_err(ApiError::from)?;
+        let configs = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(ApiError::from)?;
+        for row in configs {
+            let (service, config_json) = row.map_err(ApiError::from)?;
+            let config: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
+            let referenced = config
+                .get("serverGroups")
+                .map(|groups| json_references(groups, &needles))
+                .unwrap_or(false);
+            if referenced {
+                return Err(ApiError::conflict(format!(
+                    "Server group {name} is in use by the {service} configuration; remove it there before deleting"
+                )));
+            }
+        }
+        drop(stmt);
+        let mut stmt = engine
+            .conn
+            .prepare("SELECT name, rules_json FROM aaa_policies")
+            .map_err(ApiError::from)?;
+        let policies = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(ApiError::from)?;
+        for row in policies {
+            let (policy_name, rules_json) = row.map_err(ApiError::from)?;
+            let rules: Value = serde_json::from_str(&rules_json).unwrap_or(Value::Null);
+            if json_references(&rules, &needles) {
+                return Err(ApiError::conflict(format!(
+                    "Server group {name} is in use by AAA policy {policy_name}; remove it there before deleting"
+                )));
+            }
+        }
+        drop(stmt);
         let changed = engine
             .conn
             .execute("DELETE FROM server_groups WHERE id = ?1", params![id])
@@ -4322,11 +4362,11 @@ fn groups_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
                 json!({"groupId": id, "action": "deleted"}),
             )?;
         }
+        if changed == 0 {
+            return Err(ApiError::unknown(format!("Server group not found: {id}")));
+        }
         Ok(changed)
     })?;
-    if changed == 0 {
-        return Err(ApiError::unknown(format!("Server group not found: {id}")));
-    }
     let _ = engine.audit(&ctx.username, "aaa.groups.delete", &id, "success", "");
     Ok(json!({"deleted": true}))
 }
