@@ -11,7 +11,7 @@
  * item defines is shown. Restoring conditional fields needs an
  * engine change that persists them.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Button,
   Select,
@@ -20,7 +20,7 @@ import {
   ValidationSummary,
 } from "./primitives";
 import { ConfirmDialog } from "./feedback";
-import { isDesignPreview } from "../lib/api";
+import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -38,11 +38,14 @@ import {
 } from "../lib/itsmStep4";
 import { step4Catalog } from "../lib/step4Api";
 
+type SecretPickerState = "loading" | "ready" | "unavailable";
+
 function fieldInput(
   field: CatalogFieldDefinition,
   value: string,
   onChange: (value: string) => void,
   error?: string,
+  secretPicker?: { state: SecretPickerState; names: string[] },
 ) {
   const id = `catalog-field-${field.key}`;
   const common = {
@@ -94,6 +97,39 @@ function fieldInput(
           onChange={(e) => onChange(e.target.value)}
         />
       );
+    case "secret-reference": {
+      // Picker only — never free text. A secret value typed here
+      // would be stored as a request answer; only the name of an
+      // existing secret reference may be selected, and the engine
+      // re-validates existence/active state on order.
+      const state = secretPicker?.state ?? "unavailable";
+      const names = secretPicker?.names ?? [];
+      return (
+        <Select
+          {...common}
+          required={field.required}
+          disabled={state !== "ready" || names.length === 0}
+          hint={
+            state === "loading"
+              ? "Loading secret references…"
+              : state === "unavailable"
+                ? "Secret references unavailable — you may not have permission to list them (secret:reference:read), or the engine could not be reached. This field cannot be typed manually."
+                : names.length === 0
+                  ? "No secret references exist yet. Create one in Secret References first; this field cannot be typed manually."
+                  : "Select an existing secret reference by name. Never enter a secret value."
+          }
+          placeholder={field.required ? "Select a secret reference" : undefined}
+          options={[
+            ...(field.required
+              ? []
+              : [{ value: "", label: "No secret reference" }]),
+            ...names.map((n) => ({ value: n, label: n })),
+          ]}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      );
+    }
     case "text":
     case "ip-address":
     case "subnet":
@@ -101,7 +137,6 @@ function fieldInput(
     case "ci-reference":
     case "mac-address":
     case "hostname":
-    case "secret-reference":
       return field.key.toLowerCase().includes("justification") ||
         field.key.toLowerCase().includes("description") ? (
         <Textarea
@@ -136,6 +171,41 @@ export function CatalogOrderForm({
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const hasSecretField = item.formFields.some(
+    (f) => f.type === "secret-reference",
+  );
+  const [secretPicker, setSecretPicker] = useState<{
+    state: SecretPickerState;
+    names: string[];
+  }>({ state: "loading", names: [] });
+  useEffect(() => {
+    if (!hasSecretField) return;
+    if (isDesignPreview) {
+      setSecretPicker({ state: "ready", names: [] });
+      return;
+    }
+    let cancelled = false;
+    setSecretPicker({ state: "loading", names: [] });
+    void getApi()
+      .listSecrets()
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.ok) {
+          setSecretPicker({ state: "unavailable", names: [] });
+          return;
+        }
+        setSecretPicker({
+          state: "ready",
+          names: res.data.map((secret) => secret.name).sort(),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setSecretPicker({ state: "unavailable", names: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSecretField]);
 
   const form = useForm<{ title: string; description: string; dueDate: string }>({
     initialValues: {
@@ -157,15 +227,20 @@ export function CatalogOrderForm({
     onSubmit: async (values) => {
       // Required-field validation for the catalog-defined form.
       for (const field of item.formFields) {
-        if (
-          field.type === "secret-reference" &&
-          (answers[field.key] ?? "").trim() &&
-          !/^[A-Za-z0-9_.-]{1,128}$/.test((answers[field.key] ?? "").trim())
-        ) {
-          setLocalError(
-            `“${field.label}” must be a secret-reference name only (letters, digits, underscore, dot, hyphen) — never a secret value.`,
-          );
-          return;
+        if (field.type === "secret-reference" && !isDesignPreview) {
+          const selected = (answers[field.key] ?? "").trim();
+          if (field.required && secretPicker.state !== "ready") {
+            setLocalError(
+              `“${field.label}” cannot be selected right now: secret references are ${secretPicker.state}. Ordering is blocked rather than accepting a typed name or value.`,
+            );
+            return;
+          }
+          if (selected && !secretPicker.names.includes(selected)) {
+            setLocalError(
+              `“${field.label}” must select an existing secret reference from the picker — never a typed name or secret value.`,
+            );
+            return;
+          }
         }
         if (field.required && !(answers[field.key] ?? "").trim()) {
           setLocalError(
@@ -202,7 +277,7 @@ export function CatalogOrderForm({
       });
       setSubmitting(false);
       if (!res.ok) {
-        setLocalError(res.error.message);
+        setLocalError("The request could not be created. Check the form values and try again; if the catalog item changed, reload it first.");
         return;
       }
       notify("success", `Request ${res.data.number} created.`);
@@ -250,8 +325,13 @@ export function CatalogOrderForm({
         />
         {item.formFields.map((field) => (
           <div key={field.key}>
-            {fieldInput(field, answers[field.key] ?? "", (value) =>
-              setAnswers((prev) => ({ ...prev, [field.key]: value })),
+            {fieldInput(
+              field,
+              answers[field.key] ?? "",
+              (value) =>
+                setAnswers((prev) => ({ ...prev, [field.key]: value })),
+              undefined,
+              secretPicker,
             )}
             <p className="form-note">
               {catalogFieldTypeLabel(field.type)}

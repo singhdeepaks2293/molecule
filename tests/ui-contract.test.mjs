@@ -1215,6 +1215,23 @@ test("itsm catalog #55 workspace contract", () => {
   assert.doesNotMatch(detail, /JSON\.stringify\(item\.autoApproveWhen\)/);
   assert.match(detail, /auto-approve rule is recorded \(rule not shown\)/);
   assert.ok(detail.includes('<CatalogSecondary title="Ownership & visibility">'));
+  // Catalog P0s: version/active, edit fields apply, secret picker,
+  // pinned schema.
+  assert.match(detail, /expectedVersion: item\.version/);
+  assert.match(detail, /step4Catalog\.activate/);
+  assert.match(detail, /Editing an inactive item stays inactive/);
+  assert.match(detail, /subcategory: values\.subcategory\.trim\(\) \|\| null/);
+  assert.match(detail, /slaPolicyId: values\.slaPolicyId\.trim\(\) \|\| null/);
+  const order = read("src/renderer/components/CatalogOrderForm.tsx");
+  assert.match(order, /listSecrets\(\)/);
+  assert.match(order, /Picker only — never free text/);
+  assert.match(order, /secretPicker\.names\.includes\(selected\)/);
+  assert.match(order, /Secret references unavailable/);
+  assert.doesNotMatch(order, /res\.error\.message/);
+  const requestDetail = read("src/renderer/pages/RequestDetail.tsx");
+  assert.match(requestDetail, /step4Catalog\.get\(res\.data\.catalogItemId, pinned\)/);
+  assert.match(requestDetail, /c\.data\.version === pinned/);
+  assert.match(requestDetail, /pinned catalog version/);
   const tail = css.slice(css.indexOf("#55 ITSM Service Catalog"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
   assert.match(tail, /\.itsm--scoped\.itsm--catalog/);

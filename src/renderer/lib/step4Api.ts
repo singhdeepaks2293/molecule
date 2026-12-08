@@ -381,10 +381,13 @@ export const step4Cmdb = {
 type CatalogSaveReq = Omit<ApiReq<"createCatalogItem">, "policy"> & {
   approvalPolicy?: CatalogItem["approvalPolicy"];
 };
+type CatalogUpdateReq = Omit<ApiReq<"updateCatalogItem">, "policy"> & {
+  approvalPolicy?: CatalogItem["approvalPolicy"];
+};
 
-function toCatalogSaveReq(
-  req: CatalogSaveReq,
-): ApiReq<"createCatalogItem"> {
+function toCatalogSaveReq<T extends CatalogSaveReq | CatalogUpdateReq>(
+  req: T,
+): Omit<T, "approvalPolicy"> & { policy?: Record<string, unknown> } {
   const { approvalPolicy, ...rest } = req;
   return {
     ...rest,
@@ -399,9 +402,11 @@ export const step4Catalog = {
     listStep4<CatalogItem>(PREVIEW_CATALOG_ITEMS, () =>
       getApi().listCatalogItems(filters ?? {}),
     ),
-  get: (id: string) => {
+  get: (id: string, version?: number) => {
     if (isDesignPreview) {
-      const found = PREVIEW_CATALOG_ITEMS.find((c) => c.id === id);
+      const found = PREVIEW_CATALOG_ITEMS.find(
+        (c) => c.id === id && (version === undefined || c.version === version),
+      );
       return Promise.resolve(
         found
           ? ok(found)
@@ -411,7 +416,7 @@ export const step4Catalog = {
             ),
       );
     }
-    return getApi().getCatalogItem({ id });
+    return getApi().getCatalogItem({ id, version });
   },
   listCategories: () => {
     if (isDesignPreview) {
@@ -432,7 +437,7 @@ export const step4Catalog = {
   },
   create: (req: CatalogSaveReq) =>
     getApi().createCatalogItem(toCatalogSaveReq(req)),
-  update: (req: CatalogSaveReq) =>
+  update: (req: CatalogUpdateReq) =>
     getApi().updateCatalogItem(toCatalogSaveReq(req)),
   deactivate: (req: ApiReq<"deactivateCatalogItem">) =>
     getApi().deactivateCatalogItem(req),

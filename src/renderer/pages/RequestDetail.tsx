@@ -473,9 +473,22 @@ export function RequestDetailPage({ number }: { number: string }) {
     setRequest(res.data);
     const missing: string[] = [];
     if (res.data.catalogItemId) {
-      const c = await step4Catalog.get(res.data.catalogItemId);
-      if (c.ok) setCatalogItem(c.data);
-      else missing.push("catalog item");
+      // Pinned schema: interpret answers with the exact catalog
+      // version the request was ordered against, never the latest.
+      // A missing/mismatched pinned version is unavailable, not a
+      // silent substitution of a newer form definition.
+      const pinned = res.data.catalogItemVersion;
+      if (pinned == null) {
+        setCatalogItem(null);
+        missing.push("pinned catalog version");
+      } else {
+        const c = await step4Catalog.get(res.data.catalogItemId, pinned);
+        if (c.ok && c.data.version === pinned) setCatalogItem(c.data);
+        else {
+          setCatalogItem(null);
+          missing.push("pinned catalog version");
+        }
+      }
     }
     const actRes = await step4Requests.listActivities({ number });
     if (actRes.ok) {

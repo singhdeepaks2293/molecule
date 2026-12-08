@@ -608,6 +608,10 @@ fn catalog_secret_reference_field_stores_name_only() {
     let mut rpc = Rpc::new();
     let (admin, op, _appr, _ro) = rpc.users();
     rpc.ok(
+        "aaa.secrets.create",
+        json!({"sessionId": admin, "name": "device-admin-password", "kind": "generic", "reference": "catalog test", "value": "test-only-value"}),
+    );
+    rpc.ok(
         "itsm.catalog.create",
         json!({"sessionId": admin, "id": "cat-secret-ref", "name": "Secret ref item", "category": "access", "approvalRequired": false, "formFields": [{"key": "credential_ref", "label": "Credential reference", "type": "secret-reference", "required": true}]}),
     );
@@ -616,6 +620,14 @@ fn catalog_secret_reference_field_stores_name_only() {
         json!({"sessionId": op, "catalogItemId": "cat-secret-ref", "requestedFields": {"credential_ref": "device-admin-password"}}),
     );
     assert_eq!(req["requestedFields"]["credential_ref"], "device-admin-password");
+    // A syntactically valid but non-existent reference is refused:
+    // picker validation is engine-enforced, not name-shape only.
+    let (code, msg) = rpc.err(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-secret-ref", "requestedFields": {"credential_ref": "invented-secret-name"}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("existing active secret"), "unexpected: {msg}");
     // A secret-looking value with spaces/punctuation is refused and
     // never echoed as a stored answer.
     let (code, msg) = rpc.err(
@@ -624,6 +636,111 @@ fn catalog_secret_reference_field_stores_name_only() {
     );
     assert_eq!(code, "VALIDATION_FAILED");
     assert!(msg.contains("never a secret value"), "unexpected: {msg}");
+}
+
+#[test]
+fn catalog_version_active_edit_fields_and_pinned_schema() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let item = rpc.ok(
+        "itsm.catalog.create",
+        json!({"sessionId": admin, "id": "cat-p0", "name": "P0 item", "description": "Before", "category": "network", "subcategory": "old-sub", "ownerGroup": "old-owner", "supportGroup": "old-support", "approvalRequired": false, "fulfilmentType": "manual", "expectedDurationMinutes": 10, "fulfilmentGroup": "old-fulfil", "cost": 1, "costCurrency": "EUR", "slaPolicyId": "sla-request-standard", "formFields": [{"key": "old_field", "label": "Old", "type": "text", "required": true}]}),
+    );
+    assert_eq!(item["version"], 1);
+    assert_eq!(item["active"], true);
+    // expectedVersion is mandatory and enforced.
+    let (code, _) = rpc.err(
+        "itsm.catalog.update",
+        json!({"sessionId": admin, "id": "cat-p0", "name": "No version"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let (code, _) = rpc.err(
+        "itsm.catalog.update",
+        json!({"sessionId": admin, "id": "cat-p0", "expectedVersion": 99, "name": "Stale"}),
+    );
+    assert_eq!(code, "CONFLICT");
+    // Every edit field applies to the new version, including clears.
+    let item = rpc.ok(
+        "itsm.catalog.update",
+        json!({"sessionId": admin, "id": "cat-p0", "expectedVersion": 1, "name": "P0 item v2", "description": "After", "category": "access", "subcategory": null, "ownerGroup": "new-owner", "supportGroup": "new-support", "approvalRequired": true, "fulfilmentType": "automated", "expectedDurationMinutes": 45, "fulfilmentGroup": "new-fulfil", "cost": 12.5, "costCurrency": "USD", "slaPolicyId": null, "formFields": [{"key": "new_field", "label": "New", "type": "text", "required": true}]}),
+    );
+    assert_eq!(item["version"], 2);
+    assert_eq!(item["name"], "P0 item v2");
+    assert_eq!(item["category"], "access");
+    assert_eq!(item["subcategory"], Value::Null);
+    assert_eq!(item["ownerGroup"], "new-owner");
+    assert_eq!(item["supportGroup"], "new-support");
+    assert_eq!(item["approvalRequired"], true);
+    assert_eq!(item["approvalPolicy"]["steps"][0]["deciders"]["roles"][0], "Approver");
+    assert_eq!(item["fulfilmentType"], "automated");
+    assert_eq!(item["expectedDurationMinutes"], 45);
+    assert_eq!(item["fulfilmentGroup"], "new-fulfil");
+    assert_eq!(item["cost"], 12.5);
+    assert_eq!(item["costCurrency"], "USD");
+    assert_eq!(item["slaPolicyId"], Value::Null);
+    assert_eq!(item["formFields"][0]["key"], "new_field");
+    // Pinned schema: v1 is still readable exactly, invalid versions
+    // do not silently become latest, and ordering stale v1 conflicts.
+    let pinned = rpc.ok(
+        "itsm.catalog.get",
+        json!({"sessionId": op, "id": "cat-p0", "version": 1}),
+    );
+    assert_eq!(pinned["category"], "network");
+    assert_eq!(pinned["formFields"][0]["key"], "old_field");
+    let (code, _) = rpc.err(
+        "itsm.catalog.get",
+        json!({"sessionId": op, "id": "cat-p0", "version": "1"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let (code, msg) = rpc.err(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-p0", "catalogItemVersion": 1, "requestedFields": {"old_field": "x"}}),
+    );
+    assert_eq!(code, "CONFLICT");
+    assert!(msg.contains("superseded"), "unexpected: {msg}");
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-p0", "catalogItemVersion": 2, "requestedFields": {"new_field": "x"}}),
+    );
+    assert_eq!(req["catalogItemVersion"], 2);
+    // Deactivate latest: old active versions must not resurface.
+    let item = rpc.ok(
+        "itsm.catalog.deactivate",
+        json!({"sessionId": admin, "id": "cat-p0", "expectedVersion": 2}),
+    );
+    assert_eq!(item["active"], false);
+    let items = rpc.ok("itsm.catalog.list", json!({"sessionId": op}));
+    assert!(!items.as_array().unwrap().iter().any(|i| i["id"] == "cat-p0"));
+    let items = rpc.ok(
+        "itsm.catalog.list",
+        json!({"sessionId": op, "includeInactive": true}),
+    );
+    let listed = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "cat-p0")
+        .unwrap();
+    assert_eq!(listed["version"], 2);
+    assert_eq!(listed["active"], false);
+    // Editing inactive stays inactive; explicit activate reverses it.
+    let item = rpc.ok(
+        "itsm.catalog.update",
+        json!({"sessionId": admin, "id": "cat-p0", "expectedVersion": 2, "ownerGroup": null}),
+    );
+    assert_eq!(item["version"], 3);
+    assert_eq!(item["active"], false);
+    assert_eq!(item["ownerGroup"], Value::Null);
+    let (code, _) = rpc.err(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-p0", "catalogItemVersion": 3, "requestedFields": {"new_field": "x"}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let item = rpc.ok(
+        "itsm.catalog.activate",
+        json!({"sessionId": admin, "id": "cat-p0", "expectedVersion": 3}),
+    );
+    assert_eq!(item["active"], true);
 }
 
 // ---------------------------------------------------------------------------

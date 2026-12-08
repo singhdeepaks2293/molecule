@@ -430,6 +430,22 @@ fn validate_answers(
                             "{label} field '{key}' must be a valid secret-reference name (letters, digits, underscore, dot, hyphen), never a secret value"
                         )));
                     }
+                    // Picker validation is engine-enforced too: the
+                    // name must identify an existing, active secret.
+                    // A syntactically valid but invented/revoked name
+                    // must never be stored as if it were usable.
+                    let active: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM secrets WHERE name = ?1 AND status = 'active' AND current_version_id IS NOT NULL",
+                            params![name],
+                            |r| r.get(0),
+                        )
+                        .map_err(ApiError::from)?;
+                    if active == 0 {
+                        return Err(ApiError::validation(format!(
+                            "{label} field '{key}' must select an existing active secret reference"
+                        )));
+                    }
                     json!(name)
                 } else {
                     validate_custom_value(conn, &def, v)?
@@ -3558,47 +3574,59 @@ fn catalog_visible_to(item: &CatalogItem, roles: &[String]) -> bool {
     visible.is_empty() || visible.iter().any(|r| roles.iter().any(|ur| ur == r))
 }
 
-pub fn list_catalog(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.catalog.list", Some(PERM_CATALOG_READ))?;
-    let mut sql = format!("SELECT {CATALOG_COLS} FROM itsm_catalog_items WHERE 1=1");
-    let mut args: Vec<String> = Vec::new();
-    if let Some(cat) = p_opt_str(params, "category") {
-        sql.push_str(" AND category = ?");
-        args.push(cat.to_string());
-    }
-    if !p_bool(params, "includeInactive", false) {
-        sql.push_str(" AND active = 1");
-    }
-    sql.push_str(" ORDER BY category ASC, name ASC, version DESC");
+fn latest_catalog_items(engine: &Engine) -> Result<Vec<CatalogItem>, ApiError> {
+    // Active/visibility/category are properties of the LATEST version.
+    // Filtering rows before selecting the latest version would let an
+    // old active version resurface after the latest is deactivated.
+    let sql = format!(
+        "SELECT {CATALOG_COLS} FROM itsm_catalog_items ORDER BY id ASC, version DESC"
+    );
     let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
     let rows = stmt
-        .query_map(
-            rusqlite::params_from_iter(args.iter()),
-            CatalogItem::from_row,
-        )
+        .query_map([], CatalogItem::from_row)
         .map_err(ApiError::from)?;
-    // Latest version per id only.
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for row in rows {
         let item = row.map_err(ApiError::from)?;
-        if !seen.insert(item.id.clone()) {
-            continue;
-        }
-        if catalog_visible_to(&item, &ctx.roles) {
-            out.push(catalog_json(&item));
+        if seen.insert(item.id.clone()) {
+            out.push(item);
         }
     }
-    Ok(Value::Array(out))
+    Ok(out)
+}
+
+pub fn list_catalog(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "itsm.catalog.list", Some(PERM_CATALOG_READ))?;
+    let category = p_opt_str(params, "category");
+    let include_inactive = p_bool(params, "includeInactive", false);
+    let mut items: Vec<CatalogItem> = latest_catalog_items(engine)?
+        .into_iter()
+        .filter(|item| category.is_none_or(|cat| item.category == cat))
+        .filter(|item| include_inactive || item.active)
+        .filter(|item| catalog_visible_to(item, &ctx.roles))
+        .collect();
+    items.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(Value::Array(items.iter().map(catalog_json).collect()))
 }
 
 pub fn get_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.catalog.get", Some(PERM_CATALOG_READ))?;
-    let item = load_catalog_item(
-        &engine.conn,
-        p_str(params, "id")?,
-        p_opt_i64(params, "version"),
-    )?;
+    // An explicitly supplied version is the pinned schema and is
+    // returned exactly; absence means latest. Invalid/non-integer
+    // versions must not silently become latest.
+    let version = match params.get("version") {
+        None => None,
+        Some(v) => Some(v.as_i64().filter(|n| *n > 0).ok_or_else(|| {
+            ApiError::validation("version must be a positive integer")
+        })?),
+    };
+    let item = load_catalog_item(&engine.conn, p_str(params, "id")?, version)?;
     if !catalog_visible_to(&item, &ctx.roles) {
         return Err(ApiError::denied(
             "Catalog item is not visible to your roles",
@@ -3608,24 +3636,25 @@ pub fn get_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiErr
 }
 
 pub fn list_catalog_categories(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(
+    let ctx = engine.require_session(
         params,
         "itsm.catalog.listCategories",
         Some(PERM_CATALOG_READ),
     )?;
-    let mut stmt = engine
-        .conn
-        .prepare("SELECT category, COUNT(DISTINCT id) FROM itsm_catalog_items WHERE active = 1 GROUP BY category ORDER BY category ASC")
-        .map_err(ApiError::from)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(ApiError::from)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (category, count) = row.map_err(ApiError::from)?;
-        out.push(json!({"category": category, "itemCount": count}));
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    for item in latest_catalog_items(engine)? {
+        if item.active && catalog_visible_to(&item, &ctx.roles) {
+            *counts.entry(item.category).or_default() += 1;
+        }
     }
-    Ok(Value::Array(out))
+    let mut categories: Vec<_> = counts.into_iter().collect();
+    categories.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Value::Array(
+        categories
+            .into_iter()
+            .map(|(category, count)| json!({"category": category, "itemCount": count}))
+            .collect(),
+    ))
 }
 
 pub fn create_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -3782,56 +3811,238 @@ pub fn create_catalog_item(engine: &Engine, params: &Value) -> Result<Value, Api
 pub fn update_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.catalog.update", Some(PERM_CATALOG_WRITE))?;
     let current = load_catalog_item(&engine.conn, p_str(params, "id")?, None)?;
+    // Optimistic concurrency is mandatory: an edit based on a stale
+    // version must never silently become the next version.
+    let expected_version = params
+        .get("expectedVersion")
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| ApiError::validation("expectedVersion must be a positive integer"))?;
+    if expected_version != current.version {
+        return Err(ApiError::conflict(format!(
+            "Catalog item '{}' is at version {}, not expected version {} — reload before editing",
+            current.id, current.version, expected_version
+        )));
+    }
     // Editing creates a new version; in-flight requests keep the
-    // version they started with (domain model §4).
+    // version they started with (domain model §4). Every field the
+    // edit form sends applies to the new version: absent = preserve,
+    // explicit null = clear (optional fields), value = replace.
     let new_version = current.version + 1;
-    let name = match p_opt_str(params, "name") {
-        Some(n) => valid_text(n, "name", 200)?,
+    let name = match p_nullable_str(params, "name")? {
+        Some(Some(n)) => valid_text(&n, "name", 200)?,
+        Some(None) => return Err(ApiError::validation("name must not be null")),
         None => current.name.clone(),
     };
-    let description = match p_opt_str(params, "description") {
-        Some(d) => valid_text(d, "description", 16_384)?,
+    let description = match p_nullable_str(params, "description")? {
+        Some(Some(d)) => valid_text(&d, "description", 16_384)?,
+        Some(None) => String::new(),
         None => current.description.clone(),
     };
+    let category = match p_nullable_str(params, "category")? {
+        Some(Some(c)) => valid_text(&c, "category", 100)?,
+        Some(None) => return Err(ApiError::validation("category must not be null")),
+        None => current.category.clone(),
+    };
+    let optional_text = |key: &str, current_value: &Option<String>| -> Result<Option<String>, ApiError> {
+        match p_nullable_str(params, key)? {
+            Some(Some(v)) if v.trim().is_empty() => Ok(None),
+            Some(Some(v)) => Ok(Some(valid_text(&v, key, 100)?)),
+            Some(None) => Ok(None),
+            None => Ok(current_value.clone()),
+        }
+    };
+    let subcategory = optional_text("subcategory", &current.subcategory)?;
+    let owner_group = optional_text("ownerGroup", &current.owner_group)?;
+    let support_group = optional_text("supportGroup", &current.support_group)?;
+    let fulfilment_group = optional_text("fulfilmentGroup", &current.fulfilment_group)?;
+    let cost_currency = optional_text("costCurrency", &current.cost_currency)?;
+    if let Some(currency) = &cost_currency {
+        if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(ApiError::validation(
+                "costCurrency must be a three-letter currency code",
+            ));
+        }
+    }
     let form_fields = match params.get("formFields") {
         Some(_) => validate_form_fields(params, "formFields")?,
         None => serde_json::from_str(&current.form_fields_json).unwrap_or_default(),
     };
-    let approval_required = p_bool(params, "approvalRequired", current.approval_required);
-    let approval_policy = if approval_required && params.get("policy").is_some() {
+    let approval_required = match params.get("approvalRequired") {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ApiError::validation("approvalRequired must be a boolean")
+        })?,
+        None => current.approval_required,
+    };
+    let current_policy: Value =
+        serde_json::from_str(&current.approval_policy_json).unwrap_or(json!({}));
+    let approval_policy = if !approval_required {
+        json!({})
+    } else if params.get("policy").is_some()
+        || current_policy
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .is_none_or(|steps| steps.is_empty())
+    {
         parse_approval_policy(params)?
     } else {
-        serde_json::from_str(&current.approval_policy_json).unwrap_or(json!({}))
+        current_policy
     };
-    let ctx_username = ctx.username.clone();
+    let auto_approve_when = match params.get("autoApproveWhen") {
+        None => current.auto_approve_when_json.clone(),
+        Some(Value::Null) => None,
+        Some(v) if v.is_object() => Some(v.to_string()),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "autoApproveWhen must be an object or null",
+            ))
+        }
+    };
+    let fulfilment_type = match p_nullable_str(params, "fulfilmentType")? {
+        Some(Some(t)) => {
+            if !["manual", "automated", "mixed"].contains(&t.as_str()) {
+                return Err(ApiError::validation(format!(
+                    "Unknown fulfilmentType: {t}"
+                )));
+            }
+            t
+        }
+        Some(None) => return Err(ApiError::validation("fulfilmentType must not be null")),
+        None => current.fulfilment_type.clone(),
+    };
+    let fulfilment_tasks = match params.get("fulfilmentTasks") {
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ApiError::validation("fulfilmentTasks must be an array"))?;
+            if arr.len() > 100 {
+                return Err(ApiError::validation("fulfilmentTasks: at most 100 tasks"));
+            }
+            let mut tasks = Vec::new();
+            for (i, t) in arr.iter().enumerate() {
+                let obj = t.as_object().ok_or_else(|| {
+                    ApiError::validation(format!("fulfilmentTasks[{i}] must be an object"))
+                })?;
+                let title = valid_text(
+                    obj.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    "fulfilment task title",
+                    500,
+                )?;
+                tasks.push(json!({"title": title, "dependsOn": obj.get("dependsOn").cloned().unwrap_or(json!([]))}));
+            }
+            Value::Array(tasks).to_string()
+        }
+        None => current.fulfilment_tasks_json.clone(),
+    };
+    let expected_duration_minutes = match params.get("expectedDurationMinutes") {
+        None => current.expected_duration_minutes,
+        Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                ApiError::validation(
+                    "expectedDurationMinutes must be a non-negative integer or null",
+                )
+            })?;
+            Some(n)
+        }
+    };
+    let cost = match params.get("cost") {
+        None => current.cost,
+        Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| {
+                    ApiError::validation("cost must be a non-negative number or null")
+                })?;
+            Some(n)
+        }
+    };
+    let sla_policy_id = match optional_text("slaPolicyId", &current.sla_policy_id)? {
+        Some(id) => {
+            let n: i64 = engine
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM itsm_sla_policies WHERE id = ?1 AND active = 1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            if n == 0 {
+                return Err(ApiError::validation(format!("SLA policy not found: {id}")));
+            }
+            Some(id)
+        }
+        None => None,
+    };
+    let visible_to_roles = match params.get("visibleToRoles") {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                ApiError::validation("visibleToRoles must be an array of role names")
+            })?;
+            let mut roles = Vec::new();
+            for r in arr {
+                roles.push(valid_text(
+                    r.as_str()
+                        .ok_or_else(|| ApiError::validation("visibleToRoles must be strings"))?,
+                    "role",
+                    100,
+                )?);
+            }
+            serde_json::to_string(&roles).unwrap_or_else(|_| "[]".to_string())
+        }
+        None => current.visible_to_roles_json.clone(),
+    };
     let id = current.id.clone();
+    // Preserve active/deactivated state exactly: editing an inactive
+    // item creates an inactive new version, never reactivates it.
+    let active = current.active;
+    let deactivated_at = current.deactivated_at.clone();
+    let deactivated_by = current.deactivated_by.clone();
+    let created_by = current.created_by.clone();
+    let created_at = current.created_at.clone();
     in_tx(engine, |engine| {
+        // Re-check inside the transaction so a concurrent edit cannot
+        // slip between the read above and this insert.
+        let latest = load_catalog_item(&engine.conn, &id, None)?;
+        if latest.version != expected_version {
+            return Err(ApiError::conflict(format!(
+                "Catalog item '{id}' is at version {}, not expected version {} — reload before editing",
+                latest.version, expected_version
+            )));
+        }
         engine
             .conn
             .execute(
-                "INSERT INTO itsm_catalog_items(id, version, name, description, category, subcategory, active, owner_group, support_group, form_fields_json, approval_required, approval_policy_json, fulfilment_type, fulfilment_tasks_json, expected_duration_minutes, fulfilment_group, cost, cost_currency, sla_policy_id, visible_to_roles_json, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
+                "INSERT INTO itsm_catalog_items(id, version, name, description, category, subcategory, active, owner_group, support_group, form_fields_json, approval_required, approval_policy_json, auto_approve_when_json, fulfilment_type, fulfilment_tasks_json, expected_duration_minutes, fulfilment_group, cost, cost_currency, sla_policy_id, visible_to_roles_json, created_by, created_at, updated_at, deactivated_at, deactivated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
                 params![
                     id,
                     new_version,
                     name,
                     description,
-                    current.category,
-                    current.subcategory,
-                    current.owner_group,
-                    current.support_group,
+                    category,
+                    subcategory,
+                    active as i64,
+                    owner_group,
+                    support_group,
                     serde_json::to_string(&form_fields).unwrap_or_else(|_| "[]".to_string()),
                     approval_required as i64,
                     approval_policy.to_string(),
-                    current.fulfilment_type,
-                    current.fulfilment_tasks_json,
-                    current.expected_duration_minutes,
-                    current.fulfilment_group,
-                    current.cost,
-                    current.cost_currency,
-                    current.sla_policy_id,
-                    current.visible_to_roles_json,
-                    ctx_username,
+                    auto_approve_when,
+                    fulfilment_type,
+                    fulfilment_tasks,
+                    expected_duration_minutes,
+                    fulfilment_group,
+                    cost,
+                    cost_currency,
+                    sla_policy_id,
+                    visible_to_roles,
+                    created_by,
+                    created_at,
                     now_str(),
+                    deactivated_at,
+                    deactivated_by,
                 ],
             )
             .map_err(ApiError::from)?;
@@ -3858,14 +4069,38 @@ pub fn update_catalog_item(engine: &Engine, params: &Value) -> Result<Value, Api
     Ok(catalog_json(&item))
 }
 
+fn require_expected_catalog_version(
+    params: &Value,
+    item: &CatalogItem,
+) -> Result<i64, ApiError> {
+    let expected = params
+        .get("expectedVersion")
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| ApiError::validation("expectedVersion must be a positive integer"))?;
+    if expected != item.version {
+        return Err(ApiError::conflict(format!(
+            "Catalog item '{}' is at version {}, not expected version {} — reload first",
+            item.id, item.version, expected
+        )));
+    }
+    Ok(expected)
+}
+
 pub fn deactivate_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx =
         engine.require_session(params, "itsm.catalog.deactivate", Some(PERM_CATALOG_WRITE))?;
     let item = load_catalog_item(&engine.conn, p_str(params, "id")?, None)?;
+    let version = require_expected_catalog_version(params, &item)?;
     let ctx_username = ctx.username.clone();
     let id = item.id.clone();
-    let version = item.version;
     in_tx(engine, |engine| {
+        let latest = load_catalog_item(&engine.conn, &id, None)?;
+        if latest.version != version {
+            return Err(ApiError::conflict(
+                "Catalog item changed since it was loaded — reload first",
+            ));
+        }
         engine
             .conn
             .execute(
@@ -3899,10 +4134,16 @@ pub fn deactivate_catalog_item(engine: &Engine, params: &Value) -> Result<Value,
 pub fn activate_catalog_item(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.catalog.activate", Some(PERM_CATALOG_WRITE))?;
     let item = load_catalog_item(&engine.conn, p_str(params, "id")?, None)?;
+    let version = require_expected_catalog_version(params, &item)?;
     let ctx_username = ctx.username.clone();
     let id = item.id.clone();
-    let version = item.version;
     in_tx(engine, |engine| {
+        let latest = load_catalog_item(&engine.conn, &id, None)?;
+        if latest.version != version {
+            return Err(ApiError::conflict(
+                "Catalog item changed since it was loaded — reload first",
+            ));
+        }
         engine
             .conn
             .execute(
@@ -4069,11 +4310,27 @@ pub fn create_request(engine: &Engine, params: &Value) -> Result<Value, ApiError
     // Catalog-backed or uncatalogued.
     let catalog_item = match p_opt_str(params, "catalogItemId") {
         Some(item_id) => {
-            let item = load_catalog_item(
-                &engine.conn,
-                item_id,
-                p_opt_i64(params, "catalogItemVersion"),
-            )?;
+            // Ordering pins the schema the requester saw, but only
+            // while it is still the latest active version. A stale
+            // pinned version must not bypass a newer schema or a
+            // deactivation of the latest version.
+            let item = load_catalog_item(&engine.conn, item_id, None)?;
+            if let Some(requested) = params.get("catalogItemVersion") {
+                let requested = requested
+                    .as_i64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        ApiError::validation(
+                            "catalogItemVersion must be a positive integer",
+                        )
+                    })?;
+                if requested != item.version {
+                    return Err(ApiError::conflict(format!(
+                        "Catalog item '{item_id}' version {requested} has been superseded by version {} — reload the item before ordering",
+                        item.version
+                    )));
+                }
+            }
             if !item.active {
                 return Err(ApiError::validation(format!(
                     "Catalog item '{item_id}' is inactive and cannot be requested"

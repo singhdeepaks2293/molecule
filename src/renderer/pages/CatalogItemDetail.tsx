@@ -197,10 +197,20 @@ function ItemForm({
       category: required("A category is required."),
     },
     onSubmit: (values) => {
+      const duration = values.expectedDurationMinutes.trim();
+      if (duration && (!/^\d+$/.test(duration) || Number(duration) < 0)) {
+        setFieldsError("Expected duration must be a non-negative whole number of minutes, or blank to clear it.");
+        return;
+      }
+      const cost = values.cost.trim();
+      if (cost && (!Number.isFinite(Number(cost)) || Number(cost) < 0)) {
+        setFieldsError("Cost must be a non-negative number, or blank to clear it.");
+        return;
+      }
       const { fields, badLines } = parseFields(values.fieldsText);
       if (badLines.length > 0) {
         setFieldsError(
-          `These field lines could not be parsed (expected “key | label | type | required/optional | options | help”): ${badLines.join("; ")}.`,
+          `These field lines could not be parsed (expected “key | label | type | required/optional | options”): ${badLines.join("; ")}.`,
         );
         return;
       }
@@ -302,7 +312,7 @@ function ItemForm({
         />
         <Textarea
           label="Request form fields"
-          hint="One field per line: key | label | type | required/optional | options (comma-separated, choice only) | help text. Types: text, number, choice, date, boolean, ip-address, subnet, mac-address, hostname, secret-reference. The form is data, not code — adding a field needs no code change."
+          hint="One field per line: key | label | type | required/optional | options (comma-separated, enum only). Types: text, integer, enum, date, boolean, ip-address, subnet, user-reference, ci-reference, mac-address, hostname, secret-reference. The form is data, not code — adding a field needs no code change."
           rows={6}
           {...form.fieldProps("fieldsText")}
         />
@@ -398,18 +408,18 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
       name: values.name.trim(),
       description: values.description.trim(),
       category: values.category,
-      subcategory: values.subcategory.trim() || undefined,
-      ownerGroup: values.ownerGroup.trim() || undefined,
-      supportGroup: values.supportGroup.trim() || undefined,
+      subcategory: values.subcategory.trim() || null,
+      ownerGroup: values.ownerGroup.trim() || null,
+      supportGroup: values.supportGroup.trim() || null,
       approvalRequired: values.approvalRequired === "yes",
       fulfilmentType: values.fulfilmentType as "manual" | "automated" | "mixed",
       expectedDurationMinutes: values.expectedDurationMinutes.trim()
         ? Number(values.expectedDurationMinutes)
-        : undefined,
-      fulfilmentGroup: values.fulfilmentGroup.trim() || undefined,
-      cost: values.cost.trim() ? Number(values.cost) : undefined,
-      costCurrency: values.costCurrency.trim() || undefined,
-      slaPolicyId: values.slaPolicyId.trim() || undefined,
+        : null,
+      fulfilmentGroup: values.fulfilmentGroup.trim() || null,
+      cost: values.cost.trim() ? Number(values.cost) : null,
+      costCurrency: values.costCurrency.trim() || null,
+      slaPolicyId: values.slaPolicyId.trim() || null,
       formFields: fields,
     };
     if (isNew) {
@@ -418,7 +428,23 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
         navigate("/app/catalog");
         return;
       }
-      const res = await step4Catalog.create({ id: values.id.trim(), ...payload });
+      const res = await step4Catalog.create({
+        id: values.id.trim(),
+        name: payload.name,
+        description: payload.description,
+        category: payload.category,
+        subcategory: payload.subcategory ?? undefined,
+        ownerGroup: payload.ownerGroup ?? undefined,
+        supportGroup: payload.supportGroup ?? undefined,
+        approvalRequired: payload.approvalRequired,
+        fulfilmentType: payload.fulfilmentType,
+        expectedDurationMinutes: payload.expectedDurationMinutes ?? undefined,
+        fulfilmentGroup: payload.fulfilmentGroup ?? undefined,
+        cost: payload.cost ?? undefined,
+        costCurrency: payload.costCurrency ?? undefined,
+        slaPolicyId: payload.slaPolicyId ?? undefined,
+        formFields: payload.formFields,
+      });
       if (!res.ok) {
         notify("error", safeCatalogError(res.error));
         return;
@@ -429,7 +455,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
     }
     if (!item) return;
     await runMutation("Catalog item saved as a new version.", () =>
-      step4Catalog.update({ id: item.id, ...payload }),
+      step4Catalog.update({ id: item.id, expectedVersion: item.version, ...payload }),
     );
   };
 
@@ -590,6 +616,19 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
           >
             Edit (new version)…
           </Button>
+          {!item.active ? (
+            <Button
+              disabled={!canWrite || busy}
+              title={!canWrite ? "Requires the itsm.catalog:write permission." : undefined}
+              onClick={() => {
+                void runMutation(`Catalog item ${item.name} activated.`, () =>
+                  step4Catalog.activate({ id: item.id, expectedVersion: item.version }),
+                );
+              }}
+            >
+              Activate
+            </Button>
+          ) : null}
           {item.active ? (
             <Button
               variant="danger"
@@ -679,12 +718,12 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
       <ConfirmDialog
         open={confirmDeactivate}
         title={`Deactivate ${item.name}?`}
-        description="Inactive items cannot be requested, but existing requests keep their link and version. This can be reversed by editing the item."
+        description="Inactive items cannot be requested, but existing requests keep their link and pinned version. Editing an inactive item stays inactive; use Activate to reverse this."
         confirmLabel="Deactivate item"
         danger={false}
         onConfirm={() => {
           void runMutation(`Catalog item ${item.name} deactivated.`, () =>
-            step4Catalog.deactivate({ id: item.id }),
+            step4Catalog.deactivate({ id: item.id, expectedVersion: item.version }),
           );
         }}
         onCancel={() => setConfirmDeactivate(false)}
