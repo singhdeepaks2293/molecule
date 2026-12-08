@@ -3471,3 +3471,12 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .admin--scoped .admin-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
 @media (max-width:768px){.admin--scoped .admin-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.admin--scoped .admin-fold>summary::before{transition:none}}
+
+/* #72 Administration Vault workspace: reuses the #71
+   .admin--scoped shell/fold/focus selectors; only the
+   .admin--vault modifier is added here, every selector
+   scoped. Status/degraded/metadata/bindings/audit stay
+   outside folds, never hidden by focus. */
+.admin--scoped.admin--vault .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
+@media (max-width:768px){.admin--scoped.admin--vault .admin-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.admin--scoped.admin--vault .admin-fold>summary::before{transition:none}}
