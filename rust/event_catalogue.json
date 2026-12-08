@@ -49192,5 +49192,89 @@
       "security-monitoring"
     ],
     "emission_status": "emitted"
+  },
+  {
+    "event": "molecule.qapp.definition_published",
+    "owner": "Qapps",
+    "aggregate": "qapp",
+    "topic": "molecule.qapp.events.v1",
+    "partition_key": "definition_id",
+    "schema_id": "molecule.qapp.definition_published/v1",
+    "trigger": "A Qapp version was published (immutable from that point).",
+    "payload_allowlist": [
+      "definitionId",
+      "version",
+      "status",
+      "sourceSha256",
+      "inputSha256",
+      "runId",
+      "errorCode",
+      "origin"
+    ],
+    "classification": "internal",
+    "retention_class": "90-day approval/security (RECOMMENDATION — not approved policy)",
+    "local_only": false,
+    "exportable": true,
+    "consumer_use_cases": [
+      "audit",
+      "workflow-trigger"
+    ],
+    "emission_status": "emitted"
+  },
+  {
+    "event": "molecule.qapp.run_completed",
+    "owner": "Qapps",
+    "aggregate": "qapp",
+    "topic": "molecule.qapp.events.v1",
+    "partition_key": "definition_id",
+    "schema_id": "molecule.qapp.run_completed/v1",
+    "trigger": "A sandboxed Qapp run completed; output stored as propose-only data.",
+    "payload_allowlist": [
+      "definitionId",
+      "version",
+      "status",
+      "sourceSha256",
+      "inputSha256",
+      "runId",
+      "errorCode",
+      "origin"
+    ],
+    "classification": "internal",
+    "retention_class": "90-day approval/security (RECOMMENDATION — not approved policy)",
+    "local_only": false,
+    "exportable": true,
+    "consumer_use_cases": [
+      "audit",
+      "workflow-trigger"
+    ],
+    "emission_status": "emitted"
+  },
+  {
+    "event": "molecule.qapp.run_failed",
+    "owner": "Qapps",
+    "aggregate": "qapp",
+    "topic": "molecule.qapp.events.v1",
+    "partition_key": "definition_id",
+    "schema_id": "molecule.qapp.run_failed/v1",
+    "trigger": "A Qapp run failed or was refused (named error code; never unsandboxed).",
+    "payload_allowlist": [
+      "definitionId",
+      "version",
+      "status",
+      "sourceSha256",
+      "inputSha256",
+      "runId",
+      "errorCode",
+      "origin"
+    ],
+    "classification": "internal",
+    "retention_class": "90-day approval/security (RECOMMENDATION — not approved policy)",
+    "local_only": false,
+    "exportable": true,
+    "consumer_use_cases": [
+      "audit",
+      "workflow-trigger"
+    ],
+    "emission_status": "emitted"
   }
 ]

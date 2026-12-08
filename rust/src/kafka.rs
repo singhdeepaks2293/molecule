@@ -188,6 +188,9 @@ pub fn topic_for(event_type: &str) -> Option<&'static str> {
         // Step 17 (v19): check packs, check runs and TextFSM
         // templates share the checks topic.
         Some("molecule.itsm.checks.v1")
+    } else if event_type.starts_with("molecule.qapp.") {
+        // Qapp (#31): definition/run lifecycle events.
+        Some("molecule.qapp.events.v1")
     } else {
         None
     }
@@ -455,6 +458,8 @@ mod tests {
         } else if event_type == "molecule.relay.suspended" || event_type == "molecule.relay.resumed"
         {
             "relay_group"
+        } else if event_type.starts_with("molecule.qapp.") {
+            "qapp"
         } else if event_type.starts_with("molecule.checks.pack_") {
             "check_pack"
         } else if event_type.starts_with("molecule.checks.") {
@@ -570,11 +575,11 @@ mod tests {
         let raw = include_str!("../event_catalogue.json");
         let catalogue: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("event_catalogue.json must parse");
-        assert_eq!(catalogue.len(), 561, "catalogue must hold 561 entries");
+        assert_eq!(catalogue.len(), 564, "catalogue must hold 564 entries");
 
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::migrations::latest_version(), 33);
+        assert_eq!(crate::migrations::latest_version(), 34);
         let mut stmt = conn
             .prepare("SELECT event_type FROM event_schemas ORDER BY event_type")
             .unwrap();
@@ -583,13 +588,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 436, "registry must hold 436 types");
+        assert_eq!(registry.len(), 439, "registry must hold 439 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()
             .map(|e| (e["event"].as_str().unwrap(), e))
             .collect();
-        assert_eq!(by_event.len(), 561, "catalogue event names must be unique");
+        assert_eq!(by_event.len(), 564, "catalogue event names must be unique");
 
         let mut emitted = 0usize;
         let mut not_yet = 0usize;
@@ -651,7 +656,7 @@ mod tests {
                 "{event_type}: partition key must be set"
             );
         }
-        assert_eq!(topics.len(), 20, "20 topics for registered events");
+        assert_eq!(topics.len(), 21, "21 topics for registered events");
         // Step 17 release (v20): molecule.relay.credential_rotated
         // is emitted, so emitted goes 212 -> 213; not-yet-emitted
         // stays 211; total 423 -> 424.
@@ -671,7 +676,7 @@ mod tests {
         // flip to registered_not_yet_emitted (+2 not-yet). Emitted
         // 213 -> 218, not-yet 216 -> 212, total 429 -> 430
         // registered / 554 -> 555 catalogue.
-        assert_eq!(emitted, 224, "224 registered events are emitted"); // +6 vault events (v29)
+        assert_eq!(emitted, 227, "227 registered events are emitted"); // +6 vault (v29), +3 qapp (v34)
         assert_eq!(
             not_yet, 212,
             "212 registered events are registered, not yet emitted"

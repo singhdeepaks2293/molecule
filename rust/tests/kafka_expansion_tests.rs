@@ -161,15 +161,15 @@ impl Drop for Rpc {
 }
 
 #[test]
-fn registry_counts_436_and_v17_drops_absent() {
+fn registry_counts_439_and_v17_drops_absent() {
     let mut rpc = Rpc::new();
     let (admin, _op, _appr, _ro) = rpc.users();
     let schemas = rpc.ok("events.schema.list", json!({"sessionId": admin}));
     let schemas = schemas.as_array().unwrap();
     assert_eq!(
         schemas.len(),
-        436,
-        "registry must seed 436 event types at v1 (430 + 6 vault, migration v29)"
+        439,
+        "registry must seed 439 event types at v1 (430 + 6 vault v29 + 3 qapp v34)"
     );
     // New §4 registrations are present at v1.
     for event_type in [

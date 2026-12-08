@@ -26,6 +26,7 @@ mod itsm_step8;
 mod itsm_step9;
 mod kafka;
 mod migrations;
+mod qapp;
 mod relay;
 mod search;
 mod secret_scan;

@@ -41,8 +41,15 @@ Living snapshot. Honest labels: *done* = built + parent-verified;
   (final P0s fixed), promoted live `32d71e1`, schema v33, gate
   cleared, tailErrors empty, Admin verified 2026-12-09; issues closed.
   Inventory #30 included (migration v31); SLA v32; approvals v33.
-- **Counts:** schema v33 deployed · 469+ methods · 436 event types ·
-  561 catalogue entries · 20 topics · 56 permissions.
+- **Counts:** schema v33 deployed (v34 Qapp #31 in source, awaiting
+  GUI promotion) · 479 methods · 439 event types ·
+  564 catalogue entries · 21 topics · 60 permissions.
+- **Qapp (#31):** versioned definitions, immutable published
+  versions, frozen deny-by-default inventory projection, Python
+  only inside a Linux namespace sandbox (fail-closed, never
+  unsandboxed), `$secretRef` refused, propose-only validated
+  output, workflow `qapp.run` (catalogue v6; simulation never
+  executes), Qapps tab. Contract: `docs/schema/07-qapp.md`.
 
 ## #35 Docker self-update — GUI promotion proven, drills owed
 

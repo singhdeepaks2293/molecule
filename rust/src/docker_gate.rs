@@ -1454,6 +1454,11 @@ pub fn classify_method(method: &str) -> Option<MethodClass> {
 
 /// Read-only methods allowed while gated (session touch suppressed).
 pub const READ_METHODS: &[&str] = &[
+    "qapp.definition.list",
+    "qapp.definition.get",
+    "qapp.run.list",
+    "qapp.run.get",
+    "qapp.schema.describe",
     "inventory.list",
     "inventory.get",
     "inventory.validateStepIo",
@@ -1618,6 +1623,11 @@ pub const UPDATE_METHODS: &[&str] = &[
 ];
 /// Ordinary writes: refused while gated, counted in memory, no DB audit row.
 pub const WRITE_METHODS: &[&str] = &[
+    "qapp.definition.create",
+    "qapp.definition.update",
+    "qapp.definition.publish",
+    "qapp.definition.deprecate",
+    "qapp.run",
     "inventory.create",
     "inventory.update",
     "inventory.delete",

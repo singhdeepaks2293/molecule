@@ -3525,3 +3525,35 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .admin--scoped.admin--help .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
 @media (max-width:768px){.admin--scoped.admin--help .admin-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.admin--scoped.admin--help .admin-fold>summary::before{transition:none}}
+
+/* Qapps (#31): scoped workspace — every selector under
+   .qapps--scoped (root only on Qapps); ledger/inspector first,
+   secondary folds collapsible, focus collapses only folds. */
+.qapps--scoped .qapps-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.qapps--scoped .qapps-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.qapps--scoped .qapps-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.qapps--scoped .qapps-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.qapps--scoped .qapps-subtabs-spacer{flex:1}
+.qapps--scoped .qapps-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.qapps--scoped .qapps-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.qapps--scoped .qapps-fold>summary::-webkit-details-marker{display:none}
+.qapps--scoped .qapps-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.qapps--scoped .qapps-fold[open]>summary::before{transform:rotate(90deg)}
+.qapps--scoped .qapps-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.qapps--scoped .qapps-guide-body,.qapps--scoped .qapps-secondary-body{padding:0 var(--space-4) var(--space-4)}
+.qapps--scoped .qapps-layout{display:grid;grid-template-columns:minmax(260px,360px) 1fr;gap:var(--space-4);align-items:start}
+.qapps--scoped .qapps-ledger{list-style:none;margin:0;padding:0;display:grid;gap:var(--space-2)}
+.qapps--scoped .qapps-ledger-row{width:100%;text-align:left;display:grid;gap:2px;padding:var(--space-3);border:1px solid var(--frame-border);border-radius:var(--radius-control);background:var(--surface-gradient);color:var(--ink);font:inherit;cursor:pointer}
+.qapps--scoped .qapps-ledger-row[aria-current="true"]{border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.qapps--scoped .qapps-ledger-row:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.qapps--scoped .qapps-ledger-name{font-weight:700}
+.qapps--scoped .qapps-ledger-slug{color:var(--ink-muted);font-size:.85em}
+.qapps--scoped .qapps-note{color:var(--ink-muted)}
+.qapps--scoped .qapps-stale{border:1px solid var(--frame-border);border-radius:var(--radius-control);padding:var(--space-3);margin-bottom:var(--space-4)}
+.qapps--scoped .qapps-actions{display:flex;gap:var(--space-2);flex-wrap:wrap;margin:var(--space-3) 0}
+.qapps--scoped .qapps-output{overflow:auto;max-height:320px;padding:var(--space-3);border:1px solid var(--frame-border);border-radius:var(--radius-control)}
+.qapps--scoped .qapps-versions,.qapps--scoped .qapps-runs{margin:var(--space-2) 0;padding-left:var(--space-4)}
+.qapps--scoped .qapps-select{min-height:40px;font:inherit;margin-bottom:var(--space-3)}
+.qapps--scoped .qapps-field-label{display:block;font-weight:600;margin-bottom:var(--space-1)}
+@media (max-width:900px){.qapps--scoped .qapps-layout{grid-template-columns:1fr}}
+@media (prefers-reduced-motion:reduce){.qapps--scoped .qapps-fold>summary::before{transition:none}}

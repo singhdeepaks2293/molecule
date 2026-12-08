@@ -1035,6 +1035,16 @@ export type MoleculeMethod =
   | "inventory.delete"
   | "inventory.get"
   | "inventory.validateStepIo"
+  | "qapp.definition.list"
+  | "qapp.definition.get"
+  | "qapp.definition.create"
+  | "qapp.definition.update"
+  | "qapp.definition.publish"
+  | "qapp.definition.deprecate"
+  | "qapp.run"
+  | "qapp.run.list"
+  | "qapp.run.get"
+  | "qapp.schema.describe"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1570,6 +1580,15 @@ export interface MoleculeApi {
   updateInventory(req: { sessionId: string; id: string; kind?: string; name?: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   observeInventory(req: { sessionId: string; id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   deleteInventory(req: { sessionId: string; id: string }): Promise<ApiResult<{ deleted: boolean }>>;
+  listQapps(req: { sessionId: string }): Promise<ApiResult<{ items: QappDefinition[]; total: number }>>;
+  getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  publishQapp(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<QappDefinitionDetail>>;
+  deprecateQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  runQapp(req: { sessionId: string; id: string; version?: number; input?: Record<string, unknown> }): Promise<ApiResult<QappRun>>;
+  listQappRuns(req: { sessionId: string; definitionId?: string }): Promise<ApiResult<{ items: QappRun[]; total: number }>>;
+  describeQappSchema(req: { sessionId: string }): Promise<ApiResult<Record<string, unknown>>>;
   listWorkflowDefinitions(req: { sessionId: string; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<WorkflowDefinition>>;
   enableWorkflowDefinition(req: { sessionId: string; id: string; expectedVersion: number }): Promise<ApiResult<WorkflowDefinition>>;
@@ -3470,6 +3489,40 @@ export interface IntelGateVerdict {
  *  step's raw JSON params object. `actionVersion` is the pinned
  *  catalogue action version (canonical `molecule-flow/1`
  *  definitions only; legacy steps omit it). */
+/** Qapp (#31): versioned pure-Python analysis definition.
+ *  Published versions are immutable; output is propose-only data. */
+export interface QappInventoryRead { kind?: string; fields: string[]; limit?: number }
+export interface QappVersionInput {
+  source: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  inventoryReads?: QappInventoryRead[];
+  outputKind?: "analysis" | "proposedChangeSet";
+  timeoutSeconds?: number;
+  changeNote?: string;
+}
+export interface QappDefinition {
+  id: string; slug: string; name: string; description: string; owner: string;
+  lifecycle: "draft" | "published" | "deprecated"; currentVersion: number;
+  createdAt: string; updatedAt: string;
+}
+export interface QappVersion {
+  definitionId: string; version: number; source: string; sourceSha256: string;
+  inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown>;
+  inventoryReads: QappInventoryRead[]; outputKind: "analysis" | "proposedChangeSet";
+  timeoutSeconds: number; author: string; publishedAt: string | null;
+  changeNote: string; createdAt: string;
+}
+export interface QappDefinitionDetail extends QappDefinition { versions: QappVersion[] }
+export interface QappRun {
+  id: string; definitionId: string; version: number; sourceSha256: string;
+  inputSha256: string; inventorySnapshotSha256: string | null;
+  output: unknown; status: "completed" | "failed";
+  errorCode: string | null; errorMessage: string | null;
+  actor: string; origin: string; workflowInstanceId: string | null;
+  workflowStepKey: string | null; startedAt: string; finishedAt: string;
+  durationMs: number;
+}
 export interface InventoryItem { id: string; kind: string; name: string; site: string | null; declared: Record<string, unknown>; observed: Record<string, unknown>; createdAt: string; updatedAt: string }
 export interface WorkflowDefinitionStep {
   key: string;

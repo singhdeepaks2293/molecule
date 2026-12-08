@@ -218,6 +218,10 @@ import {
   type VerifyMfaSetupResponse,
   type WorkflowCatalog,
   type InventoryItem,
+  type QappDefinition,
+  type QappDefinitionDetail,
+  type QappRun,
+  type QappVersionInput,
   type WorkflowDefinition,
   type WorkflowInstance,
   type WorkflowInstanceDetail,
@@ -716,6 +720,14 @@ export interface RendererApi {
   updateInventory(req: { id: string; kind?: string; name?: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   observeInventory(req: { id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   deleteInventory(id: string): Promise<ApiResult<{ deleted: boolean }>>;
+  listQapps(): Promise<ApiResult<{ items: QappDefinition[]; total: number }>>;
+  getQapp(id: string): Promise<ApiResult<QappDefinitionDetail>>;
+  createQapp(req: QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  updateQapp(req: { id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
+  publishQapp(id: string, version?: number): Promise<ApiResult<QappDefinitionDetail>>;
+  deprecateQapp(id: string): Promise<ApiResult<QappDefinitionDetail>>;
+  runQapp(req: { id: string; version?: number; input?: Record<string, unknown> }): Promise<ApiResult<QappRun>>;
+  listQappRuns(definitionId?: string): Promise<ApiResult<{ items: QappRun[]; total: number }>>;
   listWorkflowDefinitions(enabled?: boolean): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(id: string, version?: number): Promise<ApiResult<WorkflowDefinition>>;
   createWorkflowDefinition(req: Omit<Parameters<MoleculeApi["createWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
@@ -3054,6 +3066,14 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     updateInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.updateInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     observeInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.observeInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     deleteInventory: (id) => authed<{ deleted: boolean }>({ deleted: false }, async (s) => { const res = await bridge!.deleteInventory({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listQapps: () => authed<{ items: QappDefinition[]; total: number }>({ items: [], total: 0 }, async (s) => { const res = await bridge!.listQapps({ sessionId: s }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getQapp: (id) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.getQapp({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.createQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    updateQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.updateQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    publishQapp: (id, version) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.publishQapp({ sessionId: s, id, version }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    deprecateQapp: (id) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.deprecateQapp({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    runQapp: (req) => authed<QappRun>(null as unknown as QappRun, async (s) => { const res = await bridge!.runQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listQappRuns: (definitionId) => authed<{ items: QappRun[]; total: number }>({ items: [], total: 0 }, async (s) => { const res = await bridge!.listQappRuns({ sessionId: s, definitionId }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listWorkflowDefinitions: (enabled) =>
       authed<WorkflowDefinition[]>([], async (s) => {
         const res = await bridge!.listWorkflowDefinitions({ sessionId: s, enabled });

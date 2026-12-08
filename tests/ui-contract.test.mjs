@@ -2140,3 +2140,34 @@ test("final P0 approvals version, delegation step, custom fields contract", () =
   assert.match(rustChange, /expectedVersion is MANDATORY for revoke/);
   assert.match(rustChange, /"stepIndex": current_step/);
 });
+
+test("qapps #31 workspace: collapsible focus scoped honest sandbox propose-only", () => {
+  const shell = read("src/renderer/pages/QappsWorkspace.tsx");
+  const page = read("src/renderer/pages/Qapps.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /qapps-workspace qapps--scoped/);
+  assert.match(shell, /molecule\.qapps\.focus\.v1/);
+  assert.match(shell, /molecule\.qapps\.guide\.v1/);
+  assert.match(shell, /aria-current="page"/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  // Honest sandbox/propose-only model, stated where authors publish.
+  assert.match(shell, /never runs unsandboxed/);
+  assert.match(shell, /simulation never executes Python/);
+  assert.match(shell, /deny-by-default/);
+  assert.match(page, /<QappsWorkspace>/);
+  assert.match(page, /real sandboxed run, not a simulation/);
+  assert.match(page, /nothing was applied/);
+  assert.match(page, /published versions are immutable/);
+  assert.match(page, /hasPermission\("qapp:author"\)/);
+  assert.match(page, /hasPermission\("qapp:run"\)/);
+  // Failed load is unavailable/stale, never empty/zero.
+  assert.match(page, /Qapp definitions unavailable/);
+  assert.match(page, /may be stale/);
+  const tail = css.slice(css.indexOf("Qapps (#31)"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.qapps(?!-)/m);
+  assert.match(tail, /\.qapps--scoped/);
+  assert.match(tail, /prefers-reduced-motion/);
+  // Route + nav wired under Automation Studio with qapp:read.
+  assert.match(read("src/renderer/App.tsx"), /"\/app\/qapps": \(\) => <QappsPage \/>/);
+  assert.match(read("src/renderer/pages/Shell.tsx"), /path: "\/app\/qapps", label: "Qapps", icon: "bolt", permission: "qapp:read"/);
+});

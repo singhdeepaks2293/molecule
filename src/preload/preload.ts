@@ -743,6 +743,15 @@ const api: MoleculeApi = {
   updateInventory: (req: any) => invoke<any>("inventory.update", { ...req }),
   observeInventory: (req: any) => invoke<any>("inventory.observe", { ...req }),
   deleteInventory: (req: any) => invoke<any>("inventory.delete", { ...req }),
+  listQapps: (req: any) => invoke<any>("qapp.definition.list", { ...req }),
+  getQapp: (req: any) => invoke<any>("qapp.definition.get", { ...req }),
+  createQapp: (req: any) => invoke<any>("qapp.definition.create", { ...req }),
+  updateQapp: (req: any) => invoke<any>("qapp.definition.update", { ...req }),
+  publishQapp: (req: any) => invoke<any>("qapp.definition.publish", { ...req }),
+  deprecateQapp: (req: any) => invoke<any>("qapp.definition.deprecate", { ...req }),
+  runQapp: (req: any) => invoke<any>("qapp.run", { ...req }),
+  listQappRuns: (req: any) => invoke<any>("qapp.run.list", { ...req }),
+  describeQappSchema: (req: any) => invoke<any>("qapp.schema.describe", { ...req }),
   listWorkflowDefinitions: (req: { sessionId: string; enabled?: boolean }) =>
     invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
   getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>

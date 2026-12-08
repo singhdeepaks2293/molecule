@@ -158,6 +158,10 @@ pub const WORKFLOW_PERMISSIONS: &[&str] = &[
     "checks:read",
     "itsm.cmdb:read",
     "itsm.cmdb:write",
+    // Qapp (#31): run pinned published Qapps only. Deliberately
+    // NOT qapp:author/qapp:admin — a workflow can never author,
+    // publish, deprecate, or apply a Qapp (NEVER list below).
+    "qapp:run",
 ];
 
 /// Default step lease: a step that holds its lease longer than this
@@ -275,6 +279,9 @@ pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
     "inventory.device.get",
     "inventory.device.list",
     "inventory.device.observe",
+    // Qapp (#31): pinned published version, sandboxed
+    // propose-only analysis; simulation never executes Python.
+    "qapp.run",
 ];
 
 /// Verify-loop check-run step action types (D-V3/U4).
@@ -316,6 +323,13 @@ pub const NEVER_ACTION_TYPES: &[&str] = &[
     "vault.testSecret",
     "aaa.apply:request",
     "aaa.intent:write",
+    // Qapp (#31): definition mutation and any apply path are
+    // NEVER workflow actions; output is propose-only data.
+    "qapp.definition.create",
+    "qapp.definition.update",
+    "qapp.definition.publish",
+    "qapp.definition.deprecate",
+    "qapp.apply",
 ];
 
 /// True when the action type is a Step 14 action type.
@@ -1175,6 +1189,44 @@ fn validate_step(
     // param can smuggle a verdict write past the NEVER list.
     if is_checks_run_action_type(action_type) {
         validate_checks_step_params(key, action_type, &params)?;
+    }
+    // Qapp (#31): params are a closed whitelist {qappId, version,
+    // input}; $secretRef anywhere in them is refused at save
+    // (Qapps never receive secrets — dispatch refuses again before
+    // vault resolution, so a hand-edited row cannot substitute).
+    if action_type == "qapp.run" {
+        if crate::qapp::contains_secret_ref(&params) {
+            return Err(ApiError::denied(format!(
+                "Workflow step '{key}' (qapp.run) contains $secretRef, which is refused: Qapps never receive secrets"
+            )));
+        }
+        for k in params.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
+            if !matches!(k.as_str(), "qappId" | "version" | "input") {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' (qapp.run) param '{k}' is not allowed (qappId/version/input only)"
+                )));
+            }
+        }
+        match params.get("qappId") {
+            Some(Value::String(v)) if !v.trim().is_empty() => {}
+            _ => return Err(ApiError::validation(format!(
+                "Workflow step '{key}' (qapp.run) needs a non-empty string 'qappId' (definition id or slug)"
+            ))),
+        }
+        match params.get("version") {
+            Some(Value::Number(n)) if n.as_i64().is_some_and(|v| v >= 1) => {}
+            Some(Value::String(v)) if is_param_reference(v) => {}
+            _ => return Err(ApiError::validation(format!(
+                "Workflow step '{key}' (qapp.run) needs a pinned positive integer 'version'"
+            ))),
+        }
+        if let Some(input) = params.get("input") {
+            if !input.is_object() {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' (qapp.run) 'input' must be a JSON object"
+                )));
+            }
+        }
     }
     Ok(TreeNode {
         key: key.to_string(),
@@ -2207,6 +2259,36 @@ fn validate_action_versions(
             }
             None => {}
         }
+        // Qapp (#31): a literal qapp pin must name an existing
+        // PUBLISHED version at save time (runtime-reference pins
+        // are re-checked at dispatch, published-only).
+        if s.action_type == "qapp.run" {
+            let qapp_id = s.params.get("qappId").and_then(|v| v.as_str()).unwrap_or("");
+            let version = s.params.get("version").and_then(|v| v.as_i64());
+            if !is_param_reference(qapp_id) {
+                if let Some(version) = version {
+                    let published: Option<Option<String>> = conn
+                        .query_row(
+                            "SELECT v.published_at FROM qapp_definition_versions v JOIN qapp_definitions d ON d.id=v.definition_id WHERE (d.id=?1 OR d.slug=?1) AND v.version=?2",
+                            rusqlite::params![qapp_id, version],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(ApiError::from)?;
+                    match published {
+                        None => return Err(ApiError::validation(format!(
+                            "Workflow step '{}' (qapp.run) pins qapp '{qapp_id}' v{version}, which does not exist",
+                            s.key
+                        ))),
+                        Some(None) => return Err(ApiError::validation(format!(
+                            "Workflow step '{}' (qapp.run) pins qapp '{qapp_id}' v{version}, which is not published; workflows may only pin published Qapp versions",
+                            s.key
+                        ))),
+                        Some(Some(_)) => {}
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2242,6 +2324,9 @@ fn action_is_local_only(action_type: &str) -> bool {
             | "itsm.change.checkConflicts"
             | "itsm.change.startPrecheck"
             | "itsm.change.completePrecheck"
+            // Qapp (#31): pure analysis, no external effect; each
+            // attempt records its own run row.
+            | "qapp.run"
     )
 }
 
@@ -3797,6 +3882,16 @@ fn execute_step_action(
         return failed_from_api(e);
     }
     let params = resolve_step_params(step, instance);
+    // Qapp (#31): $secretRef is refused BEFORE vault resolution —
+    // a Qapp step must never receive a substituted secret, even
+    // from a hand-edited definition row.
+    if step.action_type == "qapp.run" && crate::qapp::contains_secret_ref(&params) {
+        return StepOutcome::Failed {
+            error_code: "QAPP_SECRET_REF_REFUSED".to_string(),
+            message: "$secretRef is refused in qapp.run params: Qapps never receive secrets".to_string(),
+            retryable: false,
+        };
+    }
     // Vault Phase 1 (D5): $secretRef resolves at dispatch through
     // the narrow Rust-owned vault path, only for a workflow
     // definition explicitly bound as a consumer. The plaintext
@@ -3811,6 +3906,35 @@ fn execute_step_action(
     let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
     let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
     match step.action_type.as_str() {
+        "qapp.run" => {
+            if !workflow_can(crate::qapp::PERM_QAPP_RUN) {
+                return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: "system:workflow does not hold qapp:run".to_string(), retryable: false };
+            }
+            let qapp_id = params.get("qappId").and_then(|v| v.as_str()).unwrap_or("");
+            let version = params.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+            if qapp_id.is_empty() || version < 1 {
+                return StepOutcome::Failed { error_code: "VALIDATION_FAILED".to_string(), message: "qapp.run needs qappId and a pinned positive integer version".to_string(), retryable: false };
+            }
+            let input = params.get("input").cloned().unwrap_or(json!({}));
+            let actor = workflow_session_ctx();
+            match crate::qapp::run_qapp(engine, qapp_id, version, &input, &crate::qapp::RunRequest {
+                actor: &actor,
+                origin: "workflow",
+                workflow_instance_id: Some(&instance.id),
+                workflow_step_key: Some(&step.key),
+                published_only: true,
+            }) {
+                Ok(run) if run["status"].as_str() == Some("completed") => StepOutcome::Completed {
+                    detail: run["output"].to_string(),
+                },
+                Ok(run) => StepOutcome::Failed {
+                    error_code: run["errorCode"].as_str().unwrap_or("QAPP_RUNTIME_ERROR").to_string(),
+                    message: run["errorMessage"].as_str().unwrap_or("Qapp run failed").to_string(),
+                    retryable: false,
+                },
+                Err(e) => failed_from_api(e),
+            }
+        }
         "inventory.device.get" | "inventory.device.list" | "inventory.device.observe" => {
             let need = if step.action_type.ends_with("observe") { crate::itsm::PERM_CMDB_WRITE } else { crate::itsm::PERM_CMDB_READ };
             if !workflow_can(need) { return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: format!("system:workflow does not hold {need}"), retryable: false }; }
@@ -12428,10 +12552,10 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/5"));
-        assert_eq!(out["catalogueVersion"], json!(5));
-        assert_eq!(out["actions"].as_array().unwrap().len(), 18);
-        assert_eq!(out["neverList"].as_array().unwrap().len(), 19);
+        assert_eq!(out["format"], json!("molecule-catalogue/6"));
+        assert_eq!(out["catalogueVersion"], json!(6));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 19);
+        assert_eq!(out["neverList"].as_array().unwrap().len(), 24);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
             out["relayCapabilities"],
@@ -12478,7 +12602,7 @@ mod tests {
         assert_eq!(out["format"], json!("molecule-flow/1"));
         // New canonical saves pin the current catalogue (v4 after
         // the verify loop, migration v30).
-        assert_eq!(out["catalogueVersion"], json!(5));
+        assert_eq!(out["catalogueVersion"], json!(6));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -15302,8 +15426,8 @@ mod tests {
         );
         // Current catalogue is v4 (verify loop); the v3 operator
         // set is carried forward unchanged.
-        assert_eq!(out["format"], json!("molecule-catalogue/5"));
-        assert_eq!(out["catalogueVersion"], json!(5));
+        assert_eq!(out["format"], json!("molecule-catalogue/6"));
+        assert_eq!(out["catalogueVersion"], json!(6));
         let ops = out["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [

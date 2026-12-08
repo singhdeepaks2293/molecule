@@ -773,8 +773,8 @@ fn w8_registry_registers_compensation_unblocked() {
         .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
         .unwrap();
     assert_eq!(
-        total, 436,
-        "registry must hold 436 types (430 + 6 vault), got {total}"
+        total, 439,
+        "registry must hold 439 types (430 + 6 vault + 3 qapp), got {total}"
     );
     let workflow: i64 = db
         .query_row(

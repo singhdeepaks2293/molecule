@@ -666,6 +666,13 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         "testRunId",
         "evidenceIds",
     ];
+    const QAPP: &[&str] = &[
+        "sourceSha256",
+        "inputSha256",
+        "runId",
+        "errorCode",
+        "origin",
+    ];
     // Per-type additions are folded into the family list; the match
     // below is the per-type declaration point (a new event type adds
     // an arm here, never a silent fallback).
@@ -707,6 +714,9 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         // Step 7: integration/sync events carry ids, states, codes and
         // counts only — never secrets, never free-text bodies, never
         // Layer-3 snapshots, attachments by reference only (S-05).
+        // Qapp (#31): ids, versions, hashes, status, codes only —
+        // never source, input, or output bodies.
+        _ if event_type.starts_with("molecule.qapp.") => QAPP,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
