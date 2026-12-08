@@ -152,9 +152,13 @@ test("studio home #39: scoped, 3 honest cards, 3 steps, folds/focus", () => {
   // Exactly 3 checklist steps, unknown on source failure.
   assert.match(views, /Getting started — \{doneCount\} of 3/);
   assert.match(views, /"unknown"/);
-  // Recents 5+5, folds + reversible focus overlay.
+  // Waiting is generic (signal/timer/approval): label it plainly and
+  // route to Runs, never Approvals.
+  assert.doesNotMatch(views, /waiting (?:for|on) approval/);
+  assert.doesNotMatch(views, /waiting\.length \? "\/app\/studio\/approvals"/);
+  // Recents 5+5; focus collapses onboarding only, recents keep prefs.
   assert.equal((views.match(/\.slice\(0, 5\)/g) || []).length >= 2, true);
-  assert.match(views, /const foldOpen = \(k: keyof typeof folds\) => !focus && folds\[k\]/);
+  assert.match(views, /const foldOpen = \(k: keyof typeof folds\) => \(k === "steps" \? !focus && folds\[k\] : folds\[k\]\)/);
   assert.match(views, /aria-pressed=\{focus\}/);
   // Home CSS scoped: no unscoped .studio selectors in its tail.
   const tail = studio.slice(studio.indexOf("#39 Studio Home"));

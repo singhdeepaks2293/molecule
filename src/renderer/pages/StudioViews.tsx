@@ -135,12 +135,17 @@ function StudioHome({ data, reload }: { data: StudioData; reload: () => Promise<
     try { localStorage.setItem("studio-home-focus", f ? "0" : "1"); } catch { /* session only */ }
     return !f;
   });
-  // Focus is an overlay on fold prefs (like Builder #38): entering
-  // collapses every fold, exiting restores the exact prior state.
-  const foldOpen = (k: keyof typeof folds) => !focus && folds[k];
+  // Focus collapses only the onboarding checklist; recent definitions
+  // and runs stay exactly as the user left them. Explicitly expanding
+  // the checklist exits focus instead of fighting the controlled fold.
+  const foldOpen = (k: keyof typeof folds) => (k === "steps" ? !focus && folds[k] : folds[k]);
   const onFold = (k: keyof typeof folds) => (e: React.SyntheticEvent<HTMLDetailsElement>) => {
     const open = e.currentTarget.open;
-    if (!focus) setFolds((prev) => ({ ...prev, [k]: open }));
+    if (k === "steps" && focus && open) {
+      try { localStorage.setItem("studio-home-focus", "0"); } catch { /* session only */ }
+      setFocus(false);
+    }
+    setFolds((prev) => ({ ...prev, [k]: open }));
   };
 
   const defsOk = data.definitionsError === null;
@@ -162,7 +167,7 @@ function StudioHome({ data, reload }: { data: StudioData; reload: () => Promise<
     {
       label: "Runs (latest 100)", path: "/app/studio/runs",
       value: runsOk ? String(data.instances.length) : "—",
-      sub: runsOk ? `${waiting.length} waiting for approval` : `Unavailable: ${data.instancesError}`,
+      sub: runsOk ? `${waiting.length} waiting` : `Unavailable: ${data.instancesError}`,
       state: runsOk ? (waiting.length ? "warning" : "ok") : "unavailable",
     },
     {
@@ -198,9 +203,11 @@ function StudioHome({ data, reload }: { data: StudioData; reload: () => Promise<
       label: "See your first run",
       state: !runsOk ? "unknown" : data.instances.length ? "done" : "todo",
       hint: !runsOk ? "Runs unavailable — cannot tell yet"
-        : data.instances.length ? `${data.instances.length} run(s) recorded${waiting.length ? ` · ${waiting.length} waiting on approval` : ""}`
+        : data.instances.length ? `${data.instances.length} run(s) recorded${waiting.length ? ` · ${waiting.length} waiting` : ""}`
         : "Runs start from triggers or manually in Runs",
-      path: waiting.length ? "/app/studio/approvals" : "/app/studio/runs",
+      // A waiting run may be paused on a signal/timer, not an approval,
+      // so it belongs in Runs — never route it to Approvals.
+      path: "/app/studio/runs",
     },
   ];
   const doneCount = checklist.filter((c) => c.state === "done").length;
