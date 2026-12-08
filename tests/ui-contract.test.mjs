@@ -1847,3 +1847,38 @@ test("intelligence decision #70 workspace contract", () => {
   assert.match(tail, /\.intelligence--scoped\.intelligence--decision/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("administration secret references #71 workspace contract", () => {
+  const shell = read("src/renderer/pages/SecretsWorkspace.tsx");
+  const page = read("src/renderer/pages/Secrets.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /admin--scoped admin--secrets/);
+  assert.match(shell, /molecule\.admin\.secrets\.focus\.v1/);
+  assert.match(shell, /molecule\.admin\.secrets\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  assert.match(shell, /"\/app\/vault"/);
+  assert.match(shell, /"\/app\/health"/);
+  assert.match(shell, /"\/app\/settings"/);
+  assert.match(shell, /write-only and never shown/);
+  assert.match(shell, /never an empty list/);
+  assert.match(page, /<SecretsWorkspace>/);
+  assert.match(page, /<SecretsSecondary title="References, metadata, and material">/);
+  assert.match(page, /useSecretsLoad\(\)/);
+  assert.match(page, /SecretsStaleBanner/);
+  assert.match(page, /safeSecretError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.doesNotMatch(page, /allowShowHide/);
+  assert.match(page, /there is no reveal/);
+  assert.match(page, /disabled=\{rotate\}/);
+  assert.match(page, /Unknown type/);
+  assert.match(page, /Unknown date/);
+  assert.match(page, /loading && !secretsLoad\.hasLoaded/);
+  assert.match(page, /error && !secretsLoad\.hasLoaded/);
+  assert.match(shell, /Stale data — the last successful load/);
+  const tail = css.slice(css.indexOf("#71 Administration Secret References"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.admin(?!-)/m);
+  assert.match(tail, /\.admin--scoped \.admin-subtabs/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

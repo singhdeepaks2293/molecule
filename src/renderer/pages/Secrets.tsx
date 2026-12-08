@@ -26,6 +26,13 @@ import {
   useUnsavedChanges,
 } from "../lib/forms";
 import type { ApiError, SecretRef } from "../../shared/ipc";
+import {
+  SecretsSecondary,
+  SecretsStaleBanner,
+  SecretsWorkspace,
+  safeSecretError,
+  useSecretsLoad,
+} from "./SecretsWorkspace";
 
 const SECRET_TYPES = [
   "TACACS+ shared secret",
@@ -92,9 +99,9 @@ const PREVIEW_SECRETS: SecretRef[] = [
 ];
 
 function formatDate(value: string | null | undefined): string {
-  if (!value) return "Never";
+  if (!value) return "Not recorded";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? "Unknown date" : date.toLocaleString();
 }
 
 type SecretFormValues = {
@@ -108,11 +115,14 @@ type SecretFormValues = {
 function SecretForm({
   title,
   initial,
+  rotate = false,
   onClose,
   onSubmit,
 }: {
   title: string;
   initial: SecretFormValues;
+  /** Rotation replaces the value only; metadata is read-only. */
+  rotate?: boolean;
   onClose: () => void;
   onSubmit: (values: SecretFormValues) => void;
 }) {
@@ -143,19 +153,19 @@ function SecretForm({
     <>
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
-        <TextField label="Reference name" required {...form.fieldProps("name")} />
-        <Select label="Type" required options={SECRET_TYPES} {...form.fieldProps("type")} />
+        <TextField label="Reference name" required disabled={rotate} hint={rotate ? "Rotation replaces the value only — the name does not change." : undefined} {...form.fieldProps("name")} />
+        <Select label="Type" required disabled={rotate} options={SECRET_TYPES} {...form.fieldProps("type")} />
         <TextField
-          label="Secret value"
+          label={rotate ? "Replacement secret value" : "Secret value"}
           type="password"
-          allowShowHide
-          hint="The value is sent to the engine once and cleared. It is never displayed again."
+          hint="Write-only: the value is sent to the engine once and cleared. It is never displayed or read back again — there is no reveal."
           required
           {...form.fieldProps("value")}
         />
         <TextField
           label="Reference (optional)"
-          hint="Where this secret is used, for example a service or device client."
+          disabled={rotate}
+          hint={rotate ? "Rotation replaces the value only — the reference does not change." : "Where this secret is used, for example a service or device client."}
           {...form.fieldProps("reference")}
         />
         <p className="form-note">
@@ -192,7 +202,8 @@ export function SecretsPage() {
   const [realRows, setRealRows] = useState<SecretRef[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
-  const [backendAvailable, setBackendAvailable] = useState(true);
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
+  const secretsLoad = useSecretsLoad();
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [rotateTarget, setRotateTarget] = useState<SecretRef | null>(null);
@@ -204,21 +215,27 @@ export function SecretsPage() {
   const canManage = isDesignPreview || hasPermission("secret:reference:manage");
 
   const load = useCallback(async () => {
+    const ticket = secretsLoad.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const [statusRes, secretsRes] = await Promise.all([
       api.getStatus(),
       api.listSecrets(),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
-      setBackendAvailable(statusRes.data.backendAvailable);
-      if (!secretsRes.ok) setError(secretsRes.error);
-      else setRealRows(secretsRes.data);
+    if (!secretsLoad.isCurrent(ticket)) return;
+    // Status and references are independent sources: a status
+    // failure never blanks references, and vice versa.
+    if (statusRes.ok) setBackendAvailable(statusRes.data.backendAvailable);
+    if (!secretsRes.ok) {
+      // Failed refresh keeps last-good references labelled
+      // stale; only a failed first load is unavailable.
+      if (!secretsLoad.fail(ticket)) setError(secretsRes.error);
+    } else if (secretsLoad.succeed(ticket)) {
+      setError(null);
+      setRealRows(secretsRes.data);
     }
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -255,7 +272,7 @@ export function SecretsPage() {
     });
     setCreateOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSecretError(res.error));
       return;
     }
     notify("success", `Secret reference ${res.data.name} created. The value is stored by the engine and never shown again.`);
@@ -283,7 +300,7 @@ export function SecretsPage() {
     });
     setRotateTarget(null);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSecretError(res.error));
       return;
     }
     notify("success", `Secret ${rotateTarget.name} rotated. The old value stops working immediately.`);
@@ -306,8 +323,10 @@ export function SecretsPage() {
     for (const id of ids) {
       const res = await api.deleteSecret(id);
       if (!res.ok) {
-        notify("error", res.error.message);
+        notify("error", `${safeSecretError(res.error)} Some selected references may already have been deleted — the list has been refreshed.`);
         setDeleteTarget(null);
+        setSelectedKeys([]);
+        await load();
         return;
       }
     }
@@ -333,7 +352,7 @@ export function SecretsPage() {
       sortValue: (r) => r.name,
       render: (r) => <span className="mono">{r.name}</span>,
     },
-    { key: "type", header: "Type", render: (r) => r.kind },
+    { key: "type", header: "Type", render: (r) => r.kind || "Unknown type" },
     {
       key: "reference",
       header: "Reference",
@@ -343,7 +362,7 @@ export function SecretsPage() {
       key: "createdBy",
       header: "Created by",
       hideable: true,
-      render: (r) => r.createdBy,
+      render: (r) => r.createdBy || "Not recorded",
     },
     {
       key: "updated",
@@ -374,11 +393,15 @@ export function SecretsPage() {
   ];
 
   return (
-    <div>
+    <SecretsWorkspace>
       <PageHeader drawingNo="MOL-SC-001"
         title="Secrets"
         description="References to vault secrets (envelope-encrypted; KEK in the OS credential store when available, otherwise a 0600 key file in degraded mode — see Vault). Secret values are never displayed."
         actions={
+          <>
+          <Button onClick={() => void load()} loading={loading && secretsLoad.hasLoaded}>
+            Refresh
+          </Button>{" "}
           <Button
             variant="primary"
             disabled={!canManage}
@@ -387,14 +410,16 @@ export function SecretsPage() {
           >
             New secret reference
           </Button>
+          </>
         }
       />
+      <SecretsStaleBanner staleSince={secretsLoad.staleSince} />
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
-      <div style={{ marginBottom: 20 }}>
+      <SecretsSecondary title="References, metadata, and material">
         <Card title="References, metadata, and material">
           <p style={{ marginTop: 0, lineHeight: 1.6 }}>
             A <strong>secret reference</strong> is a name that points at secret
@@ -405,13 +430,13 @@ export function SecretsPage() {
             and is cleared from memory immediately after submission.
           </p>
         </Card>
-      </div>
-      {loading ? (
+      </SecretsSecondary>
+      {loading && !secretsLoad.hasLoaded ? (
         <>
           <LoadingState label="Loading secret references…" />
           <Skeleton lines={4} label="Loading secret references" />
         </>
-      ) : error ? (
+      ) : error && !secretsLoad.hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -429,12 +454,12 @@ export function SecretsPage() {
                 ? "Secret references could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "Secret references could not be loaded."
           }
-          details={error.message}
+          details={safeSecretError(error)}
           onRetry={() => void load()}
         />
       ) : (
         <>
-          {!isDesignPreview && !backendAvailable ? (
+          {!isDesignPreview && backendAvailable === false ? (
             <p className="form-note" role="note">
               The Rust AAA engine is unavailable, so no secret references
               exist yet. Install and configure the engine to create and store
@@ -464,7 +489,8 @@ export function SecretsPage() {
             selectionActions={
               <Button
                 variant="danger"
-                disabled={selectedKeys.length === 0}
+                disabled={!canManage || selectedKeys.length === 0}
+                title={canManage ? undefined : "Requires the secret:reference:manage permission."}
                 onClick={() =>
                   setDeleteTarget(
                     rows.filter((r) => selectedKeys.includes(r.id)),
@@ -501,6 +527,7 @@ export function SecretsPage() {
         >
           <SecretForm
             key={`rotate-${rotateTarget.id}`}
+            rotate
             title="Rotate secret"
             initial={{
               name: rotateTarget.name,
@@ -521,6 +548,6 @@ export function SecretsPage() {
         onConfirm={() => void runDelete()}
         onCancel={() => setDeleteTarget(null)}
       />
-    </div>
+    </SecretsWorkspace>
   );
 }
