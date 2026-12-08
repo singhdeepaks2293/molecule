@@ -1659,3 +1659,46 @@ test("itsm event stream #65 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--events/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm automation rules #66 workspace contract", () => {
+  const shell = read("src/renderer/pages/AutomationRulesWorkspace.tsx");
+  const page = read("src/renderer/pages/EcaRules.tsx");
+  const step5 = read("src/renderer/lib/step5.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--automation-rules/);
+  assert.match(shell, /molecule\.itsm\.automationRules\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.automationRules\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/incidents"\)/);
+  assert.match(shell, /Enabled means eligible/);
+  assert.match(shell, /latest 10 runs only/);
+  assert.match(shell, /dry run/);
+  assert.match(page, /<AutomationRulesWorkspace>/);
+  assert.match(page, /<AutomationRulesSecondary title="Rule scope/);
+  assert.match(page, /<AutomationRulesSecondary title="Condition"/);
+  assert.match(page, /<AutomationRulesSecondary title="Actions — parameter names only"/);
+  assert.match(page, /<AutomationRulesSecondary title="Recent runs — latest 10 only">/);
+  assert.match(page, /search and sorting cover loaded rows only/);
+  assert.match(page, /Rule total unknown until/);
+  assert.match(page, /Unknown version/);
+  assert.match(page, /Unknown condition shape/);
+  assert.match(page, /parameters:/);
+  assert.doesNotMatch(page, /prettyJson\(action\.params\)|prettyJson\(raw\)|prettyJson\(initial\.condition\)/);
+  assert.match(page, /useAutomationRulesLoad\(\)/);
+  assert.match(page, /AutomationRulesStaleBanner/);
+  assert.match(page, /Stale detail/);
+  assert.match(page, /safeAutomationRuleError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  // Engine run shape: conditionResult boolean, ok outcomes, createdAt.
+  assert.match(step5, /typeof conditionRaw === "boolean"/);
+  assert.match(step5, /"Unknown outcome"/);
+  assert.match(step5, /pick\(r, "createdAt", "created_at"\)/);
+  const tail = css.slice(css.indexOf("#66 ITSM Automation Rules"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--automation-rules/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

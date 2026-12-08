@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -39,6 +39,13 @@ import {
   type EcaTestResult,
 } from "../lib/step5";
 import { formatDateTime } from "../lib/itsm";
+import {
+  AutomationRulesSecondary,
+  AutomationRulesStaleBanner,
+  AutomationRulesWorkspace,
+  safeAutomationRuleError,
+  useAutomationRulesLoad,
+} from "./AutomationRulesWorkspace";
 
 /* ------------------------------------------------------------------ */
 /* Condition builder (structured form, not a raw JSON textarea)        */
@@ -236,60 +243,23 @@ function ConditionEditor({
   );
 }
 
-/** Readable rendering of a stored condition (nested list + JSON). */
+/** Readable rendering of a stored condition. Unrecognised shapes
+ *  stay unknown — raw stored JSON is never dumped. */
 function ConditionView({ raw }: { raw: unknown }) {
   const parsed = parseCondition(raw);
   if (!parsed) {
     return (
-      <>
-        <p className="form-note">
-          The stored condition uses a shape this UI does not render
-          structurally, so it is shown as JSON. It was not modified.
-        </p>
-        <pre
-          className="mono"
-          style={{
-            background: "var(--sheet-2)",
-            border: "1px solid var(--surface-border)",
-            borderRadius: 6,
-            padding: 12,
-            maxHeight: 300,
-            overflow: "auto",
-            fontSize: 12,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {prettyJson(raw)}
-        </pre>
-      </>
+      <p className="form-note">
+        The stored condition uses a shape this UI does not render
+        structurally, so its detail is unknown here. It was not
+        modified and is not shown as raw JSON.
+      </p>
     );
   }
   return (
-    <>
-      <p>
-        <span className="mono">{describeCondition(raw)}</span>
-      </p>
-      <details>
-        <summary>Condition JSON</summary>
-        <pre
-          className="mono"
-          style={{
-            background: "var(--sheet-2)",
-            border: "1px solid var(--surface-border)",
-            borderRadius: 6,
-            padding: 12,
-            maxHeight: 300,
-            overflow: "auto",
-            fontSize: 12,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {prettyJson(raw)}
-        </pre>
-      </details>
-    </>
+    <p>
+      <span className="mono">{describeCondition(raw)}</span>
+    </p>
   );
 }
 
@@ -361,7 +331,7 @@ function RuleForm({
     onSubmit: (values) => {
       if (conditionUnparsed) {
         setConditionError(
-          "This rule's stored condition cannot be edited structurally. Saving would replace it — edit the condition JSON instead, or cancel.",
+          "This rule's stored condition cannot be edited structurally, so saving is refused rather than replacing it. Cancel to leave the rule unchanged.",
         );
         return;
       }
@@ -479,24 +449,6 @@ function RuleForm({
           this form would replace it with the new condition.
         </p>
       ) : null}
-      {initial && conditionUnparsed ? (
-        <pre
-          className="mono"
-          style={{
-            background: "var(--sheet-2)",
-            border: "1px solid var(--surface-border)",
-            borderRadius: 6,
-            padding: 12,
-            maxHeight: 200,
-            overflow: "auto",
-            fontSize: 12,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {prettyJson(initial.condition)}
-        </pre>
-      ) : null}
       <ConditionEditor value={condition} onChange={setCondition} depth={0} />
       {conditionError ? (
         <p className="form-note" role="alert" style={{ color: "var(--danger)" }}>
@@ -524,8 +476,8 @@ function RuleForm({
       </details>
       <h3 style={{ marginTop: 16 }}>Actions</h3>
       <p className="form-note">
-        Actions run only when the condition matches. Only two action
-        types exist in this phase (engine):{" "}
+        Actions run only when the condition matches. This form offers
+        two action types:{" "}
         <span className="mono">sla.evaluate</span> (evaluate SLA for the
         record — no parameters) and{" "}
         <span className="mono">notification.send</span> (needs a{" "}
@@ -534,7 +486,9 @@ function RuleForm({
         <span className="mono">
           {`{"to": ["payload.assignmentGroup"], "subjectRef": "sla-breach"}`}
         </span>
-        ). The engine refuses any other action type. Actions never
+        ). The engine also accepts workflow.start, which this form
+        does not offer; an existing workflow.start action is preserved
+        on save. The engine refuses other action types. Actions never
         execute device changes directly — anything needing approval goes
         through the approval pipeline.
       </p>
@@ -646,21 +600,34 @@ export function EcaRulesPage() {
   const [testEventId, setTestEventId] = useState("");
   const [testResult, setTestResult] = useState<EcaTestResult | null>(null);
   const [testing, setTesting] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [detailStaleSince, setDetailStaleSince] = useState<string | null>(null);
+  const loadGuard = useAutomationRulesLoad();
+  const detailGuard = useAutomationRulesLoad();
+  const selectedRef = useRef<EcaRule | null>(null);
 
   const canRead = isDesignPreview || hasPermission(PERM_EVENTS_READ);
   const canManage = isDesignPreview || hasPermission(PERM_EVENTS_MANAGE);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await getApi().listEcaRules();
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rules labelled stale;
+      // first-load failure is unavailable, never zero rules.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
+    setHasLoaded(true);
     setRules(res.data);
     setLoading(false);
+    // loadGuard identity changes with staleSince; begin/fail/succeed
+    // are stable via refs, so only the first guard is captured.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -669,16 +636,30 @@ export function EcaRulesPage() {
   }, [canRead, load]);
 
   const loadDetail = useCallback(async (id: string) => {
+    const ticket = detailGuard.begin();
     setSelectedId(id);
     setDetailLoading(true);
     const res = await getApi().getEcaRule(id);
-    setDetailLoading(false);
     if (!res.ok) {
-      notify("error", res.error.message);
-      setSelected(null);
+      setDetailLoading(false);
+      const keepStale = detailGuard.fail(ticket) && selectedRef.current?.id === id;
+      if (keepStale) {
+        setDetailStaleSince("an earlier successful load");
+      } else {
+        selectedRef.current = null;
+        setSelected(null);
+        setDetailStaleSince(null);
+      }
+      notify("error", safeAutomationRuleError(res.error));
       return;
     }
+    if (!detailGuard.succeed(ticket)) return;
+    setDetailLoading(false);
+    setDetailStaleSince(null);
+    selectedRef.current = res.data;
     setSelected(res.data);
+    // detailGuard captured for stale retention only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notify]);
 
   const refreshAfterMutation = useCallback(
@@ -721,7 +702,7 @@ export function EcaRulesPage() {
         });
     setSaving(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeAutomationRuleError(res.error));
       return;
     }
     notify(
@@ -743,7 +724,7 @@ export function EcaRulesPage() {
       : await getApi().enableEcaRule(rule.id);
     setTogglingId(null);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeAutomationRuleError(res.error));
       return;
     }
     notify(
@@ -767,7 +748,7 @@ export function EcaRulesPage() {
     });
     setTesting(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeAutomationRuleError(res.error));
       return;
     }
     setTestResult(res.data);
@@ -790,21 +771,24 @@ export function EcaRulesPage() {
       header: "Version",
       sortable: true,
       sortValue: (r) => r.version ?? 0,
-      render: (r) => (r.version !== null ? `v${r.version}` : "—"),
+      render: (r) => (r.version !== null ? `v${r.version}` : "Unknown version"),
     },
     {
       key: "trigger",
       header: "Trigger event type",
       sortable: true,
       sortValue: (r) => r.triggerEventType,
-      render: (r) => <span className="mono">{r.triggerEventType || "—"}</span>,
+      render: (r) => <span className="mono">{r.triggerEventType || "Unknown trigger"}</span>,
     },
     {
       key: "condition",
       header: "Condition",
-      render: (r) => (
-        <span className="mono">{describeCondition(r.condition)}</span>
-      ),
+      render: (r) =>
+        parseCondition(r.condition) ? (
+          <span className="mono">{describeCondition(r.condition)}</span>
+        ) : (
+          "Unknown condition shape"
+        ),
     },
     {
       key: "enabled",
@@ -821,7 +805,7 @@ export function EcaRulesPage() {
       key: "createdBy",
       header: "Created by",
       hideable: true,
-      render: (r) => r.createdBy || "—",
+      render: (r) => r.createdBy || "Unknown",
     },
     {
       key: "createdAt",
@@ -834,11 +818,15 @@ export function EcaRulesPage() {
   ];
 
   return (
-    <div>
+    <AutomationRulesWorkspace>
       <PageHeader drawingNo="MOL-EC-001"
         title="Automation Rules"
         description="Event-condition-action rules: when a matching event arrives and the condition holds, the rule's actions fire. Rules are stored data, never code — the engine validates every condition and action."
         actions={
+          <>
+          <Button disabled={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canManage}
@@ -851,6 +839,7 @@ export function EcaRulesPage() {
           >
             New rule
           </Button>
+          </>
         }
       />
       {isDesignPreview ? (
@@ -858,24 +847,34 @@ export function EcaRulesPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
-      <p className="form-note">
-        Rule changes are Admin-only (events:manage) and recorded in the
-        audit log. Disabling a rule takes effect for events arriving after
-        the disable; runs already in flight finish or are cancelled by the
-        engine.
-      </p>
+      <AutomationRulesStaleBanner staleSince={loadGuard.staleSince} />
+      {!hasLoaded && !loading && !error && canRead ? (
+        <p className="form-note">Rule total unknown until the first successful load.</p>
+      ) : null}
+      <AutomationRulesSecondary title="Rule scope — loaded rows, eligibility, and permissions">
+        <p className="form-note">
+          {hasLoaded
+            ? `${rules.length} rule${rules.length === 1 ? "" : "s"} loaded; search and sorting cover loaded rows only.`
+            : "Rule total unknown until the first successful load."}{" "}
+          Enabled means eligible when a matching event is dispatched,
+          not proof the rule has fired or is healthy. Rule changes
+          require events:manage and are recorded in the audit log;
+          disabling applies to later dispatch evaluations and does
+          not rewrite recorded runs.
+        </p>
+      </AutomationRulesSecondary>
       {!canRead && !isDesignPreview ? (
         <ErrorState
           title="You don't have permission to view automation rules"
           description="Your account does not have the events:read permission."
           details="Missing permission: events:read"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading rules…" />
           <Skeleton lines={4} label="Loading rules" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -887,7 +886,7 @@ export function EcaRulesPage() {
               ? "Your account does not have the events:read permission."
               : "The automation rules could not be loaded."
           }
-          details={error.message}
+          details={safeAutomationRuleError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -914,21 +913,28 @@ export function EcaRulesPage() {
           />
           {selectedId ? (
             <div style={{ marginTop: 20 }}>
-              {detailLoading ? (
+              {detailLoading && selected?.id !== selectedId ? (
                 <LoadingState label="Loading rule…" />
               ) : selected ? (
                 <Card title={`Rule: ${selected.name}`}>
+                  {detailGuard.staleSince || detailStaleSince ? (
+                    <p className="form-note" role="alert">
+                      Stale detail — showing the last successful load
+                      ({detailGuard.staleSince ?? detailStaleSince}); the
+                      latest refresh failed.
+                    </p>
+                  ) : null}
                   <dl className="kv-list">
                     <dt>Rule ID</dt>
                     <dd className="mono">{selected.id}</dd>
                     <dt>Version</dt>
-                    <dd>{selected.version !== null ? `v${selected.version}` : "—"}</dd>
+                    <dd>{selected.version !== null ? `v${selected.version}` : "Unknown version"}</dd>
                     <dt>Trigger event type</dt>
-                    <dd className="mono">{selected.triggerEventType || "—"}</dd>
+                    <dd className="mono">{selected.triggerEventType || "Unknown trigger"}</dd>
                     <dt>Enabled</dt>
                     <dd>{selected.enabled ? "Enabled" : "Disabled"}</dd>
                     <dt>Created by</dt>
-                    <dd>{selected.createdBy || "—"}</dd>
+                    <dd>{selected.createdBy || "Unknown"}</dd>
                     <dt>Created</dt>
                     <dd>{formatDateTime(selected.createdAt || null)}</dd>
                     {selected.updatedAt ? (
@@ -938,9 +944,10 @@ export function EcaRulesPage() {
                       </>
                     ) : null}
                   </dl>
-                  <h3 style={{ marginTop: 16 }}>Condition</h3>
+                  <AutomationRulesSecondary title="Condition" defaultOpen>
                   <ConditionView raw={selected.condition} />
-                  <h3 style={{ marginTop: 16 }}>Actions</h3>
+                  </AutomationRulesSecondary>
+                  <AutomationRulesSecondary title="Actions — parameter names only" defaultOpen>
                   {selected.actions.length === 0 ? (
                     <p className="form-note">
                       This rule has no actions — it matches but does nothing.
@@ -951,33 +958,21 @@ export function EcaRulesPage() {
                         <li key={i}>
                           <span className="mono">{action.type}</span>
                           {Object.keys(action.params).length > 0 ? (
-                            <pre
-                              className="mono"
-                              style={{
-                                background:
-                                  "var(--sheet-2)",
-                                border:
-                                  "1px solid var(--surface-border)",
-                                borderRadius: 6,
-                                padding: 8,
-                                maxHeight: 200,
-                                overflow: "auto",
-                                fontSize: 12,
-                                whiteSpace: "pre-wrap",
-                                wordBreak: "break-word",
-                              }}
-                            >
-                              {prettyJson(action.params)}
-                            </pre>
+                            <span className="form-note">
+                              {" "}
+                              parameters:{" "}
+                              {Object.keys(action.params).sort().join(", ")}
+                            </span>
                           ) : null}
                         </li>
                       ))}
                     </ul>
                   )}
-                  <h3 style={{ marginTop: 16 }}>Recent runs</h3>
+                  </AutomationRulesSecondary>
+                  <AutomationRulesSecondary title="Recent runs — latest 10 only">
                   {selected.recentRuns.length === 0 ? (
                     <p className="form-note">
-                      No recent runs were returned for this rule. Runs are
+                      No runs were returned in the latest-10 window for this rule. Runs are
                       recorded by the engine when the rule&apos;s trigger
                       event arrives; the rule detail does not include them
                       yet, so an empty list here does not prove the rule
@@ -1055,6 +1050,7 @@ export function EcaRulesPage() {
                       emptyDescription="No runs recorded for this rule yet."
                     />
                   )}
+                  </AutomationRulesSecondary>
                   <div
                     style={{
                       display: "flex",
@@ -1225,6 +1221,6 @@ export function EcaRulesPage() {
           ) : null}
         </Dialog>
       ) : null}
-    </div>
+    </AutomationRulesWorkspace>
   );
 }

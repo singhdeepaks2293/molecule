@@ -743,12 +743,19 @@ export function normalizeEcaRuleRun(raw: unknown): EcaRuleRun | null {
       if (!action) continue;
       outcomes.push({
         action,
-        outcome: asString(o.outcome ?? o.result ?? o.status) || "—",
+        outcome:
+          asString(o.outcome ?? o.result ?? o.status) ||
+          (o.ok === true
+            ? "Succeeded"
+            : o.ok === false
+              ? "Failed"
+              : "Unknown outcome"),
         detail: asStringOrNull(o.detail ?? o.message ?? o.error),
       });
     }
   }
   const matchedRaw = pick(r, "matched", "matched");
+  const conditionRaw = pick(r, "conditionResult", "condition_result");
   return {
     id: asStringOrNull(pick(r, "id", "id")),
     triggeringEventId: asStringOrNull(
@@ -756,13 +763,19 @@ export function normalizeEcaRuleRun(raw: unknown): EcaRuleRun | null {
         pick(r, "eventId", "event_id"),
     ),
     eventType: asStringOrNull(pick(r, "eventType", "event_type")),
-    matched: typeof matchedRaw === "boolean" ? matchedRaw : null,
-    conditionResult: asStringOrNull(
-      pick(r, "conditionResult", "condition_result"),
-    ),
+    matched:
+      typeof matchedRaw === "boolean"
+        ? matchedRaw
+        : typeof conditionRaw === "boolean"
+          ? conditionRaw
+          : null,
+    conditionResult: asStringOrNull(conditionRaw),
     actionOutcomes: outcomes,
     durationMs: asNumberOrNull(pick(r, "durationMs", "duration_ms")),
-    occurredAt: asStringOrNull(pick(r, "occurredAt", "occurred_at")),
+    occurredAt: asStringOrNull(
+      pick(r, "occurredAt", "occurred_at") ??
+        pick(r, "createdAt", "created_at"),
+    ),
     raw: r,
   };
 }
