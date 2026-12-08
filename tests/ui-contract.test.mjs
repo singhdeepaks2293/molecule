@@ -885,3 +885,68 @@ test("aaa #49: workspace subtabs, folds, focus, configured not running, secret w
   assert.match(tail, /\.aaa--scoped \.aaa-fold>summary\{[^}]*min-height:44px/);
   assert.match(tail, /\.aaa--scoped \.aaa-subtab\{min-height:40px/);
 });
+
+test("observability #50: workspace subtabs, folds, focus, honest unknown", () => {
+  const shell = read("src/renderer/pages/ObservabilityWorkspace.tsx");
+  const css = read("src/renderer/styles/components.css");
+  for (const [label, path] of [
+    ["Accounting", "/app/accounting"],
+    ["Audit Logs", "/app/audit"],
+    ["Security Events", "/app/security-events"],
+    ["Access Decisions", "/app/access-decisions"],
+    ["Relay", "/app/relay"],
+    ["Checks", "/app/checks"],
+  ]) {
+    assert.ok(shell.includes(label), label);
+    assert.ok(shell.includes(path), path);
+  }
+  assert.equal((shell.match(/label: "/g) || []).length, 6);
+  assert.match(shell, /aria-current=\{tab\.id === active \? "page" : undefined\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  assert.match(shell, /aria-label="Observability"/);
+  assert.match(shell, /observability-workspace observability--scoped observability--\$\{active\}/);
+  assert.match(shell, /molecule\.observability\.focus\.v1/);
+  assert.match(shell, /molecule\.observability\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && guideOpen\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.ok(shell.lastIndexOf("{children}") > shell.indexOf("observability-guide"));
+  // Honest unknown/unavailable, never zero/empty/healthy/guessed.
+  assert.match(shell, /unknown stays unknown, unavailable is not empty/);
+  assert.match(shell, /never as an empty list, a zero/);
+  assert.match(shell, /never downgraded to informational/);
+  assert.match(shell, /never guessed as deny/);
+  assert.match(shell, /unevaluated, never a silent pass/);
+  const pages = {
+    "Accounting.tsx": '<ObservabilityWorkspace active="accounting">',
+    "AuditLogs.tsx": '<ObservabilityWorkspace active="audit">',
+    "SecurityEvents.tsx": '<ObservabilityWorkspace active="security">',
+    "AccessDecisions.tsx": '<ObservabilityWorkspace active="access">',
+    "Relay.tsx": '<ObservabilityWorkspace active="relay">',
+    "Checks.tsx": '<ObservabilityWorkspace active="checks">',
+  };
+  for (const [file, tag] of Object.entries(pages)) {
+    const src = read(`src/renderer/pages/${file}`);
+    assert.ok(src.includes(tag), file);
+    assert.ok(src.includes("<ObservabilitySecondary"), file);
+    assert.doesNotMatch(src, /details=\{error/);
+  }
+  // Unknown verdict/severity stay unknown, not deny/informational.
+  const access = read("src/renderer/pages/AccessDecisions.tsx");
+  assert.match(access, /"allow" \| "deny" \| "unknown"/);
+  assert.match(access, /: "Unknown"\}/);
+  assert.doesNotMatch(access, /\? "allow" : "deny"/);
+  const security = read("src/renderer/pages/SecurityEvents.tsx");
+  assert.match(security, /\| "unknown"/);
+  assert.match(security, /unknown: "warning"/);
+  assert.match(security, /: "unknown",\n    title/);
+  // Checks counts unknown on source failure, not zero.
+  const checks = read("src/renderer/pages/Checks.tsx");
+  assert.match(checks, /Packs unknown \(failed to load\)/);
+  assert.match(checks, /runs unknown \(failed to load\)/);
+  // CSS scoped: no unscoped .observability selectors in the #50 tail.
+  const tail = css.slice(css.indexOf("#50 Observability"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.observability(?!-)/m);
+  assert.match(tail, /\.observability--scoped \.observability-fold>summary\{[^}]*min-height:44px/);
+  assert.match(tail, /\.observability--scoped \.observability-subtab\{min-height:40px/);
+});

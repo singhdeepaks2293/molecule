@@ -13,6 +13,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { ApiError, AuditChainVerification, AuditEvent } from "../../shared/ipc";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 
 const PREVIEW_AUDIT: AuditEvent[] = [
   {
@@ -257,6 +258,7 @@ export function AuditLogsPage() {
   };
 
   return (
+    <ObservabilityWorkspace active="audit">
     <div>
       <PageHeader drawingNo="MOL-AL-001"
         title="Audit logs"
@@ -307,6 +309,7 @@ export function AuditLogsPage() {
         Audit records are append-only and hash-chained by the backend. Hash
         chaining does not make a local database physically immutable.
       </p>
+      <ObservabilitySecondary title="What is audited, retention and export">
       <div className="card-grid" style={{ marginBottom: 20 }}>
         <Card title="What is audited">
           <ul className="timeline">
@@ -326,6 +329,7 @@ export function AuditLogsPage() {
           </p>
         </Card>
       </div>
+      </ObservabilitySecondary>
       {loading ? (
         <>
           <LoadingState label="Loading audit logs…" />
@@ -349,7 +353,6 @@ export function AuditLogsPage() {
                 ? "The audit log could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "The audit log could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -432,5 +435,6 @@ export function AuditLogsPage() {
         </>
       )}
     </div>
+    </ObservabilityWorkspace>
   );
 }

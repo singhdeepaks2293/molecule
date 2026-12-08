@@ -18,6 +18,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { formatDateTime } from "../lib/itsm";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 import { navigate } from "../lib/router";
 import {
   CHECK_PLATFORMS,
@@ -637,6 +638,7 @@ export function ChecksPage() {
   );
 
   return (
+    <ObservabilityWorkspace active="checks">
     <>
       <PageHeader
         drawingNo="MOL-CK-001"
@@ -644,8 +646,13 @@ export function ChecksPage() {
         description="Pre/post check module — write a pack, test it on a device, attach the pinned version to a workflow, then verify the change landed and the device is healthy."
         meta={
           <span>
-            {packs.length} pack{packs.length === 1 ? "" : "s"} · {runs.length} run
-            {runs.length === 1 ? "" : "s"}
+            {packsError
+              ? "Packs unknown (failed to load)"
+              : `${packs.length} pack${packs.length === 1 ? "" : "s"}`}{" "}
+            ·{" "}
+            {runsError
+              ? "runs unknown (failed to load)"
+              : `${runs.length} run${runs.length === 1 ? "" : "s"}`}
           </span>
         }
         actions={
@@ -692,9 +699,11 @@ export function ChecksPage() {
               />
             )}
           </Card>
+          <ObservabilitySecondary title="Pinned pack versions">
           <p className="form-note" style={{ marginTop: 12 }}>
             A change references a pack version, never “the latest”: already-approved changes keep running the version they were approved with, even after a newer version publishes.
           </p>
+          </ObservabilitySecondary>
         </div>
       ) : null}
 
@@ -995,5 +1004,6 @@ export function ChecksPage() {
         </Dialog>
       ) : null}
     </>
+    </ObservabilityWorkspace>
   );
 }

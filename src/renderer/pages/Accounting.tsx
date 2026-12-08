@@ -5,6 +5,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { AccountingRecord, ApiError } from "../../shared/ipc";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 
 type Protocol = "tacacs" | "radius";
 
@@ -225,6 +226,7 @@ export function AccountingPage() {
   ];
 
   return (
+    <ObservabilityWorkspace active="accounting">
     <div>
       <PageHeader drawingNo="MOL-AC-001"
         title="Accounting"
@@ -249,7 +251,7 @@ export function AccountingPage() {
         </p>
       ) : null}
       <Tabs tabs={TABS} active={active} onChange={setActive} />
-      <div style={{ marginBottom: 20 }}>
+      <ObservabilitySecondary title={isTacacs ? "About TACACS+ accounting" : "About RADIUS accounting"}>
         <Card title={isTacacs ? "About TACACS+ accounting" : "About RADIUS accounting"}>
           <p style={{ marginTop: 0, lineHeight: 1.6 }}>
             {isTacacs
@@ -264,7 +266,7 @@ export function AccountingPage() {
             {serviceDetail ? ` Service status: ${serviceDetail}.` : ""}
           </p>
         </Card>
-      </div>
+      </ObservabilitySecondary>
       {loading ? (
         <>
           <LoadingState label="Loading accounting records…" />
@@ -288,7 +290,6 @@ export function AccountingPage() {
                 ? "Accounting records could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "Accounting records could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -338,5 +339,6 @@ export function AccountingPage() {
         </>
       )}
     </div>
+    </ObservabilityWorkspace>
   );
 }

@@ -18,6 +18,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { formatBytes, formatDateTime } from "../lib/itsm";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 import {
   EVIDENCE_CHUNK_SIZE,
   EVIDENCE_MAX_CHUNKS,
@@ -510,6 +511,7 @@ export function RelayPage() {
 
   if (!canRead) {
     return (
+      <ObservabilityWorkspace active="relay">
       <>
         <PageHeader drawingNo="MOL-RY-001"
           title="Relay"
@@ -520,10 +522,16 @@ export function RelayPage() {
           description="Your role holds no relay permission. Reading relay state needs relay:read (Admin, Operator, Read-Only). The Approver role has no relay permissions, so there is nothing to show here — this is a permission state, not an empty list."
         />
       </>
+      </ObservabilityWorkspace>
     );
   }
 
-  if (loading) return <LoadingState label="Loading relay state…" />;
+  if (loading)
+    return (
+      <ObservabilityWorkspace active="relay">
+        <LoadingState label="Loading relay state…" />
+      </ObservabilityWorkspace>
+    );
 
   // The "rejected" filter is a COMPUTED pseudo-state (issue
   // #16): the engine never stores "rejected" as a job state
@@ -622,6 +630,7 @@ export function RelayPage() {
   ];
 
   return (
+    <ObservabilityWorkspace active="relay">
     <>
       <PageHeader drawingNo="MOL-RY-001"
         title="Relay"
@@ -895,6 +904,7 @@ export function RelayPage() {
         </Card>
       </div>
 
+      <ObservabilitySecondary title="Not in Step 16 — not implemented, never implied">
       <div style={{ marginTop: 20 }}>
         <Card title="Not in Step 16">
           <p className="form-note">
@@ -912,6 +922,7 @@ export function RelayPage() {
           </ul>
         </Card>
       </div>
+      </ObservabilitySecondary>
 
       {selectedJob ? (
         <Dialog
@@ -1284,5 +1295,6 @@ export function RelayPage() {
         </Dialog>
       ) : null}
     </>
+    </ObservabilityWorkspace>
   );
 }

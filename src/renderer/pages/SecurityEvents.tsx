@@ -16,6 +16,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../shared/ipc";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 
 /** Engine events map onto the display shape. The engine classifies
  *  severity as info/warning/critical; `eventType` is the category and
@@ -25,7 +26,14 @@ import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../share
 function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
   return {
     id: e.id,
-    severity: e.severity === "critical" ? "critical" : e.severity === "warning" ? "medium" : "informational",
+    severity:
+      e.severity === "critical"
+        ? "critical"
+        : e.severity === "warning"
+          ? "medium"
+          : e.severity === "info" || e.severity === "informational"
+            ? "informational"
+            : "unknown",
     title: e.detail,
     source: e.actor ? `${e.eventType} · ${e.actor}` : e.eventType,
     timestamp: e.timestamp,
@@ -35,7 +43,7 @@ function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
   };
 }
 
-type Severity = "informational" | "low" | "medium" | "high" | "critical";
+type Severity = "informational" | "low" | "medium" | "high" | "critical" | "unknown";
 
 interface SecurityEvent {
   id: string;
@@ -55,6 +63,8 @@ const SEVERITY_RANK: Record<Severity, number> = {
   medium: 2,
   high: 3,
   critical: 4,
+  // Unknown sorts above informational: it must not look benign.
+  unknown: 5,
 };
 
 const SEVERITY_TONE: Record<
@@ -66,6 +76,7 @@ const SEVERITY_TONE: Record<
   medium: "info",
   high: "warning",
   critical: "danger",
+  unknown: "warning",
 };
 
 const PREVIEW_EVENTS: SecurityEvent[] = [
@@ -255,6 +266,7 @@ export function SecurityEventsPage() {
   ];
 
   return (
+    <ObservabilityWorkspace active="security">
     <div>
       <PageHeader drawingNo="MOL-SV-001"
         title="Security events"
@@ -270,6 +282,7 @@ export function SecurityEventsPage() {
         backend, shown as text and a symbol — never colour alone. No events
         have been classified yet.
       </p>
+      <ObservabilitySecondary title="Event sources and what happens to events">
       <div className="card-grid" style={{ marginBottom: 20 }}>
         <Card title="Event sources">
           <ul className="timeline">
@@ -290,6 +303,7 @@ export function SecurityEventsPage() {
           </p>
         </Card>
       </div>
+      </ObservabilitySecondary>
       {loading ? (
         <>
           <LoadingState label="Loading security events…" />
@@ -313,7 +327,6 @@ export function SecurityEventsPage() {
                 ? "Security events could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "Security events could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -371,5 +384,6 @@ export function SecurityEventsPage() {
         </>
       )}
     </div>
+    </ObservabilityWorkspace>
   );
 }

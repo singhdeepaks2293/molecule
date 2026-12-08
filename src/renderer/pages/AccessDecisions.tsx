@@ -4,6 +4,7 @@ import { ErrorState, LoadingState, Skeleton } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
 import type { AccessDecision as EngineAccessDecision, ApiError } from "../../shared/ipc";
+import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
 
 /** Engine decisions map onto the display shape: `actor` is the
  *  subject, `resource` is the resource, and the engine verdict
@@ -12,7 +13,12 @@ import type { AccessDecision as EngineAccessDecision, ApiError } from "../../sha
 function engineDecisionToRow(d: EngineAccessDecision): AccessDecision {
   return {
     id: d.id,
-    decision: d.decision === "allow" || d.decision === "permit" ? "allow" : "deny",
+    decision:
+      d.decision === "allow" || d.decision === "permit"
+        ? "allow"
+        : d.decision === "deny"
+          ? "deny"
+          : "unknown",
     subject: d.actor,
     resource: d.resource,
     policy: "Not recorded",
@@ -23,7 +29,7 @@ function engineDecisionToRow(d: EngineAccessDecision): AccessDecision {
 
 interface AccessDecision {
   id: string;
-  decision: "allow" | "deny";
+  decision: "allow" | "deny" | "unknown";
   subject: string;
   resource: string;
   policy: string;
@@ -137,8 +143,20 @@ export function AccessDecisionsPage() {
       key: "decision",
       header: "Decision",
       render: (r) => (
-        <Badge tone={r.decision === "allow" ? "ok" : "danger"}>
-          {r.decision === "allow" ? "Allow" : "Deny"}
+        <Badge
+          tone={
+            r.decision === "allow"
+              ? "ok"
+              : r.decision === "deny"
+                ? "danger"
+                : "warning"
+          }
+        >
+          {r.decision === "allow"
+            ? "Allow"
+            : r.decision === "deny"
+              ? "Deny"
+              : "Unknown"}
         </Badge>
       ),
     },
@@ -171,6 +189,7 @@ export function AccessDecisionsPage() {
   ];
 
   return (
+    <ObservabilityWorkspace active="access">
     <div>
       <PageHeader drawingNo="MOL-AD-001"
         title="Access decisions"
@@ -181,6 +200,7 @@ export function AccessDecisionsPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
+      <ObservabilitySecondary title="What is an access decision, how it is made, outcomes">
       <div style={{ marginBottom: 20 }}>
         <Card title="What is an access decision?">
           <p style={{ marginTop: 0, lineHeight: 1.6 }}>
@@ -220,6 +240,7 @@ export function AccessDecisionsPage() {
           </p>
         </Card>
       </div>
+      </ObservabilitySecondary>
       {loading ? (
         <>
           <LoadingState label="Loading access decisions…" />
@@ -243,7 +264,6 @@ export function AccessDecisionsPage() {
                 ? "Access decisions could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "Access decisions could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -284,5 +304,6 @@ export function AccessDecisionsPage() {
         </>
       )}
     </div>
+    </ObservabilityWorkspace>
   );
 }

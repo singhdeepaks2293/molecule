@@ -3234,3 +3234,24 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .aaa--scoped .aaa-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
 @media (max-width:768px){.aaa--scoped .aaa-subtab{flex:1 1 auto}.aaa--scoped .aaa-view{flex:1 1 auto}}
 @media (prefers-reduced-motion:reduce){.aaa--scoped .aaa-fold>summary::before{transition:none}}
+
+/* #50 Observability workspace: scoped subtabs/folds/focus.
+   Every selector under .observability--scoped (root only on the
+   six Observability subtabs); main tables/forms are never collapsed. */
+.observability--scoped .observability-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.observability--scoped .observability-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.observability--scoped .observability-subtab:hover{color:var(--ink)}
+.observability--scoped .observability-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.observability--scoped .observability-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.observability--scoped .observability-subtabs-spacer{flex:1}
+.observability--scoped .observability-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.observability--scoped .observability-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.observability--scoped .observability-fold>summary::-webkit-details-marker{display:none}
+.observability--scoped .observability-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.observability--scoped .observability-fold[open]>summary::before{transform:rotate(90deg)}
+.observability--scoped .observability-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.observability--scoped .observability-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.observability--scoped .observability-guide-body p{margin:0 0 var(--space-2)}
+.observability--scoped .observability-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+@media (max-width:768px){.observability--scoped .observability-subtab{flex:1 1 auto}}
+@media (prefers-reduced-motion:reduce){.observability--scoped .observability-fold>summary::before{transition:none}}
