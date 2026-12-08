@@ -15,7 +15,9 @@ import {
   isNeverActionType,
   neverListReason,
   stepStatusLabel,
+  WORKFLOW_INSTANCE_STATUSES,
 } from "../lib/step14";
+import { newIdempotencyKey } from "../lib/step16";
 import {
   STUDIO_TEMPLATES,
   childLists,
@@ -1897,15 +1899,16 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
 
 /* ---------------- Runs #46 ----------------
  * Scoped ledger + inspector. Real engine instances only: a run's
- * status is whatever the engine recorded — unknown statuses are
- * shown raw, never green, and waiting is not proof an approval is
+ * status is whatever the engine recorded — unknown statuses fail
+ * closed (labelled unknown, no actions), never green, and waiting
+ * is not proof an approval is
  * pending. Start/advance/cancel/signal/check-step are real
  * executions (device/ticket actions may run), so every one is
  * confirmed with its consequence, never optimistic, and success
  * is reported only after an awaited reload + detail refetch. */
 
 type RunConfirm =
-  | { action: "start"; definition: WorkflowDefinition }
+  | { action: "start"; definition: WorkflowDefinition; idempotencyKey: string }
   | { action: "advance"; instance: WorkflowInstance }
   | { action: "cancel"; instance: WorkflowInstance }
   | { action: "signal"; instance: WorkflowInstance; name: string }
@@ -1944,10 +1947,15 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
   const [startInput, setStartInput] = useState("{}");
   const [delegation, setDelegation] = useState({ executor: "", changeId: "", expiresAt: "" });
   const [signalName, setSignalName] = useState("");
-  const [signalPayload, setSignalPayload] = useState("{}");
   const [cancelReason, setCancelReason] = useState("");
   const [confirm, setConfirm] = useState<RunConfirm | null>(null);
   const [busy, setBusy] = useState(false);
+  // One idempotency token per start intent: minted when the user
+  // asks to start, reused across confirm retries / ambiguous
+  // failures for the identical definition+input+delegation, and
+  // cleared only after the engine acknowledges the start. A retry
+  // therefore returns the existing run (duplicate), never a second.
+  const pendingStart = useRef<{ fingerprint: string; idempotencyKey: string } | null>(null);
   // Design preview evaluates no permissions and performs no
   // execution, so every mutation is inert there, never faked.
   const mayManage = !isDesignPreview && canManage;
@@ -1971,7 +1979,14 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
     (!q || `${i.id} ${i.definitionId} ${i.currentStep ?? ""} ${i.startedBy}`.toLowerCase().includes(q)));
   const inspected = sorted.find((i) => i.id === selected) ?? visible[0] ?? null;
   const detailFor = inspected && detail?.forId === inspected.id ? detail : null;
+  const knownStatus = inspected
+    ? (WORKFLOW_INSTANCE_STATUSES as readonly string[]).includes(inspected.status)
+    : false;
+  const unknownStatus = inspected !== null && !knownStatus;
   const terminal = inspected ? RUN_TERMINAL.includes(inspected.status) : true;
+  // Fail closed: only running/waiting are actionable; unknown and
+  // terminal statuses disable advance/signal/cancel/check alike.
+  const actionable = inspected !== null && (inspected.status === "running" || inspected.status === "waiting");
   const startDef = definitions.find((d) => d.id === startId) ?? null;
 
   const fetchDetail = useCallback(async (id: string) => {
@@ -2003,22 +2018,32 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
     setBusy(true);
     const res = await fn();
     setConfirm(null);
-    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return false; }
     setSelected(res.data.id);
     await reconcile(done(res.data), res.data.id);
     setBusy(false);
+    return true;
   };
   const doConfirm = () => {
-    if (!confirm) return;
+    if (!confirm || busy) return;
     if (confirm.action === "start") {
       const input = parseObject(startInput);
       if (!input.ok) { setConfirm(null); notify("error", `Input: ${input.error}`); return; }
       const filled = delegation.executor || delegation.changeId || delegation.expiresAt;
-      void run(() => getApi().startWorkflow({
-        definitionId: confirm.definition.id,
-        ...(startInput.trim() !== "{}" ? { input: input.value } : {}),
-        ...(filled ? { delegation } : {}),
-      }), (i) => `Run ${i.id.slice(0, 8)}… started (${instanceStatusLabel(i.status)}).`);
+      void (async () => {
+        const ok = await run(() => getApi().startWorkflow({
+          definitionId: confirm.definition.id,
+          idempotencyKey: confirm.idempotencyKey,
+          ...(startInput.trim() !== "{}" ? { input: input.value } : {}),
+          ...(filled ? { delegation } : {}),
+        }), (i) => i.duplicate
+          ? `That start was already recorded — existing run ${i.id.slice(0, 8)}… (${instanceStatusLabel(i.status)}); no second run was created.`
+          : `Run ${i.id.slice(0, 8)}… started (${instanceStatusLabel(i.status)}).`);
+        // Clear only on acknowledgement; on failure the same token
+        // is reused if the user retries this exact start.
+        if (ok && pendingStart.current?.idempotencyKey === confirm.idempotencyKey)
+          pendingStart.current = null;
+      })();
     } else if (confirm.action === "advance") {
       void run(() => getApi().advanceWorkflow(confirm.instance.id),
         (i) => `Advanced; run is ${instanceStatusLabel(i.status)}.`);
@@ -2026,11 +2051,10 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
       void run(() => getApi().cancelWorkflow({ instanceId: confirm.instance.id, reason: cancelReason.trim() }),
         () => "Run cancelled.");
     } else if (confirm.action === "signal") {
-      const payload = parseObject(signalPayload);
-      if (!payload.ok) { setConfirm(null); notify("error", `Signal payload: ${payload.error}`); return; }
+      // Name only — no signal payload is accepted or sent from Runs,
+      // so no arbitrary/secret-shaped data rides the signal.
       void run(() => getApi().signalWorkflow({
         instanceId: confirm.instance.id, name: confirm.name,
-        ...(signalPayload.trim() !== "{}" ? { payload: payload.value } : {}),
       }), (i) => `Signal "${confirm.name}" delivered; run is ${instanceStatusLabel(i.status)}.`);
     } else if (confirm.action === "check") {
       void run(() => getApi().checkWorkflowStep({
@@ -2048,7 +2072,13 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
       notify("error", "Delegation needs executor, changeId and expiresAt — partial delegation fails closed.");
       return;
     }
-    setConfirm({ action: "start", definition: startDef });
+    const fingerprint = JSON.stringify({
+      definitionId: startDef.id, version: startDef.version,
+      input: input.value, delegation: filled ? delegation : null,
+    });
+    if (pendingStart.current?.fingerprint !== fingerprint)
+      pendingStart.current = { fingerprint, idempotencyKey: `manual-${newIdempotencyKey()}` };
+    setConfirm({ action: "start", definition: startDef, idempotencyKey: pendingStart.current.idempotencyKey });
   };
 
   const badge = (s: string) => (
@@ -2204,7 +2234,9 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
                     <dt>Completed</dt><dd>{inspected.completedAt ? formatDateTime(inspected.completedAt) : "—"}</dd>
                     <dt>Trigger event</dt><dd><code>{inspected.triggerEventId}</code></dd>
                   </dl>
-                  {terminal ? (
+                  {unknownStatus ? (
+                    <p className="studio-sub" role="alert">Unknown state — the engine reported a status this build does not recognise, so advance, signal, cancel and step-check are disabled (fail-closed). Refresh; if it persists, treat the run as needing operator investigation, not as healthy or finished.</p>
+                  ) : terminal ? (
                     <p className="studio-sub">This run is {instanceStatusLabel(inspected.status).toLowerCase()} — advance, signal and cancel no longer apply.</p>
                   ) : null}
                 </details>
@@ -2229,7 +2261,7 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
                               <div className="studio-runs-inspector-actions">
                                 <span className="studio-sub">Uncertain after restart — verify reality before recording an outcome; never blindly re-execute.</span>
                                 {(["completed", "failed", "retry"] as const).map((outcome) => (
-                                  <Button key={outcome} variant="ghost" disabled={!mayManage || busy}
+                                  <Button key={outcome} variant="ghost" disabled={!mayManage || busy || !actionable}
                                     onClick={() => setConfirm({ action: "check", instance: inspected, stepKey: s.stepKey, outcome })}>
                                     Check: {outcome}…
                                   </Button>
@@ -2250,10 +2282,7 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
                           ? detailFor.data.signals.map((s) => `${s.name}${s.consumed ? " (consumed)" : " (pending)"}`).join(" · ")
                           : "none reported."}
                       </p>
-                      <details className="studio-runs-fold">
-                        <summary>Run state (engine-reported)</summary>
-                        <pre className="studio-json">{JSON.stringify(detailFor.data.state, null, 2)}</pre>
-                      </details>
+                      <p className="studio-sub">Raw run state is not shown here — it can contain workflow inputs and step outputs. Steps, timers and signals above are the operator view.</p>
                     </>
                   )}
                 </details>
@@ -2266,26 +2295,23 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
                     workflow:manage; signal needs workflow:signal.
                   </p>
                   <label className="studio-field"><span>Signal name</span>
-                    <input value={signalName} onChange={(e) => setSignalName(e.target.value)}
+                    <input value={signalName} disabled={!actionable || inspected.status !== "waiting"} onChange={(e) => setSignalName(e.target.value)}
                       placeholder="e.g. change-decision" aria-label="Signal name" />
                   </label>
-                  <label className="studio-field"><span>Signal payload (JSON object)</span>
-                    <textarea rows={2} value={signalPayload} onChange={(e) => setSignalPayload(e.target.value)} />
-                  </label>
                   <label className="studio-field"><span>Cancel reason (required to cancel)</span>
-                    <input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)}
+                    <input value={cancelReason} disabled={!actionable} onChange={(e) => setCancelReason(e.target.value)}
                       placeholder="why this run is being cancelled" aria-label="Cancel reason" />
                   </label>
                   <div className="studio-runs-inspector-actions">
-                    <Button variant="primary" disabled={!mayManage || busy || terminal}
+                    <Button variant="primary" disabled={!mayManage || busy || !actionable}
                       onClick={() => setConfirm({ action: "advance", instance: inspected })}>
                       Advance…
                     </Button>
-                    <Button variant="ghost" disabled={!maySignal || busy || terminal || !signalName.trim()}
+                    <Button variant="ghost" disabled={!maySignal || busy || !actionable || inspected.status !== "waiting" || !signalName.trim()}
                       onClick={() => setConfirm({ action: "signal", instance: inspected, name: signalName.trim() })}>
                       Deliver signal…
                     </Button>
-                    <Button variant="ghost" disabled={!mayManage || busy || terminal || !cancelReason.trim()}
+                    <Button variant="ghost" disabled={!mayManage || busy || !actionable || !cancelReason.trim()}
                       onClick={() => setConfirm({ action: "cancel", instance: inspected })}>
                       Cancel run…
                     </Button>

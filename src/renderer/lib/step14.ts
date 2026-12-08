@@ -128,7 +128,9 @@ export function instanceStatusLabel(status: string): string {
     case "cancelled":
       return "Cancelled";
     default:
-      return status;
+      // Fail closed: an unrecognised engine status is unknown,
+      // never echoed raw or treated as a known/healthy state.
+      return "Unknown state";
   }
 }
 
@@ -150,7 +152,7 @@ export function stepStatusLabel(status: string): string {
     case "state-check":
       return "State-check — uncertain after restart";
     default:
-      return status;
+      return "Unknown state";
   }
 }
 

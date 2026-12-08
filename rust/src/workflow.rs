@@ -10972,7 +10972,29 @@ pub fn start_instance(engine: &Engine, params: &Value) -> Result<Value, ApiError
     // or NULL for a minted manual start. No synthetic id is ever
     // invented for the inputs row.
     let trigger_event_id_supplied = p_opt_str(params, "triggerEventId").is_some();
+    // Manual-start idempotency token (Runs P0): a caller retrying
+    // the same start intent reuses one token, so the
+    // (definition_id, trigger_event_id) uniqueness returns the
+    // existing instance instead of creating a second run. It is
+    // NOT a real trigger event: the inputs row still records NULL
+    // unless triggerEventId itself was supplied.
+    let idempotency_key = p_opt_str(params, "idempotencyKey");
+    if let Some(key) = idempotency_key {
+        if key.is_empty() || key.len() > 200 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ApiError::validation(
+                "workflow.start 'idempotencyKey' must be 1-200 chars with no whitespace or control characters",
+            ));
+        }
+        if let Some(trigger) = p_opt_str(params, "triggerEventId") {
+            if trigger != key {
+                return Err(ApiError::validation(
+                    "workflow.start 'triggerEventId' and 'idempotencyKey' disagree — supply one identity for the start, not two",
+                ));
+            }
+        }
+    }
     let trigger_event_id = p_opt_str(params, "triggerEventId")
+        .or(idempotency_key)
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("manual-{}", crypto::new_uuid()));
     let input = params.get("input").cloned().unwrap_or(json!({}));

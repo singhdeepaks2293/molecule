@@ -608,7 +608,7 @@ test("runs #46: scoped ledger, inspector, focus, honest confirm", () => {
   assert.match(app, /engine refuses to start a disabled definition/);
   assert.match(app, /partial delegation fails closed/);
   assert.match(app, /reason: cancelReason\.trim\(\)/);
-  assert.match(app, /disabled=\{!mayManage \|\| busy \|\| terminal \|\| !cancelReason\.trim\(\)\}/);
+  assert.match(app, /disabled=\{!mayManage \|\| busy \|\| !actionable \|\| !cancelReason\.trim\(\)\}/);
   // Permissions + preview inert.
   assert.match(app, /const mayManage = !isDesignPreview && canManage/);
   assert.match(app, /const maySignal = !isDesignPreview && canSignal/);
@@ -619,6 +619,33 @@ test("runs #46: scoped ledger, inspector, focus, honest confirm", () => {
   // Keyboard rows.
   assert.match(app, /tabIndex=\{0\} aria-selected=/);
   assert.match(app, /e\.key === "ArrowDown" \|\| e\.key === "ArrowUp"/);
+
+  // P0 unknown fail-closed: unrecognised status labelled unknown,
+  // never raw, and every action disabled.
+  const step14 = read("src/renderer/lib/step14.ts");
+  assert.match(step14, /return "Unknown state";/);
+  assert.doesNotMatch(step14, /default:\s+return status;/);
+  assert.match(app, /WORKFLOW_INSTANCE_STATUSES/);
+  assert.match(app, /const actionable = inspected !== null && \(inspected\.status === "running" \|\| inspected\.status === "waiting"\)/);
+  assert.match(app, /Unknown state — the engine reported a status this build does not recognise/);
+  assert.match(app, /disabled=\{!maySignal \|\| busy \|\| !actionable \|\| inspected\.status !== "waiting"/);
+  // P0 no raw state, no signal payload.
+  assert.doesNotMatch(app, /JSON\.stringify\(detailFor\.data\.state/);
+  assert.doesNotMatch(app, /Run state \(engine-reported\)/);
+  assert.match(app, /Raw run state is not shown here/);
+  assert.doesNotMatch(app, /signalPayload|Signal payload/);
+  assert.match(app, /signalWorkflow\(\{\s+instanceId: confirm\.instance\.id, name: confirm\.name,\s+\}\)/);
+  // P0 idempotency token: one per start intent, reused on retry,
+  // cleared only on acknowledgement; plumbed to Rust.
+  assert.match(app, /pendingStart/);
+  assert.match(app, /idempotencyKey: confirm\.idempotencyKey/);
+  assert.match(app, /no second run was created/);
+  assert.match(app, /if \(ok && pendingStart\.current\?\.idempotencyKey === confirm\.idempotencyKey\)/);
+  assert.match(read("src/shared/ipc.ts"), /idempotencyKey\?: string; input\?:/);
+  assert.match(read("src/preload/preload.ts"), /idempotencyKey\?: string; input\?:/);
+  const workflowRs = read("rust/src/workflow.rs");
+  assert.match(workflowRs, /p_opt_str\(params, "idempotencyKey"\)/);
+  assert.match(workflowRs, /'triggerEventId' and 'idempotencyKey' disagree/);
   // CSS scoped.
   const tail = studio.slice(studio.indexOf("#46 Runs"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--runs)/m);
