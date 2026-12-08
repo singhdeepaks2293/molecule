@@ -719,8 +719,8 @@ export interface RendererApi {
   getWorkflowDefinition(id: string, version?: number): Promise<ApiResult<WorkflowDefinition>>;
   createWorkflowDefinition(req: Omit<Parameters<MoleculeApi["createWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
   updateWorkflowDefinition(req: Omit<Parameters<MoleculeApi["updateWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
-  enableWorkflowDefinition(id: string, expectedVersion?: number): Promise<ApiResult<WorkflowDefinition>>;
-  disableWorkflowDefinition(id: string, expectedVersion?: number): Promise<ApiResult<WorkflowDefinition>>;
+  enableWorkflowDefinition(id: string, expectedVersion: number): Promise<ApiResult<WorkflowDefinition>>;
+  disableWorkflowDefinition(id: string, expectedVersion: number): Promise<ApiResult<WorkflowDefinition>>;
   startWorkflow(req: Omit<Parameters<MoleculeApi["startWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
   signalWorkflow(req: Omit<Parameters<MoleculeApi["signalWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
   cancelWorkflow(req: Omit<Parameters<MoleculeApi["cancelWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;

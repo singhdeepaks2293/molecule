@@ -10857,11 +10857,17 @@ fn set_definition_enabled(
 ) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, method, Some(PERM_WORKFLOW_MANAGE))?;
     let id = p_str(params, "id")?.to_string();
-    // #40 P0: the expectedVersion guard lives HERE, inside the same
-    // transaction as the UPDATE — checking before the transaction
-    // (or in update_definition) lets a newer version land between
-    // the check and the write, enabling a version never reviewed.
-    let expected = p_opt_i64(params, "expectedVersion");
+    // #40 P0: expectedVersion is MANDATORY — the caller must name
+    // the version it reviewed; there is no legacy latest-version
+    // fallback. The comparison lives inside the same transaction
+    // as the UPDATE — checking before the transaction lets a newer
+    // version land between check and write, enabling a version
+    // never reviewed.
+    let expected = p_opt_i64(params, "expectedVersion").ok_or_else(|| {
+        ApiError::validation(
+            "Missing or invalid parameter: expectedVersion (required — the definition version you reviewed)",
+        )
+    })?;
     let event_type = if enabled {
         "molecule.workflow.enabled"
     } else {
@@ -10869,13 +10875,11 @@ fn set_definition_enabled(
     };
     let updated = crate::itsm::in_tx(engine, |engine| {
         let current = load_definition_latest(&engine.conn, &id)?;
-        if let Some(expected) = expected {
-            if expected != current.version {
-                return Err(ApiError::conflict(format!(
-                    "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before changing its state",
-                    current.version
-                )));
-            }
+        if expected != current.version {
+            return Err(ApiError::conflict(format!(
+                "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before changing its state",
+                current.version
+            )));
         }
         // Pin to the reviewed version AND require it still be the
         // latest, atomically in the UPDATE itself.

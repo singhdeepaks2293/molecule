@@ -225,12 +225,31 @@ test("library #40: scoped ledger+inspector, confirm, expectedVersion, Created", 
   // set_definition_enabled's transaction, not before it.
   const rust = read("rust/src/workflow.rs");
   const setter = rust.slice(rust.indexOf("fn set_definition_enabled"), rust.indexOf("pub fn enable_definition"));
-  assert.match(setter, /p_opt_i64\(params, "expectedVersion"\)/);
+  // expectedVersion is mandatory: missing/invalid is refused, no
+  // legacy latest-version fallback anywhere in the setter.
+  assert.match(setter, /p_opt_i64\(params, "expectedVersion"\)\.ok_or_else/);
+  assert.match(setter, /Missing or invalid parameter: expectedVersion \(required/);
+  assert.doesNotMatch(setter, /if let Some\(expected\)/);
   assert.ok(setter.indexOf("in_tx") < setter.indexOf("expected != current.version"), "guard inside tx");
   assert.match(setter, /version = \(SELECT MAX\(version\)/);
   assert.match(rust, /ApiError::conflict/);
-  assert.match(read("src/shared/ipc.ts"), /expectedVersion\?: number/);
-  assert.match(read("src/renderer/lib/api.ts"), /enableWorkflowDefinition\(id: string, expectedVersion\?: number\)/);
+  for (const f of ["src/shared/ipc.ts", "src/preload/preload.ts", "src/renderer/lib/api.ts"]) {
+    assert.doesNotMatch(read(f), /expectedVersion\?: number/, `${f}: expectedVersion must be mandatory`);
+  }
+  assert.match(read("src/shared/ipc.ts"), /enableWorkflowDefinition\(req: \{ sessionId: string; id: string; expectedVersion: number \}\)/);
+  assert.match(read("src/shared/ipc.ts"), /disableWorkflowDefinition\(req: \{ sessionId: string; id: string; expectedVersion: number \}\)/);
+  assert.match(read("src/renderer/lib/api.ts"), /enableWorkflowDefinition\(id: string, expectedVersion: number\)/);
+  assert.match(read("src/renderer/lib/api.ts"), /disableWorkflowDefinition\(id: string, expectedVersion: number\)/);
+  // Every renderer caller passes the reviewed version.
+  const workflows = read("src/renderer/pages/Workflows.tsx");
+  assert.match(workflows, /disableWorkflowDefinition\(def\.id, def\.version\)/);
+  assert.match(workflows, /enableWorkflowDefinition\(def\.id, def\.version\)/);
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  assert.match(builder, /enableWorkflowDefinition\(saved\.id, saved\.version\)/);
+  assert.match(builder, /disableWorkflowDefinition\(draft\.id, draft\.version\)/);
+  for (const f of ["src/renderer/pages/Workflows.tsx", "src/renderer/pages/AutomationStudio.tsx", "src/renderer/pages/StudioViews.tsx"]) {
+    assert.doesNotMatch(read(f), /(?:enable|disable)WorkflowDefinition\([^,)]+\)/, `${f}: caller without expectedVersion`);
+  }
   // Library CSS scoped: no unscoped .studio selectors in its tail.
   const tail = studio.slice(studio.indexOf("#40 Library"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--library)/m);

@@ -747,9 +747,9 @@ const api: MoleculeApi = {
     invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
   getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>
     invoke<WorkflowDefinition>("workflow.definition.get", { ...req }),
-  enableWorkflowDefinition: (req: { sessionId: string; id: string; expectedVersion?: number }) =>
+  enableWorkflowDefinition: (req: { sessionId: string; id: string; expectedVersion: number }) =>
     invoke<WorkflowDefinition>("workflow.definition.enable", { ...req }),
-  disableWorkflowDefinition: (req: { sessionId: string; id: string; expectedVersion?: number }) =>
+  disableWorkflowDefinition: (req: { sessionId: string; id: string; expectedVersion: number }) =>
     invoke<WorkflowDefinition>("workflow.definition.disable", { ...req }),
   startWorkflow: (req: { sessionId: string; definitionId: string; triggerEventId?: string; input?: Record<string, unknown>; delegation?: WorkflowDelegation }) =>
     invoke<WorkflowInstance>("workflow.start", { ...req }),

@@ -674,8 +674,8 @@ export function WorkflowsPage() {
   const toggleEnabled = async (def: WorkflowDefinition) => {
     setActionBusy(true);
     const res = def.enabled
-      ? await getApi().disableWorkflowDefinition(def.id)
-      : await getApi().enableWorkflowDefinition(def.id);
+      ? await getApi().disableWorkflowDefinition(def.id, def.version)
+      : await getApi().enableWorkflowDefinition(def.id, def.version);
     setActionBusy(false);
     if (!res.ok) {
       notify("error", res.error.message);

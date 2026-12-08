@@ -422,7 +422,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
     let saved = res.data;
     if (publish && !saved.enabled) {
-      const en = await getApi().enableWorkflowDefinition(saved.id);
+      const en = await getApi().enableWorkflowDefinition(saved.id, saved.version);
       if (en.ok) saved = en.data;
       else notify("error", en.error.message);
     }
@@ -1034,7 +1034,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           </dl>
           {draft.enabled && canManage ? (
             <Button variant="ghost" onClick={async () => {
-              const res = await getApi().disableWorkflowDefinition(draft.id);
+              if (draft.version == null) { notify("error", "Save the definition first — disabling needs the reviewed version."); return; }
+              const res = await getApi().disableWorkflowDefinition(draft.id, draft.version);
               if (!res.ok) notify("error", res.error.message);
               else { const loaded = draftFromDefinition(res.data); draftRef.current = loaded; setDraft(loaded); setBaseline(JSON.stringify(loaded)); notify("success", "Definition disabled."); void load(); }
             }}>Disable (unpublish)</Button>
