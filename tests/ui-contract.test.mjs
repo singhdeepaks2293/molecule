@@ -733,7 +733,7 @@ test("identity #48: workspace subtabs, folds, focus, honest unavailable", () => 
   assert.match(shell, /shown as unavailable/);
   assert.match(shell, /never as an empty list or a zero/);
   assert.match(shell, /last active administrator cannot be suspended/);
-  assert.match(shell, /not sent/);
+  assert.match(shell, /unenforced proposals are not shown/);
   assert.match(shell, /shown once and never again/);
   assert.match(shell, /engine has no method for it/);
   // Every subtab page mounts the workspace with its own tab and no
@@ -758,4 +758,33 @@ test("identity #48: workspace subtabs, folds, focus, honest unavailable", () => 
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.identity(?!-)/m);
   assert.match(tail, /\.identity--scoped \.identity-fold>summary\{[^}]*min-height:44px/);
   assert.match(tail, /\.identity--scoped \.identity-subtab\{min-height:40px/);
+});
+
+test("identity P0: permissions preserved, multi-role, auth fields, revoke-all, self-demotion", () => {
+  const roles = read("src/renderer/pages/Roles.tsx");
+  // Exact grants seed the form; unlisted grants preserved on save.
+  assert.match(roles, /role\?\.permissions\.includes\(p\)/);
+  assert.match(roles, /preserved\.filter\(\(p\) => !offered\.has\(p\)\)/);
+  assert.match(roles, /permissionsFromForm\(values, dialog\.role\?\.permissions/);
+  assert.doesNotMatch(roles, /access === "Allow" \? "allow"/);
+  const users = read("src/renderer/pages/Users.tsx");
+  // Multi-role checkboxes incl. custom roles from engine; no [role].
+  assert.match(users, /initialRoles/);
+  assert.match(users, /api\.listRoles\(\)/);
+  assert.match(users, /roles: values\.roles/);
+  assert.doesNotMatch(users, /roles: \[values\.role\]/);
+  assert.match(users, /cannot remove your own Admin role/);
+  const auth = read("src/renderer/pages/AuthPolicies.tsx");
+  // Enforced fields only; extra MFA roles preserved; hours not rounded.
+  assert.doesNotMatch(auth, /key: "complexity"|key: "historyCount"|key: "gracePeriodDays"|key: "concurrentLimit"/);
+  assert.match(auth, /existing\?\.mfaRequiredRoles/);
+  assert.match(auth, /lifetimeHours/);
+  const sessions = read("src/renderer/pages/Sessions.tsx");
+  // Revoke-all excludes caller: copy says so, no self logout path.
+  assert.match(sessions, /Revoke all others/);
+  assert.match(sessions, /Your current session is kept/);
+  assert.doesNotMatch(sessions, /revokedOwn = true/);
+  const handlers = read("rust/src/handlers.rs");
+  assert.match(handlers, /You cannot remove your own Admin role/);
+  assert.match(handlers, /You cannot suspend or disable your own account/);
 });

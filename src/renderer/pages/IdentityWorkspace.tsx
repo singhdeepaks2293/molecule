@@ -44,7 +44,7 @@ const GUIDE: Record<IdentityTab, string> = {
   roles:
     "The matrix is built from the roles the engine returns (role:admin to change them). The engine enforces permissions; hiding a button in this UI is never the enforcement.",
   policies:
-    "Only the engine-enforced fields are loaded and sent on save (policy:admin). Fields the engine does not enforce yet are proposals, labelled as such, and are not sent.",
+    "Every field shown is engine-enforced, loaded from the engine and sent on save (policy:admin); unenforced proposals are not shown.",
   sessions:
     "Sessions are issued and revoked by the AAA engine (session:revoke). Revoking a session signs that user out; revoking your own current session signs you out.",
   mfa:

@@ -55,6 +55,10 @@ const PERMISSION_LABELS: Record<string, string> = {
 };
 
 interface RoleRow {
+  /** Exact engine grant list — preserved verbatim on save for any
+   *  permission this form does not offer (P0: editing a role must
+   *  never silently drop grants outside the matrix subset). */
+  permissions: string[];
   role: string;
   displayName: string;
   description: string;
@@ -70,6 +74,7 @@ const MATRIX: RoleRow[] = [
     displayName: "Admin",
     description: "Full administration of the local instance.",
     access: { "AAA intents": "Allow", Approvals: "Allow", "Users & roles": "Allow", Audit: "Allow", Secrets: "Allow" },
+    permissions: [],
     builtin: true,
   },
   {
@@ -77,6 +82,7 @@ const MATRIX: RoleRow[] = [
     displayName: "Network Engineer-Operator",
     description: "Authors and applies AAA intents; reads audit and secret references.",
     access: { "AAA intents": "Allow", Approvals: "Deny", "Users & roles": "Deny", Audit: "Allow", Secrets: "Allow" },
+    permissions: [],
     builtin: true,
   },
   {
@@ -84,6 +90,7 @@ const MATRIX: RoleRow[] = [
     displayName: "Read-Only",
     description: "Views configuration, audit, and decisions. Changes nothing.",
     access: { "AAA intents": "Deny", Approvals: "Deny", "Users & roles": "Deny", Audit: "Allow", Secrets: "Deny" },
+    permissions: [],
     builtin: true,
   },
   {
@@ -91,9 +98,18 @@ const MATRIX: RoleRow[] = [
     displayName: "Approver",
     description: "Reviews and approves or rejects high-risk changes. Cannot approve their own changes.",
     access: { "AAA intents": "Deny", Approvals: "Allow", "Users & roles": "Deny", Audit: "Allow", Secrets: "Deny" },
+    permissions: [],
     builtin: true,
   },
 ];
+
+// Preview template rows: expand group Allow into exact grants so the
+// edit form seeds identically to engine rows.
+for (const row of MATRIX) {
+  row.permissions = PERMISSION_GROUPS.flatMap((g) =>
+    row.access[g] === "Allow" ? PERMISSION_GROUP_MEMBERS[g] : [],
+  );
+}
 
 type RoleFormValues = Record<string, string>;
 
@@ -106,12 +122,11 @@ function roleToFormValues(role: RoleRow | null, nameOverride?: string): RoleForm
     name: nameOverride ?? role?.role ?? "",
     description: role?.description ?? "",
   };
+  // Exact per-permission state from the engine grant list — never
+  // derived from the group Allow/Deny/Partial summary (a Partial
+  // group previously reset every member to not-set on edit).
   for (const p of PERMISSION_IDENTIFIERS) {
-    const group = (Object.keys(PERMISSION_GROUP_MEMBERS) as PermissionGroup[]).find((g) =>
-      PERMISSION_GROUP_MEMBERS[g].includes(p),
-    );
-    const access = group && role ? role.access[group] : undefined;
-    values[p] = access === "Allow" ? "allow" : access === "Deny" ? "deny" : "not-set";
+    values[p] = role?.permissions.includes(p) ? "allow" : "not-set";
   }
   return values;
 }
@@ -132,6 +147,7 @@ function roleToRow(role: Role): RoleRow {
           : "Partial";
   }
   return {
+    permissions: [...role.permissions],
     role: role.name,
     displayName: role.displayName ?? role.name,
     description: role.description,
@@ -143,8 +159,10 @@ function roleToRow(role: Role): RoleRow {
 /** Permissions granted in a role form: only "allow" entries are sent —
  *  the engine stores a grant list, so "deny" and "not set" both mean
  *  the permission is absent. */
-function permissionsFromForm(values: RoleFormValues): string[] {
-  return PERMISSION_IDENTIFIERS.filter((p) => values[p] === "allow");
+function permissionsFromForm(values: RoleFormValues, preserved: string[] = []): string[] {
+  const offered = new Set(PERMISSION_IDENTIFIERS);
+  const kept = preserved.filter((p) => !offered.has(p));
+  return [...kept, ...PERMISSION_IDENTIFIERS.filter((p) => values[p] === "allow")];
 }
 
 type DialogMode = "create" | "edit" | "duplicate";
@@ -284,6 +302,13 @@ function RoleDialog({
             )}
           </Card>
         ))}
+        {role && role.permissions.some((p) => !PERMISSION_IDENTIFIERS.includes(p)) ? (
+          <p className="form-note">
+            This role also holds {role.permissions.filter((p) => !PERMISSION_IDENTIFIERS.includes(p)).length}{" "}
+            permission(s) this form does not list; they are preserved
+            unchanged when you save.
+          </p>
+        ) : null}
         <p className="form-note">
           Creating or changing a role writes to the AAA engine. Only
           permissions set to Allow are granted; Deny and Not set both mean
@@ -339,7 +364,7 @@ export function RolesPage() {
       return;
     }
     const api = getApi();
-    const permissions = permissionsFromForm(values);
+    const permissions = permissionsFromForm(values, dialog.role?.permissions ?? []);
     const name = values.name.trim();
     let res;
     if (dialog.mode === "edit" && dialog.role && !dialog.role.builtin) {

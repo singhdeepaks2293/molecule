@@ -193,14 +193,12 @@ export function SessionsPage() {
         setSelectedKeys([]);
         break;
       case "revoke-user":
+        // Engine excludes the caller's current session.
         res = await api.revokeUserSessions(action.username);
-        revokedOwn = realRows.some(
-          (s) => s.username === action.username && s.id === ownSessionId,
-        );
         break;
       case "revoke-all":
+        // Engine revokes every OTHER active session; yours stays.
         res = await api.revokeAllSessions();
-        revokedOwn = true;
         break;
       default:
         return;
@@ -228,9 +226,9 @@ export function SessionsPage() {
       case "revoke-selected":
         return `Revoke ${confirmAction.ids.length} selected session(s)? Those users will have to sign in again.`;
       case "revoke-user":
-        return `Revoke all active sessions for ${confirmAction.username}? They will have to sign in again on every device.`;
+        return `Revoke all active sessions for ${confirmAction.username}? They will have to sign in again on every device. Your current session is kept.`;
       case "revoke-all":
-        return "Revoke every active session? All signed-in users will have to sign in again.";
+        return "Revoke every other active session? All other signed-in users will have to sign in again. Your current session is kept.";
     }
   };
 
@@ -342,7 +340,7 @@ export function SessionsPage() {
             title={canRevoke ? undefined : "Requires the session:revoke permission."}
             onClick={() => setConfirmAction({ kind: "revoke-all" })}
           >
-            Revoke all
+            Revoke all others
           </Button>
         }
       />

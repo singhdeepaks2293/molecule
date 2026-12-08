@@ -48,45 +48,20 @@ interface FieldConfig {
   placeholder?: string;
 }
 
+// P0: only fields the engine enforces are editable. Proposed-but-
+// unenforced fields (complexity, history, grace period, concurrent
+// limit, revocation toggles…) were previously editable and silently
+// not sent on save — removed until the engine implements them.
 const TAB_FIELDS: Record<TabId, FieldConfig[]> = {
   password: [
     { key: "minLength", label: "Minimum password length", hint: "Shortest password the engine accepts, in characters.", kind: "text", placeholder: "12" },
-    { key: "complexity", label: "Password complexity", hint: "Character classes a new password must contain.", kind: "select", options: [
-      { value: "lower-upper-digit", label: "Lowercase, uppercase, and digits" },
-      { value: "lower-upper-digit-symbol", label: "Lowercase, uppercase, digits, and symbols" },
-      { value: "length-only", label: "Length only" },
-    ] },
-    { key: "historyCount", label: "Password history", hint: "Number of previous passwords that cannot be reused.", kind: "text", placeholder: "5" },
-    { key: "maxAgeDays", label: "Maximum password age (days)", hint: "Forced rotation interval. Leave blank for no expiry.", kind: "text", placeholder: "90" },
-    { key: "changeOnFirstLogin", label: "Password change on first login", hint: "Required for accounts created by an administrator.", kind: "select", options: [
-      { value: "required", label: "Required" },
-      { value: "not-required", label: "Not required" },
-    ] },
   ],
   account: [
     { key: "lockoutThreshold", label: "Failed-attempt lockout threshold", hint: "Consecutive failed logins before the account locks.", kind: "text", placeholder: "5" },
     { key: "lockoutDurationMinutes", label: "Lockout duration (minutes)", hint: "How long a locked account stays locked.", kind: "text", placeholder: "15" },
-    { key: "inactivityDisableDays", label: "Disable after inactivity (days)", hint: "Automatic disable after this long without a login. Leave blank to disable.", kind: "text", placeholder: "90" },
-    { key: "lockoutRiskDetection", label: "Lockout-risk detection", hint: "Warns before a change that could lock every administrator out.", kind: "select", options: [
-      { value: "warn", label: "Warn before applying" },
-      { value: "block", label: "Block the change" },
-      { value: "off", label: "Off" },
-    ] },
-    { key: "emergencyAccess", label: "Local emergency access", hint: "Break-glass local account, preserved during lockouts.", kind: "select", options: [
-      { value: "preserved", label: "Preserved" },
-      { value: "disabled", label: "Disabled" },
-    ] },
-    { key: "reachabilityCheck", label: "Reachability check before apply", hint: "Verify the engine can still be reached before a lockout-risk change is applied.", kind: "select", options: [
-      { value: "required", label: "Required" },
-      { value: "not-required", label: "Not required" },
-    ] },
   ],
   mfa: [
-    { key: "method", label: "MFA method", hint: "TOTP is the method implemented by the engine.", kind: "select", options: [
-      { value: "totp", label: "TOTP authenticator app" },
-      { value: "totp-recovery", label: "TOTP + recovery codes" },
-    ] },
-    { key: "requiredAdmin", label: "MFA required for Administrators", hint: "Administrators must use MFA.", kind: "select", options: [
+    { key: "requiredAdmin", label: "MFA required for Administrators", hint: "Administrators must use MFA. Other roles already requiring MFA in the engine policy are preserved unchanged.", kind: "select", options: [
       { value: "required", label: "Required" },
       { value: "not-required", label: "Not required" },
     ] },
@@ -94,50 +69,31 @@ const TAB_FIELDS: Record<TabId, FieldConfig[]> = {
       { value: "required", label: "Required" },
       { value: "not-required", label: "Not required" },
     ] },
-    { key: "gracePeriodDays", label: "MFA grace period (days)", hint: "Time allowed to enrol MFA after an account is created.", kind: "text", placeholder: "7" },
     { key: "recoveryCodeCount", label: "Recovery codes issued", hint: "Issued once at setup; stored by the user, never by the UI.", kind: "text", placeholder: "8" },
   ],
   session: [
-    { key: "lifetimeMinutes", label: "Session lifetime (minutes)", hint: "Maximum age of an authenticated session.", kind: "text", placeholder: "480" },
+    { key: "lifetimeHours", label: "Session lifetime (hours)", hint: "Maximum age of an authenticated session, as stored by the engine.", kind: "text", placeholder: "8" },
     { key: "idleTimeoutMinutes", label: "Idle timeout (minutes)", hint: "Session expiry after inactivity.", kind: "text", placeholder: "30" },
-    { key: "concurrentLimit", label: "Concurrent session limit", hint: "Maximum simultaneous sessions per user.", kind: "text", placeholder: "3" },
-    { key: "revokeOnRoleChange", label: "Session revocation on role change", hint: "Existing sessions end when a user's roles change.", kind: "select", options: [
-      { value: "revoke", label: "Revoke sessions" },
-      { value: "keep", label: "Keep sessions" },
-    ] },
-    { key: "revokeOnPasswordChange", label: "Session revocation on password change", hint: "Existing sessions end when the password changes.", kind: "select", options: [
-      { value: "revoke", label: "Revoke sessions" },
-      { value: "keep", label: "Keep sessions" },
-    ] },
   ],
 };
 
 const TAB_INITIAL: Record<TabId, Record<string, string>> = {
-  password: { minLength: "12", complexity: "lower-upper-digit-symbol", historyCount: "5", maxAgeDays: "90", changeOnFirstLogin: "required" },
-  account: { lockoutThreshold: "5", lockoutDurationMinutes: "15", inactivityDisableDays: "90", lockoutRiskDetection: "warn", emergencyAccess: "preserved", reachabilityCheck: "required" },
-  mfa: { method: "totp-recovery", requiredAdmin: "required", requiredApprover: "required", gracePeriodDays: "7", recoveryCodeCount: "10" },
-  session: { lifetimeMinutes: "480", idleTimeoutMinutes: "30", concurrentLimit: "3", revokeOnRoleChange: "revoke", revokeOnPasswordChange: "revoke" },
+  password: { minLength: "12" },
+  account: { lockoutThreshold: "5", lockoutDurationMinutes: "15" },
+  mfa: { requiredAdmin: "required", requiredApprover: "required", recoveryCodeCount: "10" },
+  session: { lifetimeHours: "8", idleTimeoutMinutes: "30" },
 };
 
 const TAB_VALIDATORS: Record<TabId, Record<string, ReturnType<typeof wholeNumber>>> = {
-  password: {
-    minLength: wholeNumber("Minimum password length"),
-    historyCount: wholeNumber("Password history"),
-    maxAgeDays: wholeNumber("Maximum password age"),
-  },
+  password: { minLength: wholeNumber("Minimum password length") },
   account: {
     lockoutThreshold: wholeNumber("Failed-attempt lockout threshold"),
     lockoutDurationMinutes: wholeNumber("Lockout duration"),
-    inactivityDisableDays: wholeNumber("Disable after inactivity"),
   },
-  mfa: {
-    gracePeriodDays: wholeNumber("MFA grace period"),
-    recoveryCodeCount: wholeNumber("Recovery codes issued"),
-  },
+  mfa: { recoveryCodeCount: wholeNumber("Recovery codes issued") },
   session: {
-    lifetimeMinutes: wholeNumber("Session lifetime"),
+    lifetimeHours: wholeNumber("Session lifetime"),
     idleTimeoutMinutes: wholeNumber("Idle timeout"),
-    concurrentLimit: wholeNumber("Concurrent session limit"),
   },
 };
 
@@ -172,7 +128,7 @@ function policyToForms(policy: AuthPolicy): Record<TabId, Record<string, string>
       recoveryCodeCount: String(policy.recoveryCodesCount),
     },
     session: {
-      lifetimeMinutes: String(policy.sessionAbsoluteHours * 60),
+      lifetimeHours: String(policy.sessionAbsoluteHours),
       idleTimeoutMinutes: String(policy.sessionIdleMinutes),
     },
   };
@@ -183,8 +139,13 @@ function formsToPolicy(
   account: Record<string, string>,
   mfa: Record<string, string>,
   session: Record<string, string>,
+  existing: AuthPolicy | null,
 ): AuthPolicy {
-  const mfaRequiredRoles: string[] = [];
+  // Preserve MFA-required roles this form does not offer (e.g.
+  // custom roles) instead of silently dropping them on save.
+  const mfaRequiredRoles: string[] = (existing?.mfaRequiredRoles ?? []).filter(
+    (r) => r !== "Admin" && r !== "Approver",
+  );
   if (mfa.requiredAdmin === "required") mfaRequiredRoles.push("Admin");
   if (mfa.requiredApprover === "required") mfaRequiredRoles.push("Approver");
   return {
@@ -192,7 +153,7 @@ function formsToPolicy(
     lockoutThreshold: Number(account.lockoutThreshold) || 5,
     lockoutMinutes: Number(account.lockoutDurationMinutes) || 15,
     sessionIdleMinutes: Number(session.idleTimeoutMinutes) || 30,
-    sessionAbsoluteHours: Math.max(1, Math.round((Number(session.lifetimeMinutes) || 480) / 60)),
+    sessionAbsoluteHours: Math.max(1, Number(session.lifetimeHours) || 8),
     mfaRequiredRoles,
     recoveryCodesCount: Number(mfa.recoveryCodeCount) || 10,
   };
@@ -237,6 +198,7 @@ export function AuthPoliciesPage() {
       accountForm.values,
       mfaForm.values,
       sessionForm.values,
+      policy,
     );
     const res = await getApi().setAuthPolicy(next);
     if (!res.ok) {
@@ -322,14 +284,7 @@ export function AuthPoliciesPage() {
         description="Password, account protection, MFA, and session policies."
       />
       <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
-        These policies are enforced by the Rust engine — the form only
-        proposes values; nothing here is enforced by the frontend. The
-        engine enforces minimum password length, lockout threshold and
-        duration, MFA-required roles, recovery-code count, and session
-        lifetime/idle timeout. The other fields on these tabs (complexity,
-        history, inactivity disable, grace period, concurrent limit,
-        revocation toggles) are proposals the engine does not enforce yet
-        and are not sent when saving.
+        These policies are enforced by the Rust engine — the form only proposes values; nothing here is enforced by the frontend. Every field shown is loaded from and saved to the engine.
       </p>
       {loading ? (
         <LoadingState label="Loading authentication policy…" />
@@ -347,12 +302,12 @@ export function AuthPoliciesPage() {
           Current state:{" "}
           <Badge tone={policy ? "ok" : "muted"}>
             {isDesignPreview
-              ? "Design preview — proposed defaults"
+              ? "Design preview — sample policy"
               : policy
                 ? "Active policy from the engine"
                 : "Not configured"}
           </Badge>
-          {" "}— only the engine-enforced fields above are loaded from the engine; the rest are proposed defaults.
+
         </p>
         <form onSubmit={form.handleSubmit} noValidate>
           <ValidationSummary errors={form.errorList} />

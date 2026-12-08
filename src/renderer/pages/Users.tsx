@@ -106,7 +106,6 @@ type UserFormValues = {
   /** Initial password — create only. The engine requires it (min
    *  length from the auth policy, default 12). */
   password: string;
-  role: string;
   status: string;
   // NOTE: `mustChangePassword` is NOT a form field (useForm values
   // are strings only) — it is local state in UserForm and appended
@@ -115,23 +114,33 @@ type UserFormValues = {
 
 function UserForm({
   initial,
+  initialRoles,
+  roleOptions,
   editing,
+  isSelf,
   onClose,
   onSubmit,
 }: {
   initial: UserFormValues;
+  initialRoles: string[];
+  roleOptions: string[];
   editing: boolean;
+  isSelf: boolean;
   onClose: () => void;
-  onSubmit: (values: UserFormValues & { mustChangePassword: boolean }) => void;
+  onSubmit: (values: UserFormValues & { mustChangePassword: boolean; roles: string[] }) => void;
 }) {
   const [mustChangePassword, setMustChangePassword] = useState(true);
+  // Multi-role (P0): a user may hold several roles; the old single
+  // select silently dropped every role after the first on save.
+  const [roles, setRoles] = useState<string[]>(initialRoles);
+  const [rolesError, setRolesError] = useState("");
+  const allRoleOptions = [...new Set([...roleOptions, ...initialRoles])];
   const form = useForm<UserFormValues>({
     initialValues: initial,
     fields: {
       username: { label: "Username", id: "user-username" },
       displayName: { label: "Display name", id: "user-display-name" },
       password: { label: "Initial password", id: "user-password" },
-      role: { label: "Role", id: "user-role" },
       status: { label: "Status", id: "user-status" },
     },
     validators: {
@@ -151,7 +160,10 @@ function UserForm({
             minLength(12, "Initial password must be at least 12 characters."),
           ),
     },
-    onSubmit: (values) => onSubmit({ ...values, mustChangePassword }),
+    onSubmit: (values) => {
+      if (roles.length === 0) { setRolesError("Select at least one role."); return; }
+      onSubmit({ ...values, mustChangePassword, roles });
+    },
   });
   const unsaved = useUnsavedChanges(form.dirty);
   const requestClose = () => unsaved.requestLeave(onClose);
@@ -194,12 +206,30 @@ function UserForm({
             </label>
           </>
         ) : null}
-        <Select
-          label="Role"
-          required
-          options={ROLE_OPTIONS}
-          {...form.fieldProps("role")}
-        />
+        <fieldset className="form-field">
+          <legend>Roles</legend>
+          <p className="form-note" style={{ marginTop: 0 }}>
+            A user may hold several roles; permissions are the union.
+          </p>
+          {allRoleOptions.map((role) => {
+            const lockedSelfAdmin = isSelf && role === "Admin" && initialRoles.includes("Admin");
+            return (
+              <label key={role} className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={roles.includes(role)}
+                  disabled={lockedSelfAdmin}
+                  onChange={(e) => {
+                    setRolesError("");
+                    setRoles((prev) => e.target.checked ? [...prev, role] : prev.filter((r) => r !== role));
+                  }}
+                />
+                <span>{role}{lockedSelfAdmin ? " — you cannot remove your own Admin role; another administrator must do it" : ""}</span>
+              </label>
+            );
+          })}
+          {rolesError ? <p className="form-error" role="alert">{rolesError}</p> : null}
+        </fieldset>
         <Select
           label="Status"
           required
@@ -250,6 +280,7 @@ export function UsersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [backendAvailable, setBackendAvailable] = useState(true);
+  const [roleOptions, setRoleOptions] = useState<string[]>(ROLE_OPTIONS);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserSummary | null>(null);
@@ -299,10 +330,14 @@ export function UsersPage() {
     setLoading(true);
     setError(null);
     const api = getApi();
-    const [statusRes, usersRes] = await Promise.all([
+    const [statusRes, usersRes, rolesRes] = await Promise.all([
       api.getStatus(),
       api.listUsers(),
+      api.listRoles(),
     ]);
+    if (rolesRes.ok && rolesRes.data.length > 0) {
+      setRoleOptions(rolesRes.data.map((r) => r.name));
+    }
     if (!statusRes.ok) {
       setError(statusRes.error);
     } else {
@@ -327,7 +362,7 @@ export function UsersPage() {
     setDialogOpen(true);
   };
 
-  const submitUser = async (values: UserFormValues & { mustChangePassword: boolean }) => {
+  const submitUser = async (values: UserFormValues & { mustChangePassword: boolean; roles: string[] }) => {
     if (isDesignPreview) {
       const now = new Date().toISOString();
       if (editingUser) {
@@ -337,7 +372,7 @@ export function UsersPage() {
               ? {
                   ...u,
                   displayName: values.displayName,
-                  roles: [values.role],
+                  roles: values.roles,
                   status: values.status as UserSummary["status"],
                 }
               : u,
@@ -349,7 +384,7 @@ export function UsersPage() {
           {
             username: values.username,
             displayName: values.displayName,
-            roles: [values.role],
+            roles: values.roles,
             status: values.status as UserSummary["status"],
             mfaEnabled: false,
             lastLoginAt: null,
@@ -372,18 +407,27 @@ export function UsersPage() {
       notify("error", lastAdminTitle(editingUser));
       return;
     }
+    if (
+      editingUser &&
+      editingUser.username === currentUsername &&
+      editingUser.roles.includes("Admin") &&
+      !values.roles.includes("Admin")
+    ) {
+      notify("error", "You cannot remove your own Admin role. Another administrator must do it.");
+      return;
+    }
     const res = editingUser
       ? await api.updateUser({
           username: editingUser.username,
           displayName: values.displayName,
-          roles: [values.role],
+          roles: values.roles,
           status: values.status as UserSummary["status"],
         })
       : await api.createUser({
           username: values.username.trim(),
           password: values.password,
           displayName: values.displayName,
-          roles: [values.role],
+          roles: values.roles,
           mustChangePassword: values.mustChangePassword,
         });
     if (!res.ok) {
@@ -565,7 +609,7 @@ export function UsersPage() {
     },
     {
       key: "roles",
-      header: "Role",
+      header: "Roles",
       render: (r) => (r.roles.length > 0 ? r.roles.join(", ") : "—"),
     },
     {
@@ -716,14 +760,12 @@ export function UsersPage() {
         username: editingUser.username,
         displayName: editingUser.displayName,
         password: "",
-        role: editingUser.roles[0] ?? ROLE_OPTIONS[2],
         status: editingUser.status,
       }
     : {
         username: "",
         displayName: "",
         password: "",
-        role: ROLE_OPTIONS[2],
         status: "active",
       };
 
@@ -855,6 +897,9 @@ export function UsersPage() {
           <UserForm
             key={editingUser ? editingUser.username : "new"}
             initial={formInitial}
+            initialRoles={editingUser ? editingUser.roles : ["Read-Only"]}
+            roleOptions={roleOptions}
+            isSelf={editingUser?.username === currentUsername}
             editing={editingUser !== null}
             onClose={() => setDialogOpen(false)}
             onSubmit={submitUser}

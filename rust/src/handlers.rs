@@ -2529,6 +2529,24 @@ fn users_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     if let Some(roles) = &new_roles {
         if !roles.iter().any(|r| r == "Admin") {
             ensure_not_last_active_admin(engine, &username, "remove the Admin role from")?;
+            // Self-demotion guard: an admin cannot remove their own
+            // Admin role (even when another admin exists) — another
+            // administrator must do it, so a stray edit cannot lock
+            // the actor out mid-session.
+            if ctx.username == username
+                && _existing.roles.iter().any(|r| r == "Admin")
+            {
+                return Err(ApiError::validation(
+                    "You cannot remove your own Admin role. Another administrator must do it.",
+                ));
+            }
+        }
+    }
+    if let Some(status) = &new_status {
+        if status != "active" && ctx.username == username {
+            return Err(ApiError::validation(
+                "You cannot suspend or disable your own account. Another administrator must do it.",
+            ));
         }
     }
     let mut changed: Vec<&str> = Vec::new();
