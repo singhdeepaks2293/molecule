@@ -402,7 +402,7 @@ test("templates #43: scoped list, preview inspector, focus, catalogue unknown, f
   assert.match(tpl, /Search templates/);
   assert.match(views, /view !== "templates"/);
   // Templates CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#43 Templates"));
+  const tail = studio.slice(studio.indexOf("#43 Templates"), studio.indexOf("#44 Action Catalogue"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--templates)/m);
   assert.match(tail, /\.studio--templates \.studio-templates-fold>summary\{min-height:44px/);
 });
@@ -432,4 +432,54 @@ test("templates #43 P0: fail-closed catalogue load + dirty draft guard", () => {
   assert.match(builder, /Replace unsaved draft\?/);
   assert.match(builder, /Discard and load template/);
   assert.doesNotMatch(builder, /onClick=\{\(\) => loadTemplate\(t\.key\)\}/);
+});
+
+test("catalogue #44: scoped ledger, governance/NEVER/relay inspector, focus, honest unknown", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const cat = views.slice(views.indexOf("function StudioCatalogue"));
+  assert.match(cat, /studio--catalogue\$\{focus/);
+  assert.match(cat, /studio-catalogue-ledger/);
+  assert.match(cat, /studio-catalogue-inspector/);
+  assert.match(cat, /studio-catalogue-rail/);
+  assert.match(cat, /aria-pressed=\{focus\}/);
+  assert.match(cat, /studio-catalogue-focus/);
+  assert.match(cat, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  // One ledger over the three real lists; NEVER never an action,
+  // control steps carry no invented permissions/schemas.
+  assert.match(cat, /catalogue\.actions\.map/);
+  assert.match(cat, /catalogue\.controlSteps\.map/);
+  assert.match(cat, /catalogue\.neverList\.map/);
+  assert.match(cat, /kind: "never"/);
+  assert.match(cat, /no invented permissions or schemas/);
+  assert.match(cat, /refused at save and dispatch/);
+  assert.match(cat, /no\s+permission or delegation that unlocks it/);
+  // Governance inspector folds.
+  for (const s of ["<summary>Governance</summary>", "<summary>Schemas</summary>", "Catalogue &amp; relay"])
+    assert.match(cat, new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(cat, /requires a recorded delegation, re-validated at dispatch and failing closed/i);
+  assert.match(cat, /Unsupported — refuses at dispatch/);
+  assert.match(cat, /your role lacks/);
+  // Relay honest: catalogue-level, no per-entry mapping, presence
+  // is not proof of a connected relay; empty is reported, not proof.
+  assert.match(cat, /catalogue\.relayCapabilities\.map/);
+  assert.match(cat, /does not map a\s+capability to the selected entry/);
+  assert.match(cat, /not proof a\s+relay is connected/);
+  assert.match(cat, /not proof no relay exists/);
+  // Unavailable catalogue is unknown, never empty/supported; a
+  // definitions failure must not blank this page.
+  assert.match(cat, /unknown here — not an empty\s+catalogue/);
+  assert.match(cat, /nothing below is assumed supported/);
+  assert.match(cat, /Catalogue returned no entries/);
+  assert.match(views, /view !== "catalogue"/);
+  // Design preview never claims permissions held/lacking.
+  assert.match(cat, /permissions are not evaluated here/);
+  // Read-only page: no mutation RPCs.
+  assert.doesNotMatch(cat, /getApi\(\)\./);
+  for (const s of ["Search catalogue", "Filter by kind", "Filter by category", "Filter by governance"])
+    assert.match(cat, new RegExp(s));
+  // Catalogue CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#44 Action Catalogue"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--catalogue)/m);
+  assert.match(tail, /\.studio--catalogue \.studio-catalogue-fold>summary\{min-height:44px/);
 });

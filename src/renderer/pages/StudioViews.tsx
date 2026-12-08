@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Badge, Button, Card, PageHeader } from "../components/primitives";
+import { Badge, Button } from "../components/primitives";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { navigate } from "../lib/router";
@@ -17,6 +17,9 @@ import {
 import type { EventSchemaEntry } from "../lib/step5";
 import type {
   WorkflowCatalog,
+  WorkflowCatalogAction,
+  WorkflowCatalogControlStep,
+  WorkflowCatalogNeverEntry,
   WorkflowDefinition,
   WorkflowDefinitionVersion,
   WorkflowInstance,
@@ -107,7 +110,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     );
   }
   if (loading) return <LoadingState label="Loading Automation Studio…" />;
-  if (!data || (error && view !== "home" && view !== "triggers" && view !== "templates")) {
+  if (!data || (error && view !== "home" && view !== "triggers" && view !== "templates" && view !== "catalogue")) {
     return (
       <ErrorState
         title="Could not load Automation Studio"
@@ -128,7 +131,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     case "templates":
       return <StudioTemplates data={data} canManage={canManage} reload={load} />;
     case "catalogue":
-      return <StudioCatalogue data={data} />;
+      return <StudioCatalogue data={data} reload={load} />;
   }
 }
 
@@ -1554,140 +1557,416 @@ function StudioTemplates({ data, canManage, reload }: {
 
 /* ---------------- Action Catalogue ---------------- */
 
-function StudioCatalogue({ data }: { data: StudioData }) {
+type CatalogueRow =
+  | { kind: "action"; key: string; action: WorkflowCatalogAction }
+  | { kind: "control"; key: string; control: WorkflowCatalogControlStep }
+  | { kind: "never"; key: string; never: WorkflowCatalogNeverEntry };
+
+function StudioCatalogue({ data, reload }: {
+  data: StudioData;
+  reload: () => Promise<void>;
+}) {
   const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<"all" | CatalogueRow["kind"]>("all");
   const [category, setCategory] = useState("all");
-  const [support, setSupport] = useState<"all" | "supported" | "unsupported">("all");
+  const [governance, setGovernance] = useState<
+    "all" | "supported" | "unsupported" | "never" | "lacking" | "delegation"
+  >("all");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-catalogue-focus") === "1"; } catch { return false; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-catalogue-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the inspector; ledger, search, filters and
+  // selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
   const catalogue = data.catalogue;
+
+  useEffect(() => {
+    if (!inspectorShown) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown]);
+
+  const lackingOf = (a: WorkflowCatalogAction) =>
+    isDesignPreview ? [] : a.requiredPermissions.filter((p) => !hasPermission(p));
+
+  // One ledger over the three real catalogue lists — actions,
+  // control steps and the NEVER list. Nothing is merged or
+  // reclassified: a NEVER entry is never shown as an action, and
+  // a control step carries no invented permissions or schemas.
+  const rows = useMemo<CatalogueRow[]>(() => {
+    if (!catalogue) return [];
+    return [
+      ...catalogue.actions.map((action): CatalogueRow =>
+        ({ kind: "action", key: `action:${action.type}`, action })),
+      ...catalogue.controlSteps.map((control): CatalogueRow =>
+        ({ kind: "control", key: `control:${control.type}`, control })),
+      ...catalogue.neverList.map((never): CatalogueRow =>
+        ({ kind: "never", key: `never:${never.type}`, never })),
+    ];
+  }, [catalogue]);
+
+  const categories = catalogue
+    ? [...new Set(catalogue.actions.map((a) => a.category))].sort()
+    : [];
+  const q = query.trim().toLowerCase();
+  const rowText = (r: CatalogueRow) =>
+    r.kind === "action"
+      ? `${r.action.type} ${r.action.displayName} ${r.action.description} ${r.action.category} ${r.action.requiredPermissions.join(" ")}`
+      : r.kind === "control"
+        ? `${r.control.type} ${r.control.displayName} ${r.control.description}`
+        : `${r.never.type} ${r.never.reason}`;
+  const visible = rows.filter((r) => {
+    if (kind !== "all" && r.kind !== kind) return false;
+    if (category !== "all" && (r.kind !== "action" || r.action.category !== category)) return false;
+    if (governance === "supported" && !(r.kind === "action" && r.action.supported)) return false;
+    if (governance === "unsupported" && !(r.kind === "action" && !r.action.supported)) return false;
+    if (governance === "never" && r.kind !== "never") return false;
+    if (governance === "lacking" && !(r.kind === "action" && lackingOf(r.action).length > 0)) return false;
+    if (governance === "delegation" && !(r.kind === "action" && r.action.requiresDelegation)) return false;
+    return !q || rowText(r).toLowerCase().includes(q);
+  });
+  const inspected = rows.find((r) => r.key === selected) ?? visible[0] ?? null;
+
+  const head = (
+    <div className="studio-catalogue-head">
+      <div className="studio-catalogue-title">
+        <strong>Action Catalogue</strong>
+        <span className="studio-catalogue-crumb">
+          {catalogue
+            ? `Catalogue v${catalogue.catalogueVersion} · format ${catalogue.format} · engine-owned, read-only here`
+            : "Engine-owned catalogue · read-only here"}
+        </span>
+      </div>
+      <div className="studio-catalogue-actions">
+        <Button variant="ghost" aria-pressed={inspectorShown}
+          onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+          Inspector
+        </Button>
+        <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+          {focus ? "Exit focus" : "Focus"}
+        </Button>
+        <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+        <Button variant="ghost" onClick={() => navigate("/app/studio")}>Open Builder</Button>
+      </div>
+    </div>
+  );
 
   if (!catalogue) {
     return (
-      <div className="studio-view">
-        <PageHeader title="Action Catalogue" description="The engine-owned catalogue that drives the Builder palette, property forms and validation." />
-        <ErrorState
-          title="Catalogue unavailable"
-          description={`workflow.catalog.get failed: ${data.catalogueError ?? "unknown error"}. This is an unavailable state, not an empty catalogue — the engine remains authoritative at save and dispatch.`}
-        />
+      <div className={`studio-view studio--catalogue${focus ? " studio--catalogue-focus" : ""}`}>
+        {head}
+        <p className="studio-sub" role="alert">
+          Catalogue unavailable: {data.catalogueError ?? "unknown error"}. Which actions exist,
+          which are supported and what is on the NEVER list is unknown here — not an empty
+          catalogue, and nothing below is assumed supported. The engine remains authoritative
+          at save and dispatch; refresh to retry.
+        </p>
+        <EmptyState title="Catalogue unavailable"
+          description="workflow.catalog.get did not return. This is an unavailable state, not proof the catalogue is empty." />
       </div>
     );
   }
 
-  const categories = [...new Set(catalogue.actions.map((a) => a.category))].sort();
-  const q = query.trim().toLowerCase();
-  const actions = catalogue.actions.filter((a) => {
-    if (category !== "all" && a.category !== category) return false;
-    if (support === "supported" && !a.supported) return false;
-    if (support === "unsupported" && a.supported) return false;
-    return !q || `${a.type} ${a.displayName} ${a.description} ${a.category}`.toLowerCase().includes(q);
-  });
+  const kindBadge = (r: CatalogueRow) =>
+    r.kind === "action" ? (
+      <Badge tone={r.action.supported ? "ok" : "warning"}>
+        {r.action.supported ? "Supported" : "Unsupported"}
+      </Badge>
+    ) : r.kind === "control" ? (
+      <Badge tone="info">Control step</Badge>
+    ) : (
+      <Badge tone="danger">NEVER</Badge>
+    );
 
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Action Catalogue"
-        description={`Catalogue v${catalogue.catalogueVersion} · format ${catalogue.format}. One catalogue drives palette, property forms and validation; NEVER actions are locked with reasons, unsupported actions refuse at dispatch.`}
-        actions={<Button onClick={() => navigate("/app/studio")}>Open Builder</Button>}
-      />
-      {catalogue.notes.length ? (
-        <Card title="Catalogue notes">
-          <ul className="studio-plain-list">
-            {catalogue.notes.map((n) => <li key={n}>{n}</li>)}
-          </ul>
-        </Card>
-      ) : null}
-      <div className="studio-toolbar">
-        <input
-          className="studio-search"
-          placeholder="Search actions…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search actions"
-        />
-        <select className="studio-select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Category">
+    <div className={`studio-view studio--catalogue${focus ? " studio--catalogue-focus" : ""}`}>
+      {head}
+      <p className="studio-sub">
+        One catalogue drives the Builder palette, property forms and validation. Unsupported
+        actions refuse at dispatch; NEVER entries are locked with reasons and refused at save
+        and dispatch. This page changes nothing — governance is engine-owned.
+        {isDesignPreview
+          ? " Design preview: your role's permissions are not evaluated here, so no action is shown as held or lacking."
+          : ""}
+      </p>
+
+      <div className="studio-catalogue-toolbar">
+        <input className="studio-search" placeholder="Search action, type, permission, reason…"
+          value={query} onChange={(e) => setQuery(e.target.value)}
+          aria-label="Search catalogue" />
+        <select className="studio-select" value={kind}
+          onChange={(e) => setKind(e.target.value as typeof kind)} aria-label="Filter by kind">
+          <option value="all">Actions + control + NEVER</option>
+          <option value="action">Actions only</option>
+          <option value="control">Control steps only</option>
+          <option value="never">NEVER list only</option>
+        </select>
+        <select className="studio-select" value={category}
+          onChange={(e) => setCategory(e.target.value)} aria-label="Filter by category">
           <option value="all">All categories</option>
           {categories.map((c) => <option key={c} value={c}>{c}</option>)}
         </select>
-        <select
-          className="studio-select"
-          value={support}
-          onChange={(e) => setSupport(e.target.value as typeof support)}
-          aria-label="Support"
-        >
-          <option value="all">Supported + unsupported</option>
-          <option value="supported">Supported only</option>
-          <option value="unsupported">Unsupported only</option>
+        <select className="studio-select" value={governance}
+          onChange={(e) => setGovernance(e.target.value as typeof governance)}
+          aria-label="Filter by governance">
+          <option value="all">All governance states</option>
+          <option value="supported">Supported actions</option>
+          <option value="unsupported">Unsupported actions</option>
+          <option value="never">NEVER entries</option>
+          <option value="lacking">Your role lacks permission</option>
+          <option value="delegation">Requires delegation</option>
         </select>
-        <span className="studio-sub">{actions.length} of {catalogue.actions.length} actions</span>
+        <span className="studio-sub" aria-live="polite">
+          {visible.length} of {rows.length} entries · {catalogue.actions.length} actions ·{" "}
+          {catalogue.controlSteps.length} control · {catalogue.neverList.length} NEVER
+        </span>
       </div>
-      {actions.length === 0 ? (
-        <EmptyState title="No actions match" description="Try a different search, category or support filter." />
-      ) : (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr><th>Action</th><th>Category</th><th>Version</th><th>Permissions</th><th>Support</th><th>Schemas</th></tr>
-            </thead>
-            <tbody>
-              {actions.map((a) => {
-                const lacking = a.requiredPermissions.filter((p) => !isDesignPreview && !hasPermission(p));
-                return (
-                  <tr key={a.type}>
-                    <td>
-                      <strong>{a.displayName}</strong>
-                      <div className="studio-sub"><code>{a.type}</code></div>
-                      {a.description ? <div className="studio-sub">{a.description}</div> : null}
-                    </td>
-                    <td>{a.category}</td>
-                    <td>{a.version}{a.versions.length > 1 ? <div className="studio-sub">also {a.versions.filter((v) => v !== a.version).join(", ")}</div> : null}</td>
-                    <td>
-                      {a.requiredPermissions.length ? a.requiredPermissions.join(", ") : "—"}
-                      {lacking.length ? <div className="studio-sub">your role lacks {lacking.join(", ")}</div> : null}
-                      {a.requiresDelegation ? <div className="studio-sub">requires delegation</div> : null}
-                    </td>
-                    <td>
-                      <Badge tone={a.supported ? "ok" : "warning"}>{a.supported ? "Supported" : "Unsupported"}</Badge>
-                      {a.supportNote ? <div className="studio-sub">{a.supportNote}</div> : null}
-                      <div className="studio-sub">simulation: {a.simulation.supported ? "supported" : "not supported"}{a.simulation.note ? ` — ${a.simulation.note}` : ""}</div>
-                    </td>
-                    <td>
-                      <details>
-                        <summary>Input / output</summary>
-                        <pre className="studio-json">{JSON.stringify({ inputSchema: a.inputSchema, outputSchema: a.outputSchema }, null, 2)}</pre>
-                      </details>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <div className="studio-view-grid">
-        <Card title="Control steps">
-          <ul className="studio-plain-list">
-            {catalogue.controlSteps.map((c) => (
-              <li key={c.type}><strong>{c.displayName}</strong> <code>{c.type}</code><div className="studio-sub">{c.description}</div></li>
-            ))}
-          </ul>
-        </Card>
-        <Card title="NEVER list">
-          <p className="studio-sub">Refused at save and dispatch — a workflow can never do these.</p>
-          <ul className="studio-plain-list">
-            {catalogue.neverList.map((n) => (
-              <li key={n.type}><code>{n.type}</code><div className="studio-sub">{n.reason}</div></li>
-            ))}
-          </ul>
-        </Card>
-        <Card title="Relay capabilities">
-          {catalogue.relayCapabilities.length ? (
-            <div className="studio-chip-row">
-              {catalogue.relayCapabilities.map((c) => <span key={c} className="studio-perm">{c}</span>)}
-            </div>
+
+      <div className={`studio-catalogue-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <section className="studio-catalogue-ledger" aria-label="Catalogue ledger">
+          {rows.length === 0 ? (
+            <EmptyState title="Catalogue returned no entries"
+              description="The catalogue loaded but reported no actions, control steps or NEVER entries. That is what the engine returned — support for any action is unknown here, not assumed." />
+          ) : visible.length === 0 ? (
+            <EmptyState title="No entries match"
+              description="Try a different search or filter. Hidden entries still exist in the loaded catalogue." />
           ) : (
-            <p className="studio-sub">No relay capabilities reported by the catalogue.</p>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr><th>Entry</th><th>Kind</th><th>Governance</th></tr>
+                </thead>
+                <tbody>
+                  {visible.map((r) => {
+                    const name = r.kind === "action" ? r.action.displayName
+                      : r.kind === "control" ? r.control.displayName : r.never.type;
+                    const type = r.kind === "action" ? r.action.type
+                      : r.kind === "control" ? r.control.type : r.never.type;
+                    const lacking = r.kind === "action" ? lackingOf(r.action) : [];
+                    return (
+                      <tr key={r.key} data-selected={inspected?.key === r.key}
+                        aria-selected={inspected?.key === r.key}
+                        onClick={() => setSelected(r.key)}>
+                        <td>
+                          <button type="button" className="link-button"
+                            onClick={() => setSelected(r.key)}>
+                            {name}
+                          </button>
+                          <div className="studio-sub"><code>{type}</code>
+                            {r.kind === "action" ? ` · ${r.action.category} · v${r.action.version}` : ""}
+                          </div>
+                          <div className="studio-sub">
+                            {r.kind === "action" ? r.action.description
+                              : r.kind === "control" ? r.control.description : r.never.reason}
+                          </div>
+                        </td>
+                        <td>{kindBadge(r)}</td>
+                        <td>
+                          {r.kind === "action" ? (
+                            <>
+                              <div className="studio-sub">
+                                {r.action.requiredPermissions.length
+                                  ? r.action.requiredPermissions.join(", ")
+                                  : "no permission declared"}
+                              </div>
+                              {lacking.length
+                                ? <div className="studio-sub">your role lacks {lacking.join(", ")}</div>
+                                : null}
+                              {r.action.requiresDelegation
+                                ? <div className="studio-sub">requires delegation</div> : null}
+                              {r.action.supportNote
+                                ? <div className="studio-sub">{r.action.supportNote}</div> : null}
+                            </>
+                          ) : r.kind === "control" ? (
+                            <span className="studio-sub">engine control flow, not a catalogue action</span>
+                          ) : (
+                            <span className="studio-sub">refused at save and dispatch</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
-          <p className="studio-sub">Expression operators: {catalogue.expressionOperators.map((o) => o.symbol).join(" · ") || "—"}</p>
-        </Card>
+        </section>
+
+        {inspectorShown ? (
+          <aside className="studio-catalogue-inspector" aria-label="Catalogue inspector">
+            {inspected ? (
+              <>
+                <div className="studio-catalogue-inspector-head">
+                  <strong>
+                    {inspected.kind === "action" ? inspected.action.displayName
+                      : inspected.kind === "control" ? inspected.control.displayName
+                        : inspected.never.type}
+                  </strong>
+                  {kindBadge(inspected)}
+                </div>
+
+                <details className="studio-catalogue-fold" open>
+                  <summary>Governance</summary>
+                  {inspected.kind === "action" ? (
+                    <dl className="studio-kv">
+                      <dt>Type</dt><dd><code>{inspected.action.type}</code></dd>
+                      <dt>Category</dt><dd>{inspected.action.category}</dd>
+                      <dt>Version</dt>
+                      <dd>
+                        {inspected.action.version}
+                        {inspected.action.versions.length > 1
+                          ? ` · also ${inspected.action.versions.filter((v) => v !== inspected.action.version).join(", ")}`
+                          : ""}
+                      </dd>
+                      <dt>Support</dt>
+                      <dd>
+                        {inspected.action.supported
+                          ? "Supported"
+                          : "Unsupported — refuses at dispatch"}
+                        {inspected.action.supportNote ? ` · ${inspected.action.supportNote}` : ""}
+                      </dd>
+                      <dt>Permissions</dt>
+                      <dd>
+                        {inspected.action.requiredPermissions.length
+                          ? inspected.action.requiredPermissions.join(", ")
+                          : "none declared in the catalogue"}
+                        {isDesignPreview
+                          ? <div className="studio-sub">Design preview — whether your role holds these is not evaluated here.</div>
+                          : lackingOf(inspected.action).length
+                            ? <div className="studio-sub">Your role lacks {lackingOf(inspected.action).join(", ")} — shown greyed in the Builder palette.</div>
+                            : inspected.action.requiredPermissions.length
+                              ? <div className="studio-sub">Your role holds the declared permissions; the engine still re-checks at save and dispatch.</div>
+                              : null}
+                      </dd>
+                      <dt>Delegation</dt>
+                      <dd>
+                        {inspected.action.requiresDelegation
+                          ? "Requires a recorded delegation, re-validated at dispatch and failing closed without one."
+                          : "No delegation required by the catalogue."}
+                      </dd>
+                      <dt>Simulation</dt>
+                      <dd>
+                        {inspected.action.simulation.supported ? "Supported" : "Not supported"}
+                        {inspected.action.simulation.note ? ` — ${inspected.action.simulation.note}` : ""}
+                      </dd>
+                      {inspected.action.description
+                        ? (<><dt>About</dt><dd>{inspected.action.description}</dd></>) : null}
+                    </dl>
+                  ) : inspected.kind === "control" ? (
+                    <>
+                      <dl className="studio-kv">
+                        <dt>Type</dt><dd><code>{inspected.control.type}</code></dd>
+                        <dt>Kind</dt><dd>Control step</dd>
+                        <dt>About</dt><dd>{inspected.control.description}</dd>
+                      </dl>
+                      <p className="studio-sub">
+                        Control steps are engine flow, not catalogue actions: the catalogue
+                        declares no permissions, version or schemas for them here, so none
+                        are shown or assumed.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <dl className="studio-kv">
+                        <dt>Type</dt><dd><code>{inspected.never.type}</code></dd>
+                        <dt>Kind</dt><dd>NEVER — locked</dd>
+                        <dt>Reason</dt><dd>{inspected.never.reason}</dd>
+                      </dl>
+                      <p className="studio-sub">
+                        A workflow can never do this: it is refused at save and at dispatch,
+                        and shown locked with this reason in the Builder. There is no
+                        permission or delegation that unlocks it here.
+                      </p>
+                    </>
+                  )}
+                </details>
+
+                <details className="studio-catalogue-fold">
+                  <summary>Schemas</summary>
+                  {inspected.kind === "action" ? (
+                    <>
+                      <p className="studio-sub">
+                        Declared input/output schemas drive the Builder property forms and
+                        typed step-I/O validation; the engine re-validates at save and dispatch.
+                      </p>
+                      <pre className="studio-json">{JSON.stringify(
+                        { inputSchema: inspected.action.inputSchema, outputSchema: inspected.action.outputSchema },
+                        null, 2)}</pre>
+                    </>
+                  ) : (
+                    <p className="studio-sub">
+                      No input/output schema is declared for{" "}
+                      {inspected.kind === "never" ? "a NEVER entry" : "a control step"} in the
+                      catalogue — its shape is not assumed here.
+                    </p>
+                  )}
+                </details>
+
+                <details className="studio-catalogue-fold">
+                  <summary>Catalogue &amp; relay</summary>
+                  <dl className="studio-kv">
+                    <dt>Catalogue</dt>
+                    <dd>v{catalogue.catalogueVersion} · format {catalogue.format}</dd>
+                    <dt>Trigger types</dt>
+                    <dd>
+                      {catalogue.triggerTypes.length} declared ·{" "}
+                      {catalogue.triggerTypes.filter((t) => t.supported).length} supported
+                    </dd>
+                    <dt>Expression operators</dt>
+                    <dd>
+                      {catalogue.expressionOperators.length
+                        ? catalogue.expressionOperators.map((o) => `${o.symbol} (${o.name})`).join(" · ")
+                        : "none reported by the catalogue"}
+                    </dd>
+                  </dl>
+                  <p className="studio-sub">Relay capabilities reported by the catalogue:</p>
+                  {catalogue.relayCapabilities.length ? (
+                    <div className="studio-chip-row">
+                      {catalogue.relayCapabilities.map((c) => (
+                        <span key={c} className="studio-perm">{c}</span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="studio-sub">
+                      No relay capabilities reported — that is what the catalogue returned,
+                      not proof no relay exists.
+                    </p>
+                  )}
+                  <p className="studio-sub">
+                    Relay capabilities are catalogue-level: this page does not map a
+                    capability to the selected entry, and presence here is not proof a
+                    relay is connected or will accept a job — dispatch decides.
+                  </p>
+                  {catalogue.notes.length ? (
+                    <ul className="studio-catalogue-notes">
+                      {catalogue.notes.map((n) => <li key={n}>{n}</li>)}
+                    </ul>
+                  ) : (
+                    <p className="studio-sub">No catalogue notes returned.</p>
+                  )}
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select an entry to inspect its governance.</p>
+            )}
+          </aside>
+        ) : (
+          <button type="button" className="studio-catalogue-rail"
+            aria-expanded={false} aria-label="Expand inspector"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-catalogue-rail-label">Inspector</span>
+          </button>
+        )}
       </div>
     </div>
   );
