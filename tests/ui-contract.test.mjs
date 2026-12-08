@@ -216,9 +216,18 @@ test("library #40: scoped ledger+inspector, confirm, expectedVersion, Created", 
   assert.doesNotMatch(lib, /enabled: !d\.enabled/);
   assert.match(lib, /x\.id === res\.data\.id \? res\.data : x/);
   assert.match(lib, /res\.error\.code === "CONFLICT"/);
-  // Rust guard + plumbing.
+  // P0: preview inert, finally clears busy/confirm, Escape inspector.
+  assert.match(lib, /if \(isDesignPreview\) \{/);
+  assert.match(lib, /disabled=\{!canManage \|\| busy \|\| isDesignPreview\}/);
+  assert.match(lib, /\} finally \{\s+setBusy\(false\);\s+setConfirm\(null\);/);
+  assert.match(lib, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  // Rust guard + plumbing: expectedVersion checked inside
+  // set_definition_enabled's transaction, not before it.
   const rust = read("rust/src/workflow.rs");
-  assert.match(rust, /p_opt_i64\(params, "expectedVersion"\)/);
+  const setter = rust.slice(rust.indexOf("fn set_definition_enabled"), rust.indexOf("pub fn enable_definition"));
+  assert.match(setter, /p_opt_i64\(params, "expectedVersion"\)/);
+  assert.ok(setter.indexOf("in_tx") < setter.indexOf("expected != current.version"), "guard inside tx");
+  assert.match(setter, /version = \(SELECT MAX\(version\)/);
   assert.match(rust, /ApiError::conflict/);
   assert.match(read("src/shared/ipc.ts"), /expectedVersion\?: number/);
   assert.match(read("src/renderer/lib/api.ts"), /enableWorkflowDefinition\(id: string, expectedVersion\?: number\)/);

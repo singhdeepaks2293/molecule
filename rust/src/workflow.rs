@@ -10857,17 +10857,32 @@ fn set_definition_enabled(
 ) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, method, Some(PERM_WORKFLOW_MANAGE))?;
     let id = p_str(params, "id")?.to_string();
-    let current = load_definition_latest(&engine.conn, &id)?;
+    // #40 P0: the expectedVersion guard lives HERE, inside the same
+    // transaction as the UPDATE — checking before the transaction
+    // (or in update_definition) lets a newer version land between
+    // the check and the write, enabling a version never reviewed.
+    let expected = p_opt_i64(params, "expectedVersion");
     let event_type = if enabled {
         "molecule.workflow.enabled"
     } else {
         "molecule.workflow.disabled"
     };
-    crate::itsm::in_tx(engine, |engine| {
+    let updated = crate::itsm::in_tx(engine, |engine| {
+        let current = load_definition_latest(&engine.conn, &id)?;
+        if let Some(expected) = expected {
+            if expected != current.version {
+                return Err(ApiError::conflict(format!(
+                    "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before changing its state",
+                    current.version
+                )));
+            }
+        }
+        // Pin to the reviewed version AND require it still be the
+        // latest, atomically in the UPDATE itself.
         let changed = engine
             .conn
             .execute(
-                "UPDATE workflow_definitions SET enabled = ?1 WHERE id = ?2 AND version = ?3",
+                "UPDATE workflow_definitions SET enabled = ?1 WHERE id = ?2 AND version = ?3 AND version = (SELECT MAX(version) FROM workflow_definitions WHERE id = ?2)",
                 params![if enabled { 1 } else { 0 }, id, current.version],
             )
             .map_err(ApiError::from)?;
@@ -10883,10 +10898,10 @@ fn set_definition_enabled(
             &ctx,
             json!({"definitionId": id, "definitionVersion": current.version}),
         )?;
-        Ok(())
+        load_definition_version(&engine.conn, &id, current.version)
     })?;
     let _ = engine.audit(&ctx.username, method, &id, "success", "");
-    Ok(definition_json(&load_definition_latest(&engine.conn, &id)?))
+    Ok(definition_json(&updated))
 }
 
 pub fn enable_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError> {

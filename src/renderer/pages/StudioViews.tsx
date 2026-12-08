@@ -357,28 +357,51 @@ function StudioLibrary({
   // Confirm first, never optimistic: state changes only from the
   // engine's returned definition, pinned to the reviewed version
   // (expectedVersion — the engine refuses if a newer version landed).
+  // Escape closes the inspector (dialog Escape wins first — while
+  // the confirm dialog is open this handler stands down).
+  useEffect(() => {
+    if (!inspectorShown || confirm) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown, confirm]);
+
   const applyToggle = async () => {
-    if (!confirm) return;
+    if (!confirm || busy) return;
+    // Design preview is inert: never mutate, never fake success.
+    if (isDesignPreview) {
+      setConfirm(null);
+      setActionError("Design preview — enable/disable is disabled; nothing was changed.");
+      return;
+    }
     const d = confirm;
     setBusy(true);
     setActionError(null);
     setNotice(null);
-    const res = d.enabled
-      ? await getApi().disableWorkflowDefinition(d.id, d.version)
-      : await getApi().enableWorkflowDefinition(d.id, d.version);
-    setBusy(false);
-    setConfirm(null);
-    if (!res.ok) {
-      setActionError(res.error.message);
-      if (res.error.code === "CONFLICT") void reload();
-      return;
+    try {
+      const res = d.enabled
+        ? await getApi().disableWorkflowDefinition(d.id, d.version)
+        : await getApi().enableWorkflowDefinition(d.id, d.version);
+      if (!res.ok) {
+        setActionError(res.error.message);
+        if (res.error.code === "CONFLICT") void reload();
+        return;
+      }
+      setData((prev) =>
+        prev
+          ? { ...prev, definitions: prev.definitions.map((x) => (x.id === res.data.id ? res.data : x)) }
+          : prev,
+      );
+      setNotice(`${res.data.name} v${res.data.version} is now ${res.data.enabled ? "enabled — its trigger can start it" : "disabled — it will not start"}.`);
+    } catch (e) {
+      // A thrown bridge error must not strand busy/confirm state.
+      setActionError(e instanceof Error ? e.message : "Enable/disable failed — state unchanged.");
+    } finally {
+      setBusy(false);
+      setConfirm(null);
     }
-    setData((prev) =>
-      prev
-        ? { ...prev, definitions: prev.definitions.map((x) => (x.id === res.data.id ? res.data : x)) }
-        : prev,
-    );
-    setNotice(`${res.data.name} v${res.data.version} is now ${res.data.enabled ? "enabled — its trigger can start it" : "disabled — it will not start"}.`);
   };
 
   return (
@@ -430,6 +453,9 @@ function StudioLibrary({
       {notice ? <p className="studio-library-notice" role="status">{notice}</p> : null}
       {!canManage ? (
         <p className="studio-sub">Read-only: enable/disable needs workflow:manage (Admin).</p>
+      ) : null}
+      {isDesignPreview ? (
+        <p className="studio-sub">Design preview: enable/disable is disabled — nothing here mutates the engine.</p>
       ) : null}
 
       <div className={`studio-library-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
@@ -518,7 +544,8 @@ function StudioLibrary({
                       onClick={() => navigate(`/app/studio/versions?definition=${encodeURIComponent(selected.id)}`)}>
                       Versions
                     </Button>
-                    <Button variant="ghost" disabled={!canManage || busy}
+                    <Button variant="ghost" disabled={!canManage || busy || isDesignPreview}
+                      title={isDesignPreview ? "Design preview — mutations are disabled" : undefined}
                       onClick={() => setConfirm(selected)}>
                       {selected.enabled ? "Disable…" : "Enable…"}
                     </Button>
