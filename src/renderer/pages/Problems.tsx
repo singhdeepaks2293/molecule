@@ -39,6 +39,13 @@ import {
   type ProblemLifecycleState,
 } from "../lib/itsmStep4";
 import { step4Problems } from "../lib/step4Api";
+import {
+  ProblemsSecondary,
+  ProblemsStaleBanner,
+  ProblemsWorkspace,
+  safeProblemError,
+  useProblemsLoad,
+} from "./ProblemsWorkspace";
 
 function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
@@ -56,7 +63,7 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
     case "cancelled":
       return "muted";
     default:
-      return "muted";
+      return "warning"; // unknown state stays visibly unknown
   }
 }
 
@@ -193,22 +200,30 @@ export function ProblemsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [prefill, setPrefill] = useState<ReturnType<typeof takePendingProblemPrefill>>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const loadGuard = useProblemsLoad();
+  const [loadedOnce, setLoadedOnce] = useState(isDesignPreview);
 
   const canRead = isDesignPreview || hasPermission(PERM_PROBLEM_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_PROBLEM_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Problems.list();
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.rows);
+    setLoadedOnce(true);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -283,7 +298,7 @@ export function ProblemsPage() {
       impactAssessment: values.impactAssessment.trim() || undefined,
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeProblemError(res.error));
       return;
     }
     notify("success", `Problem ${res.data.number} created.`);
@@ -357,6 +372,22 @@ export function ProblemsPage() {
       render: (r) => r.ownerId ?? r.assignmentGroup ?? "Unassigned",
     },
     {
+      key: "linked",
+      header: "Linked incidents",
+      sortable: true,
+      sortValue: (r) => r.linkedIncidents.length,
+      hideable: true,
+      render: (r) => r.linkedIncidents.length,
+    },
+    {
+      key: "created",
+      header: "Created",
+      sortable: true,
+      sortValue: (r) => r.createdAt,
+      hideable: true,
+      render: (r) => formatDateTime(r.createdAt),
+    },
+    {
       key: "updated",
       header: "Updated",
       sortable: true,
@@ -368,11 +399,15 @@ export function ProblemsPage() {
 
 
   return (
-    <div>
+    <ProblemsWorkspace view="ledger">
       <PageHeader drawingNo="MOL-PR-001"
         title="Problems"
         description="Underlying causes of one or more incidents. A problem stops incidents recurring — it is not an incident, and resolving it never auto-closes its incidents."
         actions={
+          <>
+          <Button variant="secondary" loading={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -381,8 +416,17 @@ export function ProblemsPage() {
           >
             New problem
           </Button>
+          </>
         }
       />
+      <ProblemsStaleBanner staleSince={loadGuard.staleSince} />
+      <ProblemsSecondary title="Ledger scope — loaded rows only, total unknown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loadedOnce
+            ? `${rows.length} problem${rows.length === 1 ? "" : "s"} loaded (the engine returns at most 200 and reports no global total, so the total is unknown; search, filters and sorting cover loaded rows only).`
+            : "Problem total unknown until the ledger loads."}
+        </p>
+      </ProblemsSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -394,7 +438,7 @@ export function ProblemsPage() {
           description="Your account does not have the itsm.problem:read permission."
           details="Missing permission: itsm.problem:read"
         />
-      ) : loading ? (
+      ) : loading && !loadedOnce ? (
         <>
           <LoadingState label="Loading problems…" />
           <Skeleton lines={4} label="Loading problems" />
@@ -409,9 +453,8 @@ export function ProblemsPage() {
           description={
             error.code === "PERMISSION_DENIED"
               ? "Your account does not have the itsm.problem:read permission."
-              : error.message
+              : safeProblemError(error)
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -465,6 +508,6 @@ export function ProblemsPage() {
           />
         </Dialog>
       ) : null}
-    </div>
+    </ProblemsWorkspace>
   );
 }

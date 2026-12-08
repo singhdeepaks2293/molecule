@@ -3302,3 +3302,11 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped .itsm-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
 @media (max-width:768px){.itsm--scoped .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped .itsm-fold>summary::before{transition:none}}
+
+/* #53 ITSM Problems workspace: reuses the #52 .itsm--scoped
+   subtab/fold/focus selectors above (root also on Problems list
+   + detail, modifier .itsm--problems); ledger, problem, lifecycle
+   actions and errors never collapsed. */
+.itsm--scoped.itsm--problems .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--problems .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--problems .itsm-fold>summary::before{transition:none}}

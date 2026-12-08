@@ -284,7 +284,7 @@ export function problemResolutionCodeLabel(c: ProblemResolutionCode | string | n
   }
 }
 
-export function problemStateLabel(s: ProblemLifecycleState): string {
+export function problemStateLabel(s: ProblemLifecycleState | string): string {
   switch (s) {
     case "new":
       return "New";
@@ -302,6 +302,8 @@ export function problemStateLabel(s: ProblemLifecycleState): string {
       return "Closed";
     case "cancelled":
       return "Cancelled";
+    default:
+      return "Unknown state";
   }
 }
 
@@ -324,7 +326,7 @@ export function problemCauseLabel(c: ProblemCauseCategory | string | null | unde
     case "unknown":
       return "Unknown";
     default:
-      return c ?? "Not recorded";
+      return c ? "Unknown cause" : "Not recorded";
   }
 }
 

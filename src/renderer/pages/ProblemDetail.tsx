@@ -53,6 +53,13 @@ import {
 } from "../lib/itsmStep4";
 import { step4Problems } from "../lib/step4Api";
 import { PERM_CHANGE_WRITE, setPendingChangePrefill } from "../lib/itsm";
+import {
+  ProblemsSecondary,
+  ProblemsStaleBanner,
+  ProblemsWorkspace,
+  safeProblemError,
+  useProblemsLoad,
+} from "./ProblemsWorkspace";
 
 function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
@@ -70,7 +77,7 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
     case "cancelled":
       return "muted";
     default:
-      return "muted";
+      return "warning"; // unknown state stays visibly unknown
   }
 }
 
@@ -562,6 +569,8 @@ export function ProblemDetailPage({ number }: { number: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState("overview");
+  const loadGuard = useProblemsLoad();
+  const [unavailable, setUnavailable] = useState<string[]>([]);
 
   const canRead = isDesignPreview || hasPermission(PERM_PROBLEM_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_PROBLEM_WRITE);
@@ -569,14 +578,19 @@ export function ProblemDetailPage({ number }: { number: string }) {
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Problems.get(number);
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps the last-good problem labelled stale;
+      // first-load failure is unavailable, never an empty record.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
+    const missing: string[] = [];
     setProblem(res.data);
     /* Action items, evidence and linked incidents are EMBEDDED in
      *  the problem record — no separate list calls exist. */
@@ -584,13 +598,17 @@ export function ProblemDetailPage({ number }: { number: string }) {
     setEvidence(res.data.evidence);
     const actRes = await step4Problems.listActivities({ number });
     if (actRes.ok) setActivities(actRes.data);
+    else missing.push("activity timeline");
     /* Only the fix change id needs a number lookup (the linked
      *  incidents already carry their numbers). */
     if (res.data.fixChangeId) {
       const r = await getApi().getChange(res.data.fixChangeId);
       if (r.ok) setChangeNumbers({ [res.data.fixChangeId]: r.data.number });
+      else missing.push("fix change");
     }
+    setUnavailable(missing);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   useEffect(() => {
@@ -618,7 +636,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeProblemError(res.error));
       }
       return false;
     }
@@ -674,20 +692,20 @@ export function ProblemDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <ProblemsWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Problem ${number}`} description="Problem detail." />
         <ErrorState
           title="You don't have permission to view problems"
           description="Your account does not have the itsm.problem:read permission."
           details="Missing permission: itsm.problem:read"
         />
-      </div>
+      </ProblemsWorkspace>
     );
   }
 
-  if (loading || !problem) {
+  if ((loading && !problem) || !problem) {
     return (
-      <div>
+      <ProblemsWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Problem ${number}`} description="Loading problem detail…" />
         {loading ? (
           <>
@@ -701,19 +719,18 @@ export function ProblemDetailPage({ number }: { number: string }) {
                 ? "You don't have permission to view problems"
                 : "Could not load problem"
             }
-            description={error?.message ?? "The problem could not be loaded."}
-            details={error?.message}
+            description={safeProblemError(error)}
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </ProblemsWorkspace>
     );
   }
 
   const state = problem.lifecycleState;
 
   return (
-    <div>
+    <ProblemsWorkspace view="detail">
       <PageHeader drawingNo={number}
         title={`Problem ${number}`}
         description={problem.title}
@@ -729,6 +746,13 @@ export function ProblemDetailPage({ number }: { number: string }) {
         </p>
       ) : null}
 
+      <ProblemsStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailable.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections are not empty — they could not be loaded.
+        </p>
+      ) : null}
       <Card title="Lifecycle actions">
         {!canWrite ? (
           <p className="form-note">
@@ -847,7 +871,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
                   version: problem.version,
                 });
                 if (!res.ok) {
-                  notify("error", res.error.message);
+                  notify("error", safeProblemError(res.error));
                   return;
                 }
                 notify("success", `Knowledge draft ${res.data.number} created.`);
@@ -1109,7 +1133,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
               </ul>
             )}
           </Card>
-          <Card title="Configuration items">
+          <ProblemsSecondary title="Configuration items">
             {problem.configurationItemIds.length === 0 ? (
               <p className="form-note">No CIs linked to this problem.</p>
             ) : (
@@ -1123,7 +1147,7 @@ export function ProblemDetailPage({ number }: { number: string }) {
                 ))}
               </ul>
             )}
-          </Card>
+          </ProblemsSecondary>
         </div>
       ) : null}
 
@@ -1392,6 +1416,6 @@ export function ProblemDetailPage({ number }: { number: string }) {
           />
         </Dialog>
       ) : null}
-    </div>
+    </ProblemsWorkspace>
   );
 }

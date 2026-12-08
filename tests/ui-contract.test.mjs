@@ -1086,3 +1086,41 @@ test("itsm incidents #52 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped \.itsm-subtab\{min-height:40px/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm problems #53 workspace contract", () => {
+  const shell = read("src/renderer/pages/ProblemsWorkspace.tsx");
+  const list = read("src/renderer/pages/Problems.tsx");
+  const detail = read("src/renderer/pages/ProblemDetail.tsx");
+  const lib = read("src/renderer/lib/itsmStep4.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--problems/);
+  assert.match(shell, /molecule\.itsm\.problems\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.problems\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /no priority and no SLA/);
+  assert.match(list, /<ProblemsWorkspace view="ledger">/);
+  assert.match(detail, /<ProblemsWorkspace view="detail">/);
+  // Ledger honesty: cap disclosed, total unknown, loaded-rows scope.
+  assert.match(list, /at most 200 and reports no global total, so the total is unknown/);
+  assert.match(list, /search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Problem total unknown until the ledger loads/);
+  assert.match(list, /<ProblemsSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown state"/);
+  assert.match(lib, /return c \? "Unknown cause" : "Not recorded"/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useProblemsLoad\(\)/);
+    assert.match(src, /ProblemsStaleBanner/);
+    assert.match(src, /safeProblemError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /sections are not empty/);
+  assert.ok(detail.includes('<ProblemsSecondary title="Configuration items">'));
+  const tail = css.slice(css.indexOf("#53 ITSM Problems"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--problems/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
