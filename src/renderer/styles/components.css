@@ -3255,3 +3255,30 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .observability--scoped .observability-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
 @media (max-width:768px){.observability--scoped .observability-subtab{flex:1 1 auto}}
 @media (prefers-reduced-motion:reduce){.observability--scoped .observability-fold>summary::before{transition:none}}
+
+/* #51 Inventory records workspace: scoped subtabs/folds/focus/layout.
+   Every selector under .inventory--scoped (root only on Inventory);
+   the records ledger and inspector are never collapsed by Focus. */
+.inventory--scoped .inventory-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.inventory--scoped .inventory-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.inventory--scoped .inventory-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.inventory--scoped .inventory-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.inventory--scoped .inventory-subtabs-spacer{flex:1}
+.inventory--scoped .inventory-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.inventory--scoped .inventory-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.inventory--scoped .inventory-fold>summary::-webkit-details-marker{display:none}
+.inventory--scoped .inventory-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.inventory--scoped .inventory-fold[open]>summary::before{transform:rotate(90deg)}
+.inventory--scoped .inventory-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.inventory--scoped .inventory-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.inventory--scoped .inventory-guide-body p{margin:0 0 var(--space-2)}
+.inventory--scoped .inventory-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+.inventory--scoped .inventory-layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:var(--space-4);align-items:start}
+.inventory--scoped .inventory-toolbar{display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap}
+.inventory--scoped .inventory-table{width:100%;border-collapse:collapse}
+.inventory--scoped .inventory-table th,.inventory--scoped .inventory-table td{text-align:left;padding:var(--space-2);border-bottom:1px solid var(--frame-border);vertical-align:middle}
+.inventory--scoped .inventory-table tr[aria-selected="true"] td{background:var(--surface-muted,var(--surface-gradient))}
+.inventory--scoped .inventory-json{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}
+@media (max-width:1100px){.inventory--scoped .inventory-layout{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:768px){.inventory--scoped .inventory-subtab{flex:1 1 auto}.inventory--scoped .inventory-table{display:block;overflow-x:auto}}
+@media (prefers-reduced-motion:reduce){.inventory--scoped .inventory-fold>summary::before{transition:none}}

@@ -1,117 +1,250 @@
-import { useCallback, useEffect, useState } from "react";
-import { Badge, Button, Card, PageHeader, TextField, Textarea } from "../components/primitives";
-import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, Card, PageHeader, SearchField, TextField, Textarea } from "../components/primitives";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission } from "../lib/api";
 import { useToast } from "../lib/toast";
 import type { InventoryItem } from "../../shared/ipc";
+import { InventorySecondary, InventoryWorkspace } from "./InventoryWorkspace";
 
-/** #30 Inventory: declared editable, observed readonly (observe only). */
+/** Safe error copy: stable category only, never raw engine messages. */
+function safeInventoryError(code?: string): string {
+  if (code === "PERMISSION_DENIED" || code === "FORBIDDEN") return "Permission denied by the engine.";
+  if (code === "CONFLICT") return "The record changed or is in use; reload and try again.";
+  if (code === "NOT_FOUND") return "The record no longer exists; reload the list.";
+  if (code === "VALIDATION" || code === "INVALID_ARGUMENT") return "The engine rejected the values; check the fields and JSON.";
+  return "The engine could not complete the request.";
+}
+
+const PAGE_SIZE = 50;
+
+/**
+ * #51 Inventory Records: ledger + inspector over generic records.
+ * Declared editable, observed read-only (observe only), cursor
+ * pagination (loaded count, never a claimed total), stale-labelled
+ * reload failure, confirm-gated delete, no raw errors/JSON dumps
+ * in the ledger.
+ */
 export function InventoryPage() {
   const toast = useToast();
   const canWrite = hasPermission("itsm.cmdb:write");
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  const [staleSince, setStaleSince] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
   const [kind, setKind] = useState("device");
   const [name, setName] = useState("");
   const [site, setSite] = useState("");
-  const [declared, setDeclared] = useState("{}");
+  const [createDeclared, setCreateDeclared] = useState("{}");
   const [selected, setSelected] = useState<InventoryItem | null>(null);
+  const [editDeclared, setEditDeclared] = useState("{}");
   const [observedText, setObservedText] = useState("{}");
+  const [pendingDelete, setPendingDelete] = useState<InventoryItem | null>(null);
+  const [busy, setBusy] = useState(false);
+  const loadedAt = useRef<string | null>(null);
+  const seq = useRef(0);
 
   const load = useCallback(async (cursor?: string) => {
-    setLoading(true);
-    const res = await getApi().listInventory(50, cursor);
-    setLoading(false);
-    if (!res.ok) { setError(res.error.message); return; }
-    setError("");
-    setItems((prev) => (cursor ? [...prev, ...res.data.items] : res.data.items));
+    const ticket = ++seq.current;
+    if (cursor) setLoadingMore(true); else setLoading(true);
+    const res = await getApi().listInventory(PAGE_SIZE, cursor);
+    if (ticket !== seq.current) return;
+    setLoading(false); setLoadingMore(false);
+    if (!res.ok) {
+      if (loadedAt.current && !cursor) {
+        // Keep last rows, labelled stale — never present as current.
+        setStaleSince(loadedAt.current);
+        setError("");
+      } else if (!cursor) {
+        setError(safeInventoryError(res.error.code));
+      } else {
+        toast.error(`Could not load more records. ${safeInventoryError(res.error.code)}`);
+      }
+      return;
+    }
+    loadedAt.current = new Date().toLocaleString();
+    setStaleSince(null); setError("");
+    setItems((prev) => {
+      if (!cursor) return res.data.items;
+      const seen = new Set(prev.map((i) => i.id));
+      return [...prev, ...res.data.items.filter((i) => !seen.has(i.id))];
+    });
     setNextCursor(res.data.nextCursor);
-  }, []);
+  }, [toast]);
   useEffect(() => { void load(); }, [load]);
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((i) => [i.name, i.kind, i.site ?? ""].some((v) => v.toLowerCase().includes(q)));
+  }, [items, query]);
 
   const parse = (label: string, text: string) => {
     const v = JSON.parse(text || "{}");
     if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${label} must be a JSON object`);
     return v as Record<string, unknown>;
   };
+  const reconcile = (updated: InventoryItem) => {
+    setSelected(updated);
+    setEditDeclared(JSON.stringify(updated.declared, null, 2));
+    setObservedText(JSON.stringify(updated.observed, null, 2));
+    setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+  };
   const create = async () => {
+    if (busy) return; setBusy(true);
     try {
-      const res = await getApi().createInventory({ kind, name, site: site || undefined, declared: parse("Declared", declared) });
-      if (!res.ok) throw new Error(res.error.message);
-      toast.success(`Inventory item ${res.data.name} created`);
-      setName(""); void load();
+      const res = await getApi().createInventory({ kind: kind.trim(), name: name.trim(), site: site.trim() || undefined, declared: parse("Declared", createDeclared) });
+      if (!res.ok) throw new Error(safeInventoryError(res.error.code));
+      toast.success(`Inventory record ${res.data.name} created`);
+      setName(""); setSite(""); setCreateDeclared("{}");
+      await load();
     } catch (e) { toast.error(e instanceof Error ? e.message : "Create failed"); }
+    finally { setBusy(false); }
   };
   const saveDeclared = async () => {
-    if (!selected) return;
+    if (!selected || busy) return; setBusy(true);
     try {
-      const res = await getApi().updateInventory({ id: selected.id, kind: selected.kind, name: selected.name, site: selected.site ?? undefined, declared: parse("Declared", declared) });
-      if (!res.ok) throw new Error(res.error.message);
-      setSelected(res.data); toast.success("Declared state saved"); void load();
+      const res = await getApi().updateInventory({ id: selected.id, kind: selected.kind, name: selected.name, site: selected.site ?? undefined, declared: parse("Declared", editDeclared) });
+      if (!res.ok) throw new Error(safeInventoryError(res.error.code));
+      reconcile(res.data); toast.success("Declared state saved");
     } catch (e) { toast.error(e instanceof Error ? e.message : "Save failed"); }
+    finally { setBusy(false); }
   };
   const observe = async () => {
-    if (!selected) return;
+    if (!selected || busy) return; setBusy(true);
     try {
       const res = await getApi().observeInventory({ id: selected.id, observed: parse("Observed", observedText) });
-      if (!res.ok) throw new Error(res.error.message);
-      setSelected(res.data); toast.success("Observation recorded"); void load();
+      if (!res.ok) throw new Error(safeInventoryError(res.error.code));
+      reconcile(res.data); toast.success("Observation recorded; observed state replaced");
     } catch (e) { toast.error(e instanceof Error ? e.message : "Observe failed"); }
+    finally { setBusy(false); }
   };
-  const remove = async (item: InventoryItem) => {
+  const remove = async () => {
+    if (!pendingDelete || busy) return; setBusy(true);
+    const item = pendingDelete;
     const res = await getApi().deleteInventory(item.id);
-    if (!res.ok) { toast.error(res.error.message); return; }
+    setBusy(false); setPendingDelete(null);
+    if (!res.ok) { toast.error(safeInventoryError(res.error.code)); return; }
     if (selected?.id === item.id) setSelected(null);
-    toast.success(`Deleted ${item.name}`); void load();
+    setItems((prev) => prev.filter((i) => i.id !== item.id));
+    toast.success(`Deleted ${item.name}`);
   };
   const pick = (item: InventoryItem) => {
     setSelected(item);
-    setDeclared(JSON.stringify(item.declared, null, 2));
+    setEditDeclared(JSON.stringify(item.declared, null, 2));
     setObservedText(JSON.stringify(item.observed, null, 2));
   };
 
   return (
-    <div>
-      <PageHeader title="Inventory" description="Declared state is editable; observed state is written only by observation and shown readonly." />
+    <InventoryWorkspace>
+      <PageHeader title="Inventory" description="Generic records: declared state editable, observed state read-only. Typed devices, interfaces, sites and racks are not modelled yet." />
+      {staleSince ? (
+        <p className="form-note" role="alert">
+          Stale data — the last successful load was {staleSince} and the latest refresh
+          failed. Records below may no longer be current.
+        </p>
+      ) : null}
       {error ? <ErrorState title="Inventory unavailable" description={error} /> : null}
+      {!canWrite ? <p className="form-note">Read-only: itsm.cmdb:write permission is required to create, edit declared state, record observations, or delete.</p> : null}
+
       {canWrite ? (
-        <Card>
-          <h3>New item</h3>
+        <InventorySecondary title="New record" defaultOpen={false}>
           <TextField label="Kind" value={kind} onChange={(e: any) => setKind(e.target.value)} />
           <TextField label="Name" value={name} onChange={(e: any) => setName(e.target.value)} />
-          <TextField label="Site (optional)" value={site} onChange={(e: any) => setSite(e.target.value)} />
-          <Textarea id="inv-declared" label="Declared (JSON, editable)" value={declared} onChange={(e: any) => setDeclared(e.target.value)} />
-          <Button onClick={() => void create()} disabled={!name.trim() || !kind.trim()}>Create</Button>
-          {selected ? <Button onClick={() => void saveDeclared()}>Save declared for {selected.name}</Button> : null}
-        </Card>
-      ) : <p>Read-only: itsm.cmdb:write permission required to create or observe.</p>}
-      {loading && items.length === 0 ? <LoadingState /> : items.length === 0 && !error ? (
-        <EmptyState title="No inventory items" description="Create the first item above." />
-      ) : (
-        <div>
-          {items.map((item) => (
-            <Card key={item.id}>
-              <strong>{item.name}</strong> <Badge tone="info">{item.kind}</Badge>
-              {item.site ? <span> · {item.site}</span> : null}
-              <div>Declared: <code>{JSON.stringify(item.declared)}</code></div>
-              <div>Observed (readonly): <code>{JSON.stringify(item.observed)}</code></div>
-              <div>Updated {item.updatedAt}</div>
-              <Button onClick={() => pick(item)}>Select</Button>
-              {canWrite ? <Button onClick={() => void remove(item)}>Delete</Button> : null}
-            </Card>
-          ))}
-          {nextCursor ? <Button onClick={() => void load(nextCursor)}>Load more</Button> : null}
-        </div>
-      )}
-      {selected && canWrite ? (
-        <Card>
-          <h3>Observe {selected.name}</h3>
-          <Textarea id="inv-observed" label="Observed (JSON, via inventory.observe)" value={observedText} onChange={(e: any) => setObservedText(e.target.value)} />
-          <Button onClick={() => void observe()}>Record observation</Button>
-        </Card>
+          <TextField label="Site label (optional, plain text)" value={site} onChange={(e: any) => setSite(e.target.value)} />
+          <Textarea id="inv-create-declared" label="Declared (JSON object, editable)" value={createDeclared} onChange={(e: any) => setCreateDeclared(e.target.value)} />
+          <Button onClick={() => void create()} disabled={busy || !name.trim() || !kind.trim()}>Create record</Button>
+        </InventorySecondary>
       ) : null}
-    </div>
+
+      <div className="inventory-layout">
+        <section className="inventory-ledger" aria-label="Inventory records">
+          <div className="inventory-toolbar">
+            <SearchField id="inv-search" label="Search loaded records" value={query} onChange={setQuery} placeholder="Name, kind or site label" />
+            <Button onClick={() => void load()} disabled={loading}>Refresh</Button>
+          </div>
+          <p className="form-note">
+            {loading && items.length === 0
+              ? "Loading records…"
+              : `${visible.length} of ${items.length} loaded record${items.length === 1 ? "" : "s"} shown${query.trim() ? " (search covers loaded records only)" : ""}.`}
+          </p>
+          {loading && items.length === 0 ? <LoadingState /> : items.length === 0 && !error ? (
+            <EmptyState title="No inventory records" description="A successful load returned none. Create the first record above." />
+          ) : visible.length === 0 ? (
+            <EmptyState title="No loaded records match" description="Search covers loaded records only; load more or clear the search." />
+          ) : (
+            <table className="inventory-table">
+              <thead><tr><th>Name</th><th>Kind</th><th>Site label</th><th>Updated</th><th><span className="visually-hidden">Actions</span></th></tr></thead>
+              <tbody>
+                {visible.map((item) => (
+                  <tr key={item.id} aria-selected={selected?.id === item.id}>
+                    <td><strong>{item.name}</strong></td>
+                    <td><Badge tone="info">{item.kind}</Badge></td>
+                    <td>{item.site ?? "Not recorded"}</td>
+                    <td>{item.updatedAt}</td>
+                    <td>
+                      <Button onClick={() => pick(item)}>Inspect</Button>{" "}
+                      {canWrite ? <Button onClick={() => setPendingDelete(item)} disabled={busy}>Delete</Button> : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {nextCursor ? (
+            <Button onClick={() => void load(nextCursor)} disabled={loadingMore}>
+              {loadingMore ? "Loading more…" : `Load next ${PAGE_SIZE} records`}
+            </Button>
+          ) : items.length > 0 && !error ? (
+            <p className="form-note">End of records — the engine returned no further cursor.</p>
+          ) : null}
+        </section>
+
+        <aside className="inventory-inspector" aria-label="Record inspector">
+          {selected ? (
+            <Card>
+              <h3>{selected.name}</h3>
+              <p className="form-note">
+                {selected.kind}{selected.site ? ` · site label ${selected.site}` : " · no site label"} ·
+                created {selected.createdAt} · updated {selected.updatedAt} (covers declared
+                edits and observations; not a last-observed time)
+              </p>
+              <h4>Declared (editable)</h4>
+              {canWrite ? (
+                <>
+                  <Textarea id="inv-edit-declared" label="Declared (JSON object)" value={editDeclared} onChange={(e: any) => setEditDeclared(e.target.value)} />
+                  <Button onClick={() => void saveDeclared()} disabled={busy}>Save declared</Button>
+                </>
+              ) : (
+                <pre className="inventory-json">{JSON.stringify(selected.declared, null, 2)}</pre>
+              )}
+              <h4>Observed (read-only)</h4>
+              <pre className="inventory-json" aria-readonly="true">{JSON.stringify(selected.observed, null, 2)}</pre>
+              {canWrite ? (
+                <InventorySecondary title="Record observation (replaces observed state)" defaultOpen={false}>
+                  <p className="form-note">Recording an observation replaces the observed projection above; there is no observation history yet. Declared state is untouched.</p>
+                  <Textarea id="inv-observed" label="Observed (JSON object, via inventory.observe)" value={observedText} onChange={(e: any) => setObservedText(e.target.value)} />
+                  <Button onClick={() => void observe()} disabled={busy}>Record observation</Button>
+                </InventorySecondary>
+              ) : null}
+              <Button onClick={() => setSelected(null)}>Close inspector</Button>
+            </Card>
+          ) : (
+            <Card><p className="form-note">Select Inspect on a record to see declared (editable) and observed (read-only) state.</p></Card>
+          )}
+        </aside>
+      </div>
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={pendingDelete ? `Delete ${pendingDelete.name}?` : "Delete record?"}
+        description="This permanently deletes the inventory record, including its declared and observed state."
+        confirmLabel="Delete record"
+        onConfirm={() => void remove()}
+        onCancel={() => setPendingDelete(null)}
+      />
+    </InventoryWorkspace>
   );
 }

@@ -973,3 +973,46 @@ test("observability P0: stale, severity vocab, audit chain fields", () => {
   assert.match(handlers, /sanitize_service_config/);
   assert.match(handlers, /check \+ delete \+ event in ONE transaction/);
 });
+
+test("inventory #51 records workspace: collapsible focus scoped declared/observed cursor", () => {
+  const shell = read("src/renderer/pages/InventoryWorkspace.tsx");
+  const page = read("src/renderer/pages/Inventory.tsx");
+  assert.match(shell, /aria-label="Inventory"/);
+  assert.match(shell, />Records<\/button>/);
+  assert.match(shell, /inventory-workspace inventory--scoped inventory--records/);
+  assert.match(shell, /molecule\.inventory\.focus\.v1/);
+  assert.match(shell, /molecule\.inventory\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && guideOpen\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  // Honest generic model: no fake typed inventory/history/site entity.
+  assert.match(shell, /no fake typed inventory/);
+  assert.match(page, /Typed devices, interfaces, sites and racks are not modelled yet/);
+  assert.match(page, /not a last-observed time/);
+  assert.match(page, /no observation history yet/);
+  // Declared editable, observed read-only, observe replaces projection.
+  assert.match(page, /Declared \(editable\)/);
+  assert.match(page, /Observed \(read-only\)/);
+  assert.match(page, /aria-readonly="true"/);
+  assert.match(page, /observeInventory/);
+  assert.match(page, /updateInventory/);
+  // Cursor pagination: loaded count, never claimed total, end state.
+  assert.match(page, /listInventory\(PAGE_SIZE, cursor\)/);
+  assert.match(page, /loaded record/);
+  assert.match(page, /search covers loaded records only/);
+  assert.match(page, /no further cursor/);
+  assert.doesNotMatch(page, /total records/i);
+  // Stale/unavailable, safe errors, confirm delete, no raw messages.
+  assert.match(page, /Stale data — the last successful load/);
+  assert.match(page, /safeInventoryError/);
+  assert.doesNotMatch(page, /res\.error\.message|details=\{error/);
+  assert.match(page, /<ConfirmDialog/);
+  assert.match(page, /<InventorySecondary title="New record"/);
+  assert.match(page, /Record observation \(replaces observed state\)/);
+  // CSS scoped: no unscoped .inventory selectors in the #51 tail.
+  const tail = css.slice(css.indexOf("#51 Inventory"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.inventory(?!-)/m);
+  assert.match(tail, /\.inventory--scoped \.inventory-fold>summary\{[^}]*min-height:44px/);
+  assert.match(tail, /\.inventory--scoped \.inventory-subtab\{min-height:40px/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
