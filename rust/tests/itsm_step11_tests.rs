@@ -1215,3 +1215,29 @@ fn reconcile_repairs_missing_and_orphaned_docs() {
         "orphan not removed: {ids:?}"
     );
 }
+
+// #79 follow-up: status with ES configured-but-down (unroutable, so
+// connects time out rather than refuse) and pending events must
+// return promptly — no per-document network timeouts, no ES drain
+// on the poll path, mirror attempts short-timeout + circuit breaker.
+#[test]
+fn status_bounded_with_es_configured_down_and_pending_events() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    let (secret_id, _value) = es_secret(&mut rpc, &admin);
+    let cfg = rpc.ok(
+        "search.elasticsearch.configure",
+        json!({"sessionId": admin, "model": "a", "baseUrl": "https://10.255.255.1:9200", "apiKeySecretId": secret_id}),
+    );
+    assert_eq!(cfg["enabled"], true);
+    for n in 0..30 {
+        make_incident(&mut rpc, &op, &format!("ES down status probe {n}"));
+    }
+    let started = std::time::Instant::now();
+    let st = rpc.status(&admin);
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(6), "status took {elapsed:?}: {st}");
+    assert_eq!(st["elasticsearch"]["state"], "unavailable");
+    // Engine still answers immediately.
+    let _ = rpc.ok("app.ping", json!({}));
+}

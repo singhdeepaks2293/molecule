@@ -867,3 +867,42 @@ fn reindex_668_audit_docs_is_chunked_and_status_drains_lag() {
     assert!(st["counts"]["audit"].as_i64().unwrap() >= 668);
     assert_eq!(rpc.results(&op, "chunked reindex probe").len(), 1);
 }
+
+// #79 follow-up: live search.status hung the engine with 121 pending
+// events. Status is polled by the shell badge, so its drain must be
+// small in BOTH count and time; repeated polls work lag down.
+#[test]
+fn status_drain_is_bounded_with_121_pending_events() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    for n in 0..121 {
+        make_incident(&mut rpc, &op, &format!("Status drain probe {n}"));
+    }
+    {
+        let mut db = rusqlite::Connection::open(rpc.dir.join("molecule.db")).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..300 {
+            tx.execute(
+                "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, 'admin', 'test.action', ?2, '2026-12-09T00:00:00Z', 'success', '', 'x', 'y')",
+                rusqlite::params![format!("audit-drain-{n:04}"), format!("res-{n}")],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let started = std::time::Instant::now();
+    let st = rpc.status(&admin);
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "status took {elapsed:?}");
+    let lag1 = st["lag"].as_i64().unwrap();
+    assert!(lag1 > 0, "one status poll must not drain everything: {st}");
+    assert!(lag1 >= 121 - 25, "status drained too much in one poll: lag={lag1}");
+    // Engine answers other RPCs immediately after.
+    let _ = rpc.ok("app.ping", json!({}));
+    // Repeated polls drain to zero.
+    let mut lag = lag1;
+    for _ in 0..30 {
+        if lag == 0 { break; }
+        lag = rpc.status(&admin)["lag"].as_i64().unwrap();
+    }
+    assert_eq!(lag, 0);
+}

@@ -1511,7 +1511,7 @@ pub fn outbox_dispatch(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             return Err(ApiError::validation(format!("Unknown consumer: {c}")));
         }
     }
-    dispatch_events(engine, limit, only_consumer, Some(&ctx.username))
+    dispatch_events(engine, limit, only_consumer, Some(&ctx.username), None)
 }
 
 /// Internal dispatch for one consumer, without a permission check
@@ -1524,7 +1524,20 @@ pub(crate) fn dispatch_for_consumer(
     limit: i64,
     consumer: &str,
 ) -> Result<Value, ApiError> {
-    dispatch_events(engine, limit, Some(consumer.to_string()), None)
+    dispatch_events(engine, limit, Some(consumer.to_string()), None, None)
+}
+
+/// Deadline-bounded variant for search catch-up (#79): stops before
+/// starting a new event once the deadline passes, leaving the rest
+/// pending for the next call. One in-flight delivery can still take
+/// its own bounded time (e.g. an ES mirror timeout).
+pub(crate) fn dispatch_for_consumer_deadline(
+    engine: &Engine,
+    limit: i64,
+    consumer: &str,
+    deadline: std::time::Instant,
+) -> Result<Value, ApiError> {
+    dispatch_events(engine, limit, Some(consumer.to_string()), None, Some(deadline))
 }
 
 /// The dispatcher sweep itself (shared by `outbox_dispatch` and
@@ -1538,15 +1551,33 @@ fn dispatch_events(
     limit: i64,
     only_consumer: Option<String>,
     audit_actor: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Value, ApiError> {
     let now = now_str();
     let pending_ids: Vec<String> = {
-        let sql = format!(
-            "SELECT event_id FROM itsm_outbox WHERE status IN ('pending', 'failed') AND (status = 'pending' OR event_id IN (SELECT event_id FROM event_deliveries WHERE status = 'failed' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))) ORDER BY created_at ASC LIMIT {limit}"
-        );
+        // #79 follow-up: a single-consumer sweep must select events
+        // THAT consumer still owes, not the oldest pending outbox
+        // rows. Other consumers' pending deliveries keep the outbox
+        // row `pending`, so the old selection re-picked the same
+        // first `limit` events forever once their search delivery
+        // was dispatched — lag beyond one batch never drained.
+        let (sql, consumer) = match &only_consumer {
+            Some(c) => (
+                format!(
+                    "SELECT o.event_id FROM itsm_outbox o WHERE o.status IN ('pending', 'failed') AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = o.event_id AND d.consumer = ?2 AND d.status IN ('dispatched', 'dead_letter')) AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = o.event_id AND d.consumer = ?2 AND d.status = 'failed' AND d.next_attempt_at IS NOT NULL AND d.next_attempt_at > ?1) ORDER BY o.created_at ASC, o.event_id ASC LIMIT {limit}"
+                ),
+                c.clone(),
+            ),
+            None => (
+                format!(
+                    "SELECT event_id FROM itsm_outbox WHERE status IN ('pending', 'failed') AND (status = 'pending' OR event_id IN (SELECT event_id FROM event_deliveries WHERE status = 'failed' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))) ORDER BY created_at ASC, event_id ASC LIMIT {limit}"
+                ),
+                String::new(),
+            ),
+        };
         let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
         let rows = stmt
-            .query_map(params![now], |r| r.get::<_, String>(0))
+            .query_map(params![now, consumer], |r| r.get::<_, String>(0))
             .map_err(ApiError::from)?;
         let mut out = Vec::new();
         for r in rows {
@@ -1558,6 +1589,9 @@ fn dispatch_events(
     let mut dead_lettered: Vec<String> = Vec::new();
     let mut per_consumer: Map<String, Value> = Map::new();
     for event_id in &pending_ids {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
         let row = load_outbox_row(&engine.conn, event_id)?;
         ensure_deliveries(&engine.conn, event_id)?;
         let consumers: Vec<&str> = match &only_consumer {

@@ -402,6 +402,17 @@ impl EsClient {
         }))
     }
 
+    /// Shorten the global timeout (mirror path, #79: one document
+    /// must not hold the single-threaded engine for 10s x2 against a
+    /// down cluster; failures queue for the bounded drain).
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build()
+            .new_agent();
+        self
+    }
+
     /// Build a short-timeout client for probes.
     fn probe_agent() -> ureq::Agent {
         ureq::Agent::config_builder()
@@ -1336,7 +1347,7 @@ fn client_for_mirror(
 ) -> Result<Option<EsClient>, SearchIndexError> {
     let cfg = load_config(conn);
     match EsClient::from_config(engine, &cfg) {
-        Ok(c) => Ok(c),
+        Ok(c) => Ok(c.map(|client| client.with_timeout(Duration::from_secs(2)))),
         Err(e) => {
             note_probe_failure(conn, &e.message);
             Ok(None)
@@ -1351,6 +1362,15 @@ fn client_for_mirror(
 /// 10 attempts the row stays pending with the last error — visible,
 /// never dropped, repairable by reconcile/rebuild.
 pub fn drain_pending(engine: &Engine, cap: i64) -> Result<i64, SearchIndexError> {
+    drain_pending_deadline(engine, cap, None)
+}
+
+/// Deadline-bounded drain (#79): checks before each queued document.
+pub fn drain_pending_deadline(
+    engine: &Engine,
+    cap: i64,
+    deadline: Option<std::time::Instant>,
+) -> Result<i64, SearchIndexError> {
     let conn = &engine.conn;
     let rows: Vec<(String, String, String, i64)> = {
         let mut stmt = conn.prepare(
@@ -1372,6 +1392,9 @@ pub fn drain_pending(engine: &Engine, cap: i64) -> Result<i64, SearchIndexError>
         out
     };
     for (molecule_id, record_type, op, attempts) in rows {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
         // Resolve the source id for the rebuild: the FTS5 companion
         // row knows it while the record exists; for a deleted
         // record the delete op needs no rebuild.

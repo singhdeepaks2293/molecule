@@ -95,6 +95,18 @@ pub const SEARCH_BACKFILL_BATCH: i64 = 500;
 /// engine for a whole-corpus rebuild; callers repeat until the
 /// result status is no longer `running`.
 pub const SEARCH_REINDEX_CHUNK: i64 = 200;
+/// #79 follow-up: `search.status` is polled by the shell badge, so
+/// its drain is tiny in count AND time. The first status fix reused
+/// the query catch-up (200 deliveries + 200 audit + 500 backfill,
+/// each an autocommit write): with 121 pending events on a slow
+/// disk one poll indexed ~570 records, exceeded the RPC timeout,
+/// and queued polls wedged the single-threaded engine. Repeated
+/// polls now work lag down 25 events at a time within 250ms.
+pub const SEARCH_STATUS_DRAIN_CAP: i64 = 25;
+pub const SEARCH_STATUS_BUDGET_MS: u64 = 250;
+/// Query catch-up keeps its larger caps but gains a hard deadline
+/// checked between items in every phase.
+pub const SEARCH_QUERY_BUDGET_MS: u64 = 1_500;
 /// Max FTS5 candidates examined per query (corpora are small;
 /// re-fetch + revalidation runs over all of them).
 pub const MAX_CANDIDATES: i64 = 1000;
@@ -2386,11 +2398,80 @@ fn get_index_state(
 /// (bounded, [`ES_DRAIN_CAP`]) so a recovered cluster catches up
 /// on the next query. Returns the remaining FTS5 lag afterwards.
 pub fn catch_up(engine: &Engine) -> Result<i64, ApiError> {
-    crate::events::dispatch_for_consumer(engine, SEARCH_CATCHUP_CAP, CONSUMER_SEARCH_INDEXER)?;
-    sweep_audit(engine, SEARCH_AUDIT_SWEEP_CAP)?;
-    backfill_batch(engine, SEARCH_BACKFILL_BATCH)?;
-    if crate::elasticsearch::es_configured(&engine.conn) {
-        let _ = crate::elasticsearch::drain_pending(engine, crate::elasticsearch::ES_DRAIN_CAP);
+    catch_up_budget(
+        engine,
+        SEARCH_CATCHUP_CAP,
+        SEARCH_AUDIT_SWEEP_CAP,
+        SEARCH_BACKFILL_BATCH,
+        crate::elasticsearch::ES_DRAIN_CAP,
+        SEARCH_QUERY_BUDGET_MS,
+    )
+}
+
+/// Small, deadline-bounded drain for `search.status` polls (#79).
+/// No ES pending-queue drain here: status must never do network
+/// work beyond at most one short-timeout mirror attempt inside a
+/// delivery, and the circuit breaker queues the rest.
+pub fn catch_up_status(engine: &Engine) -> Result<i64, ApiError> {
+    catch_up_budget(
+        engine,
+        SEARCH_STATUS_DRAIN_CAP,
+        SEARCH_STATUS_DRAIN_CAP,
+        SEARCH_STATUS_DRAIN_CAP,
+        0,
+        SEARCH_STATUS_BUDGET_MS,
+    )
+}
+
+fn catch_up_budget(
+    engine: &Engine,
+    dispatch_cap: i64,
+    audit_cap: i64,
+    backfill_cap: i64,
+    es_drain_cap: i64,
+    budget_ms: u64,
+) -> Result<i64, ApiError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    // One transaction for the whole drain when ES is not configured
+    // (no network inside): per-document savepoints nest, and we pay
+    // one fsync instead of one per record — the slow-disk wedge.
+    let wrap_tx = !crate::elasticsearch::es_configured(&engine.conn)
+        && engine.conn.is_autocommit();
+    if wrap_tx {
+        let _ = engine.conn.execute_batch("BEGIN IMMEDIATE");
+    }
+    let result = (|| -> Result<(), ApiError> {
+        crate::events::dispatch_for_consumer_deadline(
+            engine,
+            dispatch_cap,
+            CONSUMER_SEARCH_INDEXER,
+            deadline,
+        )?;
+        if std::time::Instant::now() < deadline {
+            sweep_audit(engine, audit_cap, deadline)?;
+        }
+        if std::time::Instant::now() < deadline {
+            backfill_batch(engine, backfill_cap, deadline)?;
+        }
+        Ok(())
+    })();
+    if wrap_tx {
+        let _ = engine.conn.execute_batch(if result.is_ok() {
+            "COMMIT"
+        } else {
+            "ROLLBACK"
+        });
+    }
+    result?;
+    if es_drain_cap > 0
+        && std::time::Instant::now() < deadline
+        && crate::elasticsearch::es_configured(&engine.conn)
+    {
+        let _ = crate::elasticsearch::drain_pending_deadline(
+            engine,
+            es_drain_cap,
+            Some(deadline),
+        );
     }
     Ok(pending_search_events(&engine.conn))
 }
@@ -2398,7 +2479,7 @@ pub fn catch_up(engine: &Engine) -> Result<i64, ApiError> {
 /// Index audit rows with `rowid` greater than the last swept rowid.
 /// Audit is append-only, so a high-water mark is exact. Only
 /// action/actor/record reference are indexed (see `build_audit`).
-fn sweep_audit(engine: &Engine, cap: i64) -> Result<i64, SearchIndexError> {
+fn sweep_audit(engine: &Engine, cap: i64, deadline: std::time::Instant) -> Result<i64, SearchIndexError> {
     let conn = &engine.conn;
     let (_, last_rowid, _, _, _, _) = get_index_state(conn)?;
     let ids: Vec<(i64, String)> = {
@@ -2416,6 +2497,9 @@ fn sweep_audit(engine: &Engine, cap: i64) -> Result<i64, SearchIndexError> {
     };
     let mut last = last_rowid;
     for (rowid, id) in &ids {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         // Audit text is engine-generated (action/actor/resource);
         // redaction still runs inside build_document.
         let _ = apply_record(engine, "audit", id)?;
@@ -2460,7 +2544,7 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
 /// resumes where this one stopped. The backfill is idempotent (it
 /// re-indexes through `apply_record`, which is version-aware), so
 /// re-running it after an interruption is safe.
-fn backfill_batch(engine: &Engine, batch: i64) -> Result<i64, SearchIndexError> {
+fn backfill_batch(engine: &Engine, batch: i64, deadline: std::time::Instant) -> Result<i64, SearchIndexError> {
     let conn = &engine.conn;
     let (_, _, done, total, _, _) = get_index_state(conn)?;
     if done != 0 {
@@ -2488,6 +2572,9 @@ fn backfill_batch(engine: &Engine, batch: i64) -> Result<i64, SearchIndexError> 
     }
     let n = pending.len() as i64;
     for (record_type, source_id) in &pending {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         // A redaction failure on one backfill record must not abort
         // the whole backfill: skip it (it stays unindexed and visible
         // as drift in reconcile) and continue. The failure is
@@ -2826,7 +2913,7 @@ pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError>
     // same bounded catch-up `search.query` runs, then report the
     // remaining lag honestly. A catch-up failure must not fail the
     // status read itself; the lag number shows it.
-    let _ = catch_up(engine);
+    let _ = catch_up_status(engine);
     let counts_all = index_counts(&engine.conn);
     let mut counts = Map::new();
     for record_type in RECORD_TYPES {
