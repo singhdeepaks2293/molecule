@@ -87,6 +87,10 @@ const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    title: "Inventory",
+    items: [{ path: "/app/inventory", label: "Inventory", icon: "database", permission: "itsm.cmdb:read" }],
+  },
+  {
     title: "ITSM",
     items: [
       { path: "/app/incidents", label: "Incidents", icon: "flag" },

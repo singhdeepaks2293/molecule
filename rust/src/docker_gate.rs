@@ -1454,6 +1454,9 @@ pub fn classify_method(method: &str) -> Option<MethodClass> {
 
 /// Read-only methods allowed while gated (session touch suppressed).
 pub const READ_METHODS: &[&str] = &[
+    "inventory.list",
+    "inventory.get",
+    "inventory.validateStepIo",
     "app.ping",
     "app.getStatus",
     "health.list",
@@ -1615,6 +1618,10 @@ pub const UPDATE_METHODS: &[&str] = &[
 ];
 /// Ordinary writes: refused while gated, counted in memory, no DB audit row.
 pub const WRITE_METHODS: &[&str] = &[
+    "inventory.create",
+    "inventory.update",
+    "inventory.delete",
+    "inventory.observe",
     "auth.setupFirstAdmin",
     "auth.login",
     "auth.mfaChallenge",

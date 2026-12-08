@@ -659,6 +659,14 @@ pub const KNOWN_METHODS: &[&str] = &[
     "vault.reservation.reserve",
     "vault.config.set",
     "vault.leases.list",
+    "inventory.list",
+    "inventory.get",
+    "inventory.create",
+    "inventory.update",
+    "inventory.delete",
+    "inventory.observe",
+    "inventory.validateStepIo",
+    
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -684,6 +692,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
             }
         }
     }
+    if method.starts_with("inventory.") { return match method { "inventory.list"=>crate::inventory::list(engine,params),"inventory.get"=>crate::inventory::get_one(engine,params),"inventory.create"=>crate::inventory::create(engine,params),"inventory.update"=>crate::inventory::update(engine,params),"inventory.delete"=>crate::inventory::delete(engine,params),"inventory.observe"=>crate::inventory::observe(engine,params),"inventory.validateStepIo"=>crate::inventory::validate_step_io(engine,params),_=>Err(ApiError::validation("unknown inventory method")) }; }
     if method.starts_with("vault.") {
         return crate::vault::dispatch(engine, method, params);
     }

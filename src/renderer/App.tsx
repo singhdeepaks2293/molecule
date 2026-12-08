@@ -50,6 +50,7 @@ import { RequestDetailPage } from "./pages/RequestDetail";
 import { CatalogPage } from "./pages/Catalog";
 import { CatalogItemDetailPage } from "./pages/CatalogItemDetail";
 import { CmdbPage } from "./pages/Cmdb";
+import { InventoryPage } from "./pages/Inventory";
 import { CiDetailPage } from "./pages/CiDetail";
 import { KnowledgePage } from "./pages/Knowledge";
 import { KnowledgeDetailPage } from "./pages/KnowledgeDetail";
@@ -128,6 +129,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/requests": () => <RequestsPage />,
   "/app/catalog": () => <CatalogPage />,
   "/app/cmdb": () => <CmdbPage />,
+  "/app/inventory": () => <InventoryPage />,
   "/app/knowledge": () => <KnowledgePage />,
   "/app/sla": () => <SlaPage />,
   "/app/changes": () => <ChangesPage />,

@@ -16,6 +16,7 @@ mod engine;
 mod error;
 mod events;
 mod handlers;
+mod inventory;
 mod itsm;
 mod itsm_step10;
 mod itsm_step12;
