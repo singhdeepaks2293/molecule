@@ -499,6 +499,9 @@ export interface AaaClient {
   /** Which protocol service this client is registered with. */
   service: "tacacs" | "radius";
   enabled: boolean;
+  /** True when a shared secret is stored. The value itself is
+   *  never returned by a read — only this boolean. */
+  secretConfigured: boolean;
   createdAt: string;
   updatedAt: string;
 }

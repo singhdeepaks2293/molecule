@@ -493,6 +493,8 @@ fn tacacs_radius_config_clients_and_health_not_implemented() {
         clients[0].get("secret").is_none(),
         "list must not leak the secret"
     );
+    assert_eq!(clients[0]["secretConfigured"], true);
+    assert!(clients[0].get("secret_enc").is_none());
     let rotated = rpc.ok(
         "aaa.tacacs.rotateClientSecret",
         json!({"sessionId": admin, "id": id}),
@@ -510,6 +512,28 @@ fn tacacs_radius_config_clients_and_health_not_implemented() {
     // RADIUS defaults carry the not-implemented marker.
     let rcfg = rpc.ok("aaa.radius.getConfig", json!({"sessionId": admin}));
     assert_eq!(rcfg["protocolServer"], "not-implemented");
+    // Server group delete is refused while a service config
+    // references it (by name), and allowed once unreferenced.
+    let group = rpc.ok(
+        "aaa.groups.create",
+        json!({"sessionId": admin, "service": "tacacs", "name": "core-tacacs", "members": ["10.0.0.1"]}),
+    );
+    let gid = group["id"].as_str().unwrap().to_string();
+    rpc.ok(
+        "aaa.tacacs.setConfig",
+        json!({"sessionId": admin, "config": {"enabled": true, "serverGroups": ["core-tacacs"]}}),
+    );
+    let (code, message) = rpc.err(
+        "aaa.groups.delete",
+        json!({"sessionId": admin, "id": gid}),
+    );
+    assert_eq!(code, "CONFLICT");
+    assert!(message.contains("in use"), "{message}");
+    rpc.ok(
+        "aaa.tacacs.setConfig",
+        json!({"sessionId": admin, "config": {"enabled": true, "serverGroups": []}}),
+    );
+    rpc.ok("aaa.groups.delete", json!({"sessionId": admin, "id": gid}));
     // Accounting lists are empty (no protocol server records anything).
     let acc = rpc.ok("aaa.tacacs.listAccounting", json!({"sessionId": admin}));
     assert_eq!(acc.as_array().unwrap().len(), 0);

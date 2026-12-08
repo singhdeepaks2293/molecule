@@ -8,12 +8,11 @@ import { Button } from "../components/primitives";
 import { navigate } from "../lib/router";
 
 /**
- * AAA Services workspace (#49): one shell for the five subtabs
- * (TACACS+ / RADIUS / Server Groups / AAA Policies / Device
+ * AAA Services workspace (#49): one shell for the seven subtabs
+ * (TACACS+ overview / TACACS+ configuration / RADIUS overview /
+ * RADIUS configuration / Server Groups / AAA Policies / Device
  * Clients) so the area reads as a single workspace instead of
- * unrelated pages. TACACS+ and RADIUS each keep their existing
- * overview and configuration routes as a view switch inside the
- * subtab; no route changes.
+ * unrelated pages; no route changes.
  *
  * Focus mode is a reversible overlay: it collapses only secondary
  * panels (the guide fold here, plus any panel a subtab marks
@@ -37,24 +36,17 @@ import { navigate } from "../lib/router";
 export type AaaTab = "tacacs" | "radius" | "groups" | "policies" | "clients";
 export type AaaView = "overview" | "config";
 
-const TABS: { id: AaaTab; label: string; path: string }[] = [
-  { id: "tacacs", label: "TACACS+", path: "/app/tacacs" },
-  { id: "radius", label: "RADIUS", path: "/app/radius" },
-  { id: "groups", label: "Server Groups", path: "/app/server-groups" },
-  { id: "policies", label: "AAA Policies", path: "/app/aaa-policies" },
-  { id: "clients", label: "Network Device Clients", path: "/app/clients" },
+/** The seven subtabs, flat: protocol overview/configuration are
+ *  subtabs of their own, not a nested view switch. */
+const TABS: { id: string; tab: AaaTab; view?: AaaView; label: string; path: string }[] = [
+  { id: "tacacs-overview", tab: "tacacs", view: "overview", label: "TACACS+ overview", path: "/app/tacacs" },
+  { id: "tacacs-config", tab: "tacacs", view: "config", label: "TACACS+ configuration", path: "/app/tacacs-config" },
+  { id: "radius-overview", tab: "radius", view: "overview", label: "RADIUS overview", path: "/app/radius" },
+  { id: "radius-config", tab: "radius", view: "config", label: "RADIUS configuration", path: "/app/radius-config" },
+  { id: "groups", tab: "groups", label: "Server Groups", path: "/app/server-groups" },
+  { id: "policies", tab: "policies", label: "AAA Policies", path: "/app/aaa-policies" },
+  { id: "clients", tab: "clients", label: "Network Device Clients", path: "/app/clients" },
 ];
-
-const VIEWS: Record<"tacacs" | "radius", { id: AaaView; label: string; path: string }[]> = {
-  tacacs: [
-    { id: "overview", label: "TACACS+ overview", path: "/app/tacacs" },
-    { id: "config", label: "TACACS+ configuration", path: "/app/tacacs-config" },
-  ],
-  radius: [
-    { id: "overview", label: "RADIUS overview", path: "/app/radius" },
-    { id: "config", label: "RADIUS configuration", path: "/app/radius-config" },
-  ],
-};
 
 /** Per-subtab safeguard copy shown in the guide fold. Only facts
  *  the engine/pages already establish — no invented capability. */
@@ -150,7 +142,7 @@ export function AaaWorkspace({
     }
   };
 
-  const views = active === "tacacs" || active === "radius" ? VIEWS[active] : null;
+  const current = TABS.find((tab) => tab.tab === active && tab.view === view) ?? TABS.find((tab) => tab.tab === active);
 
   return (
     <div
@@ -164,9 +156,9 @@ export function AaaWorkspace({
             key={tab.id}
             type="button"
             className="aaa-subtab"
-            aria-current={tab.id === active ? "page" : undefined}
+            aria-current={tab.id === current?.id ? "page" : undefined}
             onClick={() => {
-              if (tab.id !== active) navigate(tab.path);
+              if (tab.id !== current?.id) navigate(tab.path);
             }}
           >
             {tab.label}
@@ -182,23 +174,6 @@ export function AaaWorkspace({
         </Button>
       </nav>
 
-      {views ? (
-        <nav className="aaa-views" aria-label={`${active === "tacacs" ? "TACACS+" : "RADIUS"} views`}>
-          {views.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              className="aaa-view"
-              aria-current={v.id === view ? "page" : undefined}
-              onClick={() => {
-                if (v.id !== view) navigate(v.path);
-              }}
-            >
-              {v.label}
-            </button>
-          ))}
-        </nav>
-      ) : null}
 
       <details
         className="aaa-guide aaa-fold"

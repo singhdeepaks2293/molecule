@@ -1810,11 +1810,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
       ),
     listTacacsClients: () => authed<AaaClient[]>([], (s) => bridge!.listTacacsClients({ sessionId: s })),
     addTacacsClient: (req) =>
-      authed({ id: "", name: req.name, address: req.address, service: "tacacs" as const, enabled: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, (s) =>
+      authed({ id: "", name: req.name, address: req.address, service: "tacacs" as const, enabled: true, secretConfigured: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, (s) =>
         bridge!.addTacacsClient({ sessionId: s, ...req }),
       ),
     updateTacacsClient: (req) =>
-      authed({ id: req.id, name: req.name ?? "", address: req.address ?? "", service: "tacacs" as const, enabled: req.enabled ?? true, createdAt: "", updatedAt: new Date().toISOString() }, (s) =>
+      authed({ id: req.id, name: req.name ?? "", address: req.address ?? "", service: "tacacs" as const, enabled: req.enabled ?? true, secretConfigured: true, createdAt: "", updatedAt: new Date().toISOString() }, (s) =>
         bridge!.updateTacacsClient({ sessionId: s, ...req }),
       ),
     disableTacacsClient: (id) =>
@@ -1831,11 +1831,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
       ),
     listRadiusClients: () => authed<AaaClient[]>([], (s) => bridge!.listRadiusClients({ sessionId: s })),
     addRadiusClient: (req) =>
-      authed({ id: "", name: req.name, address: req.address, service: "radius" as const, enabled: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, (s) =>
+      authed({ id: "", name: req.name, address: req.address, service: "radius" as const, enabled: true, secretConfigured: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, (s) =>
         bridge!.addRadiusClient({ sessionId: s, ...req }),
       ),
     updateRadiusClient: (req) =>
-      authed({ id: req.id, name: req.name ?? "", address: req.address ?? "", service: "radius" as const, enabled: req.enabled ?? true, createdAt: "", updatedAt: new Date().toISOString() }, (s) =>
+      authed({ id: req.id, name: req.name ?? "", address: req.address ?? "", service: "radius" as const, enabled: req.enabled ?? true, secretConfigured: true, createdAt: "", updatedAt: new Date().toISOString() }, (s) =>
         bridge!.updateRadiusClient({ sessionId: s, ...req }),
       ),
     disableRadiusClient: (id) =>

@@ -526,7 +526,7 @@ export function ServerGroupsPage() {
       <ConfirmDialog
         open={deleteTarget !== null}
         title={`Delete server group ${deleteTarget?.name}?`}
-        description="This permanently deletes the server group. Devices that reference it will no longer fail over through it."
+        description="This permanently deletes the server group. Deletion is refused while a TACACS+/RADIUS configuration or AAA policy still references it — remove those references first."
         confirmLabel="Delete group"
         requireTypedText="DELETE"
         typedTextLabel='Type DELETE to confirm'

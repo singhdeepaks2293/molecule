@@ -3649,12 +3649,16 @@ fn client_json(
     name: &str,
     address: &str,
     enabled: bool,
+    secret_configured: bool,
     created: &str,
     updated: &str,
 ) -> Value {
+    // secretConfigured is the only secret state a read ever carries:
+    // a boolean, never the plaintext (or ciphertext) value.
     json!({
         "id": id, "service": service, "name": name, "address": address,
-        "enabled": enabled, "createdAt": created, "updatedAt": updated,
+        "enabled": enabled, "secretConfigured": secret_configured,
+        "createdAt": created, "updatedAt": updated,
     })
 }
 
@@ -3666,7 +3670,7 @@ fn service_list_clients(engine: &Engine, params: &Value, service: &str) -> Resul
     )?;
     let mut stmt = engine
         .conn
-        .prepare("SELECT id, name, address, enabled, created_at, updated_at FROM clients WHERE service = ?1 ORDER BY name ASC")
+        .prepare("SELECT id, name, address, enabled, created_at, updated_at, (secret_enc <> '') FROM clients WHERE service = ?1 ORDER BY name ASC")
         .map_err(ApiError::from)?;
     let rows = stmt
         .query_map(params![service], |r| {
@@ -3677,18 +3681,21 @@ fn service_list_clients(engine: &Engine, params: &Value, service: &str) -> Resul
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, name, address, enabled, created, updated) = row.map_err(ApiError::from)?;
+        let (id, name, address, enabled, created, updated, secret_configured) =
+            row.map_err(ApiError::from)?;
         out.push(client_json(
             &id,
             service,
             &name,
             &address,
             enabled != 0,
+            secret_configured != 0,
             &created,
             &updated,
         ));
@@ -3778,7 +3785,7 @@ fn service_add_client(engine: &Engine, params: &Value, service: &str) -> Result<
         "",
     );
     // Secret is returned exactly once, at creation.
-    let mut out = client_json(&id, service, &name, &address, true, &now_str(), &now_str());
+    let mut out = client_json(&id, service, &name, &address, true, true, &now_str(), &now_str());
     out["secret"] = json!(secret);
     Ok(out)
 }
@@ -4233,9 +4240,73 @@ fn groups_update(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         .ok_or_else(|| ApiError::unknown(format!("Server group not found: {id}")))
 }
 
+fn json_references(value: &Value, needles: &[&str]) -> bool {
+    match value {
+        Value::String(s) => needles.contains(&s.as_str()),
+        Value::Array(items) => items.iter().any(|v| json_references(v, needles)),
+        Value::Object(map) => map.values().any(|v| json_references(v, needles)),
+        _ => false,
+    }
+}
+
 fn groups_delete(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "aaa.groups.delete", Some("service:admin"))?;
     let id = p_str(params, "id")?.to_string();
+    // In-use check: refuse while a service configuration or an AAA
+    // policy still references this group (by id or by name — config
+    // serverGroups entries are free text). Deleting first would
+    // silently strand the reference.
+    let group: Option<(String, String)> = engine
+        .conn
+        .query_row(
+            "SELECT name, service FROM server_groups WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)?;
+    let Some((name, _service)) = group else {
+        return Err(ApiError::unknown(format!("Server group not found: {id}")));
+    };
+    let needles = [id.as_str(), name.as_str()];
+    let mut stmt = engine
+        .conn
+        .prepare("SELECT service, config_json FROM service_config")
+        .map_err(ApiError::from)?;
+    let configs = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(ApiError::from)?;
+    for row in configs {
+        let (service, config_json) = row.map_err(ApiError::from)?;
+        let config: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
+        let referenced = config
+            .get("serverGroups")
+            .map(|groups| json_references(groups, &needles))
+            .unwrap_or(false);
+        if referenced {
+            return Err(ApiError::conflict(format!(
+                "Server group {name} is in use by the {service} configuration; remove it there before deleting"
+            )));
+        }
+    }
+    drop(stmt);
+    let mut stmt = engine
+        .conn
+        .prepare("SELECT name, rules_json FROM aaa_policies")
+        .map_err(ApiError::from)?;
+    let policies = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(ApiError::from)?;
+    for row in policies {
+        let (policy_name, rules_json) = row.map_err(ApiError::from)?;
+        let rules: Value = serde_json::from_str(&rules_json).unwrap_or(Value::Null);
+        if json_references(&rules, &needles) {
+            return Err(ApiError::conflict(format!(
+                "Server group {name} is in use by AAA policy {policy_name}; remove it there before deleting"
+            )));
+        }
+    }
+    drop(stmt);
     let changed = in_tx(engine, |engine| {
         let changed = engine
             .conn

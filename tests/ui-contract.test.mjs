@@ -804,8 +804,13 @@ test("aaa #49: workspace subtabs, folds, focus, configured not running, secret w
     assert.ok(shell.includes(label), label);
     assert.ok(shell.includes(path), path);
   }
-  assert.match(shell, /aria-current=\{tab\.id === active \? "page" : undefined\}/);
-  assert.match(shell, /aria-current=\{v\.id === view \? "page" : undefined\}/);
+  assert.match(shell, /aria-current=\{tab\.id === current\?\.id \? "page" : undefined\}/);
+  // Seven flat subtabs, no nested view switch.
+  assert.equal((shell.match(/label: "/g) || []).length >= 7, true);
+  for (const id of ["tacacs-overview", "tacacs-config", "radius-overview", "radius-config", "groups", "policies", "clients"]) {
+    assert.ok(shell.includes(`id: "${id}"`), id);
+  }
+  assert.doesNotMatch(shell, /aaa-views/);
   assert.match(shell, /navigate\(tab\.path\)/);
   assert.match(shell, /aria-label="AAA Services"/);
   assert.match(shell, /aaa-workspace aaa--scoped aaa--\$\{active\}/);
@@ -864,6 +869,12 @@ test("aaa #49: workspace subtabs, folds, focus, configured not running, secret w
   const clients = read("src/renderer/pages/DeviceClients.tsx");
   assert.doesNotMatch(clients, /allowShowHide/);
   assert.match(clients, /Configured \(write-only\)/);
+  assert.match(clients, /r\.secretConfigured \? "Configured \(write-only\)" : "Not configured"/);
+  assert.match(read("src/shared/ipc.ts"), /secretConfigured: boolean/);
+  assert.doesNotMatch(clients, /r\.secret[^C]/);
+  // Server group delete: in-use refusal surfaced, engine-checked.
+  assert.match(read("src/renderer/pages/ServerGroups.tsx"), /Deletion is refused while/);
+  assert.match(read("rust/src/handlers.rs"), /is in use by the \{service\} configuration/);
   assert.match(clients, /Write-only: leave blank/);
   assert.match(clients, /searchText=\{\(r\) => `\$\{r\.name\} \$\{r\.address\} \$\{r\.protocol\}`\}/);
   assert.match(clients, /shown once, now only/);

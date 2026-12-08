@@ -53,12 +53,12 @@ function toDeviceClient(client: AaaClient): DeviceClient {
  * no passwords or secrets appear here.
  */
 const PREVIEW_CLIENTS: DeviceClient[] = [
-  { id: "preview-client-1", name: "preview-sw-access-01", address: "10.0.1.11", service: "tacacs", protocol: "tacacs", enabled: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:41:02.000Z" },
-  { id: "preview-client-2", name: "preview-rtr-edge-01", address: "10.0.0.1", service: "tacacs", protocol: "tacacs", enabled: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:38:19.000Z" },
-  { id: "preview-client-3", name: "preview-ap-floor1-01", address: "10.0.2.21", service: "radius", protocol: "radius", enabled: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:40:47.000Z" },
-  { id: "preview-client-4", name: "preview-vpn-gw-01", address: "10.0.0.5", service: "radius", protocol: "radius", enabled: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:35:11.000Z" },
-  { id: "preview-client-5", name: "preview-sw-access-02", address: "10.0.1.12", service: "radius", protocol: "radius", enabled: false, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: null },
-  { id: "preview-client-6", name: "preview-fw-dmz-01", address: "10.0.3.1", service: "tacacs", protocol: "tacacs", enabled: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:29:03.000Z" },
+  { id: "preview-client-1", name: "preview-sw-access-01", address: "10.0.1.11", service: "tacacs", protocol: "tacacs", enabled: true, secretConfigured: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:41:02.000Z" },
+  { id: "preview-client-2", name: "preview-rtr-edge-01", address: "10.0.0.1", service: "tacacs", protocol: "tacacs", enabled: true, secretConfigured: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:38:19.000Z" },
+  { id: "preview-client-3", name: "preview-ap-floor1-01", address: "10.0.2.21", service: "radius", protocol: "radius", enabled: true, secretConfigured: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:40:47.000Z" },
+  { id: "preview-client-4", name: "preview-vpn-gw-01", address: "10.0.0.5", service: "radius", protocol: "radius", enabled: true, secretConfigured: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:35:11.000Z" },
+  { id: "preview-client-5", name: "preview-sw-access-02", address: "10.0.1.12", service: "radius", protocol: "radius", enabled: false, secretConfigured: false, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: null },
+  { id: "preview-client-6", name: "preview-fw-dmz-01", address: "10.0.3.1", service: "tacacs", protocol: "tacacs", enabled: true, secretConfigured: true, createdAt: "2026-11-30T09:00:00Z", updatedAt: "2026-11-30T09:00:00Z", lastRequestAt: "2026-12-01T00:29:03.000Z" },
 ];
 
 const IPV4_PATTERN =
@@ -222,7 +222,7 @@ export function DeviceClientsPage() {
     { key: "name", header: "Client", sortable: true, sortValue: (r) => r.name, render: (r) => <span className="mono">{r.name}</span> },
     { key: "address", header: "Address", render: (r) => <span className="mono">{r.address}</span>, sortable: true, sortValue: (r) => r.address },
     { key: "protocol", header: "Protocol", render: (r) => r.protocol.toUpperCase() },
-    { key: "secretRef", header: "Shared secret", hideable: true, render: () => "Configured (write-only)" },
+    { key: "secretConfigured", header: "Shared secret", hideable: true, render: (r) => (r.secretConfigured ? "Configured (write-only)" : "Not configured") },
     {
       key: "status",
       header: "Status",
