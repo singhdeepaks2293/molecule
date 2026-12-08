@@ -64,7 +64,7 @@ export function decisionStateLabel(state: string): string {
     case "failed":
       return "Failed";
     default:
-      return state;
+      return "Unknown state";
   }
 }
 
@@ -82,7 +82,7 @@ export function useCaseStatusLabel(status: string): string {
     case "disabled":
       return "Disabled";
     default:
-      return status;
+      return "Unknown status";
   }
 }
 
@@ -95,7 +95,7 @@ export function providerStatusLabel(status: string): string {
     case "not-implemented":
       return "Not implemented";
     default:
-      return status;
+      return "Unknown status";
   }
 }
 
@@ -110,7 +110,7 @@ export function providerHealthLabel(health: string): string {
     case "unknown":
       return "Unknown";
     default:
-      return health;
+      return "Unknown health";
   }
 }
 
@@ -123,7 +123,7 @@ export function feedbackOutcomeLabel(outcome: string): string {
     case "rejected":
       return "Rejected";
     default:
-      return outcome;
+      return "Unknown outcome";
   }
 }
 
@@ -153,7 +153,7 @@ export function feedbackReasonLabel(reason: string): string {
     case "other":
       return "Other";
     default:
-      return reason;
+      return "Unknown reason";
   }
 }
 
@@ -170,7 +170,7 @@ export function modelStatusLabel(status: string): string {
     case "quarantined":
       return "Quarantined";
     default:
-      return status;
+      return "Unknown status";
   }
 }
 
@@ -181,7 +181,7 @@ export function datasetStatusLabel(status: string): string {
     case "quarantined":
       return "Quarantined — data incident, under review";
     default:
-      return status;
+      return "Unknown status";
   }
 }
 
@@ -194,7 +194,7 @@ export function datasetSplitLabel(split: string): string {
     case "held-out":
       return "Held-out";
     default:
-      return split;
+      return "Unknown split";
   }
 }
 

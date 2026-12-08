@@ -3440,3 +3440,12 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .intelligence--scoped.intelligence--search-index .intelligence-secondary{margin-top:var(--space-4)}
 @media (max-width:768px){.intelligence--scoped.intelligence--search-index .intelligence-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.intelligence--scoped.intelligence--search-index .intelligence-fold>summary::before{transition:none}}
+
+/* #70 Intelligence Decision Intelligence workspace: reuses the #68
+   .intelligence--scoped shell/fold/focus selectors; only the
+   .intelligence--decision modifier is added here, every
+   selector scoped. Providers/use cases/review queue stay
+   outside folds. */
+.intelligence--scoped.intelligence--decision .intelligence-secondary{margin-top:var(--space-4)}
+@media (max-width:768px){.intelligence--scoped.intelligence--decision .intelligence-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.intelligence--scoped.intelligence--decision .intelligence-fold>summary::before{transition:none}}

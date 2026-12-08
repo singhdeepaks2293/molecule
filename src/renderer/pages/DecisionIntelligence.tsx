@@ -17,6 +17,13 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import {
+  DecisionSecondary,
+  DecisionStaleBanner,
+  DecisionWorkspace,
+  safeDecisionError,
+  useDecisionLoad,
+} from "./DecisionWorkspace";
+import {
   FEEDBACK_REASONS,
   PERM_INTEL_ADMIN,
   datasetSplitLabel,
@@ -257,11 +264,19 @@ export function DecisionIntelligencePage() {
   const [thrBusy, setThrBusy] = useState(false);
 
   const canAdmin = isDesignPreview || hasPermission(PERM_INTEL_ADMIN);
+  const statusLoad = useDecisionLoad();
+  const queueLoad = useDecisionLoad();
+  const protoLoad = useDecisionLoad();
+  const adminLoad = useDecisionLoad();
+  const hasLoaded = statusLoad.hasLoaded;
+  const [unavailableSources, setUnavailableSources] = useState<string[]>([]);
 
   const load = useCallback(async () => {
+    const statusTicket = statusLoad.begin();
+    const queueTicket = queueLoad.begin();
+    const protoTicket = protoLoad.begin();
+    const adminTicket = adminLoad.begin();
     setLoading(true);
-    setError(null);
-    setAdminError(null);
     const api = getApi();
     const [statusRes, queueRes, protoRes, protoCkRes] = await Promise.all([
       api.getIntelStatus(),
@@ -269,23 +284,39 @@ export function DecisionIntelligencePage() {
       api.getIntelPrototypeStatus(),
       api.listIntelPrototypeCheckpoints(),
     ]);
-    if (protoRes.ok) setProtoStatus(protoRes.data);
-    if (protoCkRes.ok) setProtoCheckpoints(protoCkRes.data);
+    if (!statusLoad.isCurrent(statusTicket)) return;
+    // Per-source honesty: a failed refresh keeps that source's
+    // last-good data labelled stale; a failed first load is
+    // unavailable for that source only, never empty/zero/healthy,
+    // and never blanks the other sources.
+    const unavailable: string[] = [];
     if (!statusRes.ok) {
-      setLoading(false);
-      setError(statusRes.error);
-      return;
+      if (!statusLoad.fail(statusTicket)) setError(statusRes.error);
+      else unavailable.push("providers and use cases (stale)");
+    } else if (statusLoad.succeed(statusTicket)) {
+      setError(null);
+      setStatus(statusRes.data);
     }
-    setStatus(statusRes.data);
-    if (queueRes.ok) {
+    if (!queueRes.ok) {
+      if (!queueLoad.fail(queueTicket)) {
+        unavailable.push("review queue");
+        setAdminError(
+          `Review queue unavailable: ${safeDecisionError(queueRes.error)}`,
+        );
+      } else unavailable.push("review queue (stale)");
+    } else if (queueLoad.succeed(queueTicket)) {
       setQueue(queueRes.data);
-    } else {
-      // The queue is a read of the caller's own decisions; a failure
-      // here must not hide the status sections. The queue card shows
-      // the engine error instead.
-      setQueue([]);
-      setAdminError(`Could not load the review queue: ${queueRes.error.message}`);
     }
+    if (protoRes.ok && protoCkRes.ok) {
+      if (protoLoad.succeed(protoTicket)) {
+        setProtoStatus(protoRes.data);
+        setProtoCheckpoints(protoCkRes.data);
+      }
+    } else if (!protoLoad.fail(protoTicket)) {
+      unavailable.push("Laya prototype");
+      if (protoRes.ok) setProtoStatus(protoRes.data);
+      if (protoCkRes.ok) setProtoCheckpoints(protoCkRes.data);
+    } else unavailable.push("Laya prototype (stale)");
     if (canAdmin) {
       const [modelsRes, datasetsRes, evalsRes, protoRunsRes, fbRes, cmpRes, calRes, gateRes] = await Promise.all([
         api.listIntelModels(),
@@ -297,32 +328,49 @@ export function DecisionIntelligencePage() {
         api.listIntelCalibrations(),
         api.listIntelChangeRiskGateVerdicts(),
       ]);
-      if (modelsRes.ok) setModels(modelsRes.data);
-      if (datasetsRes.ok) setDatasets(datasetsRes.data);
-      if (evalsRes.ok) setEvaluations(evalsRes.data);
-      if (protoRunsRes.ok) setProtoRuns(protoRunsRes.data);
-      if (fbRes.ok) setFeedbackSummary(fbRes.data);
-      if (cmpRes.ok) setComparisons(cmpRes.data);
-      if (calRes.ok) setCalibrations(calRes.data);
-      if (gateRes.ok) setGateVerdicts(gateRes.data);
-      const failed = [modelsRes, datasetsRes, evalsRes, protoRunsRes, fbRes, cmpRes, calRes, gateRes].find((r) => !r.ok);
+      if (!adminLoad.isCurrent(adminTicket)) return;
+      const named: Array<[string, boolean, () => void]> = [
+        ["model registry", modelsRes.ok, () => { if (modelsRes.ok) setModels(modelsRes.data); }],
+        ["datasets", datasetsRes.ok, () => { if (datasetsRes.ok) setDatasets(datasetsRes.data); }],
+        ["evaluations", evalsRes.ok, () => { if (evalsRes.ok) setEvaluations(evalsRes.data); }],
+        ["prototype runs", protoRunsRes.ok, () => { if (protoRunsRes.ok) setProtoRuns(protoRunsRes.data); }],
+        ["feedback summary", fbRes.ok, () => { if (fbRes.ok) setFeedbackSummary(fbRes.data); }],
+        ["comparisons", cmpRes.ok, () => { if (cmpRes.ok) setComparisons(cmpRes.data); }],
+        ["calibrations", calRes.ok, () => { if (calRes.ok) setCalibrations(calRes.data); }],
+        ["change-risk gate", gateRes.ok, () => { if (gateRes.ok) setGateVerdicts(gateRes.data); }],
+      ];
+      const failedNames = named.filter(([, ok]) => !ok).map(([name]) => name);
+      for (const [, ok, apply] of named) if (ok) apply();
       const thrRes = await Promise.all(
         ["incident.duplicate_detection", "incident.classification", "change.risk"].map((u) =>
           api.getIntelUseCaseThresholds(u),
         ),
       );
-      const thrMap: Record<string, IntelUseCaseThresholds> = {};
-      for (const r of thrRes) {
-        if (r.ok) thrMap[r.data.useCase] = r.data;
-      }
-      setThresholdsByUseCase(thrMap);
-      if (failed && !failed.ok) {
+      if (!adminLoad.isCurrent(adminTicket)) return;
+      // Merge only successful threshold reads; a failed read keeps
+      // the last-good thresholds instead of blanking them.
+      setThresholdsByUseCase((prev) => {
+        const next = { ...prev };
+        for (const r of thrRes) if (r.ok) next[r.data.useCase] = r.data;
+        return next;
+      });
+      if (thrRes.some((r) => !r.ok)) failedNames.push("use-case thresholds");
+      if (failedNames.length === 0) {
+        if (adminLoad.succeed(adminTicket) && queueRes.ok) setAdminError(null);
+      } else if (!adminLoad.fail(adminTicket)) {
+        unavailable.push(...failedNames);
         setAdminError(
-          `Could not load admin sections: ${failed.error.message}`,
+          `Admin sections unavailable: ${failedNames.join(", ")}. Empty sections below are unavailable, not proof that nothing is registered.`,
         );
+      } else {
+        unavailable.push(...failedNames.map((n) => `${n} (stale)`));
       }
     }
+    setUnavailableSources(unavailable);
     setLoading(false);
+    // Load guards are stable per render via refs/state identity in
+    // the workspace hook pattern used by #68/#69.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canAdmin]);
 
   useEffect(() => {
@@ -346,7 +394,7 @@ export function DecisionIntelligencePage() {
     const featRes = await api.extractIntelFeatures("incident", recordId);
     if (!featRes.ok) {
       setReqBusy(false);
-      setReqError(featRes.error.message);
+      setReqError(safeDecisionError(featRes.error));
       return;
     }
     setReqFeatures(featRes.data);
@@ -358,7 +406,7 @@ export function DecisionIntelligencePage() {
     });
     setReqBusy(false);
     if (!decRes.ok) {
-      setReqError(decRes.error.message);
+      setReqError(safeDecisionError(decRes.error));
       return;
     }
     setReqDecision(decRes.data);
@@ -382,7 +430,7 @@ export function DecisionIntelligencePage() {
     });
     setFbBusy(false);
     if (!res.ok) {
-      setFbError(res.error.message);
+      setFbError(safeDecisionError(res.error));
       return;
     }
     notify(
@@ -413,7 +461,7 @@ export function DecisionIntelligencePage() {
     });
     setRegBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Model ${res.data.modelId} v${res.data.version} registered as proposed. Approval needs a passed evaluation for this version and a different approver.`);
@@ -456,7 +504,7 @@ export function DecisionIntelligencePage() {
     }
     setModelBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Model ${model.modelId} v${model.version} is now ${res.data.status}.`);
@@ -476,7 +524,7 @@ export function DecisionIntelligencePage() {
     });
     setDsBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Dataset ${res.data.datasetId} created (${res.data.split}). Rows are added by label through the API; splits stay disjoint per use case.`);
@@ -495,7 +543,7 @@ export function DecisionIntelligencePage() {
       : await getApi().unquarantineIntelDataset(dsAction.ds.datasetId, dsReason.trim());
     setDsBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Dataset ${dsAction.ds.datasetId} is now ${res.data.status}.`);
@@ -521,7 +569,7 @@ export function DecisionIntelligencePage() {
     });
     setRegCkBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Checkpoint ${res.data.checkpointId} registered as proposed (identity only — no artifact downloaded).`);
@@ -542,7 +590,7 @@ export function DecisionIntelligencePage() {
     });
     setRunBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     if (res.data.status === "blocked") {
@@ -567,7 +615,7 @@ export function DecisionIntelligencePage() {
     });
     setEvalBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify(
@@ -590,7 +638,7 @@ export function DecisionIntelligencePage() {
     });
     setCmpBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Comparison ${res.data.comparisonId} completed: ${comparisonSummary(res.data)}.`);
@@ -610,7 +658,7 @@ export function DecisionIntelligencePage() {
     });
     setCalBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     const c = res.data;
@@ -628,7 +676,7 @@ export function DecisionIntelligencePage() {
     const res = await getApi().runIntelChangeRiskGate();
     setGateBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify(
@@ -651,7 +699,7 @@ export function DecisionIntelligencePage() {
     });
     setThrBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeDecisionError(res.error));
       return;
     }
     notify("success", `Threshold ${thrKey} for ${thrUseCase} set to ${value} (audited).`);
@@ -659,7 +707,7 @@ export function DecisionIntelligencePage() {
   };
 
   const activeUseCases = (status?.useCases ?? []).filter((u) => u.status === "active");
-  const proposedCount = status?.counts.decisionsByState.proposed ?? 0;
+  const proposedCount = status?.counts.decisionsByState.proposed ?? "—";
 
   const providerColumns: Column<IntelStatus["providers"][number]>[] = [
     {
@@ -1243,7 +1291,7 @@ export function DecisionIntelligencePage() {
   const alreadyReviewed = selected !== null && selected.humanDecision !== null;
 
   return (
-    <div>
+    <DecisionWorkspace>
       <PageHeader drawingNo="MOL-DI-001"
         title="Decision Intelligence"
         description="Suggestions and classifications from the rules provider — read-only, never auto-applied. The Laya prototype (Step 10, evaluation-only) is reported below; Step 12 adds feedback-driven improvement, model comparison, calibration fitting and the change-risk gate verdict (Admin-only). Nothing here is production-ready inference."
@@ -1253,16 +1301,27 @@ export function DecisionIntelligencePage() {
           </Button>
         }
       />
-      {loading ? (
+      <DecisionStaleBanner staleSince={statusLoad.staleSince} />
+      <DecisionStaleBanner staleSince={queueLoad.staleSince} />
+      <DecisionStaleBanner staleSince={protoLoad.staleSince} />
+      <DecisionStaleBanner staleSince={adminLoad.staleSince} />
+      {unavailableSources.length > 0 ? (
+        <p className="form-note" role="alert">
+          Source unavailable or stale: {unavailableSources.join(", ")}.
+          Affected sections keep their last-good values labelled stale,
+          or are unavailable — never empty, zero or healthy by default.
+        </p>
+      ) : null}
+      {loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading decision intelligence…" />
           <Skeleton lines={4} label="Loading decision intelligence" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title="Could not load decision intelligence"
           description="The intelligence status could not be loaded. No cached or placeholder values are shown."
-          details={error.message}
+          details={safeDecisionError(error)}
           onRetry={() => void load()}
         />
       ) : status ? (
@@ -1323,6 +1382,7 @@ export function DecisionIntelligencePage() {
           </Card>
 
 
+          <DecisionSecondary title="Laya prototype (evaluation-only)">
           <div style={{ marginTop: 20 }}>
             <Card title="Laya prototype (evaluation-only)">
               <p className="form-note" style={{ marginTop: 0 }}>
@@ -1570,6 +1630,7 @@ export function DecisionIntelligencePage() {
               )}
             </Card>
           </div>
+          </DecisionSecondary>
 
           <div style={{ marginTop: 20 }}>
             <Card title="Use cases">
@@ -1594,7 +1655,7 @@ export function DecisionIntelligencePage() {
           </div>
 
           <div style={{ marginTop: 20 }}>
-            <Card title={`Review queue — ${queue.length} proposed`}>
+            <Card title={queueLoad.hasLoaded ? `Review queue — ${queue.length} proposed` : "Review queue — count unknown"}>
               <p className="form-note" style={{ marginTop: 0 }}>
                 Suggestions only. Reviewing one records feedback for
                 later evaluation — it never changes the source record,
@@ -1610,8 +1671,8 @@ export function DecisionIntelligencePage() {
               ) : null}
               {queue.length === 0 ? (
                 <EmptyState
-                  title="Nothing awaiting review"
-                  description="No proposed decisions are waiting. New incidents get a duplicate suggestion automatically when a similar incident exists, and a triage classification when the rules match; anything else can be requested below."
+                  title={queueLoad.hasLoaded ? "Nothing awaiting review" : "Review queue unavailable"}
+                  description={queueLoad.hasLoaded ? "No proposed decisions are waiting. New incidents get a duplicate suggestion automatically when a similar incident exists, and a triage classification when the rules match; anything else can be requested below." : "The review queue could not be loaded, so whether decisions are awaiting review is unknown — not zero."}
                 />
               ) : (
                 <DataTable
@@ -1709,6 +1770,7 @@ export function DecisionIntelligencePage() {
 
           {canAdmin ? (
             <>
+              <DecisionSecondary title="Model registry">
               <div style={{ marginTop: 20 }}>
                 <Card title="Model registry">
                   <p className="form-note" style={{ marginTop: 0 }}>
@@ -1822,7 +1884,9 @@ export function DecisionIntelligencePage() {
                   </div>
                 </Card>
               </div>
+              </DecisionSecondary>
 
+              <DecisionSecondary title="Datasets">
               <div style={{ marginTop: 20 }}>
                 <Card title="Datasets">
                   <p className="form-note" style={{ marginTop: 0 }}>
@@ -1897,7 +1961,9 @@ export function DecisionIntelligencePage() {
                   </div>
                 </Card>
               </div>
+              </DecisionSecondary>
 
+              <DecisionSecondary title="Evaluations">
               <div style={{ marginTop: 20 }}>
                 <Card title="Evaluations">
                   <p className="form-note" style={{ marginTop: 0 }}>
@@ -1984,7 +2050,9 @@ export function DecisionIntelligencePage() {
                   </div>
                 </Card>
               </div>
+              </DecisionSecondary>
 
+              <DecisionSecondary title="Advanced intelligence (Step 12)">
               <div style={{ marginTop: 20 }}>
                 <Card title="Advanced intelligence (Step 12)">
                   <p className="form-note" style={{ marginTop: 0 }}>
@@ -2321,6 +2389,7 @@ export function DecisionIntelligencePage() {
                   </div>
                 </Card>
               </div>
+              </DecisionSecondary>
             </>
           ) : (
             <div style={{ marginTop: 20 }}>
@@ -2787,6 +2856,6 @@ export function DecisionIntelligencePage() {
           ) : null}
         </Dialog>
       ) : null}
-    </div>
+    </DecisionWorkspace>
   );
 }
