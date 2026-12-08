@@ -8,6 +8,7 @@ import {
   ProfileStaleBanner,
   ProfileWorkspace,
 } from "./ProfileWorkspace";
+import { HelpSecondary, HelpWorkspace } from "./HelpWorkspace";
 
 /**
  * Help & Shortcuts and Profile & API Tokens.
@@ -21,6 +22,7 @@ import {
 
 export function HelpPage() {
   return (
+    <HelpWorkspace>
     <div className="studio-view">
       <PageHeader
         title="Help & Shortcuts"
@@ -30,7 +32,7 @@ export function HelpPage() {
         <Card title="Shell shortcuts">
           <table className="studio-shortcuts">
             <tbody>
-              <tr><td><kbd>Ctrl/Cmd+K</kbd></td><td>Command palette — go to a page, search, theme, density, sidebar</td></tr>
+              <tr><td><kbd>Ctrl/Cmd+K</kbd></td><td>Command palette — go to a page, search, theme, density, sidebar (fires even while typing; it is the shell’s own shortcut)</td></tr>
               <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Move between sidebar items (when the sidebar has focus)</td></tr>
               <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last sidebar item</td></tr>
               <tr><td><kbd>Esc</kbd></td><td>Close dialog or command palette</td></tr>
@@ -42,17 +44,18 @@ export function HelpPage() {
             <tbody>
               <tr><td><kbd>Ctrl/Cmd+S</kbd></td><td>Save version</td></tr>
               <tr><td><kbd>Ctrl/Cmd+Z</kbd></td><td>Undo draft edit</td></tr>
-              <tr><td><kbd>Shift+Ctrl/Cmd+Z</kbd></td><td>Redo draft edit</td></tr>
+              <tr><td><kbd>Shift+Ctrl/Cmd+Z</kbd> or <kbd>Ctrl/Cmd+Y</kbd></td><td>Redo draft edit</td></tr>
               <tr><td><kbd>Delete</kbd></td><td>Delete selected step</td></tr>
               <tr><td><kbd>?</kbd></td><td>Shortcuts list inside the Builder</td></tr>
             </tbody>
           </table>
           <p className="studio-sub">
             Undo/redo cover draft edits in this session only; saving still mints a new engine
-            version. Shortcuts never fire while you are typing in a field.
+            version. Undo, redo, Delete and ? never fire while you are typing in a field;
+            Ctrl/Cmd+S saves only in the Builder and only with manage permission.
           </p>
         </Card>
-        <Card title="Automation Studio in five steps">
+        <HelpSecondary title="Automation Studio in five steps">
           <ol className="studio-help-steps">
             <li>
               <button type="button" className="link-button" onClick={() => navigate("/app/studio/home")}>Studio Home</button>
@@ -72,8 +75,8 @@ export function HelpPage() {
               {" "}— a workflow can wait for approval, but can never approve itself.
             </li>
           </ol>
-        </Card>
-        <Card title="Where things live">
+        </HelpSecondary>
+        <HelpSecondary title="Where things live">
           <ul className="studio-plain-list">
             <li><button type="button" className="link-button" onClick={() => navigate("/app/studio/library")}>Library</button> — every definition, enable/disable</li>
             <li><button type="button" className="link-button" onClick={() => navigate("/app/studio/versions")}>Versions</button> — immutable history, load an old version as a draft</li>
@@ -81,9 +84,19 @@ export function HelpPage() {
             <li><button type="button" className="link-button" onClick={() => navigate("/app/studio/catalogue")}>Action Catalogue</button> — actions, permissions, NEVER list</li>
             <li><button type="button" className="link-button" onClick={() => navigate("/app/settings")}>Settings</button> — application, operational and update controls</li>
           </ul>
-        </Card>
+        </HelpSecondary>
       </div>
+      <HelpSecondary title="What this page does not do">
+        <p>
+          There is no support desk, external documentation portal or
+          ticket system behind this page, and no shortcut beyond the
+          ones listed above exists in this build. If a page shows
+          unknown, unavailable or stale, that is its honest state —
+          never healthy, empty or zero.
+        </p>
+      </HelpSecondary>
     </div>
+    </HelpWorkspace>
   );
 }
 

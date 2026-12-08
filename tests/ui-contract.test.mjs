@@ -2081,3 +2081,37 @@ test("administration profile #76 workspace contract", () => {
   assert.match(tail, /\.admin--scoped\.admin--profile/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("administration help #77 workspace contract", () => {
+  const shell = read("src/renderer/pages/HelpWorkspace.tsx");
+  const page = read("src/renderer/pages/HelpProfile.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /admin--scoped admin--help/);
+  assert.match(shell, /molecule\.admin\.help\.focus\.v1/);
+  assert.match(shell, /molecule\.admin\.help\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  for (const p of ["/app/secrets","/app/vault","/app/health","/app/approvals","/app/settings","/app/profile"]) {
+    assert.ok(shell.includes(`"${p}"`), p);
+  }
+  assert.match(shell, /aria-current="page">Help/);
+  assert.match(shell, /only shortcuts that exist in this build/);
+  assert.match(shell, /fires even while typing/);
+  assert.match(shell, /never fire\s+while typing/);
+  assert.match(shell, /no support desk, external/);
+  assert.match(shell, /never healthy, empty or zero/);
+  assert.match(page, /<HelpWorkspace>/);
+  assert.match(page, /<HelpSecondary title="Automation Studio in five steps">/);
+  assert.match(page, /<HelpSecondary title="Where things live">/);
+  assert.match(page, /<HelpSecondary title="What this page does not do">/);
+  assert.match(page, /Ctrl\/Cmd\+Y/);
+  assert.match(page, /never fire while you are typing/);
+  assert.match(page, /only with manage permission/);
+  assert.match(page, /can never approve itself/);
+  assert.doesNotMatch(page, /Shortcuts never fire while you are typing/);
+  const tail = css.slice(css.indexOf("#77 Administration Help"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.admin(?!-)/m);
+  assert.match(tail, /\.admin--scoped\.admin--help/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
