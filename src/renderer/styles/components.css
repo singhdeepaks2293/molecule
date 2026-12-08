@@ -3507,3 +3507,12 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .admin--scoped.admin--settings .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
 @media (max-width:768px){.admin--scoped.admin--settings .admin-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.admin--scoped.admin--settings .admin-fold>summary::before{transition:none}}
+
+/* #76 Administration Profile workspace: reuses the
+   #71 .admin--scoped shell/fold/focus selectors; only the
+   .admin--profile modifier is added here, every selector
+   scoped. Identity/API-token state/stale stay outside
+   folds, never hidden by focus. */
+.admin--scoped.admin--profile .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
+@media (max-width:768px){.admin--scoped.admin--profile .admin-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.admin--scoped.admin--profile .admin-fold>summary::before{transition:none}}

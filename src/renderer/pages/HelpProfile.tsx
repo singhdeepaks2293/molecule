@@ -1,6 +1,13 @@
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Session } from "../App";
 import { Badge, Button, Card, PageHeader } from "../components/primitives";
+import { getApi } from "../lib/api";
 import { navigate } from "../lib/router";
+import {
+  ProfileSecondary,
+  ProfileStaleBanner,
+  ProfileWorkspace,
+} from "./ProfileWorkspace";
 
 /**
  * Help & Shortcuts and Profile & API Tokens.
@@ -81,34 +88,93 @@ export function HelpPage() {
 }
 
 export function ProfilePage({ session }: { session: Session }) {
+  const [verifying, setVerifying] = useState(false);
+  const [verifiedAt, setVerifiedAt] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
+  const verifySeq = useRef(0);
+
+  // Re-verification only asks the engine whether the
+  // sign-in session is still valid (auth.me via
+  // refreshSession). It never rewrites the displayed
+  // snapshot; failure labels that snapshot stale.
+  const verify = useCallback(async () => {
+    if (session.preview) return;
+    const seq = ++verifySeq.current;
+    setVerifying(true);
+    let ok = false;
+    try {
+      ok = await getApi().refreshSession();
+    } catch {
+      ok = false;
+    }
+    if (seq !== verifySeq.current) return;
+    setVerifying(false);
+    if (ok) {
+      setVerifiedAt(new Date().toLocaleTimeString());
+      setStale(false);
+    } else {
+      setStale(true);
+    }
+  }, [session.preview]);
+
+  useEffect(() => {
+    void verify();
+    return () => {
+      verifySeq.current += 1;
+    };
+  }, [verify]);
+
   return (
+    <ProfileWorkspace>
     <div className="studio-view">
       <PageHeader
         title="Profile & API Tokens"
-        description="Your signed-in identity as the engine reports it, and the honest state of API access."
+        description="Your signed-in identity as the engine reported it at sign-in, and the honest state of API access."
       />
+      <ProfileStaleBanner stale={stale} verifiedAt={verifiedAt} />
       <div className="studio-view-grid">
         <Card title="Profile">
           <dl className="studio-kv">
-            <dt>Display name</dt><dd>{session.displayName}</dd>
-            <dt>Username</dt><dd>{session.username}</dd>
+            <dt>Display name</dt><dd>{session.displayName || "Unknown — not reported"}</dd>
+            <dt>Username</dt><dd>{session.username || "Unknown — not reported"}</dd>
             <dt>Roles</dt><dd>{session.roles.length ? session.roles.join(", ") : "None assigned"}</dd>
             <dt>Mode</dt>
             <dd>
               {session.preview ? (
                 <Badge tone="info">Design preview — not authentication</Badge>
+              ) : stale ? (
+                <Badge tone="warning">Signed in — snapshot stale</Badge>
               ) : (
                 <Badge tone="ok">Signed in</Badge>
               )}
             </dd>
             <dt>MFA</dt>
             <dd>
-              {session.mfaSetupRequired
-                ? "Required for your role, not yet set up"
-                : "No setup required by this session"}
+              {session.preview
+                ? "Unknown in design preview — not authentication"
+                : session.mfaSetupRequired
+                  ? "Required for your role, not yet set up"
+                  : "No setup required by this session"}
+            </dd>
+            <dt>Session</dt>
+            <dd>
+              {session.preview
+                ? "Not verified — design preview has no engine session"
+                : verifying
+                  ? "Re-verifying with the engine…"
+                  : verifiedAt && !stale
+                    ? `Engine confirmed this session is still valid at ${verifiedAt}; identity, roles and permissions above remain the sign-in snapshot`
+                    : stale
+                      ? "Could not be re-verified — snapshot may no longer be current"
+                      : "Not yet re-verified"}
             </dd>
           </dl>
           <div className="studio-row-actions">
+            {!session.preview && (
+              <Button variant="ghost" disabled={verifying} onClick={() => void verify()}>
+                {verifying ? "Verifying…" : "Verify session"}
+              </Button>
+            )}
             <Button variant="ghost" onClick={() => navigate("/app/mfa")}>MFA management</Button>
             <Button variant="ghost" onClick={() => navigate("/change-password")}>Change password</Button>
             <Button variant="ghost" onClick={() => navigate("/app/sessions")}>Sessions</Button>
@@ -116,6 +182,11 @@ export function ProfilePage({ session }: { session: Session }) {
           <p className="studio-sub">
             Permissions ({session.permissions.length}):{" "}
             {session.permissions.length ? session.permissions.join(", ") : "none granted to this session"}
+          </p>
+          <p className="studio-sub">
+            Permissions are presentation only here — the engine enforces
+            them on every request, and a permission changed since sign-in
+            is only picked up by signing in again.
           </p>
         </Card>
         <Card title="API tokens">
@@ -125,17 +196,30 @@ export function ProfilePage({ session }: { session: Session }) {
             API is planned work (issue #34); until it ships, programmatic access goes through
             the signed-in session only, and this page will not pretend otherwise.
           </p>
-          <p className="studio-sub">
-            Secrets that exist today are managed as references, never shown as values in
-            workflows: workflow steps use <code>$secretRef</code>, resolved by the engine at
-            dispatch for bound consumers only.
-          </p>
           <div className="studio-row-actions">
             <Button variant="ghost" onClick={() => navigate("/app/vault")}>Vault</Button>
             <Button variant="ghost" onClick={() => navigate("/app/secrets")}>Secret References</Button>
           </div>
         </Card>
       </div>
+      <ProfileSecondary title="What API tokens will and will not do">
+        <p>
+          When the public API ships, a token will be a scoped credential
+          for that API only — never a copy of your password, session or
+          MFA secret, and never a way around the permissions above.
+          Until then there is no token list to show: an empty list here
+          would be a lie, because the feature itself does not exist yet.
+        </p>
+      </ProfileSecondary>
+      <ProfileSecondary title="Where secrets live today">
+        <p>
+          Secrets that exist today are managed as references, never shown as values in
+          workflows: workflow steps use <code>$secretRef</code>, resolved by the engine at
+          dispatch for bound consumers only. Vault holds the values;
+          Secret References names them. Neither is an API token.
+        </p>
+      </ProfileSecondary>
     </div>
+    </ProfileWorkspace>
   );
 }
