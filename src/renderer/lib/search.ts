@@ -366,6 +366,7 @@ export function normalizeSearchReindex(raw: unknown): SearchReindexResult | null
     total: asNumber(pick(row, "total", "total")),
     skipped: asNumber(pick(row, "skipped", "skipped")),
     drift: asNumber(pick(row, "drift", "drift")),
+    remaining: asNumber(pick(row, "remaining", "remaining")),
     status: asString(pick(row, "status", "status")),
     elasticsearch,
   };

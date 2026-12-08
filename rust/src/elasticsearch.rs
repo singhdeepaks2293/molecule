@@ -1169,6 +1169,29 @@ fn queue_pending(conn: &Connection, molecule_id: &str, record_type: &str, op: &s
     );
 }
 
+/// #79: is the ES circuit breaker open (recent failure)? The
+/// mirror path used to ignore the breaker the query path honours,
+/// so every indexed document paid a full network timeout against a
+/// down cluster — a 668-document reindex became an apparent hang.
+/// While open, mirror writes queue immediately with no network.
+fn circuit_open(conn: &Connection) -> bool {
+    let row = read_state(conn);
+    if row.state != "unavailable" {
+        return false;
+    }
+    match &row.last_probe_at {
+        Some(last) => chrono::DateTime::parse_from_rfc3339(last)
+            .map(|ts| {
+                chrono::Utc::now()
+                    .signed_duration_since(ts.with_timezone(&chrono::Utc))
+                    .num_seconds()
+                    < ES_CIRCUIT_BREAKER_SECS
+            })
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
 /// Mirror one upsert to ES. FTS5 has already been written by the
 /// caller; this never fails the caller's write — on transport
 /// failure the document is queued for the bounded drain.
@@ -1193,6 +1216,16 @@ pub fn mirror_upsert(engine: &Engine, doc: &SearchDocument) -> Result<EsMirror, 
                 return Ok(EsMirror::Skipped);
             }
         }
+    }
+    if circuit_open(conn) {
+        queue_pending(
+            conn,
+            &doc.molecule_id,
+            &doc.record_type,
+            "upsert",
+            "Elasticsearch circuit breaker open (recent failure); queued without network attempt",
+        );
+        return Ok(EsMirror::Queued);
     }
     let client = match client_for_mirror(engine, conn)? {
         Some(c) => c,
@@ -1257,6 +1290,16 @@ pub fn mirror_delete(
                 return Ok(EsMirror::Skipped);
             }
         }
+    }
+    if circuit_open(conn) {
+        queue_pending(
+            conn,
+            molecule_id,
+            record_type,
+            "delete",
+            "Elasticsearch circuit breaker open (recent failure); queued without network attempt",
+        );
+        return Ok(EsMirror::Queued);
     }
     let client = match client_for_mirror(engine, conn)? {
         Some(c) => c,

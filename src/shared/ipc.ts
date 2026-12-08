@@ -2541,6 +2541,9 @@ export interface SearchReindexResult {
   total?: number | null;
   skipped?: number | null;
   drift?: number | null;
+  /** #79: records still to rebuild; status is `running` while > 0
+   *  (reindex is chunked so it cannot wedge the engine). */
+  remaining?: number | null;
   status?: string | null;
   /** Step 11: the ES side of the rebuild when ES is configured
    *  (`{status: "completed" | "deferred", ...}` — `deferred` with a

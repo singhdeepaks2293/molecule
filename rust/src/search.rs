@@ -90,6 +90,11 @@ pub const SEARCH_CATCHUP_CAP: i64 = 200;
 pub const SEARCH_AUDIT_SWEEP_CAP: i64 = 200;
 /// Max domain records indexed per catch-up backfill call.
 pub const SEARCH_BACKFILL_BATCH: i64 = 500;
+/// Max records rebuilt per `search.reindex` call (#79). Reindex is
+/// chunked/resumable so one call can never wedge the single-threaded
+/// engine for a whole-corpus rebuild; callers repeat until the
+/// result status is no longer `running`.
+pub const SEARCH_REINDEX_CHUNK: i64 = 200;
 /// Max FTS5 candidates examined per query (corpora are small;
 /// re-fetch + revalidation runs over all of them).
 pub const MAX_CANDIDATES: i64 = 1000;
@@ -2815,6 +2820,13 @@ fn index_counts(conn: &Connection) -> Map<String, Value> {
 /// `null` (a count would otherwise leak the existence of records).
 pub fn search_status(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "search.status", None)?;
+    // #79: status is what the shell badge and Search Index page
+    // poll, but it never drained the indexer — lag ("Degraded —
+    // N behind") persisted until someone ran a search. Drain the
+    // same bounded catch-up `search.query` runs, then report the
+    // remaining lag honestly. A catch-up failure must not fail the
+    // status read itself; the lag number shows it.
+    let _ = catch_up(engine);
     let counts_all = index_counts(&engine.conn);
     let mut counts = Map::new();
     for record_type in RECORD_TYPES {
@@ -2996,11 +3008,27 @@ pub(crate) fn authoritative_ids(
 
 /// `search.reindex` — audited, `search:admin`-gated full reindex
 /// (per provider and optionally per record type), resumable, and
-/// verified by a post-rebuild reconciliation reporting zero drift
-/// before completion. Resumability: progress is recorded in
-/// `search_index_state.reindex_state_json`; re-running a reindex
-/// for the same scope continues from the last processed source id
-/// (the upsert path is idempotent, so re-running is always safe).
+/// verified by a post-rebuild drift check before completion.
+///
+/// #79: this used to rebuild the WHOLE corpus synchronously in one
+/// RPC (delete all, re-index every record with a commit per
+/// document, then reconcile + verify each rebuilding every document
+/// again, then FTS5 OPTIMIZE). The engine serves RPCs
+/// single-threaded, so one reindex wedged every other call for its
+/// whole duration — and with Elasticsearch configured but down,
+/// each document additionally paid a network timeout in the mirror
+/// path, turning 668 audit documents into an apparent hang.
+///
+/// Now each call processes at most [`SEARCH_REINDEX_CHUNK`] records
+/// in one transaction and returns `status: "running"` with
+/// `remaining > 0`; the caller repeats the call (the UI loops) and
+/// other RPCs interleave between chunks. Progress (cursor +
+/// cumulative counts) is recorded in
+/// `search_index_state.reindex_state_json`; the cursor is the last
+/// processed (record type, source id) in enumeration order, so
+/// resume is exact across types. The final chunk verifies drift by
+/// set difference (authoritative ids vs indexed ids) — no document
+/// rebuilds — and only then marks completion.
 pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "search.reindex", Some(PERM_SEARCH_ADMIN))?;
     let record_type = p_opt_str(params, "recordType").map(|s| s.to_string());
@@ -3009,130 +3037,179 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
             return Err(ApiError::validation(format!("Unknown record type: {t}")));
         }
     }
+    let chunk = p_opt_i64(params, "chunkSize")
+        .unwrap_or(SEARCH_REINDEX_CHUNK)
+        .clamp(1, SEARCH_REINDEX_CHUNK);
     let started = std::time::Instant::now();
-    // Resume point for this scope (if a previous run stopped
-    // mid-way); the companion rows for the scope are deleted up
-    // front so a re-run cannot leave stale rows behind, then every
-    // authoritative record is re-indexed through the normal path.
-    let resume_from: Option<String> = {
-        let state: Option<String> = engine
-            .conn
-            .query_row(
-                "SELECT reindex_state_json FROM search_index_state WHERE id = 'search-indexer'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(ApiError::from)?
-            .flatten();
-        state.and_then(|s| {
-            let v: Value = serde_json::from_str(&s).ok()?;
-            if v.get("recordType").and_then(|x| x.as_str())
-                == record_type.as_deref().or(Some("__all__"))
-                && v.get("status").and_then(|x| x.as_str()) == Some("running")
-            {
-                v.get("lastSourceId")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
+    let scope_key = record_type.as_deref().unwrap_or("__all__").to_string();
+
+    // Resume state for this scope, if a previous chunk stopped
+    // mid-way. A different scope (or a completed run) starts fresh:
+    // the scope's index rows are cleared on the first chunk so a
+    // re-run cannot leave stale rows behind.
+    let prior: Option<Value> = engine
+        .conn
+        .query_row(
+            "SELECT reindex_state_json FROM search_index_state WHERE id = 'search-indexer'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let resuming = prior.as_ref().is_some_and(|v| {
+        v.get("scope").and_then(|x| x.as_str()) == Some(scope_key.as_str())
+            && v.get("status").and_then(|x| x.as_str()) == Some("running")
+    });
+    let (mut indexed, mut skipped, cursor) = if resuming {
+        let v = prior.as_ref().unwrap();
+        (
+            v.get("indexed").and_then(|x| x.as_i64()).unwrap_or(0),
+            v.get("skipped").and_then(|x| x.as_i64()).unwrap_or(0),
+            match (
+                v.get("lastRecordType").and_then(|x| x.as_str()),
+                v.get("lastSourceId").and_then(|x| x.as_str()),
+            ) {
+                (Some(rt), Some(id)) => Some((rt.to_string(), id.to_string())),
+                _ => None,
+            },
+        )
+    } else {
+        (0, 0, None)
     };
+
     let ids = authoritative_ids(&engine.conn, record_type.as_deref()).map_err(ApiError::from)?;
     let total = ids.len() as i64;
-    // Clear the scope's index rows first (in-place rebuild; the
-    // corpora are small and the rebuild runs synchronously — the
-    // FTS5 spec's shadow-table swap is recorded as a future
-    // optimisation for large corpora, not implemented in v1).
-    if resume_from.is_none() {
-        match &record_type {
-            Some(t) => {
-                let stale: Vec<i64> = {
-                    let mut stmt = engine
-                        .conn
-                        .prepare("SELECT id FROM search_documents WHERE record_type = ?1")
-                        .map_err(ApiError::from)?;
-                    let rows = stmt
-                        .query_map(params![t], |r| r.get::<_, i64>(0))
-                        .map_err(ApiError::from)?;
-                    let mut out = Vec::new();
-                    for r in rows {
-                        out.push(r.map_err(ApiError::from)?);
-                    }
-                    out
-                };
-                for id in stale {
+    // Position after the cursor in enumeration order. If the cursor
+    // record vanished mid-reindex, restart the scope rather than
+    // silently skipping records.
+    let start_at = match &cursor {
+        None => 0,
+        Some((rt, id)) => match ids.iter().position(|(t, s)| t == rt && s == id) {
+            Some(pos) => pos + 1,
+            None => {
+                indexed = 0;
+                skipped = 0;
+                0
+            }
+        },
+    };
+    let fresh = start_at == 0 && !resuming || (cursor.is_some() && start_at == 0);
+    let end_at = (start_at + chunk as usize).min(ids.len());
+    let batch = &ids[start_at..end_at];
+    let remaining = (ids.len() - end_at) as i64;
+    let mut last: Option<(String, String)> = cursor.clone();
+
+    // One transaction per chunk: per-document savepoints nest inside
+    // it, so a chunk costs one commit/fsync, not one per document.
+    engine
+        .conn
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(ApiError::from)?;
+    let chunk_result = (|| -> Result<(), ApiError> {
+        if fresh {
+            match &record_type {
+                Some(t) => {
                     engine
                         .conn
                         .execute(
-                            "DELETE FROM search_documents_fts WHERE rowid = ?1",
-                            params![id],
+                            "DELETE FROM search_documents_fts WHERE rowid IN (SELECT id FROM search_documents WHERE record_type = ?1)",
+                            params![t],
+                        )
+                        .map_err(ApiError::from)?;
+                    engine
+                        .conn
+                        .execute(
+                            "DELETE FROM search_documents WHERE record_type = ?1",
+                            params![t],
                         )
                         .map_err(ApiError::from)?;
                 }
-                engine
-                    .conn
-                    .execute(
-                        "DELETE FROM search_documents WHERE record_type = ?1",
-                        params![t],
-                    )
-                    .map_err(ApiError::from)?;
-            }
-            None => {
-                engine
-                    .conn
-                    .execute("DELETE FROM search_documents_fts", [])
-                    .map_err(ApiError::from)?;
-                engine
-                    .conn
-                    .execute("DELETE FROM search_documents", [])
-                    .map_err(ApiError::from)?;
+                None => {
+                    engine
+                        .conn
+                        .execute("DELETE FROM search_documents_fts", [])
+                        .map_err(ApiError::from)?;
+                    engine
+                        .conn
+                        .execute("DELETE FROM search_documents", [])
+                        .map_err(ApiError::from)?;
+                }
             }
         }
-    }
-    let mut indexed: i64 = 0;
-    let mut skipped: i64 = 0;
-    let mut last_source_id: Option<String> = None;
-    for (rt, source_id) in &ids {
-        if let Some(resume) = &resume_from {
-            if source_id <= resume {
-                continue;
+        for (rt, source_id) in batch {
+            match apply_record(engine, rt, source_id) {
+                Ok(_) => indexed += 1,
+                Err(e) => {
+                    // A redaction failure (terminal) or persistent DB
+                    // error on one record must not abort the rebuild:
+                    // the record stays unindexed and the final drift
+                    // check reports it. Only id/type/reason recorded.
+                    skipped += 1;
+                    let _ = engine.audit(
+                        &ctx.username,
+                        "search.reindex.skip",
+                        source_id,
+                        "failure",
+                        &format!("record type {rt}: {}", e.message()),
+                    );
+                }
             }
+            last = Some((rt.clone(), source_id.clone()));
         }
-        match apply_record(engine, rt, source_id) {
-            Ok(_) => indexed += 1,
-            Err(e) => {
-                // A redaction failure (terminal) or persistent DB
-                // error on one record must not abort the rebuild:
-                // the record stays unindexed and reconcile reports
-                // it as drift. Only id/type/reason are recorded.
-                skipped += 1;
-                let _ = engine.audit(
-                    &ctx.username,
-                    "search.reindex.skip",
-                    source_id,
-                    "failure",
-                    &format!("record type {rt}: {}", e.message()),
-                );
-            }
-        }
-        last_source_id = Some(source_id.clone());
-        if indexed % 100 == 0 {
-            let _ = engine.conn.execute(
+        let state = json!({
+            "scope": scope_key,
+            "recordType": record_type,
+            "status": if remaining > 0 { "running" } else { "verifying" },
+            "lastRecordType": last.as_ref().map(|(rt, _)| rt.clone()),
+            "lastSourceId": last.as_ref().map(|(_, id)| id.clone()),
+            "indexed": indexed,
+            "skipped": skipped,
+            "total": total,
+        });
+        engine
+            .conn
+            .execute(
                 "UPDATE search_index_state SET reindex_state_json = ?1, updated_at = ?2 WHERE id = 'search-indexer'",
-                params![
-                    json!({"recordType": record_type, "status": "running", "lastSourceId": last_source_id, "indexed": indexed, "total": total}).to_string(),
-                    now_str(),
-                ],
-            );
+                params![state.to_string(), now_str()],
+            )
+            .map_err(ApiError::from)?;
+        Ok(())
+    })();
+    match chunk_result {
+        Ok(()) => engine
+            .conn
+            .execute_batch("COMMIT")
+            .map_err(ApiError::from)?,
+        Err(e) => {
+            let _ = engine.conn.execute_batch("ROLLBACK");
+            return Err(e);
         }
     }
-    // Post-rebuild reconciliation must report zero drift before the
-    // rebuild is marked complete.
-    let reconcile = reconcile_internal(engine, record_type.as_deref())?;
-    let drift = reconcile["drift"].as_i64().unwrap_or(-1);
+
     let duration_ms = started.elapsed().as_millis() as i64;
+    if remaining > 0 {
+        // Bounded chunk done; engine is free for other RPCs until
+        // the caller asks for the next chunk.
+        return Ok(json!({
+            "recordType": record_type,
+            "indexed": indexed,
+            "durationMs": duration_ms,
+            "total": total,
+            "skipped": skipped,
+            "drift": Value::Null,
+            "remaining": remaining,
+            "status": "running",
+            "elasticsearch": Value::Null,
+        }));
+    }
+
+    // Final chunk: cheap drift verification by set difference —
+    // authoritative ids vs indexed ids in scope, plus orphan FTS5
+    // rows. No document is rebuilt here (the old reconcile+verify
+    // rebuilt every document twice more inside the same RPC).
+    let drift = reindex_drift(engine, &ids, record_type.as_deref())?;
     let (status, result) = if drift == 0 && skipped == 0 {
         ("completed", "success")
     } else {
@@ -3143,6 +3220,8 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
     // stay in step. An unreachable cluster is reported honestly in
     // the result (never as a silent success) and the ES documents
     // are queued for the bounded drain via the normal mirror path.
+    // (Per-document mirroring already happened chunk by chunk; this
+    // rebuild is bulk-batched and probe-gated in `rebuild_es`.)
     let mut es_rebuild: Value = Value::Null;
     if crate::elasticsearch::es_configured(&engine.conn) {
         match crate::elasticsearch::rebuild_es(engine, record_type.as_deref()) {
@@ -3158,7 +3237,7 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
     let _ = engine.conn.execute(
         "UPDATE search_index_state SET reindex_state_json = ?1, updated_at = ?2 WHERE id = 'search-indexer'",
         params![
-            json!({"recordType": record_type, "status": status, "lastSourceId": last_source_id, "indexed": indexed, "total": total, "drift": drift}).to_string(),
+            json!({"scope": scope_key, "recordType": record_type, "status": status, "lastRecordType": last.as_ref().map(|(rt, _)| rt.clone()), "lastSourceId": last.as_ref().map(|(_, id)| id.clone()), "indexed": indexed, "skipped": skipped, "total": total, "drift": drift}).to_string(),
             now_str(),
         ],
     );
@@ -3169,13 +3248,6 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
         result,
         &format!("indexed {indexed}/{total} records, skipped {skipped}, post-rebuild drift {drift}, {duration_ms}ms"),
     );
-    // `OPTIMIZE` after a large rebuild merges FTS5 b-tree segments.
-    if total >= 100 {
-        let _ = engine.conn.execute(
-            "INSERT INTO search_documents_fts(search_documents_fts) VALUES('optimize')",
-            [],
-        );
-    }
     Ok(json!({
         "recordType": record_type,
         "indexed": indexed,
@@ -3183,9 +3255,62 @@ pub fn search_reindex(engine: &Engine, params: &Value) -> Result<Value, ApiError
         "total": total,
         "skipped": skipped,
         "drift": drift,
+        "remaining": 0,
         "status": status,
         "elasticsearch": es_rebuild,
     }))
+}
+
+/// Post-rebuild drift by set difference: authoritative records with
+/// no index row, index rows in scope with no authoritative record,
+/// and orphan FTS5 rows. SQL/id sets only — never rebuilds a
+/// document, so verifying 668 audit documents is milliseconds.
+fn reindex_drift(
+    engine: &Engine,
+    ids: &[(String, String)],
+    record_type: Option<&str>,
+) -> Result<i64, ApiError> {
+    let authoritative: std::collections::HashSet<(&str, &str)> =
+        ids.iter().map(|(rt, id)| (rt.as_str(), id.as_str())).collect();
+    let indexed_rows: Vec<(String, String)> = {
+        let mut sql =
+            "SELECT record_type, source_id FROM search_documents WHERE 1=1".to_string();
+        let mut args: Vec<String> = Vec::new();
+        if let Some(t) = record_type {
+            sql.push_str(" AND record_type = ?");
+            args.push(t.to_string());
+        }
+        let mut stmt = engine.conn.prepare(&sql).map_err(ApiError::from)?;
+        let arg_refs: Vec<&dyn rusqlite::types::ToSql> = args
+            .iter()
+            .map(|a| a as &dyn rusqlite::types::ToSql)
+            .collect();
+        let rows = stmt
+            .query_map(&arg_refs[..], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(ApiError::from)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(ApiError::from)?);
+        }
+        out
+    };
+    let indexed: std::collections::HashSet<(&str, &str)> = indexed_rows
+        .iter()
+        .map(|(rt, id)| (rt.as_str(), id.as_str()))
+        .collect();
+    let missing = authoritative.difference(&indexed).count() as i64;
+    let orphans = indexed.difference(&authoritative).count() as i64;
+    let orphan_fts: i64 = engine
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM search_documents_fts WHERE rowid NOT IN (SELECT id FROM search_documents)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    Ok(missing + orphans + orphan_fts)
 }
 
 /// Reconciliation core (shared by `search.reconcile` and the

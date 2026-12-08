@@ -145,11 +145,22 @@ export function SearchStatusPage() {
 
   const runRebuild = async () => {
     setActionLoading(true);
-    const res = await getApi().reindexSearch(
+    // #79: reindex is chunked (bounded per engine call so it can
+    // never wedge the engine); repeat until it stops reporting
+    // `running`, showing progress between chunks.
+    let res = await getApi().reindexSearch(
       rebuildType
         ? (rebuildType as (typeof SEARCH_RECORD_TYPES)[number])
         : undefined,
     );
+    for (let chunk = 0; res.ok && res.data.status === "running" && chunk < 10000; chunk += 1) {
+      setLastReindex(res.data);
+      res = await getApi().reindexSearch(
+        rebuildType
+          ? (rebuildType as (typeof SEARCH_RECORD_TYPES)[number])
+          : undefined,
+      );
+    }
     setActionLoading(false);
     setRebuildOpen(false);
     if (!res.ok) {

@@ -246,8 +246,9 @@ fn fts5_status_honest_and_backfill_completes_on_first_query() {
     let mut rpc = Rpc::new();
     let (admin, _op, _appr, _ro) = rpc.users();
 
-    // Before any query: the index is empty (nothing backfilled yet),
-    // the provider is honestly FTS5 and Elasticsearch is honestly
+    // #79: status drains the bounded catch-up itself, so by the
+    // time it reports, backfill/lag have been worked down. The
+    // provider is honestly FTS5 and Elasticsearch is honestly
     // not configured.
     let st = rpc.status(&admin);
     assert_eq!(st["provider"], "fts5");
@@ -261,14 +262,10 @@ fn fts5_status_honest_and_backfill_completes_on_first_query() {
     assert_eq!(st["redactionVersion"], 1);
     assert!(st["sqliteVersion"].as_str().unwrap().starts_with("3."));
     assert_eq!(st["counts"]["incident"], 0);
-    assert_eq!(st["counts"]["user"], 0);
-    assert_eq!(st["counts"]["role"], 0);
-    assert_eq!(st["backfill"]["done"], false);
-
-    // Backfill incomplete -> health reports the index degraded.
-    let entry = rpc.health_search_index(&admin);
-    assert_eq!(entry["state"], "degraded");
-    assert!(entry["detail"].as_str().unwrap().contains("backfill"));
+    assert!(st["counts"]["user"].as_i64().unwrap() >= 4);
+    assert!(st["counts"]["role"].as_i64().unwrap() >= 4);
+    assert_eq!(st["backfill"]["done"], true);
+    assert_eq!(st["lag"], 0);
 
     // One query runs the backfill pass: the seeded users/roles and
     // the audit trail from setup become searchable.
@@ -305,13 +302,13 @@ fn event_driven_indexing_and_lag_and_replay() {
     let inc = make_incident(&mut rpc, &op, "Zebra uplink flapping north");
     let id = inc["id"].as_str().unwrap().to_string();
 
-    // The create emitted an event; before any query the search
-    // consumer still has a pending delivery — lag is visible.
+    // #79: status drains lag itself (the shell badge polls status,
+    // not search) — after the create, one status call indexes the
+    // pending event and reports lag 0 instead of "Degraded — N
+    // behind" persisting until someone searches.
     let st = rpc.status(&admin);
-    assert!(
-        st["lag"].as_i64().unwrap() >= 1,
-        "lag must be visible: {st}"
-    );
+    assert_eq!(st["lag"], 0, "status must drain lag: {st}");
+    assert_eq!(st["counts"]["incident"], 1);
 
     // search.query runs the bounded catch-up itself: no explicit
     // outbox.dispatch is needed for the record to become findable.
@@ -812,4 +809,61 @@ fn empty_and_invalid_queries_are_harmless() {
     assert_eq!(res["total"], 0);
     let res = rpc.search(&op, json!({"query": "empty", "recordTypes": ["incident"]}));
     assert_eq!(res["total"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// #79: chunked reindex cannot wedge the engine; status drains lag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reindex_668_audit_docs_is_chunked_and_status_drains_lag() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    make_incident(&mut rpc, &op, "Chunked reindex probe incident");
+
+    // Seed the live corpus shape from #79: 668 audit documents.
+    {
+        let mut db = rusqlite::Connection::open(rpc.dir.join("molecule.db")).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..668 {
+            tx.execute(
+                "INSERT INTO audit(id, actor, action, resource, timestamp, result, reason, prev_hash, hash) VALUES (?1, 'admin', 'test.action', ?2, '2026-12-09T00:00:00Z', 'success', '', 'x', 'y')",
+                rusqlite::params![format!("audit-seed-{n:04}"), format!("res-{n}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // One reindex call is bounded: it must return `running` with
+    // work remaining, not rebuild the whole corpus in one RPC.
+    let first = rpc.ok("search.reindex", json!({"sessionId": admin}));
+    assert_eq!(first["status"], "running", "first chunk: {first}");
+    assert!(first["remaining"].as_i64().unwrap() > 0);
+    assert!(first["indexed"].as_i64().unwrap() <= 200);
+
+    // The engine is not wedged between chunks: other RPCs answer.
+    let st = rpc.status(&admin);
+    assert_eq!(st["lag"], 0);
+
+    // Repeating the call resumes and completes with zero drift.
+    let mut last = first;
+    for _ in 0..50 {
+        if last["status"] != "running" {
+            break;
+        }
+        last = rpc.ok("search.reindex", json!({"sessionId": admin}));
+    }
+    assert_eq!(last["status"], "completed", "final chunk: {last}");
+    assert_eq!(last["remaining"], 0);
+    assert_eq!(last["drift"], 0);
+    assert!(last["total"].as_i64().unwrap() >= 668);
+    assert_eq!(last["indexed"], last["total"]);
+
+    // Status drains any lag the reindex audit row created and the
+    // audit corpus is indexed; search still finds the incident.
+    let st = rpc.status(&admin);
+    assert_eq!(st["lag"], 0);
+    assert!(st["counts"]["audit"].as_i64().unwrap() >= 668);
+    assert_eq!(rpc.results(&op, "chunked reindex probe").len(), 1);
 }
