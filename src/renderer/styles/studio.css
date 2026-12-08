@@ -2732,73 +2732,101 @@ td .studio-row-actions{margin-top:0;flex-wrap:nowrap}
   }
 }
 
-/* #38 Builder 360: macOS-clean, canvas-first, collapsible everything */
-.studio{border:none;border-radius:0;background:var(--sheet)}
-.studio-topbar{min-height:48px;padding:6px 14px;background:var(--surface);border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:12px}
-.studio-topbar strong{font-size:15px;letter-spacing:-.01em}
-.studio-crumb{color:var(--ink-muted);font-size:13px}
-.studio-top-actions{display:flex;gap:2px;margin-left:auto;align-items:center;flex-wrap:wrap}
-.studio-top-actions button{min-height:30px;padding:4px 10px;border-radius:999px;font-size:13px}
-.studio-workspace{transition:grid-template-columns .22s ease}
-.studio-sidebar,.studio-inspector{background:var(--surface);padding:10px;overflow-y:auto}
-.studio-sidebar{border-right:1px solid var(--rule)} .studio-inspector{border-left:1px solid var(--rule)}
-.studio-sidebar.collapsed,.studio-inspector.collapsed{visibility:visible;overflow:hidden;padding:8px 4px}
-.studio-sidebar.collapsed .studio-fold,.studio-inspector.collapsed .studio-fold{display:none}
-.studio-rail-btn{width:36px;height:36px;border-radius:10px;border:1px solid var(--rule);background:var(--surface-2);color:var(--ink);font-size:18px;cursor:pointer}
-.studio-rail-btn:hover{background:var(--accent-subtle,var(--surface-2))}
-.studio-fold{border-bottom:1px solid var(--rule);padding:6px 0 10px}
-.studio-fold>summary{cursor:pointer;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-muted);padding:6px 4px;list-style:none}
-.studio-fold>summary::-webkit-details-marker{display:none}
-.studio-fold>summary::before{content:"›";display:inline-block;margin-right:6px;transition:transform .15s}
-.studio-fold[open]>summary::before{transform:rotate(90deg)}
-.studio-main{padding:10px 14px;background:var(--sheet)}
-.studio-heading{display:flex;align-items:center;gap:12px;padding:2px 0 8px}
-.studio-heading-meta{display:flex;gap:10px;color:var(--ink-muted);font-size:12px;align-items:center}
-.studio-heading-right{margin-left:auto;display:flex;gap:6px;align-items:center}
-.studio-tabs{display:inline-flex;gap:2px;background:var(--surface-2);border:1px solid var(--rule);border-radius:999px;padding:3px;margin:4px 0 10px}
-.studio-tab{border:none;background:transparent;border-radius:999px;padding:5px 14px;font-size:13px;color:var(--ink-muted);cursor:pointer}
-.studio-tab.active{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 1px 4px rgba(18,35,58,.14)}
-.studio-canvas-wrap{position:relative;border:1px solid var(--rule);border-radius:16px;overflow:hidden;background:var(--surface);box-shadow:0 8px 28px rgba(18,35,58,.08)}
-.studio-canvas-toolbar{position:absolute;z-index:5;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:4px;align-items:center;background:var(--surface);border:1px solid var(--rule);border-radius:999px;padding:4px 8px;box-shadow:0 6px 20px rgba(18,35,58,.14);font-size:12px;color:var(--ink-muted)}
-.studio-canvas-toolbar button{border-radius:999px;min-height:26px;padding:2px 9px}
-.studio-graph{background-image:radial-gradient(circle,var(--rule-strong) 1px,transparent 1px);background-size:22px 22px;background-color:var(--sheet)}
-.studio-node{background:var(--surface);border:1px solid var(--rule);border-radius:14px;box-shadow:0 4px 16px rgba(18,35,58,.10);padding:10px 12px}
-.studio-node.selected{border-color:var(--primary);box-shadow:0 0 0 3px var(--highlight-soft,rgba(15,76,156,.16)),0 6px 18px rgba(18,35,58,.12)}
-.studio-palette-item{width:100%;text-align:left;border:1px solid transparent;background:transparent;border-radius:10px;padding:7px 9px;cursor:pointer;color:var(--ink)}
-.studio-palette-item:hover:not(:disabled){background:var(--surface-2);border-color:var(--rule)}
-.studio-palette-group{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-faint);margin:12px 4px 4px}
-.studio-search,.studio-select{width:100%;border-radius:10px;border:1px solid var(--rule);background:var(--surface-2);padding:7px 10px;color:var(--ink)}
-.studio-statusbar{min-height:28px;font-size:12px;color:var(--ink-muted);background:var(--surface);border-top:1px solid var(--rule);display:flex;gap:16px;align-items:center;padding:4px 14px}
-.studio-focus .studio-main{padding:6px 10px}
-@media (prefers-reduced-motion:reduce){.studio-workspace,.studio-fold>summary::before{transition:none}}
-@media (max-width:1100px){.studio-canvas-toolbar{left:8px;transform:none;max-width:calc(100% - 16px);overflow-x:auto}}
-.studio-canvas-toolbar{flex-wrap:nowrap;white-space:nowrap}
-.studio-issues{margin:0 0 10px;padding:8px 12px 8px 28px;border-radius:12px;font-size:13px}
+/* #38 Builder 360: macOS-clean, canvas-first, collapsible everything.
+   ALL rules below are scoped under .studio--builder (added only when
+   view==="builder") so Approvals/Runs/companion views keep the
+   premium-elevation chrome and are not restyled by Builder rules. */
+.studio--builder{border:none;border-radius:0;background:var(--sheet)}
+.studio--builder .studio-topbar{min-height:48px;padding:6px 14px;background:var(--surface);border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:12px}
+.studio--builder .studio-topbar strong{font-size:15px;letter-spacing:-.01em}
+.studio--builder .studio-crumb{color:var(--ink-muted);font-size:13px}
+.studio--builder .studio-top-actions{display:flex;gap:2px;margin-left:auto;align-items:center;flex-wrap:wrap}
+.studio--builder .studio-top-actions button{min-height:30px;padding:4px 10px;border-radius:999px;font-size:13px}
+.studio--builder .studio-workspace{transition:grid-template-columns .22s ease}
+.studio--builder .studio-sidebar,.studio--builder .studio-inspector{background:var(--surface);padding:10px;overflow-y:auto}
+.studio--builder .studio-sidebar{border-right:1px solid var(--rule)} .studio-inspector{border-left:1px solid var(--rule)}
+.studio--builder .studio-sidebar.collapsed,.studio--builder .studio-inspector.collapsed{visibility:visible;overflow:hidden;padding:8px 4px}
+.studio--builder .studio-sidebar.collapsed .studio-fold,.studio--builder .studio-inspector.collapsed .studio-fold{display:none}
+.studio--builder .studio-rail-btn{width:36px;height:36px;border-radius:10px;border:1px solid var(--rule);background:var(--surface-2);color:var(--ink);font-size:18px;cursor:pointer}
+.studio--builder .studio-rail-btn:hover{background:var(--accent-subtle,var(--surface-2))}
+.studio--builder .studio-fold{border-bottom:1px solid var(--rule);padding:6px 0 10px}
+.studio--builder .studio-fold>summary{cursor:pointer;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-muted);padding:6px 4px;list-style:none}
+.studio--builder .studio-fold>summary::-webkit-details-marker{display:none}
+.studio--builder .studio-fold>summary::before{content:"›";display:inline-block;margin-right:6px;transition:transform .15s}
+.studio--builder .studio-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--builder .studio-main{padding:10px 14px;background:var(--sheet)}
+.studio--builder .studio-heading{display:flex;align-items:center;gap:12px;padding:2px 0 8px}
+.studio--builder .studio-heading-meta{display:flex;gap:10px;color:var(--ink-muted);font-size:12px;align-items:center}
+.studio--builder .studio-heading-right{margin-left:auto;display:flex;gap:6px;align-items:center}
+.studio--builder .studio-tabs{display:inline-flex;gap:2px;background:var(--surface-2);border:1px solid var(--rule);border-radius:999px;padding:3px;margin:4px 0 10px}
+.studio--builder .studio-tab{border:none;background:transparent;border-radius:999px;padding:5px 14px;font-size:13px;color:var(--ink-muted);cursor:pointer}
+.studio--builder .studio-tab.active{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 1px 4px rgba(18,35,58,.14)}
+.studio--builder .studio-canvas-wrap{position:relative;border:1px solid var(--rule);border-radius:16px;overflow:hidden;background:var(--surface);box-shadow:0 8px 28px rgba(18,35,58,.08)}
+.studio--builder .studio-canvas-toolbar{position:absolute;z-index:5;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:4px;align-items:center;background:var(--surface);border:1px solid var(--rule);border-radius:999px;padding:4px 8px;box-shadow:0 6px 20px rgba(18,35,58,.14);font-size:12px;color:var(--ink-muted)}
+.studio--builder .studio-canvas-toolbar button{border-radius:999px;min-height:26px;padding:2px 9px}
+.studio--builder .studio-graph{background-image:radial-gradient(circle,var(--rule-strong) 1px,transparent 1px);background-size:22px 22px;background-color:var(--sheet)}
+.studio--builder .studio-node{background:var(--surface);border:1px solid var(--rule);border-radius:14px;box-shadow:0 4px 16px rgba(18,35,58,.10);padding:10px 12px}
+.studio--builder .studio-node.selected{border-color:var(--primary);box-shadow:0 0 0 3px var(--highlight-soft,rgba(15,76,156,.16)),0 6px 18px rgba(18,35,58,.12)}
+.studio--builder .studio-palette-item{width:100%;text-align:left;border:1px solid transparent;background:transparent;border-radius:10px;padding:7px 9px;cursor:pointer;color:var(--ink)}
+.studio--builder .studio-palette-item:hover:not(:disabled){background:var(--surface-2);border-color:var(--rule)}
+.studio--builder .studio-palette-group{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-faint);margin:12px 4px 4px}
+.studio--builder .studio-search,.studio--builder .studio-select{width:100%;border-radius:10px;border:1px solid var(--rule);background:var(--surface-2);padding:7px 10px;color:var(--ink)}
+.studio--builder .studio-statusbar{min-height:28px;font-size:12px;color:var(--ink-muted);background:var(--surface);border-top:1px solid var(--rule);display:flex;gap:16px;align-items:center;padding:4px 14px}
+.studio--builder .studio-focus .studio-main{padding:6px 10px}
+@media (prefers-reduced-motion:reduce){.studio--builder .studio-workspace,.studio--builder .studio-fold>summary::before{transition:none}}
+@media (max-width:1100px){.studio--builder .studio-canvas-toolbar{left:8px;transform:none;max-width:calc(100% - 16px);overflow-x:auto}}
+.studio--builder .studio-canvas-toolbar{flex-wrap:nowrap;white-space:nowrap}
+.studio--builder .studio-issues{margin:0 0 10px;padding:8px 12px 8px 28px;border-radius:12px;font-size:13px}
 
 /* #38 ChatGPT P0/P1: targets, overflow, rails, folds, chevron, sim honesty */
 /* Toolbar: 40px hit targets, one row that scrolls instead of wrapping
-   the topbar taller or pushing actions off-canvas. */
+the topbar taller or pushing actions off-canvas. */
 .studio-topbar-title{min-width:0;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.studio-top-actions{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;max-width:100%;scrollbar-width:thin;padding:2px}
-.studio-top-actions button{min-height:40px;min-width:40px;padding:6px 12px;flex:none;white-space:nowrap}
-.studio-canvas-toolbar{max-width:calc(100% - 16px);overflow-x:auto;scrollbar-width:thin}
-.studio-canvas-toolbar button{min-height:40px;min-width:40px;padding:6px 12px;flex:none}
-.studio-heading-right button{min-height:40px}
+.studio--builder .studio-top-actions{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--builder .studio-top-actions button{min-height:40px;min-width:40px;padding:6px 12px;flex:none;white-space:nowrap}
+.studio--builder .studio-canvas-toolbar{max-width:calc(100% - 16px);overflow-x:auto;scrollbar-width:thin}
+.studio--builder .studio-canvas-toolbar button{min-height:40px;min-width:40px;padding:6px 12px;flex:none}
+.studio--builder .studio-heading-right button{min-height:40px}
 /* Rails: full 40px+ target with a visible name, not a bare glyph. */
-.studio-rail-btn{width:40px;min-height:44px;height:auto;display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 0}
-.studio-rail-label{writing-mode:vertical-rl;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-muted)}
-.studio-sidebar.collapsed,.studio-inspector.collapsed{display:flex;justify-content:center;align-items:flex-start}
+.studio--builder .studio-rail-btn{width:40px;min-height:44px;height:auto;display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 0}
+.studio--builder .studio-rail-label{writing-mode:vertical-rl;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-muted)}
+.studio--builder .studio-sidebar.collapsed,.studio--builder .studio-inspector.collapsed{display:flex;justify-content:center;align-items:flex-start}
 /* Fold summaries are controls: 44px target, visible focus. */
-.studio-fold>summary{min-height:44px;display:flex;align-items:center;padding:8px 4px;border-radius:8px}
-.studio-fold>summary:focus-visible,.studio-rail-btn:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+.studio--builder .studio-fold>summary{min-height:44px;display:flex;align-items:center;padding:8px 4px;border-radius:8px}
+.studio--builder .studio-fold>summary:focus-visible,.studio--builder .studio-rail-btn:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
 /* Select chevron follows the theme (app.css light/dark SVG); the old
-   hardcoded stroke was near-invisible in dark mode. background-color
-   only, so the themed background-image is never reset. */
-.studio-search,.studio-select{background-color:var(--surface-2)}
-.studio-select{appearance:none;-webkit-appearance:none;background-repeat:no-repeat;background-position:right 10px center;background-size:10px 6px;padding-right:32px;min-height:40px}
-:root[data-theme="light"] .studio-select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2342576E' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E")}
-:root[data-theme="dark"] .studio-select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23B7C9DA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E")}
+hardcoded stroke was near-invisible in dark mode. background-color
+   only,so the themed background-image is never reset. */
+.studio-search,.studio--builder .studio-select{background-color:var(--surface-2)}
+.studio--builder .studio-select{appearance:none;-webkit-appearance:none;background-repeat:no-repeat;background-position:right 10px center;background-size:10px 6px;padding-right:32px;min-height:40px}
+:root[data-theme="light"] .studio--builder .studio-select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2342576E' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E")}
+:root[data-theme="dark"] .studio--builder .studio-select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23B7C9DA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E")}
 /* Simulated is not success: neutral/info marker, never green-ok. */
-.studio-dot.simulated{background:var(--highlight)}
-.studio-minimap-node.sim-simulated{stroke:var(--highlight)}
-@media (prefers-reduced-motion:reduce){.studio-rail-btn,.studio-fold>summary{transition:none}}
+.studio--builder .studio-dot.simulated{background:var(--highlight)}
+.studio--builder .studio-minimap-node.sim-simulated{stroke:var(--highlight)}
+@media (prefers-reduced-motion:reduce){.studio--builder .studio-rail-btn,.studio--builder .studio-fold>summary{transition:none}}
+
+/* #38 responsive rails (<=1100px): Builder never stacks into rows.
+   Palette/inspector stay as 48px side rails flanking the canvas;
+   expanding one opens it as an overlay drawer over the canvas
+   instead of pushing the canvas into a stacked row. Overrides the
+   generic <=1100px single-column stack for Builder only. */
+@media (max-width:1100px){
+  .studio--builder{height:calc(100vh - 120px);min-height:0}
+  .studio--builder .studio-workspace{position:relative;grid-template-columns:48px minmax(0,1fr) 48px;grid-template-rows:minmax(0,1fr)}
+  .studio--builder .studio-separator{display:none}
+  .studio--builder .studio-sidebar{grid-column:1;grid-row:1}
+  .studio--builder .studio-main{grid-column:2;grid-row:1;overflow-y:auto}
+  .studio--builder .studio-inspector{grid-column:3;grid-row:1}
+  .studio--builder .studio-sidebar.collapsed,.studio--builder .studio-inspector.collapsed{display:flex;visibility:visible;overflow:hidden;padding:8px 4px}
+  .studio--builder .studio-sidebar:not(.collapsed),.studio--builder .studio-inspector:not(.collapsed){position:absolute;top:0;bottom:0;z-index:30;width:min(320px,85vw);overflow-y:auto;box-shadow:0 12px 40px rgba(18,35,58,.28)}
+  .studio--builder .studio-sidebar:not(.collapsed){left:0;border-right:1px solid var(--rule)}
+  .studio--builder .studio-inspector:not(.collapsed){right:0;border-left:1px solid var(--rule)}
+  .studio--builder .studio-canvas-wrap{min-height:420px}
+  .studio--builder .studio-graph{min-height:380px}
+}
+@media (max-width:640px){
+  .studio--builder .studio-canvas-wrap{min-height:340px}
+  .studio--builder .studio-graph{min-height:300px}
+  .studio--builder .studio-minimap{display:none}
+}

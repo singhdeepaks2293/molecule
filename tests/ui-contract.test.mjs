@@ -96,15 +96,25 @@ test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", 
   assert.match(page, /hidden=\{!paletteShown\}/);
   assert.match(page, /hidden=\{!inspectorShown\}/);
   // Focus overlays saved pane prefs (initial + reversible).
-  assert.match(page, /const paletteShown = !focusMode && !paletteCollapsed/);
-  assert.match(page, /const inspectorShown = !focusMode && !inspectorCollapsed/);
+  assert.match(page, /const paletteShown = !focusMode && \(narrow \? narrowOpen === "palette" : !paletteCollapsed\)/);
+  assert.match(page, /const inspectorShown = !focusMode && \(narrow \? narrowOpen === "inspector" : !inspectorCollapsed\)/);
+  assert.match(page, /matchMedia\("\(max-width: 1100px\)"\)/);
   assert.doesNotMatch(page, /if \(next\) \{ setPaletteCollapsed\(true\)/);
   assert.match(page, /\? Shortcuts<\/Button>/);
   assert.match(page, /Local simulation<\/Button>/);
-  assert.match(studio, /\.studio-top-actions button\{min-height:40px;min-width:40px/);
-  assert.match(studio, /\.studio-top-actions\{flex-wrap:nowrap;overflow-x:auto/);
-  assert.match(studio, /\.studio-fold>summary\{min-height:44px/);
-  assert.match(studio, /\[data-theme="dark"\] \.studio-select\{background-image:/);
+  assert.match(studio, /\.studio--builder \.studio-top-actions button\{min-height:40px;min-width:40px/);
+  assert.match(studio, /\.studio--builder \.studio-top-actions\{flex-wrap:nowrap;overflow-x:auto/);
+  assert.match(studio, /\.studio--builder \.studio-fold>summary\{min-height:44px/);
+  assert.match(studio, /\[data-theme="dark"\] \.studio--builder \.studio-select\{background-image:/);
   assert.doesNotMatch(studio, /42576e/);
-  assert.match(studio, /\.studio-dot\.simulated\{background:var\(--highlight\)\}/);
+  assert.match(studio, /\.studio--builder \.studio-dot\.simulated\{background:var\(--highlight\)\}/);
+  // Builder CSS is scoped: class only on builder view, no unscoped
+  // Builder tail rules leaking into Approvals/Runs.
+  assert.match(page, /view === "builder" \? " studio--builder"/);
+  const tail = studio.slice(studio.indexOf("#38 Builder 360"));
+  assert.doesNotMatch(tail, /^\.studio[^-]/m);
+  // <=1100px: rails + overlay drawers, never stacked rows.
+  assert.match(tail, /@media \(max-width:1100px\)\{\s*\.studio--builder\{height:/);
+  assert.match(tail, /\.studio--builder \.studio-workspace\{position:relative;grid-template-columns:48px minmax\(0,1fr\) 48px/);
+  assert.match(tail, /\.studio-sidebar:not\(\.collapsed\)[^{]*\{position:absolute/);
 });

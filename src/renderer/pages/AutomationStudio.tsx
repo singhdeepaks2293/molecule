@@ -172,12 +172,23 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   // a rewrite of them: entering collapses both panes (including on
   // first load when focus was persisted), exiting restores exactly
   // the palette/inspector state the user had before.
-  const paletteShown = !focusMode && !paletteCollapsed;
-  const inspectorShown = !focusMode && !inspectorCollapsed;
-  const setFocus = (next: boolean) => { setFocusMode(next); try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch { /* storage unavailable */ } };
+  // <=1100px: panes are 48px rails; at most one opens, as an overlay
+  // drawer, so two expanded panes never cover the canvas. Narrow
+  // open state is session-only and never rewrites saved pane prefs.
+  const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 1100px)").matches);
+  const [narrowOpen, setNarrowOpen] = useState<"palette" | "inspector" | null>(null);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 1100px)");
+    const onChange = () => { setNarrow(mq.matches); if (!mq.matches) setNarrowOpen(null); };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const paletteShown = !focusMode && (narrow ? narrowOpen === "palette" : !paletteCollapsed);
+  const inspectorShown = !focusMode && (narrow ? narrowOpen === "inspector" : !inspectorCollapsed);
+  const setFocus = (next: boolean) => { setFocusMode(next); if (next) setNarrowOpen(null); try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch { /* storage unavailable */ } };
   const toggleFocus = () => setFocus(!focusMode);
-  const togglePalette = () => { if (focusMode) { setFocus(false); setPaletteCollapsed(false); } else setPaletteCollapsed((c) => !c); };
-  const toggleInspector = () => { if (focusMode) { setFocus(false); setInspectorCollapsed(false); } else setInspectorCollapsed((c) => !c); };
+  const togglePalette = () => { if (narrow) { setFocus(false); setNarrowOpen((o) => (o === "palette" ? null : "palette")); } else if (focusMode) { setFocus(false); setPaletteCollapsed(false); } else setPaletteCollapsed((c) => !c); };
+  const toggleInspector = () => { if (narrow) { setFocus(false); setNarrowOpen((o) => (o === "inspector" ? null : "inspector")); } else if (focusMode) { setFocus(false); setInspectorCollapsed(false); } else setInspectorCollapsed((c) => !c); };
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [tab, setTab] = useState<EditorTab>("visual");
   const [zoom, setZoom] = useState(1);
@@ -529,7 +540,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   }
 
   return (
-    <div className={`studio${focusMode ? " studio-focus" : ""}`}>
+    <div className={`studio${view === "builder" ? " studio--builder" : ""}${focusMode ? " studio-focus" : ""}`}>
       <header className="studio-topbar">
         <div className="studio-topbar-title">
           <strong>Builder</strong>
