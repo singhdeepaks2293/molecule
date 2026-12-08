@@ -344,6 +344,70 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
   },
 ];
 
+/**
+ * Fresh draft id for a template load (#43): the template's base id
+ * if free, else base-2, base-3, … against the definitions the
+ * engine actually returned. A template load is ALWAYS a new draft —
+ * it must never land on an existing definition id, where saving
+ * would mint a version over someone's workflow. If the id is taken
+ * between load and save, create refuses ("already exists") rather
+ * than overwriting. Ids stay within the engine's 128-char limit.
+ */
+export function freshTemplateDraftId(baseId: string, existingIds: Iterable<string>): string {
+  const taken = new Set(existingIds);
+  const base = baseId.trim().slice(0, 128) || "wf-template";
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`;
+    const candidate = `${base.slice(0, 128 - suffix.length)}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+export type TemplateCatalogueStatus = "supported" | "unsupported" | "unknown" | "control" | "never";
+
+export interface TemplateCatalogueCheck {
+  type: string;
+  status: TemplateCatalogueStatus;
+  note: string;
+}
+
+/**
+ * Catalogue check for a template's step types (#43). Honest about
+ * what is not known: with no catalogue loaded every non-control
+ * type is "unknown" — never assumed supported — and a type missing
+ * from a loaded catalogue is "unknown" too, not supported and not
+ * silently dropped. The engine re-validates at save/dispatch.
+ */
+export function templateCatalogueCheck(
+  types: string[],
+  catalogue: WorkflowCatalog | null,
+): TemplateCatalogueCheck[] {
+  return types.map((type) => {
+    if (isControlType(type)) {
+      const declared = catalogue?.controlSteps.find((c) => c.type === type);
+      return {
+        type,
+        status: "control" as const,
+        note: declared ? declared.displayName : "control step (engine structural step)",
+      };
+    }
+    if (!catalogue) {
+      return { type, status: "unknown" as const, note: "catalogue not loaded — support unknown" };
+    }
+    if (isNeverActionType(type, catalogue)) {
+      return { type, status: "never" as const, note: "NEVER list — engine refuses at save and dispatch" };
+    }
+    const action = catalogue.actions.find((a) => a.type === type);
+    if (!action) {
+      return { type, status: "unknown" as const, note: "not in the loaded catalogue — support unknown" };
+    }
+    return action.supported
+      ? { type, status: "supported" as const, note: action.displayName }
+      : { type, status: "unsupported" as const, note: action.supportNote ?? "not supported; refuses at dispatch" };
+  });
+}
+
 /* ---------------- simulation (local, honest) ---------------- */
 
 export interface SimTraceEntry {

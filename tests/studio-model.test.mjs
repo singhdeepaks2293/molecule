@@ -120,3 +120,37 @@ test("simulation honesty: unsupported/unknown never simulated", () => {
   const loop = studio.simulate([{key:"l",type:"control.loop",params:{},maxAttempts:1,count:25,body:[]}],{},catalogue);
   assert.match(loop[0].detail,/truncated to first 20/);
 });
+
+test("fresh template draft id never lands on an existing definition", () => {
+  assert.equal(studio.freshTemplateDraftId("wf-device-health", []), "wf-device-health");
+  assert.equal(
+    studio.freshTemplateDraftId("wf-device-health", ["wf-device-health"]),
+    "wf-device-health-2");
+  assert.equal(
+    studio.freshTemplateDraftId("wf-device-health",
+      ["wf-device-health", "wf-device-health-2", "wf-device-health-3"]),
+    "wf-device-health-4");
+  // Unrelated ids do not force a suffix; 128-char engine limit holds.
+  assert.equal(studio.freshTemplateDraftId("wf-x", ["wf-y"]), "wf-x");
+  const long = "w".repeat(128);
+  const fresh = studio.freshTemplateDraftId(long, [long]);
+  assert.ok(fresh.length <= 128 && fresh.endsWith("-2"));
+});
+
+test("template catalogue check: unknown is never supported", () => {
+  const types = ["control.condition", "notification.send", "relay.job.submit", "secrets.read"];
+  // No catalogue: non-control all unknown.
+  const noCat = studio.templateCatalogueCheck(types, null);
+  assert.deepEqual(noCat.map((c) => c.status), ["control", "unknown", "unknown", "unknown"]);
+  // Loaded catalogue: supported / missing-unknown / NEVER distinct.
+  const checks = studio.templateCatalogueCheck(types, catalogue);
+  assert.deepEqual(checks.map((c) => c.status), ["control", "supported", "unknown", "never"]);
+  // Unsupported action keeps its support note.
+  const unsupported = {
+    ...catalogue,
+    actions: [{ ...catalogue.actions[0], supported: false, supportNote: "no driver yet" }],
+  };
+  const [c] = studio.templateCatalogueCheck(["notification.send"], unsupported);
+  assert.equal(c.status, "unsupported");
+  assert.equal(c.note, "no driver yet");
+});

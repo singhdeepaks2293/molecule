@@ -28,6 +28,7 @@ import {
   cloneSteps,
   countSteps,
   findStep,
+  freshTemplateDraftId,
   isControlType,
   layoutGraph,
   newStep,
@@ -348,11 +349,18 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       if (a) l.step.actionVersion = a.version;
     });
     pin(made.steps); pin(made.compensation);
+    // #43: a template always loads as a FRESH draft id. Landing on
+    // an existing definition id would make Save mint a version over
+    // that workflow; instead the id is uniquified against the
+    // loaded definitions and the draft is always new, so Save goes
+    // through create — which refuses an id taken in the meantime
+    // rather than overwriting it.
+    const freshId = freshTemplateDraftId(made.id, definitions.map((d) => d.id));
     const templateDraft: Draft = {
-      id: made.id, name: made.name, triggerEventType: made.triggerEventType,
+      id: freshId, name: made.name, triggerEventType: made.triggerEventType,
       conditionText: "", steps: made.steps, compensation: made.compensation,
-      isNew: !definitions.some((d) => d.id === made.id), version: null,
-      currentVersion: definitions.find((d) => d.id === made.id)?.version ?? null,
+      isNew: true, version: null,
+      currentVersion: null,
       enabled: false,
     };
     draftRef.current = templateDraft;
@@ -362,7 +370,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     resetHistory();
     setOffsets({});
     setSelectedKey(made.steps[0]?.key ?? null);
-    notify("success", `Template "${t.name}" loaded as a draft — save to create a version.`);
+    notify("success", freshId === made.id
+      ? `Template "${t.name}" loaded as new draft "${freshId}" — save to create it.`
+      : `Template "${t.name}" loaded as new draft "${freshId}" ("${made.id}" already exists and is untouched) — save to create it.`);
   };
 
   // Deep links from Library / Versions / Templates:

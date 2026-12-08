@@ -5,7 +5,14 @@ import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { navigate } from "../lib/router";
 import { formatDateTime } from "../lib/itsm";
 import { PERM_WORKFLOW_MANAGE, PERM_WORKFLOW_READ, instanceStatusLabel } from "../lib/step14";
-import { STUDIO_TEMPLATES, countSteps } from "../lib/studio";
+import {
+  STUDIO_TEMPLATES,
+  countSteps,
+  freshTemplateDraftId,
+  templateCatalogueCheck,
+  walkSteps,
+  type TemplateCatalogueStatus,
+} from "../lib/studio";
 import type { EventSchemaEntry } from "../lib/step5";
 import type {
   WorkflowCatalog,
@@ -99,7 +106,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     );
   }
   if (loading) return <LoadingState label="Loading Automation Studio…" />;
-  if (!data || (error && view !== "home" && view !== "triggers")) {
+  if (!data || (error && view !== "home" && view !== "triggers" && view !== "templates")) {
     return (
       <ErrorState
         title="Could not load Automation Studio"
@@ -118,7 +125,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     case "triggers":
       return <StudioTriggers data={data} reload={load} />;
     case "templates":
-      return <StudioTemplates data={data} canManage={canManage} />;
+      return <StudioTemplates data={data} canManage={canManage} reload={load} />;
     case "catalogue":
       return <StudioCatalogue data={data} />;
   }
@@ -1202,52 +1209,339 @@ function StudioTriggers({ data, reload }: { data: StudioData; reload: () => Prom
 
 /* ---------------- Templates ---------------- */
 
-function StudioTemplates({ data, canManage }: { data: StudioData; canManage: boolean }) {
+const TEMPLATE_STATUS_LABEL: Record<TemplateCatalogueStatus, string> = {
+  supported: "Supported",
+  unsupported: "Unsupported",
+  unknown: "Unknown",
+  control: "Control",
+  never: "NEVER",
+};
+
+function StudioTemplates({ data, canManage, reload }: {
+  data: StudioData;
+  canManage: boolean;
+  reload: () => Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [confirmLoad, setConfirmLoad] = useState(false);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-templates-focus") === "1"; } catch { return false; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-templates-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the preview inspector; list, search and
+  // selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
+
+  useEffect(() => {
+    if (!inspectorShown) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown]);
+
+  const catalogueUnknown = data.catalogue === null;
+  const defsUnknown = data.definitionsError !== null;
+
+  // Each template is previewed exactly as the Builder would load
+  // it: same starter draft, catalogue check per step type, and the
+  // fresh draft id it would get against the loaded definitions.
+  const rows = useMemo(() => STUDIO_TEMPLATES.map((t) => {
+    const made = t.make();
+    const types: string[] = [];
+    const collect = (steps: typeof made.steps) =>
+      walkSteps(steps, (loc) => { if (!types.includes(loc.step.type)) types.push(loc.step.type); });
+    collect(made.steps);
+    collect(made.compensation);
+    const checks = templateCatalogueCheck(types, data.catalogue);
+    const existing = defsUnknown ? null : data.definitions.find((d) => d.id === made.id) ?? null;
+    const freshId = defsUnknown
+      ? null
+      : freshTemplateDraftId(made.id, data.definitions.map((d) => d.id));
+    const triggerCheck = catalogueUnknown
+      ? { label: "Unknown", note: "catalogue not loaded — trigger support unknown" }
+      : (() => {
+          const declared = data.catalogue?.triggerTypes.find((x) => x.type === made.triggerEventType);
+          if (!declared) return { label: "Not declared", note: "not a catalogue trigger kind; definitions can still bind this event type" };
+          return declared.supported
+            ? { label: "Supported", note: declared.description ?? "declared trigger kind" }
+            : { label: "Not supported", note: declared.note ?? "declared but not supported" };
+        })();
+    return { t, made, checks, existing, freshId, triggerCheck };
+  }), [data.catalogue, data.definitions, catalogueUnknown, defsUnknown]);
+
+  const q = query.trim().toLowerCase();
+  const visible = rows.filter((r) =>
+    !q || `${r.t.name} ${r.t.desc} ${r.made.id} ${r.made.triggerEventType} ${r.checks.map((c) => c.type).join(" ")}`
+      .toLowerCase().includes(q));
+  const inspected = rows.find((r) => r.t.key === selected) ?? visible[0] ?? null;
+
+  const checkSummary = (checks: typeof rows[number]["checks"]) => {
+    if (catalogueUnknown) return "Unknown — catalogue unavailable";
+    const bad = checks.filter((c) => c.status === "unsupported" || c.status === "never").length;
+    const unknown = checks.filter((c) => c.status === "unknown").length;
+    const ok = checks.length - bad - unknown;
+    return [
+      `${ok} checked`,
+      bad ? `${bad} unsupported` : null,
+      unknown ? `${unknown} unknown` : null,
+    ].filter(Boolean).join(" · ");
+  };
+
+  const previewSteps = (steps: typeof rows[number]["made"]["steps"]) => {
+    const out: { path: string; depth: number; key: string; type: string; branch: string | null }[] = [];
+    walkSteps(steps, (loc) => out.push({
+      path: loc.path, depth: loc.depth, key: loc.step.key,
+      type: loc.step.type, branch: loc.branchLabel,
+    }));
+    return out;
+  };
+
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Workflow Templates"
-        description="Starter drafts built from real catalogue actions. Loading one puts an unsaved draft in the Builder — nothing exists in the engine until you save, and the engine re-validates at save."
-      />
-      {!canManage ? (
-        <p className="studio-sub">Read-only: saving a template needs workflow:manage (Admin). You can still load, inspect and simulate.</p>
-      ) : null}
-      <div className="studio-card-grid">
-        {STUDIO_TEMPLATES.map((t) => {
-          const made = t.make();
-          const types = [...new Set(made.steps.flatMap(function walk(s): string[] {
-            return [s.type, ...(s.then ?? []).flatMap(walk), ...(s.else ?? []).flatMap(walk), ...(s.body ?? []).flatMap(walk)];
-          }))];
-          const existing = data.definitions.find((d) => d.id === made.id);
-          return (
-            <Card key={t.key} title={t.name}>
-              <p>{t.desc}</p>
-              <dl className="studio-kv">
-                <dt>Draft id</dt><dd><code>{made.id}</code>{existing ? ` (exists · v${existing.version})` : ""}</dd>
-                <dt>Trigger</dt><dd><code>{made.triggerEventType}</code></dd>
-                <dt>Steps</dt><dd>{countSteps(made.steps)}{made.compensation.length ? ` + ${countSteps(made.compensation)} compensation` : ""}</dd>
-              </dl>
-              <div className="studio-chip-row">
-                {types.map((type) => {
-                  const action = data.catalogue?.actions.find((a) => a.type === type);
-                  const isControl = type.startsWith("control.");
-                  return (
-                    <span key={type} className="studio-perm" title={
-                      isControl ? "control step" : action ? (action.supported ? action.displayName : action.supportNote ?? "unsupported") : "not in loaded catalogue"
-                    }>
-                      {type}{!isControl && action && !action.supported ? " · unsupported" : ""}
-                      {!isControl && data.catalogue && !action ? " · unknown" : ""}
-                    </span>
-                  );
-                })}
-              </div>
-              <Button onClick={() => navigate(builderLink({ template: t.key }))}>
-                Load in Builder
-              </Button>
-            </Card>
-          );
-        })}
+    <div className={`studio-view studio--templates${focus ? " studio--templates-focus" : ""}`}>
+      <div className="studio-templates-head">
+        <div className="studio-templates-title">
+          <strong>Workflow Templates</strong>
+          <span className="studio-templates-crumb">
+            Starter drafts from real catalogue actions · load puts an unsaved draft in the Builder
+          </span>
+        </div>
+        <div className="studio-templates-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+            Preview
+          </Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio/library")}>Library</Button>
+        </div>
       </div>
+
+      {catalogueUnknown ? (
+        <p className="studio-sub" role="alert">
+          Catalogue unavailable: {data.catalogueError ?? "unknown error"}. Whether each template's
+          actions are supported is unknown below — not assumed supported. The engine remains
+          authoritative at save and dispatch.
+        </p>
+      ) : null}
+      {defsUnknown ? (
+        <p className="studio-sub" role="alert">
+          Definitions unavailable: {data.definitionsError}. Which draft ids already exist is
+          unknown here, so no fresh id is promised in the preview — the Builder chooses one
+          against the definitions it loads, and saving never overwrites an existing definition.
+        </p>
+      ) : null}
+      {!canManage ? (
+        <p className="studio-sub">
+          Read-only: saving a template needs workflow:manage. You can still load, inspect and simulate.
+        </p>
+      ) : null}
+
+      <div className="studio-templates-toolbar">
+        <input className="studio-search" placeholder="Search template, trigger, action…" value={query}
+          onChange={(e) => setQuery(e.target.value)} aria-label="Search templates" />
+        <span className="studio-sub" aria-live="polite">{visible.length} of {rows.length} templates</span>
+      </div>
+      <p className="studio-sub">
+        Loading a template creates nothing in the engine. It opens in the Builder as a fresh,
+        unsaved draft id that never overwrites an existing definition; the engine re-validates at save.
+      </p>
+
+      <div className={`studio-templates-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <section className="studio-templates-ledger" aria-label="Template list">
+          {visible.length === 0 ? (
+            <EmptyState title="No templates match" description="Try a different search." />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr><th>Template</th><th>Catalogue check</th><th>Fresh draft id</th></tr>
+                </thead>
+                <tbody>
+                  {visible.map((r) => (
+                    <tr key={r.t.key} data-selected={inspected?.t.key === r.t.key}
+                      aria-selected={inspected?.t.key === r.t.key}
+                      onClick={() => setSelected(r.t.key)}>
+                      <td>
+                        <button type="button" className="link-button"
+                          onClick={() => setSelected(r.t.key)}>
+                          {r.t.name}
+                        </button>
+                        <div className="studio-sub">{r.t.desc}</div>
+                        <div className="studio-sub">
+                          <code>{r.made.triggerEventType}</code> · {countSteps(r.made.steps)} steps
+                          {r.made.compensation.length
+                            ? ` + ${countSteps(r.made.compensation)} compensation` : ""}
+                        </div>
+                      </td>
+                      <td>
+                        <Badge tone={catalogueUnknown || r.checks.some((c) => c.status === "unknown")
+                          ? "muted"
+                          : r.checks.some((c) => c.status === "unsupported" || c.status === "never")
+                            ? "warning" : "ok"}>
+                          {checkSummary(r.checks)}
+                        </Badge>
+                      </td>
+                      <td>
+                        {r.freshId
+                          ? <code>{r.freshId}</code>
+                          : <span className="studio-sub">chosen at load — existing ids unknown</span>}
+                        {r.existing
+                          ? <div className="studio-sub">base id exists (v{r.existing.version}) — untouched</div>
+                          : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {inspectorShown ? (
+          <aside className="studio-templates-inspector" aria-label="Template preview">
+            {inspected ? (
+              <>
+                <div className="studio-templates-inspector-head">
+                  <strong>{inspected.t.name}</strong>
+                  <Badge tone={catalogueUnknown ? "muted" : "info"}>
+                    {catalogueUnknown ? "Catalogue unknown" : `Catalogue v${data.catalogue?.catalogueVersion}`}
+                  </Badge>
+                </div>
+                <p className="studio-sub">{inspected.t.desc}</p>
+
+                <details className="studio-templates-fold" open>
+                  <summary>Preview</summary>
+                  <dl className="studio-kv">
+                    <dt>Trigger</dt>
+                    <dd>
+                      <code>{inspected.made.triggerEventType}</code>{" "}
+                      <Badge tone={inspected.triggerCheck.label === "Supported" ? "ok"
+                        : inspected.triggerCheck.label === "Not supported" ? "warning" : "muted"}>
+                        {inspected.triggerCheck.label}
+                      </Badge>
+                      <div className="studio-sub">{inspected.triggerCheck.note}</div>
+                    </dd>
+                    <dt>Steps</dt>
+                    <dd>
+                      {countSteps(inspected.made.steps)}
+                      {inspected.made.compensation.length
+                        ? ` + ${countSteps(inspected.made.compensation)} compensation` : ""}
+                    </dd>
+                  </dl>
+                  <ol className="studio-templates-steps">
+                    {previewSteps(inspected.made.steps).map((s) => (
+                      <li key={`main-${s.path}`} style={{ marginLeft: s.depth * 16 }}>
+                        <code>{s.key}</code>{" "}
+                        <span className="studio-sub">
+                          {s.type}{s.branch ? ` · ${s.branch}` : ""}
+                        </span>
+                      </li>
+                    ))}
+                    {previewSteps(inspected.made.compensation).map((s) => (
+                      <li key={`comp-${s.path}`} style={{ marginLeft: s.depth * 16 }}>
+                        <code>{s.key}</code>{" "}
+                        <span className="studio-sub">{s.type} · compensation</span>
+                      </li>
+                    ))}
+                  </ol>
+                  <p className="studio-sub">
+                    Preview only — step parameters are edited in the Builder, and nothing runs here.
+                  </p>
+                </details>
+
+                <details className="studio-templates-fold" open>
+                  <summary>Catalogue check</summary>
+                  {catalogueUnknown ? (
+                    <p className="studio-sub" role="alert">
+                      Catalogue unavailable — support for every action below is unknown, not supported.
+                    </p>
+                  ) : null}
+                  <ul className="studio-templates-checks">
+                    {inspected.checks.map((c) => (
+                      <li key={c.type}>
+                        <code>{c.type}</code>{" "}
+                        <Badge tone={c.status === "supported" || c.status === "control" ? "ok"
+                          : c.status === "unknown" ? "muted" : "warning"}>
+                          {TEMPLATE_STATUS_LABEL[c.status]}
+                        </Badge>
+                        <div className="studio-sub">{c.note}</div>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+
+                <details className="studio-templates-fold" open>
+                  <summary>Draft id &amp; load</summary>
+                  <dl className="studio-kv">
+                    <dt>Template base id</dt><dd><code>{inspected.made.id}</code></dd>
+                    <dt>Fresh draft id</dt>
+                    <dd>
+                      {inspected.freshId
+                        ? <code>{inspected.freshId}</code>
+                        : "chosen in the Builder at load — existing ids are unknown here"}
+                    </dd>
+                  </dl>
+                  <p className="studio-sub">
+                    {inspected.existing
+                      ? `"${inspected.made.id}" already exists at v${inspected.existing.version}. ` +
+                        `Loading never overwrites it: the draft gets the fresh id above, and saving ` +
+                        `creates a new definition (create refuses an id taken in the meantime).`
+                      : "Loading opens a new unsaved draft; saving creates a new definition and never " +
+                        "overwrites an existing one. The fresh id is re-checked against loaded " +
+                        "definitions at load time."}
+                  </p>
+                  <div className="studio-templates-inspector-actions">
+                    <Button variant="primary" onClick={() => setConfirmLoad(true)}>
+                      Load in Builder
+                    </Button>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select a template to preview it.</p>
+            )}
+          </aside>
+        ) : (
+          <button type="button" className="studio-templates-rail"
+            aria-expanded={false} aria-label="Expand preview"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-templates-rail-label">Preview</span>
+          </button>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmLoad && inspected !== null}
+        title={inspected ? `Load "${inspected.t.name}" in Builder?` : ""}
+        description={inspected ? (
+          `It opens as a fresh unsaved draft` +
+          (inspected.freshId ? ` ("${inspected.freshId}")` : "") +
+          `, replacing any unsaved Builder draft. Nothing is created, enabled or run until you ` +
+          `save, and saving never overwrites an existing definition` +
+          (inspected.existing
+            ? ` — "${inspected.made.id}" v${inspected.existing.version} stays untouched.`
+            : ".")
+        ) : ""}
+        confirmLabel="Load in Builder"
+        danger={false}
+        onConfirm={() => {
+          if (!inspected) return;
+          const key = inspected.t.key;
+          setConfirmLoad(false);
+          navigate(builderLink({ template: key }));
+        }}
+        onCancel={() => setConfirmLoad(false)}
+      />
     </div>
   );
 }

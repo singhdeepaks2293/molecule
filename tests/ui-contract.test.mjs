@@ -352,7 +352,57 @@ test("triggers #42: scoped ledger, bound defs, schema inspector, honest unknown,
   assert.match(trg, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
   for (const s of ["Search triggers", "Filter by support", "Filter by bound definitions"]) assert.match(trg, new RegExp(s));
   // Triggers CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#42 Triggers"));
+  const tail = studio.slice(studio.indexOf("#42 Triggers"), studio.indexOf("#43 Templates"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--triggers)/m);
   assert.match(tail, /\.studio--triggers \.studio-triggers-fold>summary\{min-height:44px/);
+});
+
+test("templates #43: scoped list, preview inspector, focus, catalogue unknown, fresh draft id", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const tpl = views.slice(views.indexOf("function StudioTemplates"), views.indexOf("function StudioCatalogue"));
+  assert.match(tpl, /studio--templates\$\{focus/);
+  assert.match(tpl, /studio-templates-ledger/);
+  assert.match(tpl, /studio-templates-inspector/);
+  assert.match(tpl, /studio-templates-rail/);
+  assert.match(tpl, /aria-pressed=\{focus\}/);
+  assert.match(tpl, /studio-templates-focus/);
+  // Preview inspector folds: step preview, catalogue check, draft id.
+  for (const s of ["<summary>Preview</summary>", "<summary>Catalogue check</summary>", "Draft id &amp; load"])
+    assert.match(tpl, new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  // Catalogue check honest unknown: unavailable catalogue never
+  // reads as supported; missing actions unknown via the helper.
+  assert.match(tpl, /templateCatalogueCheck\(types, data\.catalogue\)/);
+  assert.match(tpl, /Unknown — catalogue unavailable/);
+  assert.match(tpl, /support for every action below is unknown, not supported/);
+  assert.match(tpl, /trigger support unknown/);
+  const model = read("src/renderer/lib/studio.ts");
+  assert.match(model, /catalogue not loaded — support unknown/);
+  assert.match(model, /not in the loaded catalogue — support unknown/);
+  // Fresh draft id never overwrite: preview computes it, Builder
+  // load always mints a new draft through create, never update.
+  assert.match(tpl, /freshTemplateDraftId\(made\.id, data\.definitions\.map/);
+  assert.match(tpl, /never overwrites an existing definition/);
+  assert.match(tpl, /existing ids unknown/);
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  const load = builder.slice(builder.indexOf("const loadTemplate"), builder.indexOf("// Deep links"));
+  assert.match(load, /freshTemplateDraftId\(made\.id, definitions\.map/);
+  assert.match(load, /isNew: true/);
+  assert.match(load, /currentVersion: null/);
+  assert.doesNotMatch(load, /isNew: !definitions\.some/);
+  // Load only via confirm, honest unsaved-draft copy; no mutation
+  // RPCs from the Templates page itself.
+  assert.match(tpl, /<ConfirmDialog/);
+  assert.match(tpl, /replacing any unsaved Builder draft/);
+  assert.equal((tpl.match(/builderLink\(\{ template: key \}\)/g) || []).length, 1);
+  assert.doesNotMatch(tpl, /getApi\(\)\./);
+  // Escape closes preview; search present; definitions failure does
+  // not blank the page (fresh id unknown instead).
+  assert.match(tpl, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  assert.match(tpl, /Search templates/);
+  assert.match(views, /view !== "templates"/);
+  // Templates CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#43 Templates"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--templates)/m);
+  assert.match(tail, /\.studio--templates \.studio-templates-fold>summary\{min-height:44px/);
 });
