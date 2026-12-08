@@ -738,6 +738,11 @@ const api: MoleculeApi = {
     invoke<WorkflowDefinition>("workflow.definition.create", { ...req }),
   updateWorkflowDefinition: (req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
     invoke<WorkflowDefinition>("workflow.definition.update", { ...req }),
+  listInventory: (req: any) => invoke<any>("inventory.list", { ...req }),
+  createInventory: (req: any) => invoke<any>("inventory.create", { ...req }),
+  updateInventory: (req: any) => invoke<any>("inventory.update", { ...req }),
+  observeInventory: (req: any) => invoke<any>("inventory.observe", { ...req }),
+  deleteInventory: (req: any) => invoke<any>("inventory.delete", { ...req }),
   listWorkflowDefinitions: (req: { sessionId: string; enabled?: boolean }) =>
     invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
   getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>

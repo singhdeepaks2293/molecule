@@ -6326,6 +6326,15 @@ CREATE TABLE inventory_items(id TEXT PRIMARY KEY,kind TEXT NOT NULL,name TEXT NO
 CREATE INDEX idx_inventory_kind ON inventory_items(kind);
 CREATE TABLE inventory_external_mappings(id TEXT PRIMARY KEY,item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,system TEXT NOT NULL,external_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(system,external_id));
 CREATE TABLE inventory_projection_targets(id TEXT PRIMARY KEY,item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,system TEXT NOT NULL,target_ref TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+INSERT INTO workflow_catalogue(version, catalogue_json, created_at) SELECT 5, json_set(json_insert(catalogue_json,
+      '$.actions[#]', json('{"category":"inventory","description":"Typed step-I/O (#30): get one inventory item by id.","displayName":"Get inventory device","idempotencySupport":"none","inputSchema":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string","format":"uuid"}}},"outputSchema":{"type":"object","required":["id","kind","name"],"additionalProperties":true,"properties":{"id":{"type":"string","format":"uuid"},"kind":{"type":"string"},"name":{"type":"string"}}},"reconciliationSupport":"none","requiredPermissions":["itsm.cmdb:read"],"requiresDelegation":false,"simulation":{"note":"Simulation does not execute inventory actions.","supported":false},"supportNote":null,"supported":true,"type":"inventory.device.get","version":"1.0.0","versions":["1.0.0"]}'),
+      '$.actions[#]', json('{"category":"inventory","description":"Typed step-I/O (#30): cursor list, engine max 200.","displayName":"List inventory devices","idempotencySupport":"none","inputSchema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer"},"cursor":{"type":"string"}}},"outputSchema":{"type":"object","required":["items"],"additionalProperties":true,"properties":{"items":{"type":"array","items":{"type":"object","required":["id","kind","name"],"additionalProperties":true,"properties":{"id":{"type":"string","format":"uuid"},"kind":{"type":"string"},"name":{"type":"string"}}}}}},"reconciliationSupport":"none","requiredPermissions":["itsm.cmdb:read"],"requiresDelegation":false,"simulation":{"note":"Simulation does not execute inventory actions.","supported":false},"supportNote":null,"supported":true,"type":"inventory.device.list","version":"1.0.0","versions":["1.0.0"]}'),
+      '$.actions[#]', json('{"category":"inventory","description":"Typed step-I/O (#30): only write action; sets observed state.","displayName":"Observe inventory device","idempotencySupport":"none","inputSchema":{"type":"object","required":["id","observed"],"additionalProperties":false,"properties":{"id":{"type":"string","format":"uuid"},"observed":{"type":"object"}}},"outputSchema":{"type":"object","required":["id","kind","name"],"additionalProperties":true,"properties":{"id":{"type":"string","format":"uuid"},"kind":{"type":"string"},"name":{"type":"string"}}},"reconciliationSupport":"none","requiredPermissions":["itsm.cmdb:write"],"requiresDelegation":false,"simulation":{"note":"Simulation does not execute inventory actions.","supported":false},"supportNote":null,"supported":true,"type":"inventory.device.observe","version":"1.0.0","versions":["1.0.0"]}'),
+      '$.notes[#]', 'Inventory (#30): inventory.device.get/list/observe with typed step-I/O enforced at dispatch (OUTPUT_SCHEMA_VIOLATION).'),
+    '$.catalogueVersion', 5,
+    '$.format', 'molecule-catalogue/5'),
+  '2026-12-08T00:00:00Z'
+FROM workflow_catalogue WHERE version = (SELECT MAX(version) FROM workflow_catalogue);
 "#;
 pub static MIGRATIONS: &[Migration] = &[
     Migration {
@@ -6475,7 +6484,7 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 31,
-        description: "Inventory minimal (#30): inventory_items declared/observed, external mapping + projection target tables (shape only). Reuse itsm.cmdb perms. No events.",
+        description: "Inventory minimal (#30): inventory_items declared/observed, external mapping + projection target tables (shape only), catalogue v5 inventory.device.get/list/observe typed step-I/O. Reuse itsm.cmdb perms. No events.",
         sql: MIGRATION_V31_SQL,
     },
 ];
@@ -7479,8 +7488,8 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            n, 4,
-            "catalogue v1, v2, v3 and v4 seeded (v4 by migration v30)"
+            n, 5,
+            "catalogue v1-v5 seeded (v5 by migration v31)"
         );
         let (version, raw, created_at): (i64, String, String) = conn
             .query_row(
@@ -8575,7 +8584,7 @@ mod tests {
         let cat: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cat, 4, "catalogue v1, v2, v3 and v4 seeded by the upgrade");
+        assert_eq!(cat, 5, "catalogue v1-v5 seeded by the upgrade");
     }
 
     #[test]

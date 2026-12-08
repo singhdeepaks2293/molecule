@@ -156,6 +156,8 @@ pub const WORKFLOW_PERMISSIONS: &[&str] = &[
     // delegated executor (whose live permissions are re-checked),
     // and the workflow identity can never author or publish packs.
     "checks:read",
+    "itsm.cmdb:read",
+    "itsm.cmdb:write",
 ];
 
 /// Default step lease: a step that holds its lease longer than this
@@ -270,6 +272,9 @@ pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
     // observe only — see the module doc). 13 + 2 = 15 action types.
     "checks.precheck.run",
     "checks.verify.run",
+    "inventory.device.get",
+    "inventory.device.list",
+    "inventory.device.observe",
 ];
 
 /// Verify-loop check-run step action types (D-V3/U4).
@@ -3806,6 +3811,14 @@ fn execute_step_action(
     let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
     let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
     match step.action_type.as_str() {
+        "inventory.device.get" | "inventory.device.list" | "inventory.device.observe" => {
+            let need = if step.action_type.ends_with("observe") { crate::itsm::PERM_CMDB_WRITE } else { crate::itsm::PERM_CMDB_READ };
+            if !workflow_can(need) { return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: format!("system:workflow does not hold {need}"), retryable: false }; }
+            match crate::inventory::workflow_action(engine, &step.action_type, &params) {
+                Ok(v) => StepOutcome::Completed { detail: v.to_string() },
+                Err(e) => failed_from_api(e),
+            }
+        }
         "sla.evaluate" => {
             if !workflow_can(crate::itsm::PERM_SLA_READ) {
                 return StepOutcome::Failed {
@@ -12333,9 +12346,9 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/4"));
-        assert_eq!(out["catalogueVersion"], json!(4));
-        assert_eq!(out["actions"].as_array().unwrap().len(), 15);
+        assert_eq!(out["format"], json!("molecule-catalogue/5"));
+        assert_eq!(out["catalogueVersion"], json!(5));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 18);
         assert_eq!(out["neverList"].as_array().unwrap().len(), 19);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
@@ -12383,7 +12396,7 @@ mod tests {
         assert_eq!(out["format"], json!("molecule-flow/1"));
         // New canonical saves pin the current catalogue (v4 after
         // the verify loop, migration v30).
-        assert_eq!(out["catalogueVersion"], json!(4));
+        assert_eq!(out["catalogueVersion"], json!(5));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -15136,8 +15149,8 @@ mod tests {
         );
         // Current catalogue is v4 (verify loop); the v3 operator
         // set is carried forward unchanged.
-        assert_eq!(out["format"], json!("molecule-catalogue/4"));
-        assert_eq!(out["catalogueVersion"], json!(4));
+        assert_eq!(out["format"], json!("molecule-catalogue/5"));
+        assert_eq!(out["catalogueVersion"], json!(5));
         let ops = out["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [

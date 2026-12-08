@@ -1022,6 +1022,13 @@ export type MoleculeMethod =
   // are `workflow:manage`.
   | "workflow.definition.create"
   | "workflow.definition.update"
+  | "inventory.list"
+  | "inventory.create"
+  | "inventory.update"
+  | "inventory.observe"
+  | "inventory.delete"
+  | "inventory.get"
+  | "inventory.validateStepIo"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1552,6 +1559,11 @@ export interface MoleculeApi {
   // `state-check`. -----
   createWorkflowDefinition(req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }> | { format: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; outputs?: Record<string, unknown> }; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; enabled?: boolean; format?: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; outputs?: Record<string, unknown> }): Promise<ApiResult<WorkflowDefinition>>;
   updateWorkflowDefinition(req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }> | { format: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; outputs?: Record<string, unknown> }; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number; actionVersion?: string }>; enabled?: boolean; keyRenames?: Record<string, string>; format?: "molecule-flow/1"; schemaVersion?: number; catalogueVersion?: number; description?: string; inputs?: Record<string, unknown>; variables?: Record<string, unknown>; outputs?: Record<string, unknown> }): Promise<ApiResult<WorkflowDefinition>>;
+  listInventory(req: { sessionId: string; limit?: number; cursor?: string }): Promise<ApiResult<{ items: InventoryItem[]; nextCursor: string | null }>>;
+  createInventory(req: { sessionId: string; kind: string; name: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  updateInventory(req: { sessionId: string; id: string; kind?: string; name?: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  observeInventory(req: { sessionId: string; id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  deleteInventory(req: { sessionId: string; id: string }): Promise<ApiResult<{ deleted: boolean }>>;
   listWorkflowDefinitions(req: { sessionId: string; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<WorkflowDefinition>>;
   enableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
@@ -3439,6 +3451,7 @@ export interface IntelGateVerdict {
  *  step's raw JSON params object. `actionVersion` is the pinned
  *  catalogue action version (canonical `molecule-flow/1`
  *  definitions only; legacy steps omit it). */
+export interface InventoryItem { id: string; kind: string; name: string; site: string | null; declared: Record<string, unknown>; observed: Record<string, unknown>; createdAt: string; updatedAt: string }
 export interface WorkflowDefinitionStep {
   key: string;
   type: string;

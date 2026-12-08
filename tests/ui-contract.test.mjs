@@ -14,6 +14,7 @@ test("nav IA regrouped with Studio separate", () => {
   assert.deepEqual(titles, [
     "Operations",
     "Automation Studio",
+    "Inventory",
     "ITSM",
     "Intelligence",
     "Administration",

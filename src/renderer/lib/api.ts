@@ -216,6 +216,7 @@ import {
   type VerifyChangeRequest,
   type VerifyMfaSetupResponse,
   type WorkflowCatalog,
+  type InventoryItem,
   type WorkflowDefinition,
   type WorkflowInstance,
   type WorkflowInstanceDetail,
@@ -709,6 +710,11 @@ export interface RendererApi {
   // three. `startWorkflow` is idempotent by (definitionId,
   // triggerEventId); a re-start returns the existing instance with
   // `duplicate: true`. -----
+  listInventory(limit?: number, cursor?: string): Promise<ApiResult<{ items: InventoryItem[]; nextCursor: string | null }>>;
+  createInventory(req: { kind: string; name: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  updateInventory(req: { id: string; kind?: string; name?: string; site?: string; declared?: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  observeInventory(req: { id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
+  deleteInventory(id: string): Promise<ApiResult<{ deleted: boolean }>>;
   listWorkflowDefinitions(enabled?: boolean): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(id: string, version?: number): Promise<ApiResult<WorkflowDefinition>>;
   createWorkflowDefinition(req: Omit<Parameters<MoleculeApi["createWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
@@ -3042,6 +3048,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     // ----- ITSM Step 14: workflow engine foundation
     // (pass-throughs; the engine returns camelCase shapes verified
     // by the Step 14 stdio tests and scripts/step14-verify.mjs). -----
+    listInventory: (limit, cursor) => authed<{ items: InventoryItem[]; nextCursor: string | null }>({ items: [], nextCursor: null }, async (s) => { const res = await bridge!.listInventory({ sessionId: s, limit, cursor }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.createInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    updateInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.updateInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    observeInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.observeInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    deleteInventory: (id) => authed<{ deleted: boolean }>({ deleted: false }, async (s) => { const res = await bridge!.deleteInventory({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listWorkflowDefinitions: (enabled) =>
       authed<WorkflowDefinition[]>([], async (s) => {
         const res = await bridge!.listWorkflowDefinitions({ sessionId: s, enabled });

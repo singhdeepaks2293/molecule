@@ -66,6 +66,11 @@ pub fn validate_value(schema:&Value,value:&Value,path:&str)->Result<(),String>{
  if let Some(en)=schema.get("enum").and_then(|v|v.as_array()) {
    if !en.contains(value) { return Err(format!("{path}: not in enum")); }
  }
+ if let Some(types)=schema.get("type").and_then(|v|v.as_array()) {
+   let ok=types.iter().any(|ty|match ty.as_str(){Some("null")=>value.is_null(),Some("string")=>value.is_string(),Some("object")=>value.is_object(),Some("array")=>value.is_array(),Some("number")=>value.is_number(),Some("integer")=>value.is_i64()||value.is_u64(),Some("boolean")=>value.is_boolean(),_=>false});
+   if !ok{return Err(format!("{path}: type mismatch"));}
+   return Ok(());
+ }
  match schema.get("type").and_then(|v|v.as_str()) {
   Some("object") => {
    let o=value.as_object().ok_or(format!("{path}: expected object"))?;
@@ -119,3 +124,22 @@ mod tests{use super::*;
   assert!(validate_value(&sc,&json!({"id":"x"}),"$").is_err());
   assert!(validate_value(&sc,&json!({"id":uuid::Uuid::new_v4().to_string(),"extra":1}),"$").is_err());}
 }
+
+/// Workflow catalogue schemas (#30 typed step-I/O).
+pub fn action_schemas(action:&str)->Option<(Value,Value)>{
+ let item=json!({"type":"object","required":["id","kind","name"],"additionalProperties":true,"properties":{"id":{"type":"string","format":"uuid"},"kind":{"type":"string"},"name":{"type":"string"},"site":{"type":["string","null"]},"declared":{"type":"object"},"observed":{"type":"object"}}});
+ match action{
+  "inventory.device.get"=>Some((json!({"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string","format":"uuid"}}}),item)),
+  "inventory.device.list"=>Some((json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer"},"cursor":{"type":"string"}}}),json!({"type":"object","required":["items"],"additionalProperties":true,"properties":{"items":{"type":"array","items":item},"nextCursor":{"type":["string","null"]}}}))),
+  "inventory.device.observe"=>Some((json!({"type":"object","required":["id","observed"],"additionalProperties":false,"properties":{"id":{"type":"string","format":"uuid"},"observed":{"type":"object"}}}),item)),
+  _=>None}}
+pub fn workflow_action(e:&Engine,action:&str,params:&Value)->Result<Value,ApiError>{
+ let (inp,out)=action_schemas(action).ok_or_else(||ApiError::validation("unknown inventory action"))?;
+ validate_value(&inp,params,"$").map_err(|m|ApiError::validation(format!("OUTPUT_SCHEMA_VIOLATION input: {m}")))?;
+ let v=match action{
+  "inventory.device.get"=>get(e,&req(params,"id")?)?,
+  "inventory.device.list"=>{let limit=params.get("limit").and_then(|x|x.as_i64()).unwrap_or(50);if limit<1||limit>200{return Err(ApiError::validation("limit must be 1..=200"));}let cursor=s(params,"cursor").unwrap_or_default();let mut st=e.conn.prepare(&format!("SELECT {COLS} FROM inventory_items WHERE id>?1 ORDER BY id LIMIT ?2"))?;let items:Vec<Value>=st.query_map(params![cursor,limit+1],row)?.collect::<Result<_,_>>()?;let next=if items.len() as i64>limit{items[limit as usize-1]["id"].as_str().map(|x|x.to_string())}else{None};json!({"items":items.into_iter().take(limit as usize).collect::<Vec<_>>(),"nextCursor":next})}
+  "inventory.device.observe"=>{let id=req(params,"id")?;get(e,&id)?;let observed=params.get("observed").cloned().unwrap();crate::secret_scan::scan_json(&observed,"inventory.observed")?;e.conn.execute("UPDATE inventory_items SET observed_json=?2,updated_at=?3 WHERE id=?1",params![id,observed.to_string(),now()])?;get(e,&id)?}
+  _=>unreachable!()};
+ validate_value(&out,&v,"$").map_err(|m|ApiError::validation(format!("OUTPUT_SCHEMA_VIOLATION: {m}")))?;
+ Ok(v)}
