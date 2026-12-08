@@ -1592,3 +1592,37 @@ test("itsm custom fields #63 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--custom-fields/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm event outbox #64 workspace contract", () => {
+  const shell = read("src/renderer/pages/OutboxWorkspace.tsx");
+  const page = read("src/renderer/pages/Outbox.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--outbox/);
+  assert.match(shell, /molecule\.itsm\.outbox\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.outbox\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/incidents"\)/);
+  assert.match(shell, /latest 50/);
+  assert.match(shell, /not proof every consumer processed/);
+  assert.match(shell, /Kafka\n?\s*not-configured means local outbox only/);
+  assert.match(page, /<OutboxWorkspace>/);
+  assert.match(page, /<OutboxSecondary title="Per-consumer delivery/);
+  assert.match(page, /<OutboxSecondary title="Kafka/);
+  assert.match(page, /<OutboxSecondary title="Replay/);
+  assert.match(page, /search and sorting cover loaded rows only/);
+  assert.match(page, /Event total unknown until/);
+  assert.match(page, /Unknown status/);
+  assert.match(page, /Error recorded \(not shown\)/);
+  assert.match(page, /useOutboxLoad\(\)/);
+  assert.match(page, /OutboxStaleBanner/);
+  assert.match(page, /safeOutboxError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#64 ITSM Event Outbox"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--outbox/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

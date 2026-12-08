@@ -23,6 +23,13 @@ import type {
 } from "../../shared/ipc";
 import { PERM_INCIDENT_WRITE, formatDateTime } from "../lib/itsm";
 import {
+  OutboxSecondary,
+  OutboxStaleBanner,
+  OutboxWorkspace,
+  safeOutboxError,
+  useOutboxLoad,
+} from "./OutboxWorkspace";
+import {
   PERM_EVENTS_MANAGE,
   PERM_EVENTS_READ,
   consumerDeliveriesFromStatus,
@@ -120,6 +127,8 @@ export function OutboxPage() {
   const [error, setError] = useState<ApiError | null>(null);
   const [filter, setFilter] = useState<string>("pending");
   const [dispatching, setDispatching] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const outboxLoad = useOutboxLoad();
 
   // Step 5: DLQ, replay, Kafka.
   const [dlqEntries, setDlqEntries] = useState<DlqEntry[]>([]);
@@ -156,8 +165,8 @@ export function OutboxPage() {
   const canManageEvents = isDesignPreview || hasPermission(PERM_EVENTS_MANAGE);
 
   const load = useCallback(async () => {
+    const ticket = outboxLoad.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const [statusRes, eventsRes] = await Promise.all([
       api.getOutboxStatus(),
@@ -165,16 +174,19 @@ export function OutboxPage() {
         filter === "" ? undefined : (filter as OutboxEvent["status"]),
       ),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
+    if (!statusRes.ok || !eventsRes.ok) {
+      const failure = !statusRes.ok ? statusRes.error : (!eventsRes.ok ? eventsRes.error : null);
+      if (!outboxLoad.fail(ticket)) setError(failure);
       setLoading(false);
       return;
     }
+    if (!outboxLoad.succeed(ticket)) return;
+    setError(null);
     setStatus(statusRes.data);
-    if (!eventsRes.ok) setError(eventsRes.error);
-    else setEvents(eventsRes.data);
+    setEvents(eventsRes.data);
+    setHasLoaded(true);
     setLoading(false);
-  }, [filter]);
+  }, [filter, outboxLoad]);
 
   const loadDlq = useCallback(async (filters: {
     consumer?: string;
@@ -225,7 +237,7 @@ export function OutboxPage() {
     const res = await getApi().dispatchOutbox(100);
     setDispatching(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeOutboxError(res.error));
       return;
     }
     const perConsumer = (
@@ -267,7 +279,7 @@ export function OutboxPage() {
         : await api.discardOutboxEvent(dlqAction.entry.eventId, reason);
     setDlqActing(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeOutboxError(res.error));
       return;
     }
     notify(
@@ -306,7 +318,7 @@ export function OutboxPage() {
     });
     setReplaying(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeOutboxError(res.error));
       return;
     }
     notify(
@@ -362,7 +374,9 @@ export function OutboxPage() {
                   : "muted"
           }
         >
-          {r.status}
+          {EVENT_STATUSES.includes(r.status as (typeof EVENT_STATUSES)[number])
+            ? r.status
+            : "Unknown status"}
         </Badge>
       ),
     },
@@ -421,7 +435,7 @@ export function OutboxPage() {
       key: "lastError",
       header: "Last error",
       render: (r) => (
-        <span className="mono">{r.lastError ?? "Not recorded"}</span>
+        <span>{r.lastError ? "Error recorded (not shown)" : "Not recorded"}</span>
       ),
     },
     {
@@ -460,7 +474,7 @@ export function OutboxPage() {
   const consumers = status ? consumerDeliveriesFromStatus(status) : null;
 
   return (
-    <div>
+    <OutboxWorkspace>
       <PageHeader drawingNo="MOL-OB-001"
         title="Event Outbox"
         description="The transactional outbox for ITSM events. Every incident mutation writes its event in the same transaction as the record and the audit row."
@@ -498,12 +512,12 @@ export function OutboxPage() {
           description="Your account does not have the events:read permission."
           details="Missing permission: events:read"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading outbox…" />
           <Skeleton lines={4} label="Loading outbox" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -515,11 +529,18 @@ export function OutboxPage() {
               ? "Your account does not have the events:read permission."
               : "The outbox could not be loaded."
           }
-          details={error.message}
+          details={safeOutboxError(error)}
           onRetry={() => void load()}
         />
       ) : status ? (
         <>
+          <OutboxStaleBanner staleSince={outboxLoad.staleSince} />
+          <p className="form-note">
+            {events.length} events loaded (latest 50 for the chosen
+            status; search and sorting cover loaded rows only). Status
+            counts are whole-outbox totals ({status.total} total).
+            Event total unknown until the first successful load.
+          </p>
           <div className="card-grid">
             <Card title="Pending">
               <p style={{ fontSize: 28, margin: "4px 0" }}>{status.pending}</p>
@@ -550,7 +571,7 @@ export function OutboxPage() {
             </Card>
           </div>
 
-          <div style={{ marginTop: 20 }}>
+          <OutboxSecondary title="Per-consumer delivery — pending only">
             <Card title="Per-consumer delivery">
               {consumers === null ? (
                 <p className="form-note" style={{ marginBottom: 0 }}>
@@ -590,9 +611,9 @@ export function OutboxPage() {
                 </p>
               ) : null}
             </Card>
-          </div>
+          </OutboxSecondary>
 
-          <div style={{ marginTop: 20 }}>
+          <OutboxSecondary title="Kafka — may be not configured">
             <Card title="Kafka">
               {kafkaLoading ? (
                 <LoadingState label="Loading Kafka status…" />
@@ -600,7 +621,7 @@ export function OutboxPage() {
                 <ErrorState
                   title="Could not load Kafka status"
                   description="The Kafka status could not be loaded."
-                  details={kafkaError.message}
+                  details={safeOutboxError(kafkaError)}
                   onRetry={() => void loadKafka()}
                 />
               ) : kafka ? (
@@ -640,7 +661,7 @@ export function OutboxPage() {
                       {kafka.lastError ? (
                         <>
                           <dt>Last error</dt>
-                          <dd className="mono">{kafka.lastError}</dd>
+                          <dd>Error recorded (not shown)</dd>
                         </>
                       ) : null}
                     </dl>
@@ -648,7 +669,7 @@ export function OutboxPage() {
                 </>
               ) : null}
             </Card>
-          </div>
+          </OutboxSecondary>
 
           <div style={{ marginTop: 20 }}>
             <label className="filter-select" htmlFor="outbox-filter">
@@ -712,7 +733,7 @@ export function OutboxPage() {
                     ? "Your account does not have the events:read permission."
                     : "The dead-letter queue could not be loaded."
                 }
-                details={dlqError.message}
+                details={safeOutboxError(dlqError)}
                 onRetry={() => void loadDlq(dlqApplied)}
               />
             ) : (
@@ -781,7 +802,7 @@ export function OutboxPage() {
             )}
           </div>
 
-          <div style={{ marginTop: 20 }}>
+          <OutboxSecondary title="Replay — bounded, audited, reason required">
             <h2>Replay</h2>
             <p className="form-note">
               Re-send past outbox events to local consumers, for example
@@ -862,7 +883,7 @@ export function OutboxPage() {
                 </Button>
               </div>
             )}
-          </div>
+          </OutboxSecondary>
         </>
       ) : null}
       {dlqAction ? (
@@ -885,6 +906,6 @@ export function OutboxPage() {
           onCancel={() => setDlqAction(null)}
         />
       ) : null}
-    </div>
+    </OutboxWorkspace>
   );
 }
