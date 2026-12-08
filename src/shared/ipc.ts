@@ -1717,7 +1717,7 @@ export interface MoleculeApi {
   // but still bumps the version).
   listGenericApprovals(req: { sessionId: string; recordType?: "problem" | "request" | "knowledge"; state?: string }): Promise<ApiResult<GenericApproval[]>>;
   getGenericApproval(req: { sessionId: string; id: string }): Promise<ApiResult<GenericApproval>>;
-  decideGenericApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; delegateTo?: string }): Promise<ApiResult<GenericApproval>>;
+  decideGenericApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; delegateTo?: string; stepIndex?: number }): Promise<ApiResult<GenericApproval>>;
   revokeGenericApproval(req: { sessionId: string; approvalId: string; reason: string }): Promise<ApiResult<GenericApproval>>;
   listProblems(req: { sessionId: string; lifecycleState?: ProblemLifecycleState; ownerId?: string; knownError?: boolean; id?: string; number?: string }): Promise<ApiResult<Problem[]>>;
   getProblem(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<Problem>>;
@@ -1750,7 +1750,7 @@ export interface MoleculeApi {
   transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
   triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
   requestRequestApproval(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
-  decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string }): Promise<ApiResult<GenericApproval>>;
+  decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; stepIndex?: number }): Promise<ApiResult<GenericApproval>>;
   startRequestFulfilment(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
   updateRequestTask(req: { sessionId: string; id?: string; number?: string; version: number; taskId: string; state: FulfilmentTaskState; evidence?: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;
   fulfilRequest(req: { sessionId: string; id?: string; number?: string; version: number; fulfilmentEvidence: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;

@@ -543,6 +543,34 @@ test("approvals #45: scoped queue, inspector, focus, waiting is not approval", (
   assert.match(builder, /setInstancesError\(inst\.error\.message\)/);
   for (const s of ["Search approvals queue", "Filter by queue kind"])
     assert.match(app, new RegExp(s));
+  // P0: stepIndex IPC (parallel/quorum caller names the step).
+  const ipc = read("src/shared/ipc.ts");
+  assert.match(ipc, /decideGenericApproval\(req: \{[^}]*stepIndex\?: number/);
+  assert.match(app, /stepIndex: step/);
+  assert.match(app, /Approval step index/);
+  // P0: linked-record context fetched, SoD fail-closed if unknown
+  // (problem included), self-decision disabled.
+  for (const fn of ["getProblem", "getRequest", "getKnowledgeArticle"])
+    assert.ok(app.includes(`getApi().${fn}(`), fn);
+  assert.match(app, /Record context/);
+  assert.match(app, /SoD principal is unknown — deciding is disabled \(fail-closed\)/);
+  assert.match(app, /disabled=\{!canDecide \|\| !reason\.trim\(\) \|\| busy \|\| !!sodBlock \|\| !stepsKnown\}/);
+  const step4 = read("rust/src/itsm_step4.rs");
+  assert.match(step4, /"problem" => \("itsm_problems", "created_by"\)/);
+  assert.match(step4, /record requester is unknown, so deciding is refused \(fail-closed\)/);
+  // P0: reconcile awaits reload; load awaits approvals source.
+  assert.match(app, /await reload\(\);\s+notify\("success"/);
+  assert.match(builder, /settle\(\(\) => getApi\(\)\.listGenericApprovals\(\{\}\)\)/);
+  assert.doesNotMatch(builder, /void getApi\(\)\.listGenericApprovals/);
+  // P0: signal needs confirmation, with consequence copy.
+  assert.match(app, /action: "signal", instance: inspected\.instance, name: signalName\.trim\(\)/);
+  assert.match(app, /Deliver signal…/);
+  assert.match(app, /may execute its next steps, including device or ticket actions/);
+  assert.match(app, /Consequence: your decision is immutable for this step/);
+  // P0: keyboard rows (Enter/Space select, arrows move).
+  assert.match(app, /tabIndex=\{0\} aria-selected=/);
+  assert.match(app, /e\.key === "ArrowDown" \|\| e\.key === "ArrowUp"/);
+  assert.match(app, /e\.key === "Enter" \|\| e\.key === " "/);
   // Approvals CSS scoped: no unscoped .studio selectors in its tail.
   const tail = studio.slice(studio.indexOf("#45 Approvals"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--approvals)/m);

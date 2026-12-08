@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Badge, Button } from "../components/primitives";
 import { ConfirmDialog, Dialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
-import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { getApi, getCurrentSession, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { navigate } from "../lib/router";
 import { formatDateTime } from "../lib/itsm";
@@ -248,20 +248,32 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   draftRef.current = draft;
   const lastEditRef = useRef(0);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // silent reload (post-mutation reconcile / Refresh) must not
+  // unmount the page behind LoadingState and lose queue state;
+  // it still awaits EVERY source, approvals included, so when it
+  // resolves the queue really is reconciled — never fire-and-forget.
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     const settle = async <T,>(fn: () => Promise<{ ok: true; data: T } | { ok: false; error: { message: string } }>) => {
       try { return await fn(); }
       catch (e) { return { ok: false as const, error: { message: e instanceof Error ? e.message : "unavailable" } }; }
     };
-    const [defs, cat, inst] = await Promise.all([
+    const [defs, cat, inst, appr, sch] = await Promise.all([
       settle(() => getApi().listWorkflowDefinitions()),
       settle(() => getApi().getWorkflowCatalog()),
       settle(() => getApi().listWorkflowInstances({ limit: 100 })),
+      settle(() => getApi().listGenericApprovals({})),
+      settle(() => getApi().listEventSchemas()),
     ]);
     setLoading(false);
-    if (!defs.ok) { setError(defs.error.message); return; }
+    // Apply queue sources even if definitions fail: an Approvals
+    // reconcile must not be held hostage by an unrelated source.
+    if (inst.ok) { setInstances(inst.data); setInstancesError(null); } else setInstancesError(inst.error.message);
+    if (sch.ok) setSchemas(sch.data);
+    if (appr.ok) { setApprovals(appr.data); setApprovalsError(null); }
+    else setApprovalsError(appr.error.message);
+    if (!defs.ok) { if (!silent) setError(defs.error.message); return; }
     setDefinitions(defs.data);
     // Stale snapshot: a failed refresh keeps the last catalogue for
     // viewing, clearly marked stale; template loads stay refused
@@ -270,14 +282,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (cat.ok) { catalogueRef.current = cat.data; setCatalogue(cat.data); setCatalogueError(null); setCatalogueStale(false); }
     else if (catalogueRef.current) { setCatalogue(catalogueRef.current); setCatalogueError(cat.error.message); setCatalogueStale(true); }
     else { setCatalogue(null); setCatalogueError(cat.error.message); setCatalogueStale(false); }
-    if (inst.ok) { setInstances(inst.data); setInstancesError(null); } else setInstancesError(inst.error.message);
-    void getApi().listEventSchemas().then((r) => { if (r.ok) setSchemas(r.data); }).catch(() => undefined);
-    void getApi().listGenericApprovals({})
-      .then((r) => {
-        if (r.ok) { setApprovals(r.data); setApprovalsError(null); }
-        else setApprovalsError(r.error.message);
-      })
-      .catch((e: unknown) => setApprovalsError(e instanceof Error ? e.message : "approvals unavailable"));
   }, []);
 
   useEffect(() => { if (canRead) void load(); }, [canRead, load]);
@@ -626,7 +630,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         approvalsError={approvalsError}
         canSignal={canSignal}
         canManage={canManage}
-        reload={load}
+        reload={() => load(true)}
         notify={notify}
       />
     );
@@ -1487,8 +1491,25 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
   const [reason, setReason] = useState("");
   const [signalName, setSignalName] = useState("");
   const [confirm, setConfirm] = useState<
-    | { action: "approve" | "reject"; approval: GenericApproval }
+    | { action: "approve" | "reject"; approval: GenericApproval; stepIndex: number }
     | { action: "cancel"; instance: WorkflowInstance }
+    | { action: "signal"; instance: WorkflowInstance; name: string }
+    | null
+  >(null);
+  const [stepIndex, setStepIndex] = useState(0);
+  // Linked-record context, fetched per inspected approval. The
+  // queue row alone (type + number) is not enough to decide on:
+  // title/state/requester come from the record itself, and until
+  // they are known the SoD principal is unknown => deciding is
+  // disabled (fail-closed, mirroring the engine).
+  type RecordContext = {
+    title: string; state: string; principalLabel: string;
+    principal: string | null; route: string;
+  };
+  const [recordCtx, setRecordCtx] = useState<
+    | { forId: string; status: "loading" }
+    | { forId: string; status: "error"; message: string }
+    | { forId: string; status: "ok"; ctx: RecordContext }
     | null
   >(null);
   const [busy, setBusy] = useState(false);
@@ -1518,19 +1539,104 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
   const visible = rows.filter((r) =>
     (kind === "all" || r.kind === kind) && (!q || rowText(r).toLowerCase().includes(q)));
   const inspected = rows.find((r) => r.key === selected) ?? visible[0] ?? null;
+  const inspectedApproval = inspected?.kind === "approval" ? inspected.approval : null;
 
+  useEffect(() => {
+    if (!inspectedApproval) { setRecordCtx(null); return; }
+    const a = inspectedApproval;
+    // Sequential/single decide the engine's current step;
+    // parallel/quorum the caller names the step (stepIndex IPC).
+    setStepIndex(a.policyType === "parallel" || a.policyType === "quorum" ? 0 : a.currentStep);
+    setRecordCtx({ forId: a.id, status: "loading" });
+    let live = true;
+    const route = a.recordType === "problem" ? `/app/problems/${a.recordNumber ?? a.recordId}`
+      : a.recordType === "request" ? `/app/requests/${a.recordNumber ?? a.recordId}`
+      : `/app/knowledge/${a.recordNumber ?? a.recordId}`;
+    const fetchCtx = async (): Promise<RecordContext> => {
+      if (a.recordType === "problem") {
+        const r = await getApi().getProblem({ id: a.recordId });
+        if (!r.ok) throw new Error(r.error.message);
+        return { title: r.data.title, state: `${r.data.lifecycleState} · approval ${r.data.approvalState}`,
+          principalLabel: "Created by (SoD principal)", principal: r.data.createdBy || null, route };
+      }
+      if (a.recordType === "request") {
+        const r = await getApi().getRequest({ id: a.recordId });
+        if (!r.ok) throw new Error(r.error.message);
+        return { title: r.data.title, state: `${r.data.lifecycleState} · approval ${r.data.approvalState}`,
+          principalLabel: "Requester (SoD principal)", principal: r.data.requesterId || null, route };
+      }
+      const r = await getApi().getKnowledgeArticle({ id: a.recordId });
+      if (!r.ok) throw new Error(r.error.message);
+      return { title: r.data.revision.title, state: `${r.data.state} · v${r.data.currentVersion}`,
+        principalLabel: "Author (SoD principal)", principal: r.data.revision.authorId || null, route };
+    };
+    fetchCtx()
+      .then((ctx) => { if (live) setRecordCtx({ forId: a.id, status: "ok", ctx }); })
+      .catch((e: unknown) => {
+        if (live) setRecordCtx({ forId: a.id, status: "error",
+          message: e instanceof Error ? e.message : "record unavailable" });
+      });
+    return () => { live = false; };
+    // Refetch only when the inspected approval changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspectedApproval?.id]);
+
+  const policySteps = (a: GenericApproval): Array<Record<string, unknown>> => {
+    const steps = (a.policy as { steps?: unknown }).steps;
+    return Array.isArray(steps) ? steps.filter((x): x is Record<string, unknown> =>
+      typeof x === "object" && x !== null) : [];
+  };
+  const stepDeciders = (a: GenericApproval, i: number): string => {
+    const d = (policySteps(a)[i]?.deciders ?? {}) as { roles?: unknown; users?: unknown };
+    const roles = Array.isArray(d.roles) ? d.roles.filter((x) => typeof x === "string") : [];
+    const users = Array.isArray(d.users) ? d.users.filter((x) => typeof x === "string") : [];
+    const parts = [...users, ...roles.map((r) => `role:${r}`)];
+    return parts.length ? parts.join(", ") : "unknown";
+  };
+  // SoD gate: unknown principal (context loading/failed/missing,
+  // problem included) or principal == me => cannot decide here.
+  const me = getCurrentSession()?.username ?? null;
+  const ctxFor = inspectedApproval && recordCtx?.forId === inspectedApproval.id ? recordCtx : null;
+  const sodBlock: string | null = !inspectedApproval ? null
+    : !ctxFor || ctxFor.status === "loading"
+      ? "Record context is still loading, so the SoD principal is unknown — deciding is disabled until it is known (fail-closed)."
+      : ctxFor.status === "error"
+        ? `Record context unavailable (${ctxFor.message}), so the SoD principal is unknown — deciding is disabled (fail-closed). Open the record or refresh.`
+        : !ctxFor.ctx.principal
+          ? "The record names no requester/creator/author, so the SoD principal is unknown — deciding is disabled (fail-closed)."
+          : me !== null && ctxFor.ctx.principal === me
+            ? "SoD: you are this record's requester/creator/author, so you cannot decide its approval."
+            : null;
+  const stepsKnown = inspectedApproval ? policySteps(inspectedApproval).length > 0 : false;
+
+  // Reconcile: await the silent reload (which awaits approvals +
+  // instances) BEFORE reporting success, so the queue the user
+  // sees next is engine truth, not the pre-decision snapshot.
+  const reconcile = async (done: string) => {
+    try {
+      await reload();
+      notify("success", `${done} Queue refreshed from the engine.`);
+    } catch {
+      notify("error", `${done} But refreshing the queue failed — its state is unknown here; use Refresh.`);
+    }
+  };
   const decide = async () => {
-    if (!confirm || confirm.action === "cancel") return;
+    if (!confirm || (confirm.action !== "approve" && confirm.action !== "reject")) return;
+    const { approval, action, stepIndex: step } = confirm;
     setBusy(true);
     const res = await getApi().decideGenericApproval({
-      approvalId: confirm.approval.id, decision: confirm.action, reason: reason.trim(),
+      approvalId: approval.id, decision: action, reason: reason.trim(), stepIndex: step,
     });
-    setBusy(false);
     setConfirm(null);
-    if (!res.ok) { notify("error", res.error.message); return; }
-    notify("success", `Approval ${confirm.action}d by the engine.`);
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
     setReason("");
-    void reload();
+    const outcome = res.data.outcome
+      ? ` Final outcome: ${res.data.outcome}.`
+      : res.data.state === "pending"
+        ? ` Approval still pending (now step ${res.data.currentStep + 1}).`
+        : ` Approval is now ${res.data.state}.`;
+    await reconcile(`Decision recorded by the engine: ${action} on step ${step + 1}.${outcome}`);
+    setBusy(false);
   };
   const cancelRun = async () => {
     if (!confirm || confirm.action !== "cancel") return;
@@ -1538,11 +1644,21 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
     const res = await getApi().cancelWorkflow({
       instanceId: confirm.instance.id, reason: "cancelled from Automation Studio approvals",
     });
-    setBusy(false);
     setConfirm(null);
-    if (!res.ok) { notify("error", res.error.message); return; }
-    notify("success", "Run cancelled.");
-    void reload();
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
+    await reconcile("Run cancelled.");
+    setBusy(false);
+  };
+  const deliverSignal = async () => {
+    if (!confirm || confirm.action !== "signal") return;
+    const { instance, name } = confirm;
+    setBusy(true);
+    const res = await getApi().signalWorkflow({ instanceId: instance.id, name });
+    setConfirm(null);
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
+    setSignalName("");
+    await reconcile(`Signal "${name}" delivered; run is ${res.data.status}.`);
+    setBusy(false);
   };
 
   return (
@@ -1611,9 +1727,27 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
           <table className="data-table">
             <thead><tr><th>Item</th><th>Kind</th><th>Requested / started</th><th>By</th></tr></thead>
             <tbody>
-              {visible.map((r) => (
+              {visible.map((r, idx) => (
                 <tr key={r.key} data-selected={inspected?.key === r.key}
-                  onClick={() => setSelected(r.key)}>
+                  tabIndex={0} aria-selected={inspected?.key === r.key}
+                  aria-label={r.kind === "approval"
+                    ? `Generic approval ${r.approval.recordType} ${r.approval.recordNumber ?? r.approval.recordId}`
+                    : `Waiting run ${r.instance.definitionId}`}
+                  onClick={() => setSelected(r.key)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault(); setSelected(r.key); setInspectorOpen(true);
+                    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const next = visible[idx + (e.key === "ArrowDown" ? 1 : -1)];
+                      if (next) {
+                        setSelected(next.key);
+                        const el = e.currentTarget.parentElement?.children[
+                          idx + (e.key === "ArrowDown" ? 1 : -1)];
+                        if (el instanceof HTMLElement) el.focus();
+                      }
+                    }
+                  }}>
                   <td>
                     {r.kind === "approval" ? (
                       <><strong>{r.approval.recordType} {r.approval.recordNumber ?? r.approval.recordId}</strong>
@@ -1666,6 +1800,31 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
                   </dl>
                 </details>
                 <details className="studio-approvals-fold" open>
+                  <summary>Record context</summary>
+                  {!ctxFor || ctxFor.status === "loading" ? (
+                    <p className="studio-sub">Loading the linked {inspected.approval.recordType} record…</p>
+                  ) : ctxFor.status === "error" ? (
+                    <p className="studio-sub" role="alert">
+                      Linked record unavailable: {ctxFor.message}. Its context and SoD
+                      principal are unknown here — not assumed safe.
+                    </p>
+                  ) : (
+                    <dl className="studio-kv">
+                      <dt>Title</dt><dd>{ctxFor.ctx.title}</dd>
+                      <dt>Record state</dt><dd>{ctxFor.ctx.state}</dd>
+                      <dt>{ctxFor.ctx.principalLabel}</dt>
+                      <dd>{ctxFor.ctx.principal ?? "unknown"}</dd>
+                    </dl>
+                  )}
+                  {ctxFor?.status === "ok" ? (
+                    <div className="studio-approvals-inspector-actions">
+                      <Button variant="ghost" onClick={() => navigate(ctxFor.ctx.route)}>
+                        Open record
+                      </Button>
+                    </div>
+                  ) : null}
+                </details>
+                <details className="studio-approvals-fold" open>
                   <summary>Decision</summary>
                   <p className="studio-sub">
                     Deciding is a human engine action (itsm.approval:decide); the workflow that
@@ -1674,17 +1833,61 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
                       ? " Your role lacks itsm.approval:decide, so deciding is disabled here; the engine would refuse it."
                       : ""}
                   </p>
+                  <p className="studio-sub">
+                    Consequence: your decision is immutable for this step.{" "}
+                    {inspected.approval.policyType === "single"
+                      ? "This single-step policy finishes on your decision."
+                      : inspected.approval.policyType === "sequential"
+                        ? "Approve advances to the next step (or finishes on the last); reject finishes the approval as rejected."
+                        : inspected.approval.policyType === "parallel"
+                          ? "Every step must approve; any reject finishes the approval as rejected."
+                          : "The approval finishes approved once the quorum threshold is met, or rejected once it can no longer be met."}{" "}
+                    {inspected.approval.recordType === "request"
+                      ? "A final outcome is mirrored onto the request (approved/rejected)."
+                      : inspected.approval.recordType === "knowledge"
+                        ? "A final outcome is recorded on the approval only; publishing the article stays a separate explicit step."
+                        : "A final outcome is recorded on the approval; the problem record itself is not transitioned by deciding."}
+                  </p>
+                  {sodBlock ? <p className="studio-sub" role="alert">{sodBlock}</p> : null}
+                  {!stepsKnown ? (
+                    <p className="studio-sub" role="alert">
+                      Policy steps are unknown here, so no step can be named — deciding is
+                      disabled (fail-closed).
+                    </p>
+                  ) : inspected.approval.policyType === "parallel" ||
+                      inspected.approval.policyType === "quorum" ? (
+                    <label className="studio-field"><span>Step you are deciding (stepIndex)</span>
+                      <select className="studio-select" value={stepIndex}
+                        onChange={(e) => setStepIndex(Number(e.target.value))}
+                        aria-label="Approval step index">
+                        {policySteps(inspected.approval).map((_, i) => (
+                          <option key={i} value={i}>
+                            Step {i + 1} — deciders: {stepDeciders(inspected.approval, i)}
+                            {inspected.approval.decisions.some((d) => d.stepIndex === i)
+                              ? ` · ${inspected.approval.decisions.filter((d) => d.stepIndex === i).length} decision(s) recorded`
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <p className="studio-sub">
+                      Deciding step {inspected.approval.currentStep + 1} of{" "}
+                      {policySteps(inspected.approval).length} — deciders:{" "}
+                      {stepDeciders(inspected.approval, inspected.approval.currentStep)}.
+                    </p>
+                  )}
                   <label className="studio-field"><span>Decision reason (required)</span>
                     <input value={reason} onChange={(e) => setReason(e.target.value)}
                       placeholder="why this decision" aria-label="Decision reason" />
                   </label>
                   <div className="studio-approvals-inspector-actions">
-                    <Button variant="primary" disabled={!canDecide || !reason.trim() || busy}
-                      onClick={() => setConfirm({ action: "approve", approval: inspected.approval })}>
+                    <Button variant="primary" disabled={!canDecide || !reason.trim() || busy || !!sodBlock || !stepsKnown}
+                      onClick={() => setConfirm({ action: "approve", approval: inspected.approval, stepIndex })}>
                       Approve…
                     </Button>
-                    <Button variant="ghost" disabled={!canDecide || !reason.trim() || busy}
-                      onClick={() => setConfirm({ action: "reject", approval: inspected.approval })}>
+                    <Button variant="ghost" disabled={!canDecide || !reason.trim() || busy || !!sodBlock || !stepsKnown}
+                      onClick={() => setConfirm({ action: "reject", approval: inspected.approval, stepIndex })}>
                       Reject…
                     </Button>
                   </div>
@@ -1715,8 +1918,10 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
                   <summary>Signal / cancel</summary>
                   <p className="studio-sub">
                     Delivering a named signal resumes a run waiting on that signal; it is not
-                    an approval decision and records no approval. Signal needs workflow:signal;
-                    cancel needs workflow:manage.
+                    an approval decision and records no approval. Consequence: the run may
+                    immediately execute its next steps, including device or ticket actions the
+                    workflow defines — only deliver a signal you intend to release. Signal
+                    needs workflow:signal; cancel needs workflow:manage.
                   </p>
                   <label className="studio-field"><span>Signal name</span>
                     <input value={signalName} onChange={(e) => setSignalName(e.target.value)}
@@ -1725,16 +1930,10 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
                   <div className="studio-approvals-inspector-actions">
                     <Button variant="primary"
                       disabled={isDesignPreview || !canSignal || !signalName.trim() || busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        const res = await getApi().signalWorkflow({
-                          instanceId: inspected.instance.id, name: signalName.trim(),
-                        });
-                        setBusy(false);
-                        if (!res.ok) notify("error", res.error.message);
-                        else { notify("success", `Signal delivered; run is ${res.data.status}.`); void reload(); }
-                      }}>
-                      Deliver signal
+                      onClick={() => setConfirm({
+                        action: "signal", instance: inspected.instance, name: signalName.trim(),
+                      })}>
+                      Deliver signal…
                     </Button>
                     <Button variant="ghost" disabled={isDesignPreview || !canManage || busy}
                       onClick={() => setConfirm({ action: "cancel", instance: inspected.instance })}>
@@ -1764,16 +1963,25 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
         open={confirm !== null}
         title={confirm?.action === "cancel"
           ? "Cancel this waiting run?"
-          : confirm ? `${confirm.action === "approve" ? "Approve" : "Reject"} this generic approval?` : ""}
+          : confirm?.action === "signal"
+            ? `Deliver signal "${confirm.name}"?`
+            : confirm ? `${confirm.action === "approve" ? "Approve" : "Reject"} step ${confirm.stepIndex + 1} of this generic approval?` : ""}
         description={confirm?.action === "cancel"
-          ? `Run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}) will be cancelled by the engine. This is not an approval decision.`
-          : confirm
-            ? `${confirm.approval.recordType} ${confirm.approval.recordNumber ?? confirm.approval.recordId} (${confirm.approval.policyType}, step ${confirm.approval.currentStep}) will be ${confirm.action}d with your reason recorded. The engine applies the policy outcome; this page does not decide anything itself.`
-            : ""}
+          ? `Run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}) will be cancelled by the engine and will not resume. Compensation, if the workflow defines it, is the engine's to run. This is not an approval decision.`
+          : confirm?.action === "signal"
+            ? `Signal "${confirm.name}" will be delivered to run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}, waiting at ${confirm.instance.currentStep ?? "—"}). If the run is waiting on this signal it resumes immediately and may execute its next steps, including device or ticket actions. This records no approval decision.`
+            : confirm
+              ? `${confirm.approval.recordType} ${confirm.approval.recordNumber ?? confirm.approval.recordId} (${confirm.approval.policyType} policy) — your ${confirm.action} on step ${confirm.stepIndex + 1} is recorded immutably with your reason. ${confirm.approval.policyType === "single" ? "This finishes the approval." : confirm.action === "reject" && confirm.approval.policyType !== "quorum" ? "A reject finishes the approval as rejected." : "The approval may stay pending until the remaining steps/quorum resolve."} The engine applies the policy outcome; this page does not decide anything itself.`
+              : ""}
         confirmLabel={confirm?.action === "cancel" ? "Cancel run"
+          : confirm?.action === "signal" ? "Deliver signal"
           : confirm?.action === "approve" ? "Approve" : "Reject"}
-        danger={confirm?.action !== "approve"}
-        onConfirm={() => { if (confirm?.action === "cancel") void cancelRun(); else void decide(); }}
+        danger={confirm?.action === "reject" || confirm?.action === "cancel"}
+        onConfirm={() => {
+          if (confirm?.action === "cancel") void cancelRun();
+          else if (confirm?.action === "signal") void deliverSignal();
+          else void decide();
+        }}
         onCancel={() => setConfirm(null)}
       />
     </div>

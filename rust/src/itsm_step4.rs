@@ -834,6 +834,10 @@ fn record_requester(
     let (table, col) = match record_type {
         "request" => ("itsm_requests", "requester_id"),
         "knowledge" => ("itsm_knowledge_revisions", "author_id"),
+        // Problems have no requester column; the creator is the
+        // SoD principal. Returning None here would silently skip
+        // SoD for problem approvals (fail-open) — never do that.
+        "problem" => ("itsm_problems", "created_by"),
         _ => return Ok(None),
     };
     let sql = if record_type == "knowledge" {
@@ -922,6 +926,11 @@ fn decide_approval_inner(
         }
         let delegate = valid_text(delegate_to, "delegateTo", 200)?;
         let requester = record_requester(&engine.conn, &row.record_type, &row.record_id)?;
+        if requester.is_none() {
+            return Err(ApiError::denied(
+                "SoD: record requester is unknown, so delegation is refused (fail-closed)",
+            ));
+        }
         if requester.as_deref() == Some(delegate.as_str()) {
             return Err(ApiError::denied(
                 "SoD: the requester cannot be delegated an approval decision on their own record",
@@ -987,6 +996,20 @@ fn decide_approval_inner(
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
     // SoD: the requester can never approve their own record.
     let requester = record_requester(&engine.conn, &row.record_type, &row.record_id)?;
+    if requester.is_none() {
+        // Fail closed: without a known requester/creator/author we
+        // cannot prove this is not self-approval.
+        let _ = engine.audit(
+            &ctx.username,
+            "itsm.approval.decide.denied",
+            &row.id,
+            "denied",
+            "SoD: record requester unknown",
+        );
+        return Err(ApiError::denied(
+            "SoD: record requester is unknown, so deciding is refused (fail-closed)",
+        ));
+    }
     if requester.as_deref() == Some(ctx.username.as_str()) {
         let _ = engine.audit(
             &ctx.username,
