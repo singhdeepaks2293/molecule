@@ -27,7 +27,15 @@ import {
   useUnsavedChanges,
   type UseFormResult,
 } from "../lib/forms";
+import {
+  SettingsSecondary,
+  SettingsStaleBanner,
+  SettingsWorkspace,
+  safeSettingsError,
+} from "./SettingsWorkspace";
 import type {
+  ApiError,
+  ApiResult,
   AppSettings,
   AppStatus,
   ReleaseManifest,
@@ -138,6 +146,55 @@ function settingsFromForms(
     logLevel: operational.logLevel || "info",
   };
 }
+
+/**
+ * Per-source last-good state (#75): instance status and
+ * engine settings load independently. A failed refresh
+ * keeps last-good data labelled stale (and saving pauses
+ * on stale settings); a failed first load is unavailable,
+ * never the built-in defaults presented as engine values.
+ */
+interface Source<T> {
+  data: T | null;
+  error: ApiError | null;
+  staleSince: string | null;
+  hasLoaded: boolean;
+  loadedAt: string | null;
+}
+
+const emptySource = <T,>(): Source<T> => ({
+  data: null,
+  error: null,
+  staleSince: null,
+  hasLoaded: false,
+  loadedAt: null,
+});
+
+const INVALID: ApiError = { code: "UNKNOWN", message: "Invalid settings response" };
+
+function applySource<T>(
+  prev: Source<T>,
+  res: ApiResult<any> | null,
+  valid: (data: any) => data is T,
+): Source<T> {
+  if (res?.ok && valid(res.data)) {
+    return {
+      data: res.data,
+      error: null,
+      staleSince: null,
+      hasLoaded: true,
+      loadedAt: new Date().toLocaleString(),
+    };
+  }
+  const error = res && !res.ok ? res.error : INVALID;
+  if (prev.hasLoaded) {
+    return { ...prev, error, staleSince: prev.loadedAt };
+  }
+  return { ...prev, error };
+}
+
+const isRecord = <T,>(d: any): d is T =>
+  typeof d === "object" && d !== null && !Array.isArray(d);
 
 /**
  * Self-update #35 — the Updates tab (Admin-only, `update:admin`).
@@ -1072,48 +1129,66 @@ export function SettingsPage() {
   const { notify } = useToast();
   const [active, setActive] = useState<TabId>("application");
   const [pendingTab, setPendingTab] = useState<TabId | null>(null);
-  const [status, setStatus] = useState<AppStatus | null>(null);
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [statusSource, setStatusSource] = useState<Source<AppStatus>>(emptySource);
+  const [settingsSource, setSettingsSource] = useState<Source<AppSettings>>(emptySource);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const ticketRef = useRef(0);
+  const status = statusSource.data;
+  const settings = settingsSource.data;
+  const stale = [
+    ...(statusSource.staleSince
+      ? [{ label: "instance status", since: statusSource.staleSince }]
+      : []),
+    ...(settingsSource.staleSince
+      ? [{ label: "engine settings", since: settingsSource.staleSince }]
+      : []),
+  ];
+  /** Never save from a stale or never-loaded form: it could
+   *  overwrite newer engine values with old ones. */
+  const savePaused =
+    !isDesignPreview &&
+    (loading || !settingsSource.hasLoaded || settingsSource.staleSince !== null);
 
   /** Backend-driven permission: the engine enforces `policy:admin`
    *  for `settings.set`. */
   const canManage = isDesignPreview || hasPermission("policy:admin");
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
+    const ticket = ++ticketRef.current;
     setLoading(true);
-    setError(null);
     const api = getApi();
-    Promise.all([api.getStatus(), api.getSettings()])
-      .then(([statusRes, settingsRes]) => {
-        if (!statusRes.ok) setError(statusRes.error.message);
-        else setStatus(statusRes.data);
-        if (!settingsRes.ok) {
-          if (!statusRes.ok) setError(settingsRes.error.message);
-        } else {
-          setSettings(settingsRes.data);
-        }
-        setLoading(false);
-      })
-      .catch(() => {
-        setError("Could not load instance information.");
-        setLoading(false);
-      });
+    const [statusRes, settingsRes] = await Promise.all([
+      api.getStatus(),
+      api.getSettings(),
+    ]);
+    if (ticket !== ticketRef.current) return;
+    setStatusSource((prev) => applySource<AppStatus>(prev, statusRes, isRecord));
+    setSettingsSource((prev) => applySource<AppSettings>(prev, settingsRes, isRecord));
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   const saveSettings = async () => {
+    if (savePaused) {
+      notify("error", "Saving is paused until the engine settings refresh succeeds.");
+      return;
+    }
     const next = settingsFromForms(applicationForm.values, operationalForm.values);
     const res = await getApi().setSettings(next);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSettingsError(res.error));
       return;
     }
-    setSettings(res.data);
+    setSettingsSource({
+      data: res.data,
+      error: null,
+      staleSince: null,
+      hasLoaded: true,
+      loadedAt: new Date().toLocaleString(),
+    });
     notify("success", "Settings saved.");
   };
 
@@ -1189,18 +1264,51 @@ export function SettingsPage() {
   };
 
   return (
-    <div>
-      <PageHeader drawingNo="MOL-ST-001" title="Settings" description="Application and operational settings, instance information, and about Molecule." />
-      <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
-        Theme is controlled from the shell, not here. The engine stores
-        the instance name, log level, and audit retention; the other
-        fields on these tabs are proposals the engine does not store yet
-        and are not sent when saving.
-      </p>
+    <SettingsWorkspace>
+      <PageHeader
+        drawingNo="MOL-ST-001"
+        title="Settings"
+        description="Application and operational settings, instance information, and about Molecule."
+        actions={
+          <Button disabled={loading} onClick={() => void load()}>
+            {loading ? "Refreshing…" : "Refresh"}
+          </Button>
+        }
+      />
+      {isDesignPreview ? (
+        <p className="form-note" role="note">
+          <Badge tone="info">Design preview data — not real operational data</Badge>
+        </p>
+      ) : null}
+      <SettingsStaleBanner stale={stale} />
+      {!isDesignPreview && !canManage ? (
+        <p className="form-note" role="note">
+          Saving settings requires the policy:admin permission; the
+          Updates subtab requires update:admin. The engine enforces
+          both.
+        </p>
+      ) : null}
       <Tabs tabs={[...TABS]} active={active} onChange={(id) => requestTab(id as TabId)} />
       {active === "updates" ? (
         <Card title="Updates">
           <UpdatesPanel appVersion={status?.appVersion ?? null} />
+        </Card>
+      ) : loading && !settingsSource.hasLoaded && !isDesignPreview ? (
+        <Card title={TABS.find((t) => t.id === active)?.label}>
+          <LoadingState label="Loading engine settings…" />
+        </Card>
+      ) : settingsSource.error && !settingsSource.hasLoaded && !isDesignPreview ? (
+        <Card title={TABS.find((t) => t.id === active)?.label}>
+          <ErrorState
+            title={
+              settingsSource.error.code === "PERMISSION_DENIED"
+                ? "You don't have permission to view settings"
+                : "Settings unavailable"
+            }
+            description="Engine settings could not be loaded — unavailable, not the built-in defaults presented as engine values. Saving stays paused until a load succeeds."
+            details={safeSettingsError(settingsSource.error)}
+            onRetry={() => void load()}
+          />
         </Card>
       ) : (
         <Card title={TABS.find((t) => t.id === active)?.label}>
@@ -1212,8 +1320,14 @@ export function SettingsPage() {
               variant="primary"
               type="submit"
               loading={form.isSubmitting}
-              disabled={!canManage}
-              title={canManage ? undefined : "Requires the policy:admin permission."}
+              disabled={!canManage || savePaused}
+              title={
+                !canManage
+                  ? "Requires the policy:admin permission."
+                  : savePaused
+                    ? "Paused until the engine settings refresh succeeds."
+                    : undefined
+              }
             >
               Save {TABS.find((t) => t.id === active)?.label.toLowerCase()} settings
             </Button>
@@ -1230,48 +1344,78 @@ export function SettingsPage() {
         </Card>
       )}
 
-      <div className="card-grid" style={{ marginTop: 20 }}>
-        <Card title="Instance info">
-          {loading ? (
-            <LoadingState label="Loading instance info…" />
-          ) : error ? (
-            <ErrorState title="Could not load instance info" description={error} onRetry={load} />
-          ) : status ? (
-            <dl className="kv-list">
-              <dt>App version</dt>
-              <dd className="mono">{status.appVersion}</dd>
-              <dt>Instance ID</dt>
-              <dd className="mono">{status.instanceId}</dd>
-              <dt>API version</dt>
-              <dd className="mono">{status.apiVersion}</dd>
-              <dt>Backend status</dt>
-              <dd>
+      <SettingsSecondary title="What the engine stores — and what it does not">
+        <p className="form-note">
+          Theme is controlled from the shell, not here. The engine
+          stores the instance name, log level, and audit retention;
+          the other fields on these tabs are proposals the engine
+          does not store yet and are not sent when saving. Changing
+          a proposal field changes nothing until the engine learns
+          to store it.
+        </p>
+      </SettingsSecondary>
+
+      <Card title="Instance info">
+        {loading && !statusSource.hasLoaded && !isDesignPreview ? (
+          <LoadingState label="Loading instance info…" />
+        ) : statusSource.error && !statusSource.hasLoaded && !isDesignPreview ? (
+          <ErrorState
+            title="Instance status unavailable"
+            description="Instance status could not be loaded — unavailable, not proof the backend is healthy or unhealthy."
+            details={safeSettingsError(statusSource.error)}
+            onRetry={() => void load()}
+          />
+        ) : status ? (
+          <dl className="kv-list">
+            <dt>App version</dt>
+            <dd className="mono">{status.appVersion || "Unknown"}</dd>
+            <dt>Instance ID</dt>
+            <dd className="mono">{status.instanceId || "Unknown"}</dd>
+            <dt>API version</dt>
+            <dd className="mono">{status.apiVersion || "Unknown"}</dd>
+            <dt>Backend status</dt>
+            <dd>
+              {typeof status.backendAvailable === "boolean" ? (
                 <Badge tone={status.backendAvailable ? "ok" : "muted"}>
                   {status.backendAvailable ? "Available" : "Unavailable"}
                 </Badge>
-              </dd>
-              <dt>First admin required</dt>
-              <dd>{status.firstAdminRequired ? "Yes" : "No"}</dd>
-            </dl>
-          ) : (
-            <p className="form-note">No instance information available.</p>
-          )}
-        </Card>
-        <Card title="About Molecule">
-          <dl className="kv-list">
-            <dt>Version</dt>
-            <dd className="mono">0.2.0-phase-c</dd>
-            <dt>Architecture</dt>
-            <dd>Local-first, offline-capable</dd>
-            <dt>Stack</dt>
-            <dd>Electron + React + TypeScript + Rust AAA engine</dd>
+              ) : (
+                <Badge tone="warning">Unknown</Badge>
+              )}
+            </dd>
+            <dt>First admin required</dt>
+            <dd>
+              {typeof status.firstAdminRequired === "boolean"
+                ? status.firstAdminRequired
+                  ? "Yes"
+                  : "No"
+                : "Unknown"}
+            </dd>
           </dl>
+        ) : (
           <p className="form-note">
-            Molecule runs entirely on this machine. No data leaves the device, and no cloud account is required.
-            The Rust AAA engine runs as a local sidecar process.
+            Instance status unknown — not loaded yet, not proof the
+            backend is healthy or unhealthy.
           </p>
-        </Card>
-      </div>
+        )}
+      </Card>
+
+      <SettingsSecondary title="About Molecule">
+        <dl className="kv-list">
+          <dt>Version</dt>
+          <dd className="mono">
+            {status?.appVersion || "Unknown — instance status unavailable"}
+          </dd>
+          <dt>Architecture</dt>
+          <dd>Local-first, offline-capable</dd>
+          <dt>Stack</dt>
+          <dd>Electron + React + TypeScript + Rust AAA engine</dd>
+        </dl>
+        <p className="form-note">
+          Molecule runs entirely on this machine. No data leaves the device, and no cloud account is required.
+          The Rust AAA engine runs as a local sidecar process.
+        </p>
+      </SettingsSecondary>
 
       <ConfirmDialog
         open={pendingTab !== null}
@@ -1295,6 +1439,6 @@ export function SettingsPage() {
         onConfirm={unsaved.confirmLeave}
         onCancel={unsaved.cancelLeave}
       />
-    </div>
+    </SettingsWorkspace>
   );
 }

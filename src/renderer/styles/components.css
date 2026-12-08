@@ -3498,3 +3498,12 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .admin--scoped.admin--approvals .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
 @media (max-width:768px){.admin--scoped.admin--approvals .admin-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.admin--scoped.admin--approvals .admin-fold>summary::before{transition:none}}
+
+/* #75 Administration Settings workspace: reuses the
+   #71 .admin--scoped shell/fold/focus selectors; only the
+   .admin--settings modifier is added here, every selector
+   scoped. Form/Updates/errors/stale stay outside folds,
+   never hidden by focus. */
+.admin--scoped.admin--settings .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
+@media (max-width:768px){.admin--scoped.admin--settings .admin-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.admin--scoped.admin--settings .admin-fold>summary::before{transition:none}}
