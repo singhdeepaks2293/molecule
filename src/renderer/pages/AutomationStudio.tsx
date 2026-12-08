@@ -167,6 +167,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [inspectorWidth, setInspectorWidth] = useState(initialPanes.inspectorWidth);
   const [paletteCollapsed, setPaletteCollapsed] = useState(initialPanes.paletteCollapsed);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(initialPanes.inspectorCollapsed);
+  const [focusMode, setFocusMode] = useState(() => { try { return window.localStorage.getItem("molecule-studio-focus") === "1"; } catch { return false; } });
+  const toggleFocus = () => setFocusMode((f) => { const next = !f; try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch {} if (next) { setPaletteCollapsed(true); setInspectorCollapsed(true); } return next; });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [tab, setTab] = useState<EditorTab>("visual");
   const [zoom, setZoom] = useState(1);
@@ -518,48 +520,35 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   }
 
   return (
-    <div className="studio">
+    <div className={`studio${focusMode ? " studio-focus" : ""}`}>
       <header className="studio-topbar">
         <div>
-          <strong>Automation Studio</strong>
+          <strong>Builder</strong>
           <span className="studio-crumb"> {draft.name}{draft.version ? ` · v${draft.version}` : " · draft"}{dirty ? " · unsaved" : ""}</span>
         </div>
         <div className="studio-top-actions">
           <Button variant="ghost" disabled={history.past.length === 0} onClick={undo} title="Undo draft edit (Ctrl/Cmd+Z)" aria-label="Undo draft edit">Undo</Button>
           <Button variant="ghost" disabled={history.future.length === 0} onClick={redo} title="Redo draft edit (Shift+Ctrl/Cmd+Z)" aria-label="Redo draft edit">Redo</Button>
-          <Button variant="ghost" aria-pressed={!paletteCollapsed} onClick={() => setPaletteCollapsed((c) => !c)} title="Show or hide the palette column">{paletteCollapsed ? "Show palette" : "Hide palette"}</Button>
-          <Button variant="ghost" aria-pressed={!inspectorCollapsed} onClick={() => setInspectorCollapsed((c) => !c)} title="Show or hide the inspector column">{inspectorCollapsed ? "Show inspector" : "Hide inspector"}</Button>
-          <Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)">Shortcuts</Button>
+          <Button variant="ghost" aria-pressed={!paletteCollapsed} onClick={() => setPaletteCollapsed((c) => !c)} title="Show or hide the palette column">Palette</Button>
+          <Button variant="ghost" aria-pressed={!inspectorCollapsed} onClick={() => setInspectorCollapsed((c) => !c)} title="Show or hide the inspector column">Inspector</Button>
+          <Button variant="ghost" aria-pressed={focusMode} onClick={toggleFocus} title="Focus canvas: collapse palette and inspector">{focusMode ? "Exit focus" : "Focus"}</Button><Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</Button>
           <Button variant="ghost" onClick={() => notify(errors.length ? "error" : "success", errors.length ? `${errors.length} error(s), ${issues.length - errors.length} warning(s)` : "Draft is valid (engine re-validates at save).")}>Validate</Button>
-          <Button variant="ghost" onClick={() => setShowJson(true)}>View JSON</Button>
+          <Button variant="ghost" onClick={() => setShowJson(true)}>JSON</Button>
           <Button variant="ghost" onClick={() => { if (!draft.isNew) void openDefinition(draft.id).then(() => setShowVersions(true)); }} disabled={draft.isNew}>Versions</Button>
-          <Button onClick={runSimulation}>Run simulation</Button>
+          <Button onClick={runSimulation}>Simulate</Button>
         </div>
       </header>
 
       <div
         className="studio-workspace"
         style={{
-          "--studio-palette-w": `${paletteCollapsed ? 0 : paletteWidth}px`,
-          "--studio-inspector-w": `${inspectorCollapsed ? 0 : inspectorWidth}px`,
+          "--studio-palette-w": `${paletteCollapsed ? 44 : paletteWidth}px`,
+          "--studio-inspector-w": `${inspectorCollapsed ? 44 : inspectorWidth}px`,
         } as CSSProperties}
       >
         <aside className={`studio-sidebar${paletteCollapsed ? " collapsed" : ""}`} aria-hidden={paletteCollapsed || undefined}>
-          <div className="studio-side-title">Studio</div>
-          <button type="button" className={`studio-navitem${view === "builder" ? " active" : ""}`} onClick={() => navigate("/app/studio")}>Builder</button>
-          <button type="button" className={`studio-navitem${view === "approvals" ? " active" : ""}`} onClick={() => navigate("/app/studio/approvals")}>
-            Approvals {(waiting.length + pendingApprovals.length) > 0 ? <span className="studio-count">{waiting.length + pendingApprovals.length}</span> : null}
-          </button>
-          <button type="button" className={`studio-navitem${view === "runs" ? " active" : ""}`} onClick={() => navigate("/app/studio/runs")}>Runs</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/home")}>Studio Home</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/library")}>Library</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/versions")}>Versions</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/triggers")}>Triggers</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/templates")}>Templates</button>
-          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/catalogue")}>Action Catalogue</button>
-
-          <div className="studio-divider" />
-          <div className="studio-side-title">Definitions</div>
+          {paletteCollapsed ? <button type="button" className="studio-rail-btn" onClick={() => setPaletteCollapsed(false)} aria-label="Expand palette" title="Expand palette">›</button> : null}
+          <details className="studio-fold" open><summary>Definitions</summary>
           <select
             aria-label="Open definition"
             className="studio-select"
@@ -573,8 +562,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           </select>
           <button type="button" className="studio-navitem" onClick={() => { const fresh = emptyDraft(); draftRef.current = fresh; setDraft(fresh); setBaseline(JSON.stringify(fresh)); resetHistory(); setSelectedKey(null); setOffsets({}); setSimTrace(null); }}>+ New workflow</button>
 
-          <div className="studio-divider" />
-          <div className="studio-side-title">Starter templates</div>
+          </details>
+          <details className="studio-fold"><summary>Starter templates</summary>
           {STUDIO_TEMPLATES.map((t) => (
             <button key={t.key} type="button" className="studio-template" onClick={() => loadTemplate(t.key)}>
               <strong>{t.name}</strong>
@@ -582,9 +571,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             </button>
           ))}
 
-          <div className="studio-divider" />
-          <div className="studio-side-title">Action catalogue</div>
-          <p className="studio-sub">One catalogue drives palette, property forms and validation. Locked = NEVER list; greyed = permission your role lacks or unsupported.</p>
+          </details>
+          <details className="studio-fold" open><summary>Actions</summary>
           <input
             className="studio-search"
             placeholder="Search actions…"
@@ -628,7 +616,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               <span>Locked</span><code>{n.type}</code>
             </button>
           ))}
-          {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}
+          {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}</details>
         </aside>
         <PaneSeparator
           label="Resize palette column"
@@ -640,15 +628,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         <main className="studio-main">
           {view === "builder" ? (
             <>
-              <div className="studio-heading">
-                <div>
-                  <h1>{draft.name}</h1>
-                  <div className="studio-sub">
-                    <code>{draft.id || "new-definition"}</code> · trigger <code>{draft.triggerEventType || "—"}</code>
-                    {draft.version ? ` · v${draft.version}` : ""}
-                  </div>
-                </div>
-                <div className="studio-heading-right">
+              <div className="studio-heading"><div className="studio-heading-meta"><code>{draft.id || "new-definition"}</code><span>trigger <code>{draft.triggerEventType || "—"}</code></span></div><div className="studio-heading-right">
                   <Badge tone={draft.enabled ? "ok" : "muted"}>{draft.enabled ? "Published" : "Draft"}</Badge>
                   <Button variant="ghost" disabled={!canManage || busy} onClick={() => void save(false)}>Save version</Button>
                   <Button variant="primary" disabled={!canManage || busy} onClick={() => void save(true)}>Publish</Button>
@@ -950,7 +930,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           onReset={() => { setInspectorWidth(INSPECTOR_DEFAULT); setInspectorCollapsed(false); }}
         />
         <aside className={`studio-inspector${inspectorCollapsed ? " collapsed" : ""}`} aria-hidden={inspectorCollapsed || undefined}>
-          <div className="studio-side-title">Properties</div>
+          {inspectorCollapsed ? <button type="button" className="studio-rail-btn" onClick={() => setInspectorCollapsed(false)} aria-label="Expand inspector" title="Expand inspector">‹</button> : null}<details className="studio-fold" open><summary>Properties</summary>
           {selectedLoc ? (
             <Inspector
               step={selectedLoc.step}
@@ -976,8 +956,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               })}
             />
           ) : <p className="studio-sub">Select a step on the canvas or in the step builder.</p>}
-          <div className="studio-divider" />
-          <div className="studio-side-title">Workflow</div>
+          </details><details className="studio-fold"><summary>Workflow</summary>
           <label className="studio-field"><span>Definition id</span>
             <input value={draft.id} disabled={!draft.isNew || !canManage}
               onChange={(e) => mutate((d) => ({ ...d, id: e.target.value }))} />
@@ -1013,7 +992,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               if (!res.ok) notify("error", res.error.message);
               else { const loaded = draftFromDefinition(res.data); draftRef.current = loaded; setDraft(loaded); setBaseline(JSON.stringify(loaded)); notify("success", "Definition disabled."); void load(); }
             }}>Disable (unpublish)</Button>
-          ) : null}
+          ) : null}</details>
         </aside>
 
       </div>
