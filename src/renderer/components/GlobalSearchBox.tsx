@@ -14,8 +14,9 @@ import { navigate } from "../lib/router";
  * the query applied. This keeps the engine load to one call per
  * submitted query and needs no debounce timer.
  *
- * The box labels the active provider (FTS5 / Elasticsearch) from one
- * `search.status` read per shell mount, and shows a degraded badge
+ * The box labels the active provider (FTS5 / Elasticsearch) from
+ * `search.status`, re-read on mount, every 15s, and on window
+ * focus / tab re-show, and shows a degraded badge
  * when the status reports the index degraded (ES down — the D-10
  * notice) or behind (lag > 0). If that read fails (engine down, or
  * the caller may not read status) the box shows no badge — the
@@ -40,26 +41,38 @@ export function GlobalSearchBox({ currentQuery }: { currentQuery: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    void getApi()
-      .getSearchStatus()
-      .then((res) => {
-        if (cancelled || !res.ok) return;
-        setProvider(
-          res.data.provider === "fts5"
-            ? "FTS5"
-            : res.data.provider === "elasticsearch"
-              ? "Elasticsearch"
-              : res.data.provider,
-        );
-        setLag(res.data.lag);
-        setDegraded(res.data.degraded === true);
-        setDegradationNotice(res.data.degradationNotice ?? null);
-      })
-      .catch(() => {
-        // No badge on a failed status read; the results page reports it.
-      });
+    const refresh = () => {
+      void getApi()
+        .getSearchStatus()
+        .then((res) => {
+          if (cancelled || !res.ok) return;
+          setProvider(
+            res.data.provider === "fts5"
+              ? "FTS5"
+              : res.data.provider === "elasticsearch"
+                ? "Elasticsearch"
+                : res.data.provider,
+          );
+          // Always overwrite (incl. lag 0 / degraded false) so a
+          // recovered index clears the badge without a remount.
+          setLag(res.data.lag);
+          setDegraded(res.data.degraded === true);
+          setDegradationNotice(res.data.degradationNotice ?? null);
+        })
+        .catch(() => {
+          // Keep last-known badge on a failed read; results page reports it.
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 

@@ -2171,3 +2171,25 @@ test("qapps #31 workspace: collapsible focus scoped honest sandbox propose-only"
   assert.match(read("src/renderer/App.tsx"), /"\/app\/qapps": \(\) => <QappsPage \/>/);
   assert.match(read("src/renderer/pages/Shell.tsx"), /path: "\/app\/qapps", label: "Qapps", icon: "bolt", permission: "qapp:read"/);
 });
+
+test("header degraded badge refreshes and clears at lag 0 (#79)", () => {
+  const box = read("src/renderer/components/GlobalSearchBox.tsx");
+  assert.match(box, /setInterval\(refresh, 15_000\)/);
+  assert.match(box, /addEventListener\("focus", refresh\)/);
+  assert.match(box, /visibilitychange/);
+  assert.match(box, /setLag\(res\.data\.lag\)/);
+  assert.match(box, /setDegraded\(res\.data\.degraded === true\)/);
+  assert.doesNotMatch(box, /one\s*\n?\s*\*?\s*`search\.status` read per shell mount/);
+});
+
+test("session permissions refresh live so new grants reach nav (qapp:read)", () => {
+  const app = read("src/renderer/App.tsx");
+  assert.match(app, /refreshSession\(\)/);
+  assert.match(app, /setInterval\(refresh, 30_000\)/);
+  assert.match(app, /permissions: cur\.permissions/);
+  // Engine side: Admin builtin = ALL_PERMISSIONS incl. qapp:read,
+  // migration v34 seeds it, auth.me resolves live from DB.
+  assert.match(read("rust/src/engine.rs"), /"qapp:read",\s*\n\s*"qapp:author"/);
+  assert.match(read("rust/src/migrations.rs"), /VALUES \('Admin', 'qapp:read'\)/);
+  assert.match(read("rust/src/handlers.rs"), /"permissions": ctx\.permissions/);
+});

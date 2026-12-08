@@ -2,6 +2,7 @@ import { cloneElement, useEffect, useRef, useState } from "react";
 import {
   clearSession,
   getApi,
+  getCurrentSession,
   isDesignPreview,
   setPasswordChangeRequiredHandler,
   setSession as setApiSession,
@@ -233,6 +234,48 @@ export function App() {
     onNavBlocked((path) => setPendingNav(path));
     return () => onNavBlocked(null);
   }, []);
+
+  // Session permissions are a login-time snapshot in React state,
+  // but the engine resolves them live from role_permissions on
+  // every call (auth.me included). Re-read via refreshSession on
+  // sign-in, every 30s, and on focus so grants added after login
+  // (e.g. qapp:read seeded by migration v34 while an Admin session
+  // was already open) appear in nav without a re-login, and
+  // revoked grants disappear just as promptly.
+  const sessionId = session && !session.preview ? session.sessionId : null;
+  useEffect(() => {
+    if (!sessionId || isDesignPreview) return;
+    let cancelled = false;
+    const refresh = () => {
+      void getApi()
+        .refreshSession()
+        .then((ok) => {
+          if (cancelled || !ok) return;
+          const cur = getCurrentSession();
+          if (!cur || cur.sessionId !== sessionId) return;
+          setSession((prev) => {
+            if (!prev || prev.sessionId !== sessionId) return prev;
+            const same =
+              prev.username === cur.username &&
+              prev.displayName === cur.displayName &&
+              prev.roles.join("\0") === cur.roles.join("\0") &&
+              prev.permissions.join("\0") === cur.permissions.join("\0");
+            return same
+              ? prev
+              : { ...prev, username: cur.username, displayName: cur.displayName, roles: cur.roles, permissions: cur.permissions };
+          });
+        })
+        .catch(() => { /* keep last-known session; engine still enforces */ });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [sessionId]);
 
   // Engine lifecycle events pushed from the main process.
   useEffect(() => {
