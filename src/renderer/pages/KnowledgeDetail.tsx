@@ -42,6 +42,13 @@ import {
   type KnowledgeVisibility,
 } from "../lib/itsmStep4";
 import { step4Approvals, step4Knowledge } from "../lib/step4Api";
+import {
+  KnowledgeSecondary,
+  KnowledgeStaleBanner,
+  KnowledgeWorkspace,
+  safeKnowledgeError,
+  useKnowledgeLoad,
+} from "./KnowledgeWorkspace";
 
 function stateTone(s: KnowledgeLifecycleState): "info" | "warning" | "ok" | "muted" {
   switch (s) {
@@ -55,7 +62,7 @@ function stateTone(s: KnowledgeLifecycleState): "info" | "warning" | "ok" | "mut
     case "expired":
       return "muted";
     default:
-      return "muted";
+      return "warning";
   }
 }
 
@@ -418,23 +425,31 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState("article");
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const loadGuard = useKnowledgeLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_KNOWLEDGE_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_KNOWLEDGE_WRITE);
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Knowledge.get(number);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps the last-good article labelled stale;
+      // first-load failure is unavailable, never empty.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setArticle(res.data);
+    const missing: string[] = [];
     const revRes = await step4Knowledge.listRevisions({ number });
     if (revRes.ok) setRevisions(revRes.data);
+    else missing.push("revision history");
     /* An approval requested for this article gates publication:
      *  while one is pending, Publish stays disabled; an approved
      *  one is passed as approvalId so the publish call checks it. */
@@ -443,8 +458,10 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
       const mine = apRes.data.rows.filter((a) => a.recordId === res.data.id);
       setPendingApproval(mine.find((a) => a.state === "pending") ?? null);
       setApprovedApproval(mine.find((a) => a.state === "approved") ?? null);
-    }
+    } else missing.push("approvals");
+    setUnavailable(missing);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   useEffect(() => {
@@ -471,7 +488,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeKnowledgeError(res.error));
       }
       return false;
     }
@@ -507,20 +524,20 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <KnowledgeWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Article ${number}`} description="Article detail." />
         <ErrorState
           title="You don't have permission to view knowledge articles"
           description="Your account does not have the itsm.knowledge:read permission."
           details="Missing permission: itsm.knowledge:read"
         />
-      </div>
+      </KnowledgeWorkspace>
     );
   }
 
-  if (loading || !article) {
+  if (!article) {
     return (
-      <div>
+      <KnowledgeWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Article ${number}`} description="Loading article…" />
         {loading ? (
           <>
@@ -534,12 +551,11 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
                 ? "You don't have permission to view knowledge articles"
                 : "Could not load article"
             }
-            description={error?.message ?? "The article could not be loaded."}
-            details={error?.message}
+            description={error ? safeKnowledgeError(error) : "The article could not be loaded."}
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </KnowledgeWorkspace>
     );
   }
 
@@ -550,7 +566,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
       : null;
 
   return (
-    <div>
+    <KnowledgeWorkspace view="detail">
       <header className="detail-header">
         <div className="detail-header-main">
           <button type="button" className="detail-back" onClick={() => navigate("/app/knowledge")}>
@@ -574,6 +590,14 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
+        </p>
+      ) : null}
+      <KnowledgeStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailable.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections are not empty — they could not be loaded, so
+          publication gating may be incomplete.
         </p>
       ) : null}
 
@@ -736,7 +760,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
             </Card>
           </div>
           <aside className="detail-aside">
-          <Card className="detail-panel" title="Details">
+          <KnowledgeSecondary title="Details" defaultOpen>
             <dl className="meta-list">
               <div><dt>Number</dt><dd className="mono">{article.number}</dd></div>
               <div><dt>State</dt><dd><Badge tone={stateTone(state)}>{knowledgeStateLabel(state)}</Badge></dd></div>
@@ -762,7 +786,7 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
               <div><dt>Created</dt><dd>{formatDateTime(article.createdAt)} by {article.createdBy}</dd></div>
               <div><dt>Updated</dt><dd>{formatDateTime(article.updatedAt)} by {article.updatedBy}</dd></div>
             </dl>
-          </Card>
+          </KnowledgeSecondary>
           </aside>
         </div>
       ) : null}
@@ -943,6 +967,6 @@ export function KnowledgeDetailPage({ number }: { number: string }) {
           />
         </Dialog>
       ) : null}
-    </div>
+    </KnowledgeWorkspace>
   );
 }

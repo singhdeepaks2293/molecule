@@ -1278,3 +1278,43 @@ test("itsm cmdb #56 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--cmdb/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm knowledge #57 workspace contract", () => {
+  const shell = read("src/renderer/pages/KnowledgeWorkspace.tsx");
+  const list = read("src/renderer/pages/Knowledge.tsx");
+  const detail = read("src/renderer/pages/KnowledgeDetail.tsx");
+  const lib = read("src/renderer/lib/itsmStep4.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--knowledge/);
+  assert.match(shell, /molecule\.itsm\.knowledge\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.knowledge\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /reviewer distinct from the author/);
+  assert.match(shell, /nothing auto-publishes/);
+  assert.match(shell, /never silently/);
+  assert.match(list, /<KnowledgeWorkspace view="ledger">/);
+  assert.match(detail, /<KnowledgeWorkspace view="detail">/);
+  // Ledger honesty: 200 cap disclosed, total unknown, loaded-rows scope.
+  assert.match(list, /at most 200 and reports no global total, so the total is unknown/);
+  assert.match(list, /search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Knowledge total unknown until the ledger loads/);
+  assert.match(list, /<KnowledgeSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown state"/);
+  assert.match(lib, /return "Unknown visibility"/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useKnowledgeLoad\(\)/);
+    assert.match(src, /KnowledgeStaleBanner/);
+    assert.match(src, /safeKnowledgeError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /sections are not empty/);
+  assert.ok(detail.includes('<KnowledgeSecondary title="Details" defaultOpen>'));
+  const tail = css.slice(css.indexOf("#57 ITSM Knowledge"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--knowledge/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

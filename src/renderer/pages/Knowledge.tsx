@@ -40,6 +40,13 @@ import {
   type KnowledgeVisibility,
 } from "../lib/itsmStep4";
 import { step4Knowledge } from "../lib/step4Api";
+import {
+  KnowledgeSecondary,
+  KnowledgeStaleBanner,
+  KnowledgeWorkspace,
+  safeKnowledgeError,
+  useKnowledgeLoad,
+} from "./KnowledgeWorkspace";
 
 function stateTone(s: KnowledgeLifecycleState): "info" | "warning" | "ok" | "muted" {
   switch (s) {
@@ -53,7 +60,7 @@ function stateTone(s: KnowledgeLifecycleState): "info" | "warning" | "ok" | "mut
     case "expired":
       return "muted";
     default:
-      return "muted";
+      return "warning";
   }
 }
 
@@ -185,22 +192,30 @@ export function KnowledgePage() {
   const [error, setError] = useState<ApiError | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [loaded, setLoaded] = useState(isDesignPreview);
+  const loadGuard = useKnowledgeLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_KNOWLEDGE_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_KNOWLEDGE_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Knowledge.list();
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.rows);
+    setLoaded(true);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -265,7 +280,7 @@ export function KnowledgePage() {
       visibility: values.visibility as KnowledgeVisibility,
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeKnowledgeError(res.error));
       return;
     }
     notify("success", `Article ${res.data.number} created as a draft.`);
@@ -364,11 +379,15 @@ export function KnowledgePage() {
 
 
   return (
-    <div>
+    <KnowledgeWorkspace view="ledger">
       <PageHeader drawingNo="MOL-KB-001"
         title="Knowledge"
         description="Reusable, searchable answers and procedures. Articles are versioned and FTS5-indexed; links pin the version they used. An article past its review date is flagged review-overdue, never silently unpublished."
         actions={
+          <>
+          <Button onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -377,8 +396,17 @@ export function KnowledgePage() {
           >
             New article
           </Button>
+          </>
         }
       />
+      <KnowledgeStaleBanner staleSince={loadGuard.staleSince} />
+      <KnowledgeSecondary title="Ledger scope — at most 200 articles, total unknown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loaded
+            ? `${rows.length} article${rows.length === 1 ? "" : "s"} loaded — the engine returns at most 200 and reports no global total, so the total is unknown; search, filters and sorting cover loaded rows only.`
+            : "Knowledge total unknown until the ledger loads."}
+        </p>
+      </KnowledgeSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -390,7 +418,7 @@ export function KnowledgePage() {
           description="Your account does not have the itsm.knowledge:read permission."
           details="Missing permission: itsm.knowledge:read"
         />
-      ) : loading ? (
+      ) : loading && !loaded ? (
         <>
           <LoadingState label="Loading articles…" />
           <Skeleton lines={4} label="Loading articles" />
@@ -402,8 +430,7 @@ export function KnowledgePage() {
               ? "You don't have permission to view knowledge articles"
               : "Could not load articles"
           }
-          description={error.message}
-          details={error.message}
+          description={safeKnowledgeError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -463,6 +490,6 @@ export function KnowledgePage() {
           <CreateArticleForm onClose={() => setDialogOpen(false)} onSubmit={submitCreate} />
         </Dialog>
       ) : null}
-    </div>
+    </KnowledgeWorkspace>
   );
 }

@@ -1417,11 +1417,20 @@ export function knowledgeStateLabel(s: KnowledgeLifecycleState): string {
       return "Expired";
     case "archived":
       return "Archived";
+    default:
+      return "Unknown state";
   }
 }
 
 export function knowledgeVisibilityLabel(v: KnowledgeVisibility): string {
-  return v === "internal" ? "Internal only" : "Requester-visible";
+  switch (v) {
+    case "internal":
+      return "Internal only";
+    case "requester-visible":
+      return "Requester-visible";
+    default:
+      return "Unknown visibility";
+  }
 }
 
 /* ---------- Create-from-incident prefill (in-memory only) ----------

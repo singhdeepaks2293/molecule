@@ -3328,3 +3328,9 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--cmdb .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--cmdb .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--cmdb .itsm-fold>summary::before{transition:none}}
+
+/* #57 ITSM Knowledge workspace: reuses the #52 .itsm--scoped
+   shell/fold/subtab selectors; only knowledge-scoped additions here. */
+.itsm--scoped.itsm--knowledge .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--knowledge .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--knowledge .itsm-fold>summary::before{transition:none}}
