@@ -1626,3 +1626,36 @@ test("itsm event outbox #64 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--outbox/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm event stream #65 workspace contract", () => {
+  const shell = read("src/renderer/pages/EventsWorkspace.tsx");
+  const page = read("src/renderer/pages/Events.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--events/);
+  assert.match(shell, /molecule\.itsm\.events\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.events\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/incidents"\)/);
+  assert.match(shell, /25 per page/);
+  assert.match(shell, /not a live/);
+  assert.match(shell, /total is unknown/);
+  assert.match(page, /<EventsWorkspace>/);
+  assert.match(page, /<EventsSecondary title="Filters/);
+  assert.match(page, /Search and sorting cover this loaded page only/);
+  assert.match(page, /Event total unknown until/);
+  assert.match(page, /Unknown module/);
+  assert.match(page, /Field names only/);
+  assert.doesNotMatch(page, /detail\.raw|jsonBlock/);
+  assert.match(page, /useEventsLoad\(\)/);
+  assert.match(page, /EventsStaleBanner/);
+  assert.match(page, /safeEventsError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#65 ITSM Event Stream"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--events/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

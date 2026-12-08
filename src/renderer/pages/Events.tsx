@@ -21,12 +21,18 @@ import {
   PERM_EVENTS_READ,
   eventModuleLabel,
   moduleOfEventType,
-  prettyJson,
   type EventListFilters,
   type EventSchemaEntry,
   type Step5Event,
 } from "../lib/step5";
 import { formatDateTime } from "../lib/itsm";
+import {
+  EventsSecondary,
+  EventsStaleBanner,
+  EventsWorkspace,
+  safeEventsError,
+  useEventsLoad,
+} from "./EventsWorkspace";
 
 const PAGE_SIZE = 25;
 
@@ -38,34 +44,11 @@ function toIso(value: string): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-function jsonBlock(value: unknown) {
-  return (
-    <pre
-      className="mono"
-      style={{
-        background: "var(--sheet-2)",
-        border: "1px solid var(--surface-border)",
-        borderRadius: 6,
-        padding: 12,
-        maxHeight: 420,
-        overflow: "auto",
-        fontSize: 12,
-        lineHeight: 1.5,
-        whiteSpace: "pre-wrap",
-        wordBreak: "break-word",
-        margin: "8px 0 0",
-      }}
-    >
-      {prettyJson(value)}
-    </pre>
-  );
-}
-
 export function EventsPage() {
   const { notify } = useToast();
   const [events, setEvents] = useState<Step5Event[]>([]);
   const [total, setTotal] = useState(0);
-  const [totalKnown, setTotalKnown] = useState(true);
+  const [totalKnown, setTotalKnown] = useState(false);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
@@ -73,6 +56,8 @@ export function EventsPage() {
   const [schemaNote, setSchemaNote] = useState<string | null>(null);
   const [detail, setDetail] = useState<Step5Event | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const loadGuard = useEventsLoad();
 
   // Draft filter inputs; applied only when the user clicks Apply, so
   // typing does not fire a request per keystroke.
@@ -88,8 +73,8 @@ export function EventsPage() {
 
   const load = useCallback(
     async (filters: EventListFilters, pageIndex: number) => {
+      const ticket = loadGuard.begin();
       setLoading(true);
-      setError(null);
       const api = getApi();
       const [listRes, schemaRes] = await Promise.all([
         api.listEvents({
@@ -100,24 +85,32 @@ export function EventsPage() {
         api.listEventSchemas(),
       ]);
       if (!listRes.ok) {
-        setError(listRes.error);
+        // Failed refresh keeps the last successful page labelled
+        // stale; first-load failure is unavailable, never zero.
+        if (!loadGuard.fail(ticket)) setError(listRes.error);
         setLoading(false);
         return;
       }
+      if (!loadGuard.succeed(ticket)) return;
+      setError(null);
+      setHasLoaded(true);
       setEvents(listRes.data.events);
       setTotal(listRes.data.total);
       setTotalKnown(listRes.data.totalKnown);
       if (!schemaRes.ok) {
         setSchemaNote(
-          "The event-type list could not be loaded — type an event type to filter.",
+          "The event-type list could not be refreshed — suggestions may be stale or unavailable; type an event type to filter.",
         );
-        setSchemas([]);
+        // Keep last-good schemas; never blank them on failure.
       } else {
         setSchemaNote(null);
         setSchemas(schemaRes.data);
       }
       setLoading(false);
     },
+    // loadGuard identity changes with staleSince; begin/fail/succeed
+    // are stable via refs, so only the first guard is captured.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -156,7 +149,7 @@ export function EventsPage() {
     const res = await getApi().getEvent(row.eventId);
     setDetailLoading(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeEventsError(res.error));
       return;
     }
     setDetail(res.data);
@@ -230,7 +223,7 @@ export function EventsPage() {
       hideable: true,
       render: (r) => {
         const module = moduleOfEventType(r.eventType);
-        return module ? eventModuleLabel(module) : "—";
+        return module ? eventModuleLabel(module) : "Unknown module";
       },
     },
     {
@@ -249,7 +242,7 @@ export function EventsPage() {
   ];
 
   return (
-    <div>
+    <EventsWorkspace>
       <PageHeader drawingNo="MOL-EV-001"
         title="Event Stream"
         description="Every event the engine has recorded, newest first. Events carry ids, states and codes only — never free-text bodies or secrets."
@@ -267,18 +260,22 @@ export function EventsPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
+      <EventsStaleBanner staleSince={loadGuard.staleSince} />
+      {!hasLoaded && !loading && !error && canRead ? (
+        <p className="form-note">Event total unknown until the first successful load.</p>
+      ) : null}
       {!canRead && !isDesignPreview ? (
         <ErrorState
           title="You don't have permission to view the event stream"
           description="Your account does not have the events:read permission."
           details="Missing permission: events:read"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading events…" />
           <Skeleton lines={4} label="Loading events" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -290,11 +287,12 @@ export function EventsPage() {
               ? "Your account does not have the events:read permission."
               : "The event stream could not be loaded."
           }
-          details={error.message}
+          details={safeEventsError(error)}
           onRetry={() => void load(applied, page)}
         />
       ) : (
         <>
+          <EventsSecondary title="Filters — applied by the engine across the whole stream" defaultOpen>
           <Card title="Filters">
             <div
               style={{
@@ -385,9 +383,11 @@ export function EventsPage() {
             <p className="form-note" style={{ marginBottom: 0 }}>
               {totalKnown
                 ? `${total} event${total === 1 ? "" : "s"} match the current filters.`
-                : `Page ${page + 1} — ${events.length} event${events.length === 1 ? "" : "s"} on this page. The engine does not report a total match count, so later pages are reached with Next while a page comes back full.`}
+                : `Page ${page + 1} — ${events.length} event${events.length === 1 ? "" : "s"} on this page. The engine does not report a total match count, so the total is unknown and later pages are reached with Next while a page comes back full.`}{" "}
+              Search and sorting cover this loaded page only.
             </p>
           </Card>
+          </EventsSecondary>
           <div style={{ marginTop: 20 }}>
             <DataTable<Step5Event>
               columns={columns}
@@ -493,14 +493,16 @@ export function EventsPage() {
             <dt>Causation ID</dt>
             <dd className="mono">{detail.causationId ?? "—"}</dd>
           </dl>
-          <h3 style={{ marginTop: 16 }}>Envelope</h3>
+          <h3 style={{ marginTop: 16 }}>Payload fields</h3>
           <p className="form-note">
-            The full event envelope as the engine returned it. The payload
-            carries ids, states and codes only.
+            Field names only — payload values and the raw envelope are
+            not shown.{" "}
+            {Object.keys(detail.payload).length > 0
+              ? Object.keys(detail.payload).sort().join(", ")
+              : "No payload fields recorded."}
           </p>
-          {jsonBlock(detail.raw)}
         </Dialog>
       ) : null}
-    </div>
+    </EventsWorkspace>
   );
 }
