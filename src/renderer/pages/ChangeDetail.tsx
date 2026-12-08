@@ -89,12 +89,20 @@ import {
   verificationBlockReason,
 } from "../lib/itsm";
 import { CustomFieldRow } from "./IncidentDetail";
+import {
+  ChangesSecondary,
+  ChangesStaleBanner,
+  ChangesWorkspace,
+  safeChangeError,
+  useChangesLoad,
+} from "./ChangesWorkspace";
 
 function riskTone(r: string | null): "danger" | "warning" | "info" | "muted" {
   if (r === "critical") return "danger";
   if (r === "high") return "warning";
   if (r === "medium") return "info";
-  return "muted";
+  if (r === "low" || r === null) return "muted";
+  return "warning"; // unknown risk never looks low/benign
 }
 
 function lifecycleTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
@@ -116,7 +124,7 @@ function lifecycleTone(s: string): "info" | "warning" | "ok" | "muted" | "danger
     case "cancelled":
       return "danger";
     default:
-      return "muted";
+      return "warning"; // unknown state never looks benign
   }
 }
 
@@ -133,7 +141,7 @@ function approvalTone(s: string): "info" | "warning" | "ok" | "muted" | "danger"
     case "revoked":
       return "danger";
     default:
-      return "muted";
+      return "warning"; // unknown approval never looks benign
   }
 }
 
@@ -238,6 +246,8 @@ export function ChangeDetailPage({ number }: { number: string }) {
   const [conflictsCheckedAt, setConflictsCheckedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const loadGuard = useChangesLoad();
   const [action, setAction] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -257,15 +267,19 @@ export function ChangeDetailPage({ number }: { number: string }) {
   );
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const res = await api.getChange(number);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps the last-good change labelled stale;
+      // first-load failure is unavailable, never empty.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setChange(res.data);
     const [actRes, defRes, usersRes, rolesRes, templatesRes, attRes] = await Promise.all([
       api.listChangeActivities(number),
@@ -281,6 +295,18 @@ export function ChangeDetailPage({ number }: { number: string }) {
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
     if (templatesRes.ok) setTemplates(templatesRes.data.templates);
+    // Failed secondary sources are named unavailable, never
+    // silently presented as empty sections.
+    setUnavailable(
+      [
+        !actRes.ok && "activity timeline",
+        !attRes.ok && "attachments",
+        !defRes.ok && "custom fields",
+        !usersRes.ok && "users",
+        !rolesRes.ok && "roles",
+        !templatesRes.ok && "templates",
+      ].filter((x): x is string => Boolean(x)),
+    );
     // Resolve incident link targets (stored UUIDs) to INC numbers.
     // A failed lookup (e.g. no itsm.incident:read) falls back to the
     // raw id — the stored value is never changed.
@@ -296,6 +322,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
       setIncidentNumbers(resolved);
     }
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   useEffect(() => {
@@ -323,7 +350,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeChangeError(res.error));
       }
       return false;
     }
@@ -335,20 +362,20 @@ export function ChangeDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <ChangesWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Change ${number}`} description="Change detail." />
         <ErrorState
           title="You don't have permission to view changes"
           description="Your account does not have the itsm.change:read permission."
           details="Missing permission: itsm.change:read"
         />
-      </div>
+      </ChangesWorkspace>
     );
   }
 
-  if (loading || !change) {
+  if ((loading && !change) || (!change && error)) {
     return (
-      <div>
+      <ChangesWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Change ${number}`} description="Loading change detail…" />
         {loading ? (
           <>
@@ -367,7 +394,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 ? "Your account does not have the itsm.change:read permission."
                 : `Change ${number} could not be loaded. It may have been deleted, or the number may be wrong.`
             }
-            details={error.message}
+            details={safeChangeError(error)}
             onRetry={() => void load()}
           />
         ) : (
@@ -377,9 +404,10 @@ export function ChangeDetailPage({ number }: { number: string }) {
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </ChangesWorkspace>
     );
   }
+  if (!change) return null;
 
   const ch = change;
   const state = ch.lifecycleState;
@@ -412,7 +440,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
     );
 
   return (
-    <div>
+    <ChangesWorkspace view="detail">
       <PageHeader drawingNo={number}
         title={`${ch.number} — ${ch.title}`}
         description={`${changeTypeLabel(ch.changeType)} · ${changeLifecycleLabel(state)} · Risk ${changeRiskLabel(ch.riskLevel)} · ${changeOriginLabel(ch.origin)}`}
@@ -427,6 +455,13 @@ export function ChangeDetailPage({ number }: { number: string }) {
           </>
         }
       />
+      <ChangesStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailable.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections are not empty — they could not be loaded.
+        </p>
+      ) : null}
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -1297,6 +1332,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
           </p>
         </Card>
 
+        <ChangesSecondary title="Attachments (references only)">
         <Card title="Attachments (references only)">
           <p className="form-note">
             Attachments are remote references only — no file is ever
@@ -1318,6 +1354,8 @@ export function ChangeDetailPage({ number }: { number: string }) {
           </p>
         </Card>
 
+        </ChangesSecondary>
+        <ChangesSecondary title="Custom fields">
         <Card title="Custom fields">
           {definitions.length === 0 ? (
             <p className="form-note">
@@ -1357,6 +1395,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
             new ones.
           </p>
         </Card>
+        </ChangesSecondary>
       </div>
 
       <div style={{ marginTop: 20 }}>
@@ -1768,7 +1807,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
           }}
         />
       ) : null}
-    </div>
+    </ChangesWorkspace>
   );
 }
 
@@ -2332,7 +2371,7 @@ function ScheduleDialog({
     });
     setChecking(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeChangeError(res.error));
       return;
     }
     setConflicts(res.data.conflicts);
@@ -2477,7 +2516,7 @@ function CheckConflictsDialog({
         if (cancelled) return;
         setChecking(false);
         if (!res.ok) {
-          notify("error", res.error.message);
+          notify("error", safeChangeError(res.error));
           onClose();
           return;
         }

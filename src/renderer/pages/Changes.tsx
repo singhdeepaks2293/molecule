@@ -64,12 +64,20 @@ import {
   templateDeviation,
   type ChangePrefill,
 } from "../lib/itsm";
+import {
+  ChangesSecondary,
+  ChangesStaleBanner,
+  ChangesWorkspace,
+  safeChangeError,
+  useChangesLoad,
+} from "./ChangesWorkspace";
 
 function riskTone(r: string | null): "danger" | "warning" | "info" | "muted" {
   if (r === "critical") return "danger";
   if (r === "high") return "warning";
   if (r === "medium") return "info";
-  return "muted";
+  if (r === "low" || r === null) return "muted";
+  return "warning"; // unknown risk never looks low/benign
 }
 
 function lifecycleTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
@@ -92,7 +100,7 @@ function lifecycleTone(s: string): "info" | "warning" | "ok" | "muted" | "danger
     case "cancelled":
       return "danger";
     default:
-      return "muted";
+      return "warning"; // unknown state never looks benign
   }
 }
 
@@ -109,7 +117,7 @@ function approvalTone(s: string): "info" | "warning" | "ok" | "muted" | "danger"
     case "revoked":
       return "danger";
     default:
-      return "muted";
+      return "warning"; // unknown state never looks benign
   }
 }
 
@@ -793,6 +801,9 @@ export function ChangesPage() {
   const [checkPacks, setCheckPacks] = useState<CheckPack[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState(isDesignPreview);
+  const loadGuard = useChangesLoad();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [prefill, setPrefill] = useState<ChangePrefill | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -806,16 +817,22 @@ export function ChangesPage() {
   );
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const res = await api.listChanges({ limit: 100 });
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.changes);
+    setTotal(res.data.total);
+    setLoaded(true);
     // User/role/template lists only narrow pickers; a failure here
     // must not fail the change list.
     const [usersRes, rolesRes, templatesRes, packsRes] = await Promise.all([
@@ -829,6 +846,7 @@ export function ChangesPage() {
     if (rolesRes.ok) setRoles(rolesRes.data);
     if (templatesRes.ok) setTemplates(templatesRes.data.templates);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -995,7 +1013,7 @@ export function ChangesPage() {
               origin === "request" ? [values.requestRef.trim()] : undefined,
           });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeChangeError(res.error));
       return;
     }
     notify("success", `Change ${res.data.number} created.`);
@@ -1124,17 +1142,23 @@ export function ChangesPage() {
   ];
 
   return (
-    <div>
+    <ChangesWorkspace view="ledger">
       <PageHeader
         drawingNo="MOL-CH-001"
         title="Changes"
         description="Native change records managed by the Molecule ITSM engine. Lifecycle, approval, execution and verification are four separate states — a change is never reduced to a single status. Changes have no assignee: the requester owns the record."
         meta={
           <span>
-            {rows.length} change{rows.length === 1 ? "" : "s"}
+            {loaded
+              ? `Showing ${rows.length} of ${total ?? rows.length} changes (latest 100 loaded; search, filters and sorting cover loaded rows only)`
+              : "Change total unknown until the ledger loads"}
           </span>
         }
         actions={
+          <>
+          <Button onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -1150,8 +1174,17 @@ export function ChangesPage() {
           >
             New change
           </Button>
+          </>
         }
       />
+      <ChangesStaleBanner staleSince={loadGuard.staleSince} />
+      <ChangesSecondary title="Ledger scope — latest 100 loaded, engine total shown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loaded
+            ? `Showing ${rows.length} of ${total ?? rows.length} changes (latest 100 loaded; search, filters and sorting cover loaded rows only). Lifecycle, approval, execution and verification are separate states — approved is not executed and executed is not verified.`
+            : "Change total unknown until the ledger loads."}
+        </p>
+      </ChangesSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -1163,7 +1196,7 @@ export function ChangesPage() {
           description="Your account does not have the itsm.change:read permission."
           details="Missing permission: itsm.change:read"
         />
-      ) : loading ? (
+      ) : loading && !loaded ? (
         <>
           <LoadingState label="Loading changes…" />
           <Skeleton lines={4} label="Loading changes" />
@@ -1180,7 +1213,7 @@ export function ChangesPage() {
               ? "Your account does not have the itsm.change:read permission."
               : "The change list could not be loaded."
           }
-          details={error.message}
+          details={safeChangeError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -1269,6 +1302,6 @@ export function ChangesPage() {
           />
         </Dialog>
       ) : null}
-    </div>
+    </ChangesWorkspace>
   );
 }

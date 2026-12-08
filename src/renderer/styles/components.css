@@ -3340,3 +3340,10 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--sla .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--sla .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--sla .itsm-fold>summary::before{transition:none}}
+
+/* #59 ITSM Changes workspace: reuses the #52 .itsm--scoped
+   shell/fold/focus selectors; only the .itsm--changes
+   modifier is added here, every selector scoped. */
+.itsm--scoped.itsm--changes .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--changes .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--changes .itsm-fold>summary::before{transition:none}}

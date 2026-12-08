@@ -443,6 +443,8 @@ export function changeTypeLabel(t: ChangeType): string {
       return "Normal";
     case "emergency":
       return "Emergency";
+    default:
+      return "Unknown type";
   }
 }
 
@@ -470,6 +472,8 @@ export function changeLifecycleLabel(s: ChangeLifecycleState): string {
       return "Failed";
     case "cancelled":
       return "Cancelled";
+    default:
+      return "Unknown state";
   }
 }
 
@@ -491,6 +495,8 @@ export function changeApprovalLabel(s: ChangeApprovalState): string {
       return "Revalidation required";
     case "retrospective-pending":
       return "Retrospective approval pending";
+    default:
+      return "Unknown approval";
   }
 }
 
@@ -510,6 +516,8 @@ export function changeExecutionLabel(s: ChangeExecutionState): string {
       return "Executed";
     case "failed":
       return "Failed";
+    default:
+      return "Unknown execution";
   }
 }
 
@@ -521,6 +529,8 @@ export function changeVerificationLabel(s: ChangeVerificationState): string {
       return "Verified";
     case "verification-failed":
       return "Verification failed";
+    default:
+      return "Unknown verification";
   }
 }
 
@@ -535,6 +545,8 @@ export function changeRiskLabel(r: ChangeRiskLevel | null): string {
       return "High";
     case "critical":
       return "Critical";
+    default:
+      return "Unknown risk";
   }
 }
 

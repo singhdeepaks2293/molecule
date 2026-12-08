@@ -1399,3 +1399,47 @@ test("itsm sla #58 P0 pause/matching/pin/no-policy contract", () => {
   assert.match(rust, /start_sla_pause/);
   assert.match(rust, /stop_sla_pause/);
 });
+
+test("itsm changes #59 workspace contract", () => {
+  const shell = read("src/renderer/pages/ChangesWorkspace.tsx");
+  const list = read("src/renderer/pages/Changes.tsx");
+  const detail = read("src/renderer/pages/ChangeDetail.tsx");
+  const lib = read("src/renderer/lib/itsm.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--changes/);
+  assert.match(shell, /molecule\.itsm\.changes\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.changes\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /approved is not executed/);
+  assert.match(shell, /executed\s+change has not been verified/);
+  assert.match(shell, /never presented as approved/);
+  assert.match(list, /<ChangesWorkspace view="ledger">/);
+  assert.match(detail, /<ChangesWorkspace view="detail">/);
+  // Ledger honesty: engine total, latest 100, loaded-rows scope.
+  assert.match(list, /Showing \$\{rows\.length\} of \$\{total/);
+  assert.match(list, /latest 100 loaded; search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Change total unknown until the ledger loads/);
+  assert.match(list, /<ChangesSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown state"/);
+  assert.match(lib, /return "Unknown approval"/);
+  assert.match(lib, /return "Unknown execution"/);
+  assert.match(lib, /return "Unknown verification"/);
+  assert.match(lib, /return "Unknown risk"/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useChangesLoad\(\)/);
+    assert.match(src, /ChangesStaleBanner/);
+    assert.match(src, /safeChangeError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /sections are not empty/);
+  assert.ok(detail.includes('<ChangesSecondary title="Attachments (references only)">'));
+  assert.ok(detail.includes('<ChangesSecondary title="Custom fields">'));
+  const tail = css.slice(css.indexOf("#59 ITSM Changes"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--changes/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
