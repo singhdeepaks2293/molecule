@@ -110,3 +110,13 @@ test("pane width clamp + minimap scale", () => {
   assert.equal(studio.minimapScale(640, 2000, 184, 124), 124 / 2000);
   assert.equal(studio.minimapScale(0, 0, 184, 124), 1);
 });
+
+test("simulation honesty: unsupported/unknown never simulated", () => {
+  const step = (key,type)=>({key,type,params:{},maxAttempts:1});
+  const noSim = {...catalogue, actions:[{...catalogue.actions[0], simulation:{supported:false,note:"relay only"}}]};
+  assert.equal(studio.simulate([step("a","notification.send")],{},noSim)[0].status,"unsupported");
+  assert.equal(studio.simulate([step("b","unknown.action")],{},catalogue)[0].status,"unsupported");
+  assert.equal(studio.simulate([step("c","notification.send")],{},null)[0].status,"unsupported");
+  const loop = studio.simulate([{key:"l",type:"control.loop",params:{},maxAttempts:1,count:25,body:[]}],{},catalogue);
+  assert.match(loop[0].detail,/truncated to first 20/);
+});

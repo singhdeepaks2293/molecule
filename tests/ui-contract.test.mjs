@@ -85,3 +85,26 @@ test("studio companion views, subgroups, help/profile nav", () => {
   assert.match(app, /StudioCompanionPage/);
   assert.match(app, /ProfilePage/);
 });
+
+test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", () => {
+  const page = read("src/renderer/pages/AutomationStudio.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  // No aria-hidden ancestor around focusable rail buttons.
+  assert.doesNotMatch(page, /aria-hidden=\{(palette|inspector)Collapsed/);
+  assert.match(page, /aria-expanded=\{false\} aria-controls="studio-palette"/);
+  assert.match(page, /aria-expanded=\{false\} aria-controls="studio-inspector"/);
+  assert.match(page, /hidden=\{!paletteShown\}/);
+  assert.match(page, /hidden=\{!inspectorShown\}/);
+  // Focus overlays saved pane prefs (initial + reversible).
+  assert.match(page, /const paletteShown = !focusMode && !paletteCollapsed/);
+  assert.match(page, /const inspectorShown = !focusMode && !inspectorCollapsed/);
+  assert.doesNotMatch(page, /if \(next\) \{ setPaletteCollapsed\(true\)/);
+  assert.match(page, /\? Shortcuts<\/Button>/);
+  assert.match(page, /Local simulation<\/Button>/);
+  assert.match(studio, /\.studio-top-actions button\{min-height:40px;min-width:40px/);
+  assert.match(studio, /\.studio-top-actions\{flex-wrap:nowrap;overflow-x:auto/);
+  assert.match(studio, /\.studio-fold>summary\{min-height:44px/);
+  assert.match(studio, /\[data-theme="dark"\] \.studio-select\{background-image:/);
+  assert.doesNotMatch(studio, /42576e/);
+  assert.match(studio, /\.studio-dot\.simulated\{background:var\(--highlight\)\}/);
+});

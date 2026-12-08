@@ -168,7 +168,16 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [paletteCollapsed, setPaletteCollapsed] = useState(initialPanes.paletteCollapsed);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(initialPanes.inspectorCollapsed);
   const [focusMode, setFocusMode] = useState(() => { try { return window.localStorage.getItem("molecule-studio-focus") === "1"; } catch { return false; } });
-  const toggleFocus = () => setFocusMode((f) => { const next = !f; try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch {} if (next) { setPaletteCollapsed(true); setInspectorCollapsed(true); } return next; });
+  // Focus is a reversible overlay on the saved pane preferences, never
+  // a rewrite of them: entering collapses both panes (including on
+  // first load when focus was persisted), exiting restores exactly
+  // the palette/inspector state the user had before.
+  const paletteShown = !focusMode && !paletteCollapsed;
+  const inspectorShown = !focusMode && !inspectorCollapsed;
+  const setFocus = (next: boolean) => { setFocusMode(next); try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch { /* storage unavailable */ } };
+  const toggleFocus = () => setFocus(!focusMode);
+  const togglePalette = () => { if (focusMode) { setFocus(false); setPaletteCollapsed(false); } else setPaletteCollapsed((c) => !c); };
+  const toggleInspector = () => { if (focusMode) { setFocus(false); setInspectorCollapsed(false); } else setInspectorCollapsed((c) => !c); };
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [tab, setTab] = useState<EditorTab>("visual");
   const [zoom, setZoom] = useState(1);
@@ -522,32 +531,33 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   return (
     <div className={`studio${focusMode ? " studio-focus" : ""}`}>
       <header className="studio-topbar">
-        <div>
+        <div className="studio-topbar-title">
           <strong>Builder</strong>
           <span className="studio-crumb"> {draft.name}{draft.version ? ` · v${draft.version}` : " · draft"}{dirty ? " · unsaved" : ""}</span>
         </div>
         <div className="studio-top-actions">
           <Button variant="ghost" disabled={history.past.length === 0} onClick={undo} title="Undo draft edit (Ctrl/Cmd+Z)" aria-label="Undo draft edit">Undo</Button>
           <Button variant="ghost" disabled={history.future.length === 0} onClick={redo} title="Redo draft edit (Shift+Ctrl/Cmd+Z)" aria-label="Redo draft edit">Redo</Button>
-          <Button variant="ghost" aria-pressed={!paletteCollapsed} onClick={() => setPaletteCollapsed((c) => !c)} title="Show or hide the palette column">Palette</Button>
-          <Button variant="ghost" aria-pressed={!inspectorCollapsed} onClick={() => setInspectorCollapsed((c) => !c)} title="Show or hide the inspector column">Inspector</Button>
-          <Button variant="ghost" aria-pressed={focusMode} onClick={toggleFocus} title="Focus canvas: collapse palette and inspector">{focusMode ? "Exit focus" : "Focus"}</Button><Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</Button>
+          <Button variant="ghost" aria-pressed={paletteShown} aria-controls="studio-palette" onClick={togglePalette} title="Show or hide the palette column">Palette</Button>
+          <Button variant="ghost" aria-pressed={inspectorShown} aria-controls="studio-inspector" onClick={toggleInspector} title="Show or hide the inspector column">Inspector</Button>
+          <Button variant="ghost" aria-pressed={focusMode} onClick={toggleFocus} title="Focus canvas: collapse palette and inspector (exit restores them)" aria-controls="studio-palette studio-inspector">{focusMode ? "Exit focus" : "Focus"}</Button><Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">? Shortcuts</Button>
           <Button variant="ghost" onClick={() => notify(errors.length ? "error" : "success", errors.length ? `${errors.length} error(s), ${issues.length - errors.length} warning(s)` : "Draft is valid (engine re-validates at save).")}>Validate</Button>
           <Button variant="ghost" onClick={() => setShowJson(true)}>JSON</Button>
           <Button variant="ghost" onClick={() => { if (!draft.isNew) void openDefinition(draft.id).then(() => setShowVersions(true)); }} disabled={draft.isNew}>Versions</Button>
-          <Button onClick={runSimulation}>Simulate</Button>
+          <Button onClick={runSimulation} title="Local trace only — nothing is executed">Local simulation</Button>
         </div>
       </header>
 
       <div
         className="studio-workspace"
         style={{
-          "--studio-palette-w": `${paletteCollapsed ? 44 : paletteWidth}px`,
-          "--studio-inspector-w": `${inspectorCollapsed ? 44 : inspectorWidth}px`,
+          "--studio-palette-w": `${paletteShown ? paletteWidth : 48}px`,
+          "--studio-inspector-w": `${inspectorShown ? inspectorWidth : 48}px`,
         } as CSSProperties}
       >
-        <aside className={`studio-sidebar${paletteCollapsed ? " collapsed" : ""}`} aria-hidden={paletteCollapsed || undefined}>
-          {paletteCollapsed ? <button type="button" className="studio-rail-btn" onClick={() => setPaletteCollapsed(false)} aria-label="Expand palette" title="Expand palette">›</button> : null}
+        <aside id="studio-palette" aria-label="Builder palette" className={`studio-sidebar${paletteShown ? "" : " collapsed"}`}>
+          {!paletteShown ? <button type="button" className="studio-rail-btn" onClick={togglePalette} aria-expanded={false} aria-controls="studio-palette" aria-label="Expand palette" title="Expand palette"><span aria-hidden="true">›</span><span className="studio-rail-label">Palette</span></button> : null}
+          <div hidden={!paletteShown}>
           <details className="studio-fold" open><summary>Definitions</summary>
           <select
             aria-label="Open definition"
@@ -617,13 +627,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             </button>
           ))}
           {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}</details>
+          </div>
         </aside>
         <PaneSeparator
           label="Resize palette column"
-          value={paletteCollapsed ? 0 : paletteWidth}
-          min={PALETTE_MIN} max={PALETTE_MAX} collapsed={paletteCollapsed}
-          onResize={(w) => { setPaletteWidth(clampPaneWidth(w, PALETTE_MIN, PALETTE_MAX, PALETTE_DEFAULT)); setPaletteCollapsed(false); }}
-          onReset={() => { setPaletteWidth(PALETTE_DEFAULT); setPaletteCollapsed(false); }}
+          value={paletteShown ? paletteWidth : 0}
+          min={PALETTE_MIN} max={PALETTE_MAX} collapsed={!paletteShown}
+          onResize={(w) => { setPaletteWidth(clampPaneWidth(w, PALETTE_MIN, PALETTE_MAX, PALETTE_DEFAULT)); setPaletteCollapsed(false); if (focusMode) setFocus(false); }}
+          onReset={() => { setPaletteWidth(PALETTE_DEFAULT); setPaletteCollapsed(false); if (focusMode) setFocus(false); }}
         />
         <main className="studio-main">
           {view === "builder" ? (
@@ -924,13 +935,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         </main>
         <PaneSeparator
           label="Resize inspector column"
-          value={inspectorCollapsed ? 0 : inspectorWidth}
-          min={INSPECTOR_MIN} max={INSPECTOR_MAX} collapsed={inspectorCollapsed} invert
-          onResize={(w) => { setInspectorWidth(clampPaneWidth(w, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT)); setInspectorCollapsed(false); }}
-          onReset={() => { setInspectorWidth(INSPECTOR_DEFAULT); setInspectorCollapsed(false); }}
+          value={inspectorShown ? inspectorWidth : 0}
+          min={INSPECTOR_MIN} max={INSPECTOR_MAX} collapsed={!inspectorShown} invert
+          onResize={(w) => { setInspectorWidth(clampPaneWidth(w, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT)); setInspectorCollapsed(false); if (focusMode) setFocus(false); }}
+          onReset={() => { setInspectorWidth(INSPECTOR_DEFAULT); setInspectorCollapsed(false); if (focusMode) setFocus(false); }}
         />
-        <aside className={`studio-inspector${inspectorCollapsed ? " collapsed" : ""}`} aria-hidden={inspectorCollapsed || undefined}>
-          {inspectorCollapsed ? <button type="button" className="studio-rail-btn" onClick={() => setInspectorCollapsed(false)} aria-label="Expand inspector" title="Expand inspector">‹</button> : null}<details className="studio-fold" open><summary>Properties</summary>
+        <aside id="studio-inspector" aria-label="Builder inspector" className={`studio-inspector${inspectorShown ? "" : " collapsed"}`}>
+          {!inspectorShown ? <button type="button" className="studio-rail-btn" onClick={toggleInspector} aria-expanded={false} aria-controls="studio-inspector" aria-label="Expand inspector" title="Expand inspector"><span aria-hidden="true">‹</span><span className="studio-rail-label">Inspector</span></button> : null}
+          <div hidden={!inspectorShown}><details className="studio-fold" open><summary>Properties</summary>
           {selectedLoc ? (
             <Inspector
               step={selectedLoc.step}
@@ -992,7 +1004,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               if (!res.ok) notify("error", res.error.message);
               else { const loaded = draftFromDefinition(res.data); draftRef.current = loaded; setDraft(loaded); setBaseline(JSON.stringify(loaded)); notify("success", "Definition disabled."); void load(); }
             }}>Disable (unpublish)</Button>
-          ) : null}</details>
+          ) : null}</details></div>
         </aside>
 
       </div>
@@ -1029,12 +1041,13 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         </Dialog>
       ) : null}
       {showSim ? (
-        <Dialog title="Simulation (local only)" onClose={() => setShowSim(false)} size="large">
-          <p className="studio-sub">No device is contacted, no ticket created, no evidence or audit record written. Catalogue actions are traced, not executed.</p>
+        <Dialog title="Local simulation — trace only, nothing executed" onClose={() => setShowSim(false)} size="large">
+          <p className="studio-sub">Local trace only: no device is contacted, no ticket created, no evidence or audit record written, and no step outcome is proven. Catalogue actions are listed, not executed; steps the catalogue cannot simulate are marked unsupported, never simulated.</p>
           <label className="studio-field"><span>Sample input (JSON)</span>
             <textarea rows={5} value={simInput} onChange={(e) => setSimInput(e.target.value)} />
           </label>
-          <Button onClick={runSimulation}>Re-run simulation</Button>
+          <Button onClick={runSimulation}>Re-run local simulation</Button>
+          {(simTrace ?? []).length === 0 ? <p className="studio-sub">No steps to trace — this draft is empty, so there is nothing to simulate.</p> : null}
           <ol className="studio-trace">
             {(simTrace ?? []).map((t, i) => (
               <li key={i} className={`studio-trace-${t.status}`}>

@@ -437,7 +437,7 @@ export function simulate(
           const v = m ? lookup(m[1], ctx) : undefined;
           items = Array.isArray(v) ? v : [];
         } else if (typeof s.count === "number") items = Array.from({ length: s.count }, (_, k) => k);
-        trace.push({ path, key: s.key, type: s.type, status: "simulated", detail: `${items.length} iteration(s)` });
+        trace.push({ path, key: s.key, type: s.type, status: "simulated", detail: items.length > 20 ? `${items.length} iteration(s) — trace truncated to first 20, remaining iterations not traced` : `${items.length} iteration(s)` });
         items.slice(0, 20).forEach((item, k) => {
           ctx.item = item;
           runList(s.body ?? [], `${path}.body[${k}]`);
@@ -460,8 +460,18 @@ export function simulate(
         return;
       }
       const action = catalogue?.actions.find((a) => a.type === s.type);
-      if (action && !action.supported) {
+      if (!action) {
+        // Unknown is never "simulated": without a catalogue entry we
+        // cannot claim even a local trace of this step.
+        trace.push({ path, key: s.key, type: s.type, status: "unsupported", detail: catalogue ? "not in the loaded catalogue — cannot trace; engine is authoritative at save/dispatch." : "catalogue not loaded — cannot trace this step." });
+        return;
+      }
+      if (!action.supported) {
         trace.push({ path, key: s.key, type: s.type, status: "unsupported", detail: action.supportNote ?? "not supported; refuses at dispatch." });
+        return;
+      }
+      if (!action.simulation?.supported) {
+        trace.push({ path, key: s.key, type: s.type, status: "unsupported", detail: `simulation not supported for this action${action.simulation?.note ? ` — ${action.simulation.note}` : ""}; not traced, nothing executed.` });
         return;
       }
       trace.push({
@@ -469,9 +479,7 @@ export function simulate(
         key: s.key,
         type: s.type,
         status: "simulated",
-        detail: action
-          ? `${action.displayName} — simulated only, no execution. ${action.simulation?.note ?? ""}`.trim()
-          : "simulated only, no execution (catalogue not loaded).",
+        detail: `${action.displayName} — local trace only, no execution and no proven outcome. ${action.simulation?.note ?? ""}`.trim(),
       });
     });
   };
