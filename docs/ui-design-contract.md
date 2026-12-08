@@ -76,3 +76,5 @@ pending · unknown · stale · disabled · unavailable`
 WCAG 2.2 AA contrast, visible focus, keyboard alternatives to drag,
 44px targets on touch widths, reduced motion, dark/light parity,
 1440/1024/390 layouts. Studio keeps structured step view beside canvas.
+
+Premium shell: workspace chips, context panel (theme/density/session), notifications centre (approvals/security/MFA real data), Overview exceptions first.

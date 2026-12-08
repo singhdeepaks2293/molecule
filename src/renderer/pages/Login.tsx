@@ -24,6 +24,19 @@ import type { ErrorCode } from "../../shared/ipc";
  *
  * Nothing is stored in localStorage by this page. Error messages are
  * generic on purpose — they never reveal whether a username exists.
+ *
+ * Premium brand/trust markup (CSS lives in the parallel stylesheet
+ * pass; no styles are defined here). New class hooks in this file:
+ *   .login-brand-block .login-brand-copy .login-brand-meta
+ *   .login-brand-meta-item .login-topology
+ *   .login-trust-item .login-trust-title .login-trust-detail
+ *   .login-card-head .login-form .login-assurance
+ *   .login-alert .login-alert--notice|--error
+ *   .login-instance-meta .login-meta-item .login-meta-label
+ *   .login-meta-value .login-footer-links .login-theme-field
+ *     (instance meta carries data-state=checking|read|unavailable)
+ * Existing classes (.login-layout/.login-two-panel/.login-panel*,
+ * .login-card, .login-trust-list, .kv-list …) are kept alongside.
  */
 
 /** The 14 login states (spec §4). States that live on another screen
@@ -204,6 +217,12 @@ export function LoginPage({
   const [formError, setFormError] = useState("");
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [instanceId, setInstanceId] = useState<string | null>(null);
+  /** Honest instance-meta state: "checking" until the status read
+   *  settles, then "read" or "unavailable" — never "unavailable"
+   *  merely because the read has not finished yet. */
+  const [statusState, setStatusState] = useState<
+    "checking" | "read" | "unavailable"
+  >("checking");
   const [previewState, setPreviewState] = useState<string>("initial");
   const [infoDialog, setInfoDialog] = useState<"security" | "help" | null>(null);
 
@@ -216,18 +235,22 @@ export function LoginPage({
         if (res.ok) {
           setAppVersion(res.data.appVersion);
           setInstanceId(res.data.instanceId);
+          setStatusState("read");
           // Phase C fix: a fresh instance has no administrator, so the
           // sign-in form is a dead end — route straight to first-admin
           // setup. (The engine never returns FIRST_ADMIN_REQUIRED from
           // login — an unknown username is just INVALID_CREDENTIALS —
           // so this status check is the only path to setup.)
           if (res.data.firstAdminRequired) navigate("/first-admin");
+        } else {
+          setStatusState("unavailable");
         }
       })
       .catch(() => {
         if (!cancelled) {
           setAppVersion(null);
           setInstanceId(null);
+          setStatusState("unavailable");
         }
       });
     return () => {
@@ -319,51 +342,90 @@ export function LoginPage({
   return (
     <div className="login-layout login-two-panel">
       <section className="login-left login-panel login-panel-brand" aria-label="About Molecule">
-        <div className="login-brand">
-          <LogoMark size={44} />
-          <div>
-            <p className="login-brand-name">Molecule</p>
-            <p className="login-subtitle">Network Orchestration</p>
+        <div className="login-brand-block">
+          <div className="login-brand">
+            <LogoMark size={44} />
+            <div className="login-brand-copy">
+              <p className="login-brand-name">Molecule</p>
+              <p className="login-subtitle">Network Orchestration</p>
+            </div>
           </div>
+          <p className="login-brand-meta">
+            <span className="login-brand-meta-item">Local AAA engine</span>
+            <span className="login-brand-meta-item">Operator console</span>
+            <span className="login-brand-meta-item">Automation Studio</span>
+          </p>
         </div>
-        <p className="login-tagline">Secure access. Complete control.</p>
-        <p className="login-tagline-sub">
-          Sign in to manage your network devices, automation, and access
-          policies from one local console.
-        </p>
-        <TopologyGraphic />
+        <div className="login-brand-copy">
+          <p className="login-tagline">Secure access. Complete control.</p>
+          <p className="login-tagline-sub">
+            Sign in to manage your network devices, automation, and access
+            policies from one local console.
+          </p>
+        </div>
+        <div className="login-topology">
+          <TopologyGraphic />
+        </div>
         <p className="login-security-note">
           Runs locally on this machine. No cloud account required. Your
           credentials and audit trail never leave this instance.
         </p>
         <ul className="login-trust-list">
-          <li>Local-first instance</li>
-          <li>Audited operator access</li>
-          <li>No cloud account required</li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Local-first instance</span>
+            <span className="login-trust-detail">
+              Credentials and the audit trail stay on this machine.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Audited operator access</span>
+            <span className="login-trust-detail">
+              Sign-in activity is recorded in the local audit log.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Second factor supported</span>
+            <span className="login-trust-detail">
+              Authenticator-app and recovery-code verification when MFA is
+              enabled for your account.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">No cloud account required</span>
+            <span className="login-trust-detail">
+              Access is provisioned for this instance by its administrator.
+            </span>
+          </li>
         </ul>
       </section>
 
       <main className="login-right login-panel login-panel-form">
         <div className="login-card">
-          <h1 className="login-title">Sign in to Molecule</h1>
-          <p className="login-lede">
-            Use the administrator or operator account created for this
-            instance.
-          </p>
+          <div className="login-card-head">
+            <h1 className="login-title">Sign in to Molecule</h1>
+            <p className="login-lede">
+              Use the administrator or operator account created for this
+              instance.
+            </p>
+          </div>
 
           {notice ? (
-            <p className="form-note" role="status" id="login-notice">
+            <p
+              className="form-note login-alert login-alert--notice"
+              role="status"
+              id="login-notice"
+            >
               {notice}
             </p>
           ) : null}
 
           {formError ? (
-            <p className="form-error" role="alert">
+            <p className="form-error login-alert login-alert--error" role="alert">
               {formError}
             </p>
           ) : null}
 
-          <form onSubmit={form.handleSubmit} noValidate>
+          <form className="login-form" onSubmit={form.handleSubmit} noValidate>
             <ValidationSummary errors={form.errorList} />
             <TextField
               label="Username"
@@ -401,6 +463,12 @@ export function LoginPage({
               </Button>
             </div>
           </form>
+
+          <p className="login-assurance">
+            Sessions are held in memory only and expire automatically.
+            Authentication is handled by the local AAA engine — nothing is
+            sent to a cloud service.
+          </p>
 
           {isDesignPreview ? (
             <>
@@ -464,13 +532,37 @@ export function LoginPage({
           ) : null}
 
           <footer className="login-footer">
-            <dl className="kv-list">
-              <dt>Version</dt>
-              <dd className="mono">{appVersion ?? "unavailable"}</dd>
-              <dt>Instance ID</dt>
-              <dd className="mono">{instanceId ?? "unavailable"}</dd>
+            <dl
+              className="kv-list kv-list-stacked login-instance-meta"
+              data-state={statusState}
+              aria-label="Instance details"
+            >
+              <div className="login-meta-item">
+                <dt className="login-meta-label">Engine status</dt>
+                <dd className="login-meta-value">
+                  {statusState === "checking"
+                    ? "Checking…"
+                    : statusState === "read"
+                      ? "Status read from local engine"
+                      : "Unavailable — status could not be read"}
+                </dd>
+              </div>
+              <div className="login-meta-item">
+                <dt className="login-meta-label">Version</dt>
+                <dd className="mono login-meta-value">
+                  {appVersion ??
+                    (statusState === "checking" ? "checking…" : "unavailable")}
+                </dd>
+              </div>
+              <div className="login-meta-item">
+                <dt className="login-meta-label">Instance ID</dt>
+                <dd className="mono login-meta-value">
+                  {instanceId ??
+                    (statusState === "checking" ? "checking…" : "unavailable")}
+                </dd>
+              </div>
             </dl>
-            <p>
+            <p className="login-footer-links">
               <button
                 type="button"
                 className="link-button"
@@ -487,6 +579,7 @@ export function LoginPage({
                 Help
               </button>
             </p>
+            <div className="login-theme-field">
             <Select
               id="login-theme"
               label="Theme"
@@ -498,6 +591,7 @@ export function LoginPage({
                 { value: "dark", label: "Dark" },
               ]}
             />
+            </div>
           </footer>
         </div>
       </main>

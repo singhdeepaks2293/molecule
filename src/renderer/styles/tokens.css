@@ -37,6 +37,20 @@
  * The 44px mobile touch targets in components.css still win at
  * phone widths in both densities.
  *
+ * Premium elevation (2026-12-08): richer navy structure with a
+ * cyan accent. Gradients are surfaces only (rail, primary action,
+ * active nav pill, brand mark, login brand plane) — never text.
+ * Frames sit at radius 12 (--radius-frame/--radius-md), controls
+ * at 10, dialogs/palette at 16, chips/nav-active are pills. Depth
+ * is navy-tinted framed shadow, still hairline-led. New pairings
+ * measured by computation: light ink/sheet 14.07:1, ink-muted
+ * 6.62:1, ink-faint 4.99:1, link/sheet 5.85:1, link on
+ * highlight-soft 5.69:1, white on primary-gradient ends
+ * 10.33:1 / 5.36:1, rail-faint on lightest rail-gradient stop
+ * 4.93:1; dark ink/sheet 16.44:1, ink-muted 10.87:1, link
+ * 11.06:1, link on highlight-soft 7.97:1, white on gradient
+ * ends 6.70:1 / 5.36:1, rail-faint on lightest rail stop 7.07:1.
+ *
  * Legacy names (--accent, --shell-bg, --text, ...) are aliases kept
  * for the existing component CSS; new code uses the canonical names.
  */
@@ -48,9 +62,12 @@
   --font-mono: "JetBrains Mono", "Liberation Mono", "DejaVu Sans Mono",
     ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-frame: 12px;
+  --radius-control: 10px;
+  --radius-pill: 999px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -59,29 +76,33 @@
   --space-6: 32px;
   --space-8: 48px;
 
+  --font-size-xs: 11px;
   --font-size-sm: 13px;
   --font-size-base: 14px;
   --font-size-lg: 16px;
   --font-size-xl: 20px;
-  --font-size-2xl: 24px;
+  --font-size-2xl: 26px;
+  --font-size-3xl: 32px;
+  --tracking-tight: -0.02em;
+  --tracking-label: 0.08em;
 
   /* Control rhythm (comfortable density, the default): one height
    * family for buttons and fields so toolbars align on the 4px
    * baseline grid. The density blocks below retune these. */
-  --control-h: 34px;
+  --control-h: 36px;
   --control-h-sm: 28px;
   --control-pad-y: 6px;
   --control-pad-x: 14px;
-  --field-h: 36px;
+  --field-h: 38px;
   --field-pad-y: 8px;
-  --nav-item-h: 36px;
+  --nav-item-h: 38px;
   --nav-pad-y: 7px;
   --tab-h: 36px;
   --row-pad-y: 8px;
   --header-pad-y: 9px;
-  --topbar-h: 56px;
-  --statusbar-h: 30px;
-  --workspace-pad: 24px;
+  --topbar-h: 60px;
+  --statusbar-h: 32px;
+  --workspace-pad: 28px;
 
   /* Motion: one authored ease, exponential ease-out, short. Every
    * transition in components.css uses these; reduced-motion zeroes
@@ -102,20 +123,20 @@
   --space-4: 16px;
   --space-5: 24px;
   --space-6: 32px;
-  --control-h: 34px;
+  --control-h: 36px;
   --control-h-sm: 28px;
   --control-pad-y: 6px;
   --control-pad-x: 14px;
-  --field-h: 36px;
+  --field-h: 38px;
   --field-pad-y: 8px;
-  --nav-item-h: 36px;
+  --nav-item-h: 38px;
   --nav-pad-y: 7px;
   --tab-h: 36px;
   --row-pad-y: 8px;
   --header-pad-y: 9px;
-  --topbar-h: 56px;
-  --statusbar-h: 30px;
-  --workspace-pad: 24px;
+  --topbar-h: 60px;
+  --statusbar-h: 32px;
+  --workspace-pad: 28px;
 }
 
 :root[data-density="compact"],
@@ -145,45 +166,45 @@
   color-scheme: light;
 
   /* --- Graphite ink on neutral paper --- */
-  --sheet: #f7f7f5;
-  --sheet-2: #eceef0;
+  --sheet: #eef2f7;
+  --sheet-2: #e0e9f2;
   --surface: #ffffff;
-  --surface-2: #eef0f2;
-  --surface-border: #c3cad3;
-  --ink: #20242b;
-  --ink-muted: #4b5563;
-  --ink-faint: #5c6672;
-  --rule: #c3cad3;
-  --rule-strong: #97a3b1;
+  --surface-2: #eaf1f8;
+  --surface-border: #bccddd;
+  --ink: #12233a;
+  --ink-muted: #42576e;
+  --ink-faint: #526a82;
+  --rule: #c9d6e4;
+  --rule-strong: #8fa9c0;
 
   /* --- Committed navy rail --- */
-  --rail: #14263e;
-  --rail-2: #1b324f;
-  --rail-3: #23405f;
-  --rail-text: #e6edf5;
-  --rail-muted: #b3c1d3;
-  --rail-faint: #9db0c5;
+  --rail: #0a1f3d;
+  --rail-2: #12365e;
+  --rail-3: #17557a;
+  --rail-text: #eaf4fb;
+  --rail-muted: #b9cfe2;
+  --rail-faint: #9fbcd4;
   --rail-border: rgba(255, 255, 255, 0.12);
   /* Active nav item frame: a full hairline frame plus tint, never
    * colour alone. */
-  --rail-active-border: rgba(255, 255, 255, 0.28);
+  --rail-active-border: rgba(165, 243, 252, 0.45);
   --rail-focus: #ffffff;
 
   /* --- Actions and links: navy primary --- */
-  --primary: #1b3a6b;
-  --primary-hover: #17325c;
-  --primary-active: #12284a;
-  --link: #1e4f9c;
+  --primary: #0f4c9c;
+  --primary-hover: #0d4187;
+  --primary-active: #0a356f;
+  --link: #0b5fa5;
 
   /* --- Highlight: selection and focus. --highlight is a non-text
    * accent (borders, markers); text on --highlight-soft is --ink
    * (12.95:1) or --link (6.58:1). --- */
-  --highlight: #2563a8;
-  --highlight-soft: #e3ebf5;
-  --highlight-border: #8fb0d6;
-  --row-hover: #f1f3f6;
+  --highlight: #0e7c9c;
+  --highlight-soft: #dff2f7;
+  --highlight-border: #7fc3d4;
+  --row-hover: #eaf4f9;
   --row-selected: var(--highlight-soft);
-  --header-bg: #eceef0;
+  --header-bg: #e3edf6;
 
   /* --- State --- */
   --ok: #166534;
@@ -194,8 +215,8 @@
   --danger-bg: #fbe3e1;
   --danger-solid: #b91c1c;
   --danger-solid-hover: #991b1b;
-  --info: #1e4f9c;
-  --info-bg: #e3ebf5;
+  --info: #0b5fa5;
+  --info-bg: #dff2f7;
 
   /* --- Diff tints. Sign (+/-) always accompanies the tint; never
    * colour alone. --- */
@@ -206,36 +227,60 @@
 
   /* --- Inputs and focus --- */
   --input-bg: #ffffff;
-  --input-border: #aeb8c4;
-  --input-border-hover: #7d8a99;
-  --focus-ring: #1e4f9c;
-  --focus-halo: rgba(30, 79, 156, 0.16);
+  --input-border: #a9bccd;
+  --input-border-hover: #6d8aa5;
+  --focus-ring: #0369a1;
+  --focus-halo: rgba(8, 145, 178, 0.22);
 
   /* --- Browser surfaces (selection, caret, scrollbars) --- */
-  --selection-bg: #c9daf0;
-  --selection-text: #20242b;
-  --scrollbar-thumb: #aeb8c4;
-  --scrollbar-thumb-hover: #7d8a99;
-  --overlay: rgba(18, 24, 33, 0.55);
-  --code-bg: #eef0f2;
+  --selection-bg: #bae6fd;
+  --selection-text: #12233a;
+  --scrollbar-thumb: #a3b8ca;
+  --scrollbar-thumb-hover: #5f84a3;
+  --overlay: rgba(6, 24, 44, 0.58);
+  --code-bg: #eaf1f8;
 
   /* --- Depth: hairline rules carry structure. --shadow-frame is
    * the framed-view lift: a 1px graphite-tinted edge plus a soft
    * offset blur, on cards/tables/title block only. --shadow is for
    * truly floating elements (dialogs, menus, toasts, the command
    * palette). Never a zero-offset halo, never a hard offset block. */
-  --shadow-frame: 0 1px 2px rgba(32, 36, 43, 0.06),
-    0 0 0 1px rgba(32, 36, 43, 0.03);
-  --shadow: 0 2px 8px rgba(32, 36, 43, 0.1), 0 8px 24px rgba(32, 36, 43, 0.08);
-  --shadow-dialog: 0 4px 16px rgba(18, 24, 33, 0.16),
-    0 16px 48px rgba(18, 24, 33, 0.18);
+  --shadow-frame: 0 1px 2px rgba(10, 38, 71, 0.07),
+    0 6px 18px -6px rgba(10, 38, 71, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow-frame-hover: 0 2px 4px rgba(10, 38, 71, 0.08),
+    0 12px 28px -8px rgba(10, 38, 71, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow: 0 4px 12px rgba(10, 38, 71, 0.12),
+    0 14px 36px -8px rgba(10, 38, 71, 0.2);
+  --shadow-dialog: 0 8px 24px rgba(6, 24, 44, 0.2),
+    0 28px 64px -12px rgba(6, 24, 44, 0.34);
+  --shadow-primary: 0 6px 16px -6px rgba(14, 116, 144, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+
+  /* --- Premium surfaces: navy structure, cyan accent. Gradients
+   * carry surfaces only; text on them is white / rail-text and
+   * passes AA at every stop (see header). --- */
+  --accent-cyan: #0e7490;
+  --accent-cyan-bright: #67e8f9;
+  --primary-gradient: linear-gradient(135deg, #123f7d 0%, #0f4c9c 55%, #0e7490 130%);
+  --primary-gradient-hover: linear-gradient(135deg, #0d3569 0%, #0d4187 55%, #0b637c 130%);
+  --rail-gradient: linear-gradient(178deg, #0a1f3d 0%, #0d2f52 58%, #0b4a5e 135%);
+  --rail-hover-bg: rgba(125, 211, 252, 0.12);
+  --rail-active-gradient: linear-gradient(92deg, #155e9c 0%, #0e7490 115%);
+  --surface-gradient: linear-gradient(180deg, #ffffff 0%, #f4f8fc 100%);
+  --header-gradient: linear-gradient(180deg, #eaf2f9 0%, #dde9f4 100%);
+  --topbar-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(240, 246, 251, 0.94));
+  --statusbar-bg: linear-gradient(180deg, #f4f8fc, #e6eef6);
+  --sheet-glow: radial-gradient(720px 360px at 88% -80px, rgba(56, 189, 248, 0.16), transparent 65%);
+  --frame-border: #b7cbde;
 
   /* --- Legacy aliases --- */
   --accent: var(--primary);
   --accent-hover: var(--primary-hover);
   --accent-active: var(--primary-active);
   --accent-text: #ffffff;
-  --accent-subtle: rgba(27, 58, 107, 0.08);
+  --accent-subtle: rgba(14, 124, 156, 0.1);
   --shell-bg: var(--rail);
   --shell-bg-2: var(--rail-2);
   --shell-bg-3: var(--rail-3);
@@ -255,42 +300,42 @@
   color-scheme: dark;
 
   /* --- Graphite-navy ground: graphite first, navy as tint --- */
-  --sheet: #171c24;
-  --sheet-2: #1e242e;
-  --surface: #1e242e;
-  --surface-2: #262e3a;
-  --surface-border: #39424f;
-  --ink: #e8ebef;
-  --ink-muted: #b6bfca;
-  --ink-faint: #9aa6b4;
-  --rule: #39424f;
-  --rule-strong: #4d5a6b;
+  --sheet: #0a1424;
+  --sheet-2: #0f1d31;
+  --surface: #122239;
+  --surface-2: #182c46;
+  --surface-border: #2a4562;
+  --ink: #eaf3fb;
+  --ink-muted: #b7c9da;
+  --ink-faint: #9db4c8;
+  --rule: #243b56;
+  --rule-strong: #3c5a7a;
 
   /* --- Navy rail, darker than the sheet --- */
-  --rail: #10151d;
-  --rail-2: #171f2a;
-  --rail-3: #202b3a;
-  --rail-text: #e2e8f0;
-  --rail-muted: #aebccb;
-  --rail-faint: #93a5ba;
+  --rail: #050d1a;
+  --rail-2: #0a213c;
+  --rail-3: #0e3a52;
+  --rail-text: #eaf4fb;
+  --rail-muted: #b9cfe2;
+  --rail-faint: #9fbcd4;
   --rail-border: rgba(255, 255, 255, 0.1);
-  --rail-active-border: rgba(255, 255, 255, 0.24);
+  --rail-active-border: rgba(103, 232, 249, 0.45);
   --rail-focus: #ffffff;
 
   /* --- Actions and links --- */
-  --primary: #2f5aa6;
-  --primary-hover: #3563b3;
-  --primary-active: #274e8f;
-  --link: #9ec1f5;
+  --primary: #2563eb;
+  --primary-hover: #2f6fe8;
+  --primary-active: #1d4ed8;
+  --link: #7dd3fc;
 
   /* --- Highlight pair: --ink on --highlight-soft 10.85:1,
    * --link on it 7.04:1. --- */
-  --highlight: #8ab6f0;
-  --highlight-soft: #233247;
-  --highlight-border: #46586e;
-  --row-hover: #212935;
+  --highlight: #38bdf8;
+  --highlight-soft: #12324a;
+  --highlight-border: #2f6b8a;
+  --row-hover: #152a42;
   --row-selected: var(--highlight-soft);
-  --header-bg: #262e3a;
+  --header-bg: #162a44;
 
   /* --- State --- */
   --ok: #8fd0ae;
@@ -303,8 +348,8 @@
    * AA (white on #B3261E = 6.54:1). */
   --danger-solid: #b3261e;
   --danger-solid-hover: #9e211b;
-  --info: #9ec1f5;
-  --info-bg: #233247;
+  --info: #7dd3fc;
+  --info-bg: #12324a;
 
   /* --- Diff --- */
   --diff-add-bg: #1d3329;
@@ -313,33 +358,57 @@
   --diff-remove-text: #f09a94;
 
   /* --- Inputs and focus --- */
-  --input-bg: #141920;
-  --input-border: #414c5a;
-  --input-border-hover: #5a6a7d;
-  --focus-ring: #9ec1f5;
-  --focus-halo: rgba(158, 193, 245, 0.22);
+  --input-bg: #0b1829;
+  --input-border: #35516e;
+  --input-border-hover: #4b6d8d;
+  --focus-ring: #38bdf8;
+  --focus-halo: rgba(56, 189, 248, 0.26);
 
   /* --- Browser surfaces --- */
-  --selection-bg: #2f5aa6;
-  --selection-text: #e8ebef;
-  --scrollbar-thumb: #414c5a;
-  --scrollbar-thumb-hover: #5a6a7d;
-  --overlay: rgba(5, 8, 12, 0.68);
-  --code-bg: #12161d;
+  --selection-bg: #2563eb;
+  --selection-text: #eaf3fb;
+  --scrollbar-thumb: #35516e;
+  --scrollbar-thumb-hover: #4b6d8d;
+  --overlay: rgba(2, 8, 18, 0.72);
+  --code-bg: #0a1626;
 
   /* --- Depth --- */
-  --shadow-frame: 0 1px 3px rgba(0, 0, 0, 0.35),
-    0 0 0 1px rgba(0, 0, 0, 0.2);
-  --shadow: 0 2px 8px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.3);
-  --shadow-dialog: 0 4px 16px rgba(0, 0, 0, 0.45),
-    0 16px 48px rgba(0, 0, 0, 0.5);
+  --shadow-frame: 0 1px 3px rgba(0, 0, 0, 0.45),
+    0 10px 24px -10px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(165, 243, 252, 0.07);
+  --shadow-frame-hover: 0 2px 6px rgba(0, 0, 0, 0.5),
+    0 16px 34px -10px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(165, 243, 252, 0.1);
+  --shadow: 0 6px 16px rgba(0, 0, 0, 0.45),
+    0 18px 42px -10px rgba(0, 0, 0, 0.55);
+  --shadow-dialog: 0 10px 28px rgba(0, 0, 0, 0.55),
+    0 32px 72px -12px rgba(0, 0, 0, 0.7);
+  --shadow-primary: 0 8px 20px -8px rgba(14, 116, 144, 0.8),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+
+  /* --- Premium surfaces (dark parity: same token names, deep
+   * navy ground, cyan accent; white text passes AA at every
+   * gradient stop). --- */
+  --accent-cyan: #22d3ee;
+  --accent-cyan-bright: #67e8f9;
+  --primary-gradient: linear-gradient(135deg, #1d4ed8 0%, #2563eb 55%, #0e7490 135%);
+  --primary-gradient-hover: linear-gradient(135deg, #2563eb 0%, #2f6fe8 55%, #0e7c9c 135%);
+  --rail-gradient: linear-gradient(178deg, #050d1a 0%, #081a30 58%, #07303e 135%);
+  --rail-hover-bg: rgba(56, 189, 248, 0.13);
+  --rail-active-gradient: linear-gradient(92deg, #1d4ed8 0%, #0e7490 120%);
+  --surface-gradient: linear-gradient(180deg, #14263f 0%, #101f34 100%);
+  --header-gradient: linear-gradient(180deg, #1a304c 0%, #14273f 100%);
+  --topbar-bg: linear-gradient(180deg, rgba(18, 34, 57, 0.97), rgba(13, 27, 46, 0.95));
+  --statusbar-bg: linear-gradient(180deg, #0f1f35, #0a1729);
+  --sheet-glow: radial-gradient(720px 360px at 88% -80px, rgba(34, 211, 238, 0.13), transparent 65%);
+  --frame-border: #2c4a68;
 
   /* --- Legacy aliases --- */
   --accent: var(--primary);
   --accent-hover: var(--primary-hover);
   --accent-active: var(--primary-active);
   --accent-text: #ffffff;
-  --accent-subtle: rgba(158, 193, 245, 0.12);
+  --accent-subtle: rgba(56, 189, 248, 0.14);
   --shell-bg: var(--rail);
   --shell-bg-2: var(--rail-2);
   --shell-bg-3: var(--rail-3);

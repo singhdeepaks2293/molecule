@@ -206,3 +206,7 @@ two-panel brand/trust + form; state taxonomy loading/empty/error/
 success/info/warning/running/pending/unknown/stale/disabled/
 unavailable (unknown never healthy). Full contract:
 `docs/ui-design-contract.md`.
+
+
+## Premium elevation (2026-12-08)
+Navy→cyan rail gradient + active pill, radius 8/12/16, framed depth, gradient primary, workspace switcher chips, context panel, notifications centre, Overview exceptions/readings grid, Studio companion views. Supersedes hairline-only depth above where they conflict. Contrast AA both themes; reduced-motion/forced-colours covered.

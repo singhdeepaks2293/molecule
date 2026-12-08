@@ -6,7 +6,7 @@ import {
   TextField,
   ValidationSummary,
 } from "../components/primitives";
-import { LogoMark } from "../components/Logo";
+import { LogoMark, TopologyGraphic } from "../components/Logo";
 import { getApi, getPendingSessionId, isDesignPreview } from "../lib/api";
 import {
   combineValidators,
@@ -30,6 +30,17 @@ import { mapAuthError } from "./Login";
  *
  * Recovery codes are never displayed on this screen — they are only
  * entered here, one at a time.
+ *
+ * Premium brand/trust markup (CSS lives in the parallel stylesheet
+ * pass; no styles are defined here). This screen now uses the same
+ * two-panel shell as Login. New class hooks in this file:
+ *   .mfa-layout .mfa-panel-brand .mfa-panel-form .mfa-card
+ *   .mfa-trust-list .mfa-card-head .mfa-form .mfa-field
+ *   .mfa-actions .mfa-help .mfa-verified
+ *   .auth-steps .auth-step .auth-step--done .auth-step--current
+ * plus the shared Login hooks (.login-brand-block/-copy/-meta,
+ * .login-topology, .login-trust-item/-title/-detail,
+ * .login-alert--notice|--error).
  */
 
 type MfaMethod = "totp" | "recovery-code";
@@ -120,46 +131,104 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
   };
 
   return (
-    <div className="login-layout">
-      <div className="login-left">
-        <div className="login-brand">
-          <LogoMark size={44} />
-          <div>
-            <p className="login-brand-name">Molecule</p>
-            <p className="login-subtitle">Network Orchestration</p>
+    <div className="login-layout login-two-panel mfa-layout">
+      <section
+        className="login-left login-panel login-panel-brand mfa-panel-brand"
+        aria-label="About Molecule"
+      >
+        <div className="login-brand-block">
+          <div className="login-brand">
+            <LogoMark size={44} />
+            <div className="login-brand-copy">
+              <p className="login-brand-name">Molecule</p>
+              <p className="login-subtitle">Network Orchestration</p>
+            </div>
           </div>
-        </div>
-        <p className="login-tagline">Verify it&apos;s you.</p>
-        <p className="login-tagline-sub">
-          Multi-factor authentication protects this instance even if a
-          password is stolen.
-        </p>
-        <p className="login-security-note">
-          Runs locally on this machine. No cloud account required.
-        </p>
-      </div>
-
-      <div className="login-right">
-        <div className="login-card">
-          <h1 className="login-title">Two-factor verification</h1>
-          <p className="login-lede">
-            Enter the code from your authenticator app, or use a recovery
-            code.
+          <p className="login-brand-meta">
+            <span className="login-brand-meta-item">Local AAA engine</span>
+            <span className="login-brand-meta-item">Operator console</span>
+            <span className="login-brand-meta-item">Automation Studio</span>
           </p>
+        </div>
+        <div className="login-brand-copy">
+          <p className="login-tagline">Verify it&apos;s you.</p>
+          <p className="login-tagline-sub">
+            Multi-factor authentication protects this instance even if a
+            password is stolen.
+          </p>
+        </div>
+        <div className="login-topology">
+          <TopologyGraphic />
+        </div>
+        <p className="login-security-note">
+          Runs locally on this machine. No cloud account required. Your
+          credentials and audit trail never leave this instance.
+        </p>
+        <ul className="login-trust-list mfa-trust-list">
+          <li className="login-trust-item">
+            <span className="login-trust-title">
+              Authenticator or recovery code
+            </span>
+            <span className="login-trust-detail">
+              Use the current 6-digit code, or one saved recovery code.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Codes are never shown here</span>
+            <span className="login-trust-detail">
+              Recovery codes are entered on this screen, never displayed by
+              it — and each one works only once.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Verified locally</span>
+            <span className="login-trust-detail">
+              The local AAA engine checks the code; nothing is sent to a
+              cloud service.
+            </span>
+          </li>
+          <li className="login-trust-item">
+            <span className="login-trust-title">Audited operator access</span>
+            <span className="login-trust-detail">
+              Verification is recorded in the local audit log.
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <main className="login-right login-panel login-panel-form mfa-panel-form">
+        <div className="login-card mfa-card">
+          <div className="login-card-head mfa-card-head">
+            <h1 className="login-title">Two-factor verification</h1>
+            <p className="login-lede">
+              Enter the code from your authenticator app, or use a recovery
+              code.
+            </p>
+          </div>
+
+          <ol className="auth-steps" aria-label="Sign-in progress">
+            <li className="auth-step auth-step--done">Password</li>
+            <li
+              className="auth-step auth-step--current"
+              aria-current="step"
+            >
+              Verification
+            </li>
+          </ol>
 
           {isDesignPreview ? (
-            <p className="form-note">
+            <p className="form-note login-alert login-alert--notice">
               Design preview — no administrator/session is actually created.
             </p>
           ) : null}
 
           {verified ? (
-            <div>
-              <p className="form-note" role="status">
+            <div className="mfa-verified">
+              <p className="form-note login-alert login-alert--notice" role="status">
                 Verification succeeded (design preview). In the real build
                 this step completes sign-in and opens the console.
               </p>
-              <div className="login-actions">
+              <div className="login-actions mfa-actions">
                 <Button
                   variant="primary"
                   type="button"
@@ -179,7 +248,10 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
           ) : (
             <>
               {formError ? (
-                <p className="form-error" role="alert">
+                <p
+                  className="form-error login-alert login-alert--error"
+                  role="alert"
+                >
                   {formError}
                 </p>
               ) : null}
@@ -193,10 +265,14 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
                 onChange={switchMethod}
               />
 
-              <form onSubmit={form.handleSubmit} noValidate>
+              <form
+                className="login-form mfa-form"
+                onSubmit={form.handleSubmit}
+                noValidate
+              >
                 <ValidationSummary errors={form.errorList} />
                 {method === "totp" ? (
-                  <>
+                  <div className="mfa-field">
                     <TextField
                       label="6-digit code"
                       type="text"
@@ -215,9 +291,9 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
                         )
                       }
                     />
-                  </>
+                  </div>
                 ) : (
-                  <>
+                  <div className="mfa-field">
                     <TextField
                       label="Recovery code"
                       type="text"
@@ -228,9 +304,9 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
                       required
                       {...form.fieldProps("code")}
                     />
-                  </>
+                  </div>
                 )}
-                <div className="login-actions">
+                <div className="login-actions mfa-actions">
                   <Button
                     variant="primary"
                     type="submit"
@@ -249,7 +325,7 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
                 </div>
               </form>
 
-              <p className="form-note" style={{ marginTop: 16 }}>
+              <p className="form-note mfa-help">
                 Lost access to your authenticator app and your recovery
                 codes? Use{" "}
                 <button
@@ -264,7 +340,7 @@ export function MfaPage({ onLogin }: { onLogin: (s: Session) => void }) {
             </>
           )}
         </div>
-      </div>
+      </main>
     </div>
   );
 }

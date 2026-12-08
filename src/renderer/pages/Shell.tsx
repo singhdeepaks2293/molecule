@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import type { Session } from "../App";
 import { Badge, Button } from "../components/primitives";
 import { Dialog, EmptyState } from "../components/feedback";
@@ -240,6 +240,148 @@ function readCollapsed(): boolean {
   }
 }
 
+
+/** Workspace switcher chips. A workspace is only a landing page plus
+ *  the nav sections that belong to it (Inventory sits with ITSM);
+ *  switching navigates, it never filters or hides the sidebar.
+ *  `permission` mirrors the landing item's own nav permission. */
+interface Workspace {
+  id: string;
+  label: string;
+  path: string;
+  icon: IconName;
+  sections: string[];
+  permission?: string;
+}
+
+const WORKSPACES: Workspace[] = [
+  { id: "operations", label: "Operations", path: "/app/overview", icon: "grid", sections: ["Operations"] },
+  { id: "studio", label: "Studio", path: "/app/studio/home", icon: "flow", sections: ["Automation Studio"], permission: "workflow:read" },
+  { id: "itsm", label: "ITSM", path: "/app/incidents", icon: "flag", sections: ["ITSM", "Inventory"] },
+  { id: "intelligence", label: "Intelligence", path: "/app/intelligence", icon: "sparkle", sections: ["Intelligence"] },
+  { id: "admin", label: "Admin", path: "/app/settings", icon: "gear", sections: ["Administration"] },
+];
+
+function workspaceForRoute(route: string): Workspace | null {
+  const section = sectionForRoute(route);
+  return WORKSPACES.find((w) => w.sections.includes(section)) ?? null;
+}
+
+/** One notifications-centre entry. Every entry is derived from data
+ *  the shell already has: pending approvals and unacknowledged
+ *  security events read through the existing API, plus the MFA
+ *  setup flag carried on the session. Nothing is synthesised. */
+interface Notice {
+  id: string;
+  kind: "approval" | "security" | "mfa";
+  heading: string;
+  detail: string;
+  meta: string;
+  when: string | null;
+  path: string;
+  tone: "info" | "warning" | "danger";
+}
+
+function formatWhen(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
+
+/* Right-hand drawer shared by the context panel and the
+ * notifications centre. Inline styles (Shell.tsx-only change) use
+ * the existing design tokens, so both themes and densities follow. */
+const drawerOverlayStyle: CSSProperties = {
+  position: "fixed", inset: 0, background: "var(--overlay)",
+  zIndex: 60, display: "flex", justifyContent: "flex-end",
+};
+const drawerPanelStyle: CSSProperties = {
+  width: "min(400px, 100vw)", height: "100%", overflowY: "auto",
+  background: "var(--surface)", color: "var(--ink)",
+  borderLeft: "1px solid var(--surface-border)",
+  boxShadow: "var(--shadow-dialog)", padding: "var(--space-4)",
+  display: "flex", flexDirection: "column", gap: "var(--space-4)",
+  overscrollBehavior: "contain",
+};
+const drawerHeadStyle: CSSProperties = {
+  display: "flex", alignItems: "center", gap: "var(--space-2)",
+};
+const sectionHeadStyle: CSSProperties = {
+  margin: "0 0 var(--space-2)", fontSize: "var(--font-size-sm)",
+  textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--ink-muted)",
+};
+const iconButtonStyle: CSSProperties = {
+  display: "inline-flex", alignItems: "center", justifyContent: "center",
+  gap: 6, flexShrink: 0, minWidth: 40, minHeight: 40, padding: 8,
+  border: "1px solid transparent", borderRadius: "var(--radius-sm)",
+  background: "transparent", color: "var(--ink-muted)", position: "relative",
+};
+
+function RightDrawer({
+  heading, onClose, children,
+}: {
+  heading: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current(); return; }
+      if (e.key !== "Tab" || !panelRef.current) return;
+      const items = Array.from(
+        panelRef.current.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => !el.hasAttribute("disabled") && el.getClientRects().length > 0);
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
+  return (
+    <div
+      style={drawerOverlayStyle}
+      role="presentation"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <aside ref={panelRef} style={drawerPanelStyle} role="dialog" aria-modal="true" aria-label={heading}>
+        <div style={drawerHeadStyle}>
+          <h2 style={{ margin: 0, flex: 1, fontSize: "var(--font-size-lg)" }}>{heading}</h2>
+          <button
+            ref={closeRef}
+            type="button"
+            style={iconButtonStyle}
+            aria-label={`Close ${heading.toLowerCase()}`}
+            onClick={onClose}
+          >
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        {children}
+      </aside>
+    </div>
+  );
+}
+
 export interface ShellProps {
   route: string;
   session: Session;
@@ -277,6 +419,90 @@ export function Shell({
    *  The banner stays until then (login is deliberately not blocked
    *  — flag, don't block — per the Phase C decision). */
   const [mfaEnrolled, setMfaEnrolled] = useState(false);
+  const [showContext, setShowContext] = useState(false);
+  /** Notifications centre: null = not loaded yet (no badge is shown
+   *  until a real count exists — never a fabricated zero). */
+  const [notices, setNotices] = useState<Notice[] | null>(null);
+  const [noticeErrors, setNoticeErrors] = useState<string[]>([]);
+  const [noticesLoading, setNoticesLoading] = useState(false);
+  const [noticesLoadedAt, setNoticesLoadedAt] = useState<Date | null>(null);
+  const [noticeFilter, setNoticeFilter] = useState<"all" | Notice["kind"]>("all");
+  const noticeSeqRef = useRef(0);
+
+  const loadNotices = useCallback(async () => {
+    const seq = ++noticeSeqRef.current;
+    setNoticesLoading(true);
+    const api = getApi();
+    const [approvalsRes, eventsRes] = await Promise.allSettled([
+      api.listApprovals(),
+      api.listSecurityEvents(),
+    ]);
+    if (seq !== noticeSeqRef.current) return;
+    const next: Notice[] = [];
+    const errors: string[] = [];
+    const describe = (source: string, res: PromiseSettledResult<{ ok: boolean; error?: { code?: string; message?: string } }>) => {
+      if (res.status === "rejected") errors.push(`${source} could not be read.`);
+      else if (!res.value.ok) {
+        errors.push(
+          res.value.error?.code === "PERMISSION_DENIED"
+            ? `${source} are not available to this session (permission denied).`
+            : `${source} could not be read${res.value.error?.message ? `: ${res.value.error.message}` : "."}`,
+        );
+      }
+    };
+    describe("Approvals", approvalsRes);
+    describe("Security events", eventsRes);
+    if (approvalsRes.status === "fulfilled" && approvalsRes.value.ok) {
+      for (const approval of approvalsRes.value.data) {
+        if (approval.status !== "pending") continue;
+        next.push({
+          id: `approval-${approval.id}`,
+          kind: "approval",
+          heading: approval.title || "Approval awaiting a decision",
+          detail: approval.description,
+          meta: `Approval · requested by ${approval.requestedBy}`,
+          when: formatWhen(approval.createdAt),
+          path: "/app/approvals",
+          tone: "warning",
+        });
+      }
+    }
+    if (eventsRes.status === "fulfilled" && eventsRes.value.ok) {
+      const rank = { critical: 0, warning: 1, info: 2 } as const;
+      const unacknowledged = eventsRes.value.data
+        .filter((event) => !event.acknowledgedBy && !event.acknowledgedAt)
+        .sort((a, b) =>
+          rank[a.severity] - rank[b.severity] ||
+          b.timestamp.localeCompare(a.timestamp));
+      for (const event of unacknowledged) {
+        next.push({
+          id: `security-${event.id}`,
+          kind: "security",
+          heading: event.eventType,
+          detail: event.detail,
+          meta: `Security event · ${event.severity} · ${event.actor}`,
+          when: formatWhen(event.timestamp),
+          path: "/app/security-events",
+          tone: event.severity === "critical" ? "danger" : event.severity === "warning" ? "warning" : "info",
+        });
+      }
+    }
+    // Approvals first (they wait on a person), then security by
+    // severity — the order built above.
+    setNotices(next);
+    setNoticeErrors(errors);
+    setNoticesLoadedAt(new Date());
+    setNoticesLoading(false);
+  }, []);
+
+  // Badge freshness: load on mount and whenever the route changes
+  // (e.g. after deciding an approval), and again when the centre
+  // is opened. Two existing list calls; no polling.
+  const routePathForNotices = route.split("?")[0];
+  useEffect(() => { void loadNotices(); }, [loadNotices, routePathForNotices]);
+  useEffect(() => {
+    if (showNotifications) void loadNotices();
+  }, [showNotifications, loadNotices]);
 
   // B-D1: re-check enrolment whenever the route changes, so enrolling
   // MFA clears the banner without requiring a fresh sign-in. A failed
@@ -411,6 +637,32 @@ export function Shell({
       current === "compact" ? "comfortable" : "compact",
     );
 
+  const canAccess = (permission?: string) =>
+    !permission || session.preview || session.permissions.includes(permission);
+  const currentSection = sectionForRoute(route);
+  const currentWorkspace = workspaceForRoute(route);
+  const mfaNotice: Notice | null =
+    session.mfaSetupRequired && !mfaEnrolled
+      ? {
+          id: "mfa-setup",
+          kind: "mfa",
+          heading: "Multi-factor authentication setup required",
+          detail: "Your role requires MFA, but it has not been set up yet.",
+          meta: "Session",
+          when: null,
+          path: "/app/mfa",
+          tone: "warning",
+        }
+      : null;
+  const allNotices: Notice[] | null =
+    notices === null ? null : [...(mfaNotice ? [mfaNotice] : []), ...notices];
+  const noticeCount = allNotices?.length ?? null;
+  const openNotifications = () => { setShowContext(false); setShowNotifications(true); };
+  const toggleContext = () => {
+    setShowNotifications(false);
+    setShowContext((open) => !open);
+  };
+
   const resolvedTheme = resolveTheme(theme);
   const nextTheme: Theme = resolvedTheme === "dark" ? "light" : "dark";
   const trimmedPaletteQuery = paletteQuery.trim();
@@ -469,6 +721,32 @@ export function Shell({
       keywords: "sidebar navigation collapse expand panel",
       run: toggleCollapsed,
     },
+    {
+      id: "action-context",
+      label: showContext ? "Close context panel" : "Open context panel",
+      hint: "Shell",
+      icon: "layers",
+      keywords: "context panel route section session theme density",
+      run: toggleContext,
+    },
+    {
+      id: "action-notifications",
+      label: "Open notifications centre",
+      hint: noticeCount === null ? "Notifications" : `${noticeCount} needing attention`,
+      icon: "alert",
+      keywords: "notifications approvals security events alerts",
+      run: openNotifications,
+    },
+    ...WORKSPACES.filter((workspace) => canAccess(workspace.permission)).map(
+      (workspace) => ({
+        id: `workspace-${workspace.id}`,
+        label: `Go to ${workspace.label} workspace`,
+        hint: "Workspace",
+        icon: workspace.icon,
+        keywords: `workspace ${workspace.label} ${workspace.path}`,
+        run: () => navigate(workspace.path),
+      }),
+    ),
     ...NAV_SECTIONS.flatMap((section) =>
       section.items
         .filter(
@@ -574,6 +852,61 @@ export function Shell({
             </span>
           )}
         </div>
+        {/* Workspace switcher: landing-page chips, active one follows
+            the current route's section. A chip whose landing needs a
+            permission this session lacks is disabled, not hidden, so
+            the five workspaces always read the same. */}
+        <nav
+          aria-label="Workspaces"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            flexDirection: collapsed || narrow ? "column" : "row",
+            alignItems: collapsed || narrow ? "center" : undefined,
+            gap: 6,
+            padding: collapsed || narrow ? "var(--space-3) 8px" : "var(--space-3)",
+            borderBottom: "1px solid var(--rail-border)",
+          }}
+        >
+          {WORKSPACES.map((workspace) => {
+            const active = currentWorkspace?.id === workspace.id;
+            const allowed = canAccess(workspace.permission);
+            return (
+              <button
+                key={workspace.id}
+                type="button"
+                data-workspace={workspace.id}
+                data-active={active}
+                aria-current={active ? "page" : undefined}
+                aria-label={`${workspace.label} workspace${allowed ? "" : " (permission required)"}`}
+                title={
+                  allowed
+                    ? collapsed || narrow ? workspace.label : undefined
+                    : `${workspace.label} requires the ${workspace.permission} permission`
+                }
+                disabled={!allowed}
+                onClick={() => navigate(workspace.path)}
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: 6,
+                  minHeight: 32, minWidth: collapsed || narrow ? 40 : undefined,
+                  justifyContent: "center",
+                  padding: collapsed || narrow ? "6px 0" : "5px 10px",
+                  borderRadius: 999,
+                  border: `1px solid ${active ? "var(--rail-active-border)" : "var(--rail-border)"}`,
+                  background: active ? "var(--rail-3)" : "transparent",
+                  color: active ? "#fff" : "var(--rail-muted)",
+                  fontSize: "var(--font-size-sm)",
+                  fontWeight: active ? 650 : 550,
+                  opacity: allowed ? 1 : 0.55,
+                  cursor: allowed ? "pointer" : "not-allowed",
+                }}
+              >
+                <Icon name={workspace.icon} size={15} />
+                {collapsed || narrow ? null : workspace.label}
+              </button>
+            );
+          })}
+        </nav>
         <nav ref={navRef} onKeyDown={onNavKeyDown} aria-label="Sections">
           {NAV_SECTIONS.map((section) => (
             <div key={section.title} className={`nav-section${section.title === "Automation Studio" ? " nav-section-studio" : ""}`} data-nav-section={section.title}>
@@ -651,7 +984,26 @@ export function Shell({
           >
             <Icon name="menu" size={20} />
           </button>
-          <span className="topbar-title"><span className="topbar-breadcrumb">{sectionForRoute(route)}<span aria-hidden="true"> / </span></span>{titleForRoute(route)}</span>
+          {/* Breadcrumb owns the flexible space and wraps instead of
+              truncating: theme/density moved to the context panel,
+              notifications/context are icon buttons, and the account
+              role lives in the context panel, account dialog and
+              status bar rather than competing for topbar width. */}
+          <span
+            className="topbar-title"
+            title={`${currentSection} / ${titleForRoute(route)}`}
+            style={{
+              flex: "1 1 160px", minWidth: 0,
+              whiteSpace: "normal", overflow: "visible",
+              textOverflow: "clip", overflowWrap: "anywhere",
+              lineHeight: 1.25, paddingBlock: 6,
+            }}
+          >
+            <span className="topbar-breadcrumb" style={{ display: "inline", whiteSpace: "normal" }}>
+              {currentSection}<span aria-hidden="true"> / </span>
+            </span>
+            {titleForRoute(route)}
+          </span>
           <button
             type="button"
             className="topbar-search-toggle"
@@ -668,43 +1020,60 @@ export function Shell({
             aria-label={`Open command palette (${isMac ? "Command" : "Control"} K)`}
             aria-keyshortcuts="Control+K Meta+K"
             aria-haspopup="dialog"
+            title="Commands"
             onClick={() => setPaletteOpen(true)}
           >
             <Icon name="command" size={16} />
-            <span className="topbar-command-label">Commands</span>
             <kbd className="kbd">{isMac ? "Cmd K" : "Ctrl K"}</kbd>
           </button>
-          <span className="topbar-spacer" />
           <button
             type="button"
-            className="topbar-density-button"
-            aria-label={`Switch to ${density === "compact" ? "comfortable" : "compact"} density`}
-            aria-pressed={density === "compact"}
-            title={`Density: ${density}`}
-            onClick={toggleDensity}
-          >
-            <Icon name="rows" size={18} />
-          </button>
-          <span className="topbar-theme">
-            <label htmlFor="theme-select">Theme</label>{" "}
-            <select
-              id="theme-select"
-              value={theme}
-              onChange={(e) => onThemeChange(e.target.value as Theme)}
-            >
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-              <option value="system">System</option>
-            </select>
-          </span>
-          <Button
-            variant="ghost"
             className="topbar-notifications"
-            aria-label="Notifications"
-            onClick={() => setShowNotifications(true)}
+            style={iconButtonStyle}
+            aria-label={
+              noticeCount === null
+                ? "Notifications"
+                : `Notifications, ${noticeCount} needing attention`
+            }
+            aria-haspopup="dialog"
+            aria-expanded={showNotifications}
+            title="Notifications"
+            onClick={openNotifications}
           >
-            Notifications
-          </Button>
+            <Icon name="alert" size={19} />
+            {noticeCount !== null && noticeCount > 0 ? (
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute", top: 2, right: 2,
+                  minWidth: 17, height: 17, padding: "0 4px",
+                  borderRadius: 999, display: "inline-flex",
+                  alignItems: "center", justifyContent: "center",
+                  background: "var(--danger-solid)", color: "#fff",
+                  fontSize: 11, fontWeight: 700, lineHeight: 1,
+                }}
+              >
+                {noticeCount > 99 ? "99+" : noticeCount}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            style={{
+              ...iconButtonStyle,
+              ...(showContext
+                ? { background: "var(--highlight-soft)", borderColor: "var(--highlight-border)", color: "var(--ink)" }
+                : null),
+            }}
+            aria-label={showContext ? "Close context panel" : "Open context panel"}
+            aria-haspopup="dialog"
+            aria-expanded={showContext}
+            aria-pressed={showContext}
+            title="Context"
+            onClick={toggleContext}
+          >
+            <Icon name="layers" size={19} />
+          </button>
           <button
             type="button"
             className="topbar-user"
@@ -712,7 +1081,6 @@ export function Shell({
             onClick={() => setShowAccount(true)}
           >
             <span className="topbar-user-name">{session.displayName}</span>
-            {session.preview ? null : <span className="topbar-user-role">({role})</span>}
             {session.preview ? <Badge tone="info">Preview</Badge> : null}
           </button>
         </header>
@@ -853,19 +1221,279 @@ export function Shell({
         </div>
       ) : null}
 
+      {showContext ? (
+        <RightDrawer heading="Context" onClose={() => setShowContext(false)}>
+          <section aria-label="Where you are">
+            <h3 style={sectionHeadStyle}>Where you are</h3>
+            <dl className="kv-list kv-list-stacked" style={{ margin: 0 }}>
+              <dt>Page</dt><dd>{titleForRoute(route)}</dd>
+              <dt>Section</dt><dd>{currentSection}</dd>
+              <dt>Workspace</dt><dd>{currentWorkspace?.label ?? "—"}</dd>
+              <dt>Route</dt>
+              <dd style={{ fontFamily: "var(--font-mono)", fontSize: 12, overflowWrap: "anywhere" }}>
+                {route}
+              </dd>
+              <dt>Layout</dt>
+              <dd>{patternForRoute(route)} · {mode}</dd>
+            </dl>
+          </section>
+
+          <section aria-label="Session">
+            <h3 style={sectionHeadStyle}>Session</h3>
+            <dl className="kv-list kv-list-stacked" style={{ margin: 0 }}>
+              <dt>Signed in as</dt>
+              <dd>{session.displayName} ({session.username})</dd>
+              <dt>Roles</dt>
+              <dd>{session.roles.length > 0 ? session.roles.join(", ") : "None assigned"}</dd>
+              <dt>Mode</dt>
+              <dd>{session.preview ? "Design preview — not authentication" : "Authenticated session"}</dd>
+              <dt>Permissions</dt>
+              <dd>
+                {session.preview
+                  ? "Preview shows every section"
+                  : `${session.permissions.length} granted to this session`}
+              </dd>
+              <dt>MFA</dt>
+              <dd>
+                {session.mfaSetupRequired
+                  ? mfaEnrolled ? "Enrolled" : "Setup required for your role"
+                  : "Not flagged as required at sign-in"}
+              </dd>
+            </dl>
+          </section>
+
+          <section aria-label="Appearance">
+            <h3 style={sectionHeadStyle}>Appearance</h3>
+            <div className="field">
+              <label className="field-label" htmlFor="theme-select-context">Theme</label>
+              <select
+                id="theme-select-context"
+                className="field-input"
+                value={theme}
+                onChange={(e) => onThemeChange(e.target.value as Theme)}
+              >
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="system">System</option>
+              </select>
+              <p className="field-hint">Currently showing the {resolvedTheme} theme.</p>
+            </div>
+            <div className="field">
+              <span className="field-label" id="density-label-context">Density</span>
+              <div role="group" aria-labelledby="density-label-context" style={{ display: "flex", gap: 6 }}>
+                {(["comfortable", "compact"] as Density[]).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={density === option}
+                    onClick={() => setDensity(option)}
+                    style={{
+                      flex: 1, minHeight: 36, padding: "6px 10px",
+                      borderRadius: "var(--radius-sm)", cursor: "pointer",
+                      border: `1px solid ${density === option ? "var(--highlight-border)" : "var(--surface-border)"}`,
+                      background: density === option ? "var(--highlight-soft)" : "var(--surface)",
+                      color: "var(--ink)", fontWeight: density === option ? 650 : 500,
+                      textTransform: "capitalize",
+                    }}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <Button variant="ghost" onClick={toggleCollapsed}>
+              {collapsed ? "Expand navigation" : "Collapse navigation"}
+            </Button>
+          </section>
+
+          <section aria-label="Quick links">
+            <h3 style={sectionHeadStyle}>
+              Quick links{currentSection !== "Molecule" ? ` — ${currentSection}` : ""}
+            </h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              {(NAV_SECTIONS.find((section) => section.title === currentSection)?.items
+                .filter((item) => canAccess(item.permission)) ?? [])
+                .map((item) => (
+                  <button
+                    key={item.path}
+                    type="button"
+                    aria-current={routePath === item.path ? "page" : undefined}
+                    onClick={() => { setShowContext(false); navigate(item.path); }}
+                    style={{
+                      display: "flex", alignItems: "center", gap: 10,
+                      minHeight: 36, padding: "6px 10px", textAlign: "left",
+                      borderRadius: "var(--radius-sm)", cursor: "pointer",
+                      border: `1px solid ${routePath === item.path ? "var(--highlight-border)" : "transparent"}`,
+                      background: routePath === item.path ? "var(--highlight-soft)" : "transparent",
+                      color: "var(--ink)",
+                      fontWeight: routePath === item.path ? 650 : 500,
+                    }}
+                  >
+                    <Icon name={item.icon} size={16} />
+                    <span style={{ flex: 1 }}>{item.label}</span>
+                    {routePath === item.path ? <Badge tone="info">Here</Badge> : null}
+                  </button>
+                ))}
+              <button
+                type="button"
+                onClick={openNotifications}
+                style={{
+                  display: "flex", alignItems: "center", gap: 10,
+                  minHeight: 36, padding: "6px 10px", textAlign: "left",
+                  borderRadius: "var(--radius-sm)", cursor: "pointer",
+                  border: "1px solid transparent", background: "transparent",
+                  color: "var(--ink)",
+                }}
+              >
+                <Icon name="alert" size={16} />
+                <span style={{ flex: 1 }}>Notifications</span>
+                {noticeCount !== null && noticeCount > 0 ? (
+                  <Badge tone="warning">{noticeCount}</Badge>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setShowContext(false); navigate("/app/help"); }}
+                style={{
+                  display: "flex", alignItems: "center", gap: 10,
+                  minHeight: 36, padding: "6px 10px", textAlign: "left",
+                  borderRadius: "var(--radius-sm)", cursor: "pointer",
+                  border: "1px solid transparent", background: "transparent",
+                  color: "var(--ink)",
+                }}
+              >
+                <Icon name="keyboard" size={16} />
+                <span style={{ flex: 1 }}>Help &amp; Shortcuts</span>
+              </button>
+            </div>
+          </section>
+        </RightDrawer>
+      ) : null}
+
       {showNotifications ? (
-        <Dialog
-          title="Notifications"
-          onClose={() => setShowNotifications(false)}
-          actions={
-            <Button onClick={() => setShowNotifications(false)}>Close</Button>
-          }
-        >
-          <EmptyState
-            title="No new notifications"
-            description="There are no new notifications. Notifications will appear here when the local backend records events."
-          />
-        </Dialog>
+        <RightDrawer heading="Notifications" onClose={() => setShowNotifications(false)}>
+          <p style={{ margin: 0, color: "var(--ink-muted)", fontSize: "var(--font-size-sm)", lineHeight: 1.5 }}>
+            Pending approvals, unacknowledged security events
+            {mfaNotice ? ", and your MFA setup" : ""} — read live from
+            the local backend, never cached counts.
+            {session.preview ? " Design preview loads no engine records." : ""}
+          </p>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {(
+              [
+                ["all", "All"],
+                ["approval", "Approvals"],
+                ["security", "Security"],
+                ...(mfaNotice ? [["mfa", "Session"] as const] : []),
+              ] as ["all" | Notice["kind"], string][]
+            ).map(([value, label]) => {
+              const count = allNotices === null
+                ? null
+                : value === "all"
+                  ? allNotices.length
+                  : allNotices.filter((notice) => notice.kind === value).length;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={noticeFilter === value}
+                  onClick={() => setNoticeFilter(value)}
+                  style={{
+                    minHeight: 32, padding: "5px 11px", borderRadius: 999,
+                    cursor: "pointer", fontSize: "var(--font-size-sm)",
+                    border: `1px solid ${noticeFilter === value ? "var(--highlight-border)" : "var(--surface-border)"}`,
+                    background: noticeFilter === value ? "var(--highlight-soft)" : "var(--surface)",
+                    color: "var(--ink)", fontWeight: noticeFilter === value ? 650 : 500,
+                  }}
+                >
+                  {label}{count === null ? "" : ` (${count})`}
+                </button>
+              );
+            })}
+            <span style={{ flex: 1 }} />
+            <Button variant="ghost" onClick={() => void loadNotices()} disabled={noticesLoading}>
+              {noticesLoading ? "Refreshing…" : "Refresh"}
+            </Button>
+          </div>
+
+          {noticeErrors.map((error) => (
+            <p
+              key={error}
+              role="alert"
+              style={{
+                margin: 0, padding: "8px 10px", lineHeight: 1.5,
+                fontSize: "var(--font-size-sm)",
+                border: "1px dashed var(--rule-strong)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--surface-2)", color: "var(--ink-muted)",
+              }}
+            >
+              {error}
+            </p>
+          ))}
+
+          {allNotices === null ? (
+            <p role="status" style={{ margin: 0, color: "var(--ink-muted)" }}>
+              Loading notifications…
+            </p>
+          ) : allNotices.filter(
+              (notice) => noticeFilter === "all" || notice.kind === noticeFilter,
+            ).length === 0 ? (
+            <EmptyState
+              title={noticeErrors.length > 0 ? "Nothing from the sources that could be read" : "Nothing needs your attention"}
+              description={
+                noticeErrors.length > 0
+                  ? "Some sources above could not be read, so this is not a claim that everything is clear."
+                  : "No pending approvals and no unacknowledged security events right now."
+              }
+            />
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {allNotices
+                .filter((notice) => noticeFilter === "all" || notice.kind === noticeFilter)
+                .map((notice) => (
+                  <button
+                    key={notice.id}
+                    type="button"
+                    onClick={() => { setShowNotifications(false); navigate(notice.path); }}
+                    style={{
+                      display: "block", width: "100%", textAlign: "left",
+                      padding: "10px 12px", cursor: "pointer",
+                      borderRadius: "var(--radius-md)",
+                      border: "1px solid var(--surface-border)",
+                      borderLeft: `3px solid var(--${notice.tone === "danger" ? "danger" : notice.tone === "warning" ? "warning" : "link"})`,
+                      background: "var(--surface)", color: "var(--ink)",
+                    }}
+                  >
+                    <span style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                      <span style={{ flex: 1, fontWeight: 650, overflowWrap: "anywhere" }}>
+                        {notice.heading}
+                      </span>
+                      <Badge tone={notice.tone}>
+                        {notice.kind === "approval" ? "Approval" : notice.kind === "security" ? "Security" : "Session"}
+                      </Badge>
+                    </span>
+                    {notice.detail ? (
+                      <span style={{ display: "block", marginTop: 4, color: "var(--ink-muted)", lineHeight: 1.5, overflowWrap: "anywhere" }}>
+                        {notice.detail}
+                      </span>
+                    ) : null}
+                    <span style={{ display: "block", marginTop: 6, color: "var(--ink-faint)", fontSize: "var(--font-size-sm)" }}>
+                      {notice.meta}{notice.when ? ` · ${notice.when}` : ""}
+                    </span>
+                  </button>
+                ))}
+            </div>
+          )}
+
+          {noticesLoadedAt ? (
+            <p style={{ margin: 0, color: "var(--ink-faint)", fontSize: "var(--font-size-sm)" }}>
+              Last checked {noticesLoadedAt.toLocaleTimeString()}. Opening an
+              item goes to the page that owns it — decisions and
+              acknowledgements happen there.
+            </p>
+          ) : null}
+        </RightDrawer>
       ) : null}
 
       {showAccount ? (
@@ -910,8 +1538,8 @@ export function Shell({
                 <option value="system">System</option>
               </select>
               <p className="field-hint">
-                The theme control also lives in the top bar on wider
-                screens; at narrow widths it is here.
+                The theme control also lives in the context panel
+                (top bar, layers icon).
               </p>
             </div>
             <div className="field">
@@ -928,13 +1556,13 @@ export function Shell({
                 <option value="compact">Compact</option>
               </select>
               <p className="field-hint">
-                Compact tightens controls and rows. The top bar and the
-                command palette ({isMac ? "Cmd" : "Ctrl"}+K) toggle it too.
+                Compact tightens controls and rows. The context panel
+                and the command palette ({isMac ? "Cmd" : "Ctrl"}+K) toggle it too.
               </p>
             </div>
             <Button variant="ghost" onClick={() => {
               setShowAccount(false);
-              setShowNotifications(true);
+              openNotifications();
             }}>
               View notifications
             </Button>

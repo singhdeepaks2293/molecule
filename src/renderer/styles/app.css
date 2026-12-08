@@ -91,10 +91,10 @@ select {
     box-shadow var(--duration-fast) var(--ease-out);
 }
 :root[data-theme="light"] select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234B5563' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2342576E' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 :root[data-theme="dark"] select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23B6BFCA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23B7C9DA' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 select:hover:not(:disabled) {
   border-color: var(--input-border-hover);
@@ -406,4 +406,132 @@ textarea:focus {
 input:disabled, textarea:disabled, select:disabled {
   background: var(--surface-2);
   color: var(--ink-muted);
+}
+
+/* ==================================================================
+   Premium elevation (2026-12-08) — base surfaces. Navy/cyan tokens
+   live in tokens.css; this layer themes the parts nobody drew:
+   ground glow, heading hierarchy, bare controls, code, scrollbars,
+   focus, loading, forced colours and reduced motion. app.css is
+   imported after components.css, so nothing here re-decides a
+   component rule except bare-element surfaces.
+   ================================================================== */
+
+body {
+  background: var(--sheet-glow), var(--sheet);
+  background-attachment: fixed;
+  font-size: var(--font-size-base);
+  line-height: 1.55;
+  letter-spacing: -0.003em;
+}
+.workspace { background: var(--sheet-glow), transparent; }
+
+/* Heading hierarchy: obvious scale + weight steps, tight tracking
+   on titles only, more space above than below. */
+h1 { font-size: var(--font-size-2xl); font-weight: 750; letter-spacing: var(--tracking-tight); line-height: 1.15; }
+h2 { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.3; }
+h3 { font-size: 15px; font-weight: 700; letter-spacing: -0.005em; line-height: 1.35; }
+h4 { font-size: var(--font-size-base); font-weight: 700; }
+
+a { font-weight: 550; }
+a:hover { color: var(--primary-hover); text-decoration-thickness: 1.5px; }
+
+/* Bare controls (Studio inspector, settings, dialogs render plain
+   input/select/textarea): same radius-10 framed treatment as
+   .field-input, both themes, placeholder AA via --ink-faint. */
+select,
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+textarea {
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 2px rgba(10, 38, 71, 0.05);
+}
+select:hover:not(:disabled),
+input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled),
+textarea:hover:not(:disabled) {
+  border-color: var(--input-border-hover);
+}
+select:focus,
+input:not([type="checkbox"]):not([type="radio"]):focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--highlight);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+input::placeholder, textarea::placeholder {
+  color: var(--ink-faint);
+  opacity: 1;
+}
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-cyan); }
+input[type="range"] { accent-color: var(--accent-cyan); }
+
+/* Code frames at radius 12; inline code stays quiet. */
+code { border-radius: 6px; border-color: var(--rule); }
+pre {
+  border-radius: var(--radius-frame);
+  border-color: var(--frame-border);
+  box-shadow: var(--shadow-frame);
+}
+
+/* Focus: 2px ring plus soft halo, radius follows the control.
+   On the rail/login plane the ring stays white (see above). */
+:focus-visible:not(.command-palette-input) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 4px var(--focus-halo);
+}
+.sidebar :focus-visible, .login-left :focus-visible {
+  outline-color: var(--rail-focus);
+  box-shadow: 0 0 0 4px rgba(103, 232, 249, 0.35);
+}
+.skip-link {
+  background: var(--primary-gradient);
+  border-radius: 0 0 var(--radius-control) 0;
+  box-shadow: var(--shadow-primary);
+}
+
+/* Scrollbars: navy thumb, cyan-leaning hover, both themes. */
+::-webkit-scrollbar-thumb { border-radius: var(--radius-pill); }
+.sidebar, .login-left { scrollbar-color: var(--rail-3) transparent; }
+
+/* Loading vocabulary in the accent. */
+.spinner {
+  border-color: var(--highlight-soft);
+  border-top-color: var(--accent-cyan);
+}
+.skeleton {
+  border-radius: var(--radius-frame);
+  border-color: var(--frame-border);
+  background: var(--surface-gradient);
+  box-shadow: var(--shadow-frame);
+}
+.skeleton-line { border-radius: var(--radius-pill); background: var(--surface-2); }
+
+/* Narrow rail: active capsule stays centred, marker hidden as before. */
+.shell[data-narrow="true"] .nav-item { padding: 8px 0; }
+
+/* Forced colours: pills/frames/focus remain legible when the OS
+   palette overrides ours; gradients are dropped by the OS. */
+@media (forced-colors: active) {
+  .nav-item[data-active="true"], .tab[data-active="true"],
+  .command-palette, .login-card, .page-header, .detail-header,
+  .readings, .search-result, .state-block {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+  .sidebar :focus-visible, .login-left :focus-visible {
+    outline: 2px solid Highlight;
+    box-shadow: none;
+  }
+}
+
+/* Reduced motion: no lift, no entrance travel, no blur animation;
+   spinners keep their slow rotation from the block above. */
+@media (prefers-reduced-motion: reduce) {
+  button:hover:not(:disabled), .search-result:hover { transform: none; }
+  .dialog-overlay, .command-palette-overlay {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  html { scroll-behavior: auto; }
 }

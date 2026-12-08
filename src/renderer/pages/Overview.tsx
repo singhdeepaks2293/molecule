@@ -13,8 +13,32 @@ import type {
   UserSummary,
 } from "../../shared/ipc";
 
+/*
+ * Premium dashboard markup (CSS lives in the parallel stylesheet pass;
+ * no styles are defined here). New class hooks introduced by this file:
+ *   .overview-dashboard            page root
+ *   .overview-backend-alert(+ -copy, -actions)
+ *   .readings-grid .readings-meta .readings-source .readings-read-at
+ *   .readings-group .readings-group-title .readings-group-grid
+ *   .readings-cell .readings-cell-main
+ *   .readings-cell--ok|--attention|--danger|--unavailable|--neutral
+ *     (mirrored in data-state on the same element)
+ *   .overview-exceptions .exceptions-head .exceptions-title
+ *   .exceptions-count .exception-list .exception-item
+ *   .exception-item--danger|--warning|--unavailable|--ok
+ *   .exception-mark .exception-body .exception-title .exception-detail
+ *   .overview-panel--activity|--health|--alerts|--audit
+ *   .timeline-item .timeline-item--<result|severity> .timeline-body
+ *   .health-row--<service-state> (mirrored in data-state)
+ * Existing classes (.readings*, .overview-grid, .timeline, .health-*)
+ * are kept on the same elements so the current stylesheet still applies.
+ */
+
 interface OverviewData {
   backendAvailable: boolean;
+  /** When this read completed (client clock) — shown as "Read …",
+   *  never presented as engine freshness. */
+  loadedAt: string;
   users: UserSummary[];
   sessions: SessionInfo[];
   health: HealthEntry[];
@@ -61,20 +85,29 @@ function formatTimestamp(timestamp: string): string {
  * Replaces the hero-metric stat cards — one thing at a time, a ruled
  * ledger of readings, no oversized numbers competing for attention.
  */
+type ReadingState = "ok" | "attention" | "danger" | "unavailable" | "neutral";
+
 function ReadingRow({
   label,
   value,
   sub,
   status,
+  state = "neutral",
 }: {
   label: string;
   value: ReactNode;
   sub: string;
   status?: ReactNode;
+  /** Derived only from the value actually returned; an unread section
+   *  is "unavailable", never ok/attention by implication. */
+  state?: ReadingState;
 }) {
   return (
-    <div className="readings-row">
-      <div>
+    <div
+      className={`readings-row readings-cell readings-cell--${state}`}
+      data-state={state}
+    >
+      <div className="readings-cell-main">
         <p className="readings-label">{label}</p>
         <p className="readings-sub">{sub}</p>
       </div>
@@ -199,6 +232,7 @@ export function OverviewPage() {
     };
     setData({
       backendAvailable: statusRes.data.backendAvailable,
+      loadedAt: new Date().toISOString(),
       users: take("users", usersRes, []),
       sessions: take("sessions", sessionsRes, []),
       health: take("health", healthRes, []),
@@ -250,7 +284,7 @@ export function OverviewPage() {
     );
   }
 
-  const { backendAvailable, users, sessions, health, audit, approvals, securityEvents, failedSections, permissionDeniedSections } = data;
+  const { backendAvailable, loadedAt, users, sessions, health, audit, approvals, securityEvents, failedSections, permissionDeniedSections } = data;
   const unavailable = <Badge tone="muted">Unavailable</Badge>;
   const noBackend = "No backend connected";
   const noPermission = "Unavailable — missing permission";
@@ -280,8 +314,121 @@ export function OverviewPage() {
   const tacacs = findHealth(health, "tacacs");
   const radius = findHealth(health, "radius");
 
+  const serviceState = (entry: HealthEntry | undefined): ReadingState =>
+    !entry
+      ? "unavailable"
+      : entry.state === "running"
+        ? "ok"
+        : entry.state === "degraded"
+          ? "attention"
+          : entry.state === "stopped" || entry.state === "unavailable"
+            ? "danger"
+            : "neutral";
+  const serviceSub = (entry: HealthEntry | undefined): string =>
+    entry
+      ? entry.detail
+      : sectionUnavailable("health")
+        ? sectionSub("health", "")
+        : "Not reported by the local backend";
+
+  /**
+   * Exceptions: only what this read actually returned. An unread
+   * section is itself an exception (unavailable / missing permission),
+   * so a quiet list can never be mistaken for "all healthy" when data
+   * was refused. No thresholds are invented beyond "> 0 reported".
+   */
+  type ExceptionTone = "danger" | "warning" | "unavailable" | "ok";
+  const exceptions: {
+    id: string;
+    tone: ExceptionTone;
+    title: string;
+    detail: string;
+  }[] = [];
+  if (!backendAvailable) {
+    exceptions.push({
+      id: "backend",
+      tone: "unavailable",
+      title: "Backend unavailable",
+      detail:
+        "The Rust AAA engine did not answer, so no reading below can be trusted as current. Restart the engine, then refresh.",
+    });
+  } else {
+    for (const name of failedSections) {
+      const label = name.charAt(0).toUpperCase() + name.slice(1);
+      exceptions.push({
+        id: `section-${name}`,
+        tone: "unavailable",
+        title: permissionDeniedSections.includes(name)
+          ? `${label} unavailable — missing permission`
+          : `${label} unavailable`,
+        detail: permissionDeniedSections.includes(name)
+          ? "Your session is not allowed to read this section. It is shown as unavailable, not as zero."
+          : "This section could not be read for this session. It is shown as unavailable, not as zero.",
+      });
+    }
+    if (!sectionUnavailable("approvals") && pendingApprovals > 0) {
+      exceptions.push({
+        id: "pending-approvals",
+        tone: "warning",
+        title: `${pendingApprovals} approval${pendingApprovals === 1 ? "" : "s"} awaiting a decision`,
+        detail: "Pending approvals from the local approval list.",
+      });
+    }
+    if (!sectionUnavailable("audit") && failedAttempts > 0) {
+      exceptions.push({
+        id: "failed-auth",
+        tone: "warning",
+        title: `${failedAttempts} failed authentication attempt${failedAttempts === 1 ? "" : "s"} in the audit log`,
+        detail: "Failed results recorded in the audit log returned by this read.",
+      });
+    }
+    if (!sectionUnavailable("health")) {
+      for (const entry of health) {
+        if (entry.state === "running") continue;
+        const row = HEALTH_ROWS.find((r) =>
+          entry.service.toLowerCase().includes(r.match),
+        );
+        exceptions.push({
+          id: `health-${entry.service}`,
+          tone:
+            entry.state === "degraded"
+              ? "warning"
+              : entry.state === "stopped" || entry.state === "unavailable"
+                ? "danger"
+                : "unavailable",
+          title: `${row ? row.name : entry.service} is ${entry.state}`,
+          detail: entry.detail,
+        });
+      }
+    }
+    if (!sectionUnavailable("security events")) {
+      const critical = securityEvents.filter(
+        (e) => e.severity === "critical",
+      ).length;
+      const warnings = securityEvents.filter(
+        (e) => e.severity === "warning",
+      ).length;
+      if (critical > 0) {
+        exceptions.push({
+          id: "security-critical",
+          tone: "danger",
+          title: `${critical} critical security event${critical === 1 ? "" : "s"}`,
+          detail: "Critical-severity events in the security event list.",
+        });
+      }
+      if (warnings > 0) {
+        exceptions.push({
+          id: "security-warning",
+          tone: "warning",
+          title: `${warnings} warning security event${warnings === 1 ? "" : "s"}`,
+          detail: "Warning-severity events in the security event list.",
+        });
+      }
+    }
+  }
+
   return (
-    <div>
+    <div className="overview-dashboard">
       <PageHeader
         drawingNo="MOL-OV-001"
         title="AAA Overview"
@@ -297,8 +444,8 @@ export function OverviewPage() {
       />
 
       {!backendAvailable ? (
-        <Card title="Backend unavailable">
-          <p>
+        <Card title="Backend unavailable" className="overview-backend-alert">
+          <p className="overview-backend-alert-copy">
             The Rust AAA engine is unavailable, so live overview data is
             unavailable. User, session, health and audit values below are
             shown as unavailable rather than estimated.
@@ -307,74 +454,218 @@ export function OverviewPage() {
             Safe recovery: restart the Rust AAA engine, then refresh this
             page. Nothing here can start the backend for you.
           </p>
-          <Button variant="primary" onClick={() => void load()}>
-            Refresh
-          </Button>
+          <div className="overview-backend-alert-actions">
+            <Button variant="primary" onClick={() => void load()}>
+              Refresh
+            </Button>
+          </div>
         </Card>
       ) : null}
 
-      <section className="readings" aria-label="Overview readings">
+      <section
+        className="overview-exceptions"
+        aria-label="Exceptions needing attention"
+      >
+        <div className="exceptions-head">
+          <h2 className="exceptions-title">Exceptions</h2>
+          <span className="exceptions-count">
+            {exceptions.length === 0 ? (
+              <Badge tone="ok">Clear in this read</Badge>
+            ) : (
+              <Badge
+                tone={
+                  exceptions.some((e) => e.tone === "danger")
+                    ? "danger"
+                    : exceptions.some((e) => e.tone === "warning")
+                      ? "warning"
+                      : "muted"
+                }
+              >
+                {exceptions.length} to review
+              </Badge>
+            )}
+          </span>
+        </div>
+        {exceptions.length === 0 ? (
+          <ul className="exception-list">
+            <li className="exception-item exception-item--ok" data-state="ok">
+              <span className="exception-mark" aria-hidden="true" />
+              <div className="exception-body">
+                <p className="exception-title">
+                  No exceptions in the returned data
+                </p>
+                <p className="exception-detail">
+                  No pending approvals, failed authentications, degraded
+                  services or security alerts were reported in this read.
+                </p>
+              </div>
+            </li>
+          </ul>
+        ) : (
+          <ul className="exception-list">
+            {exceptions.map((item) => (
+              <li
+                key={item.id}
+                className={`exception-item exception-item--${item.tone}`}
+                data-state={item.tone}
+              >
+                <span className="exception-mark" aria-hidden="true" />
+                <div className="exception-body">
+                  <p className="exception-title">{item.title}</p>
+                  <p className="exception-detail">{item.detail}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section
+        className="readings readings-grid"
+        aria-label="Overview readings"
+      >
         <div className="readings-head">
           <h2 className="readings-title">Readings — AAA overview</h2>
-          <span className="readings-title">Local backend</span>
+          <div className="readings-meta">
+            <span className="readings-source readings-title">
+              Local backend
+            </span>
+            <span className="readings-read-at">
+              Read {formatTimestamp(loadedAt)}
+            </span>
+          </div>
         </div>
-        <ReadingRow
-          label="Total users"
-          value={sectionUnavailable("users") ? unavailable : users.length}
-          sub={sectionSub("users", "From the local user list")}
-        />
-        <ReadingRow
-          label="Active users"
-          value={sectionUnavailable("users") ? unavailable : activeUsers}
-          sub={sectionSub("users", "From the local user list")}
-        />
-        <ReadingRow
-          label="Active sessions"
-          value={sectionUnavailable("sessions") ? unavailable : activeSessions}
-          sub={sectionSub("sessions", "From the local session list")}
-        />
-        <ReadingRow
-          label="Failed authentication attempts"
-          value={sectionUnavailable("audit") ? unavailable : failedAttempts}
-          sub={sectionSub("audit", "Failed results in the audit log")}
-        />
-        <ReadingRow
-          label="TACACS+ service status"
-          value={
-            tacacs ? (
-              <ServiceStateBadge state={tacacs.state} />
-            ) : (
-              unavailable
-            )
-          }
-          sub={tacacs ? tacacs.detail : noBackend}
-        />
-        <ReadingRow
-          label="RADIUS service status"
-          value={
-            radius ? (
-              <ServiceStateBadge state={radius.state} />
-            ) : (
-              unavailable
-            )
-          }
-          sub={radius ? radius.detail : noBackend}
-        />
-        <ReadingRow
-          label="Pending approvals"
-          value={sectionUnavailable("approvals") ? unavailable : pendingApprovals}
-          sub={sectionSub("approvals", "Approvals awaiting a decision")}
-        />
-        <ReadingRow
-          label="Recent audit events"
-          value={sectionUnavailable("audit") ? unavailable : audit.length}
-          sub={sectionSub("audit", "Events recorded in the audit log")}
-        />
+
+        <div className="readings-group">
+          <h3 className="readings-group-title">Identity &amp; sessions</h3>
+          <div className="readings-group-grid">
+            <ReadingRow
+              label="Total users"
+              value={sectionUnavailable("users") ? unavailable : users.length}
+              sub={sectionSub("users", "From the local user list")}
+              state={sectionUnavailable("users") ? "unavailable" : "neutral"}
+            />
+            <ReadingRow
+              label="Active users"
+              value={sectionUnavailable("users") ? unavailable : activeUsers}
+              sub={sectionSub(
+                "users",
+                `Of ${users.length} user${users.length === 1 ? "" : "s"} in the local list`,
+              )}
+              state={sectionUnavailable("users") ? "unavailable" : "neutral"}
+            />
+            <ReadingRow
+              label="Active sessions"
+              value={
+                sectionUnavailable("sessions") ? unavailable : activeSessions
+              }
+              sub={sectionSub(
+                "sessions",
+                `Of ${sessions.length} session${sessions.length === 1 ? "" : "s"} in the local list`,
+              )}
+              state={
+                sectionUnavailable("sessions") ? "unavailable" : "neutral"
+              }
+            />
+          </div>
+        </div>
+
+        <div className="readings-group">
+          <h3 className="readings-group-title">
+            Authentication &amp; approvals
+          </h3>
+          <div className="readings-group-grid">
+            <ReadingRow
+              label="Failed authentication attempts"
+              value={sectionUnavailable("audit") ? unavailable : failedAttempts}
+              sub={sectionSub("audit", "Failed results in the audit log")}
+              state={
+                sectionUnavailable("audit")
+                  ? "unavailable"
+                  : failedAttempts > 0
+                    ? "attention"
+                    : "ok"
+              }
+              status={
+                sectionUnavailable("audit") ? undefined : failedAttempts > 0 ? (
+                  <Badge tone="warning">Needs review</Badge>
+                ) : (
+                  <Badge tone="ok">None recorded</Badge>
+                )
+              }
+            />
+            <ReadingRow
+              label="Pending approvals"
+              value={
+                sectionUnavailable("approvals") ? unavailable : pendingApprovals
+              }
+              sub={sectionSub("approvals", "Approvals awaiting a decision")}
+              state={
+                sectionUnavailable("approvals")
+                  ? "unavailable"
+                  : pendingApprovals > 0
+                    ? "attention"
+                    : "ok"
+              }
+              status={
+                sectionUnavailable("approvals") ? undefined : pendingApprovals > 0 ? (
+                  <Badge tone="warning">Awaiting decision</Badge>
+                ) : (
+                  <Badge tone="ok">None pending</Badge>
+                )
+              }
+            />
+            <ReadingRow
+              label="Recent audit events"
+              value={sectionUnavailable("audit") ? unavailable : audit.length}
+              sub={sectionSub("audit", "Events recorded in the audit log")}
+              state={sectionUnavailable("audit") ? "unavailable" : "neutral"}
+            />
+          </div>
+        </div>
+
+        <div className="readings-group">
+          <h3 className="readings-group-title">AAA services</h3>
+          <div className="readings-group-grid">
+            <ReadingRow
+              label="TACACS+ service status"
+              value={
+                tacacs ? (
+                  <ServiceStateBadge state={tacacs.state} />
+                ) : (
+                  unavailable
+                )
+              }
+              sub={serviceSub(tacacs)}
+              state={serviceState(tacacs)}
+            />
+            <ReadingRow
+              label="RADIUS service status"
+              value={
+                radius ? (
+                  <ServiceStateBadge state={radius.state} />
+                ) : (
+                  unavailable
+                )
+              }
+              sub={serviceSub(radius)}
+              state={serviceState(radius)}
+            />
+          </div>
+        </div>
       </section>
 
       <div className="overview-grid">
-        <Card title="Authentication activity">
-          {auditRows.length === 0 ? (
+        <Card title="Authentication activity" className="overview-panel overview-panel--activity">
+          {!isDesignPreview && sectionUnavailable("audit") ? (
+            <EmptyState
+              title="Authentication activity unavailable"
+              description={sectionSub(
+                "audit",
+                "Authentication activity is not available for this session.",
+              )}
+            />
+          ) : auditRows.length === 0 ? (
             <EmptyState
               title="No authentication activity yet"
               description="No audit events have been recorded."
@@ -382,11 +673,15 @@ export function OverviewPage() {
           ) : (
             <ol className="timeline">
               {auditRows.map((event) => (
-                <li key={event.id}>
+                <li
+                  key={event.id}
+                  className={`timeline-item timeline-item--${event.result}`}
+                  data-state={event.result}
+                >
                   <span className="timeline-time">
                     {formatTimestamp(event.timestamp)}
                   </span>
-                  <span>
+                  <span className="timeline-body">
                     {event.actor} — {event.action} on {event.resource}{" "}
                     <Badge
                       tone={
@@ -406,28 +701,39 @@ export function OverviewPage() {
           )}
         </Card>
 
-        <Card title="Service health">
+        <Card title="Service health" className="overview-panel overview-panel--health">
           {HEALTH_ROWS.map((row) => {
             const entry = findHealth(health, row.match);
+            // Unread health is "unavailable", not "not configured":
+            // not-configured is only claimed when health was read and
+            // the service simply was not reported.
+            const state = entry
+              ? entry.state
+              : sectionUnavailable("health")
+                ? "unavailable"
+                : "not-configured";
             return (
-              <div key={row.name} className="health-row">
+              <div
+                key={row.name}
+                className={`health-row health-row--${state}`}
+                data-state={state}
+              >
                 <span className="health-name">{row.name}</span>
-                <ServiceStateBadge
-                  state={entry ? entry.state : "not-configured"}
-                />
-                <span className="health-detail">
-                  {entry ? entry.detail : noBackend}
-                </span>
+                <ServiceStateBadge state={state} />
+                <span className="health-detail">{serviceSub(entry)}</span>
               </div>
             );
           })}
         </Card>
 
-        <Card title="Security alerts">
+        <Card title="Security alerts" className="overview-panel overview-panel--alerts">
           {sectionUnavailable("security events") ? (
             <EmptyState
               title="Security events unavailable"
-              description="Security events are not available for this session."
+              description={sectionSub(
+                "security events",
+                "Security events are not available for this session.",
+              )}
             />
           ) : securityEvents.length === 0 ? (
             <EmptyState
@@ -440,11 +746,15 @@ export function OverviewPage() {
                 .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
                 .slice(0, 8)
                 .map((event) => (
-                  <li key={event.id}>
+                  <li
+                    key={event.id}
+                    className={`timeline-item timeline-item--${event.severity}`}
+                    data-state={event.severity}
+                  >
                     <span className="timeline-time">
                       {formatTimestamp(event.timestamp)}
                     </span>
-                    <span>
+                    <span className="timeline-body">
                       <Badge
                         tone={
                           event.severity === "critical"
@@ -464,12 +774,21 @@ export function OverviewPage() {
           )}
         </Card>
 
-        <Card title="Recent audit activity">
+        <Card title="Recent audit activity" className="overview-panel overview-panel--audit">
           {isDesignPreview ? (
             <div className="preview-banner" role="note">
               Design preview data — not real operational data
             </div>
           ) : null}
+          {!isDesignPreview && sectionUnavailable("audit") ? (
+            <EmptyState
+              title="Audit activity unavailable"
+              description={sectionSub(
+                "audit",
+                "Audit activity is not available for this session.",
+              )}
+            />
+          ) : (
           <DataTable
             columns={AUDIT_COLUMNS}
             rows={auditRows}
@@ -489,6 +808,7 @@ export function OverviewPage() {
               },
             ]}
           />
+          )}
         </Card>
       </div>
     </div>
