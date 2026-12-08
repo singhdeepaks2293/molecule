@@ -1768,7 +1768,7 @@ export interface MoleculeApi {
   listRequestActivities(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<RequestActivity[]>>;
   deleteRequest(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
   createChangeFromRequest(req: { sessionId: string; id?: string; number?: string; version: number; taskId?: string; title?: string; description?: string; changeType?: ChangeType; riskLevel?: ChangeRiskLevel }): Promise<ApiResult<Change>>;
-  listCatalogItems(req: { sessionId: string; category?: string }): Promise<ApiResult<CatalogItem[]>>;
+  listCatalogItems(req: { sessionId: string; category?: string; includeInactive?: boolean }): Promise<ApiResult<CatalogItem[]>>;
   getCatalogItem(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<CatalogItem>>;
   listCatalogCategories(req: { sessionId: string }): Promise<ApiResult<CatalogCategoryCount[]>>;
   createCatalogItem(req: { sessionId: string; id: string; name: string; description?: string; category: string; subcategory?: string; formFields?: CatalogFormField[]; approvalRequired?: boolean; policy?: Record<string, unknown>; fulfilmentType?: "manual" | "automated" | "mixed"; fulfilmentTasks?: Array<Record<string, unknown>>; expectedDurationMinutes?: number; fulfilmentGroup?: string; cost?: number; costCurrency?: string; slaPolicyId?: string; ownerGroup?: string; supportGroup?: string; visibleToRoles?: string[] }): Promise<ApiResult<CatalogItem>>;

@@ -3316,3 +3316,9 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--requests .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--requests .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--requests .itsm-fold>summary::before{transition:none}}
+
+/* #55 ITSM Service Catalog workspace: reuses the #52 .itsm--scoped
+   shell/fold/subtab selectors; only catalog-scoped additions here. */
+.itsm--scoped.itsm--catalog .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--catalog .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--catalog .itsm-fold>summary::before{transition:none}}

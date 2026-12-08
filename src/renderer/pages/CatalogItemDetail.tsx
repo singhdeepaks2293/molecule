@@ -41,6 +41,13 @@ import {
 } from "../lib/itsmStep4";
 import { step4Catalog } from "../lib/step4Api";
 import { CatalogOrderForm, goToRequest } from "../components/CatalogOrderForm";
+import {
+  CatalogSecondary,
+  CatalogStaleBanner,
+  CatalogWorkspace,
+  safeCatalogError,
+  useCatalogLoad,
+} from "./CatalogWorkspace";
 
 type ItemFormValues = {
   /** Stable item id (valid_id: lowercase letter start, [a-z0-9_-]).
@@ -330,6 +337,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
   const [orderOpen, setOrderOpen] = useState(false);
   const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const [busy, setBusy] = useState(false);
+  const loadGuard = useCatalogLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_CATALOG_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CATALOG_WRITE);
@@ -337,16 +345,21 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
 
   const load = useCallback(async () => {
     if (isNew) return;
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Catalog.get(id);
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps the last-good item labelled stale;
+      // first-load failure is unavailable, never an empty item.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setItem(res.data);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, isNew]);
 
   useEffect(() => {
@@ -367,7 +380,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
     const res = await call();
     setBusy(false);
     if (!res.ok) {
-      notify("error", res.error?.message ?? "The action could not be completed.");
+      notify("error", safeCatalogError(res.error));
       return false;
     }
     notify("success", label);
@@ -407,7 +420,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
       }
       const res = await step4Catalog.create({ id: values.id.trim(), ...payload });
       if (!res.ok) {
-        notify("error", res.error.message);
+        notify("error", safeCatalogError(res.error));
         return;
       }
       notify("success", `Catalog item ${res.data.name} created.`);
@@ -422,7 +435,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
 
   if (isNew) {
     return (
-      <div>
+      <CatalogWorkspace view="new">
         <PageHeader drawingNo="MOL-CA-002"
           title="New catalog item"
           description="Define a requestable thing: what the requester is asked, what approval it needs, and how it is fulfilled."
@@ -443,26 +456,26 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
             <ItemForm onClose={() => navigate("/app/catalog")} onSubmit={submitItem} />
           </Card>
         )}
-      </div>
+      </CatalogWorkspace>
     );
   }
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <CatalogWorkspace view="detail">
         <PageHeader drawingNo={id} title="Catalog item" description="Catalog item detail." />
         <ErrorState
           title="You don't have permission to view the catalog"
           description="Your account does not have the itsm.catalog:read permission."
           details="Missing permission: itsm.catalog:read"
         />
-      </div>
+      </CatalogWorkspace>
     );
   }
 
-  if (loading || !item) {
+  if (!item) {
     return (
-      <div>
+      <CatalogWorkspace view="detail">
         <PageHeader drawingNo={id} title="Catalog item" description="Loading catalog item…" />
         {loading ? (
           <>
@@ -476,17 +489,21 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
                 ? "You don't have permission to view the catalog"
                 : "Could not load catalog item"
             }
-            description={error?.message ?? "The catalog item could not be loaded."}
-            details={error?.message}
+            description={
+              error?.code === "PERMISSION_DENIED"
+                ? "Your account does not have the itsm.catalog:read permission."
+                : safeCatalogError(error)
+            }
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </CatalogWorkspace>
     );
   }
 
   return (
-    <div>
+    <CatalogWorkspace view="detail">
+      <CatalogStaleBanner staleSince={loadGuard.staleSince} />
       <header className="detail-header">
         <div className="detail-header-main">
           <button type="button" className="detail-back" onClick={() => navigate("/app/catalog")}>
@@ -527,7 +544,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
                 : "Not required — the approval step is skipped entirely."}
               {item.approvalPolicy?.expiryMinutes ? ` Approval expires after ${item.approvalPolicy.expiryMinutes} minutes.` : ""}
               {item.approvalPolicy?.steps?.[0]?.deciders?.roles ? ` Deciders: ${item.approvalPolicy.steps[0].deciders.roles.join(", ")}.` : ""}
-              {item.autoApproveWhen ? ` Auto-approve when: ${JSON.stringify(item.autoApproveWhen)}` : ""}
+              {item.autoApproveWhen ? " An auto-approve rule is recorded (rule not shown)." : ""}
             </dd>
           </div>
           <div>
@@ -627,7 +644,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
         </Card>
         </div>
         <aside className="detail-aside">
-        <Card className="detail-panel" title="Ownership & visibility">
+        <CatalogSecondary title="Ownership & visibility">
           <dl className="meta-list">
             <div><dt>Category</dt><dd className="mono">{item.category}{item.subcategory ? ` / ${item.subcategory}` : ""}</dd></div>
             <div><dt>Owner group</dt><dd>{item.ownerGroup ?? "—"}</dd></div>
@@ -636,7 +653,7 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
             <div><dt>Created</dt><dd>{formatDateTime(item.createdAt)} by {item.createdBy}</dd></div>
             <div><dt>Updated</dt><dd>{formatDateTime(item.updatedAt)}</dd></div>
           </dl>
-        </Card>
+        </CatalogSecondary>
         </aside>
       </div>
 
@@ -672,6 +689,6 @@ export function CatalogItemDetailPage({ id }: { id: string }) {
         }}
         onCancel={() => setConfirmDeactivate(false)}
       />
-    </div>
+    </CatalogWorkspace>
   );
 }

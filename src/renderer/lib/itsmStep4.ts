@@ -1139,6 +1139,8 @@ export function catalogFieldTypeLabel(t: CatalogFieldType): string {
       return "Hostname";
     case "secret-reference":
       return "Secret reference";
+    default:
+      return "Unknown field type";
   }
 }
 
@@ -1150,6 +1152,8 @@ export function fulfilmentTypeLabel(t: CatalogItem["fulfilmentType"]): string {
       return "Automated";
     case "mixed":
       return "Mixed";
+    default:
+      return "Unknown fulfilment";
   }
 }
 

@@ -1176,3 +1176,47 @@ test("itsm requests #54 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--requests/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm catalog #55 workspace contract", () => {
+  const shell = read("src/renderer/pages/CatalogWorkspace.tsx");
+  const list = read("src/renderer/pages/Catalog.tsx");
+  const detail = read("src/renderer/pages/CatalogItemDetail.tsx");
+  const lib = read("src/renderer/lib/itsmStep4.ts");
+  const ipc = read("src/shared/ipc.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--catalog/);
+  assert.match(shell, /molecule\.itsm\.catalog\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.catalog\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /inactive item cannot be ordered/);
+  assert.match(shell, /not an SLA and not billing/);
+  assert.match(list, /<CatalogWorkspace view="ledger">/);
+  assert.match(detail, /<CatalogWorkspace view="detail">/);
+  assert.match(detail, /<CatalogWorkspace view="new">/);
+  // Ledger honesty: inactive included (engine default is
+  // active-only), visibility scope, not a global total.
+  assert.match(list, /list\(\{ includeInactive: true \}\)/);
+  assert.match(ipc, /includeInactive\?: boolean/);
+  assert.match(list, /latest version of each item visible to your roles, inactive items included/);
+  assert.match(list, /not a global total; search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Catalog total unknown until the ledger loads/);
+  assert.match(list, /<CatalogSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown fulfilment"/);
+  assert.match(lib, /return "Unknown field type"/);
+  // Stale retention, safe errors, no raw rule JSON.
+  for (const src of [list, detail]) {
+    assert.match(src, /useCatalogLoad\(\)/);
+    assert.match(src, /CatalogStaleBanner/);
+    assert.match(src, /safeCatalogError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.doesNotMatch(detail, /JSON\.stringify\(item\.autoApproveWhen\)/);
+  assert.match(detail, /auto-approve rule is recorded \(rule not shown\)/);
+  assert.ok(detail.includes('<CatalogSecondary title="Ownership & visibility">'));
+  const tail = css.slice(css.indexOf("#55 ITSM Service Catalog"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--catalog/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

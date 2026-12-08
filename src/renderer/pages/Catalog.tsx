@@ -24,6 +24,13 @@ import {
   type CatalogItem,
 } from "../lib/itsmStep4";
 import { step4Catalog } from "../lib/step4Api";
+import {
+  CatalogSecondary,
+  CatalogStaleBanner,
+  CatalogWorkspace,
+  safeCatalogError,
+  useCatalogLoad,
+} from "./CatalogWorkspace";
 
 export function CatalogPage() {
   const [realRows, setRealRows] = useState<CatalogItem[]>([]);
@@ -32,22 +39,32 @@ export function CatalogPage() {
   const [error, setError] = useState<ApiError | null>(null);
   const [tab, setTab] = useState("browse");
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const loadGuard = useCatalogLoad();
+  const [loadedOnce, setLoadedOnce] = useState(isDesignPreview);
 
   const canRead = isDesignPreview || hasPermission(PERM_CATALOG_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CATALOG_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
-    const res = await step4Catalog.list();
+    // includeInactive: the engine list is active-only by default,
+    // which would make the Status filter and Inactive badges dead.
+    const res = await step4Catalog.list({ includeInactive: true });
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.rows);
+    setLoadedOnce(true);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -141,11 +158,15 @@ export function CatalogPage() {
 
 
   return (
-    <div>
+    <CatalogWorkspace view="ledger">
       <PageHeader drawingNo="MOL-CA-001"
         title="Service catalog"
         description="The menu of requestable things. Each item defines what the requester is asked, what approval it needs, and how it is fulfilled. Editing an item creates a new version; in-flight requests keep the version they started with."
         actions={
+          <>
+          <Button variant="secondary" loading={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -158,8 +179,17 @@ export function CatalogPage() {
           >
             New catalog item
           </Button>
+          </>
         }
       />
+      <CatalogStaleBanner staleSince={loadGuard.staleSince} />
+      <CatalogSecondary title="Ledger scope — latest version visible to your roles">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loadedOnce
+            ? `${rows.length} catalog item${rows.length === 1 ? "" : "s"} loaded — the latest version of each item visible to your roles, inactive items included. Items not visible to your roles are neither shown nor counted, so this is not a global total; search, filters and sorting cover loaded rows only.`
+            : "Catalog total unknown until the ledger loads."}
+        </p>
+      </CatalogSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -182,7 +212,7 @@ export function CatalogPage() {
             details="Missing permission: itsm.catalog:read"
           />
         </div>
-      ) : loading ? (
+      ) : loading && !loadedOnce ? (
         <div style={{ marginTop: 20 }}>
           <LoadingState label="Loading catalog…" />
           <Skeleton lines={4} label="Loading catalog" />
@@ -195,8 +225,11 @@ export function CatalogPage() {
                 ? "You don't have permission to view the catalog"
                 : "Could not load catalog"
             }
-            description={error.message}
-            details={error.message}
+            description={
+              error.code === "PERMISSION_DENIED"
+                ? "Your account does not have the itsm.catalog:read permission."
+                : safeCatalogError(error)
+            }
             onRetry={() => void load()}
           />
         </div>
@@ -285,6 +318,6 @@ export function CatalogPage() {
           )}
         </div>
       )}
-    </div>
+    </CatalogWorkspace>
   );
 }
