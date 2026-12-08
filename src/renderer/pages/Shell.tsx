@@ -851,6 +851,16 @@ export function Shell({
               <span className="sidebar-brand-sub">Change orchestrator</span>
             </span>
           )}
+          <button
+            type="button"
+            className="sidebar-collapse-toggle"
+            aria-label={collapsed ? "Expand navigation" : "Collapse navigation to icon rail"}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand navigation" : "Collapse navigation"}
+            onClick={toggleCollapsed}
+          >
+            <span aria-hidden="true">{collapsed ? "›" : "‹"}</span>
+          </button>
         </div>
         {/* Workspace switcher: landing-page chips, active one follows
             the current route's section. A chip whose landing needs a
@@ -970,6 +980,17 @@ export function Shell({
         </nav>
         <div className="sidebar-footer">
           {collapsed || narrow ? null : <span>Local-first · No cloud required</span>}
+          <button
+            type="button"
+            className="sidebar-collapse-toggle sidebar-collapse-toggle--footer"
+            aria-label={collapsed ? "Expand navigation" : "Collapse navigation to icon rail"}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand navigation" : "Collapse navigation"}
+            onClick={toggleCollapsed}
+          >
+            <span aria-hidden="true">{collapsed ? "›" : "‹"}</span>
+            {collapsed || narrow ? null : <span>Collapse</span>}
+          </button>
         </div>
       </aside>
 
@@ -1091,7 +1112,7 @@ export function Shell({
               className="preview-banner"
               role="alert"
               id="mfa-setup-banner"
-              style={{ marginBottom: 16 }}
+              style={{ marginBottom: mode === "immersive" ? 8 : 16 }}
             >
               Multi-factor authentication is required for your role, but
               you have not set it up yet.{" "}

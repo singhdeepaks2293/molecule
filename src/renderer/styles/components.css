@@ -1045,7 +1045,8 @@ select.field-input option {
 
 .shell {
   display: grid;
-  grid-template-columns: 248px 1fr;
+  grid-template-columns: 224px 1fr;
+  transition: grid-template-columns .22s ease;
   height: 100%;
 }
 .sidebar {
@@ -1359,10 +1360,16 @@ select.field-input option {
 
 .shell[data-mode="immersive"] .workspace {
   padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .shell[data-mode="immersive"] .workspace-inner {
   max-width: none;
   margin: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
 }
 .shell[data-collapsed="true"] {
   grid-template-columns: 64px 1fr;
@@ -3132,3 +3139,30 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .overview-backend-alert h2,.overview-backend-alert h3{background:transparent!important;box-shadow:none!important;padding:0!important}
 .exception-mark{width:28px;height:28px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:var(--warning-bg);color:var(--warning);font-weight:700;flex:none}
 .exception-item{display:flex;gap:12px;align-items:flex-start}
+
+/* Sidebar collapse toggle: visible in the rail itself (brand row +
+   footer), not only the topbar hamburger. Persisted via Shell
+   COLLAPSED_KEY; collapsed state is the 64px icon rail above. */
+.sidebar-collapse-toggle {
+  margin-left: auto;
+  flex-shrink: 0;
+  min-width: 40px;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--rail-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--rail-muted);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+.sidebar-collapse-toggle:hover { background: var(--rail-2); color: #fff; }
+.sidebar-collapse-toggle:focus-visible { outline: 2px solid var(--rail-focus); outline-offset: 2px; }
+.sidebar-collapse-toggle--footer { margin: 8px 0 0; width: 100%; }
+.shell[data-collapsed="true"] .sidebar-brand { flex-direction: column; gap: 8px; }
+.shell[data-collapsed="true"] .sidebar-collapse-toggle { margin-left: 0; }
+@media (prefers-reduced-motion: reduce) { .shell { transition: none; } }

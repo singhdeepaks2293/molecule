@@ -88,8 +88,8 @@ const emptyDraft = (): Draft => ({
 
 /* Resizable palette/inspector columns. Widths + collapsed state
  * persist locally (authoring chrome only, never sent to engine). */
-const PALETTE_DEFAULT = 280, PALETTE_MIN = 200, PALETTE_MAX = 440;
-const INSPECTOR_DEFAULT = 320, INSPECTOR_MIN = 240, INSPECTOR_MAX = 520;
+const PALETTE_DEFAULT = 240, PALETTE_MIN = 200, PALETTE_MAX = 440;
+const INSPECTOR_DEFAULT = 300, INSPECTOR_MIN = 240, INSPECTOR_MAX = 520;
 const PANES_KEY = "molecule.studio.panes.v1";
 interface PanePrefs { paletteWidth: number; inspectorWidth: number; paletteCollapsed: boolean; inspectorCollapsed: boolean; }
 function readPanePrefs(): PanePrefs {
@@ -589,7 +589,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         <aside id="studio-palette" aria-label="Builder palette" className={`studio-sidebar${paletteShown ? "" : " collapsed"}`}>
           {!paletteShown ? <button type="button" ref={paletteRailRef} className="studio-rail-btn" onClick={togglePalette} aria-expanded={false} aria-controls="studio-palette" aria-label="Expand palette" title="Expand palette"><span aria-hidden="true">›</span><span className="studio-rail-label">Palette</span></button> : null}
           <div hidden={!paletteShown}>
-          <details className="studio-fold" open><summary>Definitions</summary>
+          <details className="studio-fold"><summary>Definitions</summary>
           <select
             aria-label="Open definition"
             className="studio-select"
@@ -670,7 +670,19 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         <main className="studio-main">
           {view === "builder" ? (
             <>
-              <div className="studio-heading"><div className="studio-heading-meta"><code>{draft.id || "new-definition"}</code><span>trigger <code>{draft.triggerEventType || "—"}</code></span></div><div className="studio-heading-right">
+              <div className="studio-heading"><div className="studio-heading-meta"><code>{draft.id || "new-definition"}</code><span>trigger <code>{draft.triggerEventType || "—"}</code></span></div>              <div className="studio-tabs" role="tablist">
+                {(["visual", "steps", "definition"] as EditorTab[]).map((t) => (
+                  <button key={t} type="button" role="tab" aria-selected={tab === t}
+                    className={`studio-tab${tab === t ? " active" : ""}`}
+                    onClick={() => {
+                      setTab(t);
+                      if (t === "definition") setDefJsonText(JSON.stringify({ id: draft.id, name: draft.name, triggerEventType: draft.triggerEventType, steps: draft.steps, compensation: draft.compensation }, null, 2));
+                    }}>
+                    {t === "visual" ? "Visual" : t === "steps" ? "Steps" : "Definition"}
+                  </button>
+                ))}
+              </div>
+                  <div className="studio-heading-right">
                   <Badge tone={draft.enabled ? "ok" : "muted"}>{draft.enabled ? "Published" : "Draft"}</Badge>
                   <Button variant="ghost" disabled={!canManage || busy} onClick={() => void save(false)}>Save version</Button>
                   <Button variant="primary" disabled={!canManage || busy} onClick={() => void save(true)}>Publish</Button>
@@ -683,26 +695,17 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                   <Button variant="ghost" onClick={() => navigate("/app/studio/approvals")}>Open approvals</Button>
                 </div>
               ))}
-              <div className="studio-tabs" role="tablist">
-                {(["visual", "steps", "definition"] as EditorTab[]).map((t) => (
-                  <button key={t} type="button" role="tab" aria-selected={tab === t}
-                    className={`studio-tab${tab === t ? " active" : ""}`}
-                    onClick={() => {
-                      setTab(t);
-                      if (t === "definition") setDefJsonText(JSON.stringify({ id: draft.id, name: draft.name, triggerEventType: draft.triggerEventType, steps: draft.steps, compensation: draft.compensation }, null, 2));
-                    }}>
-                    {t === "visual" ? "Visual builder" : t === "steps" ? "Step builder" : "Definition"}
-                  </button>
-                ))}
-              </div>
               {issues.length > 0 ? (
-                <ul className="studio-issues">
-                  {issues.map((i, k) => (
-                    <li key={k} className={i.level}>
-                      {i.stepKey ? <button type="button" className="link-button" onClick={() => setSelectedKey(i.stepKey!)}>{i.message}</button> : i.message}
-                    </li>
-                  ))}
-                </ul>
+                <details className="studio-issues">
+                  <summary>{errors.length} error{errors.length === 1 ? "" : "s"} · {issues.length - errors.length} warning{issues.length - errors.length === 1 ? "" : "s"} — validation issues</summary>
+                  <ul>
+                    {issues.map((i, k) => (
+                      <li key={k} className={i.level}>
+                        {i.stepKey ? <button type="button" className="link-button" onClick={() => setSelectedKey(i.stepKey!)}>{i.message}</button> : i.message}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
               ) : null}
 
               {tab === "visual" ? (
@@ -715,7 +718,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                     <span>{Math.round(zoom * 100)}%</span>
                     <Button variant="ghost" onClick={() => setZoom((z) => Math.min(1.6, z + 0.1))} aria-label="Zoom in">+</Button>
                   </div>
-                  <div className="studio-graph" style={{ height: graphHeight }}>
+                  <div className="studio-graph" style={{ minHeight: graphHeight }}>
                     <div style={{ transform: `scale(${zoom})`, transformOrigin: "0 0", width: graphWidth, height: graphHeight, position: "relative" }}>
                       <svg className="studio-edges" width={graphWidth} height={graphHeight}>
                         {graphEdges.map((e) => (

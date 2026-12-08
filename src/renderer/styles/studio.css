@@ -2831,6 +2831,32 @@ hardcoded stroke was near-invisible in dark mode. background-color
   .studio--builder .studio-minimap{display:none}
 }
 
+/* #38 canvas-max: canvas owns the page. Builder fills the immersive
+   workspace height (no fixed 100vh-120px frame), heading+tabs share
+   one compact row, issues collapse to a one-line summary, and the
+   graph flexes to all remaining height instead of a fixed 360px. */
+.studio--builder{height:100%;min-height:0}
+.studio--builder .studio-topbar{min-height:44px;padding:2px 12px}
+.studio--builder .studio-main{padding:8px 10px;overflow:hidden}
+.studio--builder .studio-heading{flex-wrap:nowrap;padding:0 0 6px;gap:8px;overflow-x:auto;scrollbar-width:thin}
+.studio--builder .studio-heading-meta{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--builder .studio-heading-right{flex:none}
+.studio--builder .studio-tabs{margin:0}
+.studio--builder .studio-tab{padding:4px 12px;min-height:32px}
+.studio--builder .studio-issues{margin:0 0 6px;padding:0 12px}
+.studio--builder .studio-issues>summary{min-height:32px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:600;list-style:none;border-radius:8px}
+.studio--builder .studio-issues>summary::-webkit-details-marker{display:none}
+.studio--builder .studio-issues>summary::before{content:"›";display:inline-block;margin-right:8px;transition:transform .15s}
+.studio--builder .studio-issues[open]>summary::before{transform:rotate(90deg)}
+.studio--builder .studio-issues>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+.studio--builder .studio-issues ul{margin:2px 0 8px;padding-left:18px}
+.studio--builder .studio-canvas-wrap{flex:1 1 0;min-height:0}
+.studio--builder .studio-graph{flex:1 1 0;min-height:0;overflow:auto}
+.studio--builder .studio-step-view,.studio--builder .studio-definition{flex:1 1 0;min-height:0;overflow-y:auto}
+.studio--builder .studio-statusbar{min-height:24px;padding:2px 12px}
+@media (max-width:1100px){.studio--builder{height:100%}.studio--builder .studio-canvas-wrap{min-height:0}.studio--builder .studio-graph{min-height:0}}
+@media (prefers-reduced-motion:reduce){.studio--builder .studio-issues>summary::before{transition:none}}
+
 /* #39 Studio Home: macOS-clean, focus-first. ALL rules scoped
    under .studio--home (only the Home view carries it) so Library/
    Versions/Triggers/Templates/Catalogue keep their chrome. */

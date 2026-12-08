@@ -138,6 +138,34 @@ test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", 
   assert.match(tail, /\.studio-sidebar:not\(\.collapsed\)[^{]*\{position:absolute/);
 });
 
+test("builder canvas-max + collapsible shell nav", () => {
+  const page = read("src/renderer/pages/AutomationStudio.tsx");
+  const shell = read("src/renderer/pages/Shell.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const components = read("src/renderer/styles/components.css");
+  // Canvas fills the immersive workspace; no fixed-height frame/graph.
+  assert.match(studio, /\.studio--builder\{height:100%;min-height:0\}/);
+  assert.match(studio, /\.studio--builder \.studio-canvas-wrap\{flex:1 1 0;min-height:0\}/);
+  assert.match(studio, /\.studio--builder \.studio-graph\{flex:1 1 0;min-height:0/);
+  assert.match(page, /className="studio-graph" style=\{\{ minHeight: graphHeight \}\}/);
+  assert.doesNotMatch(page, /className="studio-graph" style=\{\{ height: graphHeight \}\}/);
+  // Heading + tabs one row; issues one-line collapsible summary.
+  assert.ok(page.indexOf('className="studio-tabs"') < page.indexOf('className="studio-heading-right"'));
+  assert.match(page, /<details className="studio-issues">/);
+  assert.match(page, /validation issues<\/summary>/);
+  // Palette: Definitions fold starts collapsed, Actions open.
+  assert.match(page, /<details className="studio-fold"><summary>Definitions<\/summary>/);
+  assert.match(page, /<details className="studio-fold" open><summary>Actions<\/summary>/);
+  // Shell nav: visible persisted collapse toggle in the rail itself.
+  assert.match(shell, /className="sidebar-collapse-toggle"/);
+  assert.match(shell, /sidebar-collapse-toggle--footer/);
+  assert.match(shell, /aria-expanded=\{!collapsed\}/);
+  assert.match(shell, /localStorage\.setItem\(COLLAPSED_KEY/);
+  assert.match(components, /grid-template-columns: 224px 1fr/);
+  assert.match(components, /\.shell\[data-collapsed="true"\] \{\n  grid-template-columns: 64px 1fr;/);
+  assert.match(components, /\.shell\[data-mode="immersive"\] \.workspace-inner \{[^}]*flex: 1 1 0;/);
+});
+
 test("studio home #39: scoped, 3 honest cards, 3 steps, folds/focus", () => {
   const views = read("src/renderer/pages/StudioViews.tsx");
   const studio = read("src/renderer/styles/studio.css");
