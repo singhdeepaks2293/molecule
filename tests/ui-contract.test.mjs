@@ -116,7 +116,7 @@ test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", 
   assert.match(page, /view === "builder" && focusMode \? " studio-focus"/);
   assert.match(studio, /\.studio--builder\.studio-focus \.studio-main\{/);
   assert.doesNotMatch(studio, /\.studio--builder \.studio-focus/);
-  const tail = studio.slice(studio.indexOf("#38 Builder 360"));
+  const tail = studio.slice(studio.indexOf("#38 Builder 360"), studio.indexOf("#39 Studio Home"));
   // Every selector in the Builder tail must open with
   // .studio--builder (or :root theme + .studio--builder). Catches
   // unscoped selectors mid-line and after commas, not just at line
@@ -136,4 +136,29 @@ test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", 
   assert.match(tail, /@media \(max-width:1100px\)\{\s*\.studio--builder\{height:/);
   assert.match(tail, /\.studio--builder \.studio-workspace\{position:relative;grid-template-columns:48px minmax\(0,1fr\) 48px/);
   assert.match(tail, /\.studio-sidebar:not\(\.collapsed\)[^{]*\{position:absolute/);
+});
+
+test("studio home #39: scoped, 3 honest cards, 3 steps, folds/focus", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  assert.match(views, /studio--home\$\{focus/);
+  // Independent sources: failures recorded per source, never zero.
+  for (const f of ["definitionsError", "instancesError", "catalogueError"]) assert.match(views, new RegExp(f));
+  assert.match(views, /defsOk \? String\(data\.definitions\.length\) : "—"/);
+  assert.match(views, /runsOk \? String\(data\.instances\.length\) : "—"/);
+  assert.doesNotMatch(views, /instances: inst\.ok \? inst\.data : \[\],\n      schemas/);
+  // Home renders despite a failed source; other views still block.
+  assert.match(views, /error && view !== "home"/);
+  // Exactly 3 checklist steps, unknown on source failure.
+  assert.match(views, /Getting started — \{doneCount\} of 3/);
+  assert.match(views, /"unknown"/);
+  // Recents 5+5, folds + reversible focus overlay.
+  assert.equal((views.match(/\.slice\(0, 5\)/g) || []).length >= 2, true);
+  assert.match(views, /const foldOpen = \(k: keyof typeof folds\) => !focus && folds\[k\]/);
+  assert.match(views, /aria-pressed=\{focus\}/);
+  // Home CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#39 Studio Home"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--home)/m);
+  assert.match(tail, /\.studio--home \.studio-home-card\[data-state="unavailable"\]/);
+  assert.match(tail, /\.studio--home \.studio-home-fold>summary\{min-height:44px/);
 });

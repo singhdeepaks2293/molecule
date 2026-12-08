@@ -35,10 +35,13 @@ export type StudioCompanionView =
 
 interface StudioData {
   definitions: WorkflowDefinition[];
+  definitionsError: string | null;
   catalogue: WorkflowCatalog | null;
   catalogueError: string | null;
   instances: WorkflowInstance[];
+  instancesError: string | null;
   schemas: EventSchemaEntry[];
+  schemasError: string | null;
 }
 
 const builderLink = (params: Record<string, string>) =>
@@ -51,24 +54,30 @@ function useStudioData(canRead: boolean) {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    // Each source settles independently (#39): one failing RPC must
+    // not blank the page or masquerade as an empty/zero result.
+    const settle = async <T,>(fn: () => Promise<{ ok: true; data: T } | { ok: false; error: { message: string } }>) => {
+      try { return await fn(); }
+      catch (e) { return { ok: false as const, error: { message: e instanceof Error ? e.message : "unavailable" } }; }
+    };
     const [defs, cat, inst, schemas] = await Promise.all([
-      getApi().listWorkflowDefinitions(),
-      getApi().getWorkflowCatalog(),
-      getApi().listWorkflowInstances({ limit: 100 }),
-      getApi().listEventSchemas().catch(() => null),
+      settle(() => getApi().listWorkflowDefinitions()),
+      settle(() => getApi().getWorkflowCatalog()),
+      settle(() => getApi().listWorkflowInstances({ limit: 100 })),
+      settle(() => getApi().listEventSchemas()),
     ]);
     setLoading(false);
-    if (!defs.ok) {
-      setError(defs.error.message);
-      return;
-    }
     setData({
-      definitions: defs.data,
+      definitions: defs.ok ? defs.data : [],
+      definitionsError: defs.ok ? null : defs.error.message,
       catalogue: cat.ok ? cat.data : null,
       catalogueError: cat.ok ? null : cat.error.message,
       instances: inst.ok ? inst.data : [],
-      schemas: schemas && schemas.ok ? schemas.data : [],
+      instancesError: inst.ok ? null : inst.error.message,
+      schemas: schemas.ok ? schemas.data : [],
+      schemasError: schemas.ok ? null : schemas.error.message,
     });
+    if (!defs.ok) setError(defs.error.message);
   }, []);
   useEffect(() => {
     if (canRead) void load();
@@ -90,7 +99,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     );
   }
   if (loading) return <LoadingState label="Loading Automation Studio…" />;
-  if (error || !data) {
+  if (!data || (error && view !== "home")) {
     return (
       <ErrorState
         title="Could not load Automation Studio"
@@ -101,7 +110,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
   }
   switch (view) {
     case "home":
-      return <StudioHome data={data} />;
+      return <StudioHome data={data} reload={load} />;
     case "library":
       return <StudioLibrary data={data} canManage={canManage} reload={load} setData={setData} />;
     case "versions":
@@ -117,171 +126,170 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
 
 /* ---------------- Home + onboarding checklist ---------------- */
 
-function StudioHome({ data }: { data: StudioData }) {
+function StudioHome({ data, reload }: { data: StudioData; reload: () => Promise<void> }) {
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-home-focus") === "1"; } catch { return false; }
+  });
+  const [folds, setFolds] = useState({ steps: true, defs: true, runs: true });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-home-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus is an overlay on fold prefs (like Builder #38): entering
+  // collapses every fold, exiting restores the exact prior state.
+  const foldOpen = (k: keyof typeof folds) => !focus && folds[k];
+  const onFold = (k: keyof typeof folds) => (e: React.SyntheticEvent<HTMLDetailsElement>) => {
+    const open = e.currentTarget.open;
+    if (!focus) setFolds((prev) => ({ ...prev, [k]: open }));
+  };
+
+  const defsOk = data.definitionsError === null;
+  const runsOk = data.instancesError === null;
   const enabled = data.definitions.filter((d) => d.enabled);
   const waiting = data.instances.filter((i) => i.status === "waiting");
-  const recentRuns = [...data.instances]
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 5);
-  const recentDefs = [...data.definitions]
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 5);
+  const recentRuns = [...data.instances].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+  const recentDefs = [...data.definitions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
 
-  // Onboarding state is derived from real engine data only — a step
-  // is done when the data proves it, never from a local checkbox.
-  const checklist: Array<{ label: string; done: boolean; hint: string; path: string }> = [
+  // 3 cards, 3 independent sources. A failed source reads
+  // "Unavailable" with its error — never 0, never healthy.
+  const cards = [
     {
-      label: "Action catalogue loaded",
-      done: data.catalogue !== null,
-      hint: data.catalogue
-        ? `Catalogue v${data.catalogue.catalogueVersion} · ${data.catalogue.actions.length} actions`
-        : `Unavailable: ${data.catalogueError ?? "not loaded"}`,
-      path: "/app/studio/catalogue",
+      label: "Definitions", path: "/app/studio/library",
+      value: defsOk ? String(data.definitions.length) : "—",
+      sub: defsOk ? `${enabled.length} enabled` : `Unavailable: ${data.definitionsError}`,
+      state: defsOk ? "ok" : "unavailable",
     },
     {
-      label: "First workflow definition saved",
-      done: data.definitions.length > 0,
-      hint: data.definitions.length
-        ? `${data.definitions.length} definition(s) in the library`
+      label: "Runs (latest 100)", path: "/app/studio/runs",
+      value: runsOk ? String(data.instances.length) : "—",
+      sub: runsOk ? `${waiting.length} waiting for approval` : `Unavailable: ${data.instancesError}`,
+      state: runsOk ? (waiting.length ? "warning" : "ok") : "unavailable",
+    },
+    {
+      label: "Catalogue actions", path: "/app/studio/catalogue",
+      value: data.catalogue ? String(data.catalogue.actions.length) : "—",
+      sub: data.catalogue
+        ? `catalogue v${data.catalogue.catalogueVersion} · ${data.catalogue.triggerTypes.length} trigger types`
+        : `Unavailable: ${data.catalogueError ?? "not loaded"}`,
+      state: data.catalogue ? "ok" : "unavailable",
+    },
+  ];
+
+  // 3-step checklist from live data only; unknown when its source failed.
+  type StepState = "done" | "todo" | "unknown";
+  const checklist: Array<{ label: string; state: StepState; hint: string; path: string }> = [
+    {
+      label: "Save your first workflow",
+      state: !defsOk ? "unknown" : data.definitions.length ? "done" : "todo",
+      hint: !defsOk ? "Definitions unavailable — cannot tell yet"
+        : data.definitions.length ? `${data.definitions.length} definition(s) in the library`
         : "Start from a template or a blank Builder draft",
       path: data.definitions.length ? "/app/studio/library" : "/app/studio/templates",
     },
     {
-      label: "A workflow published (enabled)",
-      done: enabled.length > 0,
-      hint: enabled.length
-        ? `${enabled.length} enabled — triggers can start them`
-        : "Publish = save a version and enable it in the Builder",
+      label: "Publish it (enable)",
+      state: !defsOk ? "unknown" : enabled.length ? "done" : "todo",
+      hint: !defsOk ? "Definitions unavailable — cannot tell yet"
+        : enabled.length ? `${enabled.length} enabled — triggers can start them`
+        : "Save a version, then enable it so triggers can start it",
       path: "/app/studio/library",
     },
     {
-      label: "First run started",
-      done: data.instances.length > 0,
-      hint: data.instances.length
-        ? `${data.instances.length} run(s) recorded`
+      label: "See your first run",
+      state: !runsOk ? "unknown" : data.instances.length ? "done" : "todo",
+      hint: !runsOk ? "Runs unavailable — cannot tell yet"
+        : data.instances.length ? `${data.instances.length} run(s) recorded${waiting.length ? ` · ${waiting.length} waiting on approval` : ""}`
         : "Runs start from triggers or manually in Runs",
-      path: "/app/studio/runs",
-    },
-    {
-      label: "Approvals queue clear",
-      done: waiting.length === 0,
-      hint: waiting.length
-        ? `${waiting.length} run(s) waiting for a human signal`
-        : "No runs are waiting on a human decision",
-      path: "/app/studio/approvals",
+      path: waiting.length ? "/app/studio/approvals" : "/app/studio/runs",
     },
   ];
-  const doneCount = checklist.filter((c) => c.done).length;
+  const doneCount = checklist.filter((c) => c.state === "done").length;
 
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Studio Home"
-        description="Governed network automation: versioned workflows, human approvals, and a catalogue the engine owns. Simulation is local; execution is always the engine's."
-        actions={
-          <>
-            <Button onClick={() => navigate("/app/studio")}>Open Builder</Button>
-            <Button variant="ghost" onClick={() => navigate("/app/studio/templates")}>
-              Start from a template
-            </Button>
-          </>
-        }
-      />
-      <div className="studio-stat-grid" role="list" aria-label="Studio summary">
-        {[
-          ["Definitions", data.definitions.length, `${enabled.length} enabled`],
-          ["Runs (latest 100)", data.instances.length, `${waiting.length} waiting`],
-          [
-            "Catalogue actions",
-            data.catalogue ? data.catalogue.actions.length : "—",
-            data.catalogue ? `catalogue v${data.catalogue.catalogueVersion}` : "unavailable",
-          ],
-          [
-            "Trigger types",
-            data.catalogue ? data.catalogue.triggerTypes.length : "—",
-            `${data.schemas.length} event schema(s) registered`,
-          ],
-        ].map(([label, value, sub]) => (
-          <div key={String(label)} className="studio-stat" role="listitem">
-            <span className="studio-stat-value">{value}</span>
-            <span className="studio-stat-label">{label}</span>
-            <span className="studio-sub">{sub}</span>
-          </div>
+    <div className={`studio-view studio--home${focus ? " studio--home-focus" : ""}`}>
+      <div className="studio-home-head">
+        <div className="studio-home-title">
+          <strong>Studio Home</strong>
+          <span className="studio-home-crumb">Governed workflows · approvals · engine catalogue</span>
+        </div>
+        <div className="studio-home-actions">
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio/templates")}>Templates</Button>
+          <Button onClick={() => navigate("/app/studio")}>Open Builder</Button>
+        </div>
+      </div>
+
+      <div className="studio-home-cards" role="list" aria-label="Studio summary">
+        {cards.map((c) => (
+          <button key={c.label} type="button" role="listitem" data-state={c.state}
+            className="studio-home-card" onClick={() => navigate(c.path)}>
+            <span className="studio-home-card-value">{c.value}</span>
+            <span className="studio-home-card-label">{c.label}</span>
+            <span className="studio-sub">{c.sub}</span>
+          </button>
         ))}
       </div>
-      <div className="studio-view-grid">
-        <Card title={`Getting started — ${doneCount} of ${checklist.length}`}>
-          <ol className="studio-checklist">
-            {checklist.map((item) => (
-              <li key={item.label} data-done={item.done}>
-                <span className="studio-check-mark" aria-hidden="true" />
-                <div>
-                  <button type="button" className="link-button" onClick={() => navigate(item.path)}>
-                    {item.label}
-                  </button>
-                  <p className="studio-sub">{item.hint}</p>
-                </div>
-                <Badge tone={item.done ? "ok" : "muted"}>{item.done ? "Done" : "To do"}</Badge>
-              </li>
-            ))}
-          </ol>
-          <p className="studio-sub">
-            Checklist state comes from live engine data (definitions, catalogue, runs) — it
-            cannot be ticked by hand.
-          </p>
-        </Card>
-        <Card title="Recent definitions">
-          {recentDefs.length === 0 ? (
-            <EmptyState
-              title="No definitions yet"
-              description="Save a workflow in the Builder or load a starter template — it appears here once the engine has a version."
-            />
+
+      <details className="studio-home-fold" open={foldOpen("steps")} onToggle={onFold("steps")}>
+        <summary>Getting started — {doneCount} of 3</summary>
+        <ol className="studio-checklist">
+          {checklist.map((item) => (
+            <li key={item.label} data-done={item.state === "done"} data-state={item.state}>
+              <span className="studio-check-mark" aria-hidden="true" />
+              <div>
+                <button type="button" className="link-button" onClick={() => navigate(item.path)}>{item.label}</button>
+                <p className="studio-sub">{item.hint}</p>
+              </div>
+              <Badge tone={item.state === "done" ? "ok" : item.state === "unknown" ? "warning" : "muted"}>
+                {item.state === "done" ? "Done" : item.state === "unknown" ? "Unknown" : "To do"}
+              </Badge>
+            </li>
+          ))}
+        </ol>
+        <p className="studio-sub">Derived from live engine data — it cannot be ticked by hand, and a failed source reads Unknown, never Done or To do.</p>
+      </details>
+
+      <div className="studio-home-recents">
+        <details className="studio-home-fold" open={foldOpen("defs")} onToggle={onFold("defs")}>
+          <summary>Recent definitions</summary>
+          {!defsOk ? (
+            <p className="studio-sub" role="alert">Unavailable: {data.definitionsError} — this is not an empty library.</p>
+          ) : recentDefs.length === 0 ? (
+            <EmptyState title="No definitions yet" description="Save a workflow in the Builder or load a starter template." />
           ) : (
             <ul className="studio-plain-list">
               {recentDefs.map((d) => (
                 <li key={d.id}>
-                  <button
-                    type="button"
-                    className="link-button"
-                    onClick={() => navigate(builderLink({ definition: d.id }))}
-                  >
-                    {d.name}
-                  </button>{" "}
+                  <button type="button" className="link-button" onClick={() => navigate(builderLink({ definition: d.id }))}>{d.name}</button>{" "}
                   <code>{d.id}</code> · v{d.version} ·{" "}
                   <Badge tone={d.enabled ? "ok" : "muted"}>{d.enabled ? "Enabled" : "Disabled"}</Badge>
-                  <div className="studio-sub">
-                    trigger <code>{d.triggerEventType}</code> · {formatDateTime(d.createdAt)} · {d.createdBy}
-                  </div>
+                  <div className="studio-sub">trigger <code>{d.triggerEventType}</code> · {formatDateTime(d.createdAt)} · {d.createdBy}</div>
                 </li>
               ))}
             </ul>
           )}
-        </Card>
-        <Card title="Recent runs">
-          {recentRuns.length === 0 ? (
-            <EmptyState
-              title="No runs yet"
-              description="Runs appear when a trigger matches an enabled workflow or a run is started manually."
-            />
+        </details>
+        <details className="studio-home-fold" open={foldOpen("runs")} onToggle={onFold("runs")}>
+          <summary>Recent runs</summary>
+          {!runsOk ? (
+            <p className="studio-sub" role="alert">Unavailable: {data.instancesError} — this is not “no runs”.</p>
+          ) : recentRuns.length === 0 ? (
+            <EmptyState title="No runs yet" description="Runs appear when a trigger matches an enabled workflow or a run is started manually." />
           ) : (
             <ul className="studio-plain-list">
               {recentRuns.map((i) => (
                 <li key={i.id}>
-                  <button type="button" className="link-button" onClick={() => navigate("/app/studio/runs")}>
-                    {i.definitionId} v{i.definitionVersion}
-                  </button>{" "}
-                  <Badge tone={i.status === "waiting" ? "warning" : i.status === "failed" ? "danger" : "info"}>
-                    {instanceStatusLabel(i.status)}
-                  </Badge>
-                  <div className="studio-sub">
-                    {formatDateTime(i.createdAt)} · started by {i.startedBy}
-                    {i.currentStep ? ` · at ${i.currentStep}` : ""}
-                  </div>
+                  <button type="button" className="link-button" onClick={() => navigate("/app/studio/runs")}>{i.definitionId} v{i.definitionVersion}</button>{" "}
+                  <Badge tone={i.status === "waiting" ? "warning" : i.status === "failed" ? "danger" : "info"}>{instanceStatusLabel(i.status)}</Badge>
+                  <div className="studio-sub">{formatDateTime(i.createdAt)} · started by {i.startedBy}{i.currentStep ? ` · at ${i.currentStep}` : ""}</div>
                 </li>
               ))}
             </ul>
           )}
-        </Card>
+        </details>
       </div>
     </div>
   );

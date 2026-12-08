@@ -2830,3 +2830,31 @@ hardcoded stroke was near-invisible in dark mode. background-color
   .studio--builder .studio-graph{min-height:300px}
   .studio--builder .studio-minimap{display:none}
 }
+
+/* #39 Studio Home: macOS-clean, focus-first. ALL rules scoped
+   under .studio--home (only the Home view carries it) so Library/
+   Versions/Triggers/Templates/Catalogue keep their chrome. */
+.studio--home{gap:14px;padding:16px 20px;background:var(--sheet)}
+.studio--home .studio-home-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.studio--home .studio-home-title{display:flex;align-items:baseline;gap:10px;min-width:0}
+.studio--home .studio-home-title strong{font-size:17px;letter-spacing:-.01em}
+.studio--home .studio-home-crumb{color:var(--ink-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--home .studio-home-actions{display:flex;gap:4px;margin-left:auto;align-items:center;overflow-x:auto;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--home .studio-home-actions button{min-height:40px;border-radius:999px;padding:6px 14px;flex:none;white-space:nowrap}
+.studio--home .studio-home-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.studio--home .studio-home-card{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;padding:16px;border:1px solid var(--rule);border-radius:16px;background:var(--surface);color:var(--ink);cursor:pointer;box-shadow:0 4px 16px rgba(18,35,58,.06)}
+.studio--home .studio-home-card:hover{border-color:var(--highlight-border,var(--rule-strong))}
+.studio--home .studio-home-card:focus-visible,.studio--home .studio-home-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+.studio--home .studio-home-card-value{font-size:30px;font-weight:700;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.studio--home .studio-home-card-label{font-weight:600;font-size:13px}
+.studio--home .studio-home-card[data-state="unavailable"]{border-style:dashed;box-shadow:none}
+.studio--home .studio-home-card[data-state="unavailable"] .studio-home-card-value{color:var(--ink-muted)}
+.studio--home .studio-home-fold{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:4px 16px 14px}
+.studio--home .studio-home-fold>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--home .studio-home-fold>summary::-webkit-details-marker{display:none}
+.studio--home .studio-home-fold>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--home .studio-home-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--home .studio-home-recents{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;align-items:start}
+.studio--home.studio--home-focus .studio-home-fold{padding-bottom:4px}
+@media (max-width:900px){.studio--home .studio-home-cards{grid-template-columns:1fr}.studio--home .studio-home-crumb{display:none}}
+@media (prefers-reduced-motion:reduce){.studio--home .studio-home-fold>summary::before{transition:none}}
