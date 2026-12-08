@@ -3411,3 +3411,24 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--integrations .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--integrations .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--integrations .itsm-fold>summary::before{transition:none}}
+
+/* #68 Intelligence Search workspace: scoped subtabs/folds/focus.
+   Every selector under .intelligence--scoped (root only on Search);
+   results/query/notices stay outside folds, never hidden by focus. */
+.intelligence--scoped .intelligence-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.intelligence--scoped .intelligence-subtab{min-height:40px;display:inline-flex;align-items:center;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.intelligence--scoped .intelligence-subtab--current{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring);cursor:default}
+.intelligence--scoped .intelligence-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.intelligence--scoped .intelligence-subtabs-spacer{flex:1}
+.intelligence--scoped .intelligence-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.intelligence--scoped .intelligence-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.intelligence--scoped .intelligence-fold>summary::-webkit-details-marker{display:none}
+.intelligence--scoped .intelligence-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.intelligence--scoped .intelligence-fold[open]>summary::before{transform:rotate(90deg)}
+.intelligence--scoped .intelligence-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.intelligence--scoped .intelligence-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.intelligence--scoped .intelligence-guide-body p{margin:0 0 var(--space-2)}
+.intelligence--scoped .intelligence-secondary{margin-top:var(--space-4);margin-bottom:0}
+.intelligence--scoped .intelligence-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+@media (max-width:768px){.intelligence--scoped .intelligence-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.intelligence--scoped .intelligence-fold>summary::before{transition:none}}

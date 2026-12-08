@@ -1741,3 +1741,37 @@ test("itsm integrations #67 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--integrations/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("intelligence search #68 workspace contract", () => {
+  const shell = read("src/renderer/pages/SearchWorkspace.tsx");
+  const page = read("src/renderer/pages/Search.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /intelligence--scoped intelligence--search/);
+  assert.match(shell, /molecule\.intelligence\.search\.focus\.v1/);
+  assert.match(shell, /molecule\.intelligence\.search\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/search\/status"\)/);
+  assert.match(shell, /navigate\("\/app\/intelligence"\)/);
+  assert.match(shell, /permission-filtered/);
+  assert.match(shell, /empty page is not proof/);
+  assert.match(shell, /25 results|25 per page/);
+  assert.match(page, /<SearchWorkspace>/);
+  assert.match(page, /<SearchSecondary/);
+  assert.match(page, /Advanced filters/);
+  assert.match(page, /engine-reported/);
+  assert.match(page, /Result total unknown until/);
+  assert.match(page, /Index status unavailable/);
+  assert.match(page, /No records you may read match/);
+  assert.match(page, /useSearchLoad\(\)/);
+  assert.match(page, /SearchStaleBanner/);
+  assert.match(page, /safeSearchError/);
+  assert.doesNotMatch(page, /details=\{[^}]*error\.message/);
+  assert.match(shell, /Stale results — the last successful search/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#68 Intelligence Search"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.intelligence(?!-)/m);
+  assert.match(tail, /\.intelligence--scoped \.intelligence-subtabs/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

@@ -28,6 +28,13 @@ import {
 } from "../lib/search";
 import type { ApiError, SearchResult } from "../../shared/ipc";
 import { navigate } from "../lib/router";
+import {
+  SearchSecondary,
+  SearchStaleBanner,
+  SearchWorkspace,
+  safeSearchError,
+  useSearchLoad,
+} from "./SearchWorkspace";
 
 const PAGE_SIZE = 25;
 
@@ -61,10 +68,13 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
   const [error, setError] = useState<ApiError | null>(null);
   /** True once a non-empty query has been run (drives the empty copy). */
   const [searched, setSearched] = useState(false);
+  const load = useSearchLoad();
+  const hasLoaded = load.hasLoaded;
 
   const runSearch = useCallback(
     async (q: string, filters: SearchFilters, pageIndex: number) => {
       if (!q.trim()) {
+        load.reset();
         setResults([]);
         setTotal(0);
         setLag(0);
@@ -76,6 +86,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         setError(null);
         return;
       }
+      const ticket = load.begin();
       setLoading(true);
       setError(null);
       const api = getApi();
@@ -98,12 +109,16 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         }),
         api.getSearchStatus(),
       ]);
+      if (!load.isCurrent(ticket)) return;
       setLoading(false);
       if (!queryRes.ok) {
-        setError(queryRes.error);
+        // Failed refresh keeps last-good results labelled stale;
+        // failed first search is unavailable, never "no results".
+        if (!load.fail(ticket)) setError(queryRes.error);
         setSearched(true);
         return;
       }
+      if (!load.succeed(ticket)) return;
       setResults(queryRes.data.results);
       setTotal(queryRes.data.total);
       setLag(queryRes.data.lag);
@@ -126,7 +141,9 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
             : `Search: ${providerName} · Elasticsearch: ${es.state}`,
         );
       } else {
-        setProviderLine(`Search: ${providerName}`);
+        setProviderLine(
+          `Search: ${providerName} · Index status unavailable`,
+        );
       }
     },
     [],
@@ -186,7 +203,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
     : null;
 
   return (
-    <div>
+    <SearchWorkspace>
       <PageHeader drawingNo="MOL-SR-001"
         title="Search"
         description="Search across incidents, changes, problems, requests, CMDB records, knowledge articles, audit records, users, device clients, secret references and roles. Results are ranked by relevance and limited to records you are allowed to read."
@@ -231,6 +248,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
         </p>
       ) : null}
 
+      <SearchStaleBanner staleSince={load.staleSince} />
       <Card title="Search">
         <div
           style={{
@@ -260,6 +278,13 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
             Search
           </Button>
         </div>
+        <SearchSecondary
+          title={
+            filtersActive
+              ? "Advanced filters — filters applied"
+              : "Advanced filters"
+          }
+        >
         <fieldset
           style={{
             border: "1px solid var(--surface-border, #ccc)",
@@ -380,21 +405,28 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
           </Button>
           <Button onClick={clearFilters}>Clear</Button>
         </div>
+        </SearchSecondary>
+        {query.trim() && !hasLoaded && !error ? (
+          <p className="form-note" style={{ marginBottom: 0 }}>
+            Result total unknown until the search succeeds.
+          </p>
+        ) : null}
         {searched && !loading && !error ? (
           <p className="form-note" style={{ marginBottom: 0 }}>
             {total} result{total === 1 ? "" : "s"} match
-            {filtersActive ? " the current filters" : ""}.
+            {filtersActive ? " the current filters" : ""} (engine-reported
+            total for records you may read; 25 per page).
           </p>
         ) : null}
       </Card>
 
       <div style={{ marginTop: 20 }}>
-        {loading ? (
+        {loading && !hasLoaded ? (
           <>
             <LoadingState label="Searching…" />
             <Skeleton lines={4} label="Loading search results" />
           </>
-        ) : error ? (
+        ) : error && !hasLoaded ? (
           <ErrorState
             title={
               error.code === "PERMISSION_DENIED"
@@ -419,7 +451,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
             details={
               error.code === "PERMISSION_DENIED" && deniedPermission
                 ? `Missing permission: ${deniedPermission}`
-                : error.message
+                : safeSearchError(error)
             }
             onRetry={retry}
           />
@@ -434,7 +466,7 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
             description={
               filtersActive
                 ? `No records match “${query}” with the current filters. Try widening the date range or clearing a filter.`
-                : `No records match “${query}”. Try different search terms.`
+                : `No records you may read match “${query}”. Try different search terms.`
             }
           />
         ) : (
@@ -503,6 +535,6 @@ export function SearchPage({ initialQuery }: { initialQuery: string }) {
           </>
         )}
       </div>
-    </div>
+    </SearchWorkspace>
   );
 }
