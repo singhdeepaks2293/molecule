@@ -36,9 +36,18 @@ import {
   PERM_CHANGE_WRITE,
   changeCalendarKindLabel,
   changeConflictKindLabel,
+  changeLifecycleLabel,
+  changeTypeLabel,
   formatDateTime,
   parseIds,
 } from "../lib/itsm";
+import {
+  ChangeCalendarSecondary,
+  ChangeCalendarStaleBanner,
+  ChangeCalendarWorkspace,
+  safeChangeCalendarError,
+  useChangeCalendarLoad,
+} from "./ChangeCalendarWorkspace";
 
 type View = "day" | "week" | "month";
 
@@ -176,7 +185,7 @@ function buildDisplayEntries(result: ChangeCalendarResult): DisplayEntry[] {
       timezone: change.windowTimezone ?? undefined,
       changeNumber: change.number,
       changeId: change.id,
-      detail: `${change.changeType} · ${change.lifecycleState}`,
+      detail: `${changeTypeLabel(change.changeType)} · ${changeLifecycleLabel(change.lifecycleState)}`,
     });
     const approval = change.approval;
     if (
@@ -266,25 +275,32 @@ export function ChangeCalendarPage() {
   const [error, setError] = useState<ApiError | null>(null);
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [showAddEntry, setShowAddEntry] = useState(false);
+  const loadGuard = useChangeCalendarLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_CHANGE_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
   const [from, to] = useMemo(() => rangeFor(view, anchor), [view, anchor]);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await getApi().listChangeCalendar(
       from.toISOString(),
       to.toISOString(),
     );
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good calendar labelled stale;
+      // only a first-load failure is unavailable.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setResult(res.data);
     setLoading(false);
+    // loadGuard identity changes with stale state; range drives reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from, to]);
 
   useEffect(() => {
@@ -388,7 +404,7 @@ export function ChangeCalendarPage() {
       reason: req.reason || undefined,
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeChangeCalendarError(res.error));
       return;
     }
     notify("success", `Calendar entry “${req.name}” added.`);
@@ -397,13 +413,14 @@ export function ChangeCalendarPage() {
   };
 
   return (
-    <div>
+    <ChangeCalendarWorkspace>
       <PageHeader drawingNo="MOL-CC-001"
         title="Change calendar"
         description="Scheduled changes, maintenance windows, blackout and freeze periods, and approval deadlines. The calendar is a view over what the engine reports — it never invents an entry. The engine reports no CAB schedule, so none is shown."
         actions={
           <>
             <Button onClick={() => setAnchor(new Date())}>Today</Button>
+            <Button onClick={() => void load()}>Refresh</Button>
             {canWrite ? (
               <Button variant="primary" onClick={() => setShowAddEntry(true)}>
                 Add calendar entry
@@ -423,12 +440,12 @@ export function ChangeCalendarPage() {
           description="Your account does not have the itsm.change:read permission."
           details="Missing permission: itsm.change:read"
         />
-      ) : loading ? (
+      ) : loading && !result ? (
         <>
           <LoadingState label="Loading calendar…" />
           <Skeleton lines={4} label="Loading calendar" />
         </>
-      ) : error ? (
+      ) : error && !result ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -440,11 +457,23 @@ export function ChangeCalendarPage() {
               ? "Your account does not have the itsm.change:read permission."
               : "The change calendar could not be loaded."
           }
-          details={error.message}
+          details={safeChangeCalendarError(error)}
           onRetry={() => void load()}
         />
       ) : (
         <div>
+          <ChangeCalendarStaleBanner staleSince={loadGuard.staleSince} />
+          <ChangeCalendarSecondary title="Calendar scope — engine entries for this range only, no CAB schedule">
+            <p className="form-note">
+              {visibleEntries.length} entr
+              {visibleEntries.length === 1 ? "y" : "ies"} shown for{" "}
+              {viewLabel(view, anchor)} from the last successful load;
+              the kind filter covers loaded entries only. Changes
+              without a scheduled window do not appear, and the engine
+              reports no CAB schedule, so none is shown. CI scope is
+              shown as recorded on each entry; no overlay is inferred.
+            </p>
+          </ChangeCalendarSecondary>
           <div
             style={{
               display: "flex",
@@ -496,7 +525,12 @@ export function ChangeCalendarPage() {
                     {changeConflictKindLabel(c.kind)}
                     {c.otherNumber ? ` with ${c.otherNumber}` : ""} ·{" "}
                     {formatDateTime(c.overlapStart)} →{" "}
-                    {formatDateTime(c.overlapEnd)} · {c.state}
+                    {formatDateTime(c.overlapEnd)} ·{" "}
+                    {c.state === "open"
+                      ? "Open"
+                      : c.state === "overridden-with-reason"
+                        ? "Overridden with reason"
+                        : "Unknown state"}
                     {c.sharedCiIds.length > 0 ? (
                       <>
                         <br />
@@ -513,18 +547,20 @@ export function ChangeCalendarPage() {
 
           {visibleEntries.length === 0 ? (
             <p className="form-note">
-              No calendar entries in this range. Changes with a scheduled
-              window appear here automatically; unscheduled changes do
-              not.
+              {loadGuard.staleSince
+                ? "Entries for this range are unknown — the latest refresh failed, so this is not a claim that nothing is scheduled."
+                : "No calendar entries in this range. Changes with a scheduled window appear here automatically; unscheduled changes do not."}
             </p>
           ) : null}
-          {missingKinds.length > 0 && visibleEntries.length > 0 ? (
+          {missingKinds.length > 0 &&
+          visibleEntries.length > 0 &&
+          !loadGuard.staleSince ? (
             <p className="form-note" role="note">
               No{" "}
               {missingKinds.map((k) => changeCalendarKindLabel(k)).join(", ")}{" "}
               registered in this range — the calendar shows only what the
-              engine reports, and no CI/service overlay exists because
-              there is no CMDB yet.
+              engine reports. CI scope is shown as recorded on each
+              entry; no overlay is inferred.
             </p>
           ) : null}
 
@@ -640,7 +676,7 @@ export function ChangeCalendarPage() {
           onSubmit={addEntry}
         />
       ) : null}
-    </div>
+    </ChangeCalendarWorkspace>
   );
 }
 

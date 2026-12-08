@@ -1489,3 +1489,41 @@ test("itsm pending approvals #60 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--pending-approvals/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm change calendar #61 workspace contract", () => {
+  const shell = read("src/renderer/pages/ChangeCalendarWorkspace.tsx");
+  const page = read("src/renderer/pages/ChangeCalendar.tsx");
+  const lib = read("src/renderer/lib/itsm.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--change-calendar/);
+  assert.match(shell, /molecule\.itsm\.changeCalendar\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.changeCalendar\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /no CAB schedule, so none is shown/);
+  assert.match(shell, /unscheduled\s+changes do not appear/);
+  assert.match(page, /<ChangeCalendarWorkspace>/);
+  assert.match(page, /<ChangeCalendarSecondary title="Calendar scope/);
+  assert.match(page, /kind filter covers loaded entries only/);
+  assert.match(page, /no overlay is inferred/);
+  assert.doesNotMatch(page, /no CMDB yet/);
+  // Unknown stays unknown; labels not raw engine values.
+  assert.match(page, /changeTypeLabel\(change\.changeType\)/);
+  assert.match(page, /changeLifecycleLabel\(change\.lifecycleState\)/);
+  assert.match(lib, /return "Unknown conflict"/);
+  assert.match(lib, /return "Unknown entry kind"/);
+  assert.match(page, /"Unknown state"/);
+  // Stale retention, safe errors only, empty never claimed when stale.
+  assert.match(page, /useChangeCalendarLoad\(\)/);
+  assert.match(page, /ChangeCalendarStaleBanner/);
+  assert.match(page, /safeChangeCalendarError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /Entries for this range are unknown/);
+  assert.match(page, /loading && !result/);
+  assert.match(page, /error && !result/);
+  const tail = css.slice(css.indexOf("#61 ITSM Change Calendar"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--change-calendar/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

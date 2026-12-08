@@ -592,6 +592,8 @@ export function changeConflictKindLabel(k: ChangeConflictKind): string {
       return "Calendar overlap";
     case "approval-deadline":
       return "Approval deadline";
+    default:
+      return "Unknown conflict";
   }
 }
 
@@ -603,6 +605,8 @@ export function changeCalendarKindLabel(k: ChangeCalendarEntryKind): string {
       return "Blackout";
     case "freeze":
       return "Freeze";
+    default:
+      return "Unknown entry kind";
   }
 }
 
