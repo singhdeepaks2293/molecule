@@ -22,7 +22,7 @@ const catalogue = {
     supportNote: null, simulation: { supported: true, note: "" },
   }],
   neverList: [{ type: "secrets.read", reason: "never" }],
-  controlSteps: [], triggerTypes: [], expressionOperators: [], relayCapabilities: [],
+  controlSteps: ["control.condition","control.loop","control.parallel","control.set_variable"].map(type=>({type,displayName:type,description:""})), triggerTypes: [], expressionOperators: [], relayCapabilities: [],
 };
 
 test("templates use real actions and validate clean-ish", () => {
@@ -139,9 +139,10 @@ test("fresh template draft id never lands on an existing definition", () => {
 
 test("template catalogue check: unknown is never supported", () => {
   const types = ["control.condition", "notification.send", "relay.job.submit", "secrets.read"];
-  // No catalogue: non-control all unknown.
+  // No catalogue: everything unknown, control included —
+  // catalogue.controlSteps is authoritative.
   const noCat = studio.templateCatalogueCheck(types, null);
-  assert.deepEqual(noCat.map((c) => c.status), ["control", "unknown", "unknown", "unknown"]);
+  assert.deepEqual(noCat.map((c) => c.status), ["unknown", "unknown", "unknown", "unknown"]);
   // Loaded catalogue: supported / missing-unknown / NEVER distinct.
   const checks = studio.templateCatalogueCheck(types, catalogue);
   assert.deepEqual(checks.map((c) => c.status), ["control", "supported", "unknown", "never"]);
@@ -181,4 +182,16 @@ test("template load gate: fail-closed catalogue, unknown/never block, unsupporte
   assert.equal(
     studio.templateLoadBlockReason(studio.templateCatalogueCheck(types, unsupported), true),
     null);
+});
+
+test("controlSteps authoritative: undeclared/unverifiable control is unknown", () => {
+  const bare = { ...catalogue, controlSteps: [] };
+  assert.equal(studio.templateCatalogueCheck(["control.condition"], bare)[0].status, "unknown");
+  assert.equal(studio.templateCatalogueCheck(["control.condition"], null)[0].status, "unknown");
+  assert.equal(studio.templateCatalogueCheck(["control.condition"], catalogue)[0].status, "control");
+  assert.ok(studio.templateLoadBlockReason(studio.templateCatalogueCheck(["control.condition"], bare), true));
+  const issues = studio.validateDraft({ id:"x", name:"x", triggerEventType:"t",
+    steps:[{key:"a",type:"control.condition",params:{},maxAttempts:1,condition:{},then:[],else:[]}],
+    compensation:[] }, bare, true);
+  assert.ok(issues.some(i=>i.message.includes("catalogue.controlSteps")));
 });

@@ -31,6 +31,7 @@ import {
   freshTemplateDraftId,
   templateCatalogueCheck,
   templateLoadBlockReason,
+  isAuthorableControlType,
   isControlType,
   layoutGraph,
   newStep,
@@ -162,6 +163,13 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   // Template key awaiting dirty-draft confirmation (never load over
   // unsaved work silently).
   const [pendingTemplate, setPendingTemplate] = useState<string | null>(null);
+  // Generic dirty-draft guard: EVERY path that replaces the draft
+  // (open definition, new workflow, version load, deep link,
+  // disable) funnels through requestReplace.
+  const [pendingReplace, setPendingReplace] = useState<string | null>(null);
+  const pendingReplaceRef = useRef<(() => void) | null>(null);
+  const [catalogueStale, setCatalogueStale] = useState(false);
+  const catalogueRef = useRef<WorkflowCatalog | null>(null);
   const [schemas, setSchemas] = useState<EventSchemaEntry[]>([]);
   const [instances, setInstances] = useState<WorkflowInstance[]>([]);
   const [approvals, setApprovals] = useState<GenericApproval[]>([]);
@@ -256,10 +264,13 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     setLoading(false);
     if (!defs.ok) { setError(defs.error.message); return; }
     setDefinitions(defs.data);
-    // Fail-closed: a failed catalogue load clears any stale copy —
-    // template loads are refused until it loads again.
-    if (cat.ok) { setCatalogue(cat.data); setCatalogueError(null); }
-    else { setCatalogue(null); setCatalogueError(cat.error.message); }
+    // Stale snapshot: a failed refresh keeps the last catalogue for
+    // viewing, clearly marked stale; template loads stay refused
+    // (fail-closed) until a fresh catalogue loads. First-load
+    // failure has no snapshot: catalogue stays null/unknown.
+    if (cat.ok) { catalogueRef.current = cat.data; setCatalogue(cat.data); setCatalogueError(null); setCatalogueStale(false); }
+    else if (catalogueRef.current) { setCatalogue(catalogueRef.current); setCatalogueError(cat.error.message); setCatalogueStale(true); }
+    else { setCatalogue(null); setCatalogueError(cat.error.message); setCatalogueStale(false); }
     if (inst.ok) setInstances(inst.data);
     void getApi().listEventSchemas().then((r) => { if (r.ok) setSchemas(r.data); }).catch(() => undefined);
     void getApi().listGenericApprovals({})
@@ -336,6 +347,10 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     setSelectedKey(null);
   };
 
+  const requestReplace = (label: string, action: () => void) => {
+    if (dirty) { pendingReplaceRef.current = action; setPendingReplace(label); return; }
+    action();
+  };
   const openDefinition = async (id: string, version?: number) => {
     const res = await getApi().getWorkflowDefinition(id, version);
     if (!res.ok) { notify("error", res.error.message); return; }
@@ -360,6 +375,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     const collect = (steps: StudioStep[]) =>
       walkSteps(steps, (l) => { if (!types.includes(l.step.type)) types.push(l.step.type); });
     collect(made.steps); collect(made.compensation);
+    if (catalogueStale)
+      return "Catalogue shown is a stale snapshot (refresh failed), so template support cannot be verified — load refused (fail-closed). Refresh once the catalogue is available.";
     return templateLoadBlockReason(templateCatalogueCheck(types, catalogue), catalogue !== null);
   };
 
@@ -433,9 +450,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (definition) {
       const rawVersion = params.get("version");
       if (rawVersion === null) {
-        void openDefinition(definition);
+        requestReplace(`opening definition "${definition}"`, () => void openDefinition(definition));
       } else if (/^[1-9]\d*$/.test(rawVersion)) {
-        void openDefinition(definition, Number(rawVersion));
+        requestReplace(`opening definition "${definition}" v${rawVersion}`, () => void openDefinition(definition, Number(rawVersion)));
       } else {
         notify("error", `Invalid workflow version "${rawVersion}" — not opening the latest version instead.`);
       }
@@ -645,7 +662,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           <Button variant="ghost" aria-pressed={focusMode} onClick={toggleFocus} title="Focus canvas: collapse palette and inspector (exit restores them)" aria-controls="studio-palette studio-inspector">{focusMode ? "Exit focus" : "Focus"}</Button><Button variant="ghost" onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">? Shortcuts</Button>
           <Button variant="ghost" onClick={() => notify(errors.length ? "error" : "success", errors.length ? `${errors.length} error(s), ${issues.length - errors.length} warning(s)` : "Draft is valid (engine re-validates at save).")}>Validate</Button>
           <Button variant="ghost" onClick={() => setShowJson(true)}>JSON</Button>
-          <Button variant="ghost" onClick={() => { if (!draft.isNew) void openDefinition(draft.id).then(() => setShowVersions(true)); }} disabled={draft.isNew}>Versions</Button>
+          <Button variant="ghost" onClick={() => { if (!draft.isNew) void getApi().getWorkflowDefinition(draft.id).then((r) => { if (r.ok) { setVersions(r.data.versions); setShowVersions(true); } else notify("error", r.error.message); }); }} disabled={draft.isNew}>Versions</Button>
           <Button onClick={runSimulation} title="Local trace only — nothing is executed">Local simulation</Button>
         </div>
       </header>
@@ -665,14 +682,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             aria-label="Open definition"
             className="studio-select"
             value={draft.isNew ? "" : draft.id}
-            onChange={(e) => { if (e.target.value) void openDefinition(e.target.value); }}
+            onChange={(e) => { const id = e.target.value; if (id) requestReplace(`opening definition "${id}"`, () => void openDefinition(id)); }}
           >
             <option value="">— open definition —</option>
             {definitions.map((d) => (
               <option key={d.id} value={d.id}>{d.id} · v{d.version}{d.enabled ? "" : " (disabled)"}</option>
             ))}
           </select>
-          <button type="button" className="studio-navitem" onClick={() => { const fresh = emptyDraft(); draftRef.current = fresh; setDraft(fresh); setBaseline(JSON.stringify(fresh)); resetHistory(); setSelectedKey(null); setOffsets({}); setSimTrace(null); }}>+ New workflow</button>
+          <button type="button" className="studio-navitem" onClick={() => requestReplace("starting a new workflow", () => { const fresh = emptyDraft(); draftRef.current = fresh; setDraft(fresh); setBaseline(JSON.stringify(fresh)); resetHistory(); setSelectedKey(null); setOffsets({}); setSimTrace(null); })}>+ New workflow</button>
 
           </details>
           <details className="studio-fold"><summary>Starter templates</summary>
@@ -695,8 +712,8 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             aria-label="Search actions"
           />
           <div className="studio-palette-group">Control</div>
-          {(catalogue?.controlSteps ?? []).filter((c) => isControlType(c.type)).map((c) => (
-            <button key={c.type} type="button" className="studio-palette-item" disabled={!canManage} onClick={() => addStep(c.type)} title={c.description}>
+          {(catalogue?.controlSteps ?? []).map((c) => (
+            <button key={c.type} type="button" className="studio-palette-item" disabled={!canManage || !isAuthorableControlType(c.type)} onClick={() => addStep(c.type)} title={isAuthorableControlType(c.type) ? c.description : `${c.description} — declared by the catalogue; this Builder cannot author it yet`}>
               <span>{c.displayName}</span><code>{c.type}</code>
             </button>
           ))}
@@ -730,6 +747,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               <span>Locked</span><code>{n.type}</code>
             </button>
           ))}
+          {catalogueStale ? <p className="studio-sub" role="alert">Catalogue is a stale snapshot — refresh failed{catalogueError ? `: ${catalogueError}` : ""}. Viewing only; template loads are refused until it refreshes.</p> : null}
           {!catalogue ? <p className="studio-sub" role="alert">Catalogue could not be loaded{catalogueError ? `: ${catalogueError}` : ""} — template loads are refused until it loads (fail-closed); engine remains authoritative at save.</p> : null}</details>
           </div>
         </aside>
@@ -1106,12 +1124,12 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             <dt>Steps</dt><dd>{countSteps(draft.steps)}</dd>
           </dl>
           {draft.enabled && canManage ? (
-            <Button variant="ghost" onClick={async () => {
+            <Button variant="ghost" onClick={() => requestReplace("disabling this definition", async () => {
               if (draft.version == null) { notify("error", "Save the definition first — disabling needs the reviewed version."); return; }
               const res = await getApi().disableWorkflowDefinition(draft.id, draft.version);
               if (!res.ok) notify("error", res.error.message);
               else { const loaded = draftFromDefinition(res.data); draftRef.current = loaded; setDraft(loaded); setBaseline(JSON.stringify(loaded)); notify("success", "Definition disabled."); void load(); }
-            }}>Disable (unpublish)</Button>
+            })}>Disable (unpublish)</Button>
           ) : null}</details></div>
         </aside>
 
@@ -1140,7 +1158,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               {(versions ?? []).map((v) => (
                 <li key={v.version}>
                   v{v.version} · schema v{v.schemaVersion} · {v.createdBy} · {formatDateTime(v.createdAt)}{v.enabled ? "" : " · disabled"}{" "}
-                  <Button variant="ghost" onClick={() => { setShowVersions(false); void openDefinition(draft.id, v.version); }}>Load</Button>
+                  <Button variant="ghost" onClick={() => { setShowVersions(false); requestReplace(`loading version ${v.version}`, () => void openDefinition(draft.id, v.version)); }}>Load</Button>
                 </li>
               ))}
             </ul>
@@ -1176,6 +1194,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           if (key) loadTemplate(key);
         }}
         onCancel={() => setPendingTemplate(null)}
+      />
+      <ConfirmDialog
+        open={pendingReplace !== null}
+        title="Replace unsaved draft?"
+        description={`${pendingReplace ?? "This"} replaces your current unsaved draft ("${draft.name}"). Unsaved changes will be lost — save first if you need them.`}
+        confirmLabel="Discard and continue"
+        onConfirm={() => { const run = pendingReplaceRef.current; pendingReplaceRef.current = null; setPendingReplace(null); run?.(); }}
+        onCancel={() => { pendingReplaceRef.current = null; setPendingReplace(null); }}
       />
       {showShortcuts ? (
         <Dialog title="Keyboard shortcuts" onClose={() => setShowShortcuts(false)}>

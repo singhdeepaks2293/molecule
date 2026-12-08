@@ -27,7 +27,15 @@ export const CONTROL_TYPES = [
   "control.set_variable",
 ] as const;
 
-export function isControlType(type: string): boolean {
+/** Structural control types this renderer knows how to author.
+ *  Whether a control step EXISTS is catalogue-authoritative:
+ *  catalogue.controlSteps decides, never this list. */
+export function isControlType(type: string, catalogue?: WorkflowCatalog | null): boolean {
+  if (catalogue !== undefined)
+    return catalogue !== null && catalogue.controlSteps.some((c) => c.type === type);
+  return (CONTROL_TYPES as readonly string[]).includes(type);
+}
+export function isAuthorableControlType(type: string): boolean {
   return (CONTROL_TYPES as readonly string[]).includes(type);
 }
 
@@ -225,6 +233,10 @@ export function validateDraft(
         });
         return;
       }
+      if (catalogue && isControlType(s.type) && !isControlType(s.type, catalogue)) {
+        issues.push({ level: "error", message: `${at}: control step "${s.type}" is not declared in catalogue.controlSteps — the catalogue is authoritative.`, stepKey: s.key });
+        return;
+      }
       if (isControlType(s.type)) {
         if (s.type === "control.condition" && !s.condition)
           issues.push({ level: "error", message: `${at}: condition object is required.`, stepKey: s.key });
@@ -385,12 +397,14 @@ export function templateCatalogueCheck(
 ): TemplateCatalogueCheck[] {
   return types.map((type) => {
     if (isControlType(type)) {
-      const declared = catalogue?.controlSteps.find((c) => c.type === type);
-      return {
-        type,
-        status: "control" as const,
-        note: declared ? declared.displayName : "control step (engine structural step)",
-      };
+      // Catalogue is authoritative for control steps too: undeclared
+      // or unverifiable control types are unknown, never assumed.
+      if (!catalogue)
+        return { type, status: "unknown" as const, note: "catalogue not loaded — control step support unknown" };
+      const declared = catalogue.controlSteps.find((c) => c.type === type);
+      if (!declared)
+        return { type, status: "unknown" as const, note: "not declared in catalogue.controlSteps — support unknown" };
+      return { type, status: "control" as const, note: declared.displayName };
     }
     if (!catalogue) {
       return { type, status: "unknown" as const, note: "catalogue not loaded — support unknown" };

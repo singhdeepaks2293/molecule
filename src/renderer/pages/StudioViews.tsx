@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button } from "../components/primitives";
 import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
@@ -49,6 +49,9 @@ interface StudioData {
   definitionsError: string | null;
   catalogue: WorkflowCatalog | null;
   catalogueError: string | null;
+  /** True when catalogue is the last good snapshot and the latest
+   *  refresh failed — viewing only, never presented as fresh. */
+  catalogueStale: boolean;
   instances: WorkflowInstance[];
   instancesError: string | null;
   schemas: EventSchemaEntry[];
@@ -62,6 +65,7 @@ function useStudioData(canRead: boolean) {
   const [data, setData] = useState<StudioData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const catalogueRef = useRef<WorkflowCatalog | null>(null);
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -77,12 +81,14 @@ function useStudioData(canRead: boolean) {
       settle(() => getApi().listWorkflowInstances({ limit: 100 })),
       settle(() => getApi().listEventSchemas()),
     ]);
+    if (cat.ok) catalogueRef.current = cat.data;
     setLoading(false);
     setData({
       definitions: defs.ok ? defs.data : [],
       definitionsError: defs.ok ? null : defs.error.message,
-      catalogue: cat.ok ? cat.data : null,
+      catalogue: cat.ok ? cat.data : catalogueRef.current,
       catalogueError: cat.ok ? null : cat.error.message,
+      catalogueStale: !cat.ok && catalogueRef.current !== null,
       instances: inst.ok ? inst.data : [],
       instancesError: inst.ok ? null : inst.error.message,
       schemas: schemas.ok ? schemas.data : [],
@@ -995,7 +1001,7 @@ function StudioTriggers({ data, reload }: { data: StudioData; reload: () => Prom
     (!q || `${r.type} ${r.catalogue?.description ?? ""} ${r.bound.map((d) => `${d.id} ${d.name}`).join(" ")}`.toLowerCase().includes(q)));
   const inspected = rows.find((r) => r.type === selected) ?? visible[0] ?? null;
   const defsUnknown = data.definitionsError !== null;
-  const catalogueUnknown = data.catalogue === null;
+  const catalogueUnknown = data.catalogue === null || data.catalogueStale;
   const schemasUnknown = data.schemasError !== null;
 
   return (
@@ -1250,7 +1256,7 @@ function StudioTemplates({ data, canManage, reload }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [inspectorShown]);
 
-  const catalogueUnknown = data.catalogue === null;
+  const catalogueUnknown = data.catalogue === null || data.catalogueStale;
   const defsUnknown = data.definitionsError !== null;
 
   // Each template is previewed exactly as the Builder would load
@@ -1690,6 +1696,13 @@ function StudioCatalogue({ data, reload }: {
   return (
     <div className={`studio-view studio--catalogue${focus ? " studio--catalogue-focus" : ""}`}>
       {head}
+      {data.catalogueStale ? (
+        <p className="studio-sub" role="alert">
+          Stale snapshot: refresh failed{data.catalogueError ? `: ${data.catalogueError}` : ""}.
+          Showing the last catalogue that loaded (v{catalogue.catalogueVersion}) for viewing
+          only — it may no longer match the engine. Refresh to retry.
+        </p>
+      ) : null}
       <p className="studio-sub">
         One catalogue drives the Builder palette, property forms and validation. Unsupported
         actions refuse at dispatch; NEVER entries are locked with reasons and refused at save
@@ -1898,9 +1911,34 @@ function StudioCatalogue({ data, reload }: {
                         Declared input/output schemas drive the Builder property forms and
                         typed step-I/O validation; the engine re-validates at save and dispatch.
                       </p>
-                      <pre className="studio-json">{JSON.stringify(
-                        { inputSchema: inspected.action.inputSchema, outputSchema: inspected.action.outputSchema },
-                        null, 2)}</pre>
+                      {(["inputSchema", "outputSchema"] as const).map((which) => {
+                        const schema = inspected.action[which] as Record<string, unknown> | null;
+                        const props = (schema?.properties ?? {}) as Record<string, Record<string, unknown>>;
+                        const required = new Set((schema?.required as string[] | undefined) ?? []);
+                        const names = Object.keys(props);
+                        return (
+                          <div key={which}>
+                            <strong>{which === "inputSchema" ? "Inputs" : "Outputs"}</strong>
+                            {names.length === 0 ? (
+                              <p className="studio-sub">No properties declared in the {which === "inputSchema" ? "input" : "output"} schema.</p>
+                            ) : (
+                              <table className="data-table"><thead><tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+                              <tbody>{names.map((name) => (
+                                <tr key={name}><td><code>{name}</code></td>
+                                <td>{Array.isArray(props[name].enum) ? `enum: ${(props[name].enum as unknown[]).map(String).join(" | ")}` : String(props[name].type ?? "—")}</td>
+                                <td>{required.has(name) ? "required" : "optional"}</td>
+                                <td>{typeof props[name].description === "string" ? props[name].description : "—"}</td></tr>
+                              ))}</tbody></table>
+                            )}
+                          </div>
+                        );
+                      })}
+                      <details className="studio-catalogue-fold">
+                        <summary>Raw schema JSON</summary>
+                        <pre className="studio-json">{JSON.stringify(
+                          { inputSchema: inspected.action.inputSchema, outputSchema: inspected.action.outputSchema },
+                          null, 2)}</pre>
+                      </details>
                     </>
                   ) : (
                     <p className="studio-sub">

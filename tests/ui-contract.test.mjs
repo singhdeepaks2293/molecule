@@ -416,8 +416,10 @@ test("templates #43 P0: fail-closed catalogue load + dirty draft guard", () => {
   assert.match(tpl, /inspected\.loadBlock === null/);
   assert.match(tpl, /refused until the catalogue loads \(fail-closed\)/);
   const builder = read("src/renderer/pages/AutomationStudio.tsx");
-  // Builder: catalogue failure clears stale copy and surfaces error.
-  assert.match(builder, /setCatalogue\(null\); setCatalogueError\(cat\.error\.message\)/);
+  // Builder: catalogue failure keeps a marked stale snapshot
+  // (viewing only); first-load failure stays null/unknown.
+  assert.match(builder, /setCatalogueStale\(true\)/);
+  assert.match(builder, /stale snapshot/);
   assert.match(builder, /template loads are refused until it loads \(fail-closed\)/);
   // loadTemplate itself gates (deep-link defense), palette disabled
   // without catalogue, and dirty drafts confirm before replacing.
@@ -482,4 +484,23 @@ test("catalogue #44: scoped ledger, governance/NEVER/relay inspector, focus, hon
   const tail = studio.slice(studio.indexOf("#44 Action Catalogue"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--catalogue)/m);
   assert.match(tail, /\.studio--catalogue \.studio-catalogue-fold>summary\{min-height:44px/);
+});
+
+test("catalogue P0: controlSteps authoritative, dirty guard all replacing, structured schema + stale", () => {
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const model = read("src/renderer/lib/studio.ts");
+  assert.match(model, /catalogue\.controlSteps\.some/);
+  assert.match(builder, /catalogue\?\.controlSteps \?\? \[\]\)\.map/);
+  assert.doesNotMatch(builder, /controlSteps \?\? \[\]\)\.filter/);
+  // Every draft-replacing path guarded.
+  for (const label of ["opening definition", "starting a new workflow", "loading version", "disabling this definition"])
+    assert.match(builder, new RegExp(`requestReplace\\([^)]*${label}`));
+  assert.match(builder, /Discard and continue/);
+  assert.doesNotMatch(builder, /openDefinition\(draft\.id\)\.then/); // Versions fetch must not replace draft
+  // Stale snapshot + structured schema.
+  assert.match(views, /catalogueStale: !cat\.ok && catalogueRef\.current !== null/);
+  assert.match(views, /Stale snapshot: refresh failed/);
+  assert.match(views, /<summary>Raw schema JSON<\/summary>/);
+  assert.match(views, /<th>Field<\/th><th>Type<\/th><th>Required<\/th>/);
 });
