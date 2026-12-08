@@ -3489,3 +3489,12 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .admin--scoped.admin--health .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
 @media (max-width:768px){.admin--scoped.admin--health .admin-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.admin--scoped.admin--health .admin-fold>summary::before{transition:none}}
+
+/* #74 Administration Approvals workspace: reuses the
+   #71 .admin--scoped shell/fold/focus selectors; only the
+   .admin--approvals modifier is added here, every selector
+   scoped. Ledger/actions/errors/stale stay outside folds,
+   never hidden by focus. */
+.admin--scoped.admin--approvals .admin-secondary{margin-top:var(--space-4);margin-bottom:var(--space-4)}
+@media (max-width:768px){.admin--scoped.admin--approvals .admin-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.admin--scoped.admin--approvals .admin-fold>summary::before{transition:none}}

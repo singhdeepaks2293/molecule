@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Badge,
   Button,
-  Card,
   PageHeader,
   Tabs,
   Textarea,
@@ -19,104 +18,127 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, getCurrentSession, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { required, useForm } from "../lib/forms";
-import type { ApiError, Approval } from "../../shared/ipc";
+import type { ApiError, ApiResult, Approval } from "../../shared/ipc";
+import {
+  ApprovalsSecondary,
+  ApprovalsStaleBanner,
+  ApprovalsWorkspace,
+  safeApprovalError,
+} from "./ApprovalsWorkspace";
 
-const WORKFLOW_STATES = [
-  "Draft",
-  "Validation pending",
-  "Validation passed",
-  "Pending approval",
-  "Approved",
-  "Rejected",
-  "Ready for execution",
-  "Executing",
-  "Verification",
-  "Completed",
-  "Failed",
-  "Recovery required",
-];
+/**
+ * Administration Approvals (#74). The engine stores AAA
+ * approval gate records only — pending / approved /
+ * rejected, with requester, decider, times, and reason.
+ * There is no linked execution in this record: approving
+ * never executes a change, and an approved record is not
+ * proof anything was applied or verified. Distinct from
+ * ITSM Pending Approvals and Studio approvals.
+ *
+ * Permissions (engine-enforced): listing needs
+ * aaa.intent:read, requesting aaa.apply:request, deciding
+ * change:approve; the requester can never decide their
+ * own request (approve or reject).
+ *
+ * Each source (instance status, approvals) loads
+ * independently: a failed refresh keeps last-good data
+ * labelled stale and pauses requesting/deciding; a failed
+ * first load is unavailable — never an empty queue or a
+ * zero count. Unknown states stay unknown. Raw engine
+ * error messages are never rendered.
+ */
 
-type ApprovalState = "pending" | "approved" | "rejected";
-
-interface PendingApproval {
+interface ApprovalRow {
   id: string;
   change: string;
+  description: string;
   requestedBy: string;
-  requestedAt: string;
-  state: ApprovalState;
-  approver: string;
+  requestedAt: string | null;
+  /** Engine status verbatim; anything outside
+   *  pending/approved/rejected renders as unknown. */
+  state: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  reason: string | null;
 }
 
-const PREVIEW_APPROVALS: PendingApproval[] = [
+const PREVIEW_APPROVALS: ApprovalRow[] = [
   {
     id: "appr-pv-0001",
     change: "Apply TACACS+ command authorization to preview-switch-01",
+    description: "Preview record.",
     requestedBy: "preview-neteng-1",
     requestedAt: "2026-11-30T08:30:00Z",
     state: "pending",
-    approver: "preview-approver-1",
+    decidedBy: null,
+    decidedAt: null,
+    reason: null,
   },
   {
     id: "appr-pv-0002",
     change: "Rotate the RADIUS shared secret for preview-vpn-gateway-01",
+    description: "Preview record.",
     requestedBy: "preview-neteng-2",
     requestedAt: "2026-11-29T15:10:00Z",
     state: "pending",
-    approver: "preview-approver-1",
-  },
-  {
-    id: "appr-pv-0003",
-    change: "Add preview-readonly-1 to the Read-Only role",
-    requestedBy: "preview-admin",
-    requestedAt: "2026-11-28T11:00:00Z",
-    state: "pending",
-    approver: "preview-approver-1",
+    decidedBy: null,
+    decidedAt: null,
+    reason: null,
   },
   {
     id: "appr-pv-0004",
     change: "Enable MFA requirement for Network Engineer/Operator role",
+    description: "Preview record.",
     requestedBy: "preview-admin",
     requestedAt: "2026-11-27T10:00:00Z",
     state: "approved",
-    approver: "preview-approver-1",
-  },
-  {
-    id: "appr-pv-0005",
-    change: "Suspend preview-suspended-1 after failed logins",
-    requestedBy: "preview-admin",
-    requestedAt: "2026-11-25T13:20:00Z",
-    state: "approved",
-    approver: "preview-approver-1",
+    decidedBy: "preview-approver-1",
+    decidedAt: "2026-11-27T12:00:00Z",
+    reason: "Preview decision.",
   },
   {
     id: "appr-pv-0006",
     change: "Open configure-terminal access for preview-neteng-2",
+    description: "Preview record.",
     requestedBy: "preview-neteng-2",
     requestedAt: "2026-11-26T09:45:00Z",
     state: "rejected",
-    approver: "preview-approver-1",
+    decidedBy: "preview-approver-1",
+    decidedAt: "2026-11-26T11:00:00Z",
+    reason: "Preview decision.",
   },
 ];
 
-/** Row rendered by the table. Engine approvals map onto it: the engine
- *  `title` is the change, `decidedBy` is the approver (once decided),
- *  `createdAt` is when it was requested. */
-function approvalToRow(a: Approval): PendingApproval {
+function approvalToRow(a: Approval): ApprovalRow {
   return {
     id: a.id,
     change: a.title,
+    description: a.description ?? "",
     requestedBy: a.requestedBy,
-    requestedAt: a.createdAt ?? "",
+    requestedAt: a.createdAt ?? null,
     state: a.status,
-    approver: a.decidedBy ?? "—",
+    decidedBy: a.decidedBy ?? null,
+    decidedAt: a.decidedAt ?? null,
+    reason: a.reason ?? null,
   };
 }
 
-const STATE_TONE: Record<ApprovalState, "warning" | "ok" | "danger"> = {
-  pending: "warning",
-  approved: "ok",
-  rejected: "danger",
-};
+const KNOWN_STATES = new Set(["pending", "approved", "rejected"]);
+
+export function approvalStateLabel(state: string): string {
+  if (!KNOWN_STATES.has(state)) return "Unknown state";
+  return state.charAt(0).toUpperCase() + state.slice(1);
+}
+
+function StateBadge({ state }: { state: string }) {
+  const tone =
+    state === "approved"
+      ? "ok"
+      : state === "rejected"
+        ? "danger"
+        : "warning";
+  return <Badge tone={tone}>{approvalStateLabel(state)}</Badge>;
+}
 
 const TABS = [
   { id: "all", label: "All" },
@@ -125,46 +147,87 @@ const TABS = [
   { id: "rejected", label: "Rejected" },
 ];
 
-function formatDate(value: string): string {
+function formatDate(value: string | null): string {
+  if (!value) return "Not recorded";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? "Unknown date" : date.toLocaleString();
 }
+
+interface Source<T> {
+  data: T | null;
+  error: ApiError | null;
+  staleSince: string | null;
+  hasLoaded: boolean;
+  loadedAt: string | null;
+}
+
+const emptySource = <T,>(): Source<T> => ({
+  data: null,
+  error: null,
+  staleSince: null,
+  hasLoaded: false,
+  loadedAt: null,
+});
+
+const INVALID: ApiError = { code: "UNKNOWN", message: "Invalid approvals response" };
+
+function applySource<T>(
+  prev: Source<T>,
+  res: ApiResult<any> | null,
+  valid: (data: any) => data is T,
+): Source<T> {
+  if (res?.ok && valid(res.data)) {
+    return {
+      data: res.data,
+      error: null,
+      staleSince: null,
+      hasLoaded: true,
+      loadedAt: new Date().toLocaleString(),
+    };
+  }
+  const error = res && !res.ok ? res.error : INVALID;
+  if (prev.hasLoaded) {
+    return { ...prev, error, staleSince: prev.loadedAt };
+  }
+  return { ...prev, error };
+}
+
+const isRecord = (d: any): d is Record<string, any> =>
+  typeof d === "object" && d !== null && !Array.isArray(d);
+const isArray = (d: any): d is any[] => Array.isArray(d);
 
 export function ApprovalsPage() {
   const { notify } = useToast();
-  const [previewRows, setPreviewRows] = useState<PendingApproval[]>(
+  const [previewRows, setPreviewRows] = useState<ApprovalRow[]>(
     isDesignPreview ? PREVIEW_APPROVALS : [],
   );
-  const [realRows, setRealRows] = useState<PendingApproval[]>([]);
+  const [status, setStatus] = useState<Source<Record<string, any>>>(emptySource);
+  const [approvals, setApprovals] = useState<Source<Approval[]>>(emptySource);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<ApiError | null>(null);
-  const [backendAvailable, setBackendAvailable] = useState(true);
   const [tab, setTab] = useState("all");
   const [requestOpen, setRequestOpen] = useState(false);
   const [decision, setDecision] = useState<
-    { approval: PendingApproval; kind: "approve" | "reject" } | null
+    { approval: ApprovalRow; kind: "approve" | "reject" } | null
   >(null);
+  const ticketRef = useRef(0);
 
-  /** Backend-driven permissions: the engine enforces both. */
+  /** Backend-driven permissions: the engine enforces all three. */
+  const canRead = isDesignPreview || hasPermission("aaa.intent:read");
   const canApprove = isDesignPreview || hasPermission("change:approve");
   const canRequest = isDesignPreview || hasPermission("aaa.apply:request");
   const ownUsername = getCurrentSession()?.username ?? "";
 
   const load = useCallback(async () => {
+    const ticket = ++ticketRef.current;
     setLoading(true);
-    setError(null);
     const api = getApi();
     const [statusRes, approvalsRes] = await Promise.all([
       api.getStatus(),
       api.listApprovals(),
     ]);
-    if (!statusRes.ok) {
-      setError(statusRes.error);
-    } else {
-      setBackendAvailable(statusRes.data.backendAvailable);
-      if (!approvalsRes.ok) setError(approvalsRes.error);
-      else setRealRows(approvalsRes.data.map(approvalToRow));
-    }
+    if (ticket !== ticketRef.current) return;
+    setStatus((prev) => applySource(prev, statusRes, isRecord));
+    setApprovals((prev) => applySource(prev, approvalsRes, isArray));
     setLoading(false);
   }, []);
 
@@ -172,11 +235,31 @@ export function ApprovalsPage() {
     void load();
   }, [load]);
 
+  const backendAvailable = status.data?.backendAvailable === true;
+  const stale = [
+    ...(status.staleSince
+      ? [{ label: "instance status", since: status.staleSince }]
+      : []),
+    ...(approvals.staleSince
+      ? [{ label: "approvals", since: approvals.staleSince }]
+      : []),
+  ];
+  const anyStale = stale.length > 0;
+  /** Never request or decide on data that may no longer be
+   *  current — a stale pending row may already be decided. */
+  const mutationsPaused = !isDesignPreview && (anyStale || loading);
+
+  const allRows = useMemo(
+    () =>
+      isDesignPreview
+        ? previewRows
+        : (approvals.data ?? []).map(approvalToRow),
+    [previewRows, approvals.data],
+  );
   const rows = useMemo(() => {
-    const source = isDesignPreview ? previewRows : realRows;
-    if (tab === "all") return source;
-    return source.filter((r) => r.state === tab);
-  }, [previewRows, realRows, tab]);
+    if (tab === "all") return allRows;
+    return allRows.filter((r) => r.state === tab);
+  }, [allRows, tab]);
 
   const requestForm = useForm({
     initialValues: { title: "", description: "" },
@@ -195,10 +278,13 @@ export function ApprovalsPage() {
           {
             id: `appr-preview-${Date.now()}`,
             change: values.title,
+            description: values.description,
             requestedBy: "design-preview",
             requestedAt: new Date().toISOString(),
             state: "pending",
-            approver: "—",
+            decidedBy: null,
+            decidedAt: null,
+            reason: null,
           },
         ]);
         notify("success", "Preview only — no backend change was made");
@@ -211,10 +297,10 @@ export function ApprovalsPage() {
         description: values.description,
       });
       if (!res.ok) {
-        notify("error", res.error.message);
+        notify("error", safeApprovalError(res.error));
         return;
       }
-      notify("success", "Approval requested.");
+      notify("success", "Approval requested — a pending gate record was created; nothing was executed.");
       setRequestOpen(false);
       requestForm.resetForm();
       await load();
@@ -234,13 +320,16 @@ export function ApprovalsPage() {
               ? {
                   ...r,
                   state: decision.kind === "approve" ? "approved" : "rejected",
+                  decidedBy: "design-preview",
+                  decidedAt: new Date().toISOString(),
+                  reason: values.reason,
                 }
               : r,
           ),
         );
         notify(
           "success",
-          `Preview only — ${decision.kind === "approve" ? "approval" : "rejection"} recorded for “${values.reason}” with no backend change`,
+          `Preview only — ${decision.kind === "approve" ? "approval" : "rejection"} recorded on the preview rows with no backend change`,
         );
         setDecision(null);
         form.resetForm();
@@ -252,13 +341,12 @@ export function ApprovalsPage() {
           ? await api.approveApproval({ id: decision.approval.id, reason: values.reason })
           : await api.rejectApproval({ id: decision.approval.id, reason: values.reason });
       if (!res.ok) {
-        // Self-approval is refused by the engine; surface its message.
-        notify("error", res.error.message);
+        notify("error", safeApprovalError(res.error));
         return;
       }
       notify(
         "success",
-        `Change ${decision.kind === "approve" ? "approved" : "rejected"} by ${res.data.decidedBy ?? "you"}.`,
+        `Decision recorded: ${decision.kind === "approve" ? "approved" : "rejected"}${res.data.decidedBy ? ` by ${res.data.decidedBy}` : ""}. Approval alone executes nothing.`,
       );
       setDecision(null);
       form.resetForm();
@@ -266,8 +354,20 @@ export function ApprovalsPage() {
     },
   });
 
-  const columns: Column<PendingApproval>[] = [
-    { key: "change", header: "Change", className: "col-id", render: (r) => r.change },
+  const columns: Column<ApprovalRow>[] = [
+    {
+      key: "change",
+      header: "Change",
+      className: "col-id",
+      render: (r) => (
+        <>
+          {r.change}
+          {r.description ? (
+            <div className="form-note">{r.description}</div>
+          ) : null}
+        </>
+      ),
+    },
     {
       key: "requestedBy",
       header: "Requested by",
@@ -279,31 +379,69 @@ export function ApprovalsPage() {
       key: "requestedAt",
       header: "Requested",
       sortable: true,
-      sortValue: (r) => r.requestedAt,
+      sortValue: (r) => r.requestedAt ?? "",
       render: (r) => formatDate(r.requestedAt),
     },
     {
       key: "state",
       header: "State",
-      render: (r) => <Badge tone={STATE_TONE[r.state]}>{r.state}</Badge>,
+      render: (r) => <StateBadge state={r.state} />,
     },
-    { key: "approver", header: "Approver", render: (r) => r.approver },
+    {
+      key: "decidedBy",
+      header: "Decided by",
+      render: (r) =>
+        r.state === "pending"
+          ? "Not decided"
+          : (r.decidedBy ?? "Not recorded"),
+    },
+    {
+      key: "decidedAt",
+      header: "Decided",
+      sortable: true,
+      sortValue: (r) => r.decidedAt ?? "",
+      render: (r) =>
+        r.state === "pending" ? "Not decided" : formatDate(r.decidedAt),
+    },
+    {
+      key: "reason",
+      header: "Decision reason",
+      render: (r) =>
+        r.state === "pending"
+          ? "Not decided"
+          : r.reason
+            ? r.reason
+            : "Not recorded",
+    },
     {
       key: "actions",
       header: "Actions",
-      render: (r) =>
-        r.state === "pending" ? (
+      render: (r) => {
+        if (!KNOWN_STATES.has(r.state)) {
+          return (
+            <span className="form-note">
+              No decision offered — unknown state
+            </span>
+          );
+        }
+        if (r.state !== "pending") {
+          return <span className="form-note">Decided</span>;
+        }
+        const own = r.requestedBy === ownUsername && ownUsername !== "";
+        const disabled = !canApprove || own || mutationsPaused;
+        const title = own
+          ? "You cannot decide your own request — the engine refuses self-approval and self-rejection."
+          : !canApprove
+            ? "Requires the change:approve permission."
+            : mutationsPaused
+              ? "Paused until a refresh succeeds — this row may already be decided."
+              : undefined;
+        return (
           <>
             <Button
               variant="primary"
-              disabled={!canApprove || r.requestedBy === ownUsername}
-              title={
-                r.requestedBy === ownUsername
-                  ? "You cannot approve your own request — the engine refuses self-approval."
-                  : canApprove
-                    ? undefined
-                    : "Requires the change:approve permission."
-              }
+              disabled={disabled}
+              title={title}
               onClick={() => {
                 form.resetForm();
                 setDecision({ approval: r, kind: "approve" });
@@ -313,8 +451,8 @@ export function ApprovalsPage() {
             </Button>{" "}
             <Button
               variant="danger"
-              disabled={!canApprove}
-              title={canApprove ? undefined : "Requires the change:approve permission."}
+              disabled={disabled}
+              title={title}
               onClick={() => {
                 form.resetForm();
                 setDecision({ approval: r, kind: "reject" });
@@ -323,35 +461,47 @@ export function ApprovalsPage() {
               Reject
             </Button>
           </>
-        ) : (
-          <span className="form-note">Decided</span>
-        ),
+        );
+      },
     },
   ];
 
+  const countMeta = isDesignPreview
+    ? `${rows.length} preview rows in this view`
+    : approvals.hasLoaded
+      ? `${rows.length} in this view · ${allRows.length} loaded`
+      : "Count unknown — approvals not loaded";
+
   return (
-    <div>
+    <ApprovalsWorkspace>
       <PageHeader
         drawingNo="MOL-AP-001"
         title="Approvals"
-        description="Approval workflow for high-risk changes. Approval is a gate — it never executes a change by itself."
-        meta={
-          <span>
-            {rows.length} in this view
-          </span>
-        }
+        description="AAA approval gate records for high-risk changes. Approval is a gate — it never executes a change by itself."
+        meta={<span>{countMeta}</span>}
         actions={
-          <Button
-            variant="primary"
-            disabled={!canRequest}
-            title={canRequest ? undefined : "Requires the aaa.apply:request permission."}
-            onClick={() => {
-              requestForm.resetForm();
-              setRequestOpen(true);
-            }}
-          >
-            Request approval
-          </Button>
+          <>
+            <Button disabled={loading} onClick={() => void load()}>
+              {loading ? "Refreshing…" : "Refresh"}
+            </Button>{" "}
+            <Button
+              variant="primary"
+              disabled={!canRequest || mutationsPaused}
+              title={
+                !canRequest
+                  ? "Requires the aaa.apply:request permission."
+                  : mutationsPaused
+                    ? "Paused until a refresh succeeds."
+                    : undefined
+              }
+              onClick={() => {
+                requestForm.resetForm();
+                setRequestOpen(true);
+              }}
+            >
+              Request approval
+            </Button>
+          </>
         }
       />
       {isDesignPreview ? (
@@ -359,96 +509,74 @@ export function ApprovalsPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
-      <p className="form-note" style={{ marginTop: 0, marginBottom: 16 }}>
-        Approval never auto-executes a change: an approved change still waits
-        for explicit execution. Self-approval is blocked by the engine — a
-        requester can never approve their own change. Every decision needs a
-        reason, recorded in the audit log with the approver and the time.
-      </p>
-      <div className="card-grid" style={{ marginBottom: 20 }}>
-        <section className="card" aria-label="Workflow states">
-          <div className="card-body">
-            <h2 className="card-title" style={{ marginTop: 0 }}>Workflow states</h2>
-            <ol className="timeline">
-              {WORKFLOW_STATES.map((s) => (
-                <li key={s}>{s}</li>
-              ))}
-            </ol>
-          </div>
-        </section>
-        <Card title="Who can approve">
-          <p style={{ marginTop: 0, lineHeight: 1.6 }}>
-            Only users with the Approver role can approve a change, and a
-            requester can never approve their own change — the backend blocks
-            self-approval. Approval is recorded with the approver, the time,
-            and the exact change that was approved.
-          </p>
-          <dl className="kv-list kv-list-stacked">
-            <dt>Execution</dt>
-            <dd>Separate from approval. An approved change waits for explicit execution.</dd>
-            <dt>Verification</dt>
-            <dd>After execution, the change is verified before the workflow completes.</dd>
-            <dt>Recovery</dt>
-            <dd>Failed verification moves the change to recovery, never to silent completion.</dd>
-          </dl>
-        </Card>
-      </div>
-      {loading ? (
+      <ApprovalsStaleBanner stale={stale} />
+      {!isDesignPreview && !canRead ? (
+        <p className="form-note" role="note">
+          Listing approvals requires the aaa.intent:read permission;
+          requesting requires aaa.apply:request and deciding requires
+          change:approve. The engine enforces all three.
+        </p>
+      ) : null}
+      {status.error && !status.hasLoaded && !isDesignPreview ? (
+        <ErrorState
+          title="Instance status unavailable"
+          description="Instance status could not be loaded — that is unavailable, not proof the queue is empty or the backend is healthy."
+          details={safeApprovalError(status.error)}
+          onRetry={() => void load()}
+        />
+      ) : status.hasLoaded && !backendAvailable && !isDesignPreview ? (
+        <p className="form-note" role="alert">
+          The Rust AAA engine is reported unavailable, so the records
+          below cannot be assumed current — that is not proof that no
+          changes are waiting for approval. Check Service Health, then
+          refresh.
+        </p>
+      ) : null}
+
+      {loading && !approvals.hasLoaded && !isDesignPreview ? (
         <>
           <LoadingState label="Loading approvals…" />
           <Skeleton lines={4} label="Loading approvals" />
         </>
-      ) : error ? (
+      ) : approvals.error && !approvals.hasLoaded && !isDesignPreview ? (
         <ErrorState
           title={
-            error.code === "PERMISSION_DENIED"
+            approvals.error.code === "PERMISSION_DENIED"
               ? "You don't have permission to view approvals"
-              : error.code === "AUTH_SERVICE_UNAVAILABLE" ||
-                  error.code === "NOT_CONFIGURED"
-                ? "Approvals are unavailable"
-                : "Could not load approvals"
+              : "Approvals unavailable"
           }
           description={
-            error.code === "PERMISSION_DENIED"
-              ? "Your account is not allowed to list approvals. Ask an administrator for access."
-              : error.code === "AUTH_SERVICE_UNAVAILABLE" ||
-                  error.code === "NOT_CONFIGURED"
-                ? "Approvals could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
-                : "Approvals could not be loaded."
+            approvals.error.code === "PERMISSION_DENIED"
+              ? "Listing approvals requires the aaa.intent:read permission. Ask an administrator for access. This is unavailable — not an empty queue."
+              : "Approvals could not be loaded — unavailable, not an empty queue or a zero count."
           }
-          details={error.message}
+          details={safeApprovalError(approvals.error)}
           onRetry={() => void load()}
         />
       ) : (
         <>
-          {!isDesignPreview && !backendAvailable ? (
-            <p className="form-note" role="note">
-              The Rust AAA engine is unavailable, so no changes are waiting
-              for approval. Install and configure the engine to run the
-              approval workflow; you can check service status on the Health
-              page.
-            </p>
-          ) : null}
           <Tabs tabs={TABS} active={tab} onChange={setTab} />
-          <DataTable<PendingApproval>
+          <DataTable<ApprovalRow>
             columns={columns}
             rows={rows}
             rowKey={(r) => r.id}
             searchPlaceholder="Search approvals"
-            searchText={(r) => `${r.change} ${r.requestedBy} ${r.state} ${r.approver}`}
+            searchText={(r) =>
+              `${r.change} ${r.description} ${r.requestedBy} ${r.state} ${r.decidedBy ?? ""} ${r.reason ?? ""}`
+            }
             emptyTitle={
               tab === "pending"
-                ? "No changes pending approval"
+                ? "No pending approval records loaded"
                 : tab === "all"
-                  ? "No changes pending approval"
-                  : `No ${tab} changes`
+                  ? "No approval records loaded"
+                  : `No ${tab} approval records loaded`
             }
-            emptyDescription="No changes are waiting for approval. Approval requests are created by the Rust AAA engine workflow."
+            emptyDescription="The engine returned no records for this view. An empty view after a successful load is the only empty reading — a failed load shows unavailable instead."
             filters={[
               {
                 key: "requestedBy",
                 label: "Requested by",
-                options: [...new Set(rows.map((r) => r.requestedBy))].sort(),
+                options: [...new Set(allRows.map((r) => r.requestedBy))].sort(),
                 getValue: (r) => r.requestedBy,
               },
             ]}
@@ -456,6 +584,44 @@ export function ApprovalsPage() {
           />
         </>
       )}
+
+      <ApprovalsSecondary title="What approval does and does not do">
+        <p style={{ marginTop: 0, lineHeight: 1.6 }}>
+          A record here has exactly three states — pending, approved,
+          rejected. Approving records who decided, when, and why; it
+          does not execute, apply, verify, or recover any change, and
+          this record carries no linked execution to check. An
+          approved record is evidence of a decision, never proof a
+          change happened. Execution, where it exists, is a separate
+          explicit act in its own workflow.
+        </p>
+        <p style={{ lineHeight: 1.6 }}>
+          This AAA gate is distinct from ITSM Pending Approvals and
+          Automation Studio approvals: deciding a record here decides
+          nothing in those queues, and vice versa.
+        </p>
+      </ApprovalsSecondary>
+
+      <ApprovalsSecondary title="Who can request and decide">
+        <dl className="kv-list kv-list-stacked">
+          <dt>List</dt>
+          <dd>Requires aaa.intent:read.</dd>
+          <dt>Request</dt>
+          <dd>
+            Requires aaa.apply:request. Requesting creates a pending
+            gate record only — nothing is executed.
+          </dd>
+          <dt>Decide</dt>
+          <dd>
+            Requires change:approve, plus a reason recorded with the
+            decision. The requester can never decide their own
+            request — the engine refuses self-approval and
+            self-rejection alike, and an already-decided record
+            cannot be decided again.
+          </dd>
+        </dl>
+      </ApprovalsSecondary>
+
       {requestOpen ? (
         <Dialog
           title="Request approval"
@@ -466,6 +632,11 @@ export function ApprovalsPage() {
         >
           <form onSubmit={requestForm.handleSubmit} noValidate>
             <ValidationSummary errors={requestForm.errorList} />
+            <p className="form-note" style={{ marginTop: 0 }}>
+              This creates a pending gate record only. It does not
+              execute the change, and approval later will not execute
+              it either.
+            </p>
             <TextField
               label="Change title"
               required
@@ -521,16 +692,17 @@ export function ApprovalsPage() {
               {formatDate(decision.approval.requestedAt)}
             </p>
             <p className="form-note">
-              You cannot approve your own request — the Rust AAA engine
-              enforces this.{" "}
+              This records your decision and reason on the gate record
+              only — it does not execute the change. You cannot decide
+              your own request; the engine enforces this.{" "}
               {isDesignPreview
                 ? "Design preview: this records the decision on the preview rows only."
-                : "The decision and its reason are recorded in the audit log."}
+                : "An already-decided record cannot be decided again."}
             </p>
             <Textarea
               label="Reason"
               required
-              hint="Recorded with the decision in the audit log."
+              hint="Recorded with the decision."
               {...form.fieldProps("reason")}
             />
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -554,6 +726,6 @@ export function ApprovalsPage() {
           </form>
         </Dialog>
       ) : null}
-    </div>
+    </ApprovalsWorkspace>
   );
 }
