@@ -17,8 +17,8 @@ Living snapshot. Honest labels: *done* = built + parent-verified;
   dark/light, density, live update log pane. Design contract:
   `docs/ui-design-contract.md`. Visual-audit fixes (chevron, bare-input
   theming, topbar, table scroll, log pane, login/Studio mobile)
-  screenshot-verified, UI tests 12/12 — **committed local only, not
-  yet pushed**; live visual check after promotion still owed.
+  screenshot-verified, UI tests 12/12 — **live in `d182c25`**;
+  separate Automation Studio nav verified live 2026-12-08.
   Gaps: `control.wait_approval` not authorable, no `save_as`,
   simulation does not execute catalogue actions.
 - **Gate 1 (#28):** approved by Muse + Qwen + ChatGPT, closed.
@@ -40,25 +40,19 @@ Living snapshot. Honest labels: *done* = built + parent-verified;
 - **Counts:** schema v30 deployed · 462 methods · 436 event types ·
   561 catalogue entries · 20 topics · 56 permissions.
 
-## In flight — #35 Docker self-update (promotion unproven)
+## #35 Docker self-update — GUI promotion proven, drills owed
 
-Adoption + bootstrap promotion done on the operator server
-(deployed `7b384d2`, health up). GUI attempts have live-proven:
-candidate build, provenance, pre-gate probes (env write/rename,
-backups, repo, candidate contract), gate set, drain, old stop,
-verified backup, `.env` candidate CAS (ambient CAP_CHOWN), candidate
-start, and clean rollback including backup restore and gate clear.
-Latest rollback cause: candidate engine socket not ready at
-`set-stage migrating` (peercred ENOENT, no wait) — socket-wait fix
-`2ba538d` is the running GUI candidate; updater suites 143/0.
-DeepSeek E2E audit P0/P1 fixes integrated (crash terminalize,
-healthy-candidate finalize, pre-gate probes, GUI operator recovery).
+**GUI promotion proven live 2026-12-08:** Update-button promotion
+`7b384d2` → `d182c25` on the operator server; final-steady-state
+ok, gate cleared, tailErrors empty, Admin sign-in verified, new GUI
+live with separate Automation Studio nav (Builder/Approvals/Runs).
+Update log pane showed 23 lines through promotion in the live
+session. **Gap:** log pane does not persist after refresh/sign-in.
+#37 (promotion test issue) closing on this proof.
 
-Still owed before #35 can close: GUI Update-button promotion proof
-with visible progress, rollback drill, adoption verify incl.
-fake-listener proof, bundle passphrase into the temporary vault +
-shred adoption log. **Do not claim GUI update works until promotion
-is observed.**
+Still owed before #35 can close: rollback drill, adoption verify
+incl. fake-listener proof, bundle passphrase into the temporary
+vault + shred adoption log, log-pane persistence fix.
 
 ## Backlog plans (drafted, not agreed/built)
 
