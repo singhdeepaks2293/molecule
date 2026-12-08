@@ -1456,18 +1456,26 @@ test("itsm pending approvals #60 workspace contract", () => {
   assert.match(shell, /open=\{!focus && open\}/);
   assert.match(shell, /separate from\s+the AAA Approvals screen/);
   assert.match(shell, /waiting workflow run is not an approval/);
-  assert.match(shell, /requester cannot\s+approve their own change \(R1\)/);
+  assert.match(shell, /requester cannot\s+approve their own record \(R1\)/);
   assert.match(shell, /delegation decides nothing/);
   assert.match(page, /<PendingApprovalsWorkspace>/);
   // Queue honesty: engine total, latest 100, loaded-rows scope.
-  assert.match(page, /Showing \$\{pending\.length\} of \$\{total/);
-  assert.match(page, /latest 100 loaded; search, filters and sorting cover loaded rows only/);
+  assert.match(page, /Showing \$\{rows\.length\} loaded pending approvals/);
+  assert.match(page, /latest 100 loaded; \$\{generic\.length\} generic, latest 200 loaded/);
+  // Aggregate queue: generic + change, Rust eligibility, CAS, read perm.
+  assert.match(page, /listGenericApprovals\(\{ state: "pending" \}\)/);
+  assert.match(page, /itsm\.approval:read/);
+  assert.match(page, /expectedVersion: row\.approval\.version/);
+  assert.match(page, /expectedVersion: row\.change\.approval\?\.version/);
+  assert.match(page, /approval\.eligible/);
+  assert.match(page, /Generic approvals unavailable/);
+  assert.match(page, /Change approvals unavailable/);
   assert.match(page, /Pending-approval total unknown until the queue loads/);
   assert.match(page, /of loaded awaiting your decision/);
   assert.match(page, /<PendingApprovalsSecondary title="Queue scope/);
   assert.match(lib, /return "Unknown policy"/);
   assert.match(page, /unknown risk never looks low\/benign/);
-  assert.match(page, /No approval instance recorded/);
+  assert.match(page, /Eligibility unknown — reload before deciding/);
   // Stale retention, approver-list honesty, safe errors only.
   assert.match(page, /usePendingApprovalsLoad\(\)/);
   assert.match(page, /PendingApprovalsStaleBanner/);

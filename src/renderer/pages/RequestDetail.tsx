@@ -1124,12 +1124,16 @@ export function RequestDetailPage({ number }: { number: string }) {
             onSubmit={async (decision, reason) => {
               await runMutation(
                 decision === "approve" ? "Request approved." : "Request rejected.",
-                () =>
-                  step4Requests.decideApproval({
+                async () => {
+                  const ap = await getApi().getGenericApproval({ id: request.approvalInstanceId! });
+                  if (!ap.ok) return ap;
+                  return step4Requests.decideApproval({
                     approvalId: request.approvalInstanceId!,
                     decision,
                     reason,
-                  }),
+                    expectedVersion: ap.data.version,
+                  });
+                },
               );
             }}
           />

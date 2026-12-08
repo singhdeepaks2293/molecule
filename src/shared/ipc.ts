@@ -334,6 +334,7 @@ export const PERMISSIONS = [
   "itsm.sla:manage",
   "itsm.knowledge:read",
   "itsm.knowledge:write",
+  "itsm.approval:read",
   "itsm.approval:decide",
 ] as const;
 
@@ -1722,8 +1723,8 @@ export interface MoleculeApi {
   // but still bumps the version).
   listGenericApprovals(req: { sessionId: string; recordType?: "problem" | "request" | "knowledge"; state?: string }): Promise<ApiResult<GenericApproval[]>>;
   getGenericApproval(req: { sessionId: string; id: string }): Promise<ApiResult<GenericApproval>>;
-  decideGenericApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; delegateTo?: string; stepIndex?: number }): Promise<ApiResult<GenericApproval>>;
-  revokeGenericApproval(req: { sessionId: string; approvalId: string; reason: string }): Promise<ApiResult<GenericApproval>>;
+  decideGenericApproval(req: { sessionId: string; approvalId: string; decision?: "approve" | "reject"; reason?: string; delegateTo?: string; stepIndex?: number; expectedVersion: number }): Promise<ApiResult<GenericApproval>>;
+  revokeGenericApproval(req: { sessionId: string; approvalId: string; reason: string; expectedVersion: number }): Promise<ApiResult<GenericApproval>>;
   listProblems(req: { sessionId: string; lifecycleState?: ProblemLifecycleState; ownerId?: string; knownError?: boolean; id?: string; number?: string }): Promise<ApiResult<Problem[]>>;
   getProblem(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<Problem>>;
   createProblem(req: { sessionId: string; title: string; description?: string; ownerId?: string; assignmentGroup?: string; investigationTeam?: string[]; configurationItemIds?: string[]; affectedServices?: string[]; trendNotes?: string; impactAssessment?: string; reviewCadenceDays?: number; linkedIncidentIds?: string[] }): Promise<ApiResult<Problem>>;
@@ -1755,7 +1756,7 @@ export interface MoleculeApi {
   transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string; uncatalogued?: string }): Promise<ApiResult<ServiceRequest>>;
   triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string; uncatalogued?: string }): Promise<ApiResult<ServiceRequest>>;
   requestRequestApproval(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
-  decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; stepIndex?: number }): Promise<ApiResult<GenericApproval>>;
+  decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; stepIndex?: number; expectedVersion: number }): Promise<ApiResult<GenericApproval>>;
   startRequestFulfilment(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
   updateRequestTask(req: { sessionId: string; id?: string; number?: string; version: number; taskId: string; state: FulfilmentTaskState; evidence?: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;
   fulfilRequest(req: { sessionId: string; id?: string; number?: string; version: number; fulfilmentEvidence: string; reason?: string }): Promise<ApiResult<ServiceRequest>>;
@@ -4530,6 +4531,9 @@ export interface ChangeApprovalInstance {
   templateId?: string | null;
   templateVersion?: number | null;
   revalidationReason?: string | null;
+  version: number;
+  eligible?: boolean;
+  blockReason?: string | null;
 }
 
 export type ChangeStepState = "pending" | "done" | "failed" | "skipped";
@@ -4975,6 +4979,7 @@ export interface DecideChangeApprovalRequest {
   /** Delegation (SoD R5): records that the caller delegates their
    *  decider slot to another user; decides nothing. */
   delegateTo?: string;
+  expectedVersion: number;
 }
 
 export interface RevokeChangeApprovalRequest {
@@ -5893,6 +5898,10 @@ export interface GenericApproval {
   revokedBy?: string | null;
   revokedReason?: string | null;
   decisions: ApprovalDecision[];
+  version: number;
+  eligible?: boolean;
+  blockReason?: string | null;
+  eligibleStepIndex?: number | null;
 }
 
 

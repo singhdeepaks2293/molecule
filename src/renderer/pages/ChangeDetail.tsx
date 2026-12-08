@@ -1486,6 +1486,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
                   approvalId: ch.approval?.id,
                   decision: action === "decide-approve" ? "approve" : "reject",
                   reason,
+                  expectedVersion: ch.approval?.version ?? 0,
                 }),
             )
           }
@@ -1502,6 +1503,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
                 number: ch.number,
                 approvalId: ch.approval?.id,
                 delegateTo,
+                expectedVersion: ch.approval?.version ?? 0,
               }),
             )
           }

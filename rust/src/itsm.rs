@@ -197,6 +197,7 @@ pub const PERM_SLA_READ: &str = "itsm.sla:read";
 pub const PERM_SLA_MANAGE: &str = "itsm.sla:manage";
 pub const PERM_KNOWLEDGE_READ: &str = "itsm.knowledge:read";
 pub const PERM_KNOWLEDGE_WRITE: &str = "itsm.knowledge:write";
+pub const PERM_APPROVAL_READ: &str = "itsm.approval:read";
 pub const PERM_APPROVAL_DECIDE: &str = "itsm.approval:decide";
 pub const PERM_CUSTOM_FIELDS_MANAGE: &str = "itsm.custom-fields:manage";
 pub const PERM_RECORD_DELETE: &str = "itsm.record:delete";
@@ -5437,7 +5438,7 @@ fn change_custom_fields_of(conn: &Connection, record_id: &str) -> Result<Value, 
 fn load_approval(conn: &Connection, approval_id: &str) -> Result<Option<Value>, ApiError> {
     let row = conn
         .query_row(
-            "SELECT id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason, pre_approved_template, template_id, template_version, revalidation_reason FROM itsm_change_approvals WHERE id = ?1",
+            "SELECT id, change_id, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason, pre_approved_template, template_id, template_version, revalidation_reason, version FROM itsm_change_approvals WHERE id = ?1",
             params![approval_id],
             |r| {
                 Ok((
@@ -5460,6 +5461,7 @@ fn load_approval(conn: &Connection, approval_id: &str) -> Result<Option<Value>, 
                     r.get::<_, Option<String>>(16)?,
                     r.get::<_, Option<i64>>(17)?,
                     r.get::<_, Option<String>>(18)?,
+                r.get::<_, i64>(19)?,
                 ))
             },
         )
@@ -5485,6 +5487,7 @@ fn load_approval(conn: &Connection, approval_id: &str) -> Result<Option<Value>, 
         template_id,
         template_version,
         revalidation_reason,
+        version,
     )) = row
     else {
         return Ok(None);
@@ -5503,7 +5506,7 @@ fn load_approval(conn: &Connection, approval_id: &str) -> Result<Option<Value>, 
         "preApprovedTemplate": pre_approved != 0,
         "templateId": template_id, "templateVersion": template_version,
         "revalidationReason": revalidation_reason,
-        "decisions": decisions,
+        "decisions": decisions, "version": version,
     })))
 }
 
@@ -6111,7 +6114,7 @@ fn refresh_approval_expiry(engine: &Engine, row: &ChangeRow) -> Result<bool, Api
     in_tx(engine, |engine| {
         let conn = &engine.conn;
         conn.execute(
-            "UPDATE itsm_change_approvals SET state = 'expired' WHERE id = ?1",
+            "UPDATE itsm_change_approvals SET version = version + 1, state = 'expired' WHERE id = ?1",
             params![instance_id],
         )
         .map_err(ApiError::from)?;
@@ -6983,8 +6986,48 @@ pub fn get_change(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     change_json(engine, &row)
 }
 
+
+/// Rust-authoritative change-approval eligibility for the caller.
+fn change_approval_eligibility(ctx: &SessionCtx, row: &ChangeRow, inst: &Value) -> (bool, Option<String>) {
+    if !ctx.has(PERM_CHANGE_APPROVE) {
+        return (false, Some(format!("Requires the {PERM_CHANGE_APPROVE} permission.")));
+    }
+    if row.approval_state != "pending" || inst["state"] != "pending" {
+        return (false, Some("This change has no pending approval to decide.".into()));
+    }
+    if ctx.username == row.requester_id || ctx.username == row.created_by {
+        return (false, Some("You requested this change — the requester cannot approve their own change (separation of duties, rule R1).".into()));
+    }
+    let policy = &inst["policy"];
+    let current_step = inst["currentStep"].as_i64().unwrap_or(0);
+    let step_deciders = policy_step_deciders(policy, current_step);
+    let delegations: Vec<Value> = inst["delegations"].as_array().cloned().unwrap_or_default();
+    let is_step = step_deciders.contains(&ctx.username);
+    let delegate_from = delegations.iter().find(|d| d["to"].as_str() == Some(ctx.username.as_str()) && step_deciders.iter().any(|s| Some(s.as_str()) == d["from"].as_str())).and_then(|d| d["from"].as_str().map(|x| x.to_string()));
+    if !is_step && delegate_from.is_none() {
+        return (false, Some("You are not a decider on this change's current approval step.".into()));
+    }
+    let slot = if is_step { ctx.username.clone() } else { delegate_from.unwrap() };
+    let decisions: Vec<Value> = inst["decisions"].as_array().cloned().unwrap_or_default();
+    if slot_decided(&decisions, &slot, current_step).is_some() {
+        return (false, Some("You have already recorded a decision on this approval.".into()));
+    }
+    (true, None)
+}
+
 pub fn list_changes(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(params, "itsm.change.list", Some(PERM_CHANGE_READ))?;
+    let ctx = engine.require_session(params, "itsm.change.list", Some(PERM_CHANGE_READ))?;
+    // Expiry reconcile on read: pending approvals past expiry are
+    // expired (change back to draft) before listing/counting, so
+    // the pending queue never shows dead approvals.
+    {
+        let mut stmt = engine.conn.prepare(&format!("SELECT {CHANGE_COLS} FROM itsm_changes WHERE approval_state = 'pending' AND deleted_at IS NULL")).map_err(ApiError::from)?;
+        let rows = stmt.query_map([], ChangeRow::from_row).map_err(ApiError::from)?;
+        let mut pending_rows = Vec::new();
+        for r in rows { pending_rows.push(r.map_err(ApiError::from)?); }
+        drop(stmt);
+        for r in &pending_rows { let _ = refresh_approval_expiry(engine, r)?; }
+    }
     if let Some(s) = p_opt_str(params, "lifecycleState") {
         if ChangeState::from_str(s).is_none() {
             return Err(ApiError::validation(format!("Unknown lifecycleState: {s}")));
@@ -7045,7 +7088,14 @@ pub fn list_changes(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
     let mut out = Vec::new();
     for row in rows {
         let row = row.map_err(ApiError::from)?;
-        out.push(change_json(engine, &row)?);
+        let mut v = change_json(engine, &row)?;
+        // Rust-authoritative eligibility for the caller.
+        if let Some(ap) = v.get_mut("approval").and_then(|a| a.as_object_mut()) {
+            let (eligible, reason) = change_approval_eligibility(&ctx, &row, &Value::Object(ap.clone()));
+            ap.insert("eligible".into(), json!(eligible));
+            ap.insert("blockReason".into(), json!(reason));
+        }
+        out.push(v);
     }
     Ok(json!({"changes": out, "total": total, "limit": limit, "offset": offset}))
 }
@@ -7569,7 +7619,7 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
             // change loses its approved state.
             if let Some(inst_id) = &row.approval_instance_id {
                 conn.execute(
-                    "UPDATE itsm_change_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = 'template deviation: instance routes as Normal' WHERE id = ?2 AND state = 'approved'",
+                    "UPDATE itsm_change_approvals SET version = version + 1, state = 'revoked', revoked_by = ?1, revoked_reason = 'template deviation: instance routes as Normal' WHERE id = ?2 AND state = 'approved'",
                     params![ctx_username, inst_id],
                 )
                 .map_err(ApiError::from)?;
@@ -7607,7 +7657,7 @@ pub fn update_change(engine: &Engine, params: &Value) -> Result<Value, ApiError>
             let reason = format!("Material fields changed after approval: {material_list}");
             if let Some(inst_id) = &row.approval_instance_id {
                 conn.execute(
-                    "UPDATE itsm_change_approvals SET state = 'revalidation-required', revalidation_reason = ?1 WHERE id = ?2 AND state = 'approved'",
+                    "UPDATE itsm_change_approvals SET version = version + 1, state = 'revalidation-required', revalidation_reason = ?1 WHERE id = ?2 AND state = 'approved'",
                     params![reason, inst_id],
                 )
                 .map_err(ApiError::from)?;
@@ -7777,7 +7827,7 @@ fn do_cancel(
         // `approved` while its instance is revoked.
         let revoked = if let Some(inst_id) = &row.approval_instance_id {
             conn.execute(
-                "UPDATE itsm_change_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = 'change cancelled' WHERE id = ?2 AND state IN ('approved', 'pending', 'revalidation-required')",
+                "UPDATE itsm_change_approvals SET version = version + 1, state = 'revoked', revoked_by = ?1, revoked_reason = 'change cancelled' WHERE id = ?2 AND state IN ('approved', 'pending', 'revalidation-required')",
                 params![ctx_username, inst_id],
             )
             .map_err(ApiError::from)?
@@ -7981,7 +8031,7 @@ pub fn transition_change(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                 let conn = &engine.conn;
                 if let Some(inst_id) = &row.approval_instance_id {
                     conn.execute(
-                        "UPDATE itsm_change_approvals SET state = 'superseded' WHERE id = ?1 AND state IN ('approved', 'pending', 'revalidation-required')",
+                        "UPDATE itsm_change_approvals SET version = version + 1, state = 'superseded' WHERE id = ?1 AND state IN ('approved', 'pending', 'revalidation-required')",
                         params![inst_id],
                     )
                     .map_err(ApiError::from)?;
@@ -8273,6 +8323,13 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )));
     }
     let inst_id = inst["id"].as_str().unwrap_or("").to_string();
+    if let Some(v) = params.get("expectedVersion") {
+        let Some(v) = v.as_i64() else { return Err(ApiError::validation("expectedVersion must be an integer")); };
+        let cur = inst["version"].as_i64().unwrap_or(1);
+        if v != cur {
+            return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {cur}); refresh and retry")));
+        }
+    }
     let policy: Value = inst["policy"].clone();
     let current_step = inst["currentStep"].as_i64().unwrap_or(0);
     let step_deciders = policy_step_deciders(&policy, current_step);
@@ -8329,7 +8386,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             engine
                 .conn
                 .execute(
-                    "UPDATE itsm_change_approvals SET delegations_json = ?1 WHERE id = ?2",
+                    "UPDATE itsm_change_approvals SET version = version + 1, delegations_json = ?1 WHERE id = ?2",
                     params![
                         serde_json::to_string(&new_delegations)
                             .unwrap_or_else(|_| "[]".to_string()),
@@ -8486,7 +8543,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         match outcome {
             Some("approved") => {
                 conn.execute(
-                    "UPDATE itsm_change_approvals SET state = 'approved', decided_at = ?1, decided_by = ?2 WHERE id = ?3",
+                    "UPDATE itsm_change_approvals SET version = version + 1, state = 'approved', decided_at = ?1, decided_by = ?2 WHERE id = ?3",
                     params![decided_at, decider, inst_id],
                 )
                 .map_err(ApiError::from)?;
@@ -8507,7 +8564,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             }
             Some("rejected") => {
                 conn.execute(
-                    "UPDATE itsm_change_approvals SET state = 'rejected', decided_at = ?1, decided_by = ?2 WHERE id = ?3",
+                    "UPDATE itsm_change_approvals SET version = version + 1, state = 'rejected', decided_at = ?1, decided_by = ?2 WHERE id = ?3",
                     params![decided_at, decider, inst_id],
                 )
                 .map_err(ApiError::from)?;
@@ -8545,7 +8602,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
                 let next = current_step + 1;
                 let next_deciders = policy_step_deciders(&policy, next);
                 conn.execute(
-                    "UPDATE itsm_change_approvals SET current_step = ?1, deciders_json = ?2 WHERE id = ?3",
+                    "UPDATE itsm_change_approvals SET version = version + 1, current_step = ?1, deciders_json = ?2 WHERE id = ?3",
                     params![next, serde_json::to_string(&next_deciders).unwrap_or_else(|_| "[]".to_string()), inst_id],
                 )
                 .map_err(ApiError::from)?;
@@ -8639,7 +8696,7 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     in_tx(engine, |engine| {
         let conn = &engine.conn;
         conn.execute(
-            "UPDATE itsm_change_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = ?2 WHERE id = ?3",
+            "UPDATE itsm_change_approvals SET version = version + 1, state = 'revoked', revoked_by = ?1, revoked_reason = ?2 WHERE id = ?3",
             params![ctx_username, reason, inst_id],
         )
         .map_err(ApiError::from)?;

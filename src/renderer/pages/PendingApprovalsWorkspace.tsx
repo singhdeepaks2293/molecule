@@ -9,8 +9,8 @@ import {
 import { Button } from "../components/primitives";
 import type { ApiError } from "../../shared/ipc";
 /**
- * ITSM Pending Approvals workspace (#60): the change-approval
- * queue in one scoped shell
+ * ITSM Pending Approvals workspace (#60): the aggregate approval
+ * queue (change + generic problem/request/knowledge) in one scoped shell
  * (`.itsm--scoped itsm--pending-approvals`), macOS-clean,
  * ledger-first. This queue stays separate from the AAA
  * Approvals screen and from Automation Studio approvals
@@ -149,18 +149,18 @@ export function PendingApprovalsWorkspace({
         }}
       >
         <summary className="itsm-fold-summary">
-          How Pending Approvals works — change approvals only, self-approval
+          How Pending Approvals works — change and generic approvals in one queue, self-approval
           disabled, stale stays labelled
         </summary>
         <div className="itsm-guide-body">
           <p>
-            This is the ITSM change-approval queue. It stays separate from
+            This is the aggregate ITSM approval queue: change approvals plus generic problem, request and knowledge approvals, each labelled by kind and decided through its own engine path. It stays separate from
             the AAA Approvals screen and from Automation Studio approvals —
             different records, different separation-of-duties rules, never
             merged, and a waiting workflow run is not an approval.
             Separation of duties is engine-enforced: the requester cannot
-            approve their own change (R1), delegation decides nothing, and
-            a rejection is terminal for the change.
+            approve their own record (R1), delegation decides nothing, and
+            a rejection is terminal for a change. Eligibility and expiry are engine-computed; expired approvals are reconciled on load and never shown as pending.
           </p>
           <p>
             The engine reports a total for pending approvals and the queue

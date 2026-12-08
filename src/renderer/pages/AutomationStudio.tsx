@@ -1534,7 +1534,7 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
     const { approval, action, stepIndex: step } = confirm;
     setBusy(true);
     const res = await getApi().decideGenericApproval({
-      approvalId: approval.id, decision: action, reason: reason.trim(), stepIndex: step,
+      approvalId: approval.id, decision: action, reason: reason.trim(), stepIndex: step, expectedVersion: approval.version,
     });
     setConfirm(null);
     if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }

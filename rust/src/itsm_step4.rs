@@ -64,7 +64,7 @@ use crate::{
         self, correlation_from, enqueue_event_for, in_tx, is_valid_date,
         load_custom_field_def_by_key, p_bool, p_nullable_str, p_opt_i64, p_opt_str, p_str,
         parse_instant, parse_str_array, store_custom_field_value, to_json_array, valid_text,
-        validate_custom_value, CustomFieldDef, PERM_APPROVAL_DECIDE, PERM_CATALOG_READ,
+        validate_custom_value, CustomFieldDef, PERM_APPROVAL_DECIDE, PERM_APPROVAL_READ, PERM_CATALOG_READ,
         PERM_CATALOG_WRITE, PERM_CMDB_READ, PERM_CMDB_WRITE, PERM_KNOWLEDGE_READ,
         PERM_KNOWLEDGE_WRITE, PERM_PROBLEM_READ, PERM_PROBLEM_WRITE, PERM_RECORD_DELETE,
         PERM_REQUEST_READ, PERM_REQUEST_WRITE, PERM_SLA_MANAGE, PERM_SLA_READ,
@@ -759,11 +759,12 @@ struct ApprovalRow {
     decided_by: Option<String>,
     revoked_by: Option<String>,
     revoked_reason: Option<String>,
+    version: i64,
 }
 
 fn load_approval(conn: &Connection, approval_id: &str) -> Result<ApprovalRow, ApiError> {
     conn.query_row(
-        "SELECT id, record_type, record_id, record_number, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason FROM itsm_approvals WHERE id = ?1",
+        "SELECT id, record_type, record_id, record_number, policy_type, policy_json, state, current_step, deciders_json, delegations_json, expires_at, requested_by, requested_at, decided_at, decided_by, revoked_by, revoked_reason, version FROM itsm_approvals WHERE id = ?1",
         params![approval_id],
         |r| {
             Ok(ApprovalRow {
@@ -784,6 +785,7 @@ fn load_approval(conn: &Connection, approval_id: &str) -> Result<ApprovalRow, Ap
                 decided_by: r.get(14)?,
                 revoked_by: r.get(15)?,
                 revoked_reason: r.get(16)?,
+                version: r.get(17)?,
             })
         },
     )
@@ -829,7 +831,7 @@ fn approval_json(row: &ApprovalRow, conn: &Connection) -> Result<Value, ApiError
         "expiresAt": row.expires_at, "requestedBy": row.requested_by,
         "requestedAt": row.requested_at, "decidedAt": row.decided_at,
         "decidedBy": row.decided_by, "revokedBy": row.revoked_by,
-        "revokedReason": row.revoked_reason, "decisions": decisions,
+        "revokedReason": row.revoked_reason, "decisions": decisions, "version": row.version,
     }))
 }
 
@@ -848,11 +850,20 @@ fn refresh_approval_expiry(conn: &Connection, row: &ApprovalRow) -> Result<bool,
     if chrono::Utc::now() <= exp_dt {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE itsm_approvals SET state = 'expired' WHERE id = ?1",
-        params![row.id],
-    )
-    .map_err(ApiError::from)?;
+    let n = conn
+        .execute(
+            "UPDATE itsm_approvals SET state = 'expired', version = version + 1 WHERE id = ?1 AND version = ?2 AND state = 'pending'",
+            params![row.id, row.version],
+        )
+        .map_err(ApiError::from)?;
+    if n == 0 {
+        return Ok(false);
+    }
+    // Reconcile the gated record so it never stays pending-approval
+    // behind an expired instance (request returns to triaged).
+    if row.record_type == "request" {
+        set_record_approval_state(conn, "request", &row.record_id, "expired", Some("triaged"), None)?;
+    }
     Ok(true)
 }
 
@@ -929,6 +940,70 @@ fn set_record_approval_state(
     Ok(())
 }
 
+
+/// Rust-authoritative eligibility for the caller (Pending Approvals
+/// P0): renderer must not recompute decider/SoD/already-decided.
+/// Returns (eligible, block_reason, eligible_step_index).
+fn approval_eligibility(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) -> Result<(bool, Option<String>, Option<i64>), ApiError> {
+    if !ctx.has(PERM_APPROVAL_DECIDE) {
+        return Ok((false, Some(format!("Requires the {PERM_APPROVAL_DECIDE} permission.")), None));
+    }
+    if row.state != "pending" {
+        return Ok((false, Some(format!("Approval is '{}', not pending.", row.state)), None));
+    }
+    let requester = record_requester(&engine.conn, &row.record_type, &row.record_id)?;
+    match &requester {
+        None => return Ok((false, Some("Record requester is unknown; deciding is refused (fail-closed).".into()), None)),
+        Some(r) if r == &ctx.username => return Ok((false, Some("You requested this record — the requester cannot approve their own record.".into()), None)),
+        _ => {}
+    }
+    let policy: Value = serde_json::from_str(&row.policy_json).unwrap_or(json!({}));
+    let steps: Vec<Value> = policy.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
+    let candidate_steps: Vec<usize> = match row.policy_type.as_str() {
+        "sequential" | "single" => vec![row.current_step as usize],
+        _ => (0..steps.len()).collect(),
+    };
+    let mut already = false;
+    for step_index in candidate_steps {
+        let Some(step) = steps.get(step_index) else { continue };
+        let deciders = step.get("deciders").cloned().unwrap_or(json!({}));
+        let roles: Vec<String> = deciders.get("roles").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
+        let users: Vec<String> = deciders.get("users").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
+        let direct = users.iter().any(|u| u == &ctx.username) || roles.iter().any(|r| ctx.roles.iter().any(|ur| ur == r));
+        let delegated = delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()));
+        if !direct && !delegated { continue; }
+        let n: i64 = engine.conn.query_row("SELECT COUNT(*) FROM itsm_approval_decisions WHERE approval_id = ?1 AND step_index = ?2 AND decider = ?3", params![row.id, step_index as i64, ctx.username], |r| r.get(0)).map_err(ApiError::from)?;
+        if n > 0 { already = true; continue; }
+        return Ok((true, None, Some(step_index as i64)));
+    }
+    if already {
+        return Ok((false, Some("You have already recorded a decision on this approval.".into()), None));
+    }
+    Ok((false, Some("You are not an eligible decider for this approval.".into()), None))
+}
+
+fn approval_json_for(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) -> Result<Value, ApiError> {
+    let mut out = approval_json(row, &engine.conn)?;
+    let (eligible, reason, step) = approval_eligibility(engine, ctx, row)?;
+    out["eligible"] = json!(eligible);
+    out["blockReason"] = json!(reason);
+    out["eligibleStepIndex"] = json!(step);
+    Ok(out)
+}
+
+fn check_expected_version(params: &Value, current: i64) -> Result<(), ApiError> {
+    if let Some(v) = params.get("expectedVersion") {
+        let Some(v) = v.as_i64() else {
+            return Err(ApiError::validation("expectedVersion must be an integer"));
+        };
+        if v != current {
+            return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {current}); refresh and retry")));
+        }
+    }
+    Ok(())
+}
+
 /// Decide (or delegate) a generic approval instance. `on_approved`
 /// / `on_rejected` are applied by the caller after the decision is
 /// recorded, inside the same transaction.
@@ -950,6 +1025,7 @@ fn decide_approval_inner(
             row.state
         )));
     }
+    check_expected_version(params, row.version)?;
     // Delegation: records the delegation, no decision (Step 3 pattern).
     if let Some(delegate_to) = p_opt_str(params, "delegateTo") {
         if !ctx.has(PERM_APPROVAL_DECIDE) {
@@ -958,6 +1034,21 @@ fn decide_approval_inner(
             )));
         }
         let delegate = valid_text(delegate_to, "delegateTo", 200)?;
+        let (eligible, reason, _) = approval_eligibility(engine, ctx, &row)?;
+        if !eligible {
+            return Err(ApiError::denied(reason.unwrap_or_else(|| "Only an eligible decider may delegate".into())));
+        }
+        if delegate == ctx.username {
+            return Err(ApiError::validation("Cannot delegate to yourself"));
+        }
+        let delegate_user = engine.get_user(&delegate).map_err(ApiError::from)?.ok_or_else(|| ApiError::validation(format!("Delegate not found: {delegate}")))?;
+        if delegate_user.status != "active" {
+            return Err(ApiError::validation(format!("Delegate {delegate} is not active")));
+        }
+        let delegate_perms = engine.permissions_for_roles(&delegate_user.roles).map_err(ApiError::from)?;
+        if !delegate_perms.iter().any(|p| p == PERM_APPROVAL_DECIDE) {
+            return Err(ApiError::validation(format!("Delegate {delegate} does not hold {PERM_APPROVAL_DECIDE}")));
+        }
         let requester = record_requester(&engine.conn, &row.record_type, &row.record_id)?;
         if requester.is_none() {
             return Err(ApiError::denied(
@@ -982,10 +1073,11 @@ fn decide_approval_inner(
             engine
                 .conn
                 .execute(
-                    "UPDATE itsm_approvals SET delegations_json = ?1 WHERE id = ?2",
+                    "UPDATE itsm_approvals SET delegations_json = ?1, version = version + 1 WHERE id = ?2 AND version = ?3 AND state = 'pending'",
                     params![
                         serde_json::to_string(&delegations).unwrap_or_else(|_| "[]".to_string()),
-                        row_id
+                        row_id,
+                        row.version
                     ],
                 )
                 .map_err(ApiError::from)?;
@@ -1097,8 +1189,10 @@ fn decide_approval_inner(
         })
         .unwrap_or_default();
     let user_roles = &ctx.roles;
+    let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
     let eligible = users.iter().any(|u| u == &ctx.username)
-        || roles.iter().any(|r| user_roles.iter().any(|ur| ur == r));
+        || roles.iter().any(|r| user_roles.iter().any(|ur| ur == r))
+        || delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()));
     if !eligible {
         return Err(ApiError::denied(format!(
             "User {} is not an eligible decider for step {step_index} of this approval",
@@ -1197,11 +1291,12 @@ fn decide_approval_inner(
             _ => None,
         };
         if let Some(final_state) = state {
-            conn.execute(
-                "UPDATE itsm_approvals SET state = ?1, decided_at = ?2, decided_by = ?3 WHERE id = ?4",
-                params![final_state, now_str(), ctx_username, approval_id2],
+            let n = conn.execute(
+                "UPDATE itsm_approvals SET state = ?1, decided_at = ?2, decided_by = ?3, version = version + 1 WHERE id = ?4 AND version = ?5 AND state = 'pending'",
+                params![final_state, now_str(), ctx_username, approval_id2, row.version],
             )
             .map_err(ApiError::from)?;
+            if n == 0 { return Err(ApiError::conflict("Approval changed concurrently; refresh and retry")); }
             // Mirror onto the record.
             match (record_type.as_str(), final_state) {
                 ("request", "approved") => {
@@ -1250,12 +1345,17 @@ fn decide_approval_inner(
             }
             Ok(Some(final_state.to_string()))
         } else {
+            if row.policy_type != "sequential" {
+                let n = conn.execute("UPDATE itsm_approvals SET version = version + 1 WHERE id = ?1 AND version = ?2 AND state = 'pending'", params![approval_id2, row.version]).map_err(ApiError::from)?;
+                if n == 0 { return Err(ApiError::conflict("Approval changed concurrently; refresh and retry")); }
+            }
             if row.policy_type == "sequential" {
-                conn.execute(
-                    "UPDATE itsm_approvals SET current_step = ?1 WHERE id = ?2",
-                    params![step_index as i64 + 1, approval_id2],
+                let n = conn.execute(
+                    "UPDATE itsm_approvals SET current_step = ?1, version = version + 1 WHERE id = ?2 AND version = ?3 AND state = 'pending'",
+                    params![step_index as i64 + 1, approval_id2, row.version],
                 )
                 .map_err(ApiError::from)?;
+                if n == 0 { return Err(ApiError::conflict("Approval changed concurrently; refresh and retry")); }
             }
             Ok(None)
         }
@@ -1275,7 +1375,10 @@ fn decide_approval_inner(
 }
 
 pub fn list_approvals(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(params, "itsm.approval.list", Some(PERM_APPROVAL_DECIDE))?;
+    let ctx = engine.require_session(params, "itsm.approval.list", None)?;
+    if !ctx.has(PERM_APPROVAL_READ) && !ctx.has(PERM_APPROVAL_DECIDE) {
+        return Err(ApiError::denied(format!("Missing permission: {PERM_APPROVAL_READ}")));
+    }
     let record_type = p_opt_str(params, "recordType");
     let state = p_opt_str(params, "state");
     let mut sql = "SELECT id FROM itsm_approvals WHERE 1=1".to_string();
@@ -1299,15 +1402,26 @@ pub fn list_approvals(engine: &Engine, params: &Value) -> Result<Value, ApiError
     for row in rows {
         let id = row.map_err(ApiError::from)?;
         let ap = load_approval(&engine.conn, &id)?;
-        out.push(approval_json(&ap, &engine.conn)?);
+        // Expiry reconcile on read: expired never stays pending.
+        let _ = refresh_approval_expiry(&engine.conn, &ap)?;
+        let ap = load_approval(&engine.conn, &id)?;
+        if let Some(st) = state {
+            if ap.state != st { continue; }
+        }
+        out.push(approval_json_for(engine, &ctx, &ap)?);
     }
     Ok(Value::Array(out))
 }
 
 pub fn get_approval(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let _ctx = engine.require_session(params, "itsm.approval.get", Some(PERM_APPROVAL_DECIDE))?;
+    let ctx = engine.require_session(params, "itsm.approval.get", None)?;
+    if !ctx.has(PERM_APPROVAL_READ) && !ctx.has(PERM_APPROVAL_DECIDE) {
+        return Err(ApiError::denied(format!("Missing permission: {PERM_APPROVAL_READ}")));
+    }
     let row = load_approval(&engine.conn, p_str(params, "id")?)?;
-    approval_json(&row, &engine.conn)
+    let _ = refresh_approval_expiry(&engine.conn, &row)?;
+    let row = load_approval(&engine.conn, &row.id)?;
+    approval_json_for(engine, &ctx, &row)
 }
 
 pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -1319,12 +1433,15 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let ctx = engine.require_session(params, "itsm.approval.revoke", Some(PERM_APPROVAL_DECIDE))?;
     let approval_id = p_str(params, "approvalId")?.to_string();
     let row = load_approval(&engine.conn, &approval_id)?;
+    let _ = refresh_approval_expiry(&engine.conn, &row)?;
+    let row = load_approval(&engine.conn, &approval_id)?;
     if row.state != "pending" {
         return Err(ApiError::validation(format!(
             "Only a pending approval can be revoked (this one is '{}')",
             row.state
         )));
     }
+    check_expected_version(params, row.version)?;
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
     let ctx_username = ctx.username.clone();
     let record_type = row.record_type.clone();
@@ -1333,8 +1450,8 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         engine
             .conn
             .execute(
-                "UPDATE itsm_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = ?2 WHERE id = ?3",
-                params![ctx_username, reason, approval_id],
+                "UPDATE itsm_approvals SET state = 'revoked', revoked_by = ?1, revoked_reason = ?2, version = version + 1 WHERE id = ?3 AND version = ?4 AND state = 'pending'",
+                params![ctx_username, reason, approval_id, row.version],
             )
             .map_err(ApiError::from)?;
         if record_type == "request" {

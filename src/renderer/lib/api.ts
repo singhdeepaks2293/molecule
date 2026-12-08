@@ -1155,7 +1155,7 @@ export const PREVIEW_CHANGE: Change = {
     preApprovedTemplate: false,
     templateId: null,
     templateVersion: null,
-    revalidationReason: null,
+    revalidationReason: null, version: 1,
   },
   conflictCheckedAt: "2026-11-30T14:00:00Z",
   dryRunResult: null,
