@@ -8,13 +8,17 @@ A supervised Python Relay worker executes read-only jobs against lab devices
 over SSH/Netmiko. No cloud service, no external database, no hosted AI and
 no broker is required to run it.
 
-> **Status — 2026-12-08: Automation Studio Phase 2 (W1–W12, Gate 5)
-> done with rebuilt top-level Studio UI + whole-UI elevation; Gate 1
+> **Status — 2026-12-09: Per-tab GUI redesign (#38–#77) complete and
+> live: every tab/subtab redesigned macOS-clean with collapsible panels
+> and focus mode, ChatGPT UI/UX-reviewed (AGREE, P0s fixed), promoted
+> via GUI Update to `32d71e1`, schema v33, gate cleared, tailErrors
+> empty, Admin verified; tab issues closed. Automation Studio Phase 2
+> (W1–W12, Gate 5) done; Gate 1
 > (#28) approved and closed; vault Phase 1 (#36) integrated (Phase 2
 > gated); verification loop (#1 + #22) integrated; Docker self-update
 > (#35) GUI promotion **proven live 2026-12-08** (`7b384d2` →
 > `d182c25`, final-steady-state ok, gate cleared); new GUI live.
-> #37 test issue closing; #35 stays open for drills.** Schema v30 deployed, 462 JSON-RPC methods,
+> #37 closed; #35 stays open for drills.** Schema v33 deployed, 469+ JSON-RPC methods,
 > 436 registered event types, 20 Kafka topics, 561-entry catalogue,
 > 56 permissions. Current-state detail: `docs/STATUS.md`.
 
@@ -36,8 +40,8 @@ the Molecule Architecture page (artifact `molecule-architecture`).
    authorization fail-closed), shared events (versioned envelope,
    transactional outbox + DLQ, in-engine ECA rules), FTS5 search, and
    the Relay supervisor. stdio JSON-RPC 2.0 (NDJSON), `apiVersion: "1"`.
-   Schema migrations through v30 deployed, applied in place on startup.
-   Also in-engine: Automation Studio (catalogue v4), lightweight vault
+   Schema migrations through v33 deployed (inventory v31, SLA v32, approvals v33), applied in place on startup.
+   Also in-engine: Automation Studio (catalogue v5), inventory (#30), lightweight vault
    module (Phase 1), checks + verification loop.
 3. **Persistence** — one SQLite file: domain tables, outbox, hash-chained
    audit log, FTS5 index, SHA-256 evidence store. No Postgres/Redis/
@@ -98,13 +102,12 @@ vs the supervisor timeout.
 - No live-device execution outside the Relay lab worker; execution /
   verification in ITSM record real reports only, never simulated success.
 - Docker self-update (#35): GUI promotion proven live 2026-12-08
-  (`d182c25` deployed, Admin verified, separate Automation Studio
-  nav live). Still owed: rollback drill, fake-listener verify,
+  (latest promotion `32d71e1`, schema v33, Admin verified). Still owed: rollback drill, fake-listener verify,
   bundle passphrase into temporary vault. Gap: update log pane
   (23 lines live) does not persist after refresh/sign-in. Linux-only;
   Windows transport is contract/documentation only, never run.
-- Studio UI visual-audit fixes are live in `d182c25`; separate
-  Automation Studio nav (Builder/Approvals/Runs) verified live.
+- Per-tab redesign #38–#77 live in `32d71e1`; collapsible nav/panels,
+  focus mode, honest unknown/stale states verified live.
 - Vault Phase 2 gated: no real credentials until target-host runbook
   + restore drill pass.
 - EOS live test re-run 2026-12-03: 14/14 PASS (arista_eos connect +
@@ -133,9 +136,9 @@ lives in the referenced doc; this table is the index, not the decision.
 | EOS re-test | Molecule EOS live test | Decision: Drones implements it | User chose option 2 (2026-12-03): Drones implements `show inventory` in both flavours; implementation commissioned in the Drones tree. Re-test 14/14 PASS for connect + config jobs; `inventory.collect` still COMMAND_REJECTED until the command lands. | [#11](https://github.com/singhdeepaks2293/molecule/issues/11) |
 | FortiGate | Drones FortiGate target | In progress | Third Drones flavour being built; Molecule-side live test to follow once ready. | [#12](https://github.com/singhdeepaks2293/molecule/issues/12) |
 
-| Studio | Phase 2 W1–W12 + UI rebuild | Done; live; acceptance pending | Gate 5 pass (591/0); Gate 1 #28 closed; new GUI live in d182c25. | [#26](https://github.com/singhdeepaks2293/molecule/issues/26) |
+| Studio | Phase 2 W1–W12 + UI rebuild | Done; live; acceptance pending | Gate 5 pass (591/0); Gate 1 #28 closed; per-tab redesign live in 32d71e1. | [#26](https://github.com/singhdeepaks2293/molecule/issues/26) |
 | Vault | Phase 1 | Integrated; Phase 2 gated | 541/0, v29, 28 methods. Runbook + restore drill gate Phase 2. | [#36](https://github.com/singhdeepaks2293/molecule/issues/36) |
-| Self-update | Docker adapter | Promotion proven; drills owed | GUI promoted 7b384d2→d182c25 live; rollback drill/fake-listener/passphrase owed; log pane persistence gap. #37 closing. | [#35](https://github.com/singhdeepaks2293/molecule/issues/35) |
+| Self-update | Docker adapter | Promotion proven; drills owed | GUI promotions proven live, latest 32d71e1 schema v33; rollback drill/fake-listener/passphrase owed; log pane persistence gap. #37 closed. | [#35](https://github.com/singhdeepaks2293/molecule/issues/35) |
 | Post-Studio | #30–#34 | Plans drafted / spec signed | #30/#31/#32/#34 plans; #33 CMDB v0.10 gated. Reviewer rounds in order. | [#30](https://github.com/singhdeepaks2293/molecule/issues/30) |
 
 ### Recently resolved (2026-12-03)

@@ -1,4 +1,4 @@
-# Molecule — current status (2026-12-08)
+# Molecule — current status (2026-12-09)
 
 Living snapshot. Honest labels: *done* = built + parent-verified;
 *unproven* = not yet observed live. Architecture page (artifact
@@ -37,18 +37,22 @@ Living snapshot. Honest labels: *done* = built + parent-verified;
   610/0. **Not closed:** no Relay restore capability (rollback
   execution refuses `restore-capability-unavailable`), live FortiOS
   post-check unrun.
-- **Counts:** schema v30 deployed · 462 methods · 436 event types ·
+- **Per-tab GUI redesign (#38–#77):** complete, ChatGPT UI/UX AGREE
+  (final P0s fixed), promoted live `32d71e1`, schema v33, gate
+  cleared, tailErrors empty, Admin verified 2026-12-09; issues closed.
+  Inventory #30 included (migration v31); SLA v32; approvals v33.
+- **Counts:** schema v33 deployed · 469+ methods · 436 event types ·
   561 catalogue entries · 20 topics · 56 permissions.
 
 ## #35 Docker self-update — GUI promotion proven, drills owed
 
 **GUI promotion proven live 2026-12-08:** Update-button promotion
-`7b384d2` → `d182c25` on the operator server; final-steady-state
-ok, gate cleared, tailErrors empty, Admin sign-in verified, new GUI
-live with separate Automation Studio nav (Builder/Approvals/Runs).
+`7b384d2` → `d182c25`, and latest promotion to `32d71e1`
+(schema v33) on the operator server; final-steady-state ok, gate
+cleared, tailErrors empty, Admin sign-in verified.
 Update log pane showed 23 lines through promotion in the live
 session. **Gap:** log pane does not persist after refresh/sign-in.
-#37 (promotion test issue) closing on this proof.
+#37 (promotion test issue) closed on this proof.
 
 Still owed before #35 can close: rollback drill, adoption verify
 incl. fake-listener proof, bundle passphrase into the temporary
@@ -56,9 +60,9 @@ vault + shred adoption log, log-pane persistence fix.
 
 ## Backlog plans (drafted, not agreed/built)
 
-- #30 inventory, #31 Qapp v1, #32 custom fields, #34 public API:
-  plans drafted outside the repo; three-reviewer rounds in order
-  #30 → #31 → #32 → #34.
+- #30 inventory: built and live (schema v31, in `32d71e1`).
+  #31 Qapp v1, #32 custom fields, #34 public API: plans drafted
+  outside the repo; three-reviewer rounds in order #31 → #32 → #34.
 - #33 CMDB adapter: spec v0.10 signed off; implementation gated on
   Stages 1–3 + C-4 allowlist. NetBox has no ETag/If-Match
   (correction owed to reviewers); engine reaches neither NetBox nor
