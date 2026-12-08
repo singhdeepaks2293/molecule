@@ -10,6 +10,7 @@ import {
   countSteps,
   freshTemplateDraftId,
   templateCatalogueCheck,
+  templateLoadBlockReason,
   walkSteps,
   type TemplateCatalogueStatus,
 } from "../lib/studio";
@@ -1273,7 +1274,8 @@ function StudioTemplates({ data, canManage, reload }: {
             ? { label: "Supported", note: declared.description ?? "declared trigger kind" }
             : { label: "Not supported", note: declared.note ?? "declared but not supported" };
         })();
-    return { t, made, checks, existing, freshId, triggerCheck };
+    const loadBlock = templateLoadBlockReason(checks, !catalogueUnknown);
+    return { t, made, checks, existing, freshId, triggerCheck, loadBlock };
   }), [data.catalogue, data.definitions, catalogueUnknown, defsUnknown]);
 
   const q = query.trim().toLowerCase();
@@ -1328,8 +1330,8 @@ function StudioTemplates({ data, canManage, reload }: {
       {catalogueUnknown ? (
         <p className="studio-sub" role="alert">
           Catalogue unavailable: {data.catalogueError ?? "unknown error"}. Whether each template's
-          actions are supported is unknown below — not assumed supported. The engine remains
-          authoritative at save and dispatch.
+          actions are supported is unknown below — not assumed supported, and loading is
+          refused until the catalogue loads (fail-closed).
         </p>
       ) : null}
       {defsUnknown ? (
@@ -1499,8 +1501,12 @@ function StudioTemplates({ data, canManage, reload }: {
                         "overwrites an existing one. The fresh id is re-checked against loaded " +
                         "definitions at load time."}
                   </p>
+                  {inspected.loadBlock ? (
+                    <p className="studio-sub" role="alert">{inspected.loadBlock}</p>
+                  ) : null}
                   <div className="studio-templates-inspector-actions">
-                    <Button variant="primary" onClick={() => setConfirmLoad(true)}>
+                    <Button variant="primary" disabled={inspected.loadBlock !== null}
+                      onClick={() => setConfirmLoad(true)}>
                       Load in Builder
                     </Button>
                   </div>
@@ -1521,7 +1527,7 @@ function StudioTemplates({ data, canManage, reload }: {
       </div>
 
       <ConfirmDialog
-        open={confirmLoad && inspected !== null}
+        open={confirmLoad && inspected !== null && inspected.loadBlock === null}
         title={inspected ? `Load "${inspected.t.name}" in Builder?` : ""}
         description={inspected ? (
           `It opens as a fresh unsaved draft` +
@@ -1535,7 +1541,7 @@ function StudioTemplates({ data, canManage, reload }: {
         confirmLabel="Load in Builder"
         danger={false}
         onConfirm={() => {
-          if (!inspected) return;
+          if (!inspected || inspected.loadBlock !== null) return;
           const key = inspected.t.key;
           setConfirmLoad(false);
           navigate(builderLink({ template: key }));

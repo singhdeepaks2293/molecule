@@ -408,6 +408,30 @@ export function templateCatalogueCheck(
   });
 }
 
+/**
+ * Fail-closed template load gate (#43 P0). A template may only load
+ * when the catalogue actually loaded AND every step type checked
+ * out against it: catalogue unavailable, a type missing from the
+ * catalogue (unknown), or a NEVER type all block the load — support
+ * is never assumed from a failed load. Known-but-unsupported types
+ * do not block: they are declared, warned about, and refuse at
+ * dispatch. Returns the block reason, or null when load may proceed
+ * (the dirty-draft guard is separate and runs after this gate).
+ */
+export function templateLoadBlockReason(
+  checks: TemplateCatalogueCheck[],
+  catalogueLoaded: boolean,
+): string | null {
+  if (!catalogueLoaded) {
+    return "Catalogue could not be loaded, so template support cannot be verified — load refused (fail-closed). Refresh once the catalogue is available.";
+  }
+  const blocked = checks.filter((c) => c.status === "unknown" || c.status === "never");
+  if (blocked.length > 0) {
+    return `Template load refused: ${blocked.map((c) => `"${c.type}" is ${c.status === "never" ? "on the NEVER list" : "not in the loaded catalogue"}`).join(", ")}.`;
+  }
+  return null;
+}
+
 /* ---------------- simulation (local, honest) ---------------- */
 
 export interface SimTraceEntry {

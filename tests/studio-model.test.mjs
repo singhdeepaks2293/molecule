@@ -154,3 +154,31 @@ test("template catalogue check: unknown is never supported", () => {
   assert.equal(c.status, "unsupported");
   assert.equal(c.note, "no driver yet");
 });
+
+test("template load gate: fail-closed catalogue, unknown/never block, unsupported warns only", () => {
+  const types = ["control.condition", "notification.send"];
+  // Catalogue load failed: even control-only checks cannot authorize.
+  assert.match(
+    studio.templateLoadBlockReason(studio.templateCatalogueCheck(types, null), false),
+    /fail-closed/);
+  assert.match(studio.templateLoadBlockReason([], false), /fail-closed/);
+  // Loaded catalogue, all checked: load may proceed.
+  assert.equal(
+    studio.templateLoadBlockReason(studio.templateCatalogueCheck(types, catalogue), true),
+    null);
+  // Unknown (missing from loaded catalogue) and NEVER block.
+  assert.match(
+    studio.templateLoadBlockReason(studio.templateCatalogueCheck(["relay.job.submit"], catalogue), true),
+    /not in the loaded catalogue/);
+  assert.match(
+    studio.templateLoadBlockReason(studio.templateCatalogueCheck(["secrets.read"], catalogue), true),
+    /NEVER list/);
+  // Known-but-unsupported is declared: warned, not blocked.
+  const unsupported = {
+    ...catalogue,
+    actions: [{ ...catalogue.actions[0], supported: false, supportNote: "no driver yet" }],
+  };
+  assert.equal(
+    studio.templateLoadBlockReason(studio.templateCatalogueCheck(types, unsupported), true),
+    null);
+});

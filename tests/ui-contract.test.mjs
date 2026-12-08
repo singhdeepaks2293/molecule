@@ -406,3 +406,30 @@ test("templates #43: scoped list, preview inspector, focus, catalogue unknown, f
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--templates)/m);
   assert.match(tail, /\.studio--templates \.studio-templates-fold>summary\{min-height:44px/);
 });
+
+test("templates #43 P0: fail-closed catalogue load + dirty draft guard", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const tpl = views.slice(views.indexOf("function StudioTemplates"), views.indexOf("function StudioCatalogue"));
+  // Templates page: load disabled + confirm never navigates when blocked.
+  assert.match(tpl, /templateLoadBlockReason\(checks, !catalogueUnknown\)/);
+  assert.match(tpl, /disabled=\{inspected\.loadBlock !== null\}/);
+  assert.match(tpl, /inspected\.loadBlock === null/);
+  assert.match(tpl, /refused until the catalogue loads \(fail-closed\)/);
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  // Builder: catalogue failure clears stale copy and surfaces error.
+  assert.match(builder, /setCatalogue\(null\); setCatalogueError\(cat\.error\.message\)/);
+  assert.match(builder, /template loads are refused until it loads \(fail-closed\)/);
+  // loadTemplate itself gates (deep-link defense), palette disabled
+  // without catalogue, and dirty drafts confirm before replacing.
+  const load = builder.slice(builder.indexOf("const loadTemplate"), builder.indexOf("// Dirty-draft guard"));
+  assert.match(load, /templateBlock\(key\)/);
+  assert.match(load, /notify\("error", block\); return;/);
+  assert.match(builder, /const requestLoadTemplate/);
+  assert.match(builder, /if \(dirty\) \{ setPendingTemplate\(key\); return; \}/);
+  assert.match(builder, /requestLoadTemplate\(template\)/);
+  assert.match(builder, /onClick=\{\(\) => requestLoadTemplate\(t\.key\)\}/);
+  assert.match(builder, /disabled=\{!catalogue\}/);
+  assert.match(builder, /Replace unsaved draft\?/);
+  assert.match(builder, /Discard and load template/);
+  assert.doesNotMatch(builder, /onClick=\{\(\) => loadTemplate\(t\.key\)\}/);
+});

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Badge, Button } from "../components/primitives";
-import { Dialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { ConfirmDialog, Dialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { navigate } from "../lib/router";
@@ -29,6 +29,8 @@ import {
   countSteps,
   findStep,
   freshTemplateDraftId,
+  templateCatalogueCheck,
+  templateLoadBlockReason,
   isControlType,
   layoutGraph,
   newStep,
@@ -156,6 +158,10 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
 
   const [definitions, setDefinitions] = useState<WorkflowDefinition[]>([]);
   const [catalogue, setCatalogue] = useState<WorkflowCatalog | null>(null);
+  const [catalogueError, setCatalogueError] = useState<string | null>(null);
+  // Template key awaiting dirty-draft confirmation (never load over
+  // unsaved work silently).
+  const [pendingTemplate, setPendingTemplate] = useState<string | null>(null);
   const [schemas, setSchemas] = useState<EventSchemaEntry[]>([]);
   const [instances, setInstances] = useState<WorkflowInstance[]>([]);
   const [approvals, setApprovals] = useState<GenericApproval[]>([]);
@@ -238,15 +244,22 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const settle = async <T,>(fn: () => Promise<{ ok: true; data: T } | { ok: false; error: { message: string } }>) => {
+      try { return await fn(); }
+      catch (e) { return { ok: false as const, error: { message: e instanceof Error ? e.message : "unavailable" } }; }
+    };
     const [defs, cat, inst] = await Promise.all([
-      getApi().listWorkflowDefinitions(),
-      getApi().getWorkflowCatalog(),
-      getApi().listWorkflowInstances({ limit: 100 }),
+      settle(() => getApi().listWorkflowDefinitions()),
+      settle(() => getApi().getWorkflowCatalog()),
+      settle(() => getApi().listWorkflowInstances({ limit: 100 })),
     ]);
     setLoading(false);
     if (!defs.ok) { setError(defs.error.message); return; }
     setDefinitions(defs.data);
-    if (cat.ok) setCatalogue(cat.data);
+    // Fail-closed: a failed catalogue load clears any stale copy —
+    // template loads are refused until it loads again.
+    if (cat.ok) { setCatalogue(cat.data); setCatalogueError(null); }
+    else { setCatalogue(null); setCatalogueError(cat.error.message); }
     if (inst.ok) setInstances(inst.data);
     void getApi().listEventSchemas().then((r) => { if (r.ok) setSchemas(r.data); }).catch(() => undefined);
     void getApi().listGenericApprovals({})
@@ -339,9 +352,24 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     setSimTrace(null);
   };
 
+  const templateBlock = (key: string): string | null => {
+    const t = STUDIO_TEMPLATES.find((x) => x.key === key);
+    if (!t) return "Unknown template — load refused.";
+    const made = t.make();
+    const types: string[] = [];
+    const collect = (steps: StudioStep[]) =>
+      walkSteps(steps, (l) => { if (!types.includes(l.step.type)) types.push(l.step.type); });
+    collect(made.steps); collect(made.compensation);
+    return templateLoadBlockReason(templateCatalogueCheck(types, catalogue), catalogue !== null);
+  };
+
   const loadTemplate = (key: string) => {
     const t = STUDIO_TEMPLATES.find((x) => x.key === key);
     if (!t) return;
+    // Fail-closed catalogue gate (#43 P0): deep links and palette
+    // loads alike refuse when support cannot be verified.
+    const block = templateBlock(key);
+    if (block) { notify("error", block); return; }
     const made = t.make();
     // Pin catalogue action versions where the catalogue is loaded.
     const pin = (steps: StudioStep[]) => walkSteps(steps, (l) => {
@@ -375,6 +403,16 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       : `Template "${t.name}" loaded as new draft "${freshId}" ("${made.id}" already exists and is untouched) — save to create it.`);
   };
 
+  // Dirty-draft guard (#43 P0): palette template loads never
+  // silently replace unsaved work. Fail-closed catalogue gate runs
+  // first; only a loadable template asks for confirmation.
+  const requestLoadTemplate = (key: string) => {
+    const block = templateBlock(key);
+    if (block) { notify("error", block); return; }
+    if (dirty) { setPendingTemplate(key); return; }
+    loadTemplate(key);
+  };
+
   // Deep links from Library / Versions / Templates:
   // /app/studio?definition=<id>&version=<n> or ?template=<key>.
   // Consumed once after the initial load so catalogue pinning and
@@ -402,7 +440,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         notify("error", `Invalid workflow version "${rawVersion}" — not opening the latest version instead.`);
       }
     } else if (template) {
-      loadTemplate(template);
+      requestLoadTemplate(template);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, view]);
@@ -639,7 +677,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           </details>
           <details className="studio-fold"><summary>Starter templates</summary>
           {STUDIO_TEMPLATES.map((t) => (
-            <button key={t.key} type="button" className="studio-template" onClick={() => loadTemplate(t.key)}>
+            <button key={t.key} type="button" className="studio-template" disabled={!catalogue}
+              title={catalogue ? undefined : "Catalogue unavailable — template load refused (fail-closed)"}
+              onClick={() => requestLoadTemplate(t.key)}>
               <strong>{t.name}</strong>
               <span>{t.desc}</span>
             </button>
@@ -690,7 +730,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               <span>Locked</span><code>{n.type}</code>
             </button>
           ))}
-          {!catalogue ? <p className="studio-sub">Catalogue could not be loaded; engine remains authoritative at save.</p> : null}</details>
+          {!catalogue ? <p className="studio-sub" role="alert">Catalogue could not be loaded{catalogueError ? `: ${catalogueError}` : ""} — template loads are refused until it loads (fail-closed); engine remains authoritative at save.</p> : null}</details>
           </div>
         </aside>
         <PaneSeparator
@@ -1125,6 +1165,18 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           </ol>
         </Dialog>
       ) : null}
+      <ConfirmDialog
+        open={pendingTemplate !== null}
+        title="Replace unsaved draft?"
+        description={`Loading "${STUDIO_TEMPLATES.find((t) => t.key === pendingTemplate)?.name ?? "template"}" replaces your current unsaved draft ("${draft.name}"). Unsaved changes will be lost — save first if you need them.`}
+        confirmLabel="Discard and load template"
+        onConfirm={() => {
+          const key = pendingTemplate;
+          setPendingTemplate(null);
+          if (key) loadTemplate(key);
+        }}
+        onCancel={() => setPendingTemplate(null)}
+      />
       {showShortcuts ? (
         <Dialog title="Keyboard shortcuts" onClose={() => setShowShortcuts(false)}>
           <table className="studio-shortcuts">
