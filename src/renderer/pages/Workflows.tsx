@@ -222,6 +222,7 @@ function DefinitionDialog({
           })
         : await getApi().updateWorkflowDefinition({
             id: initial!.id,
+            expectedVersion: initial!.version,
             name: name.trim(),
             trigger: {
               eventType: triggerEventType.trim(),

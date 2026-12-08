@@ -541,6 +541,7 @@ export function AttachPanel({
     const base = full.ok ? full.data : wf;
     return getApi().updateWorkflowDefinition({
       id: base.id,
+      expectedVersion: base.version,
       name: base.name,
       trigger: { eventType: base.triggerEventType, condition: base.condition },
       steps: steps.map((s) => ({

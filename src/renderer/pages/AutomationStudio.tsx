@@ -71,6 +71,11 @@ interface Draft {
   compensation: StudioStep[];
   isNew: boolean;
   version: number | null;
+  // Latest version known when this draft was loaded. Saving an
+  // existing definition must name it (expectedVersion) so the
+  // engine refuses to mint on top of a version never reviewed —
+  // distinct from `version`, which may be an older loaded version.
+  currentVersion: number | null;
   enabled: boolean;
 }
 
@@ -83,6 +88,7 @@ const emptyDraft = (): Draft => ({
   compensation: [],
   isNew: true,
   version: null,
+  currentVersion: null,
   enabled: false,
 });
 
@@ -114,7 +120,7 @@ function isTypingTarget(t: EventTarget | null): boolean {
   return t.isContentEditable || !!t.closest('input, textarea, select, [contenteditable="true"]');
 }
 
-function draftFromDefinition(def: WorkflowDefinition): Draft {
+function draftFromDefinition(def: WorkflowDefinition, currentVersion: number = def.version): Draft {
   return {
     id: def.id,
     name: def.name,
@@ -124,6 +130,7 @@ function draftFromDefinition(def: WorkflowDefinition): Draft {
     compensation: cloneSteps(def.compensation),
     isNew: false,
     version: def.version,
+    currentVersion,
     enabled: def.enabled,
   };
 }
@@ -318,7 +325,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const openDefinition = async (id: string, version?: number) => {
     const res = await getApi().getWorkflowDefinition(id, version);
     if (!res.ok) { notify("error", res.error.message); return; }
-    const loaded = draftFromDefinition(res.data);
+    const latest = (res.data.versions ?? []).reduce(
+      (max, v) => Math.max(max, v.version), res.data.version);
+    const loaded = draftFromDefinition(res.data, latest);
     draftRef.current = loaded;
     setDraft(loaded);
     setBaseline(JSON.stringify(loaded));
@@ -342,7 +351,9 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     const templateDraft: Draft = {
       id: made.id, name: made.name, triggerEventType: made.triggerEventType,
       conditionText: "", steps: made.steps, compensation: made.compensation,
-      isNew: !definitions.some((d) => d.id === made.id), version: null, enabled: false,
+      isNew: !definitions.some((d) => d.id === made.id), version: null,
+      currentVersion: definitions.find((d) => d.id === made.id)?.version ?? null,
+      enabled: false,
     };
     draftRef.current = templateDraft;
     setDraft(templateDraft);
@@ -372,8 +383,14 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (!definition && !template) return;
     deepLinkConsumed.current = true;
     if (definition) {
-      const v = Number(params.get("version"));
-      void openDefinition(definition, Number.isInteger(v) && v > 0 ? v : undefined);
+      const rawVersion = params.get("version");
+      if (rawVersion === null) {
+        void openDefinition(definition);
+      } else if (/^[1-9]\d*$/.test(rawVersion)) {
+        void openDefinition(definition, Number(rawVersion));
+      } else {
+        notify("error", `Invalid workflow version "${rawVersion}" — not opening the latest version instead.`);
+      }
     } else if (template) {
       loadTemplate(template);
     }
@@ -406,7 +423,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (errors.length > 0) { notify("error", `Fix ${errors.length} validation error(s) first.`); return; }
     const cond = parseObject(draft.conditionText);
     if (!cond.ok) { notify("error", `Trigger condition: ${cond.error}`); return; }
-    setBusy(true);
     const payload = {
       name: draft.name.trim(),
       trigger: {
@@ -416,9 +432,16 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       steps: draft.steps,
       compensation: draft.compensation,
     };
+    if (!draft.isNew && draft.currentVersion === null) {
+      notify("error", "Reload this definition before saving — the current version is unknown, so the save cannot be guarded.");
+      return;
+    }
+    setBusy(true);
     const res = draft.isNew
       ? await getApi().createWorkflowDefinition({ id: draft.id.trim(), ...payload })
-      : await getApi().updateWorkflowDefinition({ id: draft.id, ...payload });
+      : await getApi().updateWorkflowDefinition({
+          id: draft.id, expectedVersion: draft.currentVersion as number, ...payload,
+        });
     if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
     let saved = res.data;
     if (publish && !saved.enabled) {

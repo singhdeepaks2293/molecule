@@ -10724,44 +10724,55 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
         Some(PERM_WORKFLOW_MANAGE),
     )?;
     let id = p_str(params, "id")?.to_string();
-    let current = load_definition_latest(&engine.conn, &id)?;
-    // #40: optional optimistic-concurrency guard. When the caller
-    // names the version it saw, refuse if a newer version has been
-    // minted since — never enable/disable a version the operator
-    // did not review. Absent = legacy behaviour (latest).
-    if let Some(expected) = p_opt_i64(params, "expectedVersion") {
+    // #41 P0: expectedVersion is MANDATORY — the caller must name
+    // the current (latest) version its edit is based on. There is
+    // no legacy latest-version fallback: minting on top of a
+    // version the operator never saw silently supersedes it.
+    let expected = params
+        .get("expectedVersion")
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| {
+            ApiError::validation(
+                "Missing or invalid parameter: expectedVersion (required — the current definition version you reviewed)",
+            )
+        })?;
+    // The comparison, the defaults taken from the current version,
+    // and the mint all live in ONE transaction: checking before
+    // the transaction lets a newer version land between check and
+    // write, and the new version would be based on stale defaults.
+    let updated = crate::itsm::in_tx(engine, |engine| {
+        let current = load_definition_latest(&engine.conn, &id)?;
         if expected != current.version {
             return Err(ApiError::conflict(format!(
-                "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before changing its state",
+                "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before saving a new version",
                 current.version
             )));
         }
-    }
-    let name = p_opt_str(params, "name")
-        .unwrap_or(&current.name)
-        .to_string();
-    let trigger: Value = params
-        .get("trigger")
-        .cloned()
-        .unwrap_or_else(|| serde_json::from_str(&current.trigger_json).unwrap_or(json!({})));
-    validate_trigger_for_conn(&engine.conn, &trigger)?;
-    let mut steps_json: Value = params.get("steps").cloned().unwrap_or_else(|| {
-        serde_json::from_str(&current.steps_json).unwrap_or(json!({"steps": []}))
-    });
-    // keyRenames (optional): rename step keys and rewrite every
-    // `{{steps.<old>.output}}` reference before validation.
-    if let Some(renames) = params.get("keyRenames").and_then(|v| v.as_object()) {
-        steps_json = apply_key_renames(&steps_json, renames)?;
-    }
-    let (steps_stored, schema_version) = build_stored_definition(&engine.conn, params, &steps_json)
-        .inspect_err(|e| audit_never_save_refusal(engine, &ctx.username, &id, e))?;
-    let enabled = params
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(current.enabled);
-    let new_version = current.version + 1;
-    let now = now_str();
-    crate::itsm::in_tx(engine, |engine| {
+        let name = p_opt_str(params, "name")
+            .unwrap_or(&current.name)
+            .to_string();
+        let trigger: Value = params
+            .get("trigger")
+            .cloned()
+            .unwrap_or_else(|| serde_json::from_str(&current.trigger_json).unwrap_or(json!({})));
+        validate_trigger_for_conn(&engine.conn, &trigger)?;
+        let mut steps_json: Value = params.get("steps").cloned().unwrap_or_else(|| {
+            serde_json::from_str(&current.steps_json).unwrap_or(json!({"steps": []}))
+        });
+        // keyRenames (optional): rename step keys and rewrite every
+        // `{{steps.<old>.output}}` reference before validation.
+        if let Some(renames) = params.get("keyRenames").and_then(|v| v.as_object()) {
+            steps_json = apply_key_renames(&steps_json, renames)?;
+        }
+        let (steps_stored, schema_version) =
+            build_stored_definition(&engine.conn, params, &steps_json)?;
+        let enabled = params
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(current.enabled);
+        let new_version = current.version + 1;
+        let now = now_str();
         engine
             .conn
             .execute(
@@ -10776,16 +10787,17 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
             &ctx,
             json!({"definitionId": id, "definitionVersion": new_version, "triggerEventType": trigger.get("eventType").and_then(|v| v.as_str()).unwrap_or("")}),
         )?;
-        Ok(())
-    })?;
+        load_definition_version(&engine.conn, &id, new_version)
+    })
+    .inspect_err(|e| audit_never_save_refusal(engine, &ctx.username, &id, e))?;
     let _ = engine.audit(
         &ctx.username,
         "workflow.definition.update",
         &id,
         "success",
-        &format!("new version {new_version}"),
+        &format!("new version {}", updated.version),
     );
-    Ok(definition_json(&load_definition_latest(&engine.conn, &id)?))
+    Ok(definition_json(&updated))
 }
 
 pub fn list_definitions(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
@@ -10817,9 +10829,20 @@ pub fn get_definition(engine: &Engine, params: &Value) -> Result<Value, ApiError
     let _ctx =
         engine.require_session(params, "workflow.definition.get", Some(PERM_WORKFLOW_READ))?;
     let id = p_str(params, "id")?.to_string();
-    let def = match p_opt_i64(params, "version") {
-        Some(v) => load_definition_version(&engine.conn, &id, v)?,
+    // #41 P0: a present-but-invalid version is refused, never
+    // silently treated as "latest" — loading the wrong version
+    // into a draft is how history gets overwritten by accident.
+    // Only an absent version means latest.
+    let def = match params.get("version") {
         None => load_definition_latest(&engine.conn, &id)?,
+        Some(v) => {
+            let version = v.as_i64().filter(|n| *n > 0).ok_or_else(|| {
+                ApiError::validation(
+                    "Invalid parameter: version (must be a positive integer; omit it for the latest version)",
+                )
+            })?;
+            load_definition_version(&engine.conn, &id, version)?
+        }
     };
     let mut stmt = engine
         .conn
@@ -12142,7 +12165,7 @@ mod tests {
             .unwrap();
         let updated = f.ok(
             "workflow.definition.update",
-            json!({"sessionId": "tok-alice-admin", "id": "wf-imm", "steps": [{"key": "n", "type": "notification.send", "params": {"to": ["bob-operator"]}}]}),
+            json!({"sessionId": "tok-alice-admin", "id": "wf-imm", "expectedVersion": 1, "steps": [{"key": "n", "type": "notification.send", "params": {"to": ["bob-operator"]}}]}),
         );
         assert_eq!(updated["version"], 2);
         let v1_after: String = f
@@ -12937,6 +12960,7 @@ mod tests {
             json!({
                 "sessionId": "tok-alice-admin",
                 "id": "wf-p1-rename",
+                "expectedVersion": 1,
                 "keyRenames": {"check": "check_sla"},
             }),
         );
@@ -12953,6 +12977,7 @@ mod tests {
                 json!({
                     "sessionId": "tok-alice-admin",
                     "id": "wf-p1-rename",
+                    "expectedVersion": 2,
                     "keyRenames": {"nope": "renamed"},
                 }),
             )
@@ -12962,6 +12987,75 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn definition_update_requires_expected_current_version_and_get_rejects_invalid_version() {
+        let f = Fixture::new();
+        f.ok(
+            "workflow.definition.create",
+            def_params(
+                "wf-expected",
+                "itsm.incident.created",
+                json!([{"key": "n", "type": "notification.send", "params": {"to": ["alice-admin"]}}]),
+            ),
+        );
+        // Missing, invalid and stale expectedVersion all refuse —
+        // and none of them mints a version.
+        for (params, code) in [
+            (
+                json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "name": "No guard"}),
+                crate::error::ErrorCode::ValidationFailed,
+            ),
+            (
+                json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "expectedVersion": "1", "name": "Bad guard"}),
+                crate::error::ErrorCode::ValidationFailed,
+            ),
+            (
+                json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "expectedVersion": 0, "name": "Bad guard"}),
+                crate::error::ErrorCode::ValidationFailed,
+            ),
+            (
+                json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "expectedVersion": 7, "name": "Stale guard"}),
+                crate::error::ErrorCode::Conflict,
+            ),
+        ] {
+            let err = f.call("workflow.definition.update", params).unwrap_err();
+            assert_eq!(err.code, code, "unexpected error: {}", err.message);
+        }
+        let latest = f.ok(
+            "workflow.definition.get",
+            json!({"sessionId": "tok-alice-admin", "id": "wf-expected"}),
+        );
+        assert_eq!(latest["version"], 1, "a refused update must not mint a version");
+        // The reviewed current version mints exactly one new version.
+        let updated = f.ok(
+            "workflow.definition.update",
+            json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "expectedVersion": 1, "name": "Guarded"}),
+        );
+        assert_eq!(updated["version"], 2);
+        // A present-but-invalid get version refuses instead of
+        // returning the latest version.
+        for bad in [json!("1"), json!(1.5), json!(0), json!(-1), json!(null), json!(true)] {
+            let err = f
+                .call(
+                    "workflow.definition.get",
+                    json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "version": bad}),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::ErrorCode::ValidationFailed,
+                "invalid version must be refused, not served as latest: {}",
+                err.message
+            );
+        }
+        // Absent still means latest; an explicit valid version is exact.
+        let v1 = f.ok(
+            "workflow.definition.get",
+            json!({"sessionId": "tok-alice-admin", "id": "wf-expected", "version": 1}),
+        );
+        assert_eq!(v1["version"], 1);
     }
 
     #[test]

@@ -291,4 +291,28 @@ test("versions #41: scoped ledger, stored state, safe detail, load confirm", () 
   const tail = studio.slice(studio.indexOf("#41 Versions"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--versions)/m);
   assert.match(tail, /\.studio--versions \.studio-versions-fold>summary\{min-height:44px/);
+  // #41 P0: update requires the expected CURRENT version, checked
+  // inside the mint transaction; invalid get version never = latest.
+  const wf = read("rust/src/workflow.rs");
+  const upd = wf.slice(wf.indexOf("pub fn update_definition"), wf.indexOf("pub fn list_definitions"));
+  assert.match(upd, /expectedVersion is MANDATORY/);
+  assert.doesNotMatch(upd, /optional optimistic-concurrency|legacy behaviour/);
+  assert.ok(upd.indexOf("in_tx") < upd.indexOf("expected != current.version"),
+    "expectedVersion comparison must live inside the transaction");
+  assert.ok(upd.indexOf("expected != current.version") < upd.indexOf("INSERT INTO workflow_definitions"),
+    "conflict must refuse before minting");
+  const get = wf.slice(wf.indexOf("pub fn get_definition"), wf.indexOf("fn set_definition_enabled"));
+  assert.match(get, /present-but-invalid version is refused, never/);
+  assert.match(get, /Invalid parameter: version \(must be a positive integer; omit it for the latest version\)/);
+  assert.doesNotMatch(get, /p_opt_i64\(params, "version"\)/);
+  // Mandatory in the typed plumbing and every renderer caller.
+  assert.match(read("src/shared/ipc.ts"), /updateWorkflowDefinition\(req: \{ sessionId: string; id: string; expectedVersion: number;/);
+  assert.match(read("src/preload/preload.ts"), /updateWorkflowDefinition: \(req: \{ sessionId: string; id: string; expectedVersion: number;/);
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  assert.match(builder, /currentVersion: number \| null/);
+  assert.match(builder, /expectedVersion: draft\.currentVersion as number/);
+  assert.match(builder, /not opening the latest version instead/);
+  assert.doesNotMatch(builder, /Number\.isInteger\(v\) && v > 0 \? v : undefined/);
+  assert.match(read("src/renderer/pages/Workflows.tsx"), /expectedVersion: initial!\.version/);
+  assert.match(read("src/renderer/pages/ChecksVerify.tsx"), /expectedVersion: base\.version/);
 });

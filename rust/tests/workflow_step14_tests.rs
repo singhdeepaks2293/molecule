@@ -813,6 +813,7 @@ fn workflow_definition_immutability_and_versioning() {
         json!({
             "sessionId": admin,
             "id": "wf-versioned",
+            "expectedVersion": 1,
             "name": "Versioned v2",
             "trigger": {"eventType": "itsm.incident.created", "condition": null},
             "steps": [{"key": "notify", "type": "notification.send", "params": {"to": ["op1"], "title": "v2", "body": "v2"}}]

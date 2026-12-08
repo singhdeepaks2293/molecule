@@ -736,7 +736,7 @@ const api: MoleculeApi = {
   // see src/shared/ipc.ts). -----
   createWorkflowDefinition: (req: { sessionId: string; id?: string; name: string; trigger: { eventType: string; condition?: Record<string, unknown> | null }; steps: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
     invoke<WorkflowDefinition>("workflow.definition.create", { ...req }),
-  updateWorkflowDefinition: (req: { sessionId: string; id: string; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
+  updateWorkflowDefinition: (req: { sessionId: string; id: string; expectedVersion: number; name?: string; trigger?: { eventType: string; condition?: Record<string, unknown> | null }; steps?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; compensation?: Array<{ key: string; type: string; params?: Record<string, unknown>; maxAttempts?: number }>; enabled?: boolean }) =>
     invoke<WorkflowDefinition>("workflow.definition.update", { ...req }),
   listInventory: (req: any) => invoke<any>("inventory.list", { ...req }),
   createInventory: (req: any) => invoke<any>("inventory.create", { ...req }),
