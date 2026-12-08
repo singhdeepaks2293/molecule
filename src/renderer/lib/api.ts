@@ -464,7 +464,7 @@ export interface RendererApi {
   addTacacsClient(req: Omit<CreateClientRequest, "sessionId">): Promise<ApiResult<AddClientResponse>>;
   updateTacacsClient(req: Omit<UpdateClientRequest, "sessionId">): Promise<ApiResult<AaaClient>>;
   disableTacacsClient(id: string): Promise<ApiResult<null>>;
-  rotateTacacsClientSecret(id: string): Promise<ApiResult<RotateClientSecretResponse>>;
+  rotateTacacsClientSecret(id: string, sharedSecret: string): Promise<ApiResult<RotateClientSecretResponse>>;
   listTacacsAccounting(): Promise<ApiResult<AccountingRecord[]>>;
   getRadiusConfig(): Promise<ApiResult<RadiusConfig>>;
   setRadiusConfig(req: Omit<SetRadiusConfigRequest, "sessionId">): Promise<ApiResult<RadiusConfig>>;
@@ -472,7 +472,7 @@ export interface RendererApi {
   addRadiusClient(req: Omit<CreateClientRequest, "sessionId">): Promise<ApiResult<AddClientResponse>>;
   updateRadiusClient(req: Omit<UpdateClientRequest, "sessionId">): Promise<ApiResult<AaaClient>>;
   disableRadiusClient(id: string): Promise<ApiResult<null>>;
-  rotateRadiusClientSecret(id: string): Promise<ApiResult<RotateClientSecretResponse>>;
+  rotateRadiusClientSecret(id: string, sharedSecret: string): Promise<ApiResult<RotateClientSecretResponse>>;
   listRadiusAccounting(): Promise<ApiResult<AccountingRecord[]>>;
   listGroups(): Promise<ApiResult<ServerGroup[]>>;
   createGroup(req: Omit<CreateGroupRequest, "sessionId">): Promise<ApiResult<ServerGroup>>;
@@ -1819,8 +1819,8 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
       ),
     disableTacacsClient: (id) =>
       authed(null, (s) => bridge!.disableTacacsClient({ sessionId: s, id })),
-    rotateTacacsClientSecret: (id) =>
-      authed({ id, secret: "" }, (s) => bridge!.rotateTacacsClientSecret({ sessionId: s, id })),
+    rotateTacacsClientSecret: (id, sharedSecret) =>
+      authed({ id, secretConfigured: true }, (s) => bridge!.rotateTacacsClientSecret({ sessionId: s, id, sharedSecret })),
     listTacacsAccounting: () =>
       authed<AccountingRecord[]>([], (s) => bridge!.listTacacsAccounting({ sessionId: s })),
     getRadiusConfig: () =>
@@ -1840,8 +1840,8 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
       ),
     disableRadiusClient: (id) =>
       authed(null, (s) => bridge!.disableRadiusClient({ sessionId: s, id })),
-    rotateRadiusClientSecret: (id) =>
-      authed({ id, secret: "" }, (s) => bridge!.rotateRadiusClientSecret({ sessionId: s, id })),
+    rotateRadiusClientSecret: (id, sharedSecret) =>
+      authed({ id, secretConfigured: true }, (s) => bridge!.rotateRadiusClientSecret({ sessionId: s, id, sharedSecret })),
     listRadiusAccounting: () =>
       authed<AccountingRecord[]>([], (s) => bridge!.listRadiusAccounting({ sessionId: s })),
     listGroups: () => authed<ServerGroup[]>([], (s) => bridge!.listGroups({ sessionId: s })),

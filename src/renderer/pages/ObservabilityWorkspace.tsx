@@ -263,6 +263,32 @@ export function useObservabilityLoad() {
   };
 }
 
+/** Per-source last-good tracking for multi-source pages (Relay,
+ *  Checks): each source keeps its own last-successful read time.
+ *  `fail(key)` returns true when a prior good read exists — the
+ *  caller then keeps those rows/totals and shows the stale banner
+ *  for that source only, never clearing to empty/zero. */
+export function useObservabilitySources() {
+  const loadedAt = useRef<Record<string, string>>({});
+  const [stale, setStale] = useState<Record<string, string>>({});
+  return {
+    stale,
+    succeed: (key: string) => {
+      loadedAt.current[key] = new Date().toLocaleString();
+      setStale((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev }; delete next[key]; return next;
+      });
+    },
+    fail: (key: string): boolean => {
+      const at = loadedAt.current[key];
+      if (!at) return false;
+      setStale((prev) => ({ ...prev, [key]: at }));
+      return true;
+    },
+  };
+}
+
 export function ObservabilityStaleBanner({ staleSince }: { staleSince: string | null }) {
   if (!staleSince) return null;
   return (

@@ -79,9 +79,9 @@ export function InventoryWorkspace({ children }: { children: ReactNode }) {
           <p>
             Each record has a kind, name and optional site label (plain text, not a site
             entity). Declared state is what you intend and is editable; observed state is
-            what was last reported and is read-only here — it changes only when an
-            observation is recorded, which replaces the previous observed projection
-            (there is no observation history yet).
+            supplied by authorized ingestion/automation, is never edited here, and only
+            allowlisted normalized fields are stored or shown (no raw observed JSON,
+            no observation history yet).
           </p>
           <p>
             Records load by cursor, 50 at a time; the count shown is records loaded, not a

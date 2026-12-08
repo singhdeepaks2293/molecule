@@ -508,18 +508,15 @@ export interface AaaClient {
   updatedAt: string;
 }
 
-/** Returned by addClient: the client plus its shared secret, exactly
- *  once. The secret is never returned again — the caller must show it
- *  once and then forget it. */
-export interface AddClientResponse extends AaaClient {
-  secret?: string;
-}
+/** Returned by addClient: client metadata only. The shared secret
+ *  is write-only — supplied by the operator, never returned. */
+export type AddClientResponse = AaaClient;
 
-/** Returned by rotateClientSecret: the engine generates the new
- *  secret itself and returns it exactly once. */
+/** Returned by rotateClientSecret: metadata only, no plaintext. */
 export interface RotateClientSecretResponse {
   id: string;
-  secret: string;
+  secretConfigured: boolean;
+  rotatedAt?: string;
 }
 
 export interface CreateClientRequest {
@@ -527,9 +524,9 @@ export interface CreateClientRequest {
   name: string;
   address: string;
   protocol: "tacacs" | "radius";
-  /** Shared secret for this client. If omitted the engine generates
-   *  one and returns it once. Never returned by any read method. */
-  sharedSecret?: string;
+  /** Shared secret for this client, supplied by the operator.
+   *  Write-only: never returned by any method. */
+  sharedSecret: string;
 }
 
 export interface UpdateClientRequest {
@@ -1338,7 +1335,7 @@ export interface MoleculeApi {
   addTacacsClient(req: CreateClientRequest): Promise<ApiResult<AddClientResponse>>;
   updateTacacsClient(req: UpdateClientRequest): Promise<ApiResult<AaaClient>>;
   disableTacacsClient(req: { sessionId: string; id: string }): Promise<ApiResult<null>>;
-  rotateTacacsClientSecret(req: { sessionId: string; id: string }): Promise<ApiResult<RotateClientSecretResponse>>;
+  rotateTacacsClientSecret(req: { sessionId: string; id: string; sharedSecret: string }): Promise<ApiResult<RotateClientSecretResponse>>;
   listTacacsAccounting(req: { sessionId: string }): Promise<ApiResult<AccountingRecord[]>>;
   getRadiusConfig(req: { sessionId: string }): Promise<ApiResult<RadiusConfig>>;
   setRadiusConfig(req: SetRadiusConfigRequest): Promise<ApiResult<RadiusConfig>>;
@@ -1346,7 +1343,7 @@ export interface MoleculeApi {
   addRadiusClient(req: CreateClientRequest): Promise<ApiResult<AddClientResponse>>;
   updateRadiusClient(req: UpdateClientRequest): Promise<ApiResult<AaaClient>>;
   disableRadiusClient(req: { sessionId: string; id: string }): Promise<ApiResult<null>>;
-  rotateRadiusClientSecret(req: { sessionId: string; id: string }): Promise<ApiResult<RotateClientSecretResponse>>;
+  rotateRadiusClientSecret(req: { sessionId: string; id: string; sharedSecret: string }): Promise<ApiResult<RotateClientSecretResponse>>;
   listRadiusAccounting(req: { sessionId: string }): Promise<ApiResult<AccountingRecord[]>>;
   listGroups(req: { sessionId: string }): Promise<ApiResult<ServerGroup[]>>;
   createGroup(req: CreateGroupRequest): Promise<ApiResult<ServerGroup>>;

@@ -18,7 +18,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { formatDateTime } from "../lib/itsm";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilitySources } from "./ObservabilityWorkspace";
 import { navigate } from "../lib/router";
 import {
   CHECK_PLATFORMS,
@@ -362,6 +362,7 @@ export function ChecksPage() {
   const [runs, setRuns] = useState<CheckRun[]>([]);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const sources = useObservabilitySources();
   const [selectedPack, setSelectedPack] = useState<CheckPack | null>(null);
   const [packDetail, setPackDetail] = useState<CheckPack | null>(null);
   const [packDetailError, setPackDetailError] = useState<string | null>(null);
@@ -392,18 +393,22 @@ export function ChecksPage() {
     ]);
     setLoading(false);
     if (packsRes.ok) {
+      sources.succeed("packs");
       setPacks(packsRes.data);
       setPacksError(null);
-    } else {
-      setPacks([]);
+    } else if (!sources.fail("packs")) {
       setPacksError(packsRes.error.message);
+    } else {
+      setPacksError(null); // keep last-good packs, labelled stale
     }
     if (runsRes.ok) {
+      sources.succeed("runs");
       setRuns(runsRes.data);
       setRunsError(null);
-    } else {
-      setRuns([]);
+    } else if (!sources.fail("runs")) {
       setRunsError(runsRes.error.message);
+    } else {
+      setRunsError(null); // keep last-good runs, labelled stale
     }
   }, []);
 
@@ -436,11 +441,13 @@ export function ChecksPage() {
     const res = await getApi().getTextFsmCoverage(platform);
     setCoverageLoading(false);
     if (res.ok) {
+      sources.succeed("coverage");
       setCoverage(res.data);
       setCoverageError(null);
-    } else {
-      setCoverage(null);
+    } else if (!sources.fail("coverage")) {
       setCoverageError(res.error.message);
+    } else {
+      setCoverageError(null); // keep last-good coverage, labelled stale
     }
   }, []);
 
@@ -648,11 +655,11 @@ export function ChecksPage() {
           <span>
             {packsError
               ? "Packs unknown (failed to load)"
-              : `${packs.length} pack${packs.length === 1 ? "" : "s"}`}{" "}
+              : `${packs.length} pack${packs.length === 1 ? "" : "s"}${sources.stale.packs ? " (stale)" : ""}`}{" "}
             ·{" "}
             {runsError
               ? "runs unknown (failed to load)"
-              : `${runs.length} run${runs.length === 1 ? "" : "s"}`}
+              : `${runs.length} run${runs.length === 1 ? "" : "s"}${sources.stale.runs ? " (stale)" : ""}`}
           </span>
         }
         actions={
@@ -685,6 +692,7 @@ export function ChecksPage() {
       {tab === "packs" ? (
         <div style={{ marginTop: 16 }}>
           <Card title="Check packs">
+            <ObservabilityStaleBanner staleSince={sources.stale.packs ?? null} />
             {packsError ? (
               <ErrorState title="Could not load check packs" description={packsError} onRetry={() => void load()} />
             ) : (
@@ -728,6 +736,7 @@ export function ChecksPage() {
       {tab === "runs" ? (
         <div style={{ marginTop: 16 }}>
           <Card title="Check runs">
+            <ObservabilityStaleBanner staleSince={sources.stale.runs ?? null} />
             <p className="form-note">
               All phases: pre (`checks.precheck.run`), test (`checks.pack.test`), and post/soak (`checks.verify.run`, labelled change-linked or device-health). Open a post/soak run for immediate vs pending-soak vs final verdicts, dimensions, diffs and rollback state.
             </p>
@@ -751,6 +760,7 @@ export function ChecksPage() {
       {tab === "coverage" ? (
         <div style={{ marginTop: 16 }}>
           <Card title="TextFSM coverage">
+            <ObservabilityStaleBanner staleSince={sources.stale.coverage ?? null} />
             <p className="form-note">
               Per platform, which commands used by check packs have a template at each scope (device &gt; group &gt; global &gt; built-in), and which do not. Gaps are visible before anyone is mid-change, instead of discovered there. A command with no template at any scope makes its checks `unevaluated` (`no_template`) — never a silent pass.
             </p>

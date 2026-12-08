@@ -17,9 +17,20 @@ function safeInventoryError(code?: string): string {
 
 const PAGE_SIZE = 50;
 
+/** Observed fields the engine allowlists (normalized scalars only).
+ *  The inspector renders exactly these — never raw observed JSON. */
+const OBSERVED_FIELDS: [string, string][] = [
+  ["hostname", "Hostname"], ["vendor", "Vendor"], ["model", "Model"],
+  ["serialNumber", "Serial number"], ["osVersion", "OS version"],
+  ["firmwareVersion", "Firmware version"], ["managementIp", "Management IP"],
+  ["status", "Status"], ["uptimeSeconds", "Uptime (seconds)"],
+  ["interfaceCount", "Interface count"], ["lastSeenAt", "Last seen"],
+  ["source", "Source"],
+];
+
 /**
  * #51 Inventory Records: ledger + inspector over generic records.
- * Declared editable, observed read-only (observe only), cursor
+ * Declared editable, observed allowlisted read-only (no editor), cursor
  * pagination (loaded count, never a claimed total), stale-labelled
  * reload failure, confirm-gated delete, no raw errors/JSON dumps
  * in the ledger.
@@ -40,7 +51,6 @@ export function InventoryPage() {
   const [createDeclared, setCreateDeclared] = useState("{}");
   const [selected, setSelected] = useState<InventoryItem | null>(null);
   const [editDeclared, setEditDeclared] = useState("{}");
-  const [observedText, setObservedText] = useState("{}");
   const [pendingDelete, setPendingDelete] = useState<InventoryItem | null>(null);
   const [busy, setBusy] = useState(false);
   const loadedAt = useRef<string | null>(null);
@@ -89,7 +99,6 @@ export function InventoryPage() {
   const reconcile = (updated: InventoryItem) => {
     setSelected(updated);
     setEditDeclared(JSON.stringify(updated.declared, null, 2));
-    setObservedText(JSON.stringify(updated.observed, null, 2));
     setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
   };
   const create = async () => {
@@ -112,15 +121,6 @@ export function InventoryPage() {
     } catch (e) { toast.error(e instanceof Error ? e.message : "Save failed"); }
     finally { setBusy(false); }
   };
-  const observe = async () => {
-    if (!selected || busy) return; setBusy(true);
-    try {
-      const res = await getApi().observeInventory({ id: selected.id, observed: parse("Observed", observedText) });
-      if (!res.ok) throw new Error(safeInventoryError(res.error.code));
-      reconcile(res.data); toast.success("Observation recorded; observed state replaced");
-    } catch (e) { toast.error(e instanceof Error ? e.message : "Observe failed"); }
-    finally { setBusy(false); }
-  };
   const remove = async () => {
     if (!pendingDelete || busy) return; setBusy(true);
     const item = pendingDelete;
@@ -134,7 +134,6 @@ export function InventoryPage() {
   const pick = (item: InventoryItem) => {
     setSelected(item);
     setEditDeclared(JSON.stringify(item.declared, null, 2));
-    setObservedText(JSON.stringify(item.observed, null, 2));
   };
 
   return (
@@ -147,7 +146,7 @@ export function InventoryPage() {
         </p>
       ) : null}
       {error ? <ErrorState title="Inventory unavailable" description={error} /> : null}
-      {!canWrite ? <p className="form-note">Read-only: itsm.cmdb:write permission is required to create, edit declared state, record observations, or delete.</p> : null}
+      {!canWrite ? <p className="form-note">Read-only: itsm.cmdb:write permission is required to create, edit declared state, or delete. Observed state is ingestion-supplied and never edited here.</p> : null}
 
       {canWrite ? (
         <InventorySecondary title="New record" defaultOpen={false}>
@@ -220,15 +219,16 @@ export function InventoryPage() {
               ) : (
                 <pre className="inventory-json">{JSON.stringify(selected.declared, null, 2)}</pre>
               )}
-              <h4>Observed (read-only)</h4>
-              <pre className="inventory-json" aria-readonly="true">{JSON.stringify(selected.observed, null, 2)}</pre>
-              {canWrite ? (
-                <InventorySecondary title="Record observation (replaces observed state)" defaultOpen={false}>
-                  <p className="form-note">Recording an observation replaces the observed projection above; there is no observation history yet. Declared state is untouched.</p>
-                  <Textarea id="inv-observed" label="Observed (JSON object, via inventory.observe)" value={observedText} onChange={(e: any) => setObservedText(e.target.value)} />
-                  <Button onClick={() => void observe()} disabled={busy}>Record observation</Button>
-                </InventorySecondary>
-              ) : null}
+              <h4>Observed (read-only, allowlisted fields)</h4>
+              {OBSERVED_FIELDS.some(([k]) => selected.observed[k] !== undefined) ? (
+                <dl className="kv-list">
+                  {OBSERVED_FIELDS.filter(([k]) => selected.observed[k] !== undefined).map(([k, label]) => (
+                    <div key={k}><dt>{label}</dt><dd>{String(selected.observed[k])}</dd></div>
+                  ))}
+                </dl>
+              ) : (
+                <p className="form-note">No observed fields recorded. Observed state is supplied by authorized ingestion/automation, not edited here, and only allowlisted normalized fields are shown.</p>
+              )}
               <Button onClick={() => setSelected(null)}>Close inspector</Button>
             </Card>
           ) : (
@@ -240,7 +240,7 @@ export function InventoryPage() {
       <ConfirmDialog
         open={pendingDelete !== null}
         title={pendingDelete ? `Delete ${pendingDelete.name}?` : "Delete record?"}
-        description="This permanently deletes the inventory record, including its declared and observed state."
+        description="This permanently deletes the inventory record, including its declared and observed state. Deletion is refused while an external mapping or projection target references it."
         confirmLabel="Delete record"
         onConfirm={() => void remove()}
         onCancel={() => setPendingDelete(null)}

@@ -865,7 +865,7 @@ test("aaa #49: workspace subtabs, folds, focus, configured not running, secret w
     assert.doesNotMatch(src, /label="Service enabled"/);
   }
   // Device clients: secret write-only — no show/hide, never in
-  // search text or table value, shown once only after create/rotate.
+  // search text or table value, never returned/displayed.
   const clients = read("src/renderer/pages/DeviceClients.tsx");
   assert.doesNotMatch(clients, /allowShowHide/);
   assert.match(clients, /Configured \(write-only\)/);
@@ -875,9 +875,9 @@ test("aaa #49: workspace subtabs, folds, focus, configured not running, secret w
   // Server group delete: in-use refusal surfaced, engine-checked.
   assert.match(read("src/renderer/pages/ServerGroups.tsx"), /Deletion is refused while/);
   assert.match(read("rust/src/handlers.rs"), /is in use by the \{service\} configuration/);
-  assert.match(clients, /Write-only: leave blank/);
+  assert.match(clients, /Write-only and required/);
+  assert.doesNotMatch(clients, /shownSecret|data\.secret/);
   assert.match(clients, /searchText=\{\(r\) => `\$\{r\.name\} \$\{r\.address\} \$\{r\.protocol\}`\}/);
-  assert.match(clients, /shown once, now only/);
   assert.doesNotMatch(clients, /allowed to authenticate through Molecule again/);
   // CSS scoped: no unscoped .aaa selectors in the #49 tail.
   const tail = css.slice(css.indexOf("#49 AAA"));
@@ -963,8 +963,8 @@ test("observability P0: stale, severity vocab, audit chain fields", () => {
   }
   const security = read("src/renderer/pages/SecurityEvents.tsx");
   assert.match(security, /e\.severity === "high"/);
-  assert.match(security, /e\.severity === "low"/);
-  assert.match(security, /"unknown",\n              \]\}/);
+  assert.doesNotMatch(security, /e\.severity === "low"|e\.severity === "medium"|"informational"|"Resolved"/);
+  assert.match(security, /\["info", "warning", "high", "critical", "unknown"\]/);
   const audit = read("src/renderer/pages/AuditLogs.tsx");
   assert.match(audit, /chain\.brokenAt/);
   assert.match(audit, /setChain\(null\)/);
@@ -989,12 +989,12 @@ test("inventory #51 records workspace: collapsible focus scoped declared/observe
   assert.match(shell, /no fake typed inventory/);
   assert.match(page, /Typed devices, interfaces, sites and racks are not modelled yet/);
   assert.match(page, /not a last-observed time/);
-  assert.match(page, /no observation history yet/);
-  // Declared editable, observed read-only, observe replaces projection.
+  assert.match(shell, /no observation history yet/);
+  // Declared editable; observed allowlisted read-only, no editor.
   assert.match(page, /Declared \(editable\)/);
-  assert.match(page, /Observed \(read-only\)/);
-  assert.match(page, /aria-readonly="true"/);
-  assert.match(page, /observeInventory/);
+  assert.match(page, /Observed \(read-only, allowlisted fields\)/);
+  assert.match(page, /OBSERVED_FIELDS/);
+  assert.doesNotMatch(page, /observeInventory|Record observation|JSON\.stringify\(selected\.observed/);
   assert.match(page, /updateInventory/);
   // Cursor pagination: loaded count, never claimed total, end state.
   assert.match(page, /listInventory\(PAGE_SIZE, cursor\)/);
@@ -1008,11 +1008,40 @@ test("inventory #51 records workspace: collapsible focus scoped declared/observe
   assert.doesNotMatch(page, /res\.error\.message|details=\{error/);
   assert.match(page, /<ConfirmDialog/);
   assert.match(page, /<InventorySecondary title="New record"/);
-  assert.match(page, /Record observation \(replaces observed state\)/);
   // CSS scoped: no unscoped .inventory selectors in the #51 tail.
   const tail = css.slice(css.indexOf("#51 Inventory"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.inventory(?!-)/m);
   assert.match(tail, /\.inventory--scoped \.inventory-fold>summary\{[^}]*min-height:44px/);
   assert.match(tail, /\.inventory--scoped \.inventory-subtab\{min-height:40px/);
   assert.match(tail, /prefers-reduced-motion/);
+});
+
+test("inventory/relay/checks/severity/secret P0 fixes", () => {
+  const inv = read("rust/src/inventory.rs");
+  assert.match(inv, /OBSERVED_ALLOWLIST/);
+  assert.match(inv, /observed_allowlisted/);
+  assert.match(inv, /inventory_external_mappings WHERE item_id/);
+  assert.match(inv, /inventory_projection_targets WHERE item_id/);
+  assert.match(inv, /in_tx\(e,\|e\|\{/);
+  assert.match(inv, /ApiError::conflict\("inventory item is in use/);
+  const shell = read("src/renderer/pages/ObservabilityWorkspace.tsx");
+  assert.match(shell, /useObservabilitySources/);
+  for (const [f, keys] of [["Relay.tsx", ["health","groups","nodes","jobs","hostKeys","evidence"]],
+                           ["Checks.tsx", ["packs","runs","coverage"]]]) {
+    const src = read(`src/renderer/pages/${f}`);
+    assert.match(src, /useObservabilitySources\(\)/, f);
+    assert.match(src, /ObservabilityStaleBanner/, f);
+    for (const k of keys) assert.ok(src.includes(`sources.fail("${k}")`), `${f} ${k}`);
+    assert.doesNotMatch(src, /setJobsTotal\(0\)|setEvidenceTotal\(0\)/, f);
+  }
+  const security = read("src/renderer/pages/SecurityEvents.tsx");
+  assert.match(security, /type Severity = "info" \| "warning" \| "high" \| "critical" \| "unknown"/);
+  assert.doesNotMatch(security, /status: "Resolved"|options: \["Open", "Acknowledged", "Resolved"\]/);
+  const handlers = read("rust/src/handlers.rs");
+  assert.doesNotMatch(handlers, /out\["secret"\]|"secret": secret/);
+  assert.match(handlers, /sharedSecret required: client secrets are write-only/);
+  assert.match(handlers, /"secretConfigured": true, "rotatedAt"/);
+  const ipc = read("src/shared/ipc.ts");
+  assert.match(ipc, /export type AddClientResponse = AaaClient/);
+  assert.doesNotMatch(ipc, /interface RotateClientSecretResponse \{[^}]*secret: string/);
 });

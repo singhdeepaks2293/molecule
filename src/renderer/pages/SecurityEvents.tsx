@@ -18,28 +18,18 @@ import { useToast } from "../lib/toast";
 import type { ApiError, SecurityEvent as EngineSecurityEvent } from "../../shared/ipc";
 import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilityLoad } from "./ObservabilityWorkspace";
 
-/** Engine events map onto the display shape. Engine severity
- *  vocabulary is info/warning/critical plus high (Relay host-key
- *  events) — every emitted value must map, only a truly unknown
- *  value stays unknown. `eventType` is the category and
- *  `detail` is the human-readable summary. Step 13: an acknowledged
- *  event carries `acknowledgedBy`/`acknowledgedAt` and shows as
- *  Acknowledged. */
+/** Engine severity vocabulary is exact: info / warning / critical,
+ *  plus high (Relay host-key events). Labels are shown verbatim,
+ *  never renamed, and anything outside the vocabulary stays
+ *  unknown. Acknowledged is a triage marker, not a resolution. */
 function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
   return {
     id: e.id,
     severity:
-      e.severity === "critical"
-        ? "critical"
-        : e.severity === "high"
-          ? "high"
-          : e.severity === "warning" || e.severity === "medium"
-            ? "medium"
-            : e.severity === "low"
-              ? "low"
-              : e.severity === "info" || e.severity === "informational"
-                ? "informational"
-                : "unknown",
+      e.severity === "critical" || e.severity === "high" ||
+      e.severity === "warning" || e.severity === "info"
+        ? (e.severity as Severity)
+        : "unknown",
     title: e.detail,
     source: e.actor ? `${e.eventType} · ${e.actor}` : e.eventType,
     timestamp: e.timestamp,
@@ -49,7 +39,7 @@ function engineEventToRow(e: EngineSecurityEvent): SecurityEvent {
   };
 }
 
-type Severity = "informational" | "low" | "medium" | "high" | "critical" | "unknown";
+type Severity = "info" | "warning" | "high" | "critical" | "unknown";
 
 interface SecurityEvent {
   id: string;
@@ -64,22 +54,20 @@ interface SecurityEvent {
 }
 
 const SEVERITY_RANK: Record<Severity, number> = {
-  informational: 0,
-  low: 1,
-  medium: 2,
-  high: 3,
-  critical: 4,
-  // Unknown sorts above informational: it must not look benign.
-  unknown: 5,
+  info: 0,
+  warning: 1,
+  high: 2,
+  critical: 3,
+  // Unknown sorts above info: it must not look benign.
+  unknown: 4,
 };
 
 const SEVERITY_TONE: Record<
   Severity,
   "muted" | "info" | "warning" | "danger"
 > = {
-  informational: "muted",
-  low: "info",
-  medium: "info",
+  info: "muted",
+  warning: "warning",
   high: "warning",
   critical: "danger",
   unknown: "warning",
@@ -104,7 +92,7 @@ const PREVIEW_EVENTS: SecurityEvent[] = [
   },
   {
     id: "sec-pv-0003",
-    severity: "medium",
+    severity: "warning",
     title: "Denied TACACS+ authorization on preview-router-01",
     source: "TACACS+ service",
     timestamp: "2026-11-29T16:40:00Z",
@@ -112,7 +100,7 @@ const PREVIEW_EVENTS: SecurityEvent[] = [
   },
   {
     id: "sec-pv-0004",
-    severity: "medium",
+    severity: "warning",
     title: "Policy violation: read-only user attempted a user create",
     source: "preview-readonly-1 (authz)",
     timestamp: "2026-11-28T09:00:00Z",
@@ -120,7 +108,7 @@ const PREVIEW_EVENTS: SecurityEvent[] = [
   },
   {
     id: "sec-pv-0005",
-    severity: "low",
+    severity: "info",
     title: "RADIUS service reported a malformed packet",
     source: "RADIUS service",
     timestamp: "2026-11-28T08:12:00Z",
@@ -128,11 +116,11 @@ const PREVIEW_EVENTS: SecurityEvent[] = [
   },
   {
     id: "sec-pv-0006",
-    severity: "informational",
+    severity: "info",
     title: "Secret rotation completed",
     source: "preview-tacacs-shared (secrets)",
     timestamp: "2026-11-27T10:15:00Z",
-    status: "Resolved",
+    status: "Acknowledged",
   },
 ];
 
@@ -358,14 +346,7 @@ export function SecurityEventsPage() {
               label="Severity"
               value={severityFilter}
               onChange={setSeverityFilter}
-              options={[
-                "informational",
-                "low",
-                "medium",
-                "high",
-                "critical",
-                "unknown",
-              ]}
+              options={["info", "warning", "high", "critical", "unknown"]}
             />
           </FilterBar>
           <DataTable<SecurityEvent>
@@ -380,7 +361,7 @@ export function SecurityEventsPage() {
               {
                 key: "status",
                 label: "Status",
-                options: ["Open", "Acknowledged", "Resolved"],
+                options: ["Open", "Acknowledged"],
                 getValue: (r) => r.status,
               },
               {

@@ -544,7 +544,7 @@ fn aaa_emission_checklist() {
     assert!(rpc.has_event(&admin, "molecule.network.aaa_config_changed"));
     rpc.ok(
         "aaa.tacacs.addClient",
-        json!({"sessionId": admin, "name": "edge-01", "address": "10.0.0.1"}),
+        json!({"sessionId": admin, "name": "edge-01", "address": "10.0.0.1", "sharedSecret": "operator-supplied"}),
     );
     assert!(rpc.has_event(&admin, "molecule.network.aaa_client_changed"));
 

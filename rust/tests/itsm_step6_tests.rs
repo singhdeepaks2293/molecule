@@ -635,7 +635,7 @@ fn every_record_type_indexed() {
     // which contains the token as a prefix match.
     rpc.ok(
         "aaa.tacacs.addClient",
-        json!({"sessionId": admin, "name": "quokka-client", "address": "10.0.0.99"}),
+        json!({"sessionId": admin, "name": "quokka-client", "address": "10.0.0.99", "sharedSecret": "operator-supplied"}),
     );
     let secret = rpc.ok(
         "aaa.secrets.create",

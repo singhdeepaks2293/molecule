@@ -3791,10 +3791,15 @@ fn service_add_client(engine: &Engine, params: &Value, service: &str) -> Result<
             "Client already exists: {name}"
         )));
     }
+    // Write-only: the operator supplies the secret; the engine never
+    // generates-and-returns plaintext (no return path exists).
     let secret = p_opt_str(params, "sharedSecret")
         .or_else(|| p_opt_str(params, "secret"))
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(crypto::new_client_secret);
+        .ok_or_else(|| ApiError::validation(
+            "sharedSecret required: client secrets are write-only and never returned, so the operator must supply one",
+        ))?;
     let id = crypto::new_uuid();
     let enc = engine
         .encrypt_value(secret.as_bytes())
@@ -3821,10 +3826,8 @@ fn service_add_client(engine: &Engine, params: &Value, service: &str) -> Result<
         "success",
         "",
     );
-    // Secret is returned exactly once, at creation.
-    let mut out = client_json(&id, service, &name, &address, true, true, &now_str(), &now_str());
-    out["secret"] = json!(secret);
-    Ok(out)
+    // Metadata only — the secret value is never returned.
+    Ok(client_json(&id, service, &name, &address, true, true, &now_str(), &now_str()))
 }
 
 fn service_update_client(
@@ -4021,7 +4024,15 @@ fn service_rotate_client_secret(
     if exists == 0 {
         return Err(ApiError::unknown(format!("Client not found: {id}")));
     }
-    let secret = crypto::new_client_secret();
+    // Write-only rotation: operator supplies the replacement; the
+    // engine never generates-and-returns plaintext.
+    let secret = p_opt_str(params, "sharedSecret")
+        .or_else(|| p_opt_str(params, "secret"))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ApiError::validation(
+            "sharedSecret required: client secrets are write-only and never returned, so the operator must supply the replacement",
+        ))?;
     let enc = engine
         .encrypt_value(secret.as_bytes())
         .map_err(ApiError::from)?;
@@ -4031,8 +4042,8 @@ fn service_rotate_client_secret(
             "UPDATE clients SET secret_enc = ?1, updated_at = ?2 WHERE id = ?3",
             params![enc, rotated_at, id],
         );
-        // Metadata only: the new secret value is returned to the
-        // caller once and never enters an event.
+        // Metadata only: the secret value never enters an event
+        // and is never returned to the caller.
         emit_aaa(
             engine,
             "molecule.network.aaa_client_changed",
@@ -4050,8 +4061,8 @@ fn service_rotate_client_secret(
         "success",
         "",
     );
-    // New secret is returned exactly once, at rotation.
-    Ok(json!({"id": id, "secret": secret}))
+    // Metadata only — no plaintext secret in the response.
+    Ok(json!({"id": id, "secretConfigured": true, "rotatedAt": rotated_at}))
 }
 
 fn accounting_rows(

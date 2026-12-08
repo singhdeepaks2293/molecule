@@ -30,9 +30,9 @@ import type { AaaClient, AddClientResponse, ApiError, ApiResult } from "../../sh
  * Device clients (spec §14): network devices (NAS clients) allowed to
  * send TACACS+ or RADIUS requests to Molecule's protocol services.
  * Clients are registered with the engine (`aaa.tacacs.*` /
- * `aaa.radius.*`). The engine returns a shared secret exactly once —
- * at creation, or a freshly generated one at rotation — and never
- * again: the page shows it once in a dialog and then forgets it. The
+ * `aaa.radius.*`). Shared secrets are write-only: the operator
+ * supplies them at creation/rotation and the engine never returns
+ * plaintext — only `secretConfigured` metadata. The
  * protocol servers themselves are NOT implemented in Phase C — this
  * page is the client registry only.
  */
@@ -95,9 +95,7 @@ export function DeviceClientsPage() {
   const [disableTargets, setDisableTargets] = useState<DeviceClient[]>([]);
   const [rotateTarget, setRotateTarget] = useState<DeviceClient | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
-  /** A secret returned exactly once (add / rotate). Shown once in a
-   *  dialog, then forgotten — never stored in the table or logs. */
-  const [shownSecret, setShownSecret] = useState<{ name: string; secret: string } | null>(null);
+  const [rotateSecret, setRotateSecret] = useState("");
 
   const [realRows, setRealRows] = useState<DeviceClient[]>([]);
   const [previewRows, setPreviewRows] = useState<DeviceClient[]>(
@@ -142,9 +140,9 @@ export function DeviceClientsPage() {
     validators: {
       name: combineValidators(required(), matchesPattern(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "Use letters, digits, dots, hyphens or underscores.")),
       address: combineValidators(required(), validateClientAddress),
-      // No validator: the secret is optional at creation (the engine
-      // generates one and returns it once) and never edited here —
-      // use Rotate secret for that.
+      secret: (value: string) => (editing || value.trim() ? undefined : "Shared secret is required — it is write-only and never returned."),
+      // Required at creation (write-only, operator-supplied; the
+      // engine never returns it). Not edited here — use Rotate.
     },
     onSubmit: async (values) => {
       const protocol = values.protocol as "tacacs" | "radius";
@@ -159,7 +157,6 @@ export function DeviceClientsPage() {
       }
       const api = getApi();
       let res: ApiResult<AaaClient> | ApiResult<AddClientResponse>;
-      let createdSecret: string | undefined;
       if (editing) {
         res =
           protocol === "tacacs"
@@ -168,11 +165,9 @@ export function DeviceClientsPage() {
       } else {
         const addRes =
           protocol === "tacacs"
-            ? await api.addTacacsClient({ name: values.name, address: values.address, protocol, sharedSecret: values.secret.trim() || undefined })
-            : await api.addRadiusClient({ name: values.name, address: values.address, protocol, sharedSecret: values.secret.trim() || undefined });
+            ? await api.addTacacsClient({ name: values.name, address: values.address, protocol, sharedSecret: values.secret.trim() })
+            : await api.addRadiusClient({ name: values.name, address: values.address, protocol, sharedSecret: values.secret.trim() });
         res = addRes;
-        // The engine returns the secret exactly once, at creation.
-        if (addRes.ok) createdSecret = addRes.data.secret;
       }
       // The secret value is never stored or displayed again: clear it
       // on submit, whatever the outcome.
@@ -182,9 +177,6 @@ export function DeviceClientsPage() {
       if (!res.ok) {
         notify("error", res.error.message);
         return;
-      }
-      if (createdSecret) {
-        setShownSecret({ name: res.data.name, secret: createdSecret });
       }
       notify("success", editing ? `Client ${res.data.name} updated.` : `Client ${res.data.name} added.`);
       await load();
@@ -237,7 +229,7 @@ export function DeviceClientsPage() {
       render: (r) => (
         <>
           <Button disabled={!canManage} title={canManage ? undefined : "Requires the service:admin permission."} onClick={() => openEdit(r)}>Edit</Button>{" "}
-          <Button disabled={!canManage} title={canManage ? undefined : "Requires the service:admin permission."} onClick={() => setRotateTarget(r)}>Rotate secret</Button>{" "}
+          <Button disabled={!canManage} title={canManage ? undefined : "Requires the service:admin permission."} onClick={() => { setRotateSecret(""); setRotateTarget(r); }}>Rotate secret</Button>{" "}
           <Button
             variant={r.enabled ? "danger" : "secondary"}
             disabled={!canManage}
@@ -370,16 +362,16 @@ export function DeviceClientsPage() {
             />
             {editing ? null : (
               <TextField
-                label="Shared secret (optional)"
+                label="Shared secret" required
                 type="password"
-                hint="Write-only: leave blank and the engine generates one and shows it exactly once. A secret you enter here is never displayed, listed or read back again."
+                hint="Write-only and required: enter the secret configured on the device. It is never displayed, listed or read back again."
                 {...form.fieldProps("secret")}
               />
             )}
             <p className="form-note">
               {isDesignPreview
                 ? "Design preview: saving updates the preview rows only. No backend change is made."
-                : "The shared secret is stored by the engine and never displayed again, except once when it is created or rotated."}
+                : "The shared secret is stored by the engine and never displayed or returned again."}
             </p>
           </form>
         </Dialog>
@@ -457,23 +449,23 @@ export function DeviceClientsPage() {
                 variant="primary"
                 onClick={() => void (async () => {
                   const target = rotateTarget;
+                  const replacement = rotateSecret.trim();
+                  setRotateSecret("");
                   setRotateTarget(null);
+                  if (!replacement) { notify("error", "Enter the replacement shared secret — it is write-only and never returned."); return; }
                   if (isDesignPreview) {
                     notify("success", "Preview only — no backend change was made");
                     return;
                   }
                   const api = getApi();
-                  // The engine generates the new secret itself and
-                  // returns it exactly once.
                   const res =
                     target.protocol === "tacacs"
-                      ? await api.rotateTacacsClientSecret(target.id)
-                      : await api.rotateRadiusClientSecret(target.id);
+                      ? await api.rotateTacacsClientSecret(target.id, replacement)
+                      : await api.rotateRadiusClientSecret(target.id, replacement);
                   if (!res.ok) {
                     notify("error", res.error.message);
                     return;
                   }
-                  setShownSecret({ name: target.name, secret: res.data.secret });
                   notify("success", `Shared secret rotated for ${target.name}. The old secret stops working immediately.`);
                   await load();
                 })()}
@@ -484,34 +476,22 @@ export function DeviceClientsPage() {
           }
         >
           <p className="form-note" style={{ marginTop: 0 }}>
-            Rotating the secret replaces the stored shared secret with a
-            new one generated by the engine. The old secret stops working
-            immediately, so the device must be updated with the new one.
-            The new secret is shown once, right after rotation, and never
-            again.
+            Rotating replaces the stored shared secret with the
+            replacement you enter below (write-only — never returned).
+            The old secret stops working immediately, so configure the
+            same replacement on the device.
           </p>
+          <TextField
+            label="Replacement shared secret"
+            type="password"
+            required
+            hint="Write-only: never displayed or read back."
+            value={rotateSecret}
+            onChange={(e: any) => setRotateSecret(e.target.value)}
+          />
         </Dialog>
       ) : null}
 
-      {shownSecret ? (
-        <Dialog
-          title={`Shared secret for ${shownSecret.name}`}
-          onClose={() => setShownSecret(null)}
-          actions={
-            <Button variant="primary" onClick={() => setShownSecret(null)}>
-              I have saved it
-            </Button>
-          }
-        >
-          <p className="form-note" role="status" style={{ marginTop: 0 }}>
-            This secret is shown once, now only. Save it on the device —
-            it can never be shown again.
-          </p>
-          <p>
-            <span className="mono" style={{ wordBreak: "break-all" }}>{shownSecret.secret}</span>
-          </p>
-        </Dialog>
-      ) : null}
     </AaaWorkspace>
   );
 }

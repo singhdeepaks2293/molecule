@@ -497,9 +497,10 @@ fn tacacs_radius_config_clients_and_health_not_implemented() {
     assert!(!got.to_string().contains("plaintext-never"));
     let client = rpc.ok(
         "aaa.tacacs.addClient",
-        json!({"sessionId": admin, "name": "edge-01", "address": "10.0.0.1"}),
+        json!({"sessionId": admin, "name": "edge-01", "address": "10.0.0.1", "sharedSecret": "operator-supplied-1"}),
     );
-    assert!(client["secret"].as_str().unwrap().len() >= 16);
+    assert!(client.get("secret").is_none(), "add must not return plaintext");
+    assert_eq!(client["secretConfigured"], true);
     let id = client["id"].as_str().unwrap().to_string();
     let clients = rpc.ok("aaa.tacacs.listClients", json!({"sessionId": admin}));
     assert_eq!(clients.as_array().unwrap().len(), 1);
@@ -511,12 +512,10 @@ fn tacacs_radius_config_clients_and_health_not_implemented() {
     assert!(clients[0].get("secret_enc").is_none());
     let rotated = rpc.ok(
         "aaa.tacacs.rotateClientSecret",
-        json!({"sessionId": admin, "id": id}),
+        json!({"sessionId": admin, "id": id, "sharedSecret": "operator-supplied-2"}),
     );
-    assert_ne!(
-        rotated["secret"].as_str().unwrap(),
-        client["secret"].as_str().unwrap()
-    );
+    assert!(rotated.get("secret").is_none(), "rotate must not return plaintext");
+    assert_eq!(rotated["secretConfigured"], true);
     rpc.ok(
         "aaa.tacacs.disableClient",
         json!({"sessionId": admin, "id": id}),

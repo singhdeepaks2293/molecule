@@ -11,7 +11,16 @@ use serde_json::{json, Value};
 fn now() -> String { crate::engine::now_str() }
 fn s(p:&Value,k:&str)->Option<String>{p.get(k).and_then(|v|v.as_str()).map(|x|x.to_string())}
 fn req(p:&Value,k:&str)->Result<String,ApiError>{s(p,k).filter(|x|!x.trim().is_empty()).ok_or_else(||ApiError::validation(format!("{k} required")))}
-fn row(r:&rusqlite::Row)->rusqlite::Result<Value>{Ok(json!({"id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"site":r.get::<_,Option<String>>(3)?,"declared":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(json!({})),"observed":serde_json::from_str::<Value>(&r.get::<_,String>(5)?).unwrap_or(json!({})),"createdAt":r.get::<_,String>(6)?,"updatedAt":r.get::<_,String>(7)?}))}
+/// Observed state is ingestion-supplied, never operator-edited, and
+/// only these normalized scalar fields are ever stored or returned —
+/// raw observed JSON (which could carry config/secret material) is
+/// dropped at the engine boundary, on write and on read.
+pub const OBSERVED_ALLOWLIST:&[&str]=&["hostname","vendor","model","serialNumber","osVersion","firmwareVersion","managementIp","status","uptimeSeconds","interfaceCount","lastSeenAt","source"];
+pub fn observed_allowlisted(v:&Value)->Value{
+ let mut out=serde_json::Map::new();
+ if let Some(o)=v.as_object(){for k in OBSERVED_ALLOWLIST{if let Some(x)=o.get(*k){if x.is_string()||x.is_number()||x.is_boolean(){out.insert(k.to_string(),x.clone());}}}}
+ Value::Object(out)}
+fn row(r:&rusqlite::Row)->rusqlite::Result<Value>{Ok(json!({"id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"site":r.get::<_,Option<String>>(3)?,"declared":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(json!({})),"observed":observed_allowlisted(&serde_json::from_str::<Value>(&r.get::<_,String>(5)?).unwrap_or(json!({}))),"createdAt":r.get::<_,String>(6)?,"updatedAt":r.get::<_,String>(7)?}))}
 const COLS:&str="id,kind,name,site,declared_json,observed_json,created_at,updated_at";
 fn get(e:&Engine,id:&str)->Result<Value,ApiError>{e.conn.query_row(&format!("SELECT {COLS} FROM inventory_items WHERE id=?1"),params![id],row).map_err(|_|ApiError::validation("inventory item not found"))}
 
@@ -51,14 +60,23 @@ pub fn observe(e:&Engine,p:&Value)->Result<Value,ApiError>{
  let observed=p.get("observed").cloned().ok_or_else(||ApiError::validation("observed required"))?;
  if !observed.is_object(){return Err(ApiError::validation("observed must be object"));}
  crate::secret_scan::scan_json(&observed,"inventory.observed")?;
+ let observed=observed_allowlisted(&observed);
  e.conn.execute("UPDATE inventory_items SET observed_json=?2,updated_at=?3 WHERE id=?1",params![id,observed.to_string(),now()])?;
  get(e,&id)
 }
 pub fn delete(e:&Engine,p:&Value)->Result<Value,ApiError>{
  e.require_session(p,"inventory.delete",Some(PERM_CMDB_WRITE))?;
- let n=e.conn.execute("DELETE FROM inventory_items WHERE id=?1",params![req(p,"id")?])?;
- if n==0{return Err(ApiError::validation("inventory item not found"));}
- Ok(json!({"deleted":true}))
+ let id=req(p,"id")?;
+ // In-use check and delete in one transaction: a record referenced
+ // by an external mapping or projection target is refused
+ // (CONFLICT), never cascade-deleted out from under the reference.
+ crate::itsm::in_tx(e,|e|{
+  let refs:i64=e.conn.query_row("SELECT (SELECT COUNT(*) FROM inventory_external_mappings WHERE item_id=?1)+(SELECT COUNT(*) FROM inventory_projection_targets WHERE item_id=?1)",params![id],|r|r.get(0))?;
+  if refs>0{return Err(ApiError::conflict("inventory item is in use by an external mapping or projection target; remove the reference first"));}
+  let n=e.conn.execute("DELETE FROM inventory_items WHERE id=?1",params![id])?;
+  if n==0{return Err(ApiError::validation("inventory item not found"));}
+  Ok(json!({"deleted":true}))
+ })
 }
 
 /// Typed step-I/O: validate value against small schema subset.
@@ -123,6 +141,8 @@ mod tests{use super::*;
   assert!(validate_value(&sc,&json!({"id":uuid::Uuid::new_v4().to_string(),"ip":"10.0.0.1"}),"$").is_ok());
   assert!(validate_value(&sc,&json!({"id":"x"}),"$").is_err());
   assert!(validate_value(&sc,&json!({"id":uuid::Uuid::new_v4().to_string(),"extra":1}),"$").is_err());}
+ #[test]fn observed_allowlist_drops_raw(){let v=observed_allowlisted(&json!({"hostname":"r1","status":"up","interfaceCount":4,"runningConfig":"secret stuff","nested":{"a":1},"model":["x"]}));
+  assert_eq!(v,json!({"hostname":"r1","status":"up","interfaceCount":4}));}
 }
 
 /// Workflow catalogue schemas (#30 typed step-I/O).
@@ -139,7 +159,7 @@ pub fn workflow_action(e:&Engine,action:&str,params:&Value)->Result<Value,ApiErr
  let v=match action{
   "inventory.device.get"=>get(e,&req(params,"id")?)?,
   "inventory.device.list"=>{let limit=params.get("limit").and_then(|x|x.as_i64()).unwrap_or(50);if limit<1||limit>200{return Err(ApiError::validation("limit must be 1..=200"));}let cursor=s(params,"cursor").unwrap_or_default();let mut st=e.conn.prepare(&format!("SELECT {COLS} FROM inventory_items WHERE id>?1 ORDER BY id LIMIT ?2"))?;let items:Vec<Value>=st.query_map(params![cursor,limit+1],row)?.collect::<Result<_,_>>()?;let next=if items.len() as i64>limit{items[limit as usize-1]["id"].as_str().map(|x|x.to_string())}else{None};json!({"items":items.into_iter().take(limit as usize).collect::<Vec<_>>(),"nextCursor":next})}
-  "inventory.device.observe"=>{let id=req(params,"id")?;get(e,&id)?;let observed=params.get("observed").cloned().unwrap();crate::secret_scan::scan_json(&observed,"inventory.observed")?;e.conn.execute("UPDATE inventory_items SET observed_json=?2,updated_at=?3 WHERE id=?1",params![id,observed.to_string(),now()])?;get(e,&id)?}
+  "inventory.device.observe"=>{let id=req(params,"id")?;get(e,&id)?;let observed=params.get("observed").cloned().unwrap();crate::secret_scan::scan_json(&observed,"inventory.observed")?;let observed=observed_allowlisted(&observed);e.conn.execute("UPDATE inventory_items SET observed_json=?2,updated_at=?3 WHERE id=?1",params![id,observed.to_string(),now()])?;get(e,&id)?}
   _=>unreachable!()};
  validate_value(&out,&v,"$").map_err(|m|ApiError::validation(format!("OUTPUT_SCHEMA_VIOLATION: {m}")))?;
  Ok(v)}

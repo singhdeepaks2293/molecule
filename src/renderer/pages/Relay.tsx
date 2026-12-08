@@ -18,7 +18,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { formatBytes, formatDateTime } from "../lib/itsm";
-import { ObservabilitySecondary, ObservabilityWorkspace } from "./ObservabilityWorkspace";
+import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilitySources } from "./ObservabilityWorkspace";
 import {
   EVIDENCE_CHUNK_SIZE,
   EVIDENCE_MAX_CHUNKS,
@@ -260,6 +260,7 @@ export function RelayPage() {
   const [evidenceTotal, setEvidenceTotal] = useState(0);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const sources = useObservabilitySources();
 
   const [selectedJob, setSelectedJob] = useState<RelayJob | null>(null);
   const [jobDetail, setJobDetail] = useState<RelayJobDetail | null>(null);
@@ -303,50 +304,61 @@ export function RelayPage() {
     ]);
     setLoading(false);
     if (healthRes.ok) {
+      sources.succeed("health");
       setHealth(healthRes.data);
       setHealthError(null);
-    } else {
+    } else if (!sources.fail("health")) {
       setHealth(null);
       setHealthError(healthRes.error);
+    } else {
+      setHealthError(null); // keep last-good health, labelled stale
     }
     if (groupsRes.ok) {
+      sources.succeed("groups");
       setGroups(groupsRes.data);
       setGroupsError(null);
-    } else {
-      setGroups([]);
+    } else if (!sources.fail("groups")) {
       setGroupsError(groupsRes.error.message);
+    } else {
+      setGroupsError(null); // keep last-good groups, labelled stale
     }
     if (nodesRes.ok) {
+      sources.succeed("nodes");
       setNodes(nodesRes.data);
       setNodesError(null);
-    } else {
-      setNodes([]);
+    } else if (!sources.fail("nodes")) {
       setNodesError(nodesRes.error.message);
+    } else {
+      setNodesError(null);
     }
     if (jobsRes.ok) {
+      sources.succeed("jobs");
       setJobs(jobsRes.data.jobs);
       setJobsTotal(jobsRes.data.total);
       setJobsError(null);
-    } else {
-      setJobs([]);
-      setJobsTotal(0);
+    } else if (!sources.fail("jobs")) {
       setJobsError(jobsRes.error.message);
+    } else {
+      setJobsError(null); // keep last-good jobs + total, labelled stale
     }
     if (keysRes.ok) {
+      sources.succeed("hostKeys");
       setHostKeys(keysRes.data);
       setHostKeysError(null);
-    } else {
-      setHostKeys([]);
+    } else if (!sources.fail("hostKeys")) {
       setHostKeysError(keysRes.error.message);
+    } else {
+      setHostKeysError(null);
     }
     if (evRes.ok) {
+      sources.succeed("evidence");
       setEvidenceRows(evRes.data.evidence);
       setEvidenceTotal(evRes.data.total);
       setEvidenceError(null);
-    } else {
-      setEvidenceRows([]);
-      setEvidenceTotal(0);
+    } else if (!sources.fail("evidence")) {
       setEvidenceError(evRes.error.message);
+    } else {
+      setEvidenceError(null); // keep last-good evidence + total, stale
     }
   }, []);
 
@@ -639,6 +651,7 @@ export function RelayPage() {
       />
 
       <Card title="Relay health">
+        <ObservabilityStaleBanner staleSince={sources.stale.health ?? null} />
         {healthError ? (
           <ErrorState
             title="Could not load relay health"
@@ -685,6 +698,7 @@ export function RelayPage() {
 
       <div style={{ marginTop: 20 }}>
         <Card title="Relay groups">
+        <ObservabilityStaleBanner staleSince={sources.stale.groups ?? null} />
           {groupsError ? (
             <ErrorState title="Could not load relay groups" description={groupsError} onRetry={() => void load()} />
           ) : (
@@ -703,6 +717,7 @@ export function RelayPage() {
 
       <div style={{ marginTop: 20 }}>
         <Card title="Relay nodes">
+        <ObservabilityStaleBanner staleSince={sources.stale.nodes ?? null} />
           {nodesError ? (
             <ErrorState title="Could not load relay nodes" description={nodesError} onRetry={() => void load()} />
           ) : (
@@ -721,6 +736,7 @@ export function RelayPage() {
 
       <div style={{ marginTop: 20 }}>
         <Card title={`Relay jobs${jobsTotal > 0 ? ` (${jobsTotal} total)` : ""}`}>
+          <ObservabilityStaleBanner staleSince={sources.stale.jobs ?? null} />
           {jobsError ? (
             <ErrorState title="Could not load relay jobs" description={jobsError} onRetry={() => void load()} />
           ) : (
@@ -842,6 +858,7 @@ export function RelayPage() {
 
       <div style={{ marginTop: 20 }}>
         <Card title={`Evidence${evidenceTotal > 0 ? ` (${evidenceTotal} total)` : ""}`}>
+          <ObservabilityStaleBanner staleSince={sources.stale.evidence ?? null} />
           {evidenceError ? (
             <ErrorState title="Could not load evidence" description={evidenceError} onRetry={() => void load()} />
           ) : (
@@ -866,6 +883,7 @@ export function RelayPage() {
 
       <div style={{ marginTop: 20 }}>
         <Card title="Trusted host keys">
+          <ObservabilityStaleBanner staleSince={sources.stale.hostKeys ?? null} />
           {hostKeysError ? (
             <ErrorState title="Could not load host keys" description={hostKeysError} onRetry={() => void load()} />
           ) : (
