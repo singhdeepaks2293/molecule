@@ -3050,3 +3050,37 @@ hardcoded stroke was near-invisible in dark mode. background-color
 .studio--catalogue .studio-catalogue-rail:focus-visible,.studio--catalogue .studio-catalogue-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
 @media (max-width:1100px){.studio--catalogue .studio-catalogue-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--catalogue .studio-catalogue-inspector{position:fixed;right:16px;top:120px;width:min(340px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--catalogue .studio-catalogue-crumb{display:none}}
 @media (prefers-reduced-motion:reduce){.studio--catalogue .studio-catalogue-fold>summary::before{transition:none}}
+/* #45 Approvals: scoped queue + inspector, macOS-clean,
+   collapsible/focus. ALL rules scoped under .studio--approvals. */
+.studio--approvals{gap:14px;padding:16px 20px;background:var(--sheet)}
+.studio--approvals .studio-approvals-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.studio--approvals .studio-approvals-title{display:flex;align-items:baseline;gap:10px;min-width:0}
+.studio--approvals .studio-approvals-title strong{font-size:17px;letter-spacing:-.01em}
+.studio--approvals .studio-approvals-crumb{color:var(--ink-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--approvals .studio-approvals-actions{display:flex;gap:4px;margin-left:auto;align-items:center;overflow-x:auto;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--approvals .studio-approvals-actions button{min-height:40px;border-radius:999px;padding:6px 14px;flex:none;white-space:nowrap}
+.studio--approvals .studio-approvals-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.studio--approvals .studio-approvals-toolbar .studio-search{flex:1 1 240px;min-height:40px;border-radius:999px;padding:6px 16px}
+.studio--approvals .studio-approvals-toolbar .studio-select{width:auto;flex:0 1 220px;min-height:40px;border-radius:999px;padding:6px 32px 6px 14px}
+.studio--approvals .studio-approvals-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start}
+.studio--approvals .studio-approvals-layout.inspector-collapsed{grid-template-columns:minmax(0,1fr) 44px}
+.studio--approvals .studio-approvals-ledger{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:6px 14px 12px;box-shadow:0 4px 16px rgba(18,35,58,.06);min-width:0}
+.studio--approvals .studio-approvals-ledger .data-table{width:100%}
+.studio--approvals .studio-approvals-ledger td{overflow-wrap:anywhere}
+.studio--approvals .studio-approvals-ledger .badge{white-space:normal;text-align:left}
+.studio--approvals .studio-approvals-ledger tbody tr{cursor:pointer}
+.studio--approvals .studio-approvals-ledger tbody tr[data-selected="true"]{background:var(--highlight-soft,var(--surface-muted))}
+.studio--approvals .studio-approvals-inspector{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:14px 16px;box-shadow:0 4px 16px rgba(18,35,58,.06);display:flex;flex-direction:column;gap:10px;min-width:0}
+.studio--approvals .studio-approvals-inspector-head{display:flex;align-items:center;gap:10px;justify-content:space-between;overflow-wrap:anywhere}
+.studio--approvals .studio-approvals-fold{border-top:1px solid var(--rule);padding-top:2px;min-width:0}
+.studio--approvals .studio-approvals-fold>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--approvals .studio-approvals-fold>summary::-webkit-details-marker{display:none}
+.studio--approvals .studio-approvals-fold>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--approvals .studio-approvals-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--approvals .studio-approvals-inspector-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.studio--approvals .studio-approvals-inspector-actions button{min-height:40px;border-radius:999px}
+.studio--approvals .studio-approvals-rail{width:44px;min-height:180px;border:1px solid var(--rule);border-radius:16px;background:var(--surface);color:var(--ink-muted);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 0;font-size:13px}
+.studio--approvals .studio-approvals-rail-label{writing-mode:vertical-rl;letter-spacing:.04em}
+.studio--approvals .studio-approvals-rail:focus-visible,.studio--approvals .studio-approvals-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+@media (max-width:1100px){.studio--approvals .studio-approvals-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--approvals .studio-approvals-inspector{position:fixed;right:16px;top:120px;width:min(340px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--approvals .studio-approvals-crumb{display:none}}
+@media (prefers-reduced-motion:reduce){.studio--approvals .studio-approvals-fold>summary::before{transition:none}}

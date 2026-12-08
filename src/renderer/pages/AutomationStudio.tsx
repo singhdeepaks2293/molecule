@@ -174,6 +174,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [instances, setInstances] = useState<WorkflowInstance[]>([]);
   const [approvals, setApprovals] = useState<GenericApproval[]>([]);
   const [approvalsError, setApprovalsError] = useState<string | null>(null);
+  const [instancesError, setInstancesError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -242,8 +243,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [runDetail, setRunDetail] = useState<WorkflowInstanceDetail | null>(null);
   const [startInput, setStartInput] = useState("{}");
   const [delegation, setDelegation] = useState({ executor: "", changeId: "", expiresAt: "" });
-  const [signalName, setSignalName] = useState("");
-  const [approvalReason, setApprovalReason] = useState("");
   const dragRef = useRef<{ key: string; dx: number; dy: number } | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -271,11 +270,11 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     if (cat.ok) { catalogueRef.current = cat.data; setCatalogue(cat.data); setCatalogueError(null); setCatalogueStale(false); }
     else if (catalogueRef.current) { setCatalogue(catalogueRef.current); setCatalogueError(cat.error.message); setCatalogueStale(true); }
     else { setCatalogue(null); setCatalogueError(cat.error.message); setCatalogueStale(false); }
-    if (inst.ok) setInstances(inst.data);
+    if (inst.ok) { setInstances(inst.data); setInstancesError(null); } else setInstancesError(inst.error.message);
     void getApi().listEventSchemas().then((r) => { if (r.ok) setSchemas(r.data); }).catch(() => undefined);
     void getApi().listGenericApprovals({})
       .then((r) => {
-        if (r.ok) setApprovals(r.data);
+        if (r.ok) { setApprovals(r.data); setApprovalsError(null); }
         else setApprovalsError(r.error.message);
       })
       .catch((e: unknown) => setApprovalsError(e instanceof Error ? e.message : "approvals unavailable"));
@@ -618,6 +617,20 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   }
   if (loading) return <LoadingState label="Loading Automation Studio…" />;
   if (error) return <ErrorState title="Could not load Automation Studio" description={error} onRetry={() => void load()} />;
+  if (view === "approvals") {
+    return (
+      <ApprovalsQueue
+        waiting={waiting}
+        instancesError={instancesError}
+        approvals={approvals}
+        approvalsError={approvalsError}
+        canSignal={canSignal}
+        canManage={canManage}
+        reload={load}
+        notify={notify}
+      />
+    );
+  }
 
   const simStatus = new Map((simTrace ?? []).map((t) => [t.key, t.status]));
   const graphNodes = layoutGraph(draft.steps);
@@ -783,7 +796,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
               {waiting.filter((i) => i.definitionId === draft.id).map((i) => (
                 <div key={i.id} className="studio-waitbar">
                   <span>Run <code>{i.id.slice(0, 8)}…</code> is waiting at step <code>{i.currentStep ?? "—"}</code>.</span>
-                  <Button variant="ghost" onClick={() => navigate("/app/studio/approvals")}>Open approvals</Button>
+                  <Button variant="ghost" onClick={() => navigate("/app/studio/runs")}>Open runs</Button>
                 </div>
               ))}
               {issues.length > 0 ? (
@@ -926,53 +939,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
                 </div>
               ) : null}
             </>
-          ) : null}
-
-          {view === "approvals" ? (
-            <section className="studio-page">
-              <h1>Approvals queue</h1>
-              <p className="studio-sub">A workflow can wait for approval, but deciding is on the NEVER list — a workflow can never approve itself. Waiting runs are signalled by a human; generic approvals are decided here through the engine.</p>
-              <h2>Waiting runs ({waiting.length})</h2>
-              {waiting.length === 0 ? <p className="studio-sub">No runs are waiting.</p> : waiting.map((i) => (
-                <div key={i.id} className="studio-card">
-                  <strong><code>{i.id.slice(0, 8)}…</code></strong> · {i.definitionId} v{i.definitionVersion} · step <code>{i.currentStep ?? "—"}</code>
-                  <div className="studio-sub">Started by {i.startedBy} · {formatDateTime(i.createdAt)} · trigger <code>{i.triggerEventId}</code></div>
-                  <div className="studio-row">
-                    <input placeholder="signal name (e.g. change-decision)" value={signalName} onChange={(e) => setSignalName(e.target.value)} aria-label="Signal name" />
-                    <Button disabled={!canSignal || !signalName.trim()} onClick={async () => {
-                      const res = await getApi().signalWorkflow({ instanceId: i.id, name: signalName.trim() });
-                      if (!res.ok) notify("error", res.error.message);
-                      else { notify("success", `Signal delivered; run is ${res.data.status}.`); void load(); }
-                    }}>Deliver signal</Button>
-                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
-                      const res = await getApi().cancelWorkflow({ instanceId: i.id, reason: "cancelled from Automation Studio approvals" });
-                      if (!res.ok) notify("error", res.error.message);
-                      else { notify("success", "Run cancelled."); void load(); }
-                    }}>Cancel run</Button>
-                  </div>
-                </div>
-              ))}
-              <h2>Generic approvals ({pendingApprovals.length} pending)</h2>
-              {approvalsError ? <p className="studio-sub">Generic approvals unavailable: {approvalsError}</p> : null}
-              {pendingApprovals.length === 0 && !approvalsError ? <p className="studio-sub">No pending generic approvals.</p> : null}
-              {pendingApprovals.map((a) => (
-                <div key={a.id} className="studio-card">
-                  <strong>{a.recordType} {a.recordNumber ?? a.recordId}</strong> · {a.policyType} · step {a.currentStep}
-                  <div className="studio-sub">Requested by {a.requestedBy} · {formatDateTime(a.requestedAt)}{a.expiresAt ? ` · expires ${formatDateTime(a.expiresAt)}` : ""}</div>
-                  <div className="studio-row">
-                    <input placeholder="decision reason (required)" value={approvalReason} onChange={(e) => setApprovalReason(e.target.value)} aria-label="Decision reason" />
-                    {(["approve", "reject"] as const).map((decision) => (
-                      <Button key={decision} variant={decision === "approve" ? "primary" : "ghost"} disabled={!approvalReason.trim()}
-                        onClick={async () => {
-                          const res = await getApi().decideGenericApproval({ approvalId: a.id, decision, reason: approvalReason.trim() });
-                          if (!res.ok) notify("error", res.error.message);
-                          else { notify("success", `Approval ${decision}d.`); setApprovalReason(""); void load(); }
-                        }}>{decision === "approve" ? "Approve" : "Reject"}</Button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </section>
           ) : null}
 
           {view === "runs" ? (
@@ -1474,6 +1440,342 @@ function Inspector({
         </div>
       ) : null}
       <span hidden>{uniqueKey([], step.key)}</span>
+    </div>
+  );
+}
+
+/* ---------------- Approvals #45 ----------------
+ * Scoped queue + inspector. Two different things share this page
+ * and are never merged or reclassified:
+ *  - generic approvals: real pending ITSM approvals, decided here
+ *    through the engine (itsm.approval:decide, reason required);
+ *  - waiting runs: workflow instances in status "waiting". Waiting
+ *    does NOT prove an approval is pending — a run may wait on a
+ *    signal or timer — so they are labelled "Waiting run", never
+ *    "waiting for approval", and the only actions are delivering a
+ *    named signal or cancelling. A workflow can never approve
+ *    itself (NEVER list); deciding is a human engine action. */
+
+type ApprovalRow =
+  | { kind: "approval"; key: string; approval: GenericApproval }
+  | { kind: "waiting"; key: string; instance: WorkflowInstance };
+
+function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, canSignal, canManage, reload, notify }: {
+  waiting: WorkflowInstance[];
+  instancesError: string | null;
+  approvals: GenericApproval[];
+  approvalsError: string | null;
+  canSignal: boolean;
+  canManage: boolean;
+  reload: () => Promise<void>;
+  notify: (kind: "success" | "error", message: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<"all" | ApprovalRow["kind"]>("all");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-approvals-focus") === "1"; } catch { return false; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-approvals-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the inspector; queue, search, filter and
+  // selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
+  const [reason, setReason] = useState("");
+  const [signalName, setSignalName] = useState("");
+  const [confirm, setConfirm] = useState<
+    | { action: "approve" | "reject"; approval: GenericApproval }
+    | { action: "cancel"; instance: WorkflowInstance }
+    | null
+  >(null);
+  const [busy, setBusy] = useState(false);
+  // Generic approvals list/decide need itsm.approval:decide in the
+  // engine. Design preview evaluates no permissions and performs
+  // no mutation, so deciding is inert there, never faked.
+  const canDecide = !isDesignPreview && hasPermission("itsm.approval:decide");
+
+  useEffect(() => {
+    if (!inspectorShown) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown]);
+
+  const pending = approvals.filter((a) => a.state === "pending");
+  const rows = useMemo<ApprovalRow[]>(() => [
+    ...pending.map((approval): ApprovalRow => ({ kind: "approval", key: `approval:${approval.id}`, approval })),
+    ...waiting.map((instance): ApprovalRow => ({ kind: "waiting", key: `waiting:${instance.id}`, instance })),
+  ], [pending, waiting]);
+  const q = query.trim().toLowerCase();
+  const rowText = (r: ApprovalRow) => r.kind === "approval"
+    ? `${r.approval.recordType} ${r.approval.recordNumber ?? ""} ${r.approval.recordId} ${r.approval.policyType} ${r.approval.requestedBy}`
+    : `${r.instance.id} ${r.instance.definitionId} ${r.instance.currentStep ?? ""} ${r.instance.startedBy}`;
+  const visible = rows.filter((r) =>
+    (kind === "all" || r.kind === kind) && (!q || rowText(r).toLowerCase().includes(q)));
+  const inspected = rows.find((r) => r.key === selected) ?? visible[0] ?? null;
+
+  const decide = async () => {
+    if (!confirm || confirm.action === "cancel") return;
+    setBusy(true);
+    const res = await getApi().decideGenericApproval({
+      approvalId: confirm.approval.id, decision: confirm.action, reason: reason.trim(),
+    });
+    setBusy(false);
+    setConfirm(null);
+    if (!res.ok) { notify("error", res.error.message); return; }
+    notify("success", `Approval ${confirm.action}d by the engine.`);
+    setReason("");
+    void reload();
+  };
+  const cancelRun = async () => {
+    if (!confirm || confirm.action !== "cancel") return;
+    setBusy(true);
+    const res = await getApi().cancelWorkflow({
+      instanceId: confirm.instance.id, reason: "cancelled from Automation Studio approvals",
+    });
+    setBusy(false);
+    setConfirm(null);
+    if (!res.ok) { notify("error", res.error.message); return; }
+    notify("success", "Run cancelled.");
+    void reload();
+  };
+
+  return (
+    <div className={`studio-view studio--approvals${focus ? " studio--approvals-focus" : ""}`}>
+      <div className="studio-approvals-head">
+        <div className="studio-approvals-title">
+          <strong>Approvals</strong>
+          <span className="studio-approvals-crumb">
+            {approvalsError ? "Generic approvals unknown" : `${pending.length} pending generic approval${pending.length === 1 ? "" : "s"}`}
+            {" · "}
+            {instancesError ? "waiting runs unknown" : `${waiting.length} waiting run${waiting.length === 1 ? "" : "s"}`}
+          </span>
+        </div>
+        <div className="studio-approvals-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+            Inspector
+          </Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio/runs")}>Open Runs</Button>
+        </div>
+      </div>
+
+      <p className="studio-sub">
+        Generic approvals are decided here through the engine — a workflow can never approve
+        itself. Waiting runs are listed separately: a waiting run may be paused on a signal or
+        timer, so waiting is not proof an approval is pending, and delivering a signal is not
+        an approval decision.
+        {isDesignPreview
+          ? " Design preview: permissions are not evaluated and no decision, signal or cancel is performed here."
+          : ""}
+      </p>
+      {approvalsError ? (
+        <p className="studio-sub" role="alert">
+          Generic approvals unavailable: {approvalsError}. How many approvals are pending is
+          unknown here — not zero. Listing and deciding need itsm.approval:decide; the engine
+          remains authoritative. Refresh to retry.
+        </p>
+      ) : null}
+      {instancesError ? (
+        <p className="studio-sub" role="alert">
+          Waiting runs unavailable: {instancesError}. Which runs are waiting is unknown here —
+          not “no runs waiting”. Refresh to retry.
+        </p>
+      ) : null}
+
+      <div className="studio-approvals-toolbar">
+        <input className="studio-search" placeholder="Search record, policy, workflow, step, person…"
+          value={query} onChange={(e) => setQuery(e.target.value)}
+          aria-label="Search approvals queue" />
+        <select className="studio-select" value={kind}
+          onChange={(e) => setKind(e.target.value as typeof kind)}
+          aria-label="Filter by queue kind">
+          <option value="all">All queue items</option>
+          <option value="approval">Generic approvals</option>
+          <option value="waiting">Waiting runs</option>
+        </select>
+        <span className="studio-sub">{visible.length} of {rows.length} shown</span>
+      </div>
+
+      <div className={`studio-approvals-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <div className="studio-approvals-ledger">
+          <table className="data-table">
+            <thead><tr><th>Item</th><th>Kind</th><th>Requested / started</th><th>By</th></tr></thead>
+            <tbody>
+              {visible.map((r) => (
+                <tr key={r.key} data-selected={inspected?.key === r.key}
+                  onClick={() => setSelected(r.key)}>
+                  <td>
+                    {r.kind === "approval" ? (
+                      <><strong>{r.approval.recordType} {r.approval.recordNumber ?? r.approval.recordId}</strong>
+                        <div className="studio-sub">{r.approval.policyType} · step {r.approval.currentStep}</div></>
+                    ) : (
+                      <><strong>{r.instance.definitionId} v{r.instance.definitionVersion}</strong>
+                        <div className="studio-sub">run <code>{r.instance.id.slice(0, 8)}…</code> · step <code>{r.instance.currentStep ?? "—"}</code></div></>
+                    )}
+                  </td>
+                  <td>
+                    {r.kind === "approval"
+                      ? <Badge tone="warning">Generic approval</Badge>
+                      : <Badge tone="info">Waiting run</Badge>}
+                  </td>
+                  <td>{formatDateTime(r.kind === "approval" ? r.approval.requestedAt : r.instance.createdAt)}</td>
+                  <td>{r.kind === "approval" ? r.approval.requestedBy : r.instance.startedBy}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {visible.length === 0 ? (
+            <p className="studio-sub">
+              {rows.length === 0
+                ? approvalsError || instancesError
+                  ? "Nothing can be shown — at least one source is unavailable above, so an empty queue is not proven."
+                  : "Queue is empty: no pending generic approvals and no waiting runs."
+                : "No queue items match the current search/filter."}
+            </p>
+          ) : null}
+        </div>
+
+        {inspectorShown ? (
+          <aside className="studio-approvals-inspector" aria-label="Queue item inspector">
+            {inspected?.kind === "approval" ? (
+              <>
+                <div className="studio-approvals-inspector-head">
+                  <strong>{inspected.approval.recordType} {inspected.approval.recordNumber ?? inspected.approval.recordId}</strong>
+                  <Badge tone="warning">Pending</Badge>
+                </div>
+                <details className="studio-approvals-fold" open>
+                  <summary>Details</summary>
+                  <dl className="studio-kv">
+                    <dt>Approval id</dt><dd><code>{inspected.approval.id}</code></dd>
+                    <dt>Record</dt><dd>{inspected.approval.recordType} <code>{inspected.approval.recordId}</code></dd>
+                    <dt>Policy</dt><dd>{inspected.approval.policyType} · step {inspected.approval.currentStep}</dd>
+                    <dt>Requested by</dt><dd>{inspected.approval.requestedBy}</dd>
+                    <dt>Requested</dt><dd>{formatDateTime(inspected.approval.requestedAt)}</dd>
+                    <dt>Expires</dt><dd>{inspected.approval.expiresAt ? formatDateTime(inspected.approval.expiresAt) : "—"}</dd>
+                    <dt>Decisions so far</dt><dd>{inspected.approval.decisions.length}</dd>
+                  </dl>
+                </details>
+                <details className="studio-approvals-fold" open>
+                  <summary>Decision</summary>
+                  <p className="studio-sub">
+                    Deciding is a human engine action (itsm.approval:decide); the workflow that
+                    requested it can never approve itself. A reason is required and recorded.
+                    {!canDecide && !isDesignPreview
+                      ? " Your role lacks itsm.approval:decide, so deciding is disabled here; the engine would refuse it."
+                      : ""}
+                  </p>
+                  <label className="studio-field"><span>Decision reason (required)</span>
+                    <input value={reason} onChange={(e) => setReason(e.target.value)}
+                      placeholder="why this decision" aria-label="Decision reason" />
+                  </label>
+                  <div className="studio-approvals-inspector-actions">
+                    <Button variant="primary" disabled={!canDecide || !reason.trim() || busy}
+                      onClick={() => setConfirm({ action: "approve", approval: inspected.approval })}>
+                      Approve…
+                    </Button>
+                    <Button variant="ghost" disabled={!canDecide || !reason.trim() || busy}
+                      onClick={() => setConfirm({ action: "reject", approval: inspected.approval })}>
+                      Reject…
+                    </Button>
+                  </div>
+                </details>
+              </>
+            ) : inspected?.kind === "waiting" ? (
+              <>
+                <div className="studio-approvals-inspector-head">
+                  <strong>{inspected.instance.definitionId} v{inspected.instance.definitionVersion}</strong>
+                  <Badge tone="info">Waiting</Badge>
+                </div>
+                <details className="studio-approvals-fold" open>
+                  <summary>Details</summary>
+                  <dl className="studio-kv">
+                    <dt>Run id</dt><dd><code>{inspected.instance.id}</code></dd>
+                    <dt>Current step</dt><dd><code>{inspected.instance.currentStep ?? "—"}</code></dd>
+                    <dt>Started by</dt><dd>{inspected.instance.startedBy}</dd>
+                    <dt>Started</dt><dd>{formatDateTime(inspected.instance.createdAt)}</dd>
+                    <dt>Trigger event</dt><dd><code>{inspected.instance.triggerEventId}</code></dd>
+                  </dl>
+                  <p className="studio-sub">
+                    This run is waiting — that alone does not prove an approval is pending; it
+                    may be paused on a signal or timer. Inspect it in Runs for steps, timers
+                    and signals.
+                  </p>
+                </details>
+                <details className="studio-approvals-fold" open>
+                  <summary>Signal / cancel</summary>
+                  <p className="studio-sub">
+                    Delivering a named signal resumes a run waiting on that signal; it is not
+                    an approval decision and records no approval. Signal needs workflow:signal;
+                    cancel needs workflow:manage.
+                  </p>
+                  <label className="studio-field"><span>Signal name</span>
+                    <input value={signalName} onChange={(e) => setSignalName(e.target.value)}
+                      placeholder="e.g. change-decision" aria-label="Signal name" />
+                  </label>
+                  <div className="studio-approvals-inspector-actions">
+                    <Button variant="primary"
+                      disabled={isDesignPreview || !canSignal || !signalName.trim() || busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        const res = await getApi().signalWorkflow({
+                          instanceId: inspected.instance.id, name: signalName.trim(),
+                        });
+                        setBusy(false);
+                        if (!res.ok) notify("error", res.error.message);
+                        else { notify("success", `Signal delivered; run is ${res.data.status}.`); void reload(); }
+                      }}>
+                      Deliver signal
+                    </Button>
+                    <Button variant="ghost" disabled={isDesignPreview || !canManage || busy}
+                      onClick={() => setConfirm({ action: "cancel", instance: inspected.instance })}>
+                      Cancel run…
+                    </Button>
+                    <Button variant="ghost" onClick={() => navigate("/app/studio/runs")}>
+                      Inspect in Runs
+                    </Button>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select a queue item to inspect it.</p>
+            )}
+          </aside>
+        ) : (
+          <button type="button" className="studio-approvals-rail"
+            aria-expanded={false} aria-label="Expand inspector"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-approvals-rail-label">Inspector</span>
+          </button>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirm !== null}
+        title={confirm?.action === "cancel"
+          ? "Cancel this waiting run?"
+          : confirm ? `${confirm.action === "approve" ? "Approve" : "Reject"} this generic approval?` : ""}
+        description={confirm?.action === "cancel"
+          ? `Run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}) will be cancelled by the engine. This is not an approval decision.`
+          : confirm
+            ? `${confirm.approval.recordType} ${confirm.approval.recordNumber ?? confirm.approval.recordId} (${confirm.approval.policyType}, step ${confirm.approval.currentStep}) will be ${confirm.action}d with your reason recorded. The engine applies the policy outcome; this page does not decide anything itself.`
+            : ""}
+        confirmLabel={confirm?.action === "cancel" ? "Cancel run"
+          : confirm?.action === "approve" ? "Approve" : "Reject"}
+        danger={confirm?.action !== "approve"}
+        onConfirm={() => { if (confirm?.action === "cancel") void cancelRun(); else void decide(); }}
+        onCancel={() => setConfirm(null)}
+      />
     </div>
   );
 }

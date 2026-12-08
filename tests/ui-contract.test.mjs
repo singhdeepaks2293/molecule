@@ -481,7 +481,7 @@ test("catalogue #44: scoped ledger, governance/NEVER/relay inspector, focus, hon
   for (const s of ["Search catalogue", "Filter by kind", "Filter by category", "Filter by governance"])
     assert.match(cat, new RegExp(s));
   // Catalogue CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#44 Action Catalogue"));
+  const tail = studio.slice(studio.indexOf("#44 Action Catalogue"), studio.indexOf("#45 Approvals"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--catalogue)/m);
   assert.match(tail, /\.studio--catalogue \.studio-catalogue-fold>summary\{min-height:44px/);
 });
@@ -503,4 +503,48 @@ test("catalogue P0: controlSteps authoritative, dirty guard all replacing, struc
   assert.match(views, /Stale snapshot: refresh failed/);
   assert.match(views, /<summary>Raw schema JSON<\/summary>/);
   assert.match(views, /<th>Field<\/th><th>Type<\/th><th>Required<\/th>/);
+});
+
+test("approvals #45: scoped queue, inspector, focus, waiting is not approval", () => {
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const app = builder.slice(builder.indexOf("function ApprovalsQueue"));
+  assert.match(app, /studio--approvals\$\{focus/);
+  assert.match(app, /studio-approvals-ledger/);
+  assert.match(app, /studio-approvals-inspector/);
+  assert.match(app, /studio-approvals-rail/);
+  assert.match(app, /aria-pressed=\{focus\}/);
+  assert.match(app, /studio-approvals-focus/);
+  assert.match(app, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  // Approvals renders standalone, not inside Builder chrome.
+  assert.match(builder, /if \(view === "approvals"\) \{\s+return \(\s+<ApprovalsQueue/);
+  // Two kinds, never merged/reclassified.
+  assert.match(app, /kind: "approval"/);
+  assert.match(app, /kind: "waiting"/);
+  assert.match(app, /waiting is not proof an approval is pending/);
+  assert.match(app, /delivering a signal is not\s+an approval decision/);
+  assert.doesNotMatch(app, /waiting for approval/i);
+  // Generic approvals honest: decide via engine, permission, reason,
+  // confirm; unavailable is unknown, never zero.
+  assert.match(app, /itsm\.approval:decide/);
+  assert.match(app, /decideGenericApproval/);
+  assert.match(app, /reason: reason\.trim\(\)/);
+  assert.match(app, /unknown here — not zero/);
+  assert.match(app, /not “no runs waiting”/);
+  assert.match(app, /an empty queue is not proven/);
+  // Waiting runs: signal/cancel only, confirm cancel.
+  assert.match(app, /signalWorkflow/);
+  assert.match(app, /cancelWorkflow/);
+  assert.match(app, /Cancel this waiting run\?/);
+  // Design preview performs no mutation.
+  assert.match(app, /no decision, signal or cancel is performed here/);
+  assert.match(app, /disabled=\{isDesignPreview \|\| !canSignal/);
+  // Instances failure is surfaced, not silently empty.
+  assert.match(builder, /setInstancesError\(inst\.error\.message\)/);
+  for (const s of ["Search approvals queue", "Filter by queue kind"])
+    assert.match(app, new RegExp(s));
+  // Approvals CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#45 Approvals"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--approvals)/m);
+  assert.match(tail, /\.studio--approvals \.studio-approvals-fold>summary\{min-height:44px/);
 });
