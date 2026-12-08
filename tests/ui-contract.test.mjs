@@ -288,7 +288,7 @@ test("versions #41: scoped ledger, stored state, safe detail, load confirm", () 
   assert.match(ver, /No version history returned/);
   assert.match(ver, /Could not load versions/);
   // Versions CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#41 Versions"));
+  const tail = studio.slice(studio.indexOf("#41 Versions"), studio.indexOf("#42 Triggers"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--versions)/m);
   assert.match(tail, /\.studio--versions \.studio-versions-fold>summary\{min-height:44px/);
   // #41 P0: update requires the expected CURRENT version, checked
@@ -315,4 +315,44 @@ test("versions #41: scoped ledger, stored state, safe detail, load confirm", () 
   assert.doesNotMatch(builder, /Number\.isInteger\(v\) && v > 0 \? v : undefined/);
   assert.match(read("src/renderer/pages/Workflows.tsx"), /expectedVersion: initial!\.version/);
   assert.match(read("src/renderer/pages/ChecksVerify.tsx"), /expectedVersion: base\.version/);
+});
+
+test("triggers #42: scoped ledger, bound defs, schema inspector, honest unknown, no test fire", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const trg = views.slice(views.indexOf("function StudioTriggers"), views.indexOf("function StudioTemplates"));
+  assert.match(trg, /studio--triggers\$\{focus/);
+  assert.match(trg, /studio-triggers-ledger/);
+  assert.match(trg, /studio-triggers-inspector/);
+  assert.match(trg, /studio-triggers-rail/);
+  assert.match(trg, /aria-pressed=\{focus\}/);
+  assert.match(trg, /studio-triggers-focus/);
+  // Union of three real sources; support unknown unless catalogue declares it.
+  assert.match(trg, /for \(const d of data\.definitions\)/);
+  assert.match(trg, /data\.catalogue\?\.triggerTypes/);
+  assert.match(trg, /for \(const sc of data\.schemas\)/);
+  assert.match(trg, /r\.catalogue === null \? "unknown"/);
+  assert.match(trg, /Support unknown/);
+  // Failed sources are unknown, never none/absent/zero.
+  assert.match(trg, /Bound definitions are unknown, not none/);
+  assert.match(trg, /registration is unknown, not absent/);
+  assert.match(trg, /payload shape is unknown/);
+  assert.match(trg, /defsUnknown \? "Unknown"/);
+  assert.match(trg, /schemasUnknown \? "Unknown"/);
+  // Bound definitions + schema inspector folds.
+  assert.match(trg, /<summary>Bound definitions<\/summary>/);
+  assert.match(trg, /<summary>Event schema<\/summary>/);
+  assert.match(trg, /builderLink\(\{ definition: d\.id \}\)/);
+  // No test fire, no mutation RPCs from this page.
+  assert.match(trg, /no test fire/i);
+  assert.match(trg, /never emits an event or starts a run/);
+  assert.doesNotMatch(trg, /getApi\(\)\./);
+  assert.doesNotMatch(trg, /startWorkflow|emitEvent|testFire/);
+  // Escape closes inspector; search/filters present.
+  assert.match(trg, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  for (const s of ["Search triggers", "Filter by support", "Filter by bound definitions"]) assert.match(trg, new RegExp(s));
+  // Triggers CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#42 Triggers"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--triggers)/m);
+  assert.match(tail, /\.studio--triggers \.studio-triggers-fold>summary\{min-height:44px/);
 });

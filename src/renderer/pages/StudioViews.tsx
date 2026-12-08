@@ -99,7 +99,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     );
   }
   if (loading) return <LoadingState label="Loading Automation Studio…" />;
-  if (!data || (error && view !== "home")) {
+  if (!data || (error && view !== "home" && view !== "triggers")) {
     return (
       <ErrorState
         title="Could not load Automation Studio"
@@ -116,7 +116,7 @@ export function StudioCompanionPage({ view }: { view: StudioCompanionView }) {
     case "versions":
       return <StudioVersions data={data} />;
     case "triggers":
-      return <StudioTriggers data={data} />;
+      return <StudioTriggers data={data} reload={load} />;
     case "templates":
       return <StudioTemplates data={data} canManage={canManage} />;
     case "catalogue":
@@ -927,105 +927,275 @@ function StudioVersions({ data }: { data: StudioData }) {
 
 /* ---------------- Triggers ---------------- */
 
-function StudioTriggers({ data }: { data: StudioData }) {
+function StudioTriggers({ data, reload }: { data: StudioData; reload: () => Promise<void> }) {
   const [query, setQuery] = useState("");
-  const byTrigger = useMemo(() => {
-    const map = new Map<string, WorkflowDefinition[]>();
-    for (const d of data.definitions) {
-      const list = map.get(d.triggerEventType) ?? [];
-      list.push(d);
-      map.set(d.triggerEventType, list);
-    }
-    return map;
-  }, [data.definitions]);
+  const [supportFilter, setSupportFilter] = useState<"all" | "supported" | "unsupported" | "unknown">("all");
+  const [boundFilter, setBoundFilter] = useState<"all" | "bound" | "unbound">("all");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-triggers-focus") === "1"; } catch { return false; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-triggers-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the inspector; ledger, search, filters and
+  // selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
+
+  useEffect(() => {
+    if (!inspectorShown) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown]);
+
+  // Ledger rows are the union of three real sources, never invented:
+  // definition trigger event types (bound), catalogue trigger kinds,
+  // and registered event-schema types. Support is only known where
+  // the catalogue declares it; anything else is honestly Unknown.
+  const rows = useMemo(() => {
+    const map = new Map<string, {
+      type: string;
+      bound: WorkflowDefinition[];
+      catalogue: { supported: boolean; description?: string; note?: string } | null;
+      schemas: EventSchemaEntry[];
+    }>();
+    const row = (type: string) => {
+      let r = map.get(type);
+      if (!r) { r = { type, bound: [], catalogue: null, schemas: [] }; map.set(type, r); }
+      return r;
+    };
+    for (const d of data.definitions) if (d.triggerEventType) row(d.triggerEventType).bound.push(d);
+    for (const t of data.catalogue?.triggerTypes ?? []) row(t.type).catalogue = t;
+    for (const sc of data.schemas) row(sc.eventType).schemas.push(sc);
+    return [...map.values()].sort((a, b) => a.type.localeCompare(b.type));
+  }, [data.definitions, data.catalogue, data.schemas]);
+
+  const supportOf = (r: (typeof rows)[number]) =>
+    r.catalogue === null ? "unknown" : r.catalogue.supported ? "supported" : "unsupported";
   const q = query.trim().toLowerCase();
-  const triggerTypes = (data.catalogue?.triggerTypes ?? []).filter(
-    (t) => !q || `${t.type} ${t.description ?? ""}`.toLowerCase().includes(q),
-  );
-  const schemas = data.schemas.filter((s) => !q || s.eventType.toLowerCase().includes(q));
+  const visible = rows.filter((r) =>
+    (supportFilter === "all" || supportOf(r) === supportFilter) &&
+    (boundFilter === "all" || (boundFilter === "bound") === (r.bound.length > 0)) &&
+    (!q || `${r.type} ${r.catalogue?.description ?? ""} ${r.bound.map((d) => `${d.id} ${d.name}`).join(" ")}`.toLowerCase().includes(q)));
+  const inspected = rows.find((r) => r.type === selected) ?? visible[0] ?? null;
+  const defsUnknown = data.definitionsError !== null;
+  const catalogueUnknown = data.catalogue === null;
+  const schemasUnknown = data.schemasError !== null;
 
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Triggers"
-        description="Event types that can start a workflow, from the engine catalogue, with the definitions currently bound to each. A trigger only starts enabled definitions whose condition matches."
-      />
-      <div className="studio-toolbar">
-        <input
-          className="studio-search"
-          placeholder="Search trigger or event type…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search triggers"
-        />
-      </div>
-      {!data.catalogue ? (
-        <ErrorState
-          title="Catalogue unavailable"
-          description={`Trigger types come from the engine catalogue, which could not be loaded: ${data.catalogueError ?? "unknown error"}. Bound definitions below are still real.`}
-        />
-      ) : triggerTypes.length === 0 ? (
-        <EmptyState title="No trigger types match" description="Try a different search." />
-      ) : (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr><th>Trigger event type</th><th>Support</th><th>Description</th><th>Bound definitions</th></tr>
-            </thead>
-            <tbody>
-              {triggerTypes.map((t) => {
-                const bound = byTrigger.get(t.type) ?? [];
-                return (
-                  <tr key={t.type}>
-                    <td><code>{t.type}</code></td>
-                    <td>
-                      <Badge tone={t.supported ? "ok" : "warning"}>
-                        {t.supported ? "Supported" : "Not supported"}
-                      </Badge>
-                      {t.note ? <div className="studio-sub">{t.note}</div> : null}
-                    </td>
-                    <td>{t.description ?? "—"}</td>
-                    <td>
-                      {bound.length === 0 ? (
-                        <span className="studio-sub">none</span>
-                      ) : (
-                        bound.map((d) => (
-                          <div key={d.id}>
-                            <button
-                              type="button"
-                              className="link-button"
-                              onClick={() => navigate(builderLink({ definition: d.id }))}
-                            >
-                              {d.name}
-                            </button>{" "}
-                            v{d.version} {d.enabled ? "(enabled)" : "(disabled)"}
-                          </div>
-                        ))
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+    <div className={`studio-view studio--triggers${focus ? " studio--triggers-focus" : ""}`}>
+      <div className="studio-triggers-head">
+        <div className="studio-triggers-title">
+          <strong>Triggers</strong>
+          <span className="studio-triggers-crumb">
+            Event types, bound definitions and registered schemas · read-only, no test fire here
+          </span>
         </div>
-      )}
-      <Card title="Registered event schemas">
-        {schemas.length === 0 ? (
-          <p className="studio-sub">No event schemas registered (or none match the search).</p>
+        <div className="studio-triggers-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+            Inspector
+          </Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio/library")}>Library</Button>
+        </div>
+      </div>
+
+      {catalogueUnknown ? (
+        <p className="studio-sub" role="alert">
+          Catalogue unavailable: {data.catalogueError ?? "unknown error"}. Trigger-kind support is
+          unknown below — bound definitions and schemas are still real.
+        </p>
+      ) : null}
+      {defsUnknown ? (
+        <p className="studio-sub" role="alert">
+          Definitions unavailable: {data.definitionsError}. Bound definitions are unknown, not none.
+        </p>
+      ) : null}
+      {schemasUnknown ? (
+        <p className="studio-sub" role="alert">
+          Event schemas unavailable: {data.schemasError}. Schema registration is unknown, not absent.
+        </p>
+      ) : null}
+
+      <div className="studio-triggers-toolbar">
+        <input className="studio-search" placeholder="Search trigger, definition…" value={query}
+          onChange={(e) => setQuery(e.target.value)} aria-label="Search triggers" />
+        <select className="studio-select" value={supportFilter}
+          onChange={(e) => setSupportFilter(e.target.value as typeof supportFilter)}
+          aria-label="Filter by support">
+          <option value="all">All support states</option>
+          <option value="supported">Supported</option>
+          <option value="unsupported">Not supported</option>
+          <option value="unknown">Support unknown</option>
+        </select>
+        <select className="studio-select" value={boundFilter}
+          onChange={(e) => setBoundFilter(e.target.value as typeof boundFilter)}
+          aria-label="Filter by bound definitions">
+          <option value="all">Bound and unbound</option>
+          <option value="bound">Has bound definitions</option>
+          <option value="unbound">No bound definitions</option>
+        </select>
+        <span className="studio-sub" aria-live="polite">{visible.length} of {rows.length} trigger types</span>
+      </div>
+      <p className="studio-sub">
+        A trigger starts only enabled definitions whose condition matches; conditions are evaluated
+        by the engine and are not shown here. There is no test-fire on this page — firing a real
+        event can start real runs.
+      </p>
+
+      <div className={`studio-triggers-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <section className="studio-triggers-ledger" aria-label="Trigger ledger">
+          {rows.length === 0 ? (
+            <EmptyState title="No trigger types returned"
+              description="No bound definitions, catalogue kinds or schemas were returned. If a source failed above, this is unknown — not proof nothing exists." />
+          ) : visible.length === 0 ? (
+            <EmptyState title="No triggers match" description="Try a different search or filter." />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr><th>Trigger event type</th><th>Support</th><th>Bound definitions</th><th>Schema</th></tr>
+                </thead>
+                <tbody>
+                  {visible.map((r) => {
+                    const support = supportOf(r);
+                    const enabledBound = r.bound.filter((d) => d.enabled).length;
+                    return (
+                      <tr key={r.type} data-selected={inspected?.type === r.type}
+                        aria-selected={inspected?.type === r.type}
+                        onClick={() => setSelected(r.type)}>
+                        <td>
+                          <button type="button" className="link-button"
+                            onClick={() => setSelected(r.type)}>
+                            <code>{r.type}</code>
+                          </button>
+                          {r.catalogue?.description ? <div className="studio-sub">{r.catalogue.description}</div> : null}
+                        </td>
+                        <td>
+                          <Badge tone={support === "supported" ? "ok" : support === "unsupported" ? "warning" : "muted"}>
+                            {support === "supported" ? "Supported" : support === "unsupported" ? "Not supported" : "Unknown"}
+                          </Badge>
+                          {r.catalogue?.note ? <div className="studio-sub">{r.catalogue.note}</div> : null}
+                        </td>
+                        <td>
+                          {defsUnknown ? "Unknown" : r.bound.length === 0 ? "none" :
+                            `${r.bound.length} bound · ${enabledBound} enabled`}
+                        </td>
+                        <td>
+                          {schemasUnknown ? "Unknown" : r.schemas.length === 0 ? "none registered" :
+                            r.schemas.map((sc) => `v${sc.version ?? "?"}`).join(", ")}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {inspectorShown ? (
+          <aside className="studio-triggers-inspector" aria-label="Trigger inspector">
+            {inspected ? (
+              <>
+                <div className="studio-triggers-inspector-head">
+                  <strong><code>{inspected.type}</code></strong>
+                  <Badge tone={supportOf(inspected) === "supported" ? "ok" : supportOf(inspected) === "unsupported" ? "warning" : "muted"}>
+                    {supportOf(inspected) === "supported" ? "Supported" : supportOf(inspected) === "unsupported" ? "Not supported" : "Support unknown"}
+                  </Badge>
+                </div>
+                <details className="studio-triggers-fold" open>
+                  <summary>Bound definitions</summary>
+                  {defsUnknown ? (
+                    <p className="studio-sub" role="alert">Definitions unavailable — bindings unknown, not none.</p>
+                  ) : inspected.bound.length === 0 ? (
+                    <p className="studio-sub">No definition is bound to this trigger type.</p>
+                  ) : (
+                    <ul className="studio-triggers-bound">
+                      {inspected.bound.map((d) => (
+                        <li key={d.id}>
+                          <button type="button" className="link-button"
+                            onClick={() => navigate(builderLink({ definition: d.id }))}>
+                            {d.name}
+                          </button>{" "}
+                          <span className="studio-sub">
+                            <code>{d.id}</code> · v{d.version} · {d.enabled ? "enabled" : "disabled"}
+                          </span>
+                          <div className="studio-sub">
+                            {d.enabled
+                              ? "Enabled: a matching event whose condition passes can start it."
+                              : "Disabled: it never starts until enabled in the Library."}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </details>
+                <details className="studio-triggers-fold" open>
+                  <summary>Event schema</summary>
+                  {schemasUnknown ? (
+                    <p className="studio-sub" role="alert">Schemas unavailable — registration unknown, not absent.</p>
+                  ) : inspected.schemas.length === 0 ? (
+                    <p className="studio-sub">
+                      No registered schema returned for this type — its payload shape is unknown here,
+                      not guaranteed empty.
+                    </p>
+                  ) : (
+                    <ul className="studio-triggers-bound">
+                      {inspected.schemas.map((sc) => (
+                        <li key={sc.schemaId}>
+                          <code>{sc.schemaId}</code>
+                          <span className="studio-sub">
+                            {sc.version !== null ? ` · v${sc.version}` : " · version unknown"}
+                            {sc.compatibility ? ` · ${sc.compatibility}` : " · compatibility unknown"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </details>
+                <details className="studio-triggers-fold" open>
+                  <summary>Catalogue</summary>
+                  {inspected.catalogue ? (
+                    <dl className="studio-kv">
+                      <dt>Kind</dt><dd><code>{inspected.type}</code></dd>
+                      <dt>Support</dt><dd>{inspected.catalogue.supported ? "Supported" : "Not supported"}</dd>
+                      {inspected.catalogue.description ? (<><dt>About</dt><dd>{inspected.catalogue.description}</dd></>) : null}
+                      {inspected.catalogue.note ? (<><dt>Note</dt><dd>{inspected.catalogue.note}</dd></>) : null}
+                      {data.catalogue ? (<><dt>Catalogue</dt><dd>v{data.catalogue.catalogueVersion}</dd></>) : null}
+                    </dl>
+                  ) : (
+                    <p className="studio-sub">
+                      {catalogueUnknown
+                        ? "Catalogue unavailable — whether the engine declares this kind is unknown."
+                        : "Not a catalogue trigger kind. Definitions can still bind this event type; the engine matches registered events, and support for this exact type is not declared here."}
+                    </p>
+                  )}
+                  <p className="studio-sub">No test fire: this page never emits an event or starts a run.</p>
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select a trigger to inspect it.</p>
+            )}
+          </aside>
         ) : (
-          <ul className="studio-plain-list">
-            {schemas.map((s) => (
-              <li key={s.schemaId}>
-                <code>{s.eventType}</code>
-                {s.version !== null ? ` · v${s.version}` : ""}
-                {s.compatibility ? ` · ${s.compatibility}` : ""}
-                <span className="studio-sub"> · {s.schemaId}</span>
-              </li>
-            ))}
-          </ul>
+          <button type="button" className="studio-triggers-rail"
+            aria-expanded={false} aria-label="Expand inspector"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-triggers-rail-label">Inspector</span>
+          </button>
         )}
-      </Card>
+      </div>
     </div>
   );
 }

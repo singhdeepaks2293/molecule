@@ -2951,3 +2951,33 @@ hardcoded stroke was near-invisible in dark mode. background-color
 .studio--versions .studio-versions-rail:focus-visible,.studio--versions .studio-versions-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
 @media (max-width:1100px){.studio--versions .studio-versions-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--versions .studio-versions-inspector{position:fixed;right:16px;top:120px;width:min(320px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--versions .studio-versions-crumb{display:none}}
 @media (prefers-reduced-motion:reduce){.studio--versions .studio-versions-fold>summary::before{transition:none}}
+/* #42 Triggers: ledger + inspector, macOS-clean, collapsible/focus.
+   ALL rules scoped under .studio--triggers. */
+.studio--triggers{gap:14px;padding:16px 20px;background:var(--sheet)}
+.studio--triggers .studio-triggers-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.studio--triggers .studio-triggers-title{display:flex;align-items:baseline;gap:10px;min-width:0}
+.studio--triggers .studio-triggers-title strong{font-size:17px;letter-spacing:-.01em}
+.studio--triggers .studio-triggers-crumb{color:var(--ink-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--triggers .studio-triggers-actions{display:flex;gap:4px;margin-left:auto;align-items:center;overflow-x:auto;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--triggers .studio-triggers-actions button{min-height:40px;border-radius:999px;padding:6px 14px;flex:none;white-space:nowrap}
+.studio--triggers .studio-triggers-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.studio--triggers .studio-triggers-toolbar .studio-search{flex:1 1 240px;min-height:40px;border-radius:999px;padding:6px 16px}
+.studio--triggers .studio-triggers-toolbar .studio-select{width:auto;flex:0 1 220px;min-height:40px;border-radius:999px;padding:6px 32px 6px 14px}
+.studio--triggers .studio-triggers-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start}
+.studio--triggers .studio-triggers-layout.inspector-collapsed{grid-template-columns:minmax(0,1fr) 44px}
+.studio--triggers .studio-triggers-ledger{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:6px 14px 12px;box-shadow:0 4px 16px rgba(18,35,58,.06);min-width:0}
+.studio--triggers .studio-triggers-ledger tbody tr{cursor:pointer}
+.studio--triggers .studio-triggers-ledger tbody tr[data-selected="true"]{background:var(--highlight-soft,var(--surface-muted))}
+.studio--triggers .studio-triggers-inspector{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:14px 16px;box-shadow:0 4px 16px rgba(18,35,58,.06);display:flex;flex-direction:column;gap:10px;min-width:0}
+.studio--triggers .studio-triggers-inspector-head{display:flex;align-items:center;gap:10px;justify-content:space-between;overflow-wrap:anywhere}
+.studio--triggers .studio-triggers-fold{border-top:1px solid var(--rule);padding-top:2px}
+.studio--triggers .studio-triggers-fold>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--triggers .studio-triggers-fold>summary::-webkit-details-marker{display:none}
+.studio--triggers .studio-triggers-fold>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--triggers .studio-triggers-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--triggers .studio-triggers-bound{margin:8px 0;padding-left:18px;font-size:13px;display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+.studio--triggers .studio-triggers-rail{width:44px;min-height:180px;border:1px solid var(--rule);border-radius:16px;background:var(--surface);color:var(--ink-muted);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 0;font-size:13px}
+.studio--triggers .studio-triggers-rail-label{writing-mode:vertical-rl;letter-spacing:.04em}
+.studio--triggers .studio-triggers-rail:focus-visible,.studio--triggers .studio-triggers-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+@media (max-width:1100px){.studio--triggers .studio-triggers-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--triggers .studio-triggers-inspector{position:fixed;right:16px;top:120px;width:min(340px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--triggers .studio-triggers-crumb{display:none}}
+@media (prefers-reduced-motion:reduce){.studio--triggers .studio-triggers-fold>summary::before{transition:none}}
