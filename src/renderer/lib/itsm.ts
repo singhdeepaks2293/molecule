@@ -717,6 +717,8 @@ export function changePolicyTypeLabel(
       return "Parallel (all must approve)";
     case "pre-approved-template":
       return "Pre-approved template";
+    default:
+      return "Unknown policy";
   }
 }
 

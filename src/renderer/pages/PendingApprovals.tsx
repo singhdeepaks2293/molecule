@@ -35,6 +35,13 @@ import {
   changeRiskLabel,
   formatDateTime,
 } from "../lib/itsm";
+import {
+  PendingApprovalsSecondary,
+  PendingApprovalsStaleBanner,
+  PendingApprovalsWorkspace,
+  safePendingApprovalError,
+  usePendingApprovalsLoad,
+} from "./PendingApprovalsWorkspace";
 
 /**
  * ITSM pending-approvals queue (Step 3). This is the ITSM list and
@@ -52,6 +59,10 @@ export function PendingApprovalsPage() {
   );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState(isDesignPreview);
+  const [approversUnavailable, setApproversUnavailable] = useState(false);
+  const loadGuard = usePendingApprovalsLoad();
   const [onlyMine, setOnlyMine] = useState(true);
   const [decideTarget, setDecideTarget] = useState<{
     change: Change;
@@ -68,19 +79,26 @@ export function PendingApprovalsPage() {
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     // Server-side filter: the engine lists only changes whose
     // approvalState is pending — no client-side scan of every
     // change, and no stale pre-Step-3 records leaking in.
     const res = await getApi().listChanges({ approvalState: "pending", limit: 100 });
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.changes);
+    setTotal(res.data.total);
+    setLoaded(true);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Approvers are derived from the user/role lists (same as the
@@ -94,6 +112,10 @@ export function PendingApprovalsPage() {
     ]);
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
+    // A failed approver lookup must not look like "no approvers":
+    // keep any last-good lists and label delegation candidates
+    // as possibly incomplete.
+    setApproversUnavailable(!usersRes.ok || !rolesRes.ok);
   }, []);
 
   useEffect(() => {
@@ -140,7 +162,7 @@ export function PendingApprovalsPage() {
     });
     setBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safePendingApprovalError(res.error));
       return;
     }
     notify(
@@ -166,7 +188,7 @@ export function PendingApprovalsPage() {
     });
     setBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safePendingApprovalError(res.error));
       return;
     }
     notify("success", `Approval decision on ${delegateTarget.number} delegated to ${delegateTo}.`);
@@ -211,7 +233,9 @@ export function PendingApprovalsPage() {
                 ? "warning"
                 : r.riskLevel === "medium"
                   ? "info"
-                  : "muted"
+                  : r.riskLevel === "low" || r.riskLevel === null
+                    ? "muted"
+                    : "warning" // unknown risk never looks low/benign
           }
         >
           {changeRiskLabel(r.riskLevel)}
@@ -224,7 +248,9 @@ export function PendingApprovalsPage() {
       sortable: true,
       sortValue: (r) => r.approval?.policyType ?? "",
       render: (r) =>
-        r.approval ? changePolicyTypeLabel(r.approval.policyType) : "—",
+        r.approval
+          ? changePolicyTypeLabel(r.approval.policyType)
+          : "No approval instance recorded",
     },
     {
       key: "requested-by",
@@ -321,11 +347,37 @@ export function PendingApprovalsPage() {
   ];
 
   return (
-    <div>
+    <PendingApprovalsWorkspace>
       <PageHeader drawingNo="MOL-PA-001"
         title="Pending approvals"
         description="Changes awaiting an approval decision. This is the ITSM approvals queue — it stays separate from the AAA Approvals screen (different records, different separation-of-duties rules). Self-approval is disabled: the requester cannot approve their own change (R1)."
+        meta={
+          <span>
+            {loaded
+              ? `Showing ${pending.length} of ${total ?? pending.length} pending approvals (latest 100 loaded; search, filters and sorting cover loaded rows only)`
+              : "Pending-approval total unknown until the queue loads"}
+          </span>
+        }
+        actions={
+          <Button onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
+        }
       />
+      <PendingApprovalsStaleBanner staleSince={loadGuard.staleSince} />
+      <PendingApprovalsSecondary title="Queue scope — latest 100 loaded, engine total shown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loaded
+            ? `Showing ${pending.length} of ${total ?? pending.length} pending approvals (latest 100 loaded; search, filters and sorting cover loaded rows only). Counts below cover loaded rows, not the whole queue.`
+            : "Pending-approval total unknown until the queue loads."}
+        </p>
+      </PendingApprovalsSecondary>
+      {approversUnavailable ? (
+        <p className="form-note" role="alert">
+          Approver list unavailable — delegation candidates may be
+          incomplete. This does not mean no approvers exist.
+        </p>
+      ) : null}
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -337,7 +389,7 @@ export function PendingApprovalsPage() {
           description="Your account does not have the itsm.change:read permission."
           details="Missing permission: itsm.change:read"
         />
-      ) : loading ? (
+      ) : loading && !loaded ? (
         <>
           <LoadingState label="Loading pending approvals…" />
           <Skeleton lines={4} label="Loading pending approvals" />
@@ -354,7 +406,7 @@ export function PendingApprovalsPage() {
               ? "Your account does not have the itsm.change:read permission."
               : "The pending-approvals queue could not be loaded."
           }
-          details={error.message}
+          details={safePendingApprovalError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -369,10 +421,10 @@ export function PendingApprovalsPage() {
               Only changes awaiting my decision
             </label>
             <span className="form-note">
-              {pending.length} change{pending.length === 1 ? "" : "s"} with a
-              pending approval
+              {pending.length} loaded change{pending.length === 1 ? "" : "s"}{" "}
+              with a pending approval
               {onlyMine
-                ? ` · ${visible.length} awaiting your decision`
+                ? ` · ${visible.length} of loaded awaiting your decision`
                 : ""}
             </span>
           </p>
@@ -413,7 +465,7 @@ export function PendingApprovalsPage() {
           onSubmit={delegate}
         />
       ) : null}
-    </div>
+    </PendingApprovalsWorkspace>
   );
 }
 

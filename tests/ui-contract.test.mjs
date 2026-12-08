@@ -1443,3 +1443,41 @@ test("itsm changes #59 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--changes/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm pending approvals #60 workspace contract", () => {
+  const shell = read("src/renderer/pages/PendingApprovalsWorkspace.tsx");
+  const page = read("src/renderer/pages/PendingApprovals.tsx");
+  const lib = read("src/renderer/lib/itsm.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--pending-approvals/);
+  assert.match(shell, /molecule\.itsm\.pendingApprovals\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.pendingApprovals\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /separate from\s+the AAA Approvals screen/);
+  assert.match(shell, /waiting workflow run is not an approval/);
+  assert.match(shell, /requester cannot\s+approve their own change \(R1\)/);
+  assert.match(shell, /delegation decides nothing/);
+  assert.match(page, /<PendingApprovalsWorkspace>/);
+  // Queue honesty: engine total, latest 100, loaded-rows scope.
+  assert.match(page, /Showing \$\{pending\.length\} of \$\{total/);
+  assert.match(page, /latest 100 loaded; search, filters and sorting cover loaded rows only/);
+  assert.match(page, /Pending-approval total unknown until the queue loads/);
+  assert.match(page, /of loaded awaiting your decision/);
+  assert.match(page, /<PendingApprovalsSecondary title="Queue scope/);
+  assert.match(lib, /return "Unknown policy"/);
+  assert.match(page, /unknown risk never looks low\/benign/);
+  assert.match(page, /No approval instance recorded/);
+  // Stale retention, approver-list honesty, safe errors only.
+  assert.match(page, /usePendingApprovalsLoad\(\)/);
+  assert.match(page, /PendingApprovalsStaleBanner/);
+  assert.match(page, /safePendingApprovalError/);
+  assert.doesNotMatch(page, /\.error\?*\.message|details=\{error/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /Approver list unavailable/);
+  assert.match(page, /does not mean no approvers exist/);
+  const tail = css.slice(css.indexOf("#60 ITSM Pending Approvals"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--pending-approvals/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
