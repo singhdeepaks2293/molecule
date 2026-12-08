@@ -971,7 +971,10 @@ fn approval_eligibility(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) ->
         let roles: Vec<String> = deciders.get("roles").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
         let users: Vec<String> = deciders.get("users").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
         let direct = users.iter().any(|u| u == &ctx.username) || roles.iter().any(|r| ctx.roles.iter().any(|ur| ur == r));
-        let delegated = delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()));
+        // Delegation is bound to the step it was granted for; a
+        // delegation for another step (or a legacy unbound one)
+        // confers no eligibility here.
+        let delegated = delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()) && d["stepIndex"].as_i64() == Some(step_index as i64));
         if !direct && !delegated { continue; }
         let n: i64 = engine.conn.query_row("SELECT COUNT(*) FROM itsm_approval_decisions WHERE approval_id = ?1 AND step_index = ?2 AND decider = ?3", params![row.id, step_index as i64, ctx.username], |r| r.get(0)).map_err(ApiError::from)?;
         if n > 0 { already = true; continue; }
@@ -993,13 +996,15 @@ fn approval_json_for(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) -> Re
 }
 
 fn check_expected_version(params: &Value, current: i64) -> Result<(), ApiError> {
-    if let Some(v) = params.get("expectedVersion") {
-        let Some(v) = v.as_i64() else {
-            return Err(ApiError::validation("expectedVersion must be an integer"));
-        };
-        if v != current {
-            return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {current}); refresh and retry")));
-        }
+    // P0: expectedVersion is MANDATORY for decide/delegate/revoke —
+    // the caller must name the approval version they reviewed.
+    let v = params
+        .get("expectedVersion")
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| ApiError::validation("expectedVersion must be a positive integer (required — the approval version you reviewed)"))?;
+    if v != current {
+        return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {current}); refresh and retry")));
     }
     Ok(())
 }
@@ -1034,7 +1039,7 @@ fn decide_approval_inner(
             )));
         }
         let delegate = valid_text(delegate_to, "delegateTo", 200)?;
-        let (eligible, reason, _) = approval_eligibility(engine, ctx, &row)?;
+        let (eligible, reason, eligible_step) = approval_eligibility(engine, ctx, &row)?;
         if !eligible {
             return Err(ApiError::denied(reason.unwrap_or_else(|| "Only an eligible decider may delegate".into())));
         }
@@ -1064,6 +1069,7 @@ fn decide_approval_inner(
             serde_json::from_str(&row.delegations_json).unwrap_or_default();
         delegations.push(json!({
             "from": ctx.username, "to": delegate, "at": now_str(),
+            "stepIndex": eligible_step.unwrap_or(row.current_step),
         }));
         let row_id = row.id.clone();
         let approval_id_for_event = approval_id.clone();
@@ -1192,7 +1198,7 @@ fn decide_approval_inner(
     let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
     let eligible = users.iter().any(|u| u == &ctx.username)
         || roles.iter().any(|r| user_roles.iter().any(|ur| ur == r))
-        || delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()));
+        || delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()) && d["stepIndex"].as_i64() == Some(step_index as i64));
     if !eligible {
         return Err(ApiError::denied(format!(
             "User {} is not an eligible decider for step {step_index} of this approval",

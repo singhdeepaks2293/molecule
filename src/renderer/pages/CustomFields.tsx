@@ -29,6 +29,7 @@ import type {
   ApiError,
   CustomFieldDefinition,
   CustomFieldMigrationReport,
+  CustomFieldRecordType,
   CustomFieldType,
 } from "../../shared/ipc";
 import { PERM_CUSTOM_FIELDS } from "../lib/itsm";
@@ -41,9 +42,23 @@ import {
 } from "./CustomFieldsWorkspace";
 import { formatDateTime } from "../lib/itsm";
 
-const FIELD_TYPES: CustomFieldType[] = ["text", "number", "date", "enum", "boolean"];
+// Every engine type (rust CUSTOM_FIELD_TYPES) and record type
+// (CUSTOM_FIELD_RECORD_TYPES) — the UI must not hide engine capability.
+const FIELD_TYPES: CustomFieldType[] = [
+  "text", "textarea", "number", "integer", "decimal", "date", "datetime",
+  "enum", "multi-choice", "boolean", "duration", "url", "email",
+  "ip-address", "subnet", "mac-address", "hostname", "ci-reference",
+  "user-reference", "record-reference",
+];
+const RECORD_TYPES: CustomFieldRecordType[] = [
+  "incident", "change", "problem", "request", "ci", "catalog", "knowledge",
+];
+const OPTION_TYPES = new Set(["enum", "multi-choice"]);
+const NUMERIC_TYPES = new Set(["number", "integer", "decimal", "duration"]);
+const LENGTH_TYPES = new Set(["text", "textarea"]);
 
 type DefFormValues = {
+  recordType: string;
   key: string;
   label: string;
   fieldType: string;
@@ -68,6 +83,7 @@ function DefinitionForm({
   const form = useForm<DefFormValues>({
     initialValues: initial,
     fields: {
+      recordType: { label: "Record type", id: "cf-record-type" },
       key: { label: "Key", id: "cf-key" },
       label: { label: "Label", id: "cf-label" },
       fieldType: { label: "Field type", id: "cf-type" },
@@ -104,6 +120,15 @@ function DefinitionForm({
       <form onSubmit={form.handleSubmit} noValidate>
         <ValidationSummary errors={form.errorList} />
         {!editing ? (
+          <Select
+            label="Record type"
+            required
+            options={RECORD_TYPES}
+            hint="Which records carry this field. Immutable once created."
+            {...form.fieldProps("recordType")}
+          />
+        ) : null}
+        {!editing ? (
           <TextField
             label="Key"
             required
@@ -112,7 +137,8 @@ function DefinitionForm({
           />
         ) : (
           <p className="form-note">
-            Key <span className="mono">{initial.key}</span> and field type{" "}
+            Record type <span className="mono">{initial.recordType}</span>, key{" "}
+            <span className="mono">{initial.key}</span> and field type{" "}
             <span className="mono">{initial.fieldType}</span> are immutable.
           </p>
         )}
@@ -122,7 +148,7 @@ function DefinitionForm({
             label="Field type"
             required
             options={FIELD_TYPES}
-            hint="The type is immutable once created. Only text, number, date, enum and boolean exist in Step 2."
+            hint="The type is immutable once created. All engine field types are listed."
             {...form.fieldProps("fieldType")}
           />
         ) : null}
@@ -134,38 +160,38 @@ function DefinitionForm({
               form.setValue("required", e.target.checked ? "true" : "false")
             }
           />{" "}
-          Required — enforced at incident creation and on resolve/close
+          Required — enforced by the engine for this record type
         </label>
-        {fieldType === "enum" ? (
+        {OPTION_TYPES.has(fieldType) ? (
           <TextField
             label="Options"
             hint="Comma-separated. Retiring an option later keeps existing stored values — they are never deleted or coerced."
             {...form.fieldProps("options")}
           />
         ) : null}
-        {fieldType === "number" || fieldType === "date" ? (
+        {NUMERIC_TYPES.has(fieldType) || fieldType === "date" ? (
           <>
             <TextField
               label="Minimum value"
               hint={
-                fieldType === "number"
-                  ? "Optional number."
-                  : "Optional date, YYYY-MM-DD."
+                fieldType === "date"
+                  ? "Optional date, YYYY-MM-DD."
+                  : "Optional number."
               }
               {...form.fieldProps("minValue")}
             />
             <TextField
               label="Maximum value"
               hint={
-                fieldType === "number"
-                  ? "Optional number."
-                  : "Optional date, YYYY-MM-DD."
+                fieldType === "date"
+                  ? "Optional date, YYYY-MM-DD."
+                  : "Optional number."
               }
               {...form.fieldProps("maxValue")}
             />
           </>
         ) : null}
-        {fieldType === "text" ? (
+        {LENGTH_TYPES.has(fieldType) ? (
           <TextField
             label="Maximum length"
             hint="Optional maximum number of characters."
@@ -176,7 +202,7 @@ function DefinitionForm({
         <p className="form-note">
           {isDesignPreview
             ? "Design preview: saving updates the preview rows only. No backend change is made."
-            : "Definitions apply to incident records. Deprecating a definition preserves existing values and refuses new ones."}
+            : "Deprecating a definition preserves existing values and refuses new ones."}
         </p>
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <Button type="button" onClick={requestClose}>
@@ -211,15 +237,16 @@ export function CustomFieldsPage() {
   const [report, setReport] = useState<CustomFieldMigrationReport | null>(null);
   const [migratingId, setMigratingId] = useState<string | null>(null);
   const [hasLoaded, setHasLoaded] = useState(isDesignPreview);
+  const [recordType, setRecordType] = useState<CustomFieldRecordType>("incident");
   const loadGuard = useCustomFieldsLoad();
 
   const canManage = isDesignPreview || hasPermission(PERM_CUSTOM_FIELDS);
-  const data = isDesignPreview ? previewRows : rows;
+  const data = (isDesignPreview ? previewRows : rows).filter((r) => r.recordType === recordType);
 
   const load = useCallback(async () => {
     const ticket = loadGuard.begin();
     setLoading(true);
-    const res = await getApi().listCustomFieldDefinitions(true);
+    const res = await getApi().listCustomFieldDefinitions(true, recordType);
     if (!res.ok) {
       // Failed refresh keeps last-good rows labelled stale;
       // first-load failure is unavailable, never zero definitions.
@@ -233,7 +260,7 @@ export function CustomFieldsPage() {
     // loadGuard identity changes with stale state; begin/fail/succeed
     // are stable in effect via refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [recordType]);
 
   useEffect(() => {
     void load();
@@ -246,22 +273,26 @@ export function CustomFieldsPage() {
       .filter(Boolean);
 
   const submitDefinition = async (values: DefFormValues) => {
-    const options =
-      values.fieldType === "enum" ? parseOptions(values.options) : undefined;
+    const options = OPTION_TYPES.has(values.fieldType)
+      ? parseOptions(values.options)
+      : undefined;
+    const bounded = NUMERIC_TYPES.has(values.fieldType) || values.fieldType === "date";
     const minValue =
-      values.minValue.trim() === ""
+      !bounded || values.minValue.trim() === ""
         ? undefined
-        : values.fieldType === "number"
+        : NUMERIC_TYPES.has(values.fieldType)
           ? Number(values.minValue)
           : values.minValue.trim();
     const maxValue =
-      values.maxValue.trim() === ""
+      !bounded || values.maxValue.trim() === ""
         ? undefined
-        : values.fieldType === "number"
+        : NUMERIC_TYPES.has(values.fieldType)
           ? Number(values.maxValue)
           : values.maxValue.trim();
     const maxLength =
-      values.maxLength.trim() === "" ? undefined : Number(values.maxLength);
+      !LENGTH_TYPES.has(values.fieldType) || values.maxLength.trim() === ""
+        ? undefined
+        : Number(values.maxLength);
     if (isDesignPreview) {
       const now = new Date().toISOString();
       if (editing) {
@@ -283,7 +314,7 @@ export function CustomFieldsPage() {
           ...prev,
           {
             id: `preview-cf-${prev.length + 1}`,
-            recordType: "incident",
+            recordType: values.recordType as CustomFieldRecordType,
             key: values.key,
             label: values.label,
             fieldType: values.fieldType as CustomFieldType,
@@ -317,7 +348,7 @@ export function CustomFieldsPage() {
           maxLength,
         })
       : await api.createCustomFieldDefinition({
-          recordType: "incident",
+          recordType: values.recordType as CustomFieldRecordType,
           key: values.key.trim(),
           label: values.label,
           fieldType: values.fieldType as CustomFieldType,
@@ -339,7 +370,11 @@ export function CustomFieldsPage() {
     );
     setDialogOpen(false);
     setEditing(null);
-    await load();
+    if (!editing && values.recordType !== recordType) {
+      setRecordType(values.recordType as CustomFieldRecordType);
+    } else {
+      await load();
+    }
   };
 
   const runDeprecate = async () => {
@@ -393,6 +428,13 @@ export function CustomFieldsPage() {
   };
 
   const columns: Column<CustomFieldDefinition>[] = [
+    {
+      key: "recordType",
+      header: "Record type",
+      sortable: true,
+      sortValue: (r) => r.recordType,
+      render: (r) => r.recordType,
+    },
     {
       key: "key",
       header: "Key",
@@ -518,6 +560,7 @@ export function CustomFieldsPage() {
 
   const formInitial: DefFormValues = editing
     ? {
+        recordType: editing.recordType,
         key: editing.key,
         label: editing.label,
         fieldType: editing.fieldType,
@@ -528,6 +571,7 @@ export function CustomFieldsPage() {
         maxLength: editing.maxLength != null ? String(editing.maxLength) : "",
       }
     : {
+        recordType,
         key: "",
         label: "",
         fieldType: "text",
@@ -542,7 +586,7 @@ export function CustomFieldsPage() {
     <CustomFieldsWorkspace>
       <PageHeader drawingNo="MOL-CF-001"
         title="Custom Fields"
-        description="Admin-only custom-field definitions for incident records. Definitions are versioned; key and type are immutable once created."
+        description="Admin-only custom-field definitions for every record type. Definitions are versioned; record type, key and type are immutable once created."
         actions={
           <>
           <Button disabled={loading} onClick={() => void load()}>
@@ -566,13 +610,25 @@ export function CustomFieldsPage() {
           </>
         }
       />
-      <CustomFieldsSecondary title="Definition scope — incident records only, loaded rows">
+      <CustomFieldsSecondary title="Definition scope — selected record type, loaded rows">
         <p className="form-note">
           {hasLoaded
-            ? `${data.length} incident definition${data.length === 1 ? "" : "s"} loaded (active and deprecated); search, filters and sorting cover loaded rows only. Definitions for other record types are not loaded here.`
-            : "Definition total unknown until the first successful load. Definitions for other record types are not loaded here."}
+            ? `${data.length} ${recordType} definition${data.length === 1 ? "" : "s"} loaded (active and deprecated); search, filters and sorting cover loaded rows only.`
+            : "Definition total unknown until the first successful load."}
         </p>
       </CustomFieldsSecondary>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "8px 0" }} role="group" aria-label="Record type">
+        {RECORD_TYPES.map((rt) => (
+          <Button
+            key={rt}
+            variant={rt === recordType ? "primary" : undefined}
+            aria-pressed={rt === recordType}
+            onClick={() => setRecordType(rt)}
+          >
+            {rt}
+          </Button>
+        ))}
+      </div>
       <CustomFieldsStaleBanner staleSince={loadGuard.staleSince} />
       {isDesignPreview ? (
         <p className="form-note" role="note">
@@ -611,9 +667,9 @@ export function CustomFieldsPage() {
           rows={data}
           rowKey={(r) => r.id}
           searchPlaceholder="Search definitions"
-          searchText={(r) => `${r.key} ${r.label} ${r.fieldType} ${r.status}`}
+          searchText={(r) => `${r.recordType} ${r.key} ${r.label} ${r.fieldType} ${r.status}`}
           emptyTitle="No custom fields yet"
-          emptyDescription="No custom-field definitions exist for incident records yet."
+          emptyDescription={`No custom-field definitions exist for ${recordType} records yet.`}
           emptyAction={
             canManage ? (
               <Button
@@ -639,6 +695,12 @@ export function CustomFieldsPage() {
               label: "Type",
               options: FIELD_TYPES,
               getValue: (r) => r.fieldType,
+            },
+            {
+              key: "recordType",
+              label: "Record type",
+              options: RECORD_TYPES,
+              getValue: (r) => r.recordType,
             },
           ]}
         />
@@ -669,7 +731,7 @@ export function CustomFieldsPage() {
         title="Deprecate definition?"
         description={
           deprecateTarget
-            ? `Deprecate ${deprecateTarget.key} (${deprecateTarget.label})? Existing stored values are preserved and keep showing on incidents, but no new values will be accepted for this field.`
+            ? `Deprecate ${deprecateTarget.key} (${deprecateTarget.label})? Existing stored values are preserved and keep showing on records, but no new values will be accepted for this field.`
             : ""
         }
         confirmLabel="Deprecate"

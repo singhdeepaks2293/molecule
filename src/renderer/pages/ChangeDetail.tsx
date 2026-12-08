@@ -1518,6 +1518,7 @@ export function ChangeDetailPage({ number }: { number: string }) {
               getApi().revokeChangeApproval({
                 number: ch.number,
                 approvalId: ch.approval?.id,
+                expectedVersion: ch.approval?.version ?? 0,
                 reason,
                 returnTo,
               }),

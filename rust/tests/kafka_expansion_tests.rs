@@ -384,7 +384,7 @@ fn wired_approval_delegated() {
     );
     rpc.ok(
         "itsm.approval.decide",
-        json!({"sessionId": admin, "approvalId": approval["id"], "delegateTo": "appr1"}),
+        json!({"expectedVersion": 1, "sessionId": admin, "approvalId": approval["id"], "delegateTo": "appr1"}),
     );
     let events = rpc.events_of(&admin, "itsm.approval.delegated");
     assert_eq!(events.len(), 1, "one delegation event, got {events:?}");

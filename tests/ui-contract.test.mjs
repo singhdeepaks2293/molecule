@@ -2115,3 +2115,25 @@ test("administration help #77 workspace contract", () => {
   assert.match(tail, /\.admin--scoped\.admin--help/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("final P0 approvals version, delegation step, custom fields contract", () => {
+  const cf = read("src/renderer/pages/CustomFields.tsx");
+  for (const t of ["textarea","integer","decimal","datetime","multi-choice","duration","url","email","ip-address","subnet","mac-address","hostname","ci-reference","user-reference","record-reference"]) {
+    assert.ok(cf.includes(`"${t}"`), t);
+  }
+  for (const rt of ["incident","change","problem","request","ci","catalog","knowledge"]) {
+    assert.ok(cf.includes(`"${rt}"`), rt);
+  }
+  assert.match(cf, /listCustomFieldDefinitions\(true, recordType\)/);
+  assert.match(cf, /recordType: values\.recordType/);
+  assert.doesNotMatch(cf, /recordType: "incident",\n\s+key: values\.key/);
+  const ipc = read("src/shared/ipc.ts");
+  assert.match(ipc, /RevokeChangeApprovalRequest \{[^}]*expectedVersion: number/);
+  const rustGeneric = read("rust/src/itsm_step4.rs");
+  assert.match(rustGeneric, /expectedVersion is MANDATORY for decide\/delegate\/revoke/);
+  assert.match(rustGeneric, /"stepIndex": eligible_step/);
+  const rustChange = read("rust/src/itsm.rs");
+  assert.match(rustChange, /expectedVersion is MANDATORY for decide\/delegate/);
+  assert.match(rustChange, /expectedVersion is MANDATORY for revoke/);
+  assert.match(rustChange, /"stepIndex": current_step/);
+});

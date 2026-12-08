@@ -7003,7 +7003,7 @@ fn change_approval_eligibility(ctx: &SessionCtx, row: &ChangeRow, inst: &Value) 
     let step_deciders = policy_step_deciders(policy, current_step);
     let delegations: Vec<Value> = inst["delegations"].as_array().cloned().unwrap_or_default();
     let is_step = step_deciders.contains(&ctx.username);
-    let delegate_from = delegations.iter().find(|d| d["to"].as_str() == Some(ctx.username.as_str()) && step_deciders.iter().any(|s| Some(s.as_str()) == d["from"].as_str())).and_then(|d| d["from"].as_str().map(|x| x.to_string()));
+    let delegate_from = delegations.iter().find(|d| d["to"].as_str() == Some(ctx.username.as_str()) && d["stepIndex"].as_i64() == Some(current_step) && step_deciders.iter().any(|s| Some(s.as_str()) == d["from"].as_str())).and_then(|d| d["from"].as_str().map(|x| x.to_string()));
     if !is_step && delegate_from.is_none() {
         return (false, Some("You are not a decider on this change's current approval step.".into()));
     }
@@ -8323,8 +8323,10 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
         )));
     }
     let inst_id = inst["id"].as_str().unwrap_or("").to_string();
-    if let Some(v) = params.get("expectedVersion") {
-        let Some(v) = v.as_i64() else { return Err(ApiError::validation("expectedVersion must be an integer")); };
+    {
+        // P0: expectedVersion is MANDATORY for decide/delegate.
+        let v = params.get("expectedVersion").and_then(|v| v.as_i64()).filter(|v| *v > 0)
+            .ok_or_else(|| ApiError::validation("expectedVersion must be a positive integer (required — the approval version you reviewed)"))?;
         let cur = inst["version"].as_i64().unwrap_or(1);
         if v != cur {
             return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {cur}); refresh and retry")));
@@ -8341,9 +8343,10 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     if let Some(delegate_to) = p_opt_str(params, "delegateTo") {
         let delegator = ctx.username.clone();
         if !step_deciders.contains(&delegator)
-            && !delegations
-                .iter()
-                .any(|d| d["to"].as_str() == Some(&delegator))
+            && !delegations.iter().any(|d| {
+                d["to"].as_str() == Some(&delegator)
+                    && d["stepIndex"].as_i64() == Some(current_step)
+            })
         {
             return Err(ApiError::denied(
                 "Only a decider of the current step may delegate this approval (SoD R5)",
@@ -8379,7 +8382,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             )));
         }
         let mut new_delegations = delegations.clone();
-        new_delegations.push(json!({"from": delegator, "to": delegate_to, "at": now_str()}));
+        new_delegations.push(json!({"from": delegator, "to": delegate_to, "at": now_str(), "stepIndex": current_step}));
         let row_id = row.id.clone();
         let ctx_username = ctx.username.clone();
         in_tx(engine, |engine| {
@@ -8438,6 +8441,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     let is_step_decider = step_deciders.contains(&decider);
     let is_delegate = delegations.iter().any(|d| {
         d["to"].as_str() == Some(decider.as_str())
+            && d["stepIndex"].as_i64() == Some(current_step)
             && step_deciders
                 .iter()
                 .any(|s| Some(s.as_str()) == d["from"].as_str())
@@ -8461,7 +8465,7 @@ pub fn decide_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
     } else {
         delegations
             .iter()
-            .find(|d| d["to"].as_str() == Some(decider.as_str()))
+            .find(|d| d["to"].as_str() == Some(decider.as_str()) && d["stepIndex"].as_i64() == Some(current_step))
             .and_then(|d| d["from"].as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| decider.clone())
     };
@@ -8680,6 +8684,15 @@ pub fn revoke_approval(engine: &Engine, params: &Value) -> Result<Value, ApiErro
             "Change {} is {} — its approval can no longer be revoked (execution has begun or the change is terminal)",
             row.number, row.lifecycle_state
         )));
+    }
+    {
+        // P0: expectedVersion is MANDATORY for revoke too.
+        let v = params.get("expectedVersion").and_then(|v| v.as_i64()).filter(|v| *v > 0)
+            .ok_or_else(|| ApiError::validation("expectedVersion must be a positive integer (required — the approval version you reviewed)"))?;
+        let cur = inst["version"].as_i64().unwrap_or(1);
+        if v != cur {
+            return Err(ApiError::conflict(format!("Approval changed since it was loaded (expected version {v}, current {cur}); refresh and retry")));
+        }
     }
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
     let return_to = p_opt_str(params, "returnTo").unwrap_or("draft");
@@ -12306,7 +12319,7 @@ mod tests {
         let err = f
             .call(
                 "itsm.change.decideApproval",
-                json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Too late."}),
+                json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Too late."}),
             )
             .unwrap_err();
         assert_eq!(err_code(&err), "\"VALIDATION_FAILED\"");
@@ -12353,7 +12366,7 @@ mod tests {
         let ch = f
             .call(
                 "itsm.change.decideApproval",
-                json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Approved."}),
+                json!({"expectedVersion": 1, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Approved."}),
             )
             .expect("admin approves");
         assert_eq!(ch["lifecycleState"], "approved");
@@ -12403,7 +12416,7 @@ mod tests {
         let ch = f
             .call(
                 "itsm.change.decideApproval",
-                json!({"sessionId": appr, "id": ch["id"], "decision": "reject", "reason": "Too risky."}),
+                json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "reject", "reason": "Too risky."}),
             )
             .expect("reject");
         assert_eq!(ch["lifecycleState"], "rejected");

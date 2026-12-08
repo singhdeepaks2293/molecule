@@ -253,7 +253,7 @@ fn approved_scheduled_change(rpc: &mut Rpc, op: &str, appr: &str) -> Value {
     assert_eq!(ch["lifecycleState"], "pending-approval");
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
     );
     assert_eq!(ch["lifecycleState"], "approved");
     let ch = rpc.ok(

@@ -501,14 +501,14 @@ fn request_approval_sod_delegation_and_quorum() {
     let own_approval = own["approvalInstanceId"].clone();
     let (code, msg) = rpc.err(
         "itsm.request.decideApproval",
-        json!({"sessionId": both1, "approvalId": own_approval, "decision": "approve", "reason": "Looks fine."}),
+        json!({"expectedVersion": 1, "sessionId": both1, "approvalId": own_approval, "decision": "approve", "reason": "Looks fine."}),
     );
     assert_eq!(code, "PERMISSION_DENIED");
     assert!(msg.contains("requester"), "unexpected message: {msg}");
     // Delegation records the delegation and decides nothing.
     let delegated = rpc.ok(
         "itsm.approval.decide",
-        json!({"sessionId": appr, "approvalId": approval["id"], "delegateTo": "appr2"}),
+        json!({"expectedVersion": 1, "sessionId": appr, "approvalId": approval["id"], "delegateTo": "appr2"}),
     );
     assert_eq!(delegated["state"], "pending");
     let req = rpc.ok(
@@ -519,7 +519,7 @@ fn request_approval_sod_delegation_and_quorum() {
     // The delegate approves; the request moves to approved.
     let decided = rpc.ok(
         "itsm.request.decideApproval",
-        json!({"sessionId": appr2, "approvalId": approval["id"], "decision": "approve", "reason": "Rule reviewed; scope is correct."}),
+        json!({"expectedVersion": 2, "sessionId": appr2, "approvalId": approval["id"], "decision": "approve", "reason": "Rule reviewed; scope is correct."}),
     );
     assert_eq!(decided["state"], "approved");
     let req = rpc.ok(
@@ -547,7 +547,7 @@ fn request_approval_sod_delegation_and_quorum() {
     assert_eq!(approval2["state"], "pending");
     let decided2 = rpc.ok(
         "itsm.request.decideApproval",
-        json!({"sessionId": appr2, "approvalId": approval2["id"], "decision": "approve", "reason": "Quorum met by one of two.", "stepIndex": 1}),
+        json!({"expectedVersion": 1, "sessionId": appr2, "approvalId": approval2["id"], "decision": "approve", "reason": "Quorum met by one of two.", "stepIndex": 1}),
     );
     assert_eq!(decided2["state"], "approved");
 }
@@ -1504,7 +1504,7 @@ fn knowledge_approval_gated_publish() {
     assert_eq!(code, "VALIDATION_FAILED");
     rpc.ok(
         "itsm.approval.decide",
-        json!({"sessionId": appr, "approvalId": approval["id"], "decision": "approve", "reason": "Accurate runbook."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "approvalId": approval["id"], "decision": "approve", "reason": "Accurate runbook."}),
     );
     let kb = rpc.ok(
         "itsm.knowledge.publish",

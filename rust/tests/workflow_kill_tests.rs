@@ -1061,7 +1061,7 @@ fn request_and_approve(rpc: &mut Rpc, op: &str, appr: &str, ch: &Value) -> Value
     assert_eq!(ch["lifecycleState"], "pending-approval");
     let decided = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
     );
     assert_eq!(decided["lifecycleState"], "approved");
     decided

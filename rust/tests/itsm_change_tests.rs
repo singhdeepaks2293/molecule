@@ -189,7 +189,7 @@ fn request_and_approve(rpc: &mut Rpc, op: &str, appr: &str, ch: &Value) -> Value
     assert_eq!(ch["approvalState"], "pending");
     let decided = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed, risk acceptable."}),
     );
     assert_eq!(decided["lifecycleState"], "approved");
     assert_eq!(decided["approvalState"], "approved");
@@ -481,7 +481,7 @@ fn emergency_retrospective_allowed_then_rejected_marks_verification_failed() {
     // rejected — a follow-up change or rollback is raised instead.
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "reject", "reason": "Block was too broad; follow-up change required."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "reject", "reason": "Block was too broad; follow-up change required."}),
     );
     assert_eq!(ch["lifecycleState"], "executed");
     assert_eq!(ch["verificationState"], "verification-failed");
@@ -541,14 +541,14 @@ fn sod_r1_requester_cannot_approve_own_change() {
     // Admin (requester) deciding is refused with R1 named.
     let (code, msg) = rpc.err(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "I approve my own work."}),
+        json!({"expectedVersion": 1, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "I approve my own work."}),
     );
     assert_eq!(code, "PERMISSION_DENIED");
     assert!(msg.contains("R1"), "unexpected message: {msg}");
     // The independent approver can still decide.
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Reviewed."}),
     );
     assert_eq!(ch["approvalState"], "pending"); // parallel: admin slot still open
     let _ = op;
@@ -569,7 +569,7 @@ fn sod_r2_approver_cannot_execute_high_risk_change() {
     );
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Approved."}),
+        json!({"expectedVersion": 1, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Approved."}),
     );
     let ch = rpc.ok(
         "itsm.change.schedule",
@@ -774,7 +774,7 @@ fn revalidation_on_material_edit_blocks_execution_until_reapproval() {
     assert_eq!(ch["approvalState"], "pending");
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Re-reviewed."}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "decision": "approve", "reason": "Re-reviewed."}),
     );
     assert_eq!(ch["approvalState"], "approved");
     // Non-material edit (description typo) does not void approval.
@@ -860,7 +860,7 @@ fn permission_matrix_per_role() {
     );
     let (code, _) = rpc.err(
         "itsm.change.decideApproval",
-        json!({"sessionId": op, "id": ch["id"], "decision": "approve", "reason": "self-approve"}),
+        json!({"expectedVersion": 1, "sessionId": op, "id": ch["id"], "decision": "approve", "reason": "self-approve"}),
     );
     assert_eq!(code, "PERMISSION_DENIED");
     // Approver holds NO itsm.incident:read in Step 3 (open item).
@@ -892,33 +892,33 @@ fn sequential_approval_advances_steps_and_delegation_works() {
     // Admin cannot decide step 0 (only appr1 is eligible there).
     let (code, _) = rpc.err(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "early"}),
+        json!({"expectedVersion": 1, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "early"}),
     );
     assert_eq!(code, "PERMISSION_DENIED");
     // appr1 delegates step 0 to admin (eligible, not the requester).
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": appr, "id": ch["id"], "delegateTo": "admin"}),
+        json!({"expectedVersion": 1, "sessionId": appr, "id": ch["id"], "delegateTo": "admin"}),
     );
     assert_eq!(ch["approval"]["delegations"].as_array().unwrap().len(), 1);
     // Admin decides as delegate; step advances to 1.
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Delegated decision."}),
+        json!({"expectedVersion": 2, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Delegated decision."}),
     );
     assert_eq!(ch["approvalState"], "pending");
     assert_eq!(ch["approval"]["currentStep"], 1);
     // Delegation to the requester is refused.
     let (code, msg) = rpc.err(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "delegateTo": "op1"}),
+        json!({"expectedVersion": 3, "sessionId": admin, "id": ch["id"], "delegateTo": "op1"}),
     );
     assert_eq!(code, "VALIDATION_FAILED");
     assert!(msg.contains("requester"), "unexpected message: {msg}");
     // Final step approves the change.
     let ch = rpc.ok(
         "itsm.change.decideApproval",
-        json!({"sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Final step."}),
+        json!({"expectedVersion": 3, "sessionId": admin, "id": ch["id"], "decision": "approve", "reason": "Final step."}),
     );
     assert_eq!(ch["lifecycleState"], "approved");
 }

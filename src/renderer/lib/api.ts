@@ -108,6 +108,7 @@ import {
   type CreateSecretRequest,
   type CreateUserRequest,
   type CustomFieldDefinition,
+  CustomFieldRecordType,
   type CustomFieldMigrationReport,
   type DecideApprovalRequest,
   type DecideChangeApprovalRequest,
@@ -527,7 +528,7 @@ export interface RendererApi {
   removeIncidentLink(req: Omit<Parameters<MoleculeApi["removeIncidentLink"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
   setIncidentCustomFieldValue(req: Omit<Parameters<MoleculeApi["setIncidentCustomFieldValue"]>[0], "sessionId">): Promise<ApiResult<Incident>>;
   deleteIncident(req: Omit<Parameters<MoleculeApi["deleteIncident"]>[0], "sessionId">): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
-  listCustomFieldDefinitions(includeDeprecated?: boolean): Promise<ApiResult<CustomFieldDefinition[]>>;
+  listCustomFieldDefinitions(includeDeprecated?: boolean, recordType?: CustomFieldRecordType): Promise<ApiResult<CustomFieldDefinition[]>>;
   createCustomFieldDefinition(req: Omit<CreateCustomFieldRequest, "sessionId">): Promise<ApiResult<CustomFieldDefinition>>;
   updateCustomFieldDefinition(req: Omit<UpdateCustomFieldRequest, "sessionId">): Promise<ApiResult<CustomFieldDefinition>>;
   deprecateCustomFieldDefinition(id: string): Promise<ApiResult<CustomFieldDefinition>>;
@@ -2000,9 +2001,9 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
       authed({ id: "", number: req.number ?? "", deleted: true }, (s) =>
         bridge!.deleteIncident({ sessionId: s, ...req }),
       ),
-    listCustomFieldDefinitions: (includeDeprecated) =>
+    listCustomFieldDefinitions: (includeDeprecated, recordType) =>
       authed<CustomFieldDefinition[]>([], (s) =>
-        bridge!.listCustomFieldDefinitions({ sessionId: s, includeDeprecated }),
+        bridge!.listCustomFieldDefinitions({ sessionId: s, includeDeprecated, recordType }),
       ),
     createCustomFieldDefinition: (req) =>
       authed<CustomFieldDefinition>(

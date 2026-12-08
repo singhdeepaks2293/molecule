@@ -1400,7 +1400,7 @@ export interface MoleculeApi {
   removeIncidentLink(req: { sessionId: string; id?: string; number?: string; linkId: string }): Promise<ApiResult<Incident>>;
   setIncidentCustomFieldValue(req: { sessionId: string; id?: string; number?: string; key: string; value: unknown }): Promise<ApiResult<Incident>>;
   deleteIncident(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
-  listCustomFieldDefinitions(req: { sessionId: string; recordType?: string; includeDeprecated?: boolean }): Promise<ApiResult<CustomFieldDefinition[]>>;
+  listCustomFieldDefinitions(req: { sessionId: string; recordType?: CustomFieldRecordType; includeDeprecated?: boolean }): Promise<ApiResult<CustomFieldDefinition[]>>;
   createCustomFieldDefinition(req: CreateCustomFieldRequest): Promise<ApiResult<CustomFieldDefinition>>;
   updateCustomFieldDefinition(req: UpdateCustomFieldRequest): Promise<ApiResult<CustomFieldDefinition>>;
   deprecateCustomFieldDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<CustomFieldDefinition>>;
@@ -2089,11 +2089,17 @@ export interface IncidentAttachment {
   uploadedAt: string;
 }
 
-export type CustomFieldType = "text" | "number" | "date" | "enum" | "boolean";
+export type CustomFieldType =
+  | "text" | "textarea" | "number" | "integer" | "decimal" | "date"
+  | "datetime" | "enum" | "multi-choice" | "boolean" | "duration"
+  | "url" | "email" | "ip-address" | "subnet" | "mac-address"
+  | "hostname" | "ci-reference" | "user-reference" | "record-reference";
+export type CustomFieldRecordType =
+  | "incident" | "change" | "problem" | "request" | "ci" | "catalog" | "knowledge";
 
 export interface CustomFieldDefinition {
   id: string;
-  recordType: string;
+  recordType: CustomFieldRecordType;
   key: string;
   label: string;
   fieldType: CustomFieldType;
@@ -2111,7 +2117,7 @@ export interface CustomFieldDefinition {
 
 export interface CreateCustomFieldRequest {
   sessionId: string;
-  recordType?: string;
+  recordType?: CustomFieldRecordType;
   key: string;
   label: string;
   fieldType: CustomFieldType;
@@ -4987,6 +4993,7 @@ export interface RevokeChangeApprovalRequest {
   id?: string;
   number?: string;
   approvalId?: string;
+  expectedVersion: number;
   reason: string;
   returnTo?: "draft" | "pending-approval";
 }
