@@ -177,6 +177,12 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   // open state is session-only and never rewrites saved pane prefs.
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 1100px)").matches);
   const [narrowOpen, setNarrowOpen] = useState<"palette" | "inspector" | null>(null);
+  // Escape closes the narrow drawer and returns focus to whatever
+  // opened it; a rail opener unmounts while its drawer is open, so
+  // fall back to the remounted rail button.
+  const drawerOpenerRef = useRef<HTMLElement | null>(null);
+  const paletteRailRef = useRef<HTMLButtonElement | null>(null);
+  const inspectorRailRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 1100px)");
     const onChange = () => { setNarrow(mq.matches); if (!mq.matches) setNarrowOpen(null); };
@@ -187,8 +193,17 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const inspectorShown = !focusMode && (narrow ? narrowOpen === "inspector" : !inspectorCollapsed);
   const setFocus = (next: boolean) => { setFocusMode(next); if (next) setNarrowOpen(null); try { window.localStorage.setItem("molecule-studio-focus", next ? "1" : "0"); } catch { /* storage unavailable */ } };
   const toggleFocus = () => setFocus(!focusMode);
-  const togglePalette = () => { if (narrow) { setFocus(false); setNarrowOpen((o) => (o === "palette" ? null : "palette")); } else if (focusMode) { setFocus(false); setPaletteCollapsed(false); } else setPaletteCollapsed((c) => !c); };
-  const toggleInspector = () => { if (narrow) { setFocus(false); setNarrowOpen((o) => (o === "inspector" ? null : "inspector")); } else if (focusMode) { setFocus(false); setInspectorCollapsed(false); } else setInspectorCollapsed((c) => !c); };
+  const togglePalette = () => { if (narrow) { setFocus(false); if (narrowOpen !== "palette") drawerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setNarrowOpen((o) => (o === "palette" ? null : "palette")); } else if (focusMode) { setFocus(false); setPaletteCollapsed(false); } else setPaletteCollapsed((c) => !c); };
+  const toggleInspector = () => { if (narrow) { setFocus(false); if (narrowOpen !== "inspector") drawerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setNarrowOpen((o) => (o === "inspector" ? null : "inspector")); } else if (focusMode) { setFocus(false); setInspectorCollapsed(false); } else setInspectorCollapsed((c) => !c); };
+  const closeNarrowDrawer = () => {
+    const was = narrowOpen;
+    setNarrowOpen(null);
+    requestAnimationFrame(() => {
+      const opener = drawerOpenerRef.current;
+      if (opener && document.contains(opener)) opener.focus();
+      else (was === "palette" ? paletteRailRef : inspectorRailRef).current?.focus();
+    });
+  };
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [tab, setTab] = useState<EditorTab>("visual");
   const [zoom, setZoom] = useState(1);
@@ -479,6 +494,11 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
       setShowShortcuts(false); setShowJson(false); setShowVersions(false); setShowSim(false);
       return;
     }
+    if (e.key === "Escape" && view === "builder" && narrowOpen) {
+      e.preventDefault();
+      closeNarrowDrawer();
+      return;
+    }
     if (typing || mod || e.altKey) return;
     if (e.key === "Escape") { setSelectedKey(null); return; }
     if (e.key === "?") { e.preventDefault(); setShowShortcuts(true); return; }
@@ -540,7 +560,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   }
 
   return (
-    <div className={`studio${view === "builder" ? " studio--builder" : ""}${focusMode ? " studio-focus" : ""}`}>
+    <div className={`studio${view === "builder" ? " studio--builder" : ""}${view === "builder" && focusMode ? " studio-focus" : ""}`}>
       <header className="studio-topbar">
         <div className="studio-topbar-title">
           <strong>Builder</strong>
@@ -567,7 +587,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         } as CSSProperties}
       >
         <aside id="studio-palette" aria-label="Builder palette" className={`studio-sidebar${paletteShown ? "" : " collapsed"}`}>
-          {!paletteShown ? <button type="button" className="studio-rail-btn" onClick={togglePalette} aria-expanded={false} aria-controls="studio-palette" aria-label="Expand palette" title="Expand palette"><span aria-hidden="true">›</span><span className="studio-rail-label">Palette</span></button> : null}
+          {!paletteShown ? <button type="button" ref={paletteRailRef} className="studio-rail-btn" onClick={togglePalette} aria-expanded={false} aria-controls="studio-palette" aria-label="Expand palette" title="Expand palette"><span aria-hidden="true">›</span><span className="studio-rail-label">Palette</span></button> : null}
           <div hidden={!paletteShown}>
           <details className="studio-fold" open><summary>Definitions</summary>
           <select
@@ -952,7 +972,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
           onReset={() => { setInspectorWidth(INSPECTOR_DEFAULT); setInspectorCollapsed(false); if (focusMode) setFocus(false); }}
         />
         <aside id="studio-inspector" aria-label="Builder inspector" className={`studio-inspector${inspectorShown ? "" : " collapsed"}`}>
-          {!inspectorShown ? <button type="button" className="studio-rail-btn" onClick={toggleInspector} aria-expanded={false} aria-controls="studio-inspector" aria-label="Expand inspector" title="Expand inspector"><span aria-hidden="true">‹</span><span className="studio-rail-label">Inspector</span></button> : null}
+          {!inspectorShown ? <button type="button" ref={inspectorRailRef} className="studio-rail-btn" onClick={toggleInspector} aria-expanded={false} aria-controls="studio-inspector" aria-label="Expand inspector" title="Expand inspector"><span aria-hidden="true">‹</span><span className="studio-rail-label">Inspector</span></button> : null}
           <div hidden={!inspectorShown}><details className="studio-fold" open><summary>Properties</summary>
           {selectedLoc ? (
             <Inspector

@@ -111,8 +111,27 @@ test("builder #38 P0/P1: rails, reversible focus, targets, chevron, sim label", 
   // Builder CSS is scoped: class only on builder view, no unscoped
   // Builder tail rules leaking into Approvals/Runs.
   assert.match(page, /view === "builder" \? " studio--builder"/);
+  // studio-focus is Builder-only too, and its selector matches the
+  // same root element (not a descendant).
+  assert.match(page, /view === "builder" && focusMode \? " studio-focus"/);
+  assert.match(studio, /\.studio--builder\.studio-focus \.studio-main\{/);
+  assert.doesNotMatch(studio, /\.studio--builder \.studio-focus/);
   const tail = studio.slice(studio.indexOf("#38 Builder 360"));
-  assert.doesNotMatch(tail, /^\.studio[^-]/m);
+  // Every selector in the Builder tail must open with
+  // .studio--builder (or :root theme + .studio--builder). Catches
+  // unscoped selectors mid-line and after commas, not just at line
+  // start: ".a{} .studio-x{}", ".studio-x,.studio--builder .y{}".
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--builder)/m);
+  assert.doesNotMatch(tail, /:root\[data-theme="(?:light|dark)"\] (?!\.studio--builder)/);
+  // Escape closes the narrow drawer and restores focus to its
+  // opener, falling back to the remounted rail button.
+  assert.match(page, /e\.key === "Escape" && view === "builder" && narrowOpen/);
+  assert.match(page, /closeNarrowDrawer\(\)/);
+  assert.match(page, /drawerOpenerRef\.current = document\.activeElement/);
+  assert.match(page, /document\.contains\(opener\)\) opener\.focus\(\)/);
+  assert.match(page, /was === "palette" \? paletteRailRef : inspectorRailRef/);
+  assert.match(page, /ref=\{paletteRailRef\}/);
+  assert.match(page, /ref=\{inspectorRailRef\}/);
   // <=1100px: rails + overlay drawers, never stacked rows.
   assert.match(tail, /@media \(max-width:1100px\)\{\s*\.studio--builder\{height:/);
   assert.match(tail, /\.studio--builder \.studio-workspace\{position:relative;grid-template-columns:48px minmax\(0,1fr\) 48px/);
