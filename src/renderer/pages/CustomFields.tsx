@@ -32,6 +32,13 @@ import type {
   CustomFieldType,
 } from "../../shared/ipc";
 import { PERM_CUSTOM_FIELDS } from "../lib/itsm";
+import {
+  CustomFieldsSecondary,
+  CustomFieldsStaleBanner,
+  CustomFieldsWorkspace,
+  safeCustomFieldError,
+  useCustomFieldsLoad,
+} from "./CustomFieldsWorkspace";
 import { formatDateTime } from "../lib/itsm";
 
 const FIELD_TYPES: CustomFieldType[] = ["text", "number", "date", "enum", "boolean"];
@@ -203,17 +210,29 @@ export function CustomFieldsPage() {
   const [deprecateTarget, setDeprecateTarget] = useState<CustomFieldDefinition | null>(null);
   const [report, setReport] = useState<CustomFieldMigrationReport | null>(null);
   const [migratingId, setMigratingId] = useState<string | null>(null);
+  const [hasLoaded, setHasLoaded] = useState(isDesignPreview);
+  const loadGuard = useCustomFieldsLoad();
 
   const canManage = isDesignPreview || hasPermission(PERM_CUSTOM_FIELDS);
   const data = isDesignPreview ? previewRows : rows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await getApi().listCustomFieldDefinitions(true);
-    if (!res.ok) setError(res.error);
-    else setRows(res.data);
+    if (!res.ok) {
+      // Failed refresh keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never zero definitions.
+      if (!loadGuard.fail(ticket)) setError(res.error);
+    } else if (loadGuard.succeed(ticket)) {
+      setRows(res.data);
+      setError(null);
+      setHasLoaded(true);
+    }
     setLoading(false);
+    // loadGuard identity changes with stale state; begin/fail/succeed
+    // are stable in effect via refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -309,7 +328,7 @@ export function CustomFieldsPage() {
           maxLength,
         });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeCustomFieldError(res.error));
       return;
     }
     notify(
@@ -338,7 +357,7 @@ export function CustomFieldsPage() {
     }
     const res = await getApi().deprecateCustomFieldDefinition(target.id);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeCustomFieldError(res.error));
       return;
     }
     notify(
@@ -367,7 +386,7 @@ export function CustomFieldsPage() {
     const res = await getApi().migrateCustomFieldValues(def.id);
     setMigratingId(null);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeCustomFieldError(res.error));
       return;
     }
     setReport(res.data);
@@ -416,8 +435,20 @@ export function CustomFieldsPage() {
       sortable: true,
       sortValue: (r) => r.status,
       render: (r) => (
-        <Badge tone={r.status === "active" ? "ok" : "muted"}>
-          {r.status === "active" ? "Active" : "Deprecated"}
+        <Badge
+          tone={
+            r.status === "active"
+              ? "ok"
+              : r.status === "deprecated"
+                ? "muted"
+                : "warning"
+          }
+        >
+          {r.status === "active"
+            ? "Active"
+            : r.status === "deprecated"
+              ? "Deprecated"
+              : "Unknown status"}
         </Badge>
       ),
     },
@@ -508,11 +539,15 @@ export function CustomFieldsPage() {
       };
 
   return (
-    <div>
+    <CustomFieldsWorkspace>
       <PageHeader drawingNo="MOL-CF-001"
         title="Custom Fields"
         description="Admin-only custom-field definitions for incident records. Definitions are versioned; key and type are immutable once created."
         actions={
+          <>
+          <Button disabled={loading} onClick={() => void load()}>
+            Refresh
+          </Button>{" "}
           <Button
             variant="primary"
             disabled={!canManage}
@@ -528,8 +563,17 @@ export function CustomFieldsPage() {
           >
             New definition
           </Button>
+          </>
         }
       />
+      <CustomFieldsSecondary title="Definition scope — incident records only, loaded rows">
+        <p className="form-note">
+          {hasLoaded
+            ? `${data.length} incident definition${data.length === 1 ? "" : "s"} loaded (active and deprecated); search, filters and sorting cover loaded rows only. Definitions for other record types are not loaded here.`
+            : "Definition total unknown until the first successful load. Definitions for other record types are not loaded here."}
+        </p>
+      </CustomFieldsSecondary>
+      <CustomFieldsStaleBanner staleSince={loadGuard.staleSince} />
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -541,12 +585,12 @@ export function CustomFieldsPage() {
           description="Custom-field definitions are Admin-only in Step 2."
           details="Missing permission: itsm.custom-fields:manage"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading custom-field definitions…" />
           <Skeleton lines={4} label="Loading custom-field definitions" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -558,7 +602,7 @@ export function CustomFieldsPage() {
               ? "Your account does not have the itsm.custom-fields:manage permission."
               : "The definition list could not be loaded."
           }
-          details={error.message}
+          details={safeCustomFieldError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -680,6 +724,6 @@ export function CustomFieldsPage() {
           </p>
         </Dialog>
       ) : null}
-    </div>
+    </CustomFieldsWorkspace>
   );
 }

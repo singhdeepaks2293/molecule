@@ -3371,3 +3371,11 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--change-templates .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--change-templates .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--change-templates .itsm-fold>summary::before{transition:none}}
+
+/* #63 ITSM Custom Fields workspace: reuses the #52
+   .itsm--scoped shell/fold/focus selectors; only the
+   .itsm--custom-fields modifier is added here, every
+   selector scoped. */
+.itsm--scoped.itsm--custom-fields .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--custom-fields .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--custom-fields .itsm-fold>summary::before{transition:none}}

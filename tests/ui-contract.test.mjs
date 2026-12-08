@@ -1560,3 +1560,35 @@ test("itsm change templates #62 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--change-templates/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm custom fields #63 workspace contract", () => {
+  const shell = read("src/renderer/pages/CustomFieldsWorkspace.tsx");
+  const page = read("src/renderer/pages/CustomFields.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--custom-fields/);
+  assert.match(shell, /molecule\.itsm\.customFields\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.customFields\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/incidents"\)/);
+  assert.match(shell, /incident-record definitions/);
+  assert.match(shell, /other record/);
+  assert.match(shell, /never rewrites, deletes, or/);
+  assert.match(page, /<CustomFieldsWorkspace>/);
+  assert.match(page, /<CustomFieldsSecondary title="Definition scope/);
+  assert.match(page, /search, filters and sorting cover loaded rows only/);
+  assert.match(page, /Definition total unknown until/);
+  assert.match(page, /Unknown status/);
+  // Stale retention, safe errors only, empty never claimed when stale.
+  assert.match(page, /useCustomFieldsLoad\(\)/);
+  assert.match(page, /CustomFieldsStaleBanner/);
+  assert.match(page, /safeCustomFieldError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#63 ITSM Custom Fields"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--custom-fields/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
