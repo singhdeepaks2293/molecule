@@ -161,8 +161,41 @@ test("studio home #39: scoped, 3 honest cards, 3 steps, folds/focus", () => {
   assert.match(views, /const foldOpen = \(k: keyof typeof folds\) => \(k === "steps" \? !focus && folds\[k\] : folds\[k\]\)/);
   assert.match(views, /aria-pressed=\{focus\}/);
   // Home CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#39 Studio Home"));
+  const tail = studio.slice(studio.indexOf("#39 Studio Home"), studio.indexOf("#40 Library"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--home)/m);
   assert.match(tail, /\.studio--home \.studio-home-card\[data-state="unavailable"\]/);
   assert.match(tail, /\.studio--home \.studio-home-fold>summary\{min-height:44px/);
+});
+
+test("library #40: scoped ledger+inspector, confirm, expectedVersion, Created", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const lib = views.slice(views.indexOf("function StudioLibrary"), views.indexOf("function StudioVersions"));
+  assert.match(lib, /studio--library\$\{focus/);
+  assert.match(lib, /studio-library-ledger/);
+  assert.match(lib, /studio-library-inspector/);
+  assert.match(lib, /studio-library-rail/);
+  assert.match(lib, /aria-pressed=\{focus\}/);
+  // Search/filter/sort all present.
+  for (const s of ["Search definitions", "Filter by state", "Sort definitions"]) assert.match(lib, new RegExp(s));
+  // createdAt is creation time — never labelled Updated.
+  assert.match(lib, /<th>Created<\/th>/);
+  assert.doesNotMatch(lib, />Updated</);
+  // Confirm before toggle, pinned to reviewed version, no optimistic flip.
+  assert.match(lib, /<ConfirmDialog/);
+  assert.match(lib, /disableWorkflowDefinition\(d\.id, d\.version\)/);
+  assert.match(lib, /enableWorkflowDefinition\(d\.id, d\.version\)/);
+  assert.doesNotMatch(lib, /enabled: !d\.enabled/);
+  assert.match(lib, /x\.id === res\.data\.id \? res\.data : x/);
+  assert.match(lib, /res\.error\.code === "CONFLICT"/);
+  // Rust guard + plumbing.
+  const rust = read("rust/src/workflow.rs");
+  assert.match(rust, /p_opt_i64\(params, "expectedVersion"\)/);
+  assert.match(rust, /ApiError::conflict/);
+  assert.match(read("src/shared/ipc.ts"), /expectedVersion\?: number/);
+  assert.match(read("src/renderer/lib/api.ts"), /enableWorkflowDefinition\(id: string, expectedVersion\?: number\)/);
+  // Library CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#40 Library"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--library)/m);
+  assert.match(tail, /\.studio--library \.studio-library-fold>summary\{min-height:44px/);
 });

@@ -719,8 +719,8 @@ export interface RendererApi {
   getWorkflowDefinition(id: string, version?: number): Promise<ApiResult<WorkflowDefinition>>;
   createWorkflowDefinition(req: Omit<Parameters<MoleculeApi["createWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
   updateWorkflowDefinition(req: Omit<Parameters<MoleculeApi["updateWorkflowDefinition"]>[0], "sessionId">): Promise<ApiResult<WorkflowDefinition>>;
-  enableWorkflowDefinition(id: string): Promise<ApiResult<WorkflowDefinition>>;
-  disableWorkflowDefinition(id: string): Promise<ApiResult<WorkflowDefinition>>;
+  enableWorkflowDefinition(id: string, expectedVersion?: number): Promise<ApiResult<WorkflowDefinition>>;
+  disableWorkflowDefinition(id: string, expectedVersion?: number): Promise<ApiResult<WorkflowDefinition>>;
   startWorkflow(req: Omit<Parameters<MoleculeApi["startWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
   signalWorkflow(req: Omit<Parameters<MoleculeApi["signalWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
   cancelWorkflow(req: Omit<Parameters<MoleculeApi["cancelWorkflow"]>[0], "sessionId">): Promise<ApiResult<WorkflowInstance>>;
@@ -3077,15 +3077,15 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),
-    enableWorkflowDefinition: (id) =>
+    enableWorkflowDefinition: (id, expectedVersion) =>
       authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
-        const res = await bridge!.enableWorkflowDefinition({ sessionId: s, id });
+        const res = await bridge!.enableWorkflowDefinition({ sessionId: s, id, expectedVersion });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),
-    disableWorkflowDefinition: (id) =>
+    disableWorkflowDefinition: (id, expectedVersion) =>
       authed<WorkflowDefinition>(null as unknown as WorkflowDefinition, async (s) => {
-        const res = await bridge!.disableWorkflowDefinition({ sessionId: s, id });
+        const res = await bridge!.disableWorkflowDefinition({ sessionId: s, id, expectedVersion });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

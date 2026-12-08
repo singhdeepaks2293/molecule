@@ -10725,6 +10725,18 @@ pub fn update_definition(engine: &Engine, params: &Value) -> Result<Value, ApiEr
     )?;
     let id = p_str(params, "id")?.to_string();
     let current = load_definition_latest(&engine.conn, &id)?;
+    // #40: optional optimistic-concurrency guard. When the caller
+    // names the version it saw, refuse if a newer version has been
+    // minted since — never enable/disable a version the operator
+    // did not review. Absent = legacy behaviour (latest).
+    if let Some(expected) = p_opt_i64(params, "expectedVersion") {
+        if expected != current.version {
+            return Err(ApiError::conflict(format!(
+                "Workflow definition '{id}' is now at version {} (you reviewed version {expected}); refresh and review the current version before changing its state",
+                current.version
+            )));
+        }
+    }
     let name = p_opt_str(params, "name")
         .unwrap_or(&current.name)
         .to_string();
@@ -10852,13 +10864,18 @@ fn set_definition_enabled(
         "molecule.workflow.disabled"
     };
     crate::itsm::in_tx(engine, |engine| {
-        engine
+        let changed = engine
             .conn
             .execute(
                 "UPDATE workflow_definitions SET enabled = ?1 WHERE id = ?2 AND version = ?3",
                 params![if enabled { 1 } else { 0 }, id, current.version],
             )
             .map_err(ApiError::from)?;
+        if changed != 1 {
+            return Err(ApiError::conflict(format!(
+                "Workflow definition '{id}' changed underneath this request; refresh and retry"
+            )));
+        }
         emit_workflow_event_for(
             &engine.conn,
             &id,

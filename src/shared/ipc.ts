@@ -1566,8 +1566,8 @@ export interface MoleculeApi {
   deleteInventory(req: { sessionId: string; id: string }): Promise<ApiResult<{ deleted: boolean }>>;
   listWorkflowDefinitions(req: { sessionId: string; enabled?: boolean }): Promise<ApiResult<WorkflowDefinition[]>>;
   getWorkflowDefinition(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<WorkflowDefinition>>;
-  enableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
-  disableWorkflowDefinition(req: { sessionId: string; id: string }): Promise<ApiResult<WorkflowDefinition>>;
+  enableWorkflowDefinition(req: { sessionId: string; id: string; expectedVersion?: number }): Promise<ApiResult<WorkflowDefinition>>;
+  disableWorkflowDefinition(req: { sessionId: string; id: string; expectedVersion?: number }): Promise<ApiResult<WorkflowDefinition>>;
   startWorkflow(req: { sessionId: string; definitionId: string; triggerEventId?: string; input?: Record<string, unknown>; delegation?: WorkflowDelegation }): Promise<ApiResult<WorkflowInstance>>;
   signalWorkflow(req: { sessionId: string; instanceId: string; name: string; payload?: Record<string, unknown> }): Promise<ApiResult<WorkflowInstance>>;
   cancelWorkflow(req: { sessionId: string; instanceId: string; reason: string }): Promise<ApiResult<WorkflowInstance>>;

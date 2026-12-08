@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge, Button, Card, PageHeader } from "../components/primitives";
-import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { navigate } from "../lib/router";
 import { formatDateTime } from "../lib/itsm";
@@ -317,47 +317,91 @@ function StudioLibrary({
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const rows = data.definitions.filter((d) => {
-    if (filter === "enabled" && !d.enabled) return false;
-    if (filter === "disabled" && d.enabled) return false;
-    const q = query.trim().toLowerCase();
-    return !q || `${d.id} ${d.name} ${d.triggerEventType} ${d.createdBy}`.toLowerCase().includes(q);
+  const [sort, setSort] = useState<"name" | "created" | "version" | "trigger">("name");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-library-focus") === "1"; } catch { return false; }
   });
+  const [confirm, setConfirm] = useState<WorkflowDefinition | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const toggle = async (d: WorkflowDefinition) => {
-    setBusyId(d.id);
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-library-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the inspector; ledger search/filter/sort and
+  // the selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
+
+  const rows = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const filtered = data.definitions.filter((d) => {
+      if (filter === "enabled" && !d.enabled) return false;
+      if (filter === "disabled" && d.enabled) return false;
+      return !q || `${d.id} ${d.name} ${d.triggerEventType} ${d.createdBy} ${d.authoredBy ?? ""}`.toLowerCase().includes(q);
+    });
+    const by: Record<typeof sort, (a: WorkflowDefinition, b: WorkflowDefinition) => number> = {
+      name: (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+      created: (a, b) => b.createdAt.localeCompare(a.createdAt),
+      version: (a, b) => b.version - a.version || a.name.localeCompare(b.name),
+      trigger: (a, b) => a.triggerEventType.localeCompare(b.triggerEventType) || a.name.localeCompare(b.name),
+    };
+    return [...filtered].sort(by[sort]);
+  }, [data.definitions, query, filter, sort]);
+
+  const selected = rows.find((d) => d.id === selectedId) ?? rows[0] ?? null;
+
+  // Confirm first, never optimistic: state changes only from the
+  // engine's returned definition, pinned to the reviewed version
+  // (expectedVersion — the engine refuses if a newer version landed).
+  const applyToggle = async () => {
+    if (!confirm) return;
+    const d = confirm;
+    setBusy(true);
     setActionError(null);
+    setNotice(null);
     const res = d.enabled
-      ? await getApi().disableWorkflowDefinition(d.id)
-      : await getApi().enableWorkflowDefinition(d.id);
-    setBusyId(null);
+      ? await getApi().disableWorkflowDefinition(d.id, d.version)
+      : await getApi().enableWorkflowDefinition(d.id, d.version);
+    setBusy(false);
+    setConfirm(null);
     if (!res.ok) {
       setActionError(res.error.message);
+      if (res.error.code === "CONFLICT") void reload();
       return;
     }
     setData((prev) =>
       prev
-        ? {
-            ...prev,
-            definitions: prev.definitions.map((x) =>
-              x.id === d.id ? { ...x, enabled: !d.enabled } : x,
-            ),
-          }
+        ? { ...prev, definitions: prev.definitions.map((x) => (x.id === res.data.id ? res.data : x)) }
         : prev,
     );
+    setNotice(`${res.data.name} v${res.data.version} is now ${res.data.enabled ? "enabled — its trigger can start it" : "disabled — it will not start"}.`);
   };
 
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Workflow Library"
-        description="Every definition the engine holds, latest version per id. Opening one loads it into the Builder draft; saving mints a new version — history is never mutated."
-        actions={<Button onClick={() => navigate("/app/studio")}>New workflow</Button>}
-      />
-      <div className="studio-toolbar">
+    <div className={`studio-view studio--library${focus ? " studio--library-focus" : ""}`}>
+      <div className="studio-library-head">
+        <div className="studio-library-title">
+          <strong>Workflow Library</strong>
+          <span className="studio-library-crumb">Latest version per definition · history is never mutated</span>
+        </div>
+        <div className="studio-library-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+            Inspector
+          </Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button onClick={() => navigate("/app/studio")}>New workflow</Button>
+        </div>
+      </div>
+
+      <div className="studio-library-toolbar">
         <input
           className="studio-search"
           placeholder="Search id, name, trigger, author…"
@@ -365,77 +409,151 @@ function StudioLibrary({
           onChange={(e) => setQuery(e.target.value)}
           aria-label="Search definitions"
         />
-        <select
-          className="studio-select"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value as typeof filter)}
-          aria-label="Filter by state"
-        >
+        <select className="studio-select" value={filter}
+          onChange={(e) => setFilter(e.target.value as typeof filter)} aria-label="Filter by state">
           <option value="all">All states</option>
           <option value="enabled">Enabled</option>
           <option value="disabled">Disabled</option>
         </select>
-        <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+        <select className="studio-select" value={sort}
+          onChange={(e) => setSort(e.target.value as typeof sort)} aria-label="Sort definitions">
+          <option value="name">Sort: name</option>
+          <option value="created">Sort: newest created</option>
+          <option value="version">Sort: highest version</option>
+          <option value="trigger">Sort: trigger</option>
+        </select>
+        <span className="studio-sub" aria-live="polite">
+          {rows.length} of {data.definitions.length} definitions
+        </span>
       </div>
       {actionError ? <p className="studio-banner" role="alert">{actionError}</p> : null}
+      {notice ? <p className="studio-library-notice" role="status">{notice}</p> : null}
       {!canManage ? (
         <p className="studio-sub">Read-only: enable/disable needs workflow:manage (Admin).</p>
       ) : null}
-      {rows.length === 0 ? (
-        <EmptyState
-          title={data.definitions.length ? "No definitions match" : "No definitions yet"}
-          description={
-            data.definitions.length
-              ? "Try a different search or state filter."
-              : "Save a workflow in the Builder or start from a template."
-          }
-        />
-      ) : (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Workflow</th><th>Version</th><th>Trigger</th><th>Steps</th>
-                <th>State</th><th>Updated</th><th>By</th><th />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((d) => (
-                <tr key={d.id}>
-                  <td>
-                    <strong>{d.name}</strong>
-                    <div className="studio-sub"><code>{d.id}</code></div>
-                  </td>
-                  <td>v{d.version}{d.format ? <div className="studio-sub">{d.format}</div> : null}</td>
-                  <td><code>{d.triggerEventType}</code></td>
-                  <td>{countSteps(d.steps)}{d.compensation.length ? ` + ${countSteps(d.compensation)} comp.` : ""}</td>
-                  <td><Badge tone={d.enabled ? "ok" : "muted"}>{d.enabled ? "Enabled" : "Disabled"}</Badge></td>
-                  <td>{formatDateTime(d.createdAt)}</td>
-                  <td>{d.authoredBy ?? d.createdBy}</td>
-                  <td>
-                    <div className="studio-row-actions">
-                      <Button variant="ghost" onClick={() => navigate(builderLink({ definition: d.id }))}>Open</Button>
-                      <Button
-                        variant="ghost"
-                        onClick={() => navigate(`/app/studio/versions?definition=${encodeURIComponent(d.id)}`)}
-                      >
-                        Versions
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={!canManage || busyId === d.id}
-                        onClick={() => void toggle(d)}
-                      >
-                        {d.enabled ? "Disable" : "Enable"}
-                      </Button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+
+      <div className={`studio-library-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <section className="studio-library-ledger" aria-label="Definitions ledger">
+          {rows.length === 0 ? (
+            <EmptyState
+              title={data.definitions.length ? "No definitions match" : "No definitions yet"}
+              description={
+                data.definitions.length
+                  ? "Try a different search or state filter."
+                  : "Save a workflow in the Builder or start from a template."
+              }
+            />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Workflow</th><th>Version</th><th>Trigger</th><th>Steps</th>
+                    <th>State</th><th>Created</th><th>By</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((d) => (
+                    <tr key={d.id} data-selected={selected?.id === d.id}
+                      aria-selected={selected?.id === d.id}
+                      onClick={() => setSelectedId(d.id)}>
+                      <td>
+                        <button type="button" className="link-button"
+                          onClick={() => setSelectedId(d.id)}>{d.name}</button>
+                        <div className="studio-sub"><code>{d.id}</code></div>
+                      </td>
+                      <td>v{d.version}{d.format ? <div className="studio-sub">{d.format}</div> : null}</td>
+                      <td><code>{d.triggerEventType}</code></td>
+                      <td>{countSteps(d.steps)}{d.compensation.length ? ` + ${countSteps(d.compensation)} comp.` : ""}</td>
+                      <td><Badge tone={d.enabled ? "ok" : "muted"}>{d.enabled ? "Enabled" : "Disabled"}</Badge></td>
+                      <td>{formatDateTime(d.createdAt)}</td>
+                      <td>{d.authoredBy ?? d.createdBy}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {inspectorShown ? (
+          <aside className="studio-library-inspector" aria-label="Definition inspector">
+            {selected ? (
+              <>
+                <div className="studio-library-inspector-head">
+                  <strong>{selected.name}</strong>
+                  <Badge tone={selected.enabled ? "ok" : "muted"}>
+                    {selected.enabled ? "Enabled" : "Disabled"}
+                  </Badge>
+                </div>
+                <details className="studio-library-fold" open>
+                  <summary>Details</summary>
+                  <dl className="studio-kv">
+                    <dt>Id</dt><dd><code>{selected.id}</code></dd>
+                    <dt>Version</dt><dd>v{selected.version}{selected.format ? ` · ${selected.format}` : ""}</dd>
+                    <dt>Created</dt><dd>{formatDateTime(selected.createdAt)}</dd>
+                    <dt>By</dt><dd>{selected.authoredBy ?? selected.createdBy}</dd>
+                  </dl>
+                </details>
+                <details className="studio-library-fold" open>
+                  <summary>Trigger &amp; steps</summary>
+                  <dl className="studio-kv">
+                    <dt>Trigger</dt><dd><code>{selected.triggerEventType}</code></dd>
+                    <dt>Steps</dt>
+                    <dd>{countSteps(selected.steps)}{selected.compensation.length ? ` + ${countSteps(selected.compensation)} compensation` : ""}</dd>
+                  </dl>
+                  <p className="studio-sub">
+                    {selected.enabled
+                      ? "Enabled: a matching trigger event can start this version."
+                      : "Disabled: this definition never starts until enabled."}
+                  </p>
+                </details>
+                <details className="studio-library-fold" open>
+                  <summary>Actions</summary>
+                  <div className="studio-library-inspector-actions">
+                    <Button variant="ghost" onClick={() => navigate(builderLink({ definition: selected.id }))}>
+                      Open in Builder
+                    </Button>
+                    <Button variant="ghost"
+                      onClick={() => navigate(`/app/studio/versions?definition=${encodeURIComponent(selected.id)}`)}>
+                      Versions
+                    </Button>
+                    <Button variant="ghost" disabled={!canManage || busy}
+                      onClick={() => setConfirm(selected)}>
+                      {selected.enabled ? "Disable…" : "Enable…"}
+                    </Button>
+                  </div>
+                  <p className="studio-sub">Opening loads a Builder draft; saving mints a new version.</p>
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select a definition to inspect it.</p>
+            )}
+          </aside>
+        ) : (
+          <button type="button" className="studio-library-rail"
+            aria-expanded={false} aria-label="Expand inspector"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-library-rail-label">Inspector</span>
+          </button>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirm !== null}
+        title={confirm ? `${confirm.enabled ? "Disable" : "Enable"} ${confirm.name} v${confirm.version}?` : ""}
+        description={confirm ? (
+          confirm.enabled
+            ? `Disabling stops ${confirm.id} v${confirm.version} from starting on its trigger (${confirm.triggerEventType}). Runs already in flight are not cancelled. If a newer version has been saved since you loaded this page, the engine will refuse and ask you to refresh.`
+            : `Enabling lets a matching ${confirm.triggerEventType} event start ${confirm.id} v${confirm.version}. If a newer version has been saved since you loaded this page, the engine will refuse and ask you to refresh.`
+        ) : ""}
+        confirmLabel={confirm?.enabled ? "Disable workflow" : "Enable workflow"}
+        danger={confirm?.enabled ?? false}
+        loading={busy}
+        onConfirm={() => void applyToggle()}
+        onCancel={() => setConfirm(null)}
+      />
     </div>
   );
 }
