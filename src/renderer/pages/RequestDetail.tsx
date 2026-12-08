@@ -51,6 +51,13 @@ import { step4Catalog, step4Requests } from "../lib/step4Api";
 import { SlaStatusCard } from "../components/SlaStatus";
 import { PERM_CHANGE_WRITE } from "../lib/itsm";
 import type { ChangeRiskLevel, ChangeType } from "../../shared/ipc";
+import {
+  RequestsSecondary,
+  RequestsStaleBanner,
+  RequestsWorkspace,
+  safeRequestError,
+  useRequestsLoad,
+} from "./RequestsWorkspace";
 
 function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
@@ -69,7 +76,7 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
     case "rejected":
       return "danger";
     default:
-      return "muted";
+      return "warning";
   }
 }
 
@@ -408,6 +415,8 @@ export function RequestDetailPage({ number }: { number: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState("overview");
+  const loadGuard = useRequestsLoad();
+  const [unavailable, setUnavailable] = useState<string[]>([]);
 
   const canRead = isDesignPreview || hasPermission(PERM_REQUEST_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_REQUEST_WRITE);
@@ -416,31 +425,42 @@ export function RequestDetailPage({ number }: { number: string }) {
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Requests.get(number);
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps the last-good request labelled stale;
+      // first-load failure is unavailable, never an empty record.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRequest(res.data);
+    const missing: string[] = [];
     if (res.data.catalogItemId) {
       const c = await step4Catalog.get(res.data.catalogItemId);
       if (c.ok) setCatalogItem(c.data);
+      else missing.push("catalog item");
     }
     const actRes = await step4Requests.listActivities({ number });
     if (actRes.ok) setActivities(actRes.data as RequestActivity[]);
+    else missing.push("activity timeline");
     const api = getApi();
     if (res.data.linkedChangeId) {
       const r = await api.getChange(res.data.linkedChangeId);
       if (r.ok) setChangeNumber(r.data.number);
+      else missing.push("linked change");
     }
     if (res.data.linkedIncidentId) {
       const r = await api.getIncident(res.data.linkedIncidentId);
       if (r.ok) setIncidentNumber(r.data.number);
+      else missing.push("linked incident");
     }
+    setUnavailable(missing);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   useEffect(() => {
@@ -468,7 +488,7 @@ export function RequestDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeRequestError(res.error));
       }
       return false;
     }
@@ -569,20 +589,20 @@ export function RequestDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <RequestsWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Request ${number}`} description="Request detail." />
         <ErrorState
           title="You don't have permission to view requests"
           description="Your account does not have the itsm.request:read permission."
           details="Missing permission: itsm.request:read"
         />
-      </div>
+      </RequestsWorkspace>
     );
   }
 
-  if (loading || !request) {
+  if ((loading && !request) || !request) {
     return (
-      <div>
+      <RequestsWorkspace view="detail">
         <PageHeader drawingNo={number} title={`Request ${number}`} description="Loading request detail…" />
         {loading ? (
           <>
@@ -596,12 +616,11 @@ export function RequestDetailPage({ number }: { number: string }) {
                 ? "You don't have permission to view requests"
                 : "Could not load request"
             }
-            description={error?.message ?? "The request could not be loaded."}
-            details={error?.message}
+            description={safeRequestError(error)}
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </RequestsWorkspace>
     );
   }
 
@@ -609,7 +628,7 @@ export function RequestDetailPage({ number }: { number: string }) {
   const fulfilmentReady = requestFulfilmentReady(request);
 
   return (
-    <div>
+    <RequestsWorkspace view="detail">
       <PageHeader drawingNo={number}
         title={`Request ${number}`}
         description={request.title}
@@ -625,6 +644,13 @@ export function RequestDetailPage({ number }: { number: string }) {
         </p>
       ) : null}
 
+      <RequestsStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailable.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections are not empty — they could not be loaded.
+        </p>
+      ) : null}
       <Card title="Lifecycle actions">
         {!canWrite ? (
           <p className="form-note">
@@ -810,6 +836,7 @@ export function RequestDetailPage({ number }: { number: string }) {
               totalPausedMinutes: request.totalPausedMinutes,
             }}
           />
+          <RequestsSecondary title="Requested fields">
           <Card title="Requested fields">
             {Object.keys(request.requestedFields).length === 0 ? (
               <p className="form-note">No catalog form answers recorded.</p>
@@ -830,6 +857,7 @@ export function RequestDetailPage({ number }: { number: string }) {
               </>
             ) : null}
           </Card>
+          </RequestsSecondary>
           <Card title="Linked records">
             <dl className="kv-list">
               <div>
@@ -1049,7 +1077,7 @@ export function RequestDetailPage({ number }: { number: string }) {
                 riskLevel: values.riskLevel || undefined,
               });
               if (!res.ok) {
-                notify("error", res.error.message);
+                notify("error", safeRequestError(res.error));
                 return;
               }
               notify("success", `Change ${res.data.number} created from this request.`);
@@ -1121,7 +1149,7 @@ export function RequestDetailPage({ number }: { number: string }) {
           />
         </Dialog>
       ) : null}
-    </div>
+    </RequestsWorkspace>
   );
 }
 

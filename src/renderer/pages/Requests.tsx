@@ -44,6 +44,13 @@ import {
 } from "../lib/itsmStep4";
 import { step4Catalog, step4Requests } from "../lib/step4Api";
 import { CatalogOrderForm, goToRequest } from "../components/CatalogOrderForm";
+import {
+  RequestsSecondary,
+  RequestsStaleBanner,
+  RequestsWorkspace,
+  safeRequestError,
+  useRequestsLoad,
+} from "./RequestsWorkspace";
 
 function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
@@ -62,7 +69,8 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
     case "rejected":
       return "danger";
     default:
-      return "muted";
+      // Unknown lifecycle stays unknown — warning, never muted/benign.
+      return "warning";
   }
 }
 
@@ -199,6 +207,8 @@ export function RequestsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [orderItem, setOrderItem] = useState<CatalogItem | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const loadGuard = useRequestsLoad();
+  const [loadedOnce, setLoadedOnce] = useState(isDesignPreview);
 
   const canRead = isDesignPreview || hasPermission(PERM_REQUEST_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_REQUEST_WRITE);
@@ -206,21 +216,29 @@ export function RequestsPage() {
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const [res, catRes] = await Promise.all([
       step4Requests.list(),
       step4Catalog.list(),
     ]);
     if (!res.ok) {
-      setError(res.error);
+      // Refresh failure keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.rows);
-    if (catRes.ok) setCatalogItems(catRes.data.rows);
-    else setCatalogError(catRes.error);
+    setLoadedOnce(true);
+    if (catRes.ok) {
+      setCatalogItems(catRes.data.rows);
+      setCatalogError(null);
+    } else setCatalogError(catRes.error);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -274,7 +292,7 @@ export function RequestsPage() {
       configurationItemIds: ciIds.length > 0 ? ciIds : undefined,
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeRequestError(res.error));
       return;
     }
     notify("success", `Request ${res.data.number} created.`);
@@ -392,11 +410,15 @@ export function RequestsPage() {
   }, [catalogItems]);
 
   return (
-    <div>
+    <RequestsWorkspace view="ledger">
       <PageHeader drawingNo="MOL-RQ-001"
         title="Service requests"
         description="Requests for something — information, access, a standard service — fulfilled from the catalog. A request that turns out to be a fault is reclassified as an incident; one that needs a non-standard change spawns a change."
         actions={
+          <>
+          <Button variant="secondary" loading={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -405,8 +427,17 @@ export function RequestsPage() {
           >
             New request
           </Button>
+          </>
         }
       />
+      <RequestsStaleBanner staleSince={loadGuard.staleSince} />
+      <RequestsSecondary title="Ledger scope — loaded rows only, total unknown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loadedOnce
+            ? `${rows.length} request${rows.length === 1 ? "" : "s"} loaded (the engine returns at most 200 and reports no global total, so the total is unknown; search, filters and sorting cover loaded rows only).`
+            : "Request total unknown until the ledger loads."}
+        </p>
+      </RequestsSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -430,7 +461,7 @@ export function RequestsPage() {
               description="Your account does not have the itsm.request:read permission."
               details="Missing permission: itsm.request:read"
             />
-          ) : loading ? (
+          ) : loading && !loadedOnce ? (
             <>
               <LoadingState label="Loading requests…" />
               <Skeleton lines={4} label="Loading requests" />
@@ -442,8 +473,11 @@ export function RequestsPage() {
                   ? "You don't have permission to view requests"
                   : "Could not load requests"
               }
-              description={error.message}
-              details={error.message}
+              description={
+                error.code === "PERMISSION_DENIED"
+                  ? "Your account does not have the itsm.request:read permission."
+                  : safeRequestError(error)
+              }
               onRetry={() => void load()}
             />
           ) : (
@@ -500,8 +534,7 @@ export function RequestsPage() {
           ) : catalogError ? (
             <ErrorState
               title="Could not load catalog"
-              description={catalogError.message}
-              details={catalogError.message}
+              description={safeRequestError(catalogError)}
               onRetry={() => void load()}
             />
           ) : catalogItems.length === 0 ? (
@@ -590,6 +623,6 @@ export function RequestsPage() {
           />
         </Dialog>
       ) : null}
-    </div>
+    </RequestsWorkspace>
   );
 }

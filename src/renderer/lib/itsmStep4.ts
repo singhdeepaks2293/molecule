@@ -564,6 +564,8 @@ export function requestStateLabel(s: RequestLifecycleState): string {
       return "Rejected";
     case "cancelled":
       return "Cancelled";
+    default:
+      return "Unknown state";
   }
 }
 

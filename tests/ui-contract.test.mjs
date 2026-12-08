@@ -1124,3 +1124,40 @@ test("itsm problems #53 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--problems/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm requests #54 workspace contract", () => {
+  const shell = read("src/renderer/pages/RequestsWorkspace.tsx");
+  const list = read("src/renderer/pages/Requests.tsx");
+  const detail = read("src/renderer/pages/RequestDetail.tsx");
+  const lib = read("src/renderer/lib/itsmStep4.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--requests/);
+  assert.match(shell, /molecule\.itsm\.requests\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.requests\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /requested-by date is the/);
+  assert.match(list, /<RequestsWorkspace view="ledger">/);
+  assert.match(detail, /<RequestsWorkspace view="detail">/);
+  // Ledger honesty: cap disclosed, total unknown, loaded-rows scope.
+  assert.match(list, /at most 200 and reports no global total, so the total is unknown/);
+  assert.match(list, /search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Request total unknown until the ledger loads/);
+  assert.match(list, /<RequestsSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown state"/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useRequestsLoad\(\)/);
+    assert.match(src, /RequestsStaleBanner/);
+    assert.match(src, /safeRequestError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /sections are not empty/);
+  assert.ok(detail.includes('<RequestsSecondary title="Requested fields">'));
+  const tail = css.slice(css.indexOf("#54 ITSM Requests"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--requests/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

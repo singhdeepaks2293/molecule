@@ -3310,3 +3310,9 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--problems .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--problems .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--problems .itsm-fold>summary::before{transition:none}}
+
+/* #54 ITSM Requests workspace: reuses the #52 .itsm--scoped
+   shell/fold/subtab selectors; only requests-scoped additions here. */
+.itsm--scoped.itsm--requests .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--requests .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--requests .itsm-fold>summary::before{transition:none}}
