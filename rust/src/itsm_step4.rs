@@ -8659,7 +8659,12 @@ fn upsert_evaluation(
 /// threshold. `asOf` (RFC 3339) lets tests evaluate at a fixed time;
 /// it defaults to now. The engine clock is the only clock.
 pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
-    let ctx = engine.require_session(params, "itsm.sla.evaluate", Some(PERM_SLA_READ))?;
+    // Evaluating writes deadlines/evaluations and may emit warning/
+    // breach/met events (and accepts an explicit asOf), so a human
+    // caller needs manage — read alone must not mutate SLA state.
+    // ECA/workflow internal evaluation uses evaluate_sla_internal
+    // under its service identity, unaffected by this gate.
+    let ctx = engine.require_session(params, "itsm.sla.evaluate", Some(PERM_SLA_MANAGE))?;
     let entity_type = p_str(params, "entityType")?.to_string();
     if entity_type != "incident" && entity_type != "request" {
         return Err(ApiError::validation(

@@ -990,7 +990,15 @@ fn cmdb_dependency_conflict_blocks_change() {
 #[test]
 fn sla_evaluate_breach_and_warning() {
     let mut rpc = Rpc::new();
-    let (_admin, op, _appr, _ro) = rpc.users();
+    let (admin, op, _appr, ro) = rpc.users();
+    // Evaluate is a write (deadlines + warning/breach events), so
+    // itsm.sla:read alone (Read-Only, Operator) must not evaluate;
+    // a human caller needs itsm.sla:manage (Admin).
+    let (code, _) = rpc.err(
+        "itsm.sla.evaluate",
+        json!({"sessionId": ro, "entityType": "incident", "entityId": "x"}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
     // Seeded policy: sla-incident-default, P1 response 15 min on the
     // 24x7 calendar, warning at 75%.
     let inc = rpc.ok(
@@ -1008,7 +1016,7 @@ fn sla_evaluate_breach_and_warning() {
     // 12 minutes in: 80% of the 15-minute response target -> warning.
     let eval = rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"], "asOf": at(12)}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(12)}),
     );
     let response = eval["targets"]
         .as_array()
@@ -1021,7 +1029,7 @@ fn sla_evaluate_breach_and_warning() {
     // 16 minutes in: past the target -> breached.
     let eval = rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"], "asOf": at(16)}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(16)}),
     );
     let response = eval["targets"]
         .as_array()
@@ -1060,7 +1068,7 @@ fn sla_no_policy_applies() {
     );
     let eval = rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     assert_eq!(eval["slaPolicyId"], Value::Null);
     assert_eq!(eval["targets"].as_array().unwrap().len(), 0);
@@ -1070,18 +1078,18 @@ fn sla_no_policy_applies() {
 #[test]
 fn sla_pause_resume_stops_clock() {
     let mut rpc = Rpc::new();
-    let (_admin, op, _appr, _ro) = rpc.users();
+    let (admin, op, _appr, _ro) = rpc.users();
     let inc = rpc.ok(
         "itsm.incident.create",
         json!({"sessionId": op, "title": "P1 outage", "description": "Core down.", "category": "network.link-down", "impact": 1, "urgency": 1}),
     );
     rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     let paused = rpc.ok(
         "itsm.sla.pause",
-        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"], "reason": "Waiting on the vendor."}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "reason": "Waiting on the vendor."}),
     );
     assert_eq!(paused["slaPaused"], true);
     let evals = rpc.ok(
@@ -1098,7 +1106,7 @@ fn sla_pause_resume_stops_clock() {
     );
     let resumed = rpc.ok(
         "itsm.sla.resume",
-        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     assert_eq!(resumed["slaPaused"], false);
     let inc = rpc.ok(
@@ -1109,7 +1117,7 @@ fn sla_pause_resume_stops_clock() {
     // A second resume with no pause is refused, not silently ok.
     let (code, _) = rpc.err(
         "itsm.sla.resume",
-        json!({"sessionId": _admin, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     assert_eq!(code, "VALIDATION_FAILED");
 }
@@ -1432,7 +1440,7 @@ fn incident_ci_and_sla_policy_assignment() {
     // Evaluate honours the explicitly assigned policy.
     let eval = rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     assert_eq!(eval["slaPolicyId"], "sla-incident-default");
     let response_target = eval["targets"]

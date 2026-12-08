@@ -290,7 +290,7 @@ fn wired_sla_pause_resume_replace_updated() {
     );
     rpc.ok(
         "itsm.sla.evaluate",
-        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
     );
     rpc.ok(
         "itsm.sla.pause",

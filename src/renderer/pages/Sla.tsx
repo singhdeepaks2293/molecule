@@ -5,7 +5,6 @@ import {
   Card,
   PageHeader,
   Select,
-  Tabs,
   TextField,
   Textarea,
   ValidationSummary,
@@ -42,6 +41,14 @@ import {
   type SlaPolicy,
 } from "../lib/itsmStep4";
 import { step4Requests, step4Sla } from "../lib/step4Api";
+import {
+  safeSlaError,
+  SlaSecondary,
+  SlaStaleBanner,
+  SlaWorkspace,
+  useSlaLoad,
+  type SlaView,
+} from "./SlaWorkspace";
 import { getApi } from "../lib/api";
 
 const PRIORITIES = ["P1", "P2", "P3", "P4", "P5"];
@@ -68,6 +75,20 @@ function minutesToHHMM(minutes: number): string {
 function hhmmToMinutes(value: string): number {
   const [h, m] = value.split(":").map((x) => Number(x) || 0);
   return h * 60 + m;
+}
+
+/** Engine evaluation states are active | warning | breached | met;
+ *  anything else stays unknown, never guessed as breached or met. */
+function slaStateLabel(state: string): string {
+  return state === "active"
+    ? "Active"
+    : state === "warning"
+      ? "Warning"
+      : state === "breached"
+        ? "Breached"
+        : state === "met"
+          ? "Met"
+          : "Unknown state";
 }
 
 type PolicyFormValues = {
@@ -460,7 +481,7 @@ function parseHolidays(text: string): Array<{ date: string; name: string }> {
 
 export function SlaPage() {
   const { notify } = useToast();
-  const [tab, setTab] = useState("policies");
+  const [tab, setTab] = useState<SlaView>("policies");
   const [policies, setPolicies] = useState<SlaPolicy[]>(
     isDesignPreview ? PREVIEW_SLA_POLICIES : [],
   );
@@ -480,7 +501,12 @@ export function SlaPage() {
       : new Map(),
   );
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
+  /** Sources that failed on the latest load; their sections are
+   *  unavailable (or stale), never silently empty. */
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const slaLoad = useSlaLoad();
   const [policyDialog, setPolicyDialog] = useState<SlaPolicy | "new" | null>(null);
   const [calendarDialog, setCalendarDialog] = useState<SlaCalendar | "new" | null>(null);
 
@@ -488,37 +514,61 @@ export function SlaPage() {
   const canManage = isDesignPreview || hasPermission(PERM_SLA_MANAGE);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    const ticket = slaLoad.begin();
+    // Refresh keeps last-good data visible; only the first load
+    // shows the loading state.
+    setLoading((prev) => prev || !loaded);
     const [pRes, cRes, bRes, iRes, rRes] = await Promise.all([
-      step4Sla.listPolicies(),
+      step4Sla.listPolicies({ includeInactive: true }),
       step4Sla.listCalendars(),
       step4Sla.listEvaluations({ state: "breached" }),
       getApi().listIncidents({ limit: 200 }),
       step4Requests.list(),
     ]);
-    if (!pRes.ok) {
-      setError(pRes.error);
-      setLoading(false);
-      return;
+    const failed: string[] = [];
+    if (!pRes.ok) failed.push("policies");
+    if (!cRes.ok) failed.push("calendars");
+    if (!bRes.ok) failed.push("breach history");
+    if (!iRes.ok || !rRes.ok) failed.push("record numbers");
+    if (failed.length > 0) {
+      if (!slaLoad.fail(ticket)) {
+        // First load failed: unavailable, never empty/zero.
+        const firstError = !pRes.ok
+          ? pRes.error
+          : !cRes.ok
+            ? cRes.error
+            : !bRes.ok
+              ? bRes.error
+              : null;
+        setError(firstError);
+        setUnavailable(failed);
+        setLoading(false);
+        return;
+      }
+      // Stale: keep last-good rows for failed sources, update the
+      // sources that succeeded, label the rest unavailable/stale.
+      setUnavailable(failed);
+    } else {
+      if (!slaLoad.succeed(ticket)) return;
+      setUnavailable([]);
+      setError(null);
     }
-    setPolicies(pRes.data.rows);
+    if (pRes.ok) setPolicies(pRes.data.rows);
     if (cRes.ok) setCalendars(cRes.data.rows);
     if (bRes.ok) setEvaluations(bRes.data.rows);
-    const map = new Map<string, { number: string; kind: "incident" | "request" }>();
-    if (iRes.ok) {
+    if (iRes.ok && rRes.ok) {
+      const map = new Map<string, { number: string; kind: "incident" | "request" }>();
       for (const inc of iRes.data.incidents) {
         map.set(inc.id, { number: inc.number, kind: "incident" });
       }
-    }
-    if (rRes.ok) {
       for (const req of rRes.data.rows) {
         map.set(req.id, { number: req.number, kind: "request" });
       }
+      setEntityById(map);
     }
-    setEntityById(map);
+    setLoaded(true);
     setLoading(false);
-  }, []);
+  }, [loaded, slaLoad]);
 
   useEffect(() => {
     void load();
@@ -573,7 +623,7 @@ export function SlaPage() {
           })
         : await step4Sla.createPolicy({ id: values.id.trim(), ...payload });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSlaError(res.error));
       return;
     }
     notify("success", `SLA policy ${res.data.name} saved.`);
@@ -619,7 +669,7 @@ export function SlaPage() {
           })
         : await step4Sla.createCalendar({ id: values.id.trim(), ...payload });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSlaError(res.error));
       return;
     }
     notify("success", `SLA calendar ${res.data.name} saved.`);
@@ -656,7 +706,10 @@ export function SlaPage() {
       header: "Target",
       sortable: true,
       sortValue: (r) => r.target,
-      render: (r) => r.target,
+      render: (r) =>
+        r.target === "response" || r.target === "resolution" || r.target === "fulfilment"
+          ? r.target
+          : "Unknown target",
     },
     {
       key: "policy",
@@ -670,7 +723,23 @@ export function SlaPage() {
       header: "State",
       sortable: true,
       sortValue: (r) => r.state,
-      render: (r) => <Badge tone={r.state === "breached" ? "danger" : "info"}>{r.state}</Badge>,
+      render: (r) => (
+        <Badge
+          tone={
+            r.state === "breached"
+              ? "danger"
+              : r.state === "warning"
+                ? "warning"
+                : r.state === "met"
+                  ? "ok"
+                  : r.state === "active"
+                    ? "info"
+                    : "warning"
+          }
+        >
+          {slaStateLabel(r.state)}
+        </Badge>
+      ),
     },
     {
       key: "due",
@@ -700,21 +769,28 @@ export function SlaPage() {
 
 
   return (
-    <div>
+    <SlaWorkspace
+      view={tab}
+      onViewChange={setTab}
+      breachCount={loaded ? evaluations.length : null}
+    >
       <PageHeader drawingNo="MOL-SL-001"
         title="SLA"
         description="SLA policies bind a scope, targets per priority, a calendar, and escalation rules. Deadlines are computed in the calendar timezone and stored as UTC; the engine's clock is the only clock."
         actions={
-          tab === "policies" ? (
-            <Button
-              variant="primary"
-              disabled={!canManage}
-              title={canManage ? undefined : "Requires the itsm.sla:manage permission."}
-              onClick={() => setPolicyDialog("new")}
-            >
-              New policy
-            </Button>
-          ) : undefined
+          <>
+            <Button onClick={() => void load()}>Refresh</Button>
+            {tab === "policies" ? (
+              <Button
+                variant="primary"
+                disabled={!canManage}
+                title={canManage ? undefined : "Requires the itsm.sla:manage permission."}
+                onClick={() => setPolicyDialog("new")}
+              >
+                New policy
+              </Button>
+            ) : null}
+          </>
         }
       />
       {isDesignPreview ? (
@@ -722,16 +798,26 @@ export function SlaPage() {
           <Badge tone="info">Design preview data — not real operational data</Badge>
         </p>
       ) : null}
-      <Tabs
-        ariaLabel="SLA views"
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          { id: "policies", label: "Policies" },
-          { id: "calendars", label: "Calendars & holidays" },
-          { id: "breaches", label: `Breach history (${evaluations.length})` },
-        ]}
-      />
+      <SlaStaleBanner staleSince={slaLoad.staleSince} />
+      {unavailable.length > 0 && loaded ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections show last-good data labelled stale where available —
+          they are not empty.
+        </p>
+      ) : null}
+      <SlaSecondary title="Ledger scope — loaded rows, caps and totals">
+        <p className="form-note">
+          {loaded
+            ? `${policies.length} policies (inactive included) and ${calendars.length} calendars loaded; breach history shows ${evaluations.length} loaded breached evaluations.`
+            : "SLA totals unknown until the ledger loads."}{" "}
+          Breach history loads at most the latest 200 breached evaluations
+          and the engine reports no global total, so the total is unknown;
+          search, filters and sorting cover loaded rows only. Record
+          numbers resolve against the latest 200 incidents and loaded
+          requests — an unresolved record is shown by id, never invented.
+        </p>
+      </SlaSecondary>
       {!canRead && !isDesignPreview ? (
         <div style={{ marginTop: 20 }}>
           <ErrorState
@@ -753,8 +839,7 @@ export function SlaPage() {
                 ? "You don't have permission to view SLA data"
                 : "Could not load SLA data"
             }
-            description={error.message}
-            details={error.message}
+            description={safeSlaError(error)}
             onRetry={() => void load()}
           />
         </div>
@@ -762,7 +847,7 @@ export function SlaPage() {
         <div style={{ marginTop: 20 }}>
           {policies.length === 0 ? (
             <ErrorState
-              title="No SLA policies yet"
+              title={unavailable.includes("policies") ? "Policies unavailable" : "No SLA policies yet"}
               description="No SLA policy exists. A record outside every policy's scope has no SLA policy and no deadlines — displayed honestly as “no SLA applies”."
             />
           ) : (
@@ -782,7 +867,7 @@ export function SlaPage() {
                   }
                 >
                   <dl className="kv-list">
-                    <div><dt>Applies to</dt><dd>{p.recordType}{Object.keys(p.scope ?? {}).length > 0 ? ` — scope ${JSON.stringify(p.scope)}` : " — any record of this type"}</dd></div>
+                    <div><dt>Applies to</dt><dd>{p.recordType === "incident" || p.recordType === "request" ? p.recordType : "Unknown record type"}{Object.keys(p.scope ?? {}).length > 0 ? " — scoped (scope recorded, not shown)" : " — any record of this type"}</dd></div>
                     <div><dt>Calendar</dt><dd>{p.calendarName ?? p.calendarId ?? "24x7 (no calendar)"}</dd></div>
                     <div><dt>Warning at</dt><dd>{p.warningPercent}% of target</dd></div>
                     <div><dt>Pause</dt><dd>{p.pauseOnPendingRequester ? "Pauses while pending the requester" : "Does not pause while pending the requester"}</dd></div>
@@ -843,7 +928,7 @@ export function SlaPage() {
           </div>
           {calendars.length === 0 ? (
             <ErrorState
-              title="No SLA calendars yet"
+              title={unavailable.includes("calendars") ? "Calendars unavailable" : "No SLA calendars yet"}
               description="No calendar exists. Without a calendar, policies behave as 24x7 — every minute counts."
             />
           ) : (
@@ -915,7 +1000,7 @@ export function SlaPage() {
             searchText={(r) =>
               `${entityById.get(r.entityId)?.number ?? r.entityId} ${policies.find((p) => p.id === r.policyId)?.name ?? r.policyId} ${r.target}`
             }
-            emptyTitle="No breaches recorded"
+            emptyTitle={unavailable.includes("breach history") ? "Breach history unavailable" : "No breaches recorded"}
             emptyDescription="No SLA breach events exist yet. A breach is an event with which target, when, and by how much — not just a flag."
             filters={[
               {
@@ -970,6 +1055,6 @@ export function SlaPage() {
           />
         </Dialog>
       ) : null}
-    </div>
+    </SlaWorkspace>
   );
 }

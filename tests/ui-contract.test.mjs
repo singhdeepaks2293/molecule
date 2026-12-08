@@ -1318,3 +1318,48 @@ test("itsm knowledge #57 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--knowledge/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm sla #58 workspace contract", () => {
+  const shell = read("src/renderer/pages/SlaWorkspace.tsx");
+  const page = read("src/renderer/pages/Sla.tsx");
+  const css = read("src/renderer/styles/components.css");
+  const rust = read("rust/src/itsm_step4.rs");
+  assert.match(shell, /itsm--scoped itsm--sla/);
+  assert.match(shell, /molecule\.itsm\.sla\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.sla\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /"Policies"/);
+  assert.match(shell, /"Calendars & holidays"/);
+  assert.match(shell, /Breach history \(\$\{breachCount\} loaded\)/);
+  assert.match(shell, /read access alone/);
+  assert.match(shell, /never presented as/);
+  assert.match(page, /<SlaWorkspace/);
+  assert.match(page, /breachCount=\{loaded \? evaluations\.length : null\}/);
+  // Ledger honesty: 200 cap, total unknown, loaded-rows scope, inactive included.
+  assert.match(page, /at most the latest 200 breached evaluations/);
+  assert.match(page, /engine reports no global total, so the total is unknown/);
+  assert.match(page, /search, filters and sorting cover loaded rows only/);
+  assert.match(page, /SLA totals unknown until the ledger loads/);
+  assert.match(page, /includeInactive: true/);
+  assert.match(page, /<SlaSecondary title="Ledger scope/);
+  assert.match(page, /"Unknown state"/);
+  assert.match(page, /"Unknown target"/);
+  assert.match(page, /scope recorded, not shown/);
+  assert.doesNotMatch(page, /JSON\.stringify\(p\.scope\)/);
+  // Stale retention + unavailable sources, safe errors only.
+  assert.match(page, /useSlaLoad\(\)/);
+  assert.match(page, /SlaStaleBanner/);
+  assert.match(page, /safeSlaError/);
+  assert.match(page, /Unavailable from the engine:/);
+  assert.match(page, /they are not empty/);
+  assert.doesNotMatch(page, /\.error\?*\.message|details=\{error/);
+  assert.match(shell, /Stale data — the last successful load/);
+  // Evaluate permission fix: human evaluate requires manage, not read.
+  assert.match(rust, /"itsm\.sla\.evaluate", Some\(PERM_SLA_MANAGE\)/);
+  assert.doesNotMatch(rust, /"itsm\.sla\.evaluate", Some\(PERM_SLA_READ\)/);
+  const tail = css.slice(css.indexOf("#58 ITSM SLA"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--sla/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
