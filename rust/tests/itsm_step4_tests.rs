@@ -553,6 +553,94 @@ fn request_approval_sod_delegation_and_quorum() {
 }
 
 #[test]
+fn generic_delegation_slot_revalidated_in_eligibility_and_decide() {
+    let mut rpc = Rpc::new();
+    let (admin, op, appr, _ro) = rpc.users();
+    rpc.create_user(&admin, "appr2", json!(["Approver"]));
+    rpc.create_user(&admin, "appr3", json!(["Approver"]));
+    rpc.create_user(&admin, "appr4", json!(["Approver"]));
+    let appr2 = rpc.login_as("appr2");
+    let appr3 = rpc.login_as("appr3");
+    let appr4 = rpc.login_as("appr4");
+
+    let make_approval = |rpc: &mut Rpc, policy: Value| -> Value {
+        let req = rpc.ok(
+            "itsm.request.create",
+            json!({"sessionId": op, "title": "Delegation slot check", "description": "Slot revalidation."}),
+        );
+        let req = rpc.ok(
+            "itsm.request.triage",
+            json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "uncatalogued": "Slot revalidation check."}),
+        );
+        let req = rpc.ok(
+            "itsm.request.requestApproval",
+            json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "policy": policy}),
+        );
+        req["approvalInstanceId"].clone()
+    };
+
+    // Quorum of 2: appr1 delegates step 0 to appr3; appr3's decision
+    // consumes appr1's slot (delegatedFrom recorded), so appr1 can
+    // no longer decide that slot — one decision per slot.
+    let approval_id = make_approval(&mut rpc, json!({"type": "quorum", "quorumThreshold": 2, "steps": [{"deciders": {"users": ["appr1"]}}, {"deciders": {"users": ["appr2"]}}]}));
+    rpc.ok(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 1, "sessionId": appr, "approvalId": approval_id, "delegateTo": "appr3"}),
+    );
+    let seen = rpc.ok("itsm.approval.get", json!({"sessionId": appr3, "id": approval_id}));
+    assert_eq!(seen["eligible"], true);
+    assert_eq!(seen["eligibleStepIndex"], 0);
+    let decided = rpc.ok(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 2, "sessionId": appr3, "approvalId": approval_id, "decision": "approve", "reason": "Deciding the delegated slot.", "stepIndex": 0}),
+    );
+    assert_eq!(decided["state"], "pending");
+    assert_eq!(decided["decisions"][0]["decider"], "appr3");
+    assert_eq!(decided["decisions"][0]["delegatedFrom"], "appr1");
+    let seen = rpc.ok("itsm.approval.get", json!({"sessionId": appr, "id": approval_id}));
+    assert_eq!(seen["eligible"], false, "delegator slot already spent by delegate");
+    let (code, msg) = rpc.err(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 3, "sessionId": appr, "approvalId": approval_id, "decision": "approve", "reason": "Second decision on one slot.", "stepIndex": 0}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("slot"), "unexpected message: {msg}");
+    let decided = rpc.ok(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 3, "sessionId": appr2, "approvalId": approval_id, "decision": "approve", "reason": "Second slot.", "stepIndex": 1}),
+    );
+    assert_eq!(decided["state"], "approved");
+
+    // Onward delegation preserves the original slot; when the
+    // delegator then loses the decide permission, the slot no
+    // longer validates — eligibility and decide both refuse.
+    let approval_id = make_approval(&mut rpc, json!({"type": "single", "steps": [{"deciders": {"users": ["appr1"]}}]}));
+    rpc.ok(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 1, "sessionId": appr, "approvalId": approval_id, "delegateTo": "appr3"}),
+    );
+    let handed = rpc.ok(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 2, "sessionId": appr3, "approvalId": approval_id, "delegateTo": "appr4"}),
+    );
+    let delegations = handed["delegations"].as_array().unwrap();
+    assert_eq!(delegations[1]["from"], "appr1", "onward delegation keeps the original slot");
+    assert_eq!(delegations[1]["delegatedBy"], "appr3");
+    rpc.ok(
+        "users.update",
+        json!({"sessionId": admin, "username": "appr1", "roles": ["Read-Only"]}),
+    );
+    let seen = rpc.ok("itsm.approval.get", json!({"sessionId": appr4, "id": approval_id}));
+    assert_eq!(seen["eligible"], false, "stale delegation confers no eligibility");
+    let (code, msg) = rpc.err(
+        "itsm.approval.decide",
+        json!({"expectedVersion": 3, "sessionId": appr4, "approvalId": approval_id, "decision": "approve", "reason": "Stale slot must not decide."}),
+    );
+    assert_eq!(code, "PERMISSION_DENIED");
+    assert!(msg.contains("not an eligible decider"), "unexpected message: {msg}");
+}
+
+#[test]
 fn request_to_change_spawns_controlled_change() {
     let mut rpc = Rpc::new();
     let (_admin, op, _appr, _ro) = rpc.users();

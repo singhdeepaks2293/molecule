@@ -941,6 +941,102 @@ fn set_record_approval_state(
 }
 
 
+/// Decider spec of one policy step: (roles, users).
+fn step_decider_spec(step: &Value) -> (Vec<String>, Vec<String>) {
+    let deciders = step.get("deciders").cloned().unwrap_or(json!({}));
+    let list = |key: &str| -> Vec<String> {
+        deciders
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
+            .unwrap_or_default()
+    };
+    (list("roles"), list("users"))
+}
+
+/// Is `username` (with `user_roles`) a direct decider of this step?
+fn is_direct_decider(username: &str, user_roles: &[String], step: &Value) -> bool {
+    let (roles, users) = step_decider_spec(step);
+    users.iter().any(|u| u == username)
+        || roles.iter().any(|r| user_roles.iter().any(|ur| ur == r))
+}
+
+/// Re-validate a delegation's decider slot at use time (eligibility
+/// AND decide): the delegator must STILL be a direct decider of the
+/// step they delegated — active account, still holding the decide
+/// permission, still named/role-matched for that step, and never the
+/// record requester. A delegation whose slot no longer validates
+/// (role removed, account disabled, chain from a non-decider, legacy
+/// unbound entry) confers no eligibility — fail closed.
+fn delegation_slot_valid(
+    engine: &Engine,
+    delegator: &str,
+    step: &Value,
+    requester: &str,
+) -> Result<bool, ApiError> {
+    if delegator == requester {
+        return Ok(false);
+    }
+    let Some(user) = engine.get_user(delegator).map_err(ApiError::from)? else {
+        return Ok(false);
+    };
+    if user.status != "active" {
+        return Ok(false);
+    }
+    let perms = engine.permissions_for_roles(&user.roles).map_err(ApiError::from)?;
+    if !perms.iter().any(|p| p == PERM_APPROVAL_DECIDE) {
+        return Ok(false);
+    }
+    Ok(is_direct_decider(delegator, &user.roles, step))
+}
+
+/// Has this decider slot already decided the step — personally, or
+/// through a delegate recorded against the slot?
+fn slot_decided(engine: &Engine, approval_id: &str, step_index: i64, slot: &str) -> Result<bool, ApiError> {
+    let n: i64 = engine.conn.query_row(
+        "SELECT COUNT(*) FROM itsm_approval_decisions WHERE approval_id = ?1 AND step_index = ?2 AND (decider = ?3 OR delegated_from = ?3)",
+        params![approval_id, step_index, slot], |r| r.get(0),
+    ).map_err(ApiError::from)?;
+    Ok(n > 0)
+}
+
+/// Resolve the decider slots the caller could act on for one step,
+/// in precedence order: valid step-bound delegations to the caller
+/// (slot = delegator, re-validated now) first so a delegated
+/// decision consumes the delegated slot, then the caller's own
+/// direct slot. Each entry is (slot, delegated_from).
+fn caller_slots_for_step(
+    engine: &Engine,
+    ctx: &SessionCtx,
+    row: &ApprovalRow,
+    step_index: usize,
+    step: &Value,
+    requester: &str,
+) -> Result<Vec<(String, Option<String>)>, ApiError> {
+    let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
+    let mut slots: Vec<(String, Option<String>)> = Vec::new();
+    for d in &delegations {
+        if d["to"].as_str() != Some(ctx.username.as_str())
+            || d["stepIndex"].as_i64() != Some(step_index as i64)
+        {
+            continue;
+        }
+        let Some(from) = d["from"].as_str() else { continue };
+        if from == ctx.username || slots.iter().any(|(slot, _)| slot == from) {
+            continue;
+        }
+        if delegation_slot_valid(engine, from, step, requester)? {
+            slots.push((from.to_string(), Some(from.to_string())));
+        }
+    }
+    if is_direct_decider(&ctx.username, &ctx.roles, step)
+        && !slots.iter().any(|(slot, _)| slot == &ctx.username)
+    {
+        slots.push((ctx.username.clone(), None));
+    }
+    Ok(slots)
+}
+
 /// Rust-authoritative eligibility for the caller (Pending Approvals
 /// P0): renderer must not recompute decider/SoD/already-decided.
 /// Returns (eligible, block_reason, eligible_step_index).
@@ -952,14 +1048,13 @@ fn approval_eligibility(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) ->
         return Ok((false, Some(format!("Approval is '{}', not pending.", row.state)), None));
     }
     let requester = record_requester(&engine.conn, &row.record_type, &row.record_id)?;
-    match &requester {
+    let requester = match requester {
         None => return Ok((false, Some("Record requester is unknown; deciding is refused (fail-closed).".into()), None)),
-        Some(r) if r == &ctx.username => return Ok((false, Some("You requested this record — the requester cannot approve their own record.".into()), None)),
-        _ => {}
-    }
+        Some(r) if r == ctx.username => return Ok((false, Some("You requested this record — the requester cannot approve their own record.".into()), None)),
+        Some(r) => r,
+    };
     let policy: Value = serde_json::from_str(&row.policy_json).unwrap_or(json!({}));
     let steps: Vec<Value> = policy.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
     let candidate_steps: Vec<usize> = match row.policy_type.as_str() {
         "sequential" | "single" => vec![row.current_step as usize],
         _ => (0..steps.len()).collect(),
@@ -967,21 +1062,32 @@ fn approval_eligibility(engine: &Engine, ctx: &SessionCtx, row: &ApprovalRow) ->
     let mut already = false;
     for step_index in candidate_steps {
         let Some(step) = steps.get(step_index) else { continue };
-        let deciders = step.get("deciders").cloned().unwrap_or(json!({}));
-        let roles: Vec<String> = deciders.get("roles").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
-        let users: Vec<String> = deciders.get("users").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
-        let direct = users.iter().any(|u| u == &ctx.username) || roles.iter().any(|r| ctx.roles.iter().any(|ur| ur == r));
-        // Delegation is bound to the step it was granted for; a
-        // delegation for another step (or a legacy unbound one)
-        // confers no eligibility here.
-        let delegated = delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()) && d["stepIndex"].as_i64() == Some(step_index as i64));
-        if !direct && !delegated { continue; }
-        let n: i64 = engine.conn.query_row("SELECT COUNT(*) FROM itsm_approval_decisions WHERE approval_id = ?1 AND step_index = ?2 AND decider = ?3", params![row.id, step_index as i64, ctx.username], |r| r.get(0)).map_err(ApiError::from)?;
-        if n > 0 { already = true; continue; }
-        return Ok((true, None, Some(step_index as i64)));
+        // Delegation is bound to the step it was granted for and its
+        // slot is re-validated against the delegator's CURRENT
+        // decider status; an invalid/legacy delegation is no slot.
+        // One decision per slot: the slot is spent whether the
+        // delegator or any delegate decided it, and the caller
+        // personally deciding any slot also spends their decision.
+        // A spent delegated slot does not block the caller's own
+        // undecided direct slot.
+        if slot_decided(engine, &row.id, step_index as i64, &ctx.username)? {
+            already = true;
+            continue;
+        }
+        let slots = caller_slots_for_step(engine, ctx, row, step_index, step, &requester)?;
+        if slots.is_empty() { continue; }
+        let mut step_already = false;
+        for (slot, _) in &slots {
+            if slot_decided(engine, &row.id, step_index as i64, slot)? {
+                step_already = true;
+                continue;
+            }
+            return Ok((true, None, Some(step_index as i64)));
+        }
+        if step_already { already = true; }
     }
     if already {
-        return Ok((false, Some("You have already recorded a decision on this approval.".into()), None));
+        return Ok((false, Some("This decider slot has already recorded a decision on this approval.".into()), None));
     }
     Ok((false, Some("You are not an eligible decider for this approval.".into()), None))
 }
@@ -1065,11 +1171,39 @@ fn decide_approval_inner(
                 "SoD: the requester cannot be delegated an approval decision on their own record",
             ));
         }
+        // The delegation carries the decider SLOT, not merely the
+        // caller: a delegate handing the slot onward preserves the
+        // original slot so use-time re-validation still checks the
+        // original delegator, never a chain of non-deciders.
+        let step_index = eligible_step.unwrap_or(row.current_step);
+        let policy: Value = serde_json::from_str(&row.policy_json).unwrap_or(json!({}));
+        let step = policy
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .and_then(|steps| steps.get(step_index as usize))
+            .cloned()
+            .unwrap_or(json!({}));
+        let mut slot = None;
+        for (candidate, _) in caller_slots_for_step(
+            engine, ctx, &row, step_index as usize, &step,
+            requester.as_deref().unwrap_or_default(),
+        )? {
+            if !slot_decided(engine, &row.id, step_index, &candidate)? {
+                slot = Some(candidate);
+                break;
+            }
+        }
+        let slot = slot
+            .ok_or_else(|| ApiError::denied("Only an eligible decider may delegate"))?;
+        if delegate == slot {
+            return Err(ApiError::validation("Cannot delegate a slot back to its decider"));
+        }
         let mut delegations: Vec<Value> =
             serde_json::from_str(&row.delegations_json).unwrap_or_default();
         delegations.push(json!({
-            "from": ctx.username, "to": delegate, "at": now_str(),
-            "stepIndex": eligible_step.unwrap_or(row.current_step),
+            "from": slot, "to": delegate, "at": now_str(),
+            "delegatedBy": ctx.username,
+            "stepIndex": step_index,
         }));
         let row_id = row.id.clone();
         let approval_id_for_event = approval_id.clone();
@@ -1175,51 +1309,38 @@ fn decide_approval_inner(
         )));
     }
     let step = &steps[step_index];
-    let deciders = step.get("deciders").cloned().unwrap_or(json!({}));
-    let roles: Vec<String> = deciders
-        .get("roles")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let users: Vec<String> = deciders
-        .get("users")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let user_roles = &ctx.roles;
-    let delegations: Vec<Value> = serde_json::from_str(&row.delegations_json).unwrap_or_default();
-    let eligible = users.iter().any(|u| u == &ctx.username)
-        || roles.iter().any(|r| user_roles.iter().any(|ur| ur == r))
-        || delegations.iter().any(|d| d["to"].as_str() == Some(ctx.username.as_str()) && d["stepIndex"].as_i64() == Some(step_index as i64));
-    if !eligible {
+    // Same slot resolution as eligibility: a delegated decision
+    // re-validates the delegator's slot NOW (still a direct decider
+    // of this step, active, holding the decide permission, not the
+    // requester) — a stale delegation decides nothing.
+    let slots = caller_slots_for_step(
+        engine, ctx, &row, step_index, step,
+        requester.as_deref().unwrap_or_default(),
+    )?;
+    if slots.is_empty() {
         return Err(ApiError::denied(format!(
             "User {} is not an eligible decider for step {step_index} of this approval",
             ctx.username
         )));
     }
-    // One decision per decider per step (a second decision replaces
-    // nothing — it is refused; delegation is the way to hand off).
-    let already: i64 = engine
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM itsm_approval_decisions WHERE approval_id = ?1 AND step_index = ?2 AND decider = ?3",
-            params![row.id, step_index as i64, ctx.username],
-            |r| r.get(0),
-        )
-        .map_err(ApiError::from)?;
-    if already > 0 {
-        return Err(ApiError::validation(
-            "This decider has already decided this step (decisions are immutable)",
-        ));
+    // One decision per decider slot per step: delegator and delegate
+    // share the slot, so either deciding spends it for both (and a
+    // caller who already decided personally cannot decide again
+    // through a delegation). Decisions are immutable.
+    let mut chosen = None;
+    if !slot_decided(engine, &row.id, step_index as i64, &ctx.username)? {
+        for (slot, delegated_from) in slots {
+            if !slot_decided(engine, &row.id, step_index as i64, &slot)? {
+                chosen = Some((slot, delegated_from));
+                break;
+            }
+        }
     }
+    let Some((_slot, delegated_from)) = chosen else {
+        return Err(ApiError::validation(
+            "This decider slot has already decided this step (decisions are immutable)",
+        ));
+    };
     let record_type = row.record_type.clone();
     let record_id = row.record_id.clone();
     let approval_id2 = row.id.clone();
@@ -1227,8 +1348,8 @@ fn decide_approval_inner(
     let outcome = in_tx(engine, |engine| {
         let conn = &engine.conn;
         conn.execute(
-            "INSERT INTO itsm_approval_decisions(id, approval_id, step_index, decider, decision, reason, decided_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![crypto::new_uuid(), approval_id2, step_index as i64, ctx_username, decision, reason, now_str()],
+            "INSERT INTO itsm_approval_decisions(id, approval_id, step_index, decider, decision, reason, delegated_from, decided_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![crypto::new_uuid(), approval_id2, step_index as i64, ctx_username, decision, reason, delegated_from, now_str()],
         )
         .map_err(ApiError::from)?;
         // Evaluate the policy outcome.

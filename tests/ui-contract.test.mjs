@@ -2131,7 +2131,10 @@ test("final P0 approvals version, delegation step, custom fields contract", () =
   assert.match(ipc, /RevokeChangeApprovalRequest \{[^}]*expectedVersion: number/);
   const rustGeneric = read("rust/src/itsm_step4.rs");
   assert.match(rustGeneric, /expectedVersion is MANDATORY for decide\/delegate\/revoke/);
-  assert.match(rustGeneric, /"stepIndex": eligible_step/);
+  assert.match(rustGeneric, /"stepIndex": step_index/);
+  assert.match(rustGeneric, /delegation_slot_valid/);
+  assert.match(rustGeneric, /caller_slots_for_step/);
+  assert.match(rustGeneric, /delegated_from/);
   const rustChange = read("rust/src/itsm.rs");
   assert.match(rustChange, /expectedVersion is MANDATORY for decide\/delegate/);
   assert.match(rustChange, /expectedVersion is MANDATORY for revoke/);
