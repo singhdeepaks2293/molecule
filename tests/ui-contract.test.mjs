@@ -1775,3 +1775,38 @@ test("intelligence search #68 workspace contract", () => {
   assert.match(tail, /\.intelligence--scoped \.intelligence-subtabs/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("intelligence search index #69 workspace contract", () => {
+  const shell = read("src/renderer/pages/SearchIndexWorkspace.tsx");
+  const page = read("src/renderer/pages/SearchStatus.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /intelligence--scoped intelligence--search-index/);
+  assert.match(shell, /molecule\.intelligence\.searchIndex\.focus\.v1/);
+  assert.match(shell, /molecule\.intelligence\.searchIndex\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/search"\)/);
+  assert.match(shell, /navigate\("\/app\/intelligence"\)/);
+  assert.match(shell, /configured is not available/);
+  assert.match(shell, /never zero/);
+  assert.match(shell, /secret reference only/);
+  assert.match(page, /<SearchIndexWorkspace>/);
+  assert.match(page, /<SearchIndexSecondary title="Elasticsearch detail">/);
+  assert.match(page, /<SearchIndexSecondary title="Indexed-field mappings/);
+  assert.match(page, /<SearchIndexSecondary title="Elasticsearch administration">/);
+  assert.match(page, /Unknown provider/);
+  assert.match(page, /Unknown state/);
+  assert.match(page, /Mappings unknown/);
+  assert.match(page, /Error recorded \(detail not shown\)/);
+  assert.match(page, /useSearchIndexLoad\(\)/);
+  assert.match(page, /SearchIndexStaleBanner/);
+  assert.match(page, /safeSearchIndexError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#69 Intelligence Search Index"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.intelligence(?!-)/m);
+  assert.match(tail, /\.intelligence--scoped\.intelligence--search-index/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

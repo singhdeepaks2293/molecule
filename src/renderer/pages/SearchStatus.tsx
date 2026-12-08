@@ -34,6 +34,13 @@ import type {
   SearchStatus,
 } from "../../shared/ipc";
 import { navigate } from "../lib/router";
+import {
+  SearchIndexSecondary,
+  SearchIndexStaleBanner,
+  SearchIndexWorkspace,
+  safeSearchIndexError,
+  useSearchIndexLoad,
+} from "./SearchIndexWorkspace";
 
 /**
  * Search index health / admin (ITSM Step 6, UI/UX spec SRCH-02;
@@ -82,36 +89,53 @@ export function SearchStatusPage() {
   const [lastEsReconcile, setLastEsReconcile] = useState<EsReconcileResult | null>(null);
 
   const canAdmin = isDesignPreview || hasPermission(PERM_SEARCH_ADMIN);
+  const statusLoad = useSearchIndexLoad();
+  const mappingsLoad = useSearchIndexLoad();
+  const esConfigLoad = useSearchIndexLoad();
+  const hasLoaded = statusLoad.hasLoaded;
 
   const load = useCallback(async () => {
+    const statusTicket = statusLoad.begin();
+    const mappingsTicket = mappingsLoad.begin();
+    const esTicket = esConfigLoad.begin();
     setLoading(true);
-    setError(null);
-    setMappingsError(null);
-    setEsConfigError(null);
     const api = getApi();
     const [statusRes, mappingsRes, esConfigRes] = await Promise.all([
       api.getSearchStatus(),
       api.listSearchMappings(),
       api.getElasticsearchConfig(),
     ]);
+    if (!statusLoad.isCurrent(statusTicket)) return;
     setLoading(false);
+    // Per-source honesty: a failed refresh keeps that source's
+    // last-good data labelled stale; a failed first load is
+    // unavailable for that source only, never empty/zero/healthy,
+    // and never blanks the other sources.
     if (!statusRes.ok) {
-      setError(statusRes.error);
-      return;
+      if (!statusLoad.fail(statusTicket)) setError(statusRes.error);
+    } else if (statusLoad.succeed(statusTicket)) {
+      setError(null);
+      setStatus(statusRes.data);
     }
-    setStatus(statusRes.data);
     if (!mappingsRes.ok) {
-      setMappingsError(mappingsRes.error.message);
-      setMappings([]);
-    } else {
+      if (!mappingsLoad.fail(mappingsTicket)) {
+        setMappingsError(safeSearchIndexError(mappingsRes.error));
+      }
+    } else if (mappingsLoad.succeed(mappingsTicket)) {
+      setMappingsError(null);
       setMappings(mappingsRes.data);
     }
     if (!esConfigRes.ok) {
-      setEsConfigError(esConfigRes.error.message);
-      setEsConfig(null);
-    } else {
+      if (!esConfigLoad.fail(esTicket)) {
+        setEsConfigError(safeSearchIndexError(esConfigRes.error));
+      }
+    } else if (esConfigLoad.succeed(esTicket)) {
+      setEsConfigError(null);
       setEsConfig(esConfigRes.data);
     }
+    // Load guards are stable per render via refs/state identity in
+    // the workspace hook pattern used by #68.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -129,7 +153,7 @@ export function SearchStatusPage() {
     setActionLoading(false);
     setRebuildOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     setLastReindex(res.data);
@@ -149,7 +173,7 @@ export function SearchStatusPage() {
     setActionLoading(false);
     setReconcileOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     setLastReconcile(res.data);
@@ -185,7 +209,7 @@ export function SearchStatusPage() {
     });
     setEsActionLoading(false);
     if (!res.ok) {
-      setCfgError(res.error.message);
+      setCfgError(safeSearchIndexError(res.error));
       return;
     }
     setConfigureOpen(false);
@@ -205,7 +229,7 @@ export function SearchStatusPage() {
     const res = await getApi().probeElasticsearch();
     setEsActionLoading(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     notify(
@@ -227,7 +251,7 @@ export function SearchStatusPage() {
     setEsActionLoading(false);
     setEsRebuildOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     setLastEsRebuild(res.data);
@@ -245,7 +269,7 @@ export function SearchStatusPage() {
     setEsActionLoading(false);
     setEsReconcileOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     setLastEsReconcile(res.data);
@@ -263,7 +287,7 @@ export function SearchStatusPage() {
     setEsActionLoading(false);
     setDisableOpen(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeSearchIndexError(res.error));
       return;
     }
     notify("success", "Elasticsearch disabled — search now runs on SQLite FTS5 only. The cluster index is left intact.");
@@ -383,7 +407,7 @@ export function SearchStatusPage() {
           </p>
         ) : null}
       </Card>
-      <div style={{ marginTop: 20 }}>
+      <SearchIndexSecondary title="Elasticsearch administration">
         <Card title="Elasticsearch administration">
           <p className="form-note">
             Configure the Elasticsearch provider (Model B one-command
@@ -463,12 +487,12 @@ export function SearchStatusPage() {
             </p>
           ) : null}
         </Card>
-      </div>
+      </SearchIndexSecondary>
     </div>
   );
 
   return (
-    <div>
+    <SearchIndexWorkspace>
       <PageHeader drawingNo="MOL-SS-001"
         title="Search Index"
         description="Health of the SQLite FTS5 search index and the Elasticsearch provider (Step 11): provider state, per-type counts, freshness, and the indexed-field mappings. Rebuild, reconciliation and Elasticsearch administration are Admin-only and audited by the engine."
@@ -483,22 +507,25 @@ export function SearchStatusPage() {
           </>
         }
       />
+      <SearchIndexStaleBanner staleSince={statusLoad.staleSince} />
+      <SearchIndexStaleBanner staleSince={mappingsLoad.staleSince} />
+      <SearchIndexStaleBanner staleSince={esConfigLoad.staleSince} />
       {!canAdmin ? (
         <ErrorState
           title="You don't have permission to view search index health"
           description="Your account does not have the search:admin permission."
           details="Missing permission: search:admin"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading search status…" />
           <Skeleton lines={4} label="Loading search status" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title="Could not load search status"
           description="The search index status could not be loaded. No cached or placeholder numbers are shown."
-          details={error.message}
+          details={safeSearchIndexError(error)}
           onRetry={() => void load()}
         />
       ) : status ? (
@@ -513,11 +540,21 @@ export function SearchStatusPage() {
               — results may be slightly stale.
             </p>
           ) : null}
+          {status.degraded ? (
+            <p className="form-note" role="alert" style={{ color: "var(--warning)" }}>
+              Index degraded — search is served by SQLite FTS5 and
+              results may be stale. Configured is not available.
+            </p>
+          ) : null}
           <Card title="Provider">
             <dl className="kv-list">
               <dt>Search provider</dt>
               <dd>
-                {status.provider === "fts5" ? "SQLite FTS5" : status.provider}
+                {status.provider === "fts5"
+                  ? "SQLite FTS5"
+                  : status.provider === "elasticsearch"
+                    ? "Elasticsearch"
+                    : "Unknown provider"}
               </dd>
               <dt>Elasticsearch</dt>
               <dd>
@@ -532,13 +569,15 @@ export function SearchStatusPage() {
                     <Badge
                       tone={
                         status.elasticsearch.state === "available"
-                          ? "ok"
-                          : status.elasticsearch.state === "degraded"
-                            ? "warning"
-                            : "warning"
+                        ? "ok"
+                        : "warning"
                       }
                     >
-                      {status.elasticsearch.state}
+                      {["available", "degraded", "unavailable"].includes(
+                        status.elasticsearch.state,
+                      )
+                        ? status.elasticsearch.state
+                        : "Unknown state"}
                     </Badge>{" "}
                     {status.elasticsearch.note}
                   </>
@@ -548,14 +587,14 @@ export function SearchStatusPage() {
               <dd>
                 <Badge
                   tone={
-                    status.integrity === "ok"
-                      ? "ok"
-                      : status.integrity === "unknown"
-                        ? "muted"
-                        : "warning"
+                    status.integrity === "ok" ? "ok" : "warning"
                   }
                 >
-                  {status.integrity}
+                  {status.integrity === "ok"
+                    ? "ok"
+                    : status.integrity === "unknown"
+                      ? "Unknown"
+                      : status.integrity}
                 </Badge>
               </dd>
               <dt>Schema version</dt>
@@ -564,7 +603,7 @@ export function SearchStatusPage() {
               </dd>
             </dl>
           </Card>
-          <div style={{ marginTop: 20 }}>
+          <SearchIndexSecondary title="Elasticsearch detail">
             <Card title="Elasticsearch">
               {status.degraded && status.degradationNotice ? (
                 <p
@@ -588,7 +627,11 @@ export function SearchStatusPage() {
                           : "warning"
                     }
                   >
-                    {status.elasticsearch.state}
+                    {["available", "degraded", "unavailable", "not-configured"].includes(
+                      status.elasticsearch.state,
+                    )
+                      ? status.elasticsearch.state
+                      : "Unknown state"}
                   </Badge>{" "}
                   {status.elasticsearch.note}
                 </dd>
@@ -617,7 +660,11 @@ export function SearchStatusPage() {
                 <dt>Pending documents</dt>
                 <dd>{status.elasticsearch.pendingDocuments}</dd>
                 <dt>Last error</dt>
-                <dd>{status.elasticsearch.lastError ?? "—"}</dd>
+                <dd>
+                  {status.elasticsearch.lastError
+                    ? "Error recorded (detail not shown)"
+                    : "—"}
+                </dd>
                 <dt>Last probe</dt>
                 <dd className="mono">{status.elasticsearch.lastProbeAt ?? "—"}</dd>
                 <dt>Consecutive failures</dt>
@@ -646,7 +693,7 @@ export function SearchStatusPage() {
                 </p>
               ) : null}
             </Card>
-          </div>
+          </SearchIndexSecondary>
           <div style={{ marginTop: 20 }}>
             <Card title="Freshness">
               <dl className="kv-list">
@@ -680,7 +727,7 @@ export function SearchStatusPage() {
               </p>
             </Card>
           </div>
-          <div style={{ marginTop: 20 }}>
+          <SearchIndexSecondary title="Indexed-field mappings — never-indexed fields are not searchable">
             <Card title="Indexed-field mappings">
               {mappingsError ? (
                 <ErrorState
@@ -688,6 +735,11 @@ export function SearchStatusPage() {
                   description="The mappings list could not be loaded. Index status above is unaffected."
                   details={mappingsError}
                   onRetry={() => void load()}
+                />
+              ) : !mappingsLoad.hasLoaded ? (
+                <EmptyState
+                  title="Mappings unknown"
+                  description="Mappings have not loaded successfully yet — this is not a claim that no mappings exist."
                 />
               ) : mappings.length === 0 ? (
                 <EmptyState
@@ -709,10 +761,10 @@ export function SearchStatusPage() {
                 />
               )}
             </Card>
-          </div>
+          </SearchIndexSecondary>
         </>
       ) : null}
-      {canAdmin && !loading ? adminCard : null}
+      {canAdmin && (!loading || hasLoaded) ? adminCard : null}
 
       <ConfirmDialog
         open={rebuildOpen}
@@ -852,6 +904,6 @@ export function SearchStatusPage() {
           ) : null}
         </Dialog>
       ) : null}
-    </div>
+    </SearchIndexWorkspace>
   );
 }
